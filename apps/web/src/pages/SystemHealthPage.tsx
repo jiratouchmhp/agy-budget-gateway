@@ -1,142 +1,264 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ComponentHealthCheck } from '@agy/shared';
-import {
-  Activity,
-  AlertTriangle,
-  ArrowRight,
-  CheckCircle2,
-  Clock,
-  Info,
-  KeyRound,
-  RefreshCw,
-  Server,
-  ShieldCheck,
-  XCircle,
-} from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import {
   getOpsHealthSummary,
   type ExtendedOpsHealthSummaryResponse,
 } from '../api/client';
-import { ErrorBanner, LoadingLedger } from '../components/PageState';
-import {
-  PrelineEmptyState,
-  ProportionalSegmentBar,
-  SignalStrengthBars,
-  type ProportionalSegmentItem,
-  type SignalStrengthLevel,
-} from '../components/preline/PrelinePrimitives';
+import { formatHumanDateTime, sanitizePlainText } from '../components/finops/finopsFormat';
 import { StatusTag } from '../components/StatusTag';
 import {
+  EmptyNote,
+  FactList,
+  LoadError,
+  PageHeader,
+  Section,
+  Skeleton,
+  Stat,
+  linkClass,
+} from '../components/ui/Page';
+import { Link } from '../router';
+import { useSession } from '../session';
+import { cn } from '../utils/cn';
+import {
   formatAuthMethodLabel,
-  formatDateTime,
   formatLatency,
   formatProviderLabel,
   pluralize,
 } from '../utils/format';
 
+type HealthComponent = ExtendedOpsHealthSummaryResponse['components'][number];
+
 const ISO_TIMESTAMP_RE =
   /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/g;
 const PAREN_PLURAL_RE = /\b(\d+)\s+([a-zA-Z]+)\(s\)/g;
 
-function formatComponentDetail(detail: string): string {
-  return detail
-    .replace(ISO_TIMESTAMP_RE, (iso) => formatDateTime(iso))
+const COMPONENT_LABELS: Record<string, string> = {
+  postgres: 'Database',
+  redis: 'Budget cache',
+  gateway: 'Gateway',
+  bigquery_finops: 'Usage warehouse',
+  bigquery_soc: 'Security audit log',
+  cloud_trace: 'Trace API',
+  model_armor: 'Model Armor',
+  idp_sync: 'Directory sync',
+  provider_credentials: 'Provider keys',
+  scheduled_checks: 'Scheduled checks',
+  alert_delivery: 'Alert delivery',
+};
+
+function labelForComponent(comp: HealthComponent): string {
+  return COMPONENT_LABELS[comp.id] ?? sanitizePlainText(comp.label);
+}
+
+/**
+ * Turns server probe details into plain language without internal environment variables
+ * or infrastructure jargon.
+ */
+function formatComponentDetail(comp: HealthComponent, timeZone: string): string {
+  const id: string = comp.id;
+  const raw = comp.detail ?? '';
+
+  if (id === 'postgres') {
+    if (comp.status === 'healthy') return 'Connected and responding normally.';
+    return 'Cannot reach the console database. Sign-in, settings, and reports are unavailable.';
+  }
+
+  if (id === 'redis') {
+    if (raw.toLowerCase().includes('in-memory')) {
+      return 'Using local in-memory budget checks for this deployment.';
+    }
+    if (comp.status === 'healthy') {
+      return 'Connected with current budget limits and model lists synced.';
+    }
+    if (comp.status === 'degraded') {
+      return 'Connected, waiting for the initial budget sync to finish.';
+    }
+    return 'Budget cache is unreachable. Requests are blocked until it recovers.';
+  }
+
+  if (id === 'gateway') {
+    if (comp.status === 'unconfigured') {
+      return 'Running in local stand-in mode. No live model gateway is connected.';
+    }
+    if (comp.status === 'healthy') {
+      const countMatch = /\((\d+)\s+models?\s+served\)/i.exec(raw);
+      return countMatch
+        ? `Reachable and serving ${pluralize(Number(countMatch[1]), 'model')}.`
+        : 'Reachable and serving requests.';
+    }
+    return sanitizePlainText(raw) || 'Model gateway did not respond to the health check.';
+  }
+
+  if (id === 'bigquery_finops') {
+    if (comp.status === 'unconfigured') {
+      return 'Using the local database for usage reporting. BigQuery usage table is not set up.';
+    }
+    return cleanServerText(raw, timeZone);
+  }
+
+  if (id === 'bigquery_soc') {
+    if (comp.status === 'unconfigured') {
+      return 'BigQuery security audit table is not set up.';
+    }
+    return cleanServerText(raw, timeZone);
+  }
+
+  if (id === 'cloud_trace') {
+    if (comp.status === 'unconfigured') {
+      return 'Google Cloud project is not configured for request traces.';
+    }
+    return cleanServerText(raw, timeZone);
+  }
+
+  if (id === 'model_armor') {
+    if (comp.status === 'unconfigured') {
+      return 'Turned off in Guardrails. Prompts are not screened for injection or sensitive data.';
+    }
+    const stripped = raw.replace(/\s*\(mode=[^)]+\)\s*/gi, '').trim();
+    return cleanServerText(stripped || raw, timeZone);
+  }
+
+  if (id === 'idp_sync') {
+    if (comp.status === 'unconfigured') {
+      return 'Using local accounts. External identity directory sync is not set up.';
+    }
+    return cleanServerText(
+      raw
+        .replace(/\(running in jit_claims_only fallback mode\)/gi, '(updating roles only when people sign in)')
+        .replace(/jit_claims_only/gi, 'sign-in only'),
+      timeZone,
+    );
+  }
+
+  return cleanServerText(raw, timeZone);
+}
+
+function cleanServerText(text: string, timeZone: string): string {
+  const formatted = text
+    .replace(ISO_TIMESTAMP_RE, (iso) => formatHumanDateTime(iso, timeZone))
     .replace(PAREN_PLURAL_RE, (_match, countStr: string, singular: string) =>
       pluralize(Number(countStr), singular),
-    );
+    )
+    .replace(/\b(LITELLM_INTERNAL_URL|BQ_FINOPS_TABLE|BQ_SOC_AUDIT_TABLE|GCP_PROJECT_ID)\b/g, 'deployment setting')
+    .replace(/\bOps settings\b/gi, 'Guardrails')
+    .replace(/\bControl Plane\b/gi, 'console');
+  return sanitizePlainText(formatted);
 }
 
-interface SystemHealthPageProps {
-  onJumpToAuditErrors?: () => void;
-  onJumpToActiveKeys?: () => void;
-  onJumpToSettings?: () => void;
-  onJumpToProviderCredentials?: () => void;
-}
-
-function componentTone(
-  status: ComponentHealthCheck['status'],
-): 'healthy' | 'alert' | 'blocked' | 'neutral' {
-  switch (status) {
-    case 'healthy':
-      return 'healthy';
-    case 'degraded':
-      return 'alert';
-    case 'down':
-      return 'blocked';
-    case 'unconfigured':
-      return 'neutral';
-  }
-}
-
-function componentStatusLabel(status: ComponentHealthCheck['status']): string {
-  switch (status) {
-    case 'healthy':
-      return 'HEALTHY';
-    case 'degraded':
-      return 'DEGRADED';
-    case 'down':
-      return 'DOWN';
-    case 'unconfigured':
-      return 'LOCAL / OFF';
-  }
-}
-
-function componentSignalLevel(status: ComponentHealthCheck['status']): SignalStrengthLevel {
-  switch (status) {
-    case 'healthy':
-      return 'healthy';
-    case 'degraded':
-      return 'medium';
-    case 'down':
-      return 'high';
-    case 'unconfigured':
-      return 'info';
-  }
-}
-
-const AUTH_METHOD_COLORS = [
-  'bg-plot',
-  'bg-teal',
-  'bg-blue-3',
-  'bg-amber-500 dark:bg-amber-400',
-] as const;
-
-function authMethodSignalLevel(method: string): 'healthy' | 'medium' | 'info' {
-  switch (method.toLowerCase()) {
-    case 'phase2_broker':
-    case 'mtls_cert':
-    case 'direct_paygo':
-    case 'citizen_dpop':
-      return 'healthy';
-    case 'phase1_portal':
-    case 'phase2_loopback':
-      return 'medium';
-    default:
-      return 'info';
-  }
-}
-
-const NO_TRAFFIC_HINT = 'No requests in the last 24 hours.';
-
-/** Takes the place of a rate or time when there was nothing to measure. */
-function NoDataValue() {
-  return (
-    <p className="mt-2.5 text-lg leading-8 font-semibold text-mid" data-testid="no-data-value">
-      No data yet
-    </p>
+function buildHealthHeadline(
+  summary: ExtendedOpsHealthSummaryResponse,
+  timeZone: string,
+): { title: string; detail: string; tone: 'plain' | 'watch' | 'bad' } {
+  const down = summary.components.filter((c) => c.status === 'down');
+  const degraded = summary.components.filter((c) => c.status === 'degraded');
+  const alertUnconfigured = summary.components.find(
+    (c) => (c.id as string) === 'alert_delivery' && c.status === 'unconfigured',
   );
+  const expiredCreds = (summary.expiringCredentials ?? []).filter((c) => c.expired);
+
+  if (down.length > 0) {
+    const first = down[0];
+    const extra = down.length > 1 ? ` and ${pluralize(down.length - 1, 'other service')}` : '';
+    return {
+      title: `${labelForComponent(first)}${extra} ${down.length > 1 ? 'are' : 'is'} unavailable`,
+      detail: formatComponentDetail(first, timeZone),
+      tone: 'bad',
+    };
+  }
+
+  if (expiredCreds.length > 0) {
+    return {
+      title: `${pluralize(expiredCreds.length, 'provider key')} expired`,
+      detail:
+        'Requests to models using an expired external key will fail until the key is rotated.',
+      tone: 'bad',
+    };
+  }
+
+  if (degraded.length > 0) {
+    const first = degraded[0];
+    if (degraded.length === 1) {
+      const name = labelForComponent(first);
+      const plural = name.endsWith('s');
+      return {
+        title: `${name} ${plural ? 'need' : 'needs'} attention`,
+        detail: formatComponentDetail(first, timeZone),
+        tone: 'watch',
+      };
+    }
+    const names = degraded.slice(0, 3).map(labelForComponent).join(', ');
+    return {
+      title: `${degraded.length} checks need attention`,
+      detail: `${names} ${degraded.length > 3 ? `and ${degraded.length - 3} more ` : ''}reported issues. ${formatComponentDetail(first, timeZone)}`,
+      tone: 'watch',
+    };
+  }
+
+  if (summary.slo24h.error5xxCount > 0) {
+    return {
+      title: `${pluralize(summary.slo24h.error5xxCount, 'server error')} in the last 24 hours`,
+      detail: 'All connected services are responding now. Check recent requests to see what failed.',
+      tone: 'watch',
+    };
+  }
+
+  if (alertUnconfigured) {
+    return {
+      title: 'Alert emails are not configured',
+      detail:
+        'Core services are running, but budget alerts cannot be emailed until a mail server and recipients are set up.',
+      tone: 'watch',
+    };
+  }
+
+  return {
+    title: 'Everything is working',
+    detail: 'All configured services and scheduled checks responded normally.',
+    tone: 'plain',
+  };
 }
 
-export function SystemHealthPage({
-  onJumpToAuditErrors,
-  onJumpToActiveKeys,
-  onJumpToSettings,
-  onJumpToProviderCredentials,
-}: SystemHealthPageProps) {
+function actionLinkForComponent(
+  comp: HealthComponent,
+  canViewSettings: boolean,
+  canManageModels: boolean,
+  canViewIdentity: boolean,
+): { label: string; to: Parameters<typeof Link>[0]['to'] } | null {
+  if (comp.status === 'healthy') return null;
+  const id: string = comp.id;
+  switch (id) {
+    case 'alert_delivery':
+      return canViewSettings
+        ? { label: 'Open notification settings', to: { page: 'settings', view: 'notifications' } }
+        : null;
+    case 'model_armor':
+      return canViewSettings ? { label: 'Open Guardrails', to: { page: 'guardrails' } } : null;
+    case 'idp_sync':
+      return canViewIdentity ? { label: 'Open Sign-in settings', to: { page: 'access' } } : null;
+    case 'provider_credentials':
+      return canManageModels
+        ? { label: 'Open Provider keys', to: { page: 'models', view: 'credentials' } }
+        : null;
+    case 'bigquery_finops':
+    case 'bigquery_soc':
+      return canViewSettings
+        ? { label: 'Open Usage data', to: { page: 'settings', view: 'data' } }
+        : null;
+    default:
+      return null;
+  }
+}
+
+export function SystemHealthPage() {
+  const { can, tree } = useSession();
   const [summary, setSummary] = useState<ExtendedOpsHealthSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const timeZone = tree?.organizations[0]?.policy.resetTimezone || 'UTC';
+  const canViewSettings = can.canManageSettingsAndGuardrails || can.canViewSettingsReadOnly;
+  const canViewIdentity = can.canManageIdentityAndSync || can.canViewIdentityReadOnly;
 
   const loadHealth = useCallback(async (forceRefresh = false) => {
     if (forceRefresh) setRefreshing(true);
@@ -146,7 +268,9 @@ export function SystemHealthPage({
       const data = await getOpsHealthSummary(forceRefresh);
       setSummary(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to fetch system health summary');
+      setError(
+        err instanceof Error ? err.message : 'System health checks could not be completed.',
+      );
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -157,599 +281,353 @@ export function SystemHealthPage({
     void loadHealth(false);
   }, [loadHealth]);
 
-  if (loading && !summary) {
-    return <LoadingLedger rows={6} />;
-  }
-
-  if (error && !summary) {
-    return <ErrorBanner message={error} onRetry={() => void loadHealth(false)} />;
-  }
-
-  if (!summary) return null;
-
-  const { slo24h, workstationAuth } = summary;
-  // The API reports 100% when there was no traffic. Nothing was measured, so nothing is claimed.
-  const hasTraffic = slo24h.totalRequests > 0;
-  const availabilityPct = hasTraffic
-    ? (slo24h.availabilityPct ??
-      Number((((slo24h.totalRequests - slo24h.error5xxCount) / slo24h.totalRequests) * 100).toFixed(2)))
-    : null;
-  const success2xxSharePct = hasTraffic
-    ? (slo24h.success2xxSharePct ??
-      Number(((slo24h.successCount / slo24h.totalRequests) * 100).toFixed(1)))
-    : null;
-  const hasLatency = hasTraffic && slo24h.p50LatencyMs !== null;
-  const hasOverhead = hasTraffic && slo24h.avgBudgetCheckMs !== null;
-  const governanceBlocksCount =
-    slo24h.governanceBlocksCount ??
-    slo24h.budgetBlock429Count + slo24h.policyBlock403Count + slo24h.modelArmorBlock400Count;
-  const totalErrorEvents = slo24h.error5xxCount + governanceBlocksCount;
-  const authMethodEntries = Object.entries(slo24h.authMethodCounts).sort((a, b) => b[1] - a[1]);
-  const healthyComponentsCount = summary.components.filter((c) => c.status === 'healthy').length;
-
-  const authMethodSegments: ProportionalSegmentItem[] = authMethodEntries.map(
-    ([method, count], idx) => {
-      const pct = slo24h.totalRequests > 0 ? Math.round((count / slo24h.totalRequests) * 100) : 0;
-      const isOverflow = idx >= AUTH_METHOD_COLORS.length;
-      return {
-        id: method,
-        label: `${formatAuthMethodLabel(method)} (${pct}%)`,
-        count: count.toLocaleString(),
-        pct: Math.max(pct, count > 0 ? 1 : 0),
-        colorClass: isOverflow ? 'bg-well' : AUTH_METHOD_COLORS[idx],
-        hatched: isOverflow,
-        signalLevel: authMethodSignalLevel(method),
-      };
-    },
-  );
-
-  const overallSignalLevel: SignalStrengthLevel =
-    summary.overallStatus === 'healthy'
-      ? 'healthy'
-      : summary.overallStatus === 'degraded'
-        ? 'medium'
-        : 'high';
-
-  const expiringCredentials = summary.expiringCredentials ?? [];
-  const expiredCredentialsCount = expiringCredentials.filter((c) => c.expired).length;
-
-  function handleJumpToProviderVault(e: React.MouseEvent<HTMLAnchorElement>) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    if (onJumpToProviderCredentials) {
-      onJumpToProviderCredentials();
-      return;
-    }
-    const url = new URL(window.location.href);
-    url.searchParams.delete('mode');
-    url.searchParams.set('tab', 'gateway');
-    url.searchParams.set('sub', 'models');
-    url.searchParams.set('view', 'vault');
-    url.hash = '';
-    window.history.pushState({}, '', url.toString());
-    window.dispatchEvent(new PopStateEvent('popstate'));
-  }
+  const headline = summary ? buildHealthHeadline(summary, timeZone) : null;
+  const expiringCredentials = summary?.expiringCredentials ?? [];
+  const slo = summary?.slo24h ?? null;
+  const hasTraffic = Boolean(slo && slo.totalRequests > 0);
+  const governanceBlocksCount = slo
+    ? (slo.governanceBlocksCount ??
+      slo.budgetBlock429Count + slo.policyBlock403Count + slo.modelArmorBlock400Count)
+    : 0;
+  const authMethodEntries = slo
+    ? Object.entries(slo.authMethodCounts).sort((a, b) => b[1] - a[1])
+    : [];
 
   return (
-    <div className="space-y-5" data-testid="system-health-page">
-      {/* Top Status Banner — Preline Analytics Incidents Clarity */}
-      <section className="preline-card flex flex-wrap items-center justify-between gap-4 bg-card p-5">
-        <div className="flex items-start gap-3.5">
-          <span
-            className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
-              summary.overallStatus === 'healthy'
-                ? 'border-status-healthy-border bg-positive-soft text-positive'
-                : summary.overallStatus === 'degraded'
-                  ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
-                  : 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
-            }`}
+    <div className="space-y-8" data-testid="system-health-page">
+      <PageHeader
+        title="System health"
+        lede={
+          summary
+            ? `Last checked ${formatHumanDateTime(summary.generatedAt, timeZone)}.`
+            : 'Live status of core services, scheduled checks, and recent traffic.'
+        }
+        actions={
+          <button
+            type="button"
+            id="health-refresh-btn"
+            data-testid="health-refresh-btn"
+            disabled={loading || refreshing}
+            onClick={() => void loadHealth(true)}
+            className="ledger-btn-secondary"
           >
-            {summary.overallStatus === 'healthy' ? (
-              <CheckCircle2 className="h-4.5 w-4.5" aria-hidden="true" />
-            ) : summary.overallStatus === 'degraded' ? (
-              <AlertTriangle className="h-4.5 w-4.5" aria-hidden="true" />
-            ) : (
-              <XCircle className="h-4.5 w-4.5" aria-hidden="true" />
-            )}
-          </span>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[15px] font-semibold text-ink">
-                Platform Reliability &amp; Dependency Health
-              </h2>
-              <span className="inline-flex items-center gap-1.5">
-                <SignalStrengthBars level={overallSignalLevel} />
-                <StatusTag
-                  label={
-                    summary.overallStatus === 'healthy'
-                      ? 'ALL SYSTEMS OPERATIONAL'
-                      : summary.overallStatus === 'degraded'
-                        ? 'DEGRADED'
-                        : 'OUTAGE DETECTED'
-                  }
-                  tone={
-                    summary.overallStatus === 'healthy'
-                      ? 'healthy'
-                      : summary.overallStatus === 'degraded'
-                        ? 'alert'
-                        : 'blocked'
-                  }
-                  mono
-                />
-              </span>
-            </div>
-            <p className="mt-0.5 text-xs text-mid">
-              Live probe results across database, Memorystore Redis, LiteLLM Gateway, BigQuery
-              FinOps/SOC, Cloud Trace API, and IdP sync · Checked {formatDateTime(summary.generatedAt)}.
-            </p>
+            <RefreshCw
+              className={cn('size-3.5', refreshing && 'animate-spin')}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            {refreshing ? 'Running checks…' : 'Run checks'}
+          </button>
+        }
+      />
+
+      {loading && !summary ? (
+        <div className="space-y-8">
+          <Skeleton className="h-16 w-full" />
+          <div className="grid grid-cols-2 gap-6 border-y border-line py-6 lg:grid-cols-4">
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
           </div>
+          <Skeleton className="h-64 w-full" />
         </div>
-
-        <button
-          type="button"
-          id="health-refresh-btn"
-          data-testid="health-refresh-btn"
-          aria-label="Run live infrastructure health probes"
-          disabled={refreshing}
-          onClick={() => void loadHealth(true)}
-          className="ledger-btn-secondary h-9"
-        >
-          <RefreshCw
-            className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
-            aria-hidden="true"
-          />
-          {refreshing ? 'Probing…' : 'Run Live Probes'}
-        </button>
-      </section>
-
-      {/* 24-Hour Gateway SLO KPIs (Preline Analytics Incidents 4-Up Stat Cards) */}
-      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <article
-          className="preline-card flex flex-col justify-between bg-card p-4"
-          data-testid="health-kpi-availability"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-              24h Availability (5xx-Free)
-            </span>
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-plot">
-              <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-            </span>
-          </div>
-          {availabilityPct !== null ? (
-            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-              {availabilityPct.toFixed(2)}%
-            </p>
-          ) : (
-            <NoDataValue />
-          )}
-          <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
-            {success2xxSharePct !== null
-              ? `${slo24h.error5xxCount.toLocaleString()} server 5xx / ${slo24h.totalRequests.toLocaleString()} reqs · 2xx ${success2xxSharePct.toFixed(1)}%`
-              : NO_TRAFFIC_HINT}
-          </p>
-        </article>
-
-        <article className="preline-card flex flex-col justify-between bg-card p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-              Latency (p50 / p95)
-            </span>
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-plot">
-              <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-            </span>
-          </div>
-          {hasLatency ? (
-            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-              {formatLatency(slo24h.p50LatencyMs)}
-              <span className="mx-1.5 text-sm font-normal text-muted">/</span>
-              <span className="text-lg font-medium text-mid">
-                {slo24h.p95LatencyMs !== null ? formatLatency(slo24h.p95LatencyMs) : '—'}
-              </span>
-            </p>
-          ) : (
-            <NoDataValue />
-          )}
-          <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
-            {hasTraffic ? (
-              <>
-                TTFT p50:{' '}
-                {slo24h.p50TtftMs !== null ? formatLatency(slo24h.p50TtftMs) : 'n/a'} · p95:{' '}
-                {slo24h.p95TtftMs !== null ? formatLatency(slo24h.p95TtftMs) : 'n/a'}
-              </>
-            ) : (
-              NO_TRAFFIC_HINT
-            )}
-          </p>
-        </article>
-
-        <article className="preline-card flex flex-col justify-between bg-card p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-              Governance Overhead
-            </span>
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-positive-soft text-positive">
-              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            </span>
-          </div>
-          {hasOverhead ? (
-            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-              {slo24h.avgBudgetCheckMs}ms
-            </p>
-          ) : (
-            <NoDataValue />
-          )}
-          <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
-            {hasTraffic ? (
-              <>
-                Average budget check · Model Armor:{' '}
-                {slo24h.avgModelArmorMs !== null ? `${slo24h.avgModelArmorMs}ms` : 'n/a'}
-              </>
-            ) : (
-              NO_TRAFFIC_HINT
-            )}
-          </p>
-        </article>
-
-        <article
-          className="preline-card flex flex-col justify-between bg-card p-4"
-          data-testid="health-kpi-governance-blocks"
-        >
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-                Governance Blocks
-              </span>
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-well text-mid">
-                <Server className="h-3.5 w-3.5" aria-hidden="true" />
-              </span>
-            </div>
-            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-              {governanceBlocksCount.toLocaleString()}
-            </p>
-            <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 font-mono-tabular text-[11px] text-muted">
-              <span>
-                <strong className="text-status-blocked">{slo24h.budgetBlock429Count}</strong> 429
-              </span>
-              <span>
-                <strong className="text-status-alert">{slo24h.policyBlock403Count}</strong> 403
-              </span>
-              <span>
-                <strong className="text-status-alert">{slo24h.modelArmorBlock400Count}</strong> 400
-              </span>
-              <span>
-                <strong className="text-status-downgraded">{slo24h.downgradeCount}</strong>{' '}
-                {slo24h.downgradeCount === 1 ? 'downgrade' : 'downgrades'}
-              </span>
-            </div>
-          </div>
-          {onJumpToAuditErrors ? (
-            <button
-              type="button"
-              id="health-inspect-errors-btn"
-              onClick={onJumpToAuditErrors}
-              className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-plot hover:underline"
+      ) : error && !summary ? (
+        <LoadError what="System health" detail={error} onRetry={() => void loadHealth(false)} />
+      ) : summary && headline && slo ? (
+        <>
+          {/* Top plain-language summary */}
+          <div
+            data-testid="health-summary-statement"
+            className="border-y border-line py-5"
+          >
+            <p
+              className={cn(
+                'text-title font-semibold',
+                headline.tone === 'bad'
+                  ? 'text-status-blocked'
+                  : headline.tone === 'watch'
+                    ? 'text-status-alert'
+                    : 'text-ink',
+              )}
             >
-              Inspect{' '}
-              {totalErrorEvents > 0
-                ? pluralize(totalErrorEvents, 'error/block event')
-                : 'error logs'}
-              <ArrowRight className="h-3 w-3" aria-hidden="true" />
-            </button>
-          ) : null}
-        </article>
-      </section>
-
-      {/* Expiring / Expired External Provider Credentials Notice */}
-      {expiringCredentials.length > 0 ? (
-        <section
-          aria-label="Expiring external provider credentials"
-          data-testid="health-expiring-credentials"
-          className="preline-card overflow-hidden bg-card"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
-            <div className="flex items-start gap-3">
-              <span
-                className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-                  expiredCredentialsCount > 0
-                    ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
-                    : 'border-status-alert-border bg-status-alert-bg text-status-alert'
-                }`}
-              >
-                <KeyRound className="h-4 w-4" aria-hidden="true" />
-              </span>
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-[14px] font-semibold text-ink">
-                    External Provider Credentials Expiring
-                  </h3>
-                  <StatusTag
-                    label={
-                      expiredCredentialsCount > 0
-                        ? `${expiredCredentialsCount} EXPIRED · ${expiringCredentials.length} TOTAL`
-                        : `${expiringCredentials.length} EXPIRING ≤ 30D`
-                    }
-                    tone={expiredCredentialsCount > 0 ? 'blocked' : 'alert'}
-                    mono
-                  />
-                </div>
-                <p className="mt-0.5 text-xs text-mid">
-                  Rotate external model API keys or Secret Manager bindings before expiry to avoid
-                  upstream 401 interruptions.
-                </p>
-              </div>
-            </div>
-
-            <a
-              href="?tab=gateway&sub=models&view=vault"
-              id="health-open-provider-vault-btn"
-              data-testid="health-open-provider-vault-btn"
-              onClick={handleJumpToProviderVault}
-              className="ledger-btn-secondary h-8 shrink-0 text-xs"
-            >
-              Models &amp; Vault (Provider Credentials)
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </a>
+              {headline.title}
+            </p>
+            <p className="mt-1 max-w-[75ch] text-body text-mid">{headline.detail}</p>
           </div>
 
-          <div className="divide-y divide-line">
-            {expiringCredentials.map((cred) => {
-              const daysLabel = cred.expired
-                ? cred.daysRemaining < 0
-                  ? `EXPIRED ${Math.abs(cred.daysRemaining)}D AGO`
-                  : 'EXPIRED'
-                : cred.daysRemaining === 0
-                  ? 'EXPIRES TODAY'
-                  : `EXPIRES IN ${cred.daysRemaining}D`;
-
-              return (
-                <div
-                  key={cred.credentialId}
-                  data-testid={`health-expiring-cred-${cred.credentialId}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs transition-colors hover:bg-surface-hover"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-ink">{cred.displayName}</span>
-                      <StatusTag
-                        label={daysLabel}
-                        tone={cred.expired ? 'blocked' : 'alert'}
-                        mono
-                      />
-                      <span className="text-[11.5px] text-mid">
-                        {formatProviderLabel(cred.provider)}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 font-mono-tabular text-[11px] text-muted">
-                      ID: {cred.credentialId} · Expires {formatDateTime(cred.expiresAt)}
-                    </p>
-                  </div>
-
-                  <a
-                    href="?tab=gateway&sub=models&view=vault"
-                    onClick={handleJumpToProviderVault}
-                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-plot hover:underline"
+          {/* Expiring provider keys (shown only when keys need rotation) */}
+          {expiringCredentials.length > 0 ? (
+            <Section
+              title="Expiring provider keys"
+              hint="Rotate external keys before they expire so models hosted outside Google Cloud keep working."
+              action={
+                can.canManageModelsAndVault ? (
+                  <Link
+                    to={{ page: 'models', view: 'credentials' }}
+                    data-testid="health-open-provider-vault-btn"
+                    className={linkClass}
                   >
-                    Rotate in Vault
-                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      ) : null}
+                    Open Provider keys
+                  </Link>
+                ) : null
+              }
+              testId="health-expiring-credentials"
+            >
+              <ul className="divide-y divide-line border-y border-line">
+                {expiringCredentials.map((cred) => {
+                  const statusLabel = cred.expired
+                    ? cred.daysRemaining < 0
+                      ? `Expired ${Math.abs(cred.daysRemaining)} days ago`
+                      : 'Expired'
+                    : cred.daysRemaining === 0
+                      ? 'Expires today'
+                      : `Expires in ${pluralize(cred.daysRemaining, 'day')}`;
+                  return (
+                    <li
+                      key={cred.credentialId}
+                      data-testid={`health-expiring-cred-${cred.credentialId}`}
+                      className="flex flex-wrap items-center justify-between gap-3 py-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-body font-medium text-ink">{cred.displayName}</span>
+                          <StatusTag
+                            label={statusLabel}
+                            tone={cred.expired ? 'blocked' : 'alert'}
+                          />
+                        </div>
+                        <p className="mt-0.5 text-small text-muted">
+                          {formatProviderLabel(cred.provider)} · Expires{' '}
+                          {formatHumanDateTime(cred.expiresAt, timeZone)}
+                        </p>
+                      </div>
+                      {can.canManageModelsAndVault ? (
+                        <Link
+                          to={{ page: 'models', view: 'credentials' }}
+                          className={cn(linkClass, 'shrink-0 text-body')}
+                        >
+                          Rotate key
+                        </Link>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </Section>
+          ) : null}
 
-      {/* Dependency Probe Cards with SignalStrengthBars */}
-      <section className="preline-card overflow-hidden bg-card">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
-          <div>
-            <h3 className="text-[14px] font-semibold text-ink">
-              Infrastructure Dependency Checks
-            </h3>
-            <p className="mt-0.5 text-xs text-mid">
-              Real-time health pings executed from the Control Plane service account.
-            </p>
-          </div>
-          <StatusTag
-            label={`${healthyComponentsCount}/${summary.components.length} HEALTHY`}
-            tone={
-              healthyComponentsCount === summary.components.length
-                ? 'healthy'
-                : summary.overallStatus === 'down'
-                  ? 'blocked'
-                  : 'alert'
+          {/* Last 24 hours traffic */}
+          <Section
+            title="Last 24 hours"
+            action={
+              can.canViewFinopsAndToolAudit && hasTraffic ? (
+                <Link to={{ page: 'costs', view: 'requests' }} className={linkClass}>
+                  Inspect requests
+                </Link>
+              ) : null
             }
-            mono
-          />
-        </div>
-
-        <div className="divide-y divide-line">
-          {summary.components.map((comp) => {
-            const isDegradedIdp = comp.id === 'idp_sync' && comp.status === 'degraded';
-            const detailLower = comp.detail.toLowerCase();
-            return (
+          >
+            {!hasTraffic ? (
+              <div className="border-y border-line">
+                <EmptyNote
+                  title="No requests in the last 24 hours"
+                  body="Request volume, failure counts, and response times appear here once people start using models through the gateway."
+                />
+              </div>
+            ) : (
               <div
-                key={comp.id}
-                data-testid={`health-component-${comp.id}`}
-                className="space-y-2 px-5 py-3.5 transition-colors hover:bg-surface-hover"
+                data-testid="health-kpi-availability"
+                className="grid grid-cols-1 gap-6 border-y border-line py-5 sm:grid-cols-2 lg:grid-cols-4"
               >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <SignalStrengthBars level={componentSignalLevel(comp.status)} />
-                      <span className="text-xs font-semibold text-ink">{comp.label}</span>
-                      <StatusTag
-                        label={componentStatusLabel(comp.status)}
-                        tone={componentTone(comp.status)}
-                        mono
-                      />
-                    </div>
-                    <p className="mt-1 pl-5 text-xs text-mid">
-                      {formatComponentDetail(comp.detail)}
-                    </p>
-                  </div>
-                  <div className="whitespace-nowrap rounded-md border border-line bg-paper px-2 py-0.5 font-mono-tabular text-xs text-muted">
-                    {comp.latencyMs !== null ? formatLatency(comp.latencyMs) : '—'}
-                  </div>
-                </div>
+                <Stat
+                  label="Requests"
+                  value={slo.totalRequests.toLocaleString('en-US')}
+                  note={`${slo.successCount.toLocaleString('en-US')} succeeded`}
+                />
+                <Stat
+                  label="Failures"
+                  value={slo.error5xxCount.toLocaleString('en-US')}
+                  tone={slo.error5xxCount > 0 ? 'bad' : 'plain'}
+                  note={
+                    governanceBlocksCount > 0 || slo.downgradeCount > 0
+                      ? `${governanceBlocksCount.toLocaleString('en-US')} stopped by policy · ${slo.downgradeCount.toLocaleString('en-US')} moved to cheaper model`
+                      : 'Server errors in the last 24 hours'
+                  }
+                />
+                <Stat
+                  label="Median latency"
+                  value={
+                    slo.p50LatencyMs !== null ? formatLatency(slo.p50LatencyMs) : 'Not measured'
+                  }
+                  note={
+                    slo.avgBudgetCheckMs !== null
+                      ? `Budget check averages ${slo.avgBudgetCheckMs}ms`
+                      : undefined
+                  }
+                />
+                <Stat
+                  label="Slow latency (95th)"
+                  value={
+                    slo.p95LatencyMs !== null ? formatLatency(slo.p95LatencyMs) : 'Not measured'
+                  }
+                  note={
+                    slo.p95TtftMs !== null
+                      ? `First token at 95th: ${formatLatency(slo.p95TtftMs)}`
+                      : undefined
+                  }
+                />
+              </div>
+            )}
+          </Section>
 
-                {isDegradedIdp ? (
-                  <div
-                    data-testid="idp-sync-degraded-guidance"
-                    className="ml-5 flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/45 px-3.5 py-2.5 text-[11.5px] text-mid"
+          {/* Dependency checks hairline list */}
+          <Section
+            title="Services and connections"
+            hint="Normal services are shown without a status label. Anything needing attention is marked."
+          >
+            <ul className="divide-y divide-line border-y border-line">
+              {summary.components.map((comp) => {
+                const label = labelForComponent(comp);
+                const detail = formatComponentDetail(comp, timeZone);
+                const action = actionLinkForComponent(
+                  comp,
+                  canViewSettings,
+                  can.canManageModelsAndVault,
+                  canViewIdentity,
+                );
+                const isDegradedIdp = comp.id === 'idp_sync' && comp.status === 'degraded';
+
+                return (
+                  <li
+                    key={comp.id}
+                    data-testid={`health-component-${comp.id}`}
+                    className="py-3.5"
                   >
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-alert" aria-hidden="true" />
-                    <div className="space-y-1 leading-relaxed">
-                      <p className="font-semibold text-ink">
-                        IdP Directory Sync Remediation Checklist
-                      </p>
-                      <ul className="list-disc space-y-0.5 pl-4">
-                        {detailLower.includes('jit_claims_only') ||
-                        detailLower.includes('0 groups') ? (
-                          <li>
-                            Verify the Control Plane service account has Cloud Identity Groups
-                            Reader (or Entra ID <code className="font-mono-tabular">GroupMember.Read.All</code>)
-                            and that <code className="font-mono-tabular">gcpCustomerId</code> / tenant
-                            credentials are configured under <strong>Access → Identity &amp; SSO</strong>.
-                          </li>
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="text-body font-medium text-ink">{label}</span>
+                        {comp.status === 'down' ? (
+                          <StatusTag label="Unavailable" tone="blocked" />
+                        ) : comp.status === 'degraded' ? (
+                          <StatusTag label="Needs attention" tone="alert" />
+                        ) : comp.status === 'unconfigured' ? (
+                          <span className="text-caption text-muted">Not set up</span>
                         ) : null}
-                        {detailLower.includes('auto-offboarding skipped') ? (
-                          <li>
-                            Safety guard prevented mass offboarding because directory discovery was
-                            empty or truncated. Confirm group discovery succeeds via a Dry-Run Sync
-                            before re-enabling offboarding.
-                          </li>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-4">
+                        {action ? (
+                          <Link to={action.to} className={cn(linkClass, 'text-small')}>
+                            {action.label}
+                          </Link>
                         ) : null}
-                        {detailLower.includes('staleness') ||
-                        detailLower.includes('not run yet') ? (
-                          <li>
-                            Check the scheduled Cloud Run Job (<code className="font-mono-tabular">agy-idp-directory-sync-job</code>)
-                            or trigger a manual directory sync under <strong>Access → Identity &amp; SSO</strong>.
-                          </li>
+                        {comp.latencyMs !== null ? (
+                          <span className="font-mono-tabular text-small text-muted">
+                            {formatLatency(comp.latencyMs)}
+                          </span>
                         ) : null}
-                        {!detailLower.includes('jit_claims_only') &&
-                        !detailLower.includes('0 groups') &&
-                        !detailLower.includes('auto-offboarding skipped') &&
-                        !detailLower.includes('staleness') &&
-                        !detailLower.includes('not run yet') ? (
-                          <li>
-                            Review IdP configuration, group mappings, and run a Dry-Run Sync under{' '}
-                            <strong>Access → Identity &amp; SSO</strong> to restore healthy sync status.
-                          </li>
-                        ) : null}
-                      </ul>
+                      </div>
                     </div>
-                  </div>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      </section>
 
-      {/* Workstation Auth Posture & 24h Auth Method Mix */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <article className="preline-card flex flex-col justify-between space-y-4 bg-card p-5">
-          <div className="space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-plot" aria-hidden="true" />
-                <h3 className="text-[14px] font-semibold text-ink">
-                  Workstation Auth Readiness
-                </h3>
-              </div>
-              {onJumpToSettings ? (
-                <button
-                  type="button"
-                  onClick={onJumpToSettings}
-                  className="text-xs font-medium text-plot hover:underline"
-                >
-                  Manage policy →
-                </button>
-              ) : null}
-            </div>
+                    <p className="mt-1 max-w-[78ch] text-small text-mid">{detail}</p>
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-line bg-paper p-3">
-                <p className="text-[11px] text-muted">mTLS Workstation Certs</p>
-                <p className="mt-1 font-semibold text-ink">
-                  {workstationAuth.mtlsEnabled ? 'Enabled (ALB Proxy)' : 'Not Enabled Yet'}
-                </p>
-              </div>
-              <div className="rounded-xl border border-line bg-paper p-3">
-                <p className="text-[11px] text-muted">Phase 1 Static Keys</p>
-                <p className="mt-1 font-semibold text-ink">
-                  {workstationAuth.allowPhase1StaticKeys
-                    ? 'Open (Testing / POC)'
-                    : 'Closed (Production)'}
-                </p>
-              </div>
-              <div className="rounded-xl border border-line bg-paper p-3">
-                <p className="text-[11px] text-muted">Active Keys (Phase 1 / Loopback)</p>
-                <p className="mt-1 font-mono-tabular font-semibold text-ink">
-                  {workstationAuth.activePhase1Keys} / {workstationAuth.activeLoopbackKeys}
-                </p>
-              </div>
-              <div className="rounded-xl border border-line bg-paper p-3">
-                <p className="text-[11px] text-muted">Keys Expiring ≤ 7 Days</p>
-                <p
-                  className={`mt-1 font-mono-tabular font-semibold ${
-                    workstationAuth.expiringWithin7dKeys > 0
-                      ? 'text-status-alert'
-                      : 'text-ink'
-                  }`}
-                >
-                  {workstationAuth.expiringWithin7dKeys}
-                </p>
-              </div>
-            </div>
-          </div>
+                    {isDegradedIdp ? (
+                      <div
+                        data-testid="idp-sync-degraded-guidance"
+                        className="mt-2 border-l-2 border-status-alert pl-3 text-small text-mid"
+                      >
+                        Check the directory reader permission and run a dry-run sync in Sign-in
+                        settings to restore automatic updates.
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          </Section>
 
-          {onJumpToActiveKeys ? (
-            <button
-              type="button"
-              id="health-open-keys-btn"
-              onClick={onJumpToActiveKeys}
-              className="ledger-btn-secondary w-full justify-center text-xs"
+          {/* Workstation posture & connection types */}
+          <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+            <Section
+              title="Workstation connections"
+              action={
+                canViewSettings ? (
+                  <Link
+                    to={{ page: 'settings', view: 'workstations' }}
+                    className={linkClass}
+                  >
+                    Manage policy
+                  </Link>
+                ) : null
+              }
             >
-              Open Active Keys Inventory
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          ) : null}
-        </article>
+              <FactList
+                items={[
+                  {
+                    label: 'Device certificates (mTLS)',
+                    value: summary.workstationAuth.mtlsEnabled ? 'Enabled' : 'Not enabled',
+                  },
+                  {
+                    label: 'Legacy static keys',
+                    value: summary.workstationAuth.allowPhase1StaticKeys
+                      ? 'Allowed'
+                      : 'Turned off',
+                  },
+                  {
+                    label: 'Active static keys',
+                    value: summary.workstationAuth.activePhase1Keys.toLocaleString('en-US'),
+                  },
+                  {
+                    label: 'Active secure connections',
+                    value: summary.workstationAuth.activeLoopbackKeys.toLocaleString('en-US'),
+                  },
+                  {
+                    label: 'Keys expiring within 7 days',
+                    value: (
+                      <span
+                        className={
+                          summary.workstationAuth.expiringWithin7dKeys > 0
+                            ? 'text-status-alert'
+                            : undefined
+                        }
+                      >
+                        {summary.workstationAuth.expiringWithin7dKeys.toLocaleString('en-US')}
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+              {can.canManageDevicesAndKeys ? (
+                <div className="mt-3">
+                  <Link to={{ page: 'access', view: 'keys' }} className={linkClass}>
+                    View active keys
+                  </Link>
+                </div>
+              ) : null}
+            </Section>
 
-        <article className="preline-card space-y-4 bg-card p-5">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h3 className="text-[14px] font-semibold text-ink">
-                24h Gateway Traffic by Auth Method
-              </h3>
-              <p className="mt-0.5 text-xs text-mid">
-                Tracks migration from temporary Phase 1 virtual keys to Zero-Exposure Broker &amp;
-                mTLS workstation certificates.
-              </p>
-            </div>
-            <StatusTag
-              label={pluralize(slo24h.totalRequests, 'request')}
-              tone="neutral"
-              mono
-            />
+            <Section title="Connection types in the last 24 hours">
+              {authMethodEntries.length === 0 ? (
+                <p className="border-t border-line py-4 text-body text-mid">
+                  No requests in the last 24 hours.
+                </p>
+              ) : (
+                <FactList
+                  items={authMethodEntries.map(([method, count]) => {
+                    const share =
+                      slo.totalRequests > 0 ? Math.round((count / slo.totalRequests) * 100) : 0;
+                    return {
+                      label: formatAuthMethodLabel(method),
+                      value: `${count.toLocaleString('en-US')} (${share}%)`,
+                    };
+                  })}
+                />
+              )}
+            </Section>
           </div>
-
-          {authMethodEntries.length === 0 ? (
-            <PrelineEmptyState
-              title="No gateway traffic in the last 24 hours"
-              description="Authentication method distribution will appear automatically as developer workstations send inference requests."
-              className="py-6"
-            />
-          ) : (
-            <div className="pt-1">
-              <ProportionalSegmentBar segments={authMethodSegments} />
-            </div>
-          )}
-        </article>
-      </section>
+        </>
+      ) : null}
     </div>
   );
 }

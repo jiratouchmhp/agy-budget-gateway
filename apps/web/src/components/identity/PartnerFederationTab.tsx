@@ -412,11 +412,11 @@ return response.redirect(302, handoff.ssoLaunchUrl);
           <div>
             <div className="flex items-center gap-2">
               <Globe className="h-4 w-4 text-plot" strokeWidth={1.75} />
-              <h2 className="text-[14.5px] font-semibold text-ink">
+              <h2 className="text-body font-semibold text-ink">
                 Third-Party Citizen Portal Federation (ThaID Seamless Handoff)
               </h2>
             </div>
-            <p className="mt-0.5 text-xs text-mid">
+            <p className="mt-0.5 text-small text-mid">
               Trust signed short-lived assertions from an agency&apos;s existing ThaID portal so
               citizens connect Antigravity with 1-click deep links or open My Workspace with zero
               second ThaID login.
@@ -428,13 +428,13 @@ return response.redirect(302, handoff.ssoLaunchUrl);
               id="btn-add-partner"
               data-testid="btn-add-partner"
               onClick={() => openPartnerDrawer()}
-              className="ledger-btn-primary"
+              className="ledger-btn-secondary"
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-              Add Trusted Portal
+              Add trusted portal
             </button>
           ) : (
-            <StatusTag label="ORG ADMIN TO EDIT" tone="neutral" mono />
+            <StatusTag label="Org admin only" tone="neutral" />
           )}
         </div>
 
@@ -447,25 +447,25 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                 <button
                   type="button"
                   onClick={() => openPartnerDrawer()}
-                  className="ledger-btn-primary"
+                  className="ledger-btn-secondary"
                 >
                   <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  Add Trusted Portal
+                  Add trusted portal
                 </button>
               ) : undefined
             }
           />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[880px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[880px] border-collapse text-left text-small">
               <thead>
                 <tr>
-                  <th className="ledger-th">Portal &amp; ID</th>
-                  <th className="ledger-th">Issuer &amp; Audience</th>
-                  <th className="ledger-th">Verification</th>
-                  <th className="ledger-th">Citizen Claim &amp; Cohort</th>
-                  <th className="ledger-th">Default Citizen Caps</th>
-                  <th className="ledger-th text-right">Actions</th>
+                  <th scope="col" className="ledger-th">Portal</th>
+                  <th scope="col" className="ledger-th">Issuer and audience</th>
+                  <th scope="col" className="ledger-th">Verification</th>
+                  <th scope="col" className="ledger-th">Citizen claim and cohort</th>
+                  <th scope="col" className="ledger-th">Default citizen caps</th>
+                  <th scope="col" className="ledger-th text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
@@ -481,15 +481,11 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                       <td className="px-3.5 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-ink">{p.name}</span>
-                          <StatusTag
-                            label={p.enabled ? 'ENABLED' : 'DISABLED'}
-                            tone={p.enabled ? 'healthy' : 'neutral'}
-                            mono
-                          />
+                          {!p.enabled ? <StatusTag label="Disabled" tone="neutral" /> : null}
                         </div>
-                        <p className="font-mono-tabular text-[11px] text-muted">{p.partnerId}</p>
+                        <p className="font-mono-tabular text-caption text-muted">{p.partnerId}</p>
                       </td>
-                      <td className="px-3.5 py-3 font-mono-tabular text-[11px]">
+                      <td className="px-3.5 py-3 font-mono-tabular text-caption">
                         <p className="max-w-[240px] truncate text-ink" title={p.issuer}>
                           {p.issuer}
                         </p>
@@ -501,7 +497,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                           tone="cobalt"
                         />
                         <p
-                          className="mt-1 max-w-[200px] truncate font-mono-tabular text-[10.5px] text-muted"
+                          className="mt-1 max-w-[200px] truncate font-mono-tabular text-caption text-muted"
                           title={
                             p.verificationMethod === 'jwks_url'
                               ? (p.jwksUrl ?? '')
@@ -517,7 +513,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                               : 'PEM public key configured'}
                         </p>
                       </td>
-                      <td className="px-3.5 py-3 text-[11.5px]">
+                      <td className="px-3.5 py-3 text-caption">
                         <p className="font-mono-tabular text-ink">
                           claim: <strong>{p.citizenIdClaim}</strong>
                         </p>
@@ -527,18 +523,18 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                             : 'Default active cohort'}
                         </p>
                         {p.allowedTeamIds && p.allowedTeamIds.length > 0 ? (
-                          <p className="mt-0.5 font-mono-tabular text-[10.5px] text-plot">
+                          <p className="mt-0.5 font-mono-tabular text-caption text-plot">
                             Allowlist: {p.allowedTeamIds.length} cohort team
                             {p.allowedTeamIds.length === 1 ? '' : 's'}
                           </p>
                         ) : null}
                       </td>
-                      <td className="px-3.5 py-3 font-mono-tabular text-[11.5px] text-mid whitespace-nowrap">
+                      <td className="px-3.5 py-3 font-mono-tabular text-caption text-mid whitespace-nowrap">
                         <p className="text-ink">
                           {formatCurrency(p.defaultMonthlyUsdLimit, 2)}/mo ·{' '}
                           {formatCurrency(p.defaultDailyUsdLimit, 2)}/day
                         </p>
-                        <p className="text-[10.5px] text-muted">
+                        <p className="text-caption text-muted">
                           {p.maxParallelRequests} parallel ·{' '}
                           {p.allowAutoProvision ? 'Auto-provision' : 'Existing only'}
                         </p>
@@ -573,14 +569,14 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                                     data-testid={`confirm-delete-partner-${p.partnerId}`}
                                     disabled={deletingPartnerId === p.partnerId}
                                     onClick={() => void handleDeletePartner(p)}
-                                    className="rounded-md bg-status-blocked px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                    className="ledger-btn-danger h-8 px-2.5 text-caption"
                                   >
-                                    {deletingPartnerId === p.partnerId ? '…' : 'Delete'}
+                                    {deletingPartnerId === p.partnerId ? 'Deleting…' : 'Confirm'}
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => setConfirmDeletePartnerId(null)}
-                                    className="rounded-md border border-line bg-card px-1.5 py-1 text-[11px] text-mid hover:bg-well"
+                                    className="rounded-md border border-line bg-card px-1.5 py-1 text-caption text-mid hover:bg-well"
                                   >
                                     Cancel
                                   </button>
@@ -661,9 +657,9 @@ return response.redirect(302, handoff.ssoLaunchUrl);
       >
         {snippetPartner ? (
           <div data-testid="partner-integration-snippet" className="space-y-4">
-            <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-paper p-3.5 text-xs sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-paper p-3.5 text-small sm:grid-cols-2">
               <div>
-                <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                <p className="text-caption font-medium text-muted">
                   Partner ID &amp; Claim
                 </p>
                 <p className="mt-0.5 font-mono-tabular text-ink">
@@ -672,7 +668,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                 </p>
               </div>
               <div>
-                <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                <p className="text-caption font-medium text-muted">
                   Verification
                 </p>
                 <div className="mt-0.5 flex items-center gap-1.5">
@@ -680,16 +676,16 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                     label={verificationMethodLabel(snippetPartner.verificationMethod)}
                     tone="cobalt"
                   />
-                  <span className="truncate font-mono-tabular text-[11px] text-mid">
+                  <span className="truncate font-mono-tabular text-caption text-mid">
                     aud: {snippetPartner.audience}
                   </span>
                 </div>
               </div>
               <div className="sm:col-span-2">
-                <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                <p className="text-caption font-medium text-muted">
                   JWT Issuer (<code className="font-mono-tabular">iss</code>)
                 </p>
-                <p className="mt-0.5 break-all font-mono-tabular text-[11.5px] text-ink">
+                <p className="mt-0.5 break-all font-mono-tabular text-caption text-ink">
                   {snippetPartner.issuer}
                 </p>
               </div>
@@ -699,7 +695,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
               <div
                 role="tablist"
                 aria-label="Partner integration snippet mode"
-                className="inline-flex rounded-lg border border-line bg-paper p-0.5 text-xs"
+                className="inline-flex rounded-lg border border-line bg-paper p-0.5 text-small"
               >
                 <button
                   type="button"
@@ -738,7 +734,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
               </div>
             </div>
 
-            <pre className="overflow-x-auto rounded-xl border border-line bg-paper p-4 font-mono-tabular text-[11.5px] leading-relaxed text-ink">
+            <pre className="overflow-x-auto rounded-xl border border-line bg-paper p-4 font-mono-tabular text-caption leading-relaxed text-ink">
               {activeSnippetText}
             </pre>
           </div>
@@ -786,7 +782,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
       >
         <form id="partner-federation-form" onSubmit={handleSavePartner} className="space-y-4">
           {partnerError ? (
-            <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked">
+            <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked">
               {partnerError}
             </div>
           ) : null}
@@ -919,7 +915,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                   setPartnerPublicKeyPem(e.target.value);
                   markTestStale();
                 }}
-                className="ledger-input font-mono-tabular text-[11px]"
+                className="ledger-input font-mono-tabular text-caption"
               />
             </div>
           ) : (
@@ -941,8 +937,8 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                 className="ledger-input font-mono-tabular"
               />
               <p className="ledger-hint">
-                Key inside <code className="font-mono-tabular">PARTNER_HMAC_SECRETS_JSON</code> or
-                Control Plane environment variable. Raw secrets are never stored in the database.
+                Name of the secret reference configured on the server. Raw secrets are never stored
+                in the database.
               </p>
             </div>
           )}
@@ -953,8 +949,8 @@ return response.redirect(302, handoff.ssoLaunchUrl);
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-plot" strokeWidth={1.75} />
                 <div>
-                  <p className="text-xs font-semibold text-ink">Live Signature Verification</p>
-                  <p className="text-[11px] text-muted">
+                  <p className="text-small font-semibold text-ink">Live Signature Verification</p>
+                  <p className="text-caption text-muted">
                     Verify JWKS reachability, PEM parsing, or HMAC secret reference before saving.
                   </p>
                 </div>
@@ -965,7 +961,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                 data-testid="partner-test-connection-btn"
                 disabled={testingPartner || savingPartner}
                 onClick={() => void handleTestPartnerConnection()}
-                className="ledger-btn-secondary h-8 px-3 text-xs"
+                className="ledger-btn-secondary h-8 px-3 text-small"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${testingPartner ? 'animate-spin' : ''}`}
@@ -978,7 +974,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
             {partnerTestError ? (
               <div
                 data-testid="partner-test-error"
-                className="flex items-start gap-2 rounded-lg border border-status-blocked-border bg-status-blocked-bg/50 px-3 py-2.5 text-xs text-status-blocked"
+                className="flex items-start gap-2 rounded-lg border border-status-blocked-border bg-status-blocked-bg/50 px-3 py-2.5 text-small text-status-blocked"
               >
                 <XCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
                 <p className="leading-relaxed">{partnerTestError}</p>
@@ -988,7 +984,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
             {partnerTestResult ? (
               <div
                 data-testid="partner-test-result"
-                className={`rounded-lg border px-3 py-2.5 text-xs space-y-2 ${
+                className={`rounded-lg border px-3 py-2.5 text-small space-y-2 ${
                   partnerTestResult.ok
                     ? 'border-status-healthy-border bg-positive-soft/55'
                     : 'border-status-blocked-border bg-status-blocked-bg/50'
@@ -1015,7 +1011,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                       <StatusTag label="Fields edited — re-test" tone="alert" />
                     ) : null}
                   </div>
-                  <span className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-mid">
+                  <span className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-caption text-mid">
                     {Math.round(partnerTestResult.latencyMs)} ms
                   </span>
                 </div>
@@ -1028,19 +1024,19 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                   (partnerTestResult.keyIds && partnerTestResult.keyIds.length > 0)) ? (
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                     {typeof partnerTestResult.keyCount === 'number' ? (
-                      <span className="rounded border border-status-healthy-border bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink">
+                      <span className="rounded border border-status-healthy-border bg-card px-2 py-0.5 font-mono-tabular text-caption text-ink">
                         {partnerTestResult.keyCount} key
                         {partnerTestResult.keyCount === 1 ? '' : 's'}
                       </span>
                     ) : null}
                     {partnerTestResult.algorithmHint ? (
-                      <span className="rounded border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-mid">
+                      <span className="rounded border border-line bg-card px-2 py-0.5 font-mono-tabular text-caption text-mid">
                         alg: {partnerTestResult.algorithmHint}
                       </span>
                     ) : null}
                     {partnerTestResult.keyIds && partnerTestResult.keyIds.length > 0 ? (
                       <span
-                        className="max-w-full truncate rounded border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-mid"
+                        className="max-w-full truncate rounded border border-line bg-card px-2 py-0.5 font-mono-tabular text-caption text-mid"
                         title={partnerTestResult.keyIds.join(', ')}
                       >
                         kid: {partnerTestResult.keyIds.slice(0, 3).join(', ')}
@@ -1053,7 +1049,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                 ) : null}
 
                 {partnerTestResult.remediation ? (
-                  <div className="rounded-md border border-status-blocked-border/70 bg-card px-2.5 py-2 text-[11.5px] leading-relaxed text-mid">
+                  <div className="rounded-md border border-status-blocked-border/70 bg-card px-2.5 py-2 text-caption leading-relaxed text-mid">
                     {partnerTestResult.remediation}
                   </div>
                 ) : null}
@@ -1116,14 +1112,14 @@ return response.redirect(302, handoff.ssoLaunchUrl);
           {/* Optional Allowed Cohort Teams Multi-Select */}
           <div>
             <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-ink-secondary">
+              <span className="text-small font-medium text-ink-secondary">
                 Allowed Cohort Teams (Optional)
               </span>
               {partnerAllowedTeamIds.length > 0 ? (
                 <button
                   type="button"
                   onClick={() => setPartnerAllowedTeamIds([])}
-                  className="text-[11px] font-medium text-plot hover:underline"
+                  className="text-caption font-medium text-plot hover:underline"
                 >
                   Clear ({partnerAllowedTeamIds.length})
                 </button>
@@ -1134,14 +1130,14 @@ return response.redirect(302, handoff.ssoLaunchUrl);
               className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-border bg-paper p-2.5"
             >
               {allTeamsFlat.length === 0 ? (
-                <p className="text-[11px] text-ink-muted">No active teams available.</p>
+                <p className="text-caption text-ink-muted">No active teams available.</p>
               ) : (
                 allTeamsFlat.map((t) => {
                   const checked = partnerAllowedTeamIds.includes(t.teamId);
                   return (
                     <label
                       key={t.teamId}
-                      className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-surface-hover"
+                      className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-small hover:bg-surface-hover"
                     >
                       <span className="flex items-center gap-2">
                         <input
@@ -1163,7 +1159,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
                         />
                         <span className="font-medium text-ink">{t.name}</span>
                       </span>
-                      <span className="font-mono-tabular text-[10.5px] text-muted">
+                      <span className="font-mono-tabular text-caption text-muted">
                         {t.buName}
                       </span>
                     </label>
@@ -1227,7 +1223,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
           </div>
 
           <div className="flex flex-wrap items-center gap-5 pt-1">
-            <label className="flex items-center gap-2 text-xs font-medium text-ink">
+            <label className="flex items-center gap-2 text-small font-medium text-ink">
               <input
                 id="partner-enabled-checkbox"
                 type="checkbox"
@@ -1237,7 +1233,7 @@ return response.redirect(302, handoff.ssoLaunchUrl);
               />
               Portal Enabled
             </label>
-            <label className="flex items-center gap-2 text-xs font-medium text-ink">
+            <label className="flex items-center gap-2 text-small font-medium text-ink">
               <input
                 id="partner-autoprovision-checkbox"
                 type="checkbox"

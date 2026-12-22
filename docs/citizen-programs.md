@@ -8,12 +8,12 @@ This platform solves all three constraints:
 - **No static API keys on laptops:** Workstations mint 15-minute `agy_bt_<jwt>` tokens bound to a local P-256 device key in OS Keychain, Windows DPAPI, or VS Code `SecretStorage`.
 - **PDPA-safe deduplication:** National ID claims are hashed in memory with a keyed HMAC-SHA256 digest before storage, so raw 13-digit IDs never touch PostgreSQL, Redis, BigQuery, or logs.
 
-**My Workspace** (`/?mode=portal`) ships with an English (`en`) / Thai (`th-TH`) header switcher so participants can check usage, manage devices, and request top-ups in their preferred language.
+**My usage** (`/me`, with legacy `/?mode=portal` redirect) ships with an English (`en`) / Thai (`th-TH`) header switcher so participants can check usage, manage devices, and request extra budget in their preferred language.
 
 | Integration Path | Best When | Citizen Sign-In Experience |
 | :--- | :--- | :--- |
 | **Path A: Direct ThaID / National Digital ID OIDC** | Citizens visit the Control Plane portal directly to enroll or view quota. | Clicks **Sign in with ThaID** on the Control Plane login or device-approval screen. |
-| **Path B: Trusted Partner Portal Handoff** | Citizens already signed in on a ministry portal, university LMS, or ThaID-backed web app. | Zero second login — clicks **Open in Antigravity IDE** or **My Workspace** inside the partner portal. |
+| **Path B: Trusted Partner Portal Handoff** | Citizens already signed in on a ministry portal, university LMS, or ThaID-backed web app. | Zero second login — clicks **Open in Antigravity IDE** or **My usage** inside the partner portal. |
 
 ## Path A: Direct ThaID / National Digital ID OIDC Federation
 
@@ -152,7 +152,7 @@ When the citizen clicks either link and confirms the broker host, the IDE extens
 
 ### 4. Flow B2: Web Portal SSO Launch (`GET /api/v1/auth/partner/sso`)
 
-To open **My Workspace** (`/?mode=portal`) directly from your partner portal without a login screen, redirect the citizen's browser to:
+To open **My usage** (`/me`, also reachable via `/?mode=portal`) directly from your partner portal without a login screen, redirect the citizen's browser to:
 
 ```text
 https://<ADMIN_CONSOLE_HOST>/api/v1/auth/partner/sso?partnerId=thaid-citizen-portal&assertion=<SIGNED_PARTNER_JWT>
@@ -173,7 +173,7 @@ curl -fsS "${GATEWAY_URL}/agy-broker/setup/manifest"   # Inspect active channels
 
 ### Staged Rollout Settings (`PUT /api/v1/ops/settings`)
 
-Org Admins adjust channels live in **Gateway → Guardrails & Settings → Distribution & MDM** or via `PUT /api/v1/ops/settings` (syncs `allow_pipe_to_shell_installers` and `primary_distribution_channel` to Redis `agy:ops:settings` with zero restart):
+Org Admins adjust channels live in **Settings → Installers** or via `PUT /api/v1/ops/settings` (syncs `allow_pipe_to_shell_installers` and `primary_distribution_channel` to Redis `agy:ops:settings` with zero restart):
 
 | Rollout Stage | Recommended Settings | Goal |
 | :--- | :--- | :--- |

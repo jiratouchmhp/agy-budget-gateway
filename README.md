@@ -2,27 +2,29 @@
 
 Pay-As-You-Go Vertex AI avoids fixed Antigravity seat licenses, but teams still need hard spend limits, enterprise SSO, and prompt protection. This gateway sits in front of your models to enforce budgets, keep static API keys off laptops, and redact sensitive data inline.
 
-![FinOps Overview Dashboard](docs/images/hero-dashboard-light.png)
+![Home — Budget Status and Attention Queue](docs/images/hero-dashboard-light.png)
 
 ## What it does
 
+- **One Home screen and one Inbox:** Open **Home** to see whether spend is on budget, what changed, and where money can be saved, and clear budget requests, limit alerts, unusual spend, security findings, and sign-in conflicts from one **Inbox**.
 - **Hard budget guardrails:** Enforce org, unit, team, and user USD limits with 70%/85% alerts, 90% model downgrade, and a hard cap that stops requests at 100%.
 - **No static API keys on laptops:** Authenticate workstations using short-lived `agy-connect` tokens or corporate mTLS certificates instead of storing static keys on disk.
-- **Live personal usage in IDE and terminal:** Show every user their daily spend, pool balance, and downgrade status in the VS Code sidebar and `agy-connect` CLI.
-- **One gateway for all models:** Route Gemini 4, Model Garden partner and open-weight models, and custom-key external providers without redeploying the gateway.
-- **Enterprise and public-sector SSO:** Start with ready-to-use local accounts or connect Google Workspace, Microsoft Entra ID, Okta, Ping, ThaID, or partner portals with periodic directory sync, platform-managed or group-mapped roles, and automatic offboarding.
-- **Role-based access control and Segregation of Duties:** Five aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `developer`) enforce strict Business Unit and team boundaries, prevent self-cap edits and self-approvals, and display live access rules under **Access -> Roles & Permissions**.
+- **Live personal usage in IDE and terminal:** Show every user their daily spend, pool balance, and downgrade status in the VS Code sidebar, the `agy-connect` CLI, and **My usage** (`/me`).
+- **One gateway for all models:** Route Gemini 4, Model Garden partner and open-weight models, and custom-key external providers without redeploying the gateway, with live fallback chains on upstream errors.
+- **Enterprise and public-sector SSO:** Start with ready-to-use local accounts or connect Google Workspace, Microsoft Entra ID, Okta, Ping, ThaID, or partner portals with periodic directory sync, optional SCIM provisioning, platform-managed or group-mapped roles, and automatic offboarding.
+- **Role-based access control and Segregation of Duties:** Six aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `security_auditor`, `developer`) enforce strict Business Unit and team boundaries, prevent self-cap edits and self-approvals, and display live access rules under **Identity and access → Roles**.
 - **Inline PII protection and split analytics:** Redact sensitive prompts with Model Armor and separate metadata-only FinOps usage from encrypted SOC prompt audits in BigQuery.
 
 ## Product Tour
 
-Explore the admin console, self-service portal, and IDE usage tools below.
+Explore the admin console, unified decision Inbox, self-service portal, and IDE usage tools below.
 
 | | |
 | :---: | :---: |
-| ![IDE Usage Sidebar and CLI Terminal Monitor](docs/images/vsix-usage-sidebar.png)<br>**IDE Usage Sidebar & Terminal Monitor**<br>Developers check personal spend, remaining team budget, and downgrade status inside VS Code or the `agy-connect` terminal monitor. | ![Hierarchical Budgets and User Directory](docs/images/budgets-structure-people.png)<br>**Hierarchical Budgets & User Directory**<br>Admins set organization, unit, team, and individual caps while searching and paging smoothly across thousands of users. |
-| ![Model Catalog and Credential Vault](docs/images/models-preflight-vault.png)<br>**Model Catalog & Credential Vault**<br>Onboard Vertex AI or custom-key models through a five-step wizard with live readiness checks and Secret Manager storage. | ![Multi-IdP Setup and Group Rules](docs/images/access-multi-idp-audit.png)<br>**Multi-IdP Setup & Group Rules**<br>Connect corporate directories, ThaID, and partner portals, test live mappings before saving, and review every access change. |
-| ![My Workspace Self-Service Portal](docs/images/developer-portal-v110.png)<br>**My Workspace Self-Service Portal**<br>Users track personal quotas in English or Thai, request budget top-ups, and enroll or revert their IDE setup in one click. | ![FinOps Console Dark Theme](docs/images/hero-dashboard-dark.png)<br>**FinOps Console (Dark Theme)**<br>Switch between light, dark, and system themes across FinOps dashboards, chargeback exports, quick search, and activity feeds. |
+| ![Unified Decision Inbox](docs/images/inbox-decisions.png)<br>**Unified Inbox**<br>Approve or decline budget requests with live impact previews, acknowledge cap alerts, and resolve unusual spend or security findings from one queue. | ![Hierarchical Budgets Table](docs/images/budgets-structure-people.png)<br>**Hierarchical Budgets**<br>Search and collapse org, business unit, and team caps cleanly across dozens of teams and thousands of users. |
+| ![Model Catalog and Provider Keys](docs/images/models-preflight-vault.png)<br>**Models & Provider Keys**<br>Onboard Vertex AI or custom-key models through a five-step wizard with live readiness checks, fallback chains, and Secret Manager storage. | ![Split-Plane Audit Log](docs/images/access-multi-idp-audit.png)<br>**Security Findings & Audit Log**<br>Review Model Armor redactions and prompt-injection blocks separately from FinOps chargeback data, alongside alert and admin change history. |
+| ![My Usage Self-Service Portal](docs/images/developer-portal-v110.png)<br>**My Usage (`/me`)**<br>Engineers check personal quotas in English or Thai, see daily burn and cache savings, request extra budget, and connect or revert their IDE in one click. | ![IDE Usage Sidebar and CLI Terminal Monitor](docs/images/vsix-usage-sidebar.png)<br>**IDE Usage Sidebar & Terminal Monitor**<br>Developers track personal spend, remaining team budget, and downgrade status inside VS Code or the `agy-connect` terminal monitor. |
+| ![Home Console Dark Theme](docs/images/hero-dashboard-dark.png)<br>**Dark Theme**<br>Switch between light, dark, and system themes across Home, Inbox, FinOps reports, and administration screens. | |
 
 ## How it works
 
@@ -32,7 +34,7 @@ Every request follows the same path from the developer's IDE to your model provi
 flowchart LR
     IDE["Antigravity IDE / CLI\n(agy-connect or mTLS)"] --> GW["LiteLLM Gateway\n(Auth + Budget Check)"]
     GW --> CP["Control Plane\n(Admin UI, SSO, Token Broker)"]
-    BROWSER["Browser\n(Admin & My Workspace)"] --> CP
+    BROWSER["Browser\n(Admin & My usage)"] --> CP
     CP <--> STORE["Cloud SQL + Redis"]
     GW <--> STORE
     GW --> MA["Model Armor\n(Prompt & PII Scan)"]
@@ -59,12 +61,12 @@ cd antigravity-enterprise-budget-gateway
 make start-local
 ```
 
-- **Admin Console:** `http://localhost:5173`
+- **Admin Console:** `http://localhost:5173` (opens **Home** at `/home`)
 - **Admin Login:** `admin@local.dev` / `local-admin-password-change-me`
-- **My Workspace:** `http://localhost:5173/?mode=portal`
+- **My usage:** `http://localhost:5173/me` (legacy `/?mode=portal` also redirects here)
 - **API Health:** `http://localhost:8080/healthz`
 
-From the Admin Console, add local users with generated passwords under **Budgets -> People**, review the 5-role matrix under **Access -> Roles & Permissions**, or connect a corporate IdP anytime under **Access -> Identity & SSO**.
+From the Admin Console, add local users with generated passwords under **People**, review the 6-role matrix under **Identity and access → Roles**, or connect a corporate IdP anytime under **Identity and access → Sign-in**.
 
 ### Option 2: Try the 2-minute seeded local demo (no GCP required)
 
@@ -91,7 +93,7 @@ Choose either deployment path:
    make verify ENV=pilot
    ```
 
-2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` interactively and choose your IdP mode (or pass `--gcp-identity` / `--oidc`), or start with `--starter` and connect your corporate IdP later in the UI under **Access -> Identity & SSO**.
+2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` interactively and choose your IdP mode (or pass `--gcp-identity` / `--oidc`), or start with `--starter` and connect your corporate IdP later in the UI under **Identity and access → Sign-in**.
 
 `./setup.sh` creates gitignored settings under `environments/pilot/`, and `make deploy` applies Terraform in an isolated environment workspace. See [Getting Started](docs/getting-started.md) for non-interactive and GitOps deployments.
 
@@ -119,7 +121,7 @@ Pick the ingress, sizing, identity, and rollout profile that fits your organizat
 | **Ingress** | `multi_device` (public Cloud Run HTTPS with optional IAP) or `internal_vpc` (private Internal HTTPS ALB over VPN/Interconnect) | [Infrastructure & Security](docs/infrastructure.md) |
 | **Sizing** | `pilot` (zonal SQL, 1 GiB Redis, 30-day SOC retention) or `ha_prod` (regional HA SQL, 4 GiB HA Redis, 90-day SOC retention) | [Infrastructure & Security](docs/infrastructure.md) |
 | **Identity & Offboarding** | Start standalone (`--starter`) or connect Google Cloud Identity/IAP, Entra ID, Okta/Ping/OIDC, ThaID, and Partner Portals; choose Platform-Managed or IdP Group-Mapped roles with automatic periodic offboarding | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
-| **RBAC & Governance** | 5 aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `developer`) with Segregation of Duties and a live **Access -> Roles & Permissions** matrix | [Corporate Onboarding](docs/onboarding.md) |
+| **RBAC & Governance** | 6 aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `security_auditor`, `developer`) with Segregation of Duties and a live **Identity and access → Roles** matrix | [Corporate Onboarding](docs/onboarding.md) |
 | **Client Rollout** | VS Code extension (`agy-connect.vsix`), signed macOS/Windows/Linux installers, Jamf/Intune/Linux MDM, corporate mTLS, or hosted browser IDE | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
 | **Shell-Script Safety** | Hosted `curl \| bash` and `irm \| iex` endpoints return HTTP 403 by default to prevent phishing; admins can opt in for internal pilots | [Citizen Programs](docs/citizen-programs.md), [Day-2 Operations](docs/operations.md) |
 

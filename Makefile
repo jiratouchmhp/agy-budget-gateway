@@ -1,4 +1,4 @@
-.PHONY: help doctor init deploy verify verify-prod destroy setup dev start-local demo-local build typecheck test test-py test-vsix test-go test-all docker-up docker-down clean
+.PHONY: help doctor init deploy verify verify-prod destroy setup dev start-local demo-local build typecheck test check-web-text test-py test-vsix test-go test-all docker-up docker-down clean
 
 SHELL := /usr/bin/env bash
 ENV ?= pilot
@@ -121,7 +121,11 @@ build:
 
 test:
 	pnpm test
+	node scripts/check-web-text.mjs
 	pnpm test:py
+
+check-web-text:
+	node scripts/check-web-text.mjs
 
 test-py:
 	pnpm test:py

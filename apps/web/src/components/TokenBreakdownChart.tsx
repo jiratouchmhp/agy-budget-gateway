@@ -17,8 +17,6 @@ import {
   isLocalDisplayCurrencyActive,
 } from '../utils/format';
 
-// Recharts v2 class components extend an older @types/react PureComponent signature;
-// casting bridges React 19 JSX typing cleanly with zero runtime overhead.
 const XAxis = RechartsXAxis as unknown as React.ComponentType<Record<string, unknown>>;
 const YAxis = RechartsYAxis as unknown as React.ComponentType<Record<string, unknown>>;
 const Tooltip = RechartsTooltip as unknown as React.ComponentType<Record<string, unknown>>;
@@ -27,26 +25,26 @@ const Bar = RechartsBar as unknown as React.ComponentType<Record<string, unknown
 export type ChartMetricMode = 'cost' | 'tokens';
 
 /**
- * Preline Analytics 4-segment chart palette:
- * - Uncached Input: var(--plot) (#155dfc light / #2b7fff dark)
- * - Output:         var(--chart-cyan) (#00d3f3)
- * - Thinking:       var(--blue-3) (#50a2ff)
- * - Cached Input:   var(--previous) (#d1d5dc light / #525252 dark)
+ * Single-hue blue ramp for the 4 token components:
+ * - Input:        var(--blue-5)
+ * - Output:       var(--blue-4)
+ * - Thinking:     var(--blue-3)
+ * - Cached input: var(--blue-2)
  */
 export const TOKEN_SEGMENT_PALETTE = {
   uncachedInput: {
-    label: 'Uncached In',
-    fullLabel: 'Uncached Input',
-    stroke: 'var(--plot)',
-    dotClass: 'bg-plot',
-    barClass: 'bg-plot',
+    label: 'Input',
+    fullLabel: 'Input',
+    stroke: 'var(--blue-5)',
+    dotClass: 'bg-blue-5',
+    barClass: 'bg-blue-5',
   },
   output: {
     label: 'Output',
     fullLabel: 'Output',
-    stroke: 'var(--chart-cyan)',
-    dotClass: 'bg-chart-cyan',
-    barClass: 'bg-chart-cyan',
+    stroke: 'var(--blue-4)',
+    dotClass: 'bg-blue-4',
+    barClass: 'bg-blue-4',
   },
   thinking: {
     label: 'Thinking',
@@ -56,11 +54,11 @@ export const TOKEN_SEGMENT_PALETTE = {
     barClass: 'bg-blue-3',
   },
   cachedInput: {
-    label: 'Cached In',
-    fullLabel: 'Cached Input',
-    stroke: 'var(--previous)',
-    dotClass: 'bg-previous',
-    barClass: 'bg-previous',
+    label: 'Cached input',
+    fullLabel: 'Cached input',
+    stroke: 'var(--blue-2)',
+    dotClass: 'bg-blue-2',
+    barClass: 'bg-blue-2',
   },
 } as const;
 
@@ -100,21 +98,21 @@ function UsageTooltip({
   const cacheHitPct = totalInput > 0 ? (pt.cachedInputTokens / totalInput) * 100 : 0;
 
   return (
-    <div className="min-w-[252px] rounded-xl border border-line bg-card p-3 text-xs shadow-[var(--shadow-popover)]">
+    <div className="min-w-[252px] rounded-xl border border-line bg-card p-3 text-small shadow-[var(--shadow-popover)]">
       <div className="flex items-center justify-between gap-4 border-b border-line pb-1.5">
         <span className="font-semibold text-ink">
           {formatShortDate(String(label ?? pt.date))}
         </span>
-        <span className="font-mono-tabular text-[11px] text-muted">
-          {pt.requestCount.toLocaleString('en-US')} req{pt.requestCount === 1 ? '' : 's'}
+        <span className="font-mono-tabular text-caption text-muted">
+          {pt.requestCount.toLocaleString('en-US')} {pt.requestCount === 1 ? 'request' : 'requests'}
         </span>
       </div>
 
-      <div className="mt-2 space-y-1.5 font-mono-tabular text-[11.5px]">
+      <div className="mt-2 space-y-1.5 font-mono-tabular text-caption">
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-mid">
-            <span className="size-2.5 shrink-0 rounded-[3px] bg-plot" />
-            Uncached Input
+            <span className="size-2.5 shrink-0 rounded-[3px] bg-blue-5" />
+            Input
           </span>
           <span className="text-ink">
             {metricMode === 'cost'
@@ -125,7 +123,7 @@ function UsageTooltip({
 
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-mid">
-            <span className="size-2.5 shrink-0 rounded-[3px] bg-chart-cyan" />
+            <span className="size-2.5 shrink-0 rounded-[3px] bg-blue-4" />
             Output
           </span>
           <span className="text-ink">
@@ -149,10 +147,10 @@ function UsageTooltip({
 
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-mid">
-            <span className="size-2.5 shrink-0 rounded-[3px] bg-previous" />
-            Cached Input
+            <span className="size-2.5 shrink-0 rounded-[3px] bg-blue-2" />
+            Cached input
           </span>
-          <span className="text-teal">
+          <span className="text-positive">
             {metricMode === 'cost'
               ? `${fmtMoney(pt.cachedInputCostUsd, 4)} (${formatTokens(pt.cachedInputTokens)})`
               : `${formatTokens(pt.cachedInputTokens)} (${fmtMoney(pt.cachedInputCostUsd, 4)})`}
@@ -160,23 +158,23 @@ function UsageTooltip({
         </div>
 
         <div className="flex items-center justify-between gap-4 border-t border-line pt-1.5 font-semibold text-ink">
-          <span>Total Settled</span>
+          <span>Total</span>
           <span>
-            {fmtMoney(pt.totalUsd, 4)} · {formatTokens(pt.totalTokens)} tok
+            {fmtMoney(pt.totalUsd, 4)} · {formatTokens(pt.totalTokens)} tokens
           </span>
         </div>
 
         {pt.cacheSavingsUsd > 0 || pt.downgradeSavingsUsd > 0 ? (
-          <div className="space-y-0.5 border-t border-line pt-1 text-[11px] text-teal">
+          <div className="space-y-0.5 border-t border-line pt-1 text-caption text-positive">
             {pt.cacheSavingsUsd > 0 ? (
               <div className="flex items-center justify-between gap-4">
-                <span>Cache Savings ({cacheHitPct.toFixed(0)}% hit)</span>
+                <span>Cache savings ({cacheHitPct.toFixed(0)}% hit)</span>
                 <span>+{fmtMoney(pt.cacheSavingsUsd, 4)}</span>
               </div>
             ) : null}
             {pt.downgradeSavingsUsd > 0 ? (
               <div className="flex items-center justify-between gap-4">
-                <span>90% Downgrade Saved</span>
+                <span>Cheaper model savings</span>
                 <span>+{fmtMoney(pt.downgradeSavingsUsd, 4)}</span>
               </div>
             ) : null}
@@ -218,7 +216,7 @@ export function TokenBreakdownChart({
           <XAxis
             dataKey="date"
             tickFormatter={formatShortDate}
-            tick={{ fontSize: 11, fill: 'var(--muted)', fontFamily: 'JetBrains Mono' }}
+            tick={{ fontSize: 12, fill: 'var(--muted)' }}
             axisLine={{ stroke: 'var(--line)' }}
             tickLine={false}
           />
@@ -233,7 +231,7 @@ export function TokenBreakdownChart({
                   })
                 : formatTokens(v)
             }
-            tick={{ fontSize: 11, fill: 'var(--muted)', fontFamily: 'JetBrains Mono' }}
+            tick={{ fontSize: 12, fill: 'var(--muted)' }}
             axisLine={false}
             tickLine={false}
             width={58}
@@ -251,14 +249,14 @@ export function TokenBreakdownChart({
           <Bar
             dataKey={metricMode === 'cost' ? 'inputCostUsd' : 'uncachedInputTokens'}
             stackId="usage"
-            fill="var(--plot)"
-            name="Uncached Input"
+            fill="var(--blue-5)"
+            name="Input"
             isAnimationActive={false}
           />
           <Bar
             dataKey={metricMode === 'cost' ? 'outputCostUsd' : 'outputTokens'}
             stackId="usage"
-            fill="var(--chart-cyan)"
+            fill="var(--blue-4)"
             name="Output"
             isAnimationActive={false}
           />
@@ -272,9 +270,9 @@ export function TokenBreakdownChart({
           <Bar
             dataKey={metricMode === 'cost' ? 'cachedInputCostUsd' : 'cachedInputTokens'}
             stackId="usage"
-            fill="var(--previous)"
+            fill="var(--blue-2)"
             radius={[4, 4, 0, 0]}
-            name="Cached Input"
+            name="Cached input"
             isAnimationActive={false}
           />
         </BarChart>
@@ -295,8 +293,7 @@ export interface TokenMixSegmentBarProps {
 }
 
 /**
- * Compact 4-segment Preline Analytics token mix bar + 2x2 legend,
- * aligned to the exact same Preline Analytics palette as TokenBreakdownChart.
+ * Compact 4-segment single-hue blue token mix bar + 2x2 legend.
  */
 export function TokenMixSegmentBar({
   inputCostUsd,
@@ -377,7 +374,7 @@ export function TokenMixSegmentBar({
         )}
       </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
+      <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-small">
         {segments.map((seg) => (
           <div key={seg.key} className="flex min-w-0 items-center justify-between gap-2">
             <span className="flex min-w-0 items-center gap-1.5 text-mid">
@@ -391,10 +388,10 @@ export function TokenMixSegmentBar({
             </span>
             <span
               title={formatUsdSubtitle(seg.usd, 2) ?? undefined}
-              className="shrink-0 font-mono-tabular text-[11.5px] font-medium text-ink"
+              className="shrink-0 font-mono-tabular text-caption font-medium text-ink"
             >
               {fmtMoney(seg.usd, 2)}
-              <span className="ml-1 text-[10.5px] font-normal text-muted">
+              <span className="ml-1 text-caption font-normal text-muted">
                 {seg.share.toFixed(0)}%
               </span>
             </span>

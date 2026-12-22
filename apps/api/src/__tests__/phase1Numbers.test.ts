@@ -1233,7 +1233,7 @@ describe('Top-ups whose window has ended', () => {
           (r: { category: string }) => r.category === 'chronic_topups',
         );
       const before = await suggestion();
-      expect(before.title).toContain('needed 2 approved top-ups in 30 days');
+      expect(before.title).toContain('needed 2 approved extra budget requests in 30 days');
       expect(await o.repo.expireApprovedTopUps(new Date(NOW))).toBe(2);
       expect(await suggestion()).toEqual(before);
     } finally {

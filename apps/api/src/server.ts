@@ -69,7 +69,9 @@ import { registerBrokerRoutes } from './routes/broker.js';
 import { registerFinOpsRoutes } from './routes/finops.js';
 import { registerFinOpsAdvancedRoutes } from './routes/finopsAdvanced.js';
 import { registerHierarchyRoutes } from './routes/hierarchy.js';
+import { registerHomeRoutes } from './routes/home.js';
 import { registerIdentityRoutes } from './routes/identity.js';
+import { registerInboxRoutes } from './routes/inbox.js';
 import { registerLiveGatewayRoutes } from './routes/liveGateway.js';
 import { registerLogRoutes } from './routes/logs.js';
 import { registerModelAndOpsRoutes } from './routes/models.js';
@@ -609,10 +611,18 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'POST' && pathname === '/api/v1/users/import.csv') {
     return ['org_admin', 'bu_admin'];
   }
+  // Unified Console Inbox (role-scoped reads & idempotent closes for budget, spend, security)
+  if (pathname === '/api/v1/inbox' || pathname.startsWith('/api/v1/inbox/')) {
+    if (m === 'GET' || m === 'HEAD') {
+      return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor'];
+    }
+    return ['org_admin', 'bu_admin', 'team_manager', 'security_auditor'];
+  }
   // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces, Usage Export, Roles Matrix & Org Alerts require Ops/Manager/FinOps/Auditor roles
   if (
     (m === 'GET' || m === 'HEAD') &&
-    (pathname === '/api/v1/overview' ||
+    (pathname === '/api/v1/home' ||
+      pathname === '/api/v1/overview' ||
       pathname === '/api/v1/hierarchy' ||
       pathname === '/api/v1/users' ||
       pathname === '/api/v1/users/export.csv' ||
@@ -715,7 +725,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     /^\/api\/v1\/logs\/alerts\/[^/]+\/ack$/.test(pathname) ||
     pathname === '/api/v1/logs/alerts/ack-all'
   ) {
-    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
+    return ['org_admin', 'bu_admin', 'team_manager'];
   }
   return null;
 }
@@ -1754,8 +1764,23 @@ export async function buildApp(
     });
   };
 
+  const webIndexPath = path.join(config.webDistDir, 'index.html');
   app.get('/healthz', handleHealthCheck);
-  app.get('/health', handleHealthCheck);
+  app.get('/health', async (req, reply) => {
+    appendVaryHeader(reply, 'Accept');
+    const accept = String(req.headers.accept ?? '');
+    if (
+      accept.includes('text/html') &&
+      !accept.includes('application/json') &&
+      fs.existsSync(webIndexPath)
+    ) {
+      reply.header('Cache-Control', 'no-cache');
+      return reply
+        .type('text/html; charset=utf-8')
+        .send(await fs.promises.readFile(webIndexPath, 'utf8'));
+    }
+    return handleHealthCheck(req, reply);
+  });
   app.get('/api/v1/health', handleHealthCheck);
 
   // Register Control Plane REST API + SCIM 2.0 + Service Accounts + Alerts + Live Gateway Routes
@@ -1769,6 +1794,7 @@ export async function buildApp(
   registerSetupRoutes(app, services);
   registerOnboardingRoutes(app, services);
   registerOverviewRoutes(app, services);
+  registerHomeRoutes(app, services);
   registerAnalyticsRoutes(app, services);
   registerFinOpsRoutes(app, services);
   registerFinOpsAdvancedRoutes(app, services);
@@ -1780,6 +1806,7 @@ export async function buildApp(
   registerPortalRoutes(app, services);
   registerLogRoutes(app, services);
   registerAlertRoutes(app, services);
+  registerInboxRoutes(app, services);
   registerScimRoutes(app, services);
   registerServiceAccountRoutes(app, services);
   registerLiveGatewayRoutes(app, services);
@@ -1797,7 +1824,6 @@ export async function buildApp(
   }
 
   // Serve built React SPA (`apps/web/dist`) + client-side history fallback when available (LIVE-09)
-  const webIndexPath = path.join(config.webDistDir, 'index.html');
   if (fs.existsSync(webIndexPath)) {
     await app.register(fastifyStatic, {
       root: config.webDistDir,

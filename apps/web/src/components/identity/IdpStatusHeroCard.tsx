@@ -319,11 +319,11 @@ export function IdpStatusHeroCard({
               />
               <StatusTag label={overallBadge.label} tone={overallBadge.tone} />
             </span>
-            <h2 className="text-[15px] font-semibold tracking-tight text-ink">
+            <h2 className="text-lead font-semibold tracking-tight text-ink">
               {formattedHeadline}
             </h2>
           </div>
-          <p className="text-xs leading-relaxed text-mid">{formattedDetail}</p>
+          <p className="text-small leading-relaxed text-mid">{formattedDetail}</p>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -357,7 +357,7 @@ export function IdpStatusHeroCard({
               </button>
             </>
           ) : (
-            <StatusTag label="MANAGED BY ORG ADMINS" tone="neutral" mono />
+            <StatusTag label="Managed by org admins" tone="neutral" />
           )}
         </div>
       </div>
@@ -366,14 +366,14 @@ export function IdpStatusHeroCard({
       <div className="grid grid-cols-1 divide-y divide-line border-b border-line bg-paper/70 sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
         {/* KPI 1: Sign-In & Auth */}
         <div className="px-5 py-3.5">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+          <p className="text-caption font-medium text-muted">
             Sign-In &amp; Auth
           </p>
-          <p className="mt-1 text-[13.5px] font-semibold text-ink">
+          <p className="mt-1 text-small font-semibold text-ink">
             {formatAuthModeLabel(status.authMode)}
           </p>
           <p
-            className="mt-0.5 flex items-center gap-1 text-[11.5px] text-mid"
+            className="mt-0.5 flex items-center gap-1 text-caption text-mid"
             title={authStatusTooltip}
           >
             {status.adminSsoVerified ? (
@@ -396,14 +396,14 @@ export function IdpStatusHeroCard({
 
         {/* KPI 2: Directory Sync */}
         <div className="border-t border-line px-5 py-3.5 sm:border-t-0 sm:border-l lg:border-l-0">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+          <p className="text-caption font-medium text-muted">
             Directory Sync
           </p>
-          <p className="mt-1 text-[13.5px] font-semibold text-ink">
+          <p className="mt-1 text-small font-semibold text-ink">
             {formatDirectorySyncShortMode(status.directorySync.mode)}
           </p>
           <p
-            className="mt-0.5 font-mono-tabular text-[11.5px] text-muted"
+            className="mt-0.5 font-mono-tabular text-caption text-muted"
             title={formatDateTime(status.directorySync.lastSyncAt)}
           >
             Last sync {formatRelativeTime(status.directorySync.lastSyncAt)}
@@ -412,24 +412,24 @@ export function IdpStatusHeroCard({
 
         {/* KPI 3: Group Rules */}
         <div className="border-t border-line px-5 py-3.5 lg:border-t-0">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+          <p className="text-caption font-medium text-muted">
             Group Rules
           </p>
-          <p className="mt-1 font-mono-tabular text-[13.5px] font-semibold text-ink">
+          <p className="mt-1 font-mono-tabular text-small font-semibold text-ink">
             {pluralize(status.directorySync.mappedGroupsCount, 'mapped rule')}
           </p>
-          <p className="mt-0.5 text-[11.5px] text-mid">
+          <p className="mt-0.5 text-caption text-mid">
             {formatConflictPolicyLabel(status.multiIdpPolicies.multiIdpConflictPolicy)}
           </p>
         </div>
 
         {/* KPI 4: Managed Users */}
         <div className="border-t border-line px-5 py-3.5 sm:border-l lg:border-t-0 lg:border-l-0">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+          <p className="text-caption font-medium text-muted">
             Managed Users
           </p>
           <div className="mt-1 flex flex-wrap items-center gap-2">
-            <span className="font-mono-tabular text-[13.5px] font-semibold text-ink">
+            <span className="font-mono-tabular text-small font-semibold text-ink">
               {status.directorySync.activeUsersCount.toLocaleString('en-US')} active
             </span>
             {status.directorySync.identityConflictCount > 0 ? (
@@ -440,7 +440,7 @@ export function IdpStatusHeroCard({
               />
             ) : null}
           </div>
-          <p className="mt-0.5 font-mono-tabular text-[11.5px] text-muted">
+          <p className="mt-0.5 font-mono-tabular text-caption text-muted">
             {status.directorySync.multiSourceUsersCount} multi-IdP
             {status.directorySync.offboardedUsersCount > 0
               ? ` · ${status.directorySync.offboardedUsersCount} offboarded`
@@ -460,7 +460,7 @@ export function IdpStatusHeroCard({
               className="mt-0.5 h-4 w-4 shrink-0 text-status-alert"
               strokeWidth={1.75}
             />
-            <p className="text-xs leading-relaxed text-ink">
+            <p className="text-small leading-relaxed text-ink">
               {formattedRemediation || formattedDetail}
             </p>
           </div>
@@ -469,7 +469,7 @@ export function IdpStatusHeroCard({
               type="button"
               data-testid="btn-hero-fix-wizard"
               onClick={handleFixInWizard}
-              className="ledger-btn-secondary h-8 shrink-0 border-status-alert-border bg-card px-3 text-xs font-medium text-ink hover:border-plot hover:text-plot"
+              className="ledger-btn-secondary h-8 shrink-0 border-status-alert-border bg-card px-3 text-small font-medium text-ink hover:border-plot hover:text-plot"
             >
               Fix in Wizard
             </button>
@@ -539,26 +539,26 @@ export function IdpStatusHeroCard({
 
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate text-[13.5px] font-semibold text-ink">
+                      <span className="truncate text-small font-semibold text-ink">
                         {source.name}
                       </span>
                       {showProviderSubtitle ? (
-                        <span className="text-xs text-muted">{providerLabel}</span>
+                        <span className="text-small text-muted">{providerLabel}</span>
                       ) : null}
                       {source.isPrimary ? (
-                        <StatusTag label="PRIMARY" tone="cobalt" mono />
+                        <StatusTag label="Primary" tone="cobalt" />
                       ) : (
-                        <StatusTag label={`PRIORITY #${source.priority}`} tone="neutral" mono />
+                        <StatusTag label={`Priority #${source.priority}`} tone="neutral" mono />
                       )}
                       {!source.enabled ? (
-                        <StatusTag label="DISABLED" tone="neutral" mono />
+                        <StatusTag label="Disabled" tone="neutral" />
                       ) : null}
                       <StatusTag label={rowStatus.label} tone={rowStatus.tone} />
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-mid">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-small text-mid">
                       <span
-                        className="max-w-[300px] truncate font-mono-tabular text-[11.5px] text-ink"
+                        className="max-w-[300px] truncate font-mono-tabular text-caption text-ink"
                         title={endpointValue}
                       >
                         {endpointValue}
@@ -569,13 +569,13 @@ export function IdpStatusHeroCard({
                           {source.allowedDomains.slice(0, 3).map((dom) => (
                             <span
                               key={dom}
-                              className="rounded-md border border-line bg-well/70 px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-mid"
+                              className="rounded-md border border-line bg-well/70 px-1.5 py-0.5 font-mono-tabular text-caption text-mid"
                             >
                               @{dom}
                             </span>
                           ))}
                           {source.allowedDomains.length > 3 ? (
-                            <span className="font-mono-tabular text-[10.5px] text-muted">
+                            <span className="font-mono-tabular text-caption text-muted">
                               +{source.allowedDomains.length - 3}
                             </span>
                           ) : null}
@@ -588,7 +588,7 @@ export function IdpStatusHeroCard({
                           data-testid={`copy-target-${source.sourceId}`}
                           onClick={() => handleCopy(copyTarget.key, copyTarget.value)}
                           title={`Copy ${copyTarget.label}: ${copyTarget.value}`}
-                          className="inline-flex max-w-[290px] items-center gap-1 rounded-md border border-line bg-well/60 px-2 py-0.5 font-mono-tabular text-[10.5px] text-mid transition-colors hover:border-plot hover:bg-card hover:text-plot"
+                          className="inline-flex max-w-[290px] items-center gap-1 rounded-md border border-line bg-well/60 px-2 py-0.5 font-mono-tabular text-caption text-mid transition-colors hover:border-plot hover:bg-card hover:text-plot"
                         >
                           {copiedKey === copyTarget.key ? (
                             <Check className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
@@ -604,7 +604,7 @@ export function IdpStatusHeroCard({
                       ) : null}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono-tabular text-[11px] text-muted">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono-tabular text-caption text-muted">
                       <span title={formatDateTime(source.lastLiveTestAt)}>
                         Live test:{' '}
                         <span className={testInfo.className}>{testInfo.label}</span>
@@ -636,7 +636,7 @@ export function IdpStatusHeroCard({
                       data-testid={`btn-live-test-source-${source.sourceId}`}
                       disabled={Boolean(testingSourceId)}
                       onClick={() => onRunLiveTest(source)}
-                      className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                      className="ledger-btn-secondary h-8 px-2.5 text-small"
                     >
                       <Activity
                         className={`h-3.5 w-3.5 text-plot ${isTestingThis ? 'animate-pulse' : ''}`}
@@ -651,7 +651,7 @@ export function IdpStatusHeroCard({
                       onClick={() =>
                         onLaunchWizard({ type: 'edit', source, initialStep: 2 })
                       }
-                      className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                      className="ledger-btn-secondary h-8 px-2.5 text-small"
                     >
                       <Settings className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
                       Configure
@@ -663,7 +663,7 @@ export function IdpStatusHeroCard({
                         data-testid={`btn-sync-source-${source.sourceId}`}
                         disabled={Boolean(syncingSourceId)}
                         onClick={() => onRunSync(source.sourceId)}
-                        className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                        className="ledger-btn-secondary h-8 px-2.5 text-small"
                       >
                         <RefreshCw
                           className={`h-3.5 w-3.5 text-mid ${isSyncingThis ? 'animate-spin' : ''}`}
@@ -679,7 +679,7 @@ export function IdpStatusHeroCard({
                         data-testid={`btn-set-primary-source-${source.sourceId}`}
                         onClick={() => onSetPrimarySource(source)}
                         title="Promote this source to primary identity provider"
-                        className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                        className="ledger-btn-secondary h-8 px-2.5 text-small"
                       >
                         <Star className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
                         Set Primary
@@ -696,14 +696,14 @@ export function IdpStatusHeroCard({
                               setConfirmRemoveId(null);
                               onDeleteSource(source);
                             }}
-                            className="rounded-lg bg-red-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-500"
+                            className="ledger-btn-danger h-8 px-2.5 text-caption"
                           >
                             Remove
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmRemoveId(null)}
-                            className="rounded-lg border border-line bg-card px-2 py-1.5 text-[11px] text-mid hover:bg-well"
+                            className="rounded-lg border border-line bg-card px-2 py-1.5 text-caption text-mid hover:bg-well"
                           >
                             Cancel
                           </button>
@@ -735,7 +735,7 @@ export function IdpStatusHeroCard({
           className="border-t border-line bg-paper/70 px-5 py-4 space-y-2.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+            <div className="flex items-center gap-2 text-small font-semibold text-ink">
               <Activity className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
               <span>
                 Live Connection Diagnostics
@@ -747,7 +747,7 @@ export function IdpStatusHeroCard({
               data-testid="btn-close-inline-live-test"
               onClick={onCloseInlineTest}
               aria-label="Close live test diagnostics"
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted transition-colors hover:bg-well hover:text-ink"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-small text-muted transition-colors hover:bg-well hover:text-ink"
             >
               <X className="h-3.5 w-3.5" strokeWidth={1.75} />
               Dismiss
@@ -773,7 +773,7 @@ export function IdpStatusHeroCard({
       {/* 6. Compact Multi-IdP User Lifecycle Governance Footer Strip */}
       <div
         data-testid="idp-multi-governance-strip"
-        className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-paper/65 px-5 py-3 text-xs"
+        className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-paper/65 px-5 py-3 text-small"
       >
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
           <div className="flex items-center gap-1.5">
@@ -802,7 +802,7 @@ export function IdpStatusHeroCard({
             id="btn-edit-multi-idp-rules"
             data-testid="btn-edit-multi-idp-rules"
             onClick={onOpenPoliciesDrawer}
-            className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+            className="ledger-btn-secondary h-7 px-2.5 text-caption"
           >
             <SlidersHorizontal className="h-3 w-3 text-mid" strokeWidth={1.75} />
             Edit Multi-IdP Rules

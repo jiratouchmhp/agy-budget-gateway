@@ -498,7 +498,7 @@ export function AntigravitySurfaceBadge({
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-md border border-line bg-paper px-2 py-0.5 text-[11.5px] font-medium text-ink',
+        'inline-flex items-center gap-1.5 rounded-md border border-line bg-paper px-2 py-0.5 text-caption font-medium text-ink',
         className,
       )}
     >

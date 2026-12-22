@@ -171,20 +171,20 @@ function getProviderCompatibility(
       return {
         blocked: true,
         warning:
-          'Incompatible with AUTH_MODE=gcp_identity (Cloud Run IAP disables local password login).',
+          'Google sign-in protects this site, so local password accounts are turned off.',
       };
     }
     if (!isPrimarySelection) {
       return {
         blocked: false,
         warning:
-          'Secondary source under AUTH_MODE=gcp_identity supports directory sync & OIDC linking alongside Google IAP.',
+          'Secondary source alongside Google sign-in supports directory sync and account linking.',
       };
     }
     return {
       blocked: true,
       warning:
-        'Primary interactive SSO under AUTH_MODE=gcp_identity uses Google Cloud Identity; redeploy with AUTH_MODE=oidc_sso or add as Secondary IdP.',
+        'Google sign-in is the primary sign-in method for this deployment. Add this provider as a secondary source instead.',
     };
   }
   if (authMode === 'oidc_sso') {
@@ -192,7 +192,7 @@ function getProviderCompatibility(
       return {
         blocked: true,
         warning:
-          'Incompatible with AUTH_MODE=oidc_sso — redeploy with AUTH_MODE=local_pilot for standalone local passwords.',
+          'Company single sign-in is active for this deployment, so local password accounts are disabled.',
       };
     }
     return { blocked: false, warning: null };
@@ -201,7 +201,8 @@ function getProviderCompatibility(
     if (isStandaloneProvider(providerId)) return { blocked: false, warning: null };
     return {
       blocked: false,
-      warning: `AUTH_MODE=${authMode} is active; redeploy with AUTH_MODE=oidc_sso or gcp_identity to enforce interactive SSO login.`,
+      warning:
+        'Local accounts are currently active. You can connect and test this provider now, then switch to single sign-in when ready.',
     };
   }
   return { blocked: false, warning: null };
@@ -213,21 +214,21 @@ function formatPlannedActionTag(action: IdpSyncPlannedActionType): {
 } {
   switch (action) {
     case 'create':
-      return { label: 'CREATE', tone: 'healthy' };
+      return { label: 'Add', tone: 'healthy' };
     case 'reactivate':
-      return { label: 'REACTIVATE', tone: 'healthy' };
+      return { label: 'Reactivate', tone: 'healthy' };
     case 'update':
-      return { label: 'UPDATE', tone: 'cobalt' };
+      return { label: 'Update', tone: 'cobalt' };
     case 'offboard':
-      return { label: 'OFFBOARD', tone: 'blocked' };
+      return { label: 'Offboard', tone: 'blocked' };
     case 'skip_admin_suspended':
-      return { label: 'PRESERVED (ADMIN)', tone: 'alert' };
+      return { label: 'Kept suspended', tone: 'alert' };
     case 'link_identity':
-      return { label: 'LINK IDENTITY', tone: 'cobalt' };
+      return { label: 'Link sign-in', tone: 'cobalt' };
     case 'unlink_secondary_identity':
-      return { label: 'UNLINK SECONDARY', tone: 'alert' };
+      return { label: 'Unlink secondary', tone: 'alert' };
     case 'conflict_flagged':
-      return { label: 'CONFLICT FLAGGED', tone: 'alert' };
+      return { label: 'Needs review', tone: 'alert' };
   }
 }
 
@@ -1089,7 +1090,7 @@ export function IdpSetupWizard({
         <header className="flex items-start justify-between gap-4 border-b border-line px-6 py-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[16px] font-semibold text-ink">
+              <h2 className="text-lead font-semibold text-ink">
                 {mode === 'edit'
                   ? `Configure IdP — ${existingSource?.name ?? sourceName}`
                   : 'Connect Identity Provider'}
@@ -1102,7 +1103,7 @@ export function IdpSetupWizard({
                 />
               ) : null}
             </div>
-            <p className="mt-0.5 text-xs text-mid">
+            <p className="mt-0.5 text-small text-mid">
               Changes are staged locally and live-tested before anything is written to the database
               or gateway.
             </p>
@@ -1150,7 +1151,7 @@ export function IdpSetupWizard({
                     setStep(item.step);
                   }
                 }}
-                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-small transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                   isCurrent
                     ? 'border-plot bg-card font-semibold text-ink shadow-2xs ring-1 ring-plot/20'
                     : isComplete
@@ -1159,7 +1160,7 @@ export function IdpSetupWizard({
                 }`}
               >
                 <span
-                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono-tabular text-[10.5px] font-semibold ${
+                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono-tabular text-caption font-semibold ${
                     isCurrent
                       ? 'bg-plot text-white'
                       : isComplete
@@ -1181,7 +1182,7 @@ export function IdpSetupWizard({
             <div
               role="alert"
               data-testid="idp-wizard-step-error"
-              className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
+              className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-small text-status-blocked"
             >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
               <span className="leading-relaxed">{stepError}</span>
@@ -1194,8 +1195,8 @@ export function IdpSetupWizard({
           {step === 1 ? (
             <div data-testid="idp-wizard-panel-1" className="space-y-5">
               <div>
-                <h3 className="text-sm font-semibold text-ink">Choose Identity Provider</h3>
-                <p className="mt-0.5 text-xs text-mid">
+                <h3 className="text-body font-semibold text-ink">Choose Identity Provider</h3>
+                <p className="mt-0.5 text-small text-mid">
                   Select how users authenticate and how group memberships synchronize into teams and
                   budget pools.
                 </p>
@@ -1261,20 +1262,19 @@ export function IdpSetupWizard({
                     >
                       <div>
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-ink">
+                          <span className="inline-flex items-center gap-2 text-small font-semibold text-ink">
                             {opt.icon}
                             {opt.title}
                           </span>
                           <StatusTag
-                            label={compat.blocked ? 'INCOMPATIBLE' : opt.badge}
+                            label={compat.blocked ? 'Not available' : opt.badge}
                             tone={compat.blocked ? 'neutral' : selected ? 'cobalt' : 'neutral'}
-                            mono
                           />
                         </div>
-                        <p className="mt-2 text-xs leading-relaxed text-mid">{opt.desc}</p>
+                        <p className="mt-2 text-small leading-relaxed text-mid">{opt.desc}</p>
                       </div>
                       {compat.warning ? (
-                        <p className="mt-2.5 text-[11px] leading-snug text-status-alert">
+                        <p className="mt-2.5 text-caption leading-snug text-status-alert">
                           {compat.warning}
                         </p>
                       ) : null}
@@ -1372,10 +1372,10 @@ export function IdpSetupWizard({
               {/* Left Column: Selected Provider Fields ONLY */}
               <div className="space-y-4 lg:col-span-7">
                 <div>
-                  <h3 className="text-sm font-semibold text-ink">
+                  <h3 className="text-body font-semibold text-ink">
                     {formatIdpProviderLabel(provider)} Connection
                   </h3>
-                  <p className="mt-0.5 text-xs text-mid">
+                  <p className="mt-0.5 text-small text-mid">
                     Enter connection identifiers for <strong>{sourceName}</strong>. No secrets are
                     stored in the browser or PostgreSQL.
                   </p>
@@ -1492,12 +1492,12 @@ export function IdpSetupWizard({
                 ) : provider === 'generic_oidc' ? (
                   <div className="space-y-4 rounded-xl border border-line bg-paper p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-ink">OIDC Discovery &amp; Claims</span>
+                      <span className="text-small font-semibold text-ink">OIDC Discovery &amp; Claims</span>
                       <button
                         type="button"
                         data-testid="wizard-thaid-preset-toggle"
                         onClick={handleToggleThaidPreset}
-                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-caption font-medium transition-colors ${
                           showThaidFields
                             ? 'border-plot bg-blue-1/70 text-blue-5'
                             : 'border-accent-border bg-card text-blue-5 hover:bg-blue-1/50'
@@ -1610,7 +1610,7 @@ export function IdpSetupWizard({
                     ) : null}
                   </div>
                 ) : (
-                  <div className="space-y-3 rounded-xl border border-line bg-paper p-4 text-xs">
+                  <div className="space-y-3 rounded-xl border border-line bg-paper p-4 text-small">
                     <label className="flex items-center gap-2.5 font-semibold text-ink">
                       <input
                         id="wizard-local-self-reg"
@@ -1653,7 +1653,7 @@ export function IdpSetupWizard({
                         {parsedAllowedDomains.domains.map((dom) => (
                           <span
                             key={dom}
-                            className="rounded-md border border-blue-2 bg-blue-1/50 px-2 py-0.5 font-mono-tabular text-[11px] text-blue-5"
+                            className="rounded-md border border-blue-2 bg-blue-1/50 px-2 py-0.5 font-mono-tabular text-caption text-blue-5"
                           >
                             @{dom}
                           </span>
@@ -1661,7 +1661,7 @@ export function IdpSetupWizard({
                       </div>
                     ) : null}
                     {parsedAllowedDomains.invalid.length > 0 ? (
-                      <p className="text-[11px] font-medium text-status-blocked">
+                      <p className="text-caption font-medium text-status-blocked">
                         Invalid format: {parsedAllowedDomains.invalid.join(', ')}
                       </p>
                     ) : null}
@@ -1674,13 +1674,13 @@ export function IdpSetupWizard({
                 <div className="rounded-xl border border-line bg-paper p-4 space-y-3.5">
                   <div className="flex items-center gap-2">
                     <Info className="h-4 w-4 shrink-0 text-plot" strokeWidth={1.75} />
-                    <h4 className="text-xs font-semibold text-ink">
+                    <h4 className="text-small font-semibold text-ink">
                       Setup Guide — {formatIdpProviderLabel(provider)}
                     </h4>
                   </div>
 
                   {provider === 'gcp_cloud_identity' ? (
-                    <div className="space-y-3 text-xs leading-relaxed text-mid">
+                    <div className="space-y-3 text-small leading-relaxed text-mid">
                       <ol className="list-decimal space-y-2 pl-4">
                         <li>
                           Locate your <strong className="text-ink">Customer ID</strong> (
@@ -1700,7 +1700,7 @@ export function IdpSetupWizard({
 
                       <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+                          <span className="text-caption font-semibold text-muted">
                             Control Plane Service Account
                           </span>
                           {serviceAccountEmail ? (
@@ -1708,7 +1708,7 @@ export function IdpSetupWizard({
                               type="button"
                               data-testid="wizard-copy-sa-email"
                               onClick={() => handleCopy('sa', serviceAccountEmail)}
-                              className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-[10.5px] font-medium text-plot hover:border-plot"
+                              className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-caption font-medium text-plot hover:border-plot"
                             >
                               {copiedKey === 'sa' ? (
                                 <Check className="h-3 w-3 text-positive" strokeWidth={2} />
@@ -1719,7 +1719,7 @@ export function IdpSetupWizard({
                             </button>
                           ) : null}
                         </div>
-                        <code className="block break-all font-mono-tabular text-[11px] text-ink">
+                        <code className="block break-all font-mono-tabular text-caption text-ink">
                           {serviceAccountEmail ??
                             'Auto-detected via Cloud Run metadata server'}
                         </code>
@@ -1727,14 +1727,14 @@ export function IdpSetupWizard({
 
                       <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+                          <span className="text-caption font-semibold text-muted">
                             OIDC Redirect URI (Optional)
                           </span>
                           <button
                             type="button"
                             data-testid="wizard-copy-redirect-uri"
                             onClick={() => handleCopy('redirect', oidcRedirectUri)}
-                            className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-[10.5px] font-medium text-plot hover:border-plot"
+                            className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-caption font-medium text-plot hover:border-plot"
                           >
                             {copiedKey === 'redirect' ? (
                               <Check className="h-3 w-3 text-positive" strokeWidth={2} />
@@ -1744,13 +1744,13 @@ export function IdpSetupWizard({
                             {copiedKey === 'redirect' ? 'Copied' : 'Copy'}
                           </button>
                         </div>
-                        <code className="block break-all font-mono-tabular text-[11px] text-ink">
+                        <code className="block break-all font-mono-tabular text-caption text-ink">
                           {oidcRedirectUri}
                         </code>
                       </div>
                     </div>
                   ) : provider === 'entra_id' ? (
-                    <div className="space-y-3 text-xs leading-relaxed text-mid">
+                    <div className="space-y-3 text-small leading-relaxed text-mid">
                       <ol className="list-decimal space-y-2 pl-4">
                         <li>
                           Create a Microsoft Entra <strong className="text-ink">App Registration</strong>{' '}
@@ -1771,14 +1771,14 @@ export function IdpSetupWizard({
 
                       <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+                          <span className="text-caption font-semibold text-muted">
                             OIDC Redirect URI
                           </span>
                           <button
                             type="button"
                             data-testid="wizard-copy-redirect-uri"
                             onClick={() => handleCopy('redirect', oidcRedirectUri)}
-                            className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-[10.5px] font-medium text-plot hover:border-plot"
+                            className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-caption font-medium text-plot hover:border-plot"
                           >
                             {copiedKey === 'redirect' ? (
                               <Check className="h-3 w-3 text-positive" strokeWidth={2} />
@@ -1788,13 +1788,13 @@ export function IdpSetupWizard({
                             {copiedKey === 'redirect' ? 'Copied' : 'Copy'}
                           </button>
                         </div>
-                        <code className="block break-all font-mono-tabular text-[11px] text-ink">
+                        <code className="block break-all font-mono-tabular text-caption text-ink">
                           {oidcRedirectUri}
                         </code>
                       </div>
                     </div>
                   ) : provider === 'generic_oidc' ? (
-                    <div className="space-y-3 text-xs leading-relaxed text-mid">
+                    <div className="space-y-3 text-small leading-relaxed text-mid">
                       <ol className="list-decimal space-y-2 pl-4">
                         <li>
                           Register an OAuth 2.0 / OIDC Authorization Code + PKCE client in Okta,
@@ -1816,14 +1816,14 @@ export function IdpSetupWizard({
 
                       <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+                          <span className="text-caption font-semibold text-muted">
                             OIDC Redirect URI
                           </span>
                           <button
                             type="button"
                             data-testid="wizard-copy-redirect-uri"
                             onClick={() => handleCopy('redirect', oidcRedirectUri)}
-                            className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-[10.5px] font-medium text-plot hover:border-plot"
+                            className="inline-flex items-center gap-1 rounded border border-line bg-paper px-2 py-0.5 text-caption font-medium text-plot hover:border-plot"
                           >
                             {copiedKey === 'redirect' ? (
                               <Check className="h-3 w-3 text-positive" strokeWidth={2} />
@@ -1833,13 +1833,13 @@ export function IdpSetupWizard({
                             {copiedKey === 'redirect' ? 'Copied' : 'Copy'}
                           </button>
                         </div>
-                        <code className="block break-all font-mono-tabular text-[11px] text-ink">
+                        <code className="block break-all font-mono-tabular text-caption text-ink">
                           {oidcRedirectUri}
                         </code>
                       </div>
                     </div>
                   ) : (
-                    <div className="space-y-2.5 text-xs leading-relaxed text-mid">
+                    <div className="space-y-2.5 text-small leading-relaxed text-mid">
                       <p>
                         Standalone Local mode stores scrypt password hashes in PostgreSQL and signs
                         HTTP-only browser session cookies using{' '}
@@ -1863,10 +1863,10 @@ export function IdpSetupWizard({
             <div data-testid="idp-wizard-panel-3" className="space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h3 className="text-sm font-semibold text-ink">
+                  <h3 className="text-body font-semibold text-ink">
                     Live Pre-Flight Connection Test
                   </h3>
-                  <p className="mt-0.5 text-xs text-mid">
+                  <p className="mt-0.5 text-small text-mid">
                     Running live OIDC discovery, JWKS validation, directory permissions, and lockout
                     checks against your unsaved candidate configuration.
                   </p>
@@ -1888,7 +1888,7 @@ export function IdpSetupWizard({
                 <div
                   role="alert"
                   data-testid="wizard-live-test-error"
-                  className="flex items-start justify-between gap-3 rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 p-3.5 text-xs text-status-blocked"
+                  className="flex items-start justify-between gap-3 rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 p-3.5 text-small text-status-blocked"
                 >
                   <div className="flex items-start gap-2">
                     <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
@@ -1900,7 +1900,7 @@ export function IdpSetupWizard({
                   <button
                     type="button"
                     onClick={() => void runLiveTest()}
-                    className="ledger-btn-secondary h-7 shrink-0 px-2.5 text-[11px]"
+                    className="ledger-btn-secondary h-7 shrink-0 px-2.5 text-caption"
                   >
                     Retry
                   </button>
@@ -1926,7 +1926,7 @@ export function IdpSetupWizard({
               testResult.canApply ? (
                 <label
                   data-testid="wizard-warning-ack-label"
-                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/45 p-3.5 text-xs text-ink"
+                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/45 p-3.5 text-small text-ink"
                 >
                   <input
                     id="wizard-ack-warning"
@@ -1949,7 +1949,7 @@ export function IdpSetupWizard({
               (testResult.overallStatus === 'failed' || !testResult.canApply) ? (
                 <div
                   data-testid="wizard-critical-failure-note"
-                  className="flex items-center gap-2 rounded-lg border border-status-blocked-border bg-status-blocked-bg/55 px-3.5 py-2.5 text-xs text-status-blocked"
+                  className="flex items-center gap-2 rounded-lg border border-status-blocked-border bg-status-blocked-bg/55 px-3.5 py-2.5 text-small text-status-blocked"
                 >
                   <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
                   <span>
@@ -1967,7 +1967,7 @@ export function IdpSetupWizard({
           {step === 4 ? (
             <div data-testid="idp-wizard-panel-4" className="space-y-5">
               {!liveTestPassedGate ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-alert-border bg-status-alert-bg/50 px-4 py-3 text-xs text-ink">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-alert-border bg-status-alert-bg/50 px-4 py-3 text-small text-ink">
                   <span className="flex items-center gap-2">
                     <AlertTriangle className="h-4 w-4 shrink-0 text-status-alert" strokeWidth={1.75} />
                     A fresh Step 3 live connection test is required before applying changes.
@@ -1975,7 +1975,7 @@ export function IdpSetupWizard({
                   <button
                     type="button"
                     onClick={() => setStep(3)}
-                    className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                    className="ledger-btn-secondary h-7 px-2.5 text-caption"
                   >
                     Run Live Test (Step 3)
                   </button>
@@ -1987,10 +1987,10 @@ export function IdpSetupWizard({
                 <div className="space-y-3 rounded-xl border border-line bg-paper p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 className="text-xs font-semibold text-ink">
+                      <h3 className="text-small font-semibold text-ink">
                         IdP Group → Team &amp; Role Mappings (Staged Locally)
                       </h3>
-                      <p className="text-[11.5px] text-mid">
+                      <p className="text-caption text-mid">
                         Click a discovered live group to add a rule, or enter any group ID / email.
                       </p>
                     </div>
@@ -1998,7 +1998,7 @@ export function IdpSetupWizard({
                       type="button"
                       data-testid="wizard-add-mapping-row"
                       onClick={() => addStagedMapping()}
-                      className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                      className="ledger-btn-secondary h-8 px-2.5 text-small"
                     >
                       <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                       Add Mapping Rule
@@ -2011,7 +2011,7 @@ export function IdpSetupWizard({
                       data-testid="wizard-discovered-group-chips"
                       className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-card p-3"
                     >
-                      <span className="mr-1 text-[11px] font-medium text-muted">
+                      <span className="mr-1 text-caption font-medium text-muted">
                         Live groups ({discoveredGroups.length}):
                       </span>
                       {discoveredGroups.slice(0, 16).map((group) => {
@@ -2025,7 +2025,7 @@ export function IdpSetupWizard({
                             disabled={alreadyStaged}
                             onClick={() => addStagedMapping(group)}
                             title={group.groupId}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-caption transition-colors ${
                               alreadyStaged
                                 ? 'border-status-healthy-border bg-positive-soft/60 text-positive cursor-default'
                                 : 'border-line bg-paper text-ink hover:border-plot hover:text-plot'
@@ -2040,7 +2040,7 @@ export function IdpSetupWizard({
                               {group.displayName}
                             </span>
                             {typeof group.memberCount === 'number' ? (
-                              <span className="font-mono-tabular text-[10px] text-muted">
+                              <span className="font-mono-tabular text-caption text-muted">
                                 ({group.memberCount})
                               </span>
                             ) : null}
@@ -2048,7 +2048,7 @@ export function IdpSetupWizard({
                         );
                       })}
                       {discoveredGroups.length > 16 ? (
-                        <span className="font-mono-tabular text-[11px] text-muted">
+                        <span className="font-mono-tabular text-caption text-muted">
                           +{discoveredGroups.length - 16} more
                         </span>
                       ) : null}
@@ -2057,7 +2057,7 @@ export function IdpSetupWizard({
 
                   {/* Staged Mapping Rows */}
                   {stagedMappings.length === 0 ? (
-                    <p className="rounded-lg border border-dashed border-line bg-card px-4 py-5 text-center text-xs text-muted">
+                    <p className="rounded-lg border border-dashed border-line bg-card px-4 py-5 text-center text-small text-muted">
                       No group mappings staged yet. Add a rule above, or choose JIT Default Team
                       below.
                     </p>
@@ -2086,7 +2086,7 @@ export function IdpSetupWizard({
                               onChange={(e) =>
                                 updateStagedMapping(row.localId, { idpGroupId: e.target.value })
                               }
-                              className="ledger-input font-mono-tabular text-xs"
+                              className="ledger-input font-mono-tabular text-small"
                             />
                           </div>
                           <div className="sm:col-span-3">
@@ -2105,7 +2105,7 @@ export function IdpSetupWizard({
                               onChange={(e) =>
                                 updateStagedMapping(row.localId, { idpGroupName: e.target.value })
                               }
-                              className="ledger-input text-xs"
+                              className="ledger-input text-small"
                             />
                           </div>
                           <div className="sm:col-span-3">
@@ -2122,7 +2122,7 @@ export function IdpSetupWizard({
                               onChange={(e) =>
                                 updateStagedMapping(row.localId, { teamId: e.target.value })
                               }
-                              className="ledger-input text-xs"
+                              className="ledger-input text-small"
                             >
                               {allTeamsFlat.map((t) => (
                                 <option key={t.teamId} value={t.teamId}>
@@ -2147,13 +2147,13 @@ export function IdpSetupWizard({
                                   assignedRole: e.target.value as UserRole,
                                 })
                               }
-                              className="ledger-input text-xs"
+                              className="ledger-input text-small"
                             >
                               <option value="developer">Developer</option>
-                              <option value="team_manager">Team Manager</option>
-                              <option value="bu_admin">BU Admin</option>
-                              <option value="finops_viewer">FinOps Viewer</option>
-                              <option value="org_admin">Org Admin</option>
+                              <option value="team_manager">Team manager</option>
+                              <option value="bu_admin">Unit admin</option>
+                              <option value="finops_viewer">FinOps viewer</option>
+                              <option value="org_admin">Organization admin</option>
                             </select>
                           </div>
                           <div className="flex items-center justify-end gap-1 sm:col-span-1">
@@ -2175,7 +2175,7 @@ export function IdpSetupWizard({
 
               {/* Access Policy (4-field section + guarded bootstrap retirement) */}
               <div className="rounded-xl border border-line bg-paper p-4 space-y-4">
-                <h3 className="text-xs font-semibold text-ink">Access Policy &amp; Sync Cadence</h3>
+                <h3 className="text-small font-semibold text-ink">Access Policy &amp; Sync Cadence</h3>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div>
                     <label htmlFor="wizard-unmapped-policy" className="ledger-label">
@@ -2232,7 +2232,7 @@ export function IdpSetupWizard({
                   </div>
 
                   <div className="flex flex-col justify-center gap-2 pt-1 sm:pt-4">
-                    <label className="flex items-center gap-2 text-xs font-medium text-ink">
+                    <label className="flex items-center gap-2 text-small font-medium text-ink">
                       <input
                         id="wizard-auto-offboard"
                         data-testid="wizard-auto-offboard"
@@ -2246,7 +2246,7 @@ export function IdpSetupWizard({
 
                     {!isStandalone && isPrimary ? (
                       <div>
-                        <label className="flex items-center gap-2 text-xs font-medium text-ink">
+                        <label className="flex items-center gap-2 text-small font-medium text-ink">
                           <input
                             id="wizard-retire-bootstrap"
                             data-testid="wizard-retire-bootstrap"
@@ -2259,7 +2259,7 @@ export function IdpSetupWizard({
                           Retire Bootstrap Admin Password
                         </label>
                         {!status?.adminSsoVerified && !retireBootstrapAdmin ? (
-                          <p className="mt-0.5 pl-6 text-[11px] text-muted">
+                          <p className="mt-0.5 pl-6 text-caption text-muted">
                             Sign in once as an Org Admin via SSO first to unlock retirement safely.
                           </p>
                         ) : null}
@@ -2274,10 +2274,10 @@ export function IdpSetupWizard({
                 <div className="rounded-xl border border-line bg-paper p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 className="text-xs font-semibold text-ink">
+                      <h3 className="text-small font-semibold text-ink">
                         Pre-Apply Sync Diff Preview (Dry Run)
                       </h3>
-                      <p className="text-[11.5px] text-mid">
+                      <p className="text-caption text-mid">
                         Simulate how your staged configuration and mappings affect users before
                         committing any writes.
                       </p>
@@ -2287,7 +2287,7 @@ export function IdpSetupWizard({
                       data-testid="wizard-preview-sync-diff-btn"
                       disabled={previewingSync}
                       onClick={() => void handlePreviewCandidateSync()}
-                      className="ledger-btn-secondary h-8 px-3 text-xs"
+                      className="ledger-btn-secondary h-8 px-3 text-small"
                     >
                       <RefreshCw
                         className={`h-3.5 w-3.5 ${previewingSync ? 'animate-spin' : ''}`}
@@ -2298,7 +2298,7 @@ export function IdpSetupWizard({
                   </div>
 
                   {syncPreviewError ? (
-                    <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 px-3 py-2 text-xs text-status-blocked">
+                    <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 px-3 py-2 text-small text-status-blocked">
                       {syncPreviewError}
                     </div>
                   ) : null}
@@ -2307,49 +2307,49 @@ export function IdpSetupWizard({
                     <div data-testid="wizard-sync-preview-result" className="space-y-3">
                       <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                         <div className="rounded-lg border border-line bg-card p-2.5">
-                          <span className="block text-[10px] font-semibold uppercase text-muted">
+                          <span className="block text-caption font-semibold text-muted">
                             Creates
                           </span>
-                          <p className="mt-0.5 font-mono-tabular text-base font-semibold text-positive">
+                          <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-positive">
                             {syncPreview.plannedCreates ?? 0}
                           </p>
                         </div>
                         <div className="rounded-lg border border-line bg-card p-2.5">
-                          <span className="block text-[10px] font-semibold uppercase text-muted">
+                          <span className="block text-caption font-semibold text-muted">
                             Updates
                           </span>
-                          <p className="mt-0.5 font-mono-tabular text-base font-semibold text-plot">
+                          <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-plot">
                             {syncPreview.plannedUpdates ?? 0}
                           </p>
                         </div>
                         <div className="rounded-lg border border-line bg-card p-2.5">
-                          <span className="block text-[10px] font-semibold uppercase text-muted">
+                          <span className="block text-caption font-semibold text-muted">
                             Offboards
                           </span>
-                          <p className="mt-0.5 font-mono-tabular text-base font-semibold text-status-blocked">
+                          <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-status-blocked">
                             {syncPreview.plannedOffboards ?? 0}
                           </p>
                         </div>
                         <div className="rounded-lg border border-line bg-card p-2.5">
-                          <span className="block text-[10px] font-semibold uppercase text-muted">
+                          <span className="block text-caption font-semibold text-muted">
                             Secondary Unlinks
                           </span>
-                          <p className="mt-0.5 font-mono-tabular text-base font-semibold text-status-alert">
+                          <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-status-alert">
                             {syncPreview.secondaryIdentitiesUnlinked ?? 0}
                           </p>
                         </div>
                         <div className="rounded-lg border border-line bg-card p-2.5">
-                          <span className="block text-[10px] font-semibold uppercase text-muted">
+                          <span className="block text-caption font-semibold text-muted">
                             Conflicts
                           </span>
-                          <p className="mt-0.5 font-mono-tabular text-base font-semibold text-status-alert">
+                          <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-status-alert">
                             {syncPreview.conflictsFlagged ?? 0}
                           </p>
                         </div>
                       </div>
 
                       {syncPreview.warning ? (
-                        <p className="rounded-lg border border-status-alert-border bg-status-alert-bg/45 px-3 py-2 text-xs text-ink">
+                        <p className="rounded-lg border border-status-alert-border bg-status-alert-bg/45 px-3 py-2 text-small text-ink">
                           {syncPreview.warning}
                         </p>
                       ) : null}
@@ -2357,7 +2357,7 @@ export function IdpSetupWizard({
                       {syncPreview.plannedActions && syncPreview.plannedActions.length > 0 ? (
                         <div className="overflow-hidden rounded-lg border border-line bg-card">
                           <div className="overflow-x-auto">
-                            <table className="w-full min-w-[480px] border-collapse text-left text-xs">
+                            <table className="w-full min-w-[480px] border-collapse text-left text-small">
                               <thead>
                                 <tr>
                                   <th className="ledger-th">User</th>
@@ -2374,7 +2374,7 @@ export function IdpSetupWizard({
                                     : '—';
                                   return (
                                     <tr key={`${act.email}-${act.action}-${idx}`}>
-                                      <td className="px-3 py-2 font-mono-tabular text-[11px] text-ink">
+                                      <td className="px-3 py-2 font-mono-tabular text-caption text-ink">
                                         {act.email}
                                       </td>
                                       <td className="px-3 py-2 whitespace-nowrap">
@@ -2384,7 +2384,7 @@ export function IdpSetupWizard({
                                         {targetTeam}
                                         {act.toRole ? ` · ${formatRoleLabel(act.toRole)}` : ''}
                                       </td>
-                                      <td className="px-3 py-2 font-mono-tabular text-[10.5px] text-muted">
+                                      <td className="px-3 py-2 font-mono-tabular text-caption text-muted">
                                         {act.reason}
                                       </td>
                                     </tr>
@@ -2394,13 +2394,13 @@ export function IdpSetupWizard({
                             </table>
                           </div>
                           {syncPreview.plannedActions.length > 8 ? (
-                            <p className="border-t border-line bg-paper px-3 py-1.5 font-mono-tabular text-[11px] text-muted">
+                            <p className="border-t border-line bg-paper px-3 py-1.5 font-mono-tabular text-caption text-muted">
                               +{syncPreview.plannedActions.length - 8} more planned actions
                             </p>
                           ) : null}
                         </div>
                       ) : (
-                        <p className="text-xs text-muted">
+                        <p className="text-small text-muted">
                           Mode: {formatSyncModeLabel(syncPreview.syncMode)} · Zero user changes
                           planned.
                         </p>
@@ -2418,8 +2418,8 @@ export function IdpSetupWizard({
           {step === 5 ? (
             <div data-testid="idp-wizard-panel-5" className="space-y-4">
               <div>
-                <h3 className="text-sm font-semibold text-ink">Review &amp; Safe Apply</h3>
-                <p className="mt-0.5 text-xs text-mid">
+                <h3 className="text-body font-semibold text-ink">Review &amp; Safe Apply</h3>
+                <p className="mt-0.5 text-small text-mid">
                   Confirm your verified identity source settings before saving to the Control Plane.
                 </p>
               </div>
@@ -2428,7 +2428,7 @@ export function IdpSetupWizard({
                 <div
                   role="alert"
                   data-testid="wizard-apply-error"
-                  className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
+                  className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-small text-status-blocked"
                 >
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
                   <span>{applyError}</span>
@@ -2439,7 +2439,7 @@ export function IdpSetupWizard({
               {testResult && !isTestStale ? (
                 <div
                   data-testid="wizard-review-verification-stamp"
-                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs ${
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-small ${
                     testResult.overallStatus === 'passed'
                       ? 'border-status-healthy-border bg-positive-soft/45'
                       : 'border-status-alert-border bg-status-alert-bg/45'
@@ -2460,7 +2460,7 @@ export function IdpSetupWizard({
                         : 'Live Pre-Flight Passed with Acknowledged Warnings'}
                     </span>
                   </div>
-                  <span className="font-mono-tabular text-[11px] text-mid">
+                  <span className="font-mono-tabular text-caption text-mid">
                     {passedChecksCount}/{checksCount} checks passed · {discoveredGroups.length} live
                     group{discoveredGroups.length === 1 ? '' : 's'}
                   </span>
@@ -2468,17 +2468,17 @@ export function IdpSetupWizard({
               ) : null}
 
               {/* Review Summary Card */}
-              <div className="rounded-xl border border-line bg-paper p-5 space-y-4 text-xs">
+              <div className="rounded-xl border border-line bg-paper p-5 space-y-4 text-small">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Identity Source
                     </p>
                     <p className="mt-1 font-semibold text-ink">{sourceName}</p>
                     <p className="text-mid">{formatIdpProviderLabel(provider)}</p>
                   </div>
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Role &amp; Precedence
                     </p>
                     <p className="mt-1 font-semibold text-ink">
@@ -2487,7 +2487,7 @@ export function IdpSetupWizard({
                     <p className="font-mono-tabular text-mid">Priority #{priority}</p>
                   </div>
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Connection Target
                     </p>
                     <p className="mt-1 break-all font-mono-tabular text-ink">
@@ -2500,7 +2500,7 @@ export function IdpSetupWizard({
                             : 'Local PostgreSQL'}
                     </p>
                     {parsedAllowedDomains.domains.length > 0 ? (
-                      <p className="mt-0.5 font-mono-tabular text-[11px] text-mid">
+                      <p className="mt-0.5 font-mono-tabular text-caption text-mid">
                         Domains: {parsedAllowedDomains.domains.map((d) => `@${d}`).join(', ')}
                       </p>
                     ) : null}
@@ -2509,7 +2509,7 @@ export function IdpSetupWizard({
 
                 <div className="grid grid-cols-1 gap-4 border-t border-line pt-4 sm:grid-cols-3">
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Access Policy
                     </p>
                     <p className="mt-1 text-ink">
@@ -2525,7 +2525,7 @@ export function IdpSetupWizard({
                     </p>
                   </div>
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Sync &amp; Offboarding
                     </p>
                     <p className="mt-1 font-mono-tabular text-ink">
@@ -2536,7 +2536,7 @@ export function IdpSetupWizard({
                     </p>
                   </div>
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Staged Group Mappings
                     </p>
                     {isStandalone ? (
@@ -2558,7 +2558,7 @@ export function IdpSetupWizard({
 
               {/* Optional Initial Sync Trigger */}
               {!isStandalone ? (
-                <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-line bg-card px-4 py-3 text-xs font-medium text-ink">
+                <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-line bg-card px-4 py-3 text-small font-medium text-ink">
                   <input
                     id="wizard-run-initial-sync"
                     data-testid="wizard-run-initial-sync"

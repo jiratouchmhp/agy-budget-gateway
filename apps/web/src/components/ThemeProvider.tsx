@@ -188,10 +188,10 @@ export function ThemeSegmentedToggle({
   const buttonPadding =
     size === 'md'
       ? showLabels
-        ? 'px-2.5 py-1.5 text-xs'
+        ? 'px-2.5 py-1.5 text-small'
         : 'h-8 w-8'
       : showLabels
-        ? 'px-2 py-1 text-[11.5px]'
+        ? 'px-2 py-1 text-caption'
         : 'h-7 w-7';
 
   return (

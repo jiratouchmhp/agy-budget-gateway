@@ -10,8 +10,8 @@ Use this guide after deploying to GCP to configure your identity provider, budge
 
 You do not need an external identity provider to start operating the platform. Choose either path below and switch anytime without redeploying:
 
-- **Path 1: Start with Ready Admin (Standalone Local, Zero Mock Data):** Deploy with `./setup.sh --starter` (or run `make start-local` locally). Admins land directly in the Admin Console with zero forced wizard lockout and zero synthetic spend. Add local users under **Budgets -> People -> Provision User** with an initial password (min 10 characters, with built-in secure generator and copy button), or reset a local user's password anytime in **Edit User**. A dismissible Quick Start strip stays at the top until you finish setup or connect an IdP.
-- **Path 2: Connect Corporate IdP (Google Cloud Identity / Entra ID / Okta / OIDC):** Configure during `./setup.sh` or add later from **Access -> Identity & SSO** (or **Setup Wizard** in the sidebar). All OIDC providers (Entra ID, Okta, Ping, Keycloak) use Auth Code with PKCE (`S256`) and this exact Web Redirect URI: `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
+- **Path 1: Start with Ready Admin (Standalone Local, Zero Mock Data):** Deploy with `./setup.sh --starter` (or run `make start-local` locally). Admins land directly on **Home** with zero forced wizard lockout and zero synthetic spend. Add local users under **People → Add person** with an initial password (min 10 characters, with built-in secure generator and copy button), or reset a local user's password anytime in **Edit**. A guided setup checklist stays on **Home** until you finish setup or connect an IdP.
+- **Path 2: Connect Corporate IdP (Google Cloud Identity / Entra ID / Okta / OIDC):** Configure during `./setup.sh` or add later from **Identity and access → Sign-in** (or **Setup guide** under **Settings → General**). All OIDC providers (Entra ID, Okta, Ping, Keycloak) use Auth Code with PKCE (`S256`) and this exact Web Redirect URI: `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
 
 #### Google Cloud Identity (`gcp_cloud_identity`)
 
@@ -54,9 +54,9 @@ No external IdP setup is required. `infra/scripts/bootstrap_gcp.sh` seeds the se
 
 #### Role Management Modes & Automatic Periodic Offboarding
 
-When a corporate IdP is connected, choose how roles are governed under **Access -> Identity & SSO**:
+When a corporate IdP is connected, choose how roles are governed under **Identity and access → Sign-in**:
 
-- **Platform-Managed Roles (`platform_managed`, IdP Syncs Users & Offboarding Only):** Your corporate IdP handles SSO sign-in, periodic directory sync, and employee departures, while admins assign and change RBAC roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `developer`) inside the Admin Console (**Budgets -> People**). Scheduled IdP syncs preserve platform-assigned roles and never overwrite them.
+- **Platform-Managed Roles (`platform_managed`, IdP Syncs Users & Offboarding Only):** Your corporate IdP handles SSO sign-in, periodic directory sync, and employee departures, while admins assign and change RBAC roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `security_auditor`, `developer`) inside the Admin Console (**People**). Scheduled IdP syncs preserve platform-assigned roles and never overwrite them.
 - **IdP Group-Mapped Roles (`idp_group_mapped`):** Corporate IdP groups map directly to teams and RBAC roles using priority rules (lowest integer priority wins when a user belongs to multiple groups).
 - **Automatic Periodic Directory Sync & Automatic Offboarding:** The scheduled sync job runs periodically (default every 15 minutes, configurable) when `autoOffboardEnabled` is on. If an employee leaves the company or is disabled/removed in the corporate IdP, the platform automatically marks the user `offboarded`, revokes all active virtual keys and enrolled DPoP devices, clears Redis budget and auth caches immediately, and writes a `user.idp_offboarded` admin audit event.
 
@@ -75,7 +75,7 @@ gcloud secrets versions access latest --secret="agy-bootstrap-admin-password-<EN
 
 ### 3. Optional 4-Step Setup Wizard
 
-Admins land directly in the Admin Console on first sign-in. Open **Setup Wizard** anytime from the sidebar, the Quick Start strip, or **Gateway -> Guardrails & Settings** (`/api/v1/onboarding/*`). Non-org-admins receive `HTTP 403` on onboarding writes.
+Admins land directly in the Admin Console on first sign-in. Open the Setup Wizard anytime from the **Home** checklist or **Settings → General** (`/api/v1/onboarding/*`). Non-org-admins receive `HTTP 403` on onboarding writes.
 
 | Step | Endpoints | What You Configure |
 | :--- | :--- | :--- |
@@ -84,19 +84,20 @@ Admins land directly in the Admin Console on first sign-in. Open **Setup Wizard*
 | **3. Role Mappings & Unmapped Policy** | `POST /api/v1/onboarding/role-mappings` | Starter templates (`config/templates/gcp-identity.json`, `entra-id.json`, `oidc.json`) ship with `"roleMappings": []`. Map each `idpGroupId` (Google Group email, Entra GUID, or OIDC group name) to `teamId`, `assignedRole`, and integer `priority` (`1`–`1000`, lowest wins). Set `unmappedUserPolicy` to `deny` (enterprise default: `HTTP 403 UNMAPPED_IDP_GROUP` / `?auth_error=unmapped_group`) or `jit_default_team` (auto-provisions as `developer` in `defaultTeamId` at `$100/month`, `$25/day`). |
 | **4. Sync Users, Auth Mode & Activate** | `POST /api/v1/onboarding/sync-idp-users`, `/users`, `/complete` | Click **Sync Users from IdP Now** (or bulk-add up to 100 local users with `>= 10`-char passwords), pick your workstation auth mode (Local Broker `agy-connect`, Corporate mTLS which sets `allowPhase1StaticKeys: false`, or temporary Phase 1 Static Keys for 2–5 laptop POCs), download OS MDM config, complete bootstrap handoff, and activate. |
 
-After activation, open **Gateway → Models & Vault**, click **Test Live** on `gemini-4-hydrogen`, and confirm a live Vertex AI reply (`executionMode: "live_gateway"`) before inviting developers.
+After activation, open **Models** (`/models`), test `gemini-4-hydrogen`, and confirm a live Vertex AI reply (`executionMode: "live_gateway"`) before inviting developers.
 
-#### 5-Role Permissions Matrix (`Access -> Roles & Permissions`)
+#### 6-Role Permissions Matrix (`Identity and access → Roles`)
 
-Every backend API route and frontend control uses the same canonical 5-role capability matrix (`packages/shared/src/rbac.ts`). Open **Access -> Roles & Permissions** in the Admin Console to inspect active user counts per role, auth posture, role management mode, and Segregation of Duties rules, or click any role card to open **Budgets -> People** pre-filtered to that role.
+Every backend API route and frontend control uses the same canonical 6-role capability matrix (`packages/shared/src/rbac.ts`). Open **Identity and access → Roles** (`/access/roles`) in the Admin Console to inspect active user counts per role, auth posture, role management mode, and Segregation of Duties rules, or click any role card to open **People** pre-filtered to that role.
 
-| Role | Scope | Org/BU Structure & Caps | Teams, Users & Member Caps | Top-Ups & Emergency Overrides | Models & Credential Vault | Simulator & System Health | Guardrails & Settings | Identity, Roles & Devices | Audit & Activity |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `org_admin` | Full Organization | Full CRUD & Caps | Full CRUD & Caps | Approve all + Emergency (all scopes) | Full CRUD + Vault | Simulator + Health | Full Read/Write + Setup Wizard | Full IdP Sync + Roles + Devices/Keys | FinOps, Tools, SOC Prompt, Admin Audit |
-| `bu_admin` | Own Business Unit | View only | Own BU teams/users/caps (no self cap, no `org_admin` edits) | Approve own BU (non-self) + Emergency (own BU teams & non-self/non-`org_admin` users only) | Read-only Models (no Vault) | Simulator + Health | Read-only Settings (can download BU MDM kits) | Read-only IdP + Roles + Own BU Devices/Keys | Own BU FinOps, Tools, SOC Prompt, Admin Audit |
-| `team_manager` | Own Team | View only | Edit own team member caps (no own team cap or personal cap) | Approve own team user requests (non-self); request team top-ups | Read-only Models | Simulator only (no System Health) | No | Roles + Own Team Devices/Keys (no IdP) | Own Team FinOps & Tools (no SOC, no Admin Audit) |
-| `finops_viewer` | Full Organization (Read-Only) | View only | View only (+ CSV export) | View only (no Approve, Reject, Request, or Emergency) | Read-only Models | System Health only (no Simulator) | No | Roles only (no IdP, no Devices/Keys) | Org-wide FinOps, Tools, Alerts (+ CSV/FOCUS; no SOC, no Admin Audit) |
-| `developer` | Own Account | None | None | Request own top-ups in **My Workspace** | View available models in Portal | None | None | Own Devices/Keys in **My Workspace** | Own usage in **My Workspace** |
+| Role | Starts On | Scope | Main Areas & Key Capabilities |
+| :--- | :--- | :--- | :--- |
+| `org_admin` | **Home** | Full Organization | Full access to FinOps, Budgets, People, Models & Provider keys, Guardrails, Identity and access, Audit log, System health, and Settings |
+| `bu_admin` | **Home** (own unit) | Own Business Unit | FinOps, Budgets, People, read-only Models, Settings & Guardrails (read-only + BU MDM kits), Identity (read-only) & own-unit Devices/Keys, Audit log, System health (no self-cap edits or `org_admin` changes) |
+| `team_manager` | **Inbox** (if waiting) or **Home** | Own Team | FinOps for own team, member caps (no own team/personal cap), approve own-team budget requests in **Inbox**, own-team Devices/Keys, read-only Models & **Test a model** |
+| `finops_viewer` | **Home** | Full Organization (Read-Only) | Read-only FinOps (**Costs**, **Savings**, **Adoption and value**, **Chargeback**, FOCUS/CSV exports), **Budgets**, **People**, **Models**, **Audit log** (Alerts & Requests), **System health** (no write actions, no prompt audit) |
+| `security_auditor` | **Inbox** (Security filter) | Full Organization (Audit) | **Inbox** (Security, Spend, Budget), **Costs**, **Identity and access** (Roles & Access reviews), **Audit log** (Security findings triage, Alerts, Admin changes), **System health** |
+| `developer` | **My usage** (`/me`) | Own Account | Personal usage, 4-scope cap meters, EN/Thai toggle, budget requests, connected devices, and 1-click laptop setup |
 
 **Segregation of Duties (enforced in both API and UI):**
 
@@ -105,9 +106,9 @@ Every backend API route and frontend control uses the same canonical 5-role capa
 - **Last Org Admin protection:** The final active `org_admin` cannot be demoted, suspended, or offboarded.
 - **Anti-escalation & BU boundary:** `bu_admin` cannot create, edit, reset passwords for, or offboard `org_admin` users or users outside their own Business Unit.
 
-#### Day-2 Multi-IdP Setup Wizard (`Access → Identity & SSO`)
+#### Day-2 Multi-IdP Setup Wizard (`Identity and access → Sign-in`)
 
-After initial setup, **Access** shows a live IdP health indicator (`Connected`, `Action Required`, `Local Mode`, or `Not Configured`). Click **Set Up IdP** or **+ Connect IdP** to run the 5-step guided wizard:
+After initial setup, **Identity and access → Sign-in** shows live sign-in status. Click **Connect sign-in source** to run the 5-step guided wizard:
 
 1. **Provider & Priority:** Pick Google Cloud Identity, Microsoft Entra ID, Generic OIDC, or Standalone Local, then assign a name, priority rank (lower number = higher authority), and optional allowed email domains.
 2. **Connection Details:** Fill only the fields required by that provider alongside copyable Service Account email or OIDC Redirect URI instructions.
@@ -123,13 +124,13 @@ When running multiple IdPs, configure cross-source reconciliation via **Edit Mul
 | `multiIdpConflictPolicy` | `source_priority` | `source_priority` lets the lowest rank govern team and role; `highest_privilege` keeps the higher RBAC role; `manual_review` holds access and queues conflicts for Org Admin review. |
 | `crossSourceOffboardPolicy` | `primary_authoritative` | `primary_authoritative` offboards and revokes keys when removed from the Primary IdP (secondary removal only unlinks that identity); `all_sources_absent` waits until absent from every active IdP. |
 
-### 4. Configuring Distribution Channels (`Gateway → Guardrails & Settings`)
+### 4. Configuring Distribution Channels (`Settings → Installers`)
 
-Review **Gateway → Guardrails & Settings → Distribution & MDM** before sharing **My Workspace** (`/?mode=portal`). Changes persist via `PUT /api/v1/ops/settings` and publish immediately to `GET /api/v1/setup/manifest`. **My Workspace** includes an English (`en`) / Thai (`th-TH`) header switcher, and **Guardrails & Settings** also houses **Guardrails & Models**, **Workstation Access**, **Telemetry & Alerts**, and **Tenant Config Export / Import** (`GET /api/v1/ops/export-config`, `POST /api/v1/ops/import-config?dryRun=true`).
+Review **Settings → Installers** (`/settings/distribution`) before sharing **My usage** (`/me`, legacy `/?mode=portal`). Changes persist via `PUT /api/v1/ops/settings` and publish immediately to `GET /api/v1/setup/manifest`. **My usage** includes an English (`EN`) / Thai (`ไทย`) header switcher, while **Guardrails** (`/guardrails`) and **Settings** (`/settings` — General, Notifications, Workstations, Installers, Usage data) house safety controls, alert webhooks/email, workstation auth policy, BigQuery tables, and sanitized config Export/Import (`GET /api/v1/ops/export-config`, `POST /api/v1/ops/import-config?dryRun=true`).
 
 | Setting (`PUT /api/v1/ops/settings`) | Default | Purpose |
 | :--- | :--- | :--- |
-| `primaryDistributionChannel` | `ide_extension` | Default highlighted card in **My Workspace** and partner handoff (`ide_extension`, `desktop_installer`, `browser_workspace`, or `pipe_to_shell`). |
+| `primaryDistributionChannel` | `ide_extension` | Default highlighted card in **My usage** and partner handoff (`ide_extension`, `desktop_installer`, `browser_workspace`, or `pipe_to_shell`). |
 | `distIdeExtensionEnabled` | `true` | Shows the IDE extension card (`antigravity://<publisher>/enroll?...`, Open VSX link, and `<SETUP_BASE>/extension.vsix`). |
 | `distDesktopInstallerEnabled` | `true` | Shows signed desktop installers (`.pkg`, `.msi`, `.deb`, `.rpm`), Winget/Homebrew commands, and `agy-connect://enroll?...`. |
 | `distMdmKitsEnabled` | `true` | Exposes Jamf Pro, Microsoft Intune, and Linux Ansible/systemd MDM bundle downloads. |
@@ -143,7 +144,7 @@ Review **Gateway → Guardrails & Settings → Distribution & MDM** before shari
 
 Use **Artifact Availability** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm packaged files. Every Control Plane image bundles `agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` packages in `/app/client-downloads`; signed macOS `.pkg` and Windows `.msi` packages come from `.github/workflows/release-client.yml`.
 
-### 5. Adding Models and External Provider Keys (`Gateway → Models & Vault`)
+### 5. Adding Models and External Provider Keys (`Models`)
 
 Four Gemini 4 models ship active via `gateway/config.yaml`. With `general_settings.store_model_in_db: true`, Org Admins can add Vertex Model Garden partner models, private Vertex Dedicated Endpoints, or external API models with zero Cloud Run redeploys.
 
@@ -153,7 +154,7 @@ Four Gemini 4 models ship active via `gateway/config.yaml`. With `general_settin
 | **Vertex AI Dedicated Endpoint** | `in_perimeter_gcp` | Keyless GCP ADC (`agy-gateway-sa`) | `gcp_billing_export` | `genai`, `openai` | Fine-tuned models or private GPU/TPU endpoints at `projects/<project>/locations/<region>/endpoints/<id>`. |
 | **External Provider / OpenAI-Compatible** | `external_egress` | GCP Secret Manager (`agy-ext-*`, recommended) or LiteLLM Vault | `gateway_estimated_only` | `openai`, `anthropic`, `genai` | Direct OpenAI, Anthropic, xAI, Azure OpenAI, DeepSeek, Mistral, or an internal HTTPS OpenAI-compatible gateway. |
 
-Open **Gateway → Models & Vault**, check the **Executive Readiness** strip (`GET /api/v1/models/onboarding-readiness`), and click **+ Onboard Model**:
+Open **Models** (`/models`), check the readiness banner (`GET /api/v1/models/onboarding-readiness`), and click **+ Add model**:
 
 1. **Source & Boundary:** Choose Model Garden MaaS (`GET /api/v1/models/discover-model-garden`), Dedicated Endpoint, or External Provider API Key.
 2. **Endpoint & Credential:** Set alias (`modelId`), display name, upstream ID/endpoint, wire protocol, and external credential if needed. Raw keys are never saved in Control Plane PostgreSQL or returned by GET APIs.
@@ -244,7 +245,7 @@ Determine `<SETUP_BASE>` from your deployment: `https://<OFFICIAL_DOWNLOAD_DOMAI
 Best for Antigravity IDE or VS Code users who want zero terminal commands and no separate binary. See [client/agy-connect-vscode/README.md](../client/agy-connect-vscode/README.md) for settings.
 
 1. Install **Antigravity Zero-Key Connect** (`gov-agy.agy-connect`) from Open VSX, or download `<SETUP_BASE>/extension.vsix` and choose **Extensions → `...` → Install from VSIX...**.
-2. Sign in to **My Workspace** (calls `POST /api/v1/broker/self-bootstrap`) and click **Open in Antigravity IDE** to launch `antigravity://gov-agy.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...`. If custom links are blocked, run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`) from the Command Palette.
+2. Sign in to **My usage** (`/me`, calls `POST /api/v1/broker/self-bootstrap`) and click **Connect IDE** to launch `antigravity://gov-agy.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...`. If custom links are blocked, run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`) from the Command Palette.
 3. Confirm the broker hostname in the modal prompt (validated against `https://` and `agyConnect.trustedBrokerHosts`).
 
 The extension backs up `config.json`, creates a P-256 keypair inside VS Code `SecretStorage`, starts a loopback proxy on `127.0.0.1:8787` (`agyConnect.localPort`), keeps 15-minute `agy_bt_<jwt>` tokens in RAM, and signs inference and `/agy-otel/*` traffic with DPoP proofs.
@@ -257,7 +258,7 @@ Best for developers using the `agy` CLI, Antigravity Desktop App, or multiple ID
    - **macOS:** Download `<SETUP_BASE>/package/macos-pkg` (`agy-connect-macos-universal.pkg`) or run `brew install agy-connect`.
    - **Windows (no UAC):** Download `<SETUP_BASE>/package/windows-msi` (`windows-amd64` / `windows-arm64`) or run `winget install ThailandGov.AgyConnect`.
    - **Linux:** Download `<SETUP_BASE>/package/linux-deb` (`linux-arm64-deb`) or `linux-rpm` (`linux-arm64-rpm`) and install via Software Center, `apt`, or `dnf`.
-2. Click **Connect Desktop App** in **My Workspace** (`agy-connect://enroll?...`) and confirm the broker hostname.
+2. Click **Connect Desktop App** in **My usage** (`/me`, `agy-connect://enroll?...`) and confirm the broker hostname.
 
 `agy-connect enroll-uri` checks HTTPS and compile-time `PinnedBrokerHosts`, backs up `config.json`, saves the P-256 keypair, rotating refresh token, and 32-byte `localSecret` in OS Keychain / DPAPI / `libsecret`, writes `config.json` (`http://127.0.0.1:8787`, `apiKey: "local-broker-managed"`, `X-AGY-Local-Secret`) and `gateway.env` (`ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel`), and starts the background service.
 
@@ -392,7 +393,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls --gateway-url "https://a
 
 #### Temporary Phase 1 Static Keys (POC Only)
 
-Keep **Allow Phase 1 Static Virtual Keys** enabled in **Workstation Access** for a 15-minute POC. Sign in to **My Workspace**, mint an expiring `sk-...` key (`7`, `14`, `30`, `60`, or `90` days via `POST /api/v1/portal/keys/issue`), configure a laptop (or save downloaded `config.json` to `~/.gemini/config/config.json` with `chmod 600`), and test (`--reset` / `-Reset` reverts cleanly):
+Keep **Allow static virtual keys** enabled in **Settings → Workstations** for a 15-minute POC. Sign in to **My usage**, mint an expiring `sk-...` key (`7`, `14`, `30`, `60`, or `90` days via `POST /api/v1/portal/keys/issue`), configure a laptop (or save downloaded `config.json` to `~/.gemini/config/config.json` with `chmod 600`), and test (`--reset` / `-Reset` reverts cleanly):
 
 ```bash
 bash client/setup/setup_laptop_unix.sh --gateway-url "https://agy-litellm-gateway-pilot-123456789012.us-central1.run.app" --api-key "<VIRTUAL_KEY>" --profile ~/.zshrc

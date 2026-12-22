@@ -1,811 +1,306 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  HierarchyTreeResponse,
-  ModelCatalogEntry,
-  PaginatedUsersResponse,
-  ScopeType,
-  UserStatus,
-} from '@agy/shared';
-import {
-  Building2,
-  CornerDownLeft,
-  Cpu,
-  LayoutDashboard,
-  Search,
-  ShieldCheck,
-  User,
-  Users,
-  Wallet,
-  X,
-} from 'lucide-react';
-import { getHierarchy, getModels, getPaginatedUsers } from '../api/client';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import type { ModelCatalogEntry, PaginatedUsersResponse } from '@agy/shared';
+import { Search, X } from 'lucide-react';
+import { getModels, getPaginatedUsers } from '../api/client';
+import { useRouter } from '../router';
+import { MENU, PAGES, allowedViews, canOpenPage, type PageId, type RouteInput } from '../routes';
+import { useSession } from '../session';
 import { cn } from '../utils/cn';
-import {
-  formatCurrency,
-  formatModelRate,
-  formatProviderLabel,
-  formatSpendPrecise,
-  formatTierLabel,
-  pluralize,
-} from '../utils/format';
+import { formatProviderLabel, formatSpendPrecise } from '../utils/format';
 
-type SearchTopic = 'all' | 'engineers' | 'teams' | 'models' | 'workspaces';
-
-export interface CommandSearchModalProps {
-  open: boolean;
-  onClose: () => void;
-  onSelectScope: (scopeType: ScopeType, scopeId: string) => void;
-  onJumpSection: (section: 'dashboard' | 'budgets' | 'gateway' | 'access') => void;
-  onSelectModel?: (modelId: string) => void;
+interface Result {
+  id: string;
+  title: string;
+  detail: string;
+  aside?: string;
+  to: RouteInput;
 }
 
-const USER_STATUS_SORT_ORDER: Record<UserStatus, number> = {
-  active: 0,
-  suspended: 1,
-  offboarded: 2,
+interface ResultGroup {
+  label: string;
+  results: Result[];
+}
+
+const MAX_PER_GROUP = 6;
+
+/** Words people may type that are not in a page's name, including the names used before this release. */
+const PAGE_WORDS: Partial<Record<string, string>> = {
+  home: 'dashboard overview forecast',
+  inbox: 'approvals top-ups alerts anomalies requests',
+  costs: 'usage spend analytics tokens',
+  'costs/requests': 'ledger finops log trace',
+  'costs/tools': 'tool log mcp',
+  savings: 'efficiency waste cache recommendations',
+  'savings/plan': 'what-if simulator scenario',
+  adoption: 'active users value roi',
+  chargeback: 'showback focus export invoice cost center period lock rate card',
+  budgets: 'caps limits org unit team hierarchy',
+  people: 'users directory engineers members',
+  models: 'catalog pricing gemini claude',
+  'models/credentials': 'vault provider key secret',
+  'models/test': 'console simulator playground',
+  guardrails: 'model armor fallback downgrade thresholds',
+  access: 'identity sso sign-in idp okta entra saml scim',
+  'access/keys': 'virtual keys',
+  'access/workloads': 'ci cd service account',
+  'access/tokens': 'admin api terraform',
+  'access/reviews': 'certification',
+  audit: 'soc prompt findings security logs',
+  health: 'status operations',
+  settings: 'timezone currency fiscal',
+  'settings/notifications': 'slack teams email webhook telemetry',
+  'settings/distribution': 'installer mdm extension',
+  'settings/workstations': 'device broker mtls',
 };
 
-const TOPIC_TABS: Array<{ id: SearchTopic; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'engineers', label: 'Engineers' },
-  { id: 'teams', label: 'Teams' },
-  { id: 'models', label: 'Models' },
-  { id: 'workspaces', label: 'Workspaces' },
-];
-
-const WORKSPACE_SHORTCUTS: Array<{
-  id: 'dashboard' | 'budgets' | 'gateway' | 'access';
-  label: string;
-  breadcrumb: string;
-  keywords: string;
-  icon: typeof LayoutDashboard;
-}> = [
-  {
-    id: 'dashboard',
-    label: 'Dashboard & FinOps ROI',
-    breadcrumb: 'Dashboard › Overview',
-    keywords: 'dashboard overview spend roi analytics charts efficiency focus chargeback',
-    icon: LayoutDashboard,
-  },
-  {
-    id: 'budgets',
-    label: 'Budgets & People Directory',
-    breadcrumb: 'Budgets › Structure & People',
-    keywords: 'budgets hierarchy org bu teams people directory approvals topups caps',
-    icon: Wallet,
-  },
-  {
-    id: 'gateway',
-    label: 'Gateway, Models & Settings',
-    breadcrumb: 'Gateway › Models & Vault',
-    keywords: 'gateway models catalog vault credentials simulator console health settings guardrails',
-    icon: Cpu,
-  },
-  {
-    id: 'access',
-    label: 'Access, SSO & Audit Traces',
-    breadcrumb: 'Access › Identity & Audit',
-    keywords: 'access identity sso idp devices keys dpop audit logs traces soc alerts',
-    icon: ShieldCheck,
-  },
-];
-
-/**
- * Preline CMS/Admin Frosted ⌘K Command Palette engineered for 1,000–50,000+ users.
- * Queries `/api/v1/hierarchy?includeUsers=false`, `/api/v1/models`, and debounced
- * server-paginated `/api/v1/users?q=...` live.
- */
-export function CommandSearchModal({
-  open,
-  onClose,
-  onSelectScope,
-  onJumpSection,
-  onSelectModel,
-}: CommandSearchModalProps) {
+/** Find a page, person, team or model. People are searched on the server, so any directory size works. */
+export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { navigate } = useRouter();
+  const { access, tree } = useSession();
   const [query, setQuery] = useState('');
-  const [topic, setTopic] = useState<SearchTopic>('all');
-  const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
-  const [models, setModels] = useState<ModelCatalogEntry[]>([]);
-  const [users, setUsers] = useState<PaginatedUsersResponse['items']>([]);
-  const [totalUsers, setTotalUsers] = useState(0);
+  const [people, setPeople] = useState<PaginatedUsersResponse | null>(null);
   const [searching, setSearching] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [models, setModels] = useState<ModelCatalogEntry[]>([]);
+  const [selected, setSelected] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-
-  useEffect(() => {
-    if (!open) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    setQuery('');
-    setTopic('all');
-    setActiveIndex(0);
-    const t = window.setTimeout(() => inputRef.current?.focus(), 20);
-    getHierarchy({ includeUsers: false })
-      .then((h) => setTree(h))
-      .catch(() => {});
-    getModels()
-      .then((m) => setModels(m))
-      .catch(() => {});
-    return () => {
-      window.clearTimeout(t);
-      previouslyFocused?.focus?.();
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    setSearching(true);
-    const timer = window.setTimeout(() => {
-      getPaginatedUsers({
-        q: query.trim() || undefined,
-        sortBy: 'spend_desc',
-        page: 1,
-        pageSize: 8,
-      })
-        .then((res) => {
-          if (!active) return;
-          setUsers(res.items);
-          setTotalUsers(res.total);
-        })
-        .catch(() => {
-          if (active) setUsers([]);
-        })
-        .finally(() => {
-          if (active) setSearching(false);
-        });
-    }, 160);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [open, query]);
-
+  const listRef = useRef<HTMLDivElement>(null);
+  const listId = useId();
   const q = query.trim().toLowerCase();
 
-  const sortedUsers = useMemo(
-    () =>
-      [...users].sort(
-        (a, b) =>
-          (USER_STATUS_SORT_ORDER[a.userStatus] ?? 9) -
-          (USER_STATUS_SORT_ORDER[b.userStatus] ?? 9),
-      ),
-    [users],
-  );
-
-  const bus = useMemo(
-    () =>
-      (tree?.organizations ?? [])
-        .flatMap((o) => o.businessUnits)
-        .filter(
-          (b) =>
-            !q ||
-            b.name.toLowerCase().includes(q) ||
-            (b.costCenter ?? '').toLowerCase().includes(q),
-        )
-        .slice(0, topic === 'teams' ? 8 : 4),
-    [tree, q, topic],
-  );
-
-  const teams = useMemo(
-    () =>
-      (tree?.organizations ?? [])
-        .flatMap((o) =>
-          o.businessUnits.flatMap((b) => b.teams.map((t) => ({ ...t, buName: b.name }))),
-        )
-        .filter(
-          (t) =>
-            !q ||
-            t.name.toLowerCase().includes(q) ||
-            t.buName.toLowerCase().includes(q),
-        )
-        .slice(0, topic === 'teams' ? 10 : 5),
-    [tree, q, topic],
-  );
-
-  const filteredModels = useMemo(
-    () =>
-      models
-        .filter(
-          (m) =>
-            !q ||
-            m.displayName.toLowerCase().includes(q) ||
-            m.modelId.toLowerCase().includes(q) ||
-            m.provider.toLowerCase().includes(q) ||
-            m.tier.toLowerCase().includes(q),
-        )
-        .slice(0, topic === 'models' ? 12 : 4),
-    [models, q, topic],
-  );
-
-  const filteredWorkspaces = useMemo(
-    () =>
-      WORKSPACE_SHORTCUTS.filter(
-        (w) =>
-          !q ||
-          w.label.toLowerCase().includes(q) ||
-          w.breadcrumb.toLowerCase().includes(q) ||
-          w.keywords.includes(q),
-      ),
-    [q],
-  );
-
-  const showEngineers = topic === 'all' || topic === 'engineers';
-  const showTeams = topic === 'all' || topic === 'teams';
-  const showModels = topic === 'all' || topic === 'models';
-  const showWorkspaces = topic === 'all' || topic === 'workspaces';
-
-  const visibleUsers = showEngineers ? sortedUsers : [];
-  const visibleTeams = showTeams ? teams : [];
-  const visibleBus = showTeams ? bus : [];
-  const visibleModels = showModels ? filteredModels : [];
-  const visibleWorkspaces = showWorkspaces ? filteredWorkspaces : [];
-
-  const navActions = useMemo(() => {
-    const actions: Array<() => void> = [];
-    for (const u of visibleUsers) {
-      actions.push(() => {
-        onSelectScope('user', u.userId);
-        onClose();
-      });
-    }
-    for (const t of visibleTeams) {
-      actions.push(() => {
-        onSelectScope('team', t.teamId);
-        onClose();
-      });
-    }
-    for (const b of visibleBus) {
-      actions.push(() => {
-        onSelectScope('bu', b.buId);
-        onClose();
-      });
-    }
-    for (const m of visibleModels) {
-      actions.push(() => {
-        if (onSelectModel) {
-          onSelectModel(m.modelId);
-        } else {
-          onJumpSection('gateway');
-        }
-        onClose();
-      });
-    }
-    for (const w of visibleWorkspaces) {
-      actions.push(() => {
-        onJumpSection(w.id);
-        onClose();
-      });
-    }
-    return actions;
-  }, [
-    visibleUsers,
-    visibleTeams,
-    visibleBus,
-    visibleModels,
-    visibleWorkspaces,
-    onSelectScope,
-    onSelectModel,
-    onJumpSection,
-    onClose,
-  ]);
-
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [
-    query,
-    topic,
-    visibleUsers.length,
-    visibleTeams.length,
-    visibleBus.length,
-    visibleModels.length,
-    visibleWorkspaces.length,
-  ]);
+  const canSearchPeople = canOpenPage('costs', access);
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-        return;
-      }
-      if (e.key === 'ArrowDown' && navActions.length > 0) {
-        e.preventDefault();
-        setActiveIndex((prev) => {
-          const next = (prev + 1) % navActions.length;
-          itemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
-          return next;
-        });
-        return;
-      }
-      if (e.key === 'ArrowUp' && navActions.length > 0) {
-        e.preventDefault();
-        setActiveIndex((prev) => {
-          const next = (prev - 1 + navActions.length) % navActions.length;
-          itemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
-          return next;
-        });
-        return;
-      }
-      if (
-        e.key === 'Enter' &&
-        navActions.length > 0 &&
-        document.activeElement === inputRef.current
-      ) {
-        const clamped = Math.min(Math.max(activeIndex, 0), navActions.length - 1);
-        const action = navActions[clamped];
-        if (action) {
-          e.preventDefault();
-          action();
-        }
-        return;
-      }
-      if (e.key === 'Tab' && dialogRef.current) {
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
-          ),
-        ).filter((el) => el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
+    const before = document.activeElement as HTMLElement | null;
+    setQuery('');
+    setSelected(0);
+    inputRef.current?.focus();
+    if (canOpenPage('models', access)) {
+      getModels()
+        .then(setModels)
+        .catch(() => setModels([]));
+    } else {
+      setModels([]);
+    }
+    return () => before?.focus?.();
+  }, [open, access]);
+
+  useEffect(() => {
+    if (!open || !canSearchPeople || q.length < 2) {
+      setPeople(null);
+      setSearching(false);
+      return;
+    }
+    let current = true;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      getPaginatedUsers({ q, page: 1, pageSize: MAX_PER_GROUP, sortBy: 'spend_desc' })
+        .then((res) => current && setPeople(res))
+        .catch(() => current && setPeople(null))
+        .finally(() => current && setSearching(false));
+    }, 180);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose, navActions, activeIndex]);
+  }, [open, q]);
+
+  const groups = useMemo<ResultGroup[]>(() => {
+    const has = (...parts: Array<string | null | undefined>) =>
+      parts.some((p) => p?.toLowerCase().includes(q));
+
+    const pageIds: PageId[] = [...MENU.flatMap((g) => g.pages), 'me'];
+    const pages = pageIds
+      .filter((p) => canOpenPage(p, access))
+      .flatMap<Result>((page) => {
+        const spec = PAGES[page];
+        const views = allowedViews(page, access);
+        const rows: Result[] = [
+          { id: `page:${page}`, title: spec.label, detail: '', to: { page } },
+          ...views
+            .filter((v) => v.id !== spec.views[0]?.id)
+            .map((v) => ({
+              id: `page:${page}/${v.id}`,
+              title: v.label,
+              detail: spec.label,
+              to: { page, view: v.id },
+            })),
+        ];
+        return q
+          ? rows.filter((r) => has(r.title, r.detail, PAGE_WORDS[r.id.slice('page:'.length)]))
+          : rows.slice(0, 1);
+      });
+    if (!q) return [{ label: 'Go to', results: pages }];
+
+    const units = tree?.organizations.flatMap((o) => o.businessUnits) ?? [];
+    const scopes: Result[] = [
+      ...units
+        .filter((u) => has(u.name, u.costCenter))
+        .map((u) => ({
+          id: `bu:${u.buId}`,
+          title: u.name,
+          detail: 'Business unit',
+          aside: formatSpendPrecise(u.monthlySpendUsd),
+          to: { page: 'costs' as const, params: { scopeType: 'bu', scopeId: u.buId } },
+        })),
+      ...units.flatMap((u) =>
+        u.teams
+          .filter((t) => has(t.name))
+          .map((t) => ({
+            id: `team:${t.teamId}`,
+            title: t.name,
+            detail: `Team in ${u.name}`,
+            aside: formatSpendPrecise(t.monthlySpendUsd),
+            to: { page: 'costs' as const, params: { scopeType: 'team', scopeId: t.teamId } },
+          })),
+      ),
+    ];
+
+    return [
+      { label: 'Go to', results: pages.slice(0, MAX_PER_GROUP) },
+      {
+        label: 'People',
+        results: (people?.items ?? []).map((u) => ({
+          id: `user:${u.userId}`,
+          title: u.displayName,
+          detail: `${u.email} · ${u.teamName}`,
+          aside: formatSpendPrecise(u.monthlySpendUsd),
+          to: { page: 'costs' as const, params: { scopeType: 'user', scopeId: u.userId } },
+        })),
+      },
+      { label: 'Teams and units', results: canSearchPeople ? scopes.slice(0, MAX_PER_GROUP) : [] },
+      {
+        label: 'Models',
+        results: canOpenPage('models', access)
+          ? models
+              .filter((m) => has(m.displayName, m.modelId, formatProviderLabel(m.provider)))
+              .slice(0, MAX_PER_GROUP)
+              .map((m) => ({
+                id: `model:${m.modelId}`,
+                title: m.displayName,
+                detail: formatProviderLabel(m.provider),
+                to: { page: 'models' as const, params: { q: m.modelId } },
+              }))
+          : [],
+      },
+    ].filter((g) => g.results.length > 0);
+  }, [q, access, tree, people, models, canSearchPeople]);
+
+  const flat = groups.flatMap((g) => g.results);
+  const at = Math.min(selected, Math.max(0, flat.length - 1));
+
+  useEffect(() => setSelected(0), [q]);
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [at, groups]);
 
   if (!open) return null;
 
-  const teamOffset = visibleUsers.length;
-  const buOffset = teamOffset + visibleTeams.length;
-  const modelOffset = buOffset + visibleBus.length;
-  const workspaceOffset = modelOffset + visibleModels.length;
-  itemRefs.current.length = navActions.length;
+  function choose(result: Result | undefined) {
+    if (!result) return;
+    onClose();
+    navigate(result.to);
+  }
 
-  const totalMatches = navActions.length;
+  function onKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (flat.length > 0) {
+        setSelected((at + (e.key === 'ArrowDown' ? 1 : -1) + flat.length) % flat.length);
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      choose(flat[at]);
+    } else if (e.key === 'Tab') {
+      // The field is the only stop. Results are reached with the arrow keys.
+      e.preventDefault();
+    }
+  }
 
   return (
     <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Global command search"
-      data-testid="command-search-modal"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-ink/25 px-4 pt-[10vh] backdrop-blur-md dark:bg-black/60"
-      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-start justify-center bg-ink/25 px-4 pt-[10vh] dark:bg-black/60"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div
-        ref={dialogRef}
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-floating)]"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search"
+        data-testid="command-search-modal"
+        className="w-full max-w-xl overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-floating)]"
       >
-        {/* 54px Top Input Bar */}
-        <div className="flex h-[54px] items-center gap-3 border-b border-line px-4">
-          <Search className="size-4 shrink-0 text-muted" strokeWidth={1.8} aria-hidden="true" />
+        <div className="flex h-13 items-center gap-3 border-b border-line px-4">
+          <Search className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={listId}
+            aria-activedescendant={flat[at] ? `${listId}-${at}` : undefined}
+            aria-label="Search pages, people, teams and models"
+            placeholder="Search pages, people, teams and models"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            aria-label="Search engineers, teams, models, or jump to a page"
-            placeholder="Search engineers, teams, models, or jump to a page…"
-            className="w-full bg-transparent text-[14px] text-ink placeholder:text-muted focus:outline-none"
+            onKeyDown={onKeyDown}
+            className="w-full bg-transparent text-lead text-ink placeholder:text-muted focus:outline-none"
           />
-          {query.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => {
-                setQuery('');
-                inputRef.current?.focus();
-              }}
-              aria-label="Clear search query"
-              className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-            >
-              Clear
-            </button>
-          ) : null}
           <button
             type="button"
             onClick={onClose}
             aria-label="Close search"
-            className="grid size-7 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+            className="grid size-9 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
           >
-            <X className="size-4" strokeWidth={1.8} aria-hidden="true" />
+            <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
           </button>
         </div>
 
-        {/* Horizontal Topic Filter Pills */}
-        <div className="border-b border-line bg-paper/60 px-4 py-2">
-          <div
-            role="tablist"
-            aria-label="Search categories"
-            className="flex max-w-full items-center gap-1.5 overflow-x-auto whitespace-nowrap no-scrollbar"
-          >
-            {TOPIC_TABS.map((t) => {
-              const active = topic === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setTopic(t.id)}
-                  className={cn(
-                    'inline-flex shrink-0 items-center rounded-full border px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                    active
-                      ? 'border-plot bg-plot text-white'
-                      : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
-                  )}
-                >
-                  {t.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Scrollable Results List */}
-        <div className="max-h-[58vh] space-y-4 overflow-y-auto p-3">
-          {/* Engineers */}
-          {showEngineers ? (
-            <div>
-              <div className="flex items-center justify-between px-2.5 pb-1.5 text-[11px] font-semibold tracking-[0.04em] text-muted uppercase">
-                <span>Engineers</span>
-                <span className="font-mono-tabular font-medium normal-case">
-                  {searching ? 'Searching…' : `${totalUsers.toLocaleString('en-US')} total`}
-                </span>
-              </div>
-              {visibleUsers.length === 0 && !searching ? (
-                <p className="px-2.5 py-2 text-xs text-muted">No matching engineers</p>
-              ) : (
-                <ul className="space-y-0.5">
-                  {visibleUsers.map((u, idx) => {
-                    const isSelected = activeIndex === idx;
-                    return (
-                      <li key={u.userId}>
-                        <button
-                          ref={(el) => {
-                            itemRefs.current[idx] = el;
-                          }}
-                          type="button"
-                          onMouseEnter={() => setActiveIndex(idx)}
-                          onClick={() => {
-                            onSelectScope('user', u.userId);
-                            onClose();
-                          }}
-                          className={cn(
-                            'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                            isSelected ? 'bg-well' : 'hover:bg-well/60',
-                          )}
-                        >
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <span
-                              aria-hidden="true"
-                              className="grid size-6 shrink-0 place-items-center rounded-md bg-blue-1 text-plot"
-                            >
-                              <User className="size-3.5" strokeWidth={1.9} />
-                            </span>
-                            <span className="min-w-0">
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                <span
-                                  className={cn(
-                                    'truncate text-[13px] font-medium',
-                                    u.userStatus === 'active' ? 'text-ink' : 'text-mid',
-                                  )}
-                                >
-                                  {u.displayName}
-                                </span>
-                                {u.userStatus === 'suspended' ? (
-                                  <span className="inline-flex shrink-0 items-center rounded-full border border-status-alert-border bg-status-alert-bg px-1.5 py-0.5 text-[10px] font-semibold leading-none text-status-alert">
-                                    Suspended
-                                  </span>
-                                ) : u.userStatus === 'offboarded' ? (
-                                  <span className="inline-flex shrink-0 items-center rounded-full border border-status-blocked-border bg-status-blocked-bg px-1.5 py-0.5 text-[10px] font-semibold leading-none text-status-blocked">
-                                    Offboarded
-                                  </span>
-                                ) : null}
-                              </span>
-                              <span className="block truncate text-[11px] text-muted">
-                                Budgets › People ·{' '}
-                                <span className="font-mono-tabular">{u.email}</span> · {u.teamName}
-                              </span>
-                            </span>
-                          </span>
-                          <span className="shrink-0 font-mono-tabular text-xs font-semibold text-mid">
-                            {formatCurrency(u.monthlySpendUsd, 2)}
-                          </span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
+        <div ref={listRef} id={listId} role="listbox" aria-label="Results" className="max-h-[56vh] overflow-y-auto p-2">
+          {groups.map((group) => (
+            <div key={group.label} role="group" aria-label={group.label} className="pb-2 last:pb-0">
+              <p className="px-2.5 pt-2 pb-1 text-caption font-medium text-muted">{group.label}</p>
+              {group.results.map((r) => {
+                const index = flat.indexOf(r);
+                return (
+                  <div
+                    key={r.id}
+                    id={`${listId}-${index}`}
+                    role="option"
+                    aria-selected={index === at}
+                    onMouseMove={() => index !== at && setSelected(index)}
+                    onClick={() => choose(r)}
+                    className={cn(
+                      'flex cursor-pointer items-baseline justify-between gap-4 rounded-lg px-2.5 py-2',
+                      index === at && 'bg-well',
+                    )}
+                  >
+                    <span className="min-w-0 truncate text-body text-ink" title={r.detail ? `${r.title} · ${r.detail}` : r.title}>
+                      {r.title}
+                      {r.detail ? <span className="ml-2 text-small text-muted">{r.detail}</span> : null}
+                    </span>
+                    {r.aside ? (
+                      <span className="shrink-0 font-mono-tabular text-small text-mid">{r.aside}</span>
+                    ) : null}
+                  </div>
+                );
+              })}
             </div>
+          ))}
+          {flat.length === 0 ? (
+            <p className="px-2.5 py-8 text-center text-body text-mid">
+              {searching ? 'Searching…' : `Nothing matches “${query.trim()}”.`}
+            </p>
           ) : null}
-
-          {/* Teams */}
-          {showTeams && visibleTeams.length > 0 ? (
-            <div>
-              <p className="px-2.5 pb-1.5 text-[11px] font-semibold tracking-[0.04em] text-muted uppercase">
-                Teams
-              </p>
-              <ul className="space-y-0.5">
-                {visibleTeams.map((t, idx) => {
-                  const navIdx = teamOffset + idx;
-                  const isSelected = activeIndex === navIdx;
-                  return (
-                    <li key={t.teamId}>
-                      <button
-                        ref={(el) => {
-                          itemRefs.current[navIdx] = el;
-                        }}
-                        type="button"
-                        onMouseEnter={() => setActiveIndex(navIdx)}
-                        onClick={() => {
-                          onSelectScope('team', t.teamId);
-                          onClose();
-                        }}
-                        className={cn(
-                          'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                          isSelected ? 'bg-well' : 'hover:bg-well/60',
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className="grid size-6 shrink-0 place-items-center rounded-md bg-well text-mid ring-1 ring-line"
-                          >
-                            <Users className="size-3.5" strokeWidth={1.85} />
-                          </span>
-                          <span className="min-w-0">
-                            <span className="block truncate text-[13px] font-medium text-ink">
-                              {t.name}
-                            </span>
-                            <span className="block truncate text-[11px] text-muted">
-                              Budgets › Structure · {t.buName} ·{' '}
-                              {t.userCount.toLocaleString('en-US')}{' '}
-                              {t.userCount === 1 ? 'member' : 'members'}
-                            </span>
-                          </span>
-                        </span>
-                        <span className="shrink-0 font-mono-tabular text-xs font-medium text-mid">
-                          {formatSpendPrecise(t.monthlySpendUsd)} /{' '}
-                          {formatCurrency(t.effectiveLimitUsd, 0)}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ) : null}
-
-          {/* Business Units */}
-          {showTeams && visibleBus.length > 0 ? (
-            <div>
-              <p className="px-2.5 pb-1.5 text-[11px] font-semibold tracking-[0.04em] text-muted uppercase">
-                Business Units
-              </p>
-              <ul className="space-y-0.5">
-                {visibleBus.map((b, idx) => {
-                  const navIdx = buOffset + idx;
-                  const isSelected = activeIndex === navIdx;
-                  return (
-                    <li key={b.buId}>
-                      <button
-                        ref={(el) => {
-                          itemRefs.current[navIdx] = el;
-                        }}
-                        type="button"
-                        onMouseEnter={() => setActiveIndex(navIdx)}
-                        onClick={() => {
-                          onSelectScope('bu', b.buId);
-                          onClose();
-                        }}
-                        className={cn(
-                          'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                          isSelected ? 'bg-well' : 'hover:bg-well/60',
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className="grid size-6 shrink-0 place-items-center rounded-md bg-well text-mid ring-1 ring-line"
-                          >
-                            <Building2 className="size-3.5" strokeWidth={1.85} />
-                          </span>
-                          <span className="min-w-0">
-                            <span className="block truncate text-[13px] font-medium text-ink">
-                              {b.name}
-                            </span>
-                            <span className="block truncate text-[11px] text-muted">
-                              Budgets › Business Units · {pluralize(b.teamCount, 'team')} ·{' '}
-                              {b.userCount.toLocaleString('en-US')}{' '}
-                              {b.userCount === 1 ? 'user' : 'users'}
-                            </span>
-                          </span>
-                        </span>
-                        <span className="shrink-0 font-mono-tabular text-xs font-medium text-mid">
-                          {formatSpendPrecise(b.monthlySpendUsd)}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ) : null}
-
-          {/* Models Catalog */}
-          {showModels && visibleModels.length > 0 ? (
-            <div>
-              <p className="px-2.5 pb-1.5 text-[11px] font-semibold tracking-[0.04em] text-muted uppercase">
-                Models
-              </p>
-              <ul className="space-y-0.5">
-                {visibleModels.map((m, idx) => {
-                  const navIdx = modelOffset + idx;
-                  const isSelected = activeIndex === navIdx;
-                  return (
-                    <li key={m.modelId}>
-                      <button
-                        ref={(el) => {
-                          itemRefs.current[navIdx] = el;
-                        }}
-                        type="button"
-                        onMouseEnter={() => setActiveIndex(navIdx)}
-                        onClick={() => {
-                          if (onSelectModel) onSelectModel(m.modelId);
-                          else onJumpSection('gateway');
-                          onClose();
-                        }}
-                        className={cn(
-                          'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                          isSelected ? 'bg-well' : 'hover:bg-well/60',
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className="grid size-6 shrink-0 place-items-center rounded-md bg-accent-subtle text-plot"
-                          >
-                            <Cpu className="size-3.5" strokeWidth={1.9} />
-                          </span>
-                          <span className="min-w-0">
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <span className="truncate text-[13px] font-medium text-ink">
-                                {m.displayName}
-                              </span>
-                              {!m.enabled ? (
-                                <span className="inline-flex shrink-0 items-center rounded-full border border-line bg-well px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted">
-                                  Disabled
-                                </span>
-                              ) : null}
-                            </span>
-                            <span className="block truncate text-[11px] text-muted">
-                              Gateway › Models · {formatProviderLabel(m.provider)} ·{' '}
-                              {formatTierLabel(m.tier)}
-                            </span>
-                          </span>
-                        </span>
-                        <span className="shrink-0 font-mono-tabular text-xs font-medium text-mid">
-                          {formatModelRate(m.inputUsdPer1m)}/1M
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ) : null}
-
-          {/* Workspaces */}
-          {showWorkspaces && visibleWorkspaces.length > 0 ? (
-            <div>
-              <p className="px-2.5 pb-1.5 text-[11px] font-semibold tracking-[0.04em] text-muted uppercase">
-                Workspaces
-              </p>
-              <ul className="space-y-0.5">
-                {visibleWorkspaces.map((w, idx) => {
-                  const navIdx = workspaceOffset + idx;
-                  const isSelected = activeIndex === navIdx;
-                  const Icon = w.icon;
-                  return (
-                    <li key={w.id}>
-                      <button
-                        ref={(el) => {
-                          itemRefs.current[navIdx] = el;
-                        }}
-                        type="button"
-                        onMouseEnter={() => setActiveIndex(navIdx)}
-                        onClick={() => {
-                          onJumpSection(w.id);
-                          onClose();
-                        }}
-                        className={cn(
-                          'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                          isSelected ? 'bg-well' : 'hover:bg-well/60',
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className="grid size-6 shrink-0 place-items-center rounded-md bg-well text-mid ring-1 ring-line"
-                          >
-                            <Icon className="size-3.5" strokeWidth={1.85} />
-                          </span>
-                          <span className="min-w-0">
-                            <span className="block truncate text-[13px] font-medium text-ink">
-                              {w.label}
-                            </span>
-                            <span className="block truncate text-[11px] text-muted">
-                              {w.breadcrumb}
-                            </span>
-                          </span>
-                        </span>
-                        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted">
-                          <span>Jump</span>
-                          <CornerDownLeft className="size-3" strokeWidth={1.8} aria-hidden="true" />
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ) : null}
-
-          {/* Empty state when specific filter yields zero matches */}
-          {!searching && totalMatches === 0 ? (
-            <div className="py-10 text-center">
-              <p className="text-sm font-medium text-ink">No matching results</p>
-              <p className="mt-1 text-xs text-muted">
-                Try a different keyword or switch back to the All category.
-              </p>
-            </div>
-          ) : null}
-        </div>
-
-        {/* Keyboard Legend Footer */}
-        <div className="flex items-center justify-between gap-3 border-t border-line bg-paper/70 px-4 py-2.5 text-[11px] text-muted">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <span className="inline-flex items-center gap-1">
-              <kbd className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] leading-none text-mid">
-                ↑↓
-              </kbd>
-              <span>Navigate</span>
-            </span>
-            <span aria-hidden="true" className="text-line-strong">
-              ·
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <kbd className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] leading-none text-mid">
-                ↵
-              </kbd>
-              <span>Open</span>
-            </span>
-            <span aria-hidden="true" className="text-line-strong">
-              ·
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <kbd className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] leading-none text-mid">
-                Esc
-              </kbd>
-              <span>Close</span>
-            </span>
-          </div>
-          {!searching && showEngineers && totalUsers > visibleUsers.length ? (
-            <span className="shrink-0 font-mono-tabular text-[10.5px] text-muted">
-              Top {visibleUsers.length} of {totalUsers.toLocaleString('en-US')} engineers
-            </span>
+          {people && people.total > people.items.length ? (
+            <p className="px-2.5 pt-1 pb-2 text-small text-muted">
+              Showing {people.items.length} of {people.total.toLocaleString('en-US')} people. Type more of the
+              name to narrow it down.
+            </p>
           ) : null}
         </div>
       </div>

@@ -8,6 +8,7 @@ import {
   computeUtilizationPct,
   microUsdToUsd,
   type BudgetPolicy,
+  type OpsSettings,
   type TopUpRequest,
   type User,
 } from '@agy/shared';
@@ -48,9 +49,10 @@ export async function dispatchTopUpWebhookNotification(
     const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
       .trim()
       .replace(/\/+$/, '');
-    const approvalLink = baseHost
-      ? `${baseHost}/?tab=budgets&sub=approvals`
-      : '/?tab=budgets&sub=approvals';
+    const inboxPath = params.requestId
+      ? `/inbox?item=${encodeURIComponent(`request:${params.requestId}`).replace(/%3A/g, ':')}`
+      : '/inbox?kind=request';
+    const approvalLink = baseHost ? `${baseHost}${inboxPath}` : inboxPath;
     const usdStr = `$${amountUsd.toFixed(2)}`;
     const noteText = params.note?.trim() || '';
 
@@ -188,6 +190,128 @@ export async function dispatchTopUpWebhookNotification(
   }
 }
 
+export type TopUpCanDecideReason =
+  | 'not_pending'
+  | 'self_requester'
+  | 'own_envelope'
+  | 'exceeds_org_admin_threshold'
+  | 'exceeds_bu_admin_threshold'
+  | 'out_of_scope'
+  | 'role_cannot_decide';
+
+export interface TopUpCanDecideContext {
+  authUser?: User;
+  opsSettings: Pick<OpsSettings, 'topupBuAdminThresholdUsd' | 'topupOrgAdminThresholdUsd'>;
+  userById?: ReadonlyMap<string, Pick<User, 'userId' | 'buId' | 'teamId'>> | null;
+  teamBuById?: ReadonlyMap<string, string> | null;
+}
+
+export interface TopUpCanDecideEvaluation {
+  allowed: boolean;
+  reason: TopUpCanDecideReason | null;
+  /** Largest amount this person may approve, or null when there is no limit. */
+  maxApproveUsd: number | null;
+}
+
+/**
+ * Single shared approval eligibility helper used by both `/api/v1/topups` and `/api/v1/inbox`.
+ * Enforces Segregation of Duties (no self-approval, no own-envelope approval), scope boundaries,
+ * and tiered dollar approval ceilings.
+ */
+export function evaluateTopUpCanDecide(
+  request: Pick<
+    TopUpRequest,
+    'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'
+  >,
+  ctx: TopUpCanDecideContext,
+): TopUpCanDecideEvaluation {
+  const { authUser, opsSettings, userById, teamBuById } = ctx;
+  const buAdminThreshold = opsSettings.topupBuAdminThresholdUsd ?? 0;
+  const orgAdminThreshold = opsSettings.topupOrgAdminThresholdUsd ?? 0;
+
+  let maxApproveUsd: number | null = null;
+  if (authUser?.role === 'bu_admin') {
+    maxApproveUsd = orgAdminThreshold > 0 ? orgAdminThreshold : null;
+  } else if (authUser?.role === 'team_manager') {
+    if (buAdminThreshold > 0 && orgAdminThreshold > 0) {
+      maxApproveUsd = Math.min(buAdminThreshold, orgAdminThreshold);
+    } else if (buAdminThreshold > 0) {
+      maxApproveUsd = buAdminThreshold;
+    } else if (orgAdminThreshold > 0) {
+      maxApproveUsd = orgAdminThreshold;
+    }
+  }
+
+  if (request.status !== 'pending') {
+    return { allowed: false, reason: 'not_pending', maxApproveUsd };
+  }
+  if (!authUser) {
+    return { allowed: true, reason: null, maxApproveUsd: null }; // dev_open
+  }
+  if (authUser.userId === request.requesterUserId) {
+    return { allowed: false, reason: 'self_requester', maxApproveUsd };
+  }
+  if (authUser.role === 'org_admin') {
+    return { allowed: true, reason: null, maxApproveUsd: null };
+  }
+  if (authUser.role !== 'bu_admin' && authUser.role !== 'team_manager') {
+    return { allowed: false, reason: 'role_cannot_decide', maxApproveUsd: null };
+  }
+  if (orgAdminThreshold > 0 && request.requestedUsd > orgAdminThreshold) {
+    return { allowed: false, reason: 'exceeds_org_admin_threshold', maxApproveUsd };
+  }
+  if (authUser.role === 'bu_admin') {
+    if (request.scopeType === 'bu') {
+      return {
+        allowed: false,
+        reason: request.scopeId === authUser.buId ? 'own_envelope' : 'out_of_scope',
+        maxApproveUsd,
+      };
+    }
+    if (request.scopeType === 'user' && request.scopeId === authUser.userId) {
+      return { allowed: false, reason: 'own_envelope', maxApproveUsd };
+    }
+    const inBuScope =
+      request.scopeType === 'team'
+        ? teamBuById?.get(request.scopeId) === authUser.buId
+        : userById?.get(request.scopeId)?.buId === authUser.buId;
+    return inBuScope
+      ? { allowed: true, reason: null, maxApproveUsd }
+      : { allowed: false, reason: 'out_of_scope', maxApproveUsd };
+  }
+  // team_manager
+  if (buAdminThreshold > 0 && request.requestedUsd > buAdminThreshold) {
+    return { allowed: false, reason: 'exceeds_bu_admin_threshold', maxApproveUsd };
+  }
+  if (request.scopeType === 'bu') {
+    return { allowed: false, reason: 'out_of_scope', maxApproveUsd };
+  }
+  if (request.scopeType === 'team') {
+    return {
+      allowed: false,
+      reason: request.scopeId === authUser.teamId ? 'own_envelope' : 'out_of_scope',
+      maxApproveUsd,
+    };
+  }
+  if (request.scopeType === 'user' && request.scopeId === authUser.userId) {
+    return { allowed: false, reason: 'own_envelope', maxApproveUsd };
+  }
+  const inTeamScope = userById?.get(request.scopeId)?.teamId === authUser.teamId;
+  return inTeamScope
+    ? { allowed: true, reason: null, maxApproveUsd }
+    : { allowed: false, reason: 'out_of_scope', maxApproveUsd };
+}
+
+export function canDecideTopUp(
+  request: Pick<
+    TopUpRequest,
+    'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'
+  >,
+  ctx: TopUpCanDecideContext,
+): boolean {
+  return evaluateTopUpCanDecide(request, ctx).allowed;
+}
+
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
   // List Top-Up requests with role-scoped visibility, server-computed `canDecide`, and pagination
   app.get('/api/v1/topups', async (req, reply) => {
@@ -231,29 +355,13 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     }
 
     const opsSettings = await services.repo.getOpsSettings();
-    const buAdminThreshold = opsSettings.topupBuAdminThresholdUsd ?? 0;
-    const orgAdminThreshold = opsSettings.topupOrgAdminThresholdUsd ?? 0;
-
-    const computeCanDecide = (t: TopUpRequest): boolean => {
-      if (t.status !== 'pending') return false;
-      if (!authUser) return true; // dev_open
-      if (authUser.userId === t.requesterUserId) return false;
-      if (authUser.role === 'org_admin') return true;
-      if (orgAdminThreshold > 0 && t.requestedUsd > orgAdminThreshold) return false;
-      if (authUser.role === 'bu_admin') {
-        if (t.scopeType === 'bu') return false;
-        if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
-        if (t.scopeType === 'team') return teamBuById?.get(t.scopeId) === authUser.buId;
-        return userById?.get(t.scopeId)?.buId === authUser.buId;
-      }
-      if (authUser.role === 'team_manager') {
-        if (buAdminThreshold > 0 && t.requestedUsd > buAdminThreshold) return false;
-        if (t.scopeType === 'bu' || t.scopeType === 'team') return false;
-        if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
-        return userById?.get(t.scopeId)?.teamId === authUser.teamId;
-      }
-      return false;
+    const canDecideCtx: TopUpCanDecideContext = {
+      authUser,
+      opsSettings,
+      userById,
+      teamBuById,
     };
+    const computeCanDecide = (t: TopUpRequest): boolean => canDecideTopUp(t, canDecideCtx);
 
     const total = scoped.length;
     const page = query.page ?? 1;

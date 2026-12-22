@@ -303,23 +303,23 @@ export function UserIdentitiesDrawer({
             <div className="flex flex-wrap items-start justify-between gap-2.5">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="truncate text-sm font-semibold text-ink">{user.displayName}</h3>
+                  <h3 className="truncate text-body font-semibold text-ink">{user.displayName}</h3>
                   <UserStatusTag status={user.userStatus} />
                   {hasConflict ? <StatusTag label="Identity Conflict" tone="alert" /> : null}
                 </div>
-                <p className="mt-0.5 font-mono-tabular text-xs text-mid">{user.email}</p>
+                <p className="mt-0.5 font-mono-tabular text-small text-mid">{user.email}</p>
               </div>
-              <div className="text-right text-xs">
+              <div className="text-right text-small">
                 <p className="font-medium text-ink">{formatRoleLabel(user.role)}</p>
-                <p className="text-[11px] text-muted">
+                <p className="text-caption text-muted">
                   {currentTeam ? `${currentTeam.name} · ${currentTeam.buName}` : user.teamId}
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-line bg-card p-3 text-xs sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-line bg-card p-3 text-small sm:grid-cols-3">
               <div>
-                <p className="flex items-center gap-1 text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                <p className="flex items-center gap-1 text-caption font-medium text-muted">
                   <Wallet className="h-3 w-3 text-plot" strokeWidth={1.75} />
                   Unified Monthly Cap
                 </p>
@@ -331,7 +331,7 @@ export function UserIdentitiesDrawer({
                 </p>
               </div>
               <div>
-                <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                <p className="text-caption font-medium text-muted">
                   Daily Cap &amp; Keys
                 </p>
                 <p className="mt-0.5 font-mono-tabular text-ink">
@@ -346,7 +346,7 @@ export function UserIdentitiesDrawer({
                 </p>
               </div>
               <div>
-                <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                <p className="text-caption font-medium text-muted">
                   Authoritative Source
                 </p>
                 <p className="mt-0.5 truncate font-medium text-ink" title={authoritativeSourceName ?? ''}>
@@ -355,7 +355,7 @@ export function UserIdentitiesDrawer({
               </div>
             </div>
 
-            <p className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-mid">
+            <p className="flex items-start gap-1.5 text-caption leading-relaxed text-mid">
               <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={1.75} />
               <span>
                 <strong>1 canonical user = 1 unified monthly/daily budget cap</strong> across all
@@ -387,12 +387,12 @@ export function UserIdentitiesDrawer({
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-xs font-semibold text-ink">
+                    <h3 className="text-small font-semibold text-ink">
                       Multi-IdP Assignment Conflict Detected
                     </h3>
                     <StatusTag label="Manual Review" tone="alert" />
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-ink">
+                  <p className="mt-1 text-small leading-relaxed text-ink">
                     {conflictDetail ||
                       'Multiple linked identity sources resolved different team or role assignments for this user. Choose the authoritative source below to clear the conflict.'}
                   </p>
@@ -402,7 +402,7 @@ export function UserIdentitiesDrawer({
               {canManageIdentity ? (
                 <form onSubmit={handleResolveConflict} className="space-y-3 rounded-lg border border-status-alert-border/80 bg-card p-3.5">
                   {resolveError ? (
-                    <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3 py-2 text-xs text-status-blocked">
+                    <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3 py-2 text-small text-status-blocked">
                       {resolveError}
                     </div>
                   ) : null}
@@ -501,7 +501,7 @@ export function UserIdentitiesDrawer({
                   </div>
                 </form>
               ) : (
-                <p className="text-[11.5px] font-medium text-status-alert">
+                <p className="text-caption font-medium text-status-alert">
                   Organization Administrator permission is required to resolve multi-IdP conflicts.
                 </p>
               )}
@@ -512,10 +512,10 @@ export function UserIdentitiesDrawer({
           <section className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h3 className="text-[13.5px] font-semibold text-ink">
+                <h3 className="text-small font-semibold text-ink">
                   Linked External Identities ({identities.length})
                 </h3>
-                <p className="text-[11.5px] text-muted">
+                <p className="text-caption text-muted">
                   External IdP subjects bound to this canonical user record.
                 </p>
               </div>
@@ -523,7 +523,7 @@ export function UserIdentitiesDrawer({
                 type="button"
                 disabled={loading}
                 onClick={() => void loadIdentities(user.userId)}
-                className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                className="ledger-btn-secondary h-8 px-2.5 text-small"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
@@ -542,7 +542,7 @@ export function UserIdentitiesDrawer({
                   className="mx-auto h-4 w-4 animate-spin text-plot"
                   strokeWidth={1.75}
                 />
-                <p className="mt-2 text-xs text-mid">Loading linked external identities…</p>
+                <p className="mt-2 text-small text-mid">Loading linked external identities…</p>
               </div>
             ) : identities.length === 0 ? (
               <div className="rounded-xl border border-line bg-card">
@@ -585,13 +585,13 @@ export function UserIdentitiesDrawer({
                               label={formatIdpProviderLabel(link.idpProvider)}
                               tone={providerTagTone(link.idpProvider)}
                             />
-                            <span className="text-xs font-semibold text-ink">{sourceName}</span>
+                            <span className="text-small font-semibold text-ink">{sourceName}</span>
                             {link.isAuthoritative ? (
                               <StatusTag label="Authoritative" tone="cobalt" />
                             ) : null}
                             <StatusTag label={statusSpec.label} tone={statusSpec.tone} />
                           </div>
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px]">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-caption">
                             <span className="inline-flex items-center gap-1 font-mono-tabular text-ink">
                               {link.externalEmail}
                               {link.emailVerified ? (
@@ -604,7 +604,7 @@ export function UserIdentitiesDrawer({
                             </span>
                             <span className="text-line">·</span>
                             <span
-                              className="max-w-[260px] truncate font-mono-tabular text-[11px] text-muted"
+                              className="max-w-[260px] truncate font-mono-tabular text-caption text-muted"
                               title={link.idpSubject}
                             >
                               sub: {link.idpSubject}
@@ -621,15 +621,15 @@ export function UserIdentitiesDrawer({
                                   data-testid={`confirm-unlink-identity-${link.identityId}`}
                                   disabled={unlinkingId === link.identityId}
                                   onClick={() => void handleUnlinkIdentity(link)}
-                                  className="rounded-md bg-status-blocked px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                  className="ledger-btn-danger h-8 px-2.5 text-caption"
                                 >
-                                  {unlinkingId === link.identityId ? 'Unlinking…' : 'Confirm Unlink'}
+                                  {unlinkingId === link.identityId ? 'Unlinking…' : 'Confirm unlink'}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => setConfirmUnlinkId(null)}
                                   disabled={unlinkingId === link.identityId}
-                                  className="rounded-md border border-line bg-card px-2 py-1 text-[11px] text-mid hover:bg-well"
+                                  className="rounded-md border border-line bg-card px-2 py-1 text-caption text-mid hover:bg-well"
                                 >
                                   Cancel
                                 </button>
@@ -639,7 +639,7 @@ export function UserIdentitiesDrawer({
                                 type="button"
                                 data-testid={`btn-unlink-identity-${link.identityId}`}
                                 onClick={() => setConfirmUnlinkId(link.identityId)}
-                                className="ledger-btn-secondary h-7 px-2.5 text-[11.5px] text-mid hover:border-status-blocked-border hover:bg-status-blocked-bg/50 hover:text-status-blocked"
+                                className="ledger-btn-secondary h-7 px-2.5 text-caption text-mid hover:border-status-blocked-border hover:bg-status-blocked-bg/50 hover:text-status-blocked"
                               >
                                 <Unlink className="h-3 w-3" strokeWidth={1.75} />
                                 Unlink
@@ -648,7 +648,7 @@ export function UserIdentitiesDrawer({
                           ) : canManageIdentity && !isUnlinked ? (
                             <span
                               title="Cannot unlink the user's last active external identity"
-                              className="rounded-md border border-line bg-paper px-2 py-1 text-[10.5px] text-muted"
+                              className="rounded-md border border-line bg-paper px-2 py-1 text-caption text-muted"
                             >
                               Only active link
                             </span>
@@ -656,7 +656,7 @@ export function UserIdentitiesDrawer({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-caption">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-muted">Groups:</span>
                           {link.lastGroups.length === 0 ? (
@@ -666,13 +666,13 @@ export function UserIdentitiesDrawer({
                               {visibleGroups.map((g) => (
                                 <span
                                   key={g}
-                                  className="rounded border border-line bg-paper px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-ink"
+                                  className="rounded border border-line bg-paper px-1.5 py-0.5 font-mono-tabular text-caption text-ink"
                                 >
                                   {g}
                                 </span>
                               ))}
                               {hiddenGroups > 0 ? (
-                                <span className="font-mono-tabular text-[10.5px] text-muted">
+                                <span className="font-mono-tabular text-caption text-muted">
                                   +{hiddenGroups} more
                                 </span>
                               ) : null}
@@ -680,7 +680,7 @@ export function UserIdentitiesDrawer({
                           )}
                         </div>
                         <span
-                          className="shrink-0 font-mono-tabular text-[10.5px] text-muted"
+                          className="shrink-0 font-mono-tabular text-caption text-muted"
                           title={formatDateTime(link.lastSeenAt)}
                         >
                           Last seen {formatRelativeTime(link.lastSeenAt)}

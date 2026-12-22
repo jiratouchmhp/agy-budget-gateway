@@ -80,6 +80,7 @@ export function SlideOverDrawer({
           aria-label={title}
         >
           <motion.div
+            aria-hidden="true"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -98,9 +99,9 @@ export function SlideOverDrawer({
           >
             <header className="flex items-start justify-between gap-4 border-b border-line px-6 py-4">
               <div className="min-w-0">
-                <h2 className="truncate text-[16px] font-semibold text-ink">{title}</h2>
+                <h2 className="truncate text-lead font-semibold text-ink" title={title}>{title}</h2>
                 {subtitle ? (
-                  <p className="mt-0.5 text-xs text-muted">{subtitle}</p>
+                  <p className="mt-0.5 text-small text-muted">{subtitle}</p>
                 ) : null}
               </div>
               <button
@@ -108,9 +109,9 @@ export function SlideOverDrawer({
                 id={testId ? `${testId}-close` : undefined}
                 onClick={onClose}
                 aria-label="Close drawer"
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                className="inline-flex h-10 w-10 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
               >
-                <X className="h-4 w-4" strokeWidth={1.75} />
+                <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
               </button>
             </header>
 

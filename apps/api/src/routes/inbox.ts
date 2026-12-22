@@ -1,0 +1,127 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import type { InboxKind } from '@agy/shared';
+import {
+  InboxHttpError,
+  closeInboxItem,
+  getInboxItemDetail,
+  listInbox,
+} from '../services/inbox.js';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  resolveActorEmail,
+  type AppServices,
+} from './context.js';
+
+const InboxKindEnum = z.enum(['request', 'budget', 'spend', 'security', 'access']);
+
+const InboxListQuerySchema = z.object({
+  kind: z
+    .preprocess((val) => {
+      if (typeof val !== 'string') return undefined;
+      const trimmed = val.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    }, InboxKindEnum.optional()),
+  page: z.coerce.number().int().min(1).max(10_000).optional().default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).optional().default(25),
+});
+
+const InboxCloseBodySchema = z.object({
+  action: z.enum(['acknowledge', 'resolve']),
+  note: z
+    .union([z.literal(''), z.null(), z.string().trim().max(1000)])
+    .transform((val) => (typeof val === 'string' && val.length > 0 ? val : undefined))
+    .optional(),
+});
+
+export function registerInboxRoutes(app: FastifyInstance, services: AppServices): void {
+  // Unified role-scoped Inbox list with counts across all 5 kinds
+  app.get('/api/v1/inbox', async (req, reply) => {
+    const query = parseOrReply(InboxListQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role === 'developer') {
+      return reply.code(403).send({
+        error: 'Developers do not have access to the console Inbox',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    return listInbox(services, {
+      authUser,
+      kind: query.kind as InboxKind | undefined,
+      page: query.page,
+      pageSize: query.pageSize,
+      log: req.log,
+    });
+  });
+
+  // Reading pane detail for a single Inbox item (404 when gone or not visible)
+  app.get<{ Params: { id: string } }>('/api/v1/inbox/:id', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role === 'developer') {
+      return reply.code(403).send({
+        error: 'Developers do not have access to the console Inbox',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const detail = await getInboxItemDetail(services, req.params.id, { authUser });
+    if (!detail) {
+      return reply.code(404).send({
+        error: 'Inbox item not found',
+        code: 'NOT_FOUND',
+      });
+    }
+    return detail;
+  });
+
+  // Close a budget, spend, or security Inbox item (idempotent, records admin audit log)
+  app.post<{ Params: { id: string } }>('/api/v1/inbox/:id/close', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && (authUser.role === 'developer' || authUser.role === 'finops_viewer')) {
+      return reply.code(403).send({
+        error: `Role '${authUser.role}' cannot close Inbox items`,
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const input = parseOrReply(InboxCloseBodySchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const actorEmail = resolveActorEmail(req, 'ops-admin@enterprise.local');
+
+    try {
+      const result = await closeInboxItem(services, req.params.id, {
+        authUser,
+        actorEmail,
+        action: input.action,
+        note: input.note,
+      });
+
+      if (result.audit) {
+        await recordAdminAudit(services, req, {
+          action: 'inbox.close',
+          targetType: result.audit.targetType,
+          targetId: result.audit.targetId,
+          buId: result.audit.buId ?? null,
+          summary: result.audit.summary,
+          after: result.audit.after,
+        });
+      }
+
+      return result.response;
+    } catch (err) {
+      if (err instanceof InboxHttpError) {
+        return reply.code(err.statusCode).send({
+          error: err.message,
+          code: err.code,
+        });
+      }
+      throw err;
+    }
+  });
+}

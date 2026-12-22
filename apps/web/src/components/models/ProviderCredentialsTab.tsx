@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ModelProvider,
   ProviderCredential,
-  ProviderCredentialStatus,
   ProviderCredentialStorageMode,
   ProviderCredentialTestResponse,
 } from '@agy/shared';
@@ -11,58 +10,37 @@ import {
   containsEnvInterpolation,
   isSafeHttpsIssuerUrl,
 } from '@agy/shared';
-import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
-  Cloud,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Lock,
-  Play,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  ShieldCheck,
-  Trash2,
-  XCircle,
-} from 'lucide-react';
+import { CheckCircle2, Eye, EyeOff, Play, RotateCcw, XCircle } from 'lucide-react';
 import {
   ApiError,
   createProviderCredential,
   deleteProviderCredential,
-  getModelOnboardingReadiness,
   getProviderCredentials,
   rotateProviderCredential,
   testProviderCredential,
 } from '../../api/client';
-import { ErrorBanner, LoadingLedger } from '../PageState';
-import { PrelineEmptyState, SignalStrengthBars } from '../preline/PrelinePrimitives';
-import { SlideOverDrawer } from '../SlideOverDrawer';
-import { StatusTag } from '../StatusTag';
-import { useToast } from '../ToastProvider';
+import { formatHumanDate } from '../finops/finopsFormat';
 import {
-  formatDateTime,
   formatLatency,
   formatProviderLabel,
   formatRelativeTime,
-  formatShortDate,
   pluralize,
 } from '../../utils/format';
+import { SlideOverDrawer } from '../SlideOverDrawer';
+import { StatusTag } from '../StatusTag';
+import { useToast } from '../ToastProvider';
+import { Dialog } from '../ui/Dialog';
+import { MenuButton, type MenuItem } from '../ui/Menu';
+import { EmptyNote, LoadError, Skeleton } from '../ui/Page';
 
 export interface ProviderCredentialsTabProps {
-  /** Whether the active user can add, rotate, or delete credentials (Org Admin). */
   canManageCredentials?: boolean;
-  /** Optional parent-managed credentials list; when omitted, fetched automatically. */
   credentials?: ProviderCredential[];
-  /** Optional parent-supplied vault policy flag; auto-synced from GET /api/v1/model-credentials. */
   allowManagedVaultApiKeys?: boolean;
-  /** Optional GCP project ID hint used in Secret Manager agy-ext-* examples. */
   gcpProjectId?: string | null;
-  /** Optional Gateway service account email displayed on the built-in ADC row. */
   gatewayServiceAccountEmail?: string | null;
-  /** Optional callback triggered after any create, rotate, delete, or persisted test. */
+  addDrawerOpen?: boolean;
+  onAddDrawerOpenChange?: (open: boolean) => void;
   onCredentialsChanged?: () => void | Promise<void>;
 }
 
@@ -79,21 +57,20 @@ const EXTERNAL_PROVIDER_OPTIONS: ModelProvider[] = [
 ];
 
 const PROVIDER_API_BASE_PLACEHOLDER: Record<ModelProvider, string> = {
-  anthropic: 'https://api.anthropic.com (optional default)',
-  openai: 'https://api.openai.com/v1 (optional default)',
-  xai: 'https://api.x.ai/v1 (optional default)',
+  anthropic: 'https://api.anthropic.com (optional)',
+  openai: 'https://api.openai.com/v1 (optional)',
+  xai: 'https://api.x.ai/v1 (optional)',
   azure_openai: 'https://<resource-name>.openai.azure.com (required)',
-  deepseek: 'https://api.deepseek.com/v1 (optional default)',
-  mistral: 'https://api.mistral.ai/v1 (optional default)',
-  meta: 'https://api.llama.com/compat/v1 (optional default)',
+  deepseek: 'https://api.deepseek.com/v1 (optional)',
+  mistral: 'https://api.mistral.ai/v1 (optional)',
+  meta: 'https://api.llama.com/compat/v1 (optional)',
   custom_openai: 'https://llm-gateway.example.com/v1 (required)',
-  google: 'https://generativelanguage.googleapis.com (optional default)',
+  google: 'https://generativelanguage.googleapis.com (optional)',
 };
 
 function dateInputToIsoEndOfDay(dateStr: string): string | null {
   const trimmed = dateStr.trim();
-  if (!trimmed) return null;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+  if (!trimmed || !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
   return `${trimmed}T23:59:59Z`;
 }
 
@@ -103,50 +80,31 @@ function isoToDateInput(iso: string | null | undefined): string {
   return match ? match[1] : '';
 }
 
-function credentialStatusTag(status: ProviderCredentialStatus): {
-  label: string;
-  tone: 'healthy' | 'alert' | 'blocked' | 'neutral';
-} {
-  switch (status) {
-    case 'verified':
-      return { label: 'Verified', tone: 'healthy' };
-    case 'unverified':
-      return { label: 'Unverified', tone: 'alert' };
-    case 'error':
-      return { label: 'Error', tone: 'blocked' };
-    case 'disabled':
-      return { label: 'Disabled', tone: 'neutral' };
-  }
-}
-
-function storageModeBadge(mode: ProviderCredentialStorageMode): {
-  label: string;
-  tone: 'healthy' | 'cobalt' | 'alert';
-} {
+function storageModeLabel(mode: ProviderCredentialStorageMode): string {
   switch (mode) {
     case 'gcp_adc_keyless':
-      return { label: 'Keyless ADC', tone: 'healthy' };
+      return 'Keyless Google Cloud (ADC)';
     case 'gcp_secret_manager':
-      return { label: 'Secret Manager', tone: 'cobalt' };
+      return 'Secret Manager';
     case 'litellm_encrypted_vault':
-      return { label: 'Encrypted Vault', tone: 'alert' };
+      return 'Encrypted vault';
   }
 }
 
 function validateSecretManagerRefClient(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return 'Enter a GCP Secret Manager reference (projects/<project>/secrets/agy-ext-<name>/versions/latest).';
+    return 'Enter a Google Cloud Secret Manager reference (projects/<project>/secrets/agy-ext-<name>/versions/latest).';
   }
   if (containsEnvInterpolation(trimmed)) {
-    return 'Environment variable interpolation (os.environ/ or ${...}) is not allowed.';
+    return 'Environment variable interpolation is not allowed.';
   }
   if (!SAFE_SECRET_MANAGER_REF_REGEX.test(trimmed)) {
-    return 'Secret ref must match projects/<project>/secrets/agy-ext-<name>[/versions/<num|latest>].';
+    return 'Secret reference must match projects/<project>/secrets/agy-ext-<name>[/versions/<num|latest>].';
   }
   const secretMatch = /\/secrets\/([^/]+)/.exec(trimmed);
   if (!secretMatch || !secretMatch[1].startsWith('agy-ext-')) {
-    return 'External secrets must use the agy-ext- prefix (platform secrets are blocked).';
+    return 'External secrets must start with agy-ext- so platform secrets stay protected.';
   }
   return null;
 }
@@ -155,25 +113,40 @@ function validateApiBaseClient(raw: string, provider: ModelProvider): string | n
   const trimmed = raw.trim();
   if (!trimmed) {
     if (provider === 'azure_openai' || provider === 'custom_openai') {
-      return `An https:// API Base URL is required for ${formatProviderLabel(provider)}.`;
+      return `An https:// API base address is required for ${formatProviderLabel(provider)}.`;
     }
     return null;
   }
   if (containsEnvInterpolation(trimmed)) {
-    return 'API Base URL must not contain environment variable interpolation.';
+    return 'API base address cannot contain environment variable interpolation.';
   }
   if (!isSafeHttpsIssuerUrl(trimmed)) {
-    return 'API Base URL must be a public https:// endpoint (localhost, RFC1918, and cloud metadata hosts are blocked).';
+    return 'API base address must be a public https:// address.';
   }
   return null;
+}
+
+function expiryMeta(expiresAt: string | null | undefined): {
+  label: string;
+  tone: 'plain' | 'alert' | 'blocked';
+} {
+  if (!expiresAt) return { label: 'No expiry set', tone: 'plain' };
+  const ts = Date.parse(expiresAt);
+  if (Number.isNaN(ts)) return { label: expiresAt, tone: 'plain' };
+  const days = Math.ceil((ts - Date.now()) / 86_400_000);
+  if (days < 0) return { label: `Expired (${formatHumanDate(expiresAt)})`, tone: 'blocked' };
+  if (days <= 30) return { label: `Expires ${formatHumanDate(expiresAt)}`, tone: 'alert' };
+  return { label: formatHumanDate(expiresAt), tone: 'plain' };
 }
 
 export function ProviderCredentialsTab({
   canManageCredentials = true,
   credentials: externalCredentials,
   allowManagedVaultApiKeys: externalAllowVault,
-  gcpProjectId: gcpProjectIdProp = null,
+  gcpProjectId = null,
   gatewayServiceAccountEmail = null,
+  addDrawerOpen,
+  onAddDrawerOpenChange,
   onCredentialsChanged,
 }: ProviderCredentialsTabProps) {
   const { pushToast } = useToast();
@@ -182,19 +155,24 @@ export function ProviderCredentialsTab({
   const [allowManagedVaultApiKeys, setAllowManagedVaultApiKeys] = useState<boolean>(
     externalAllowVault ?? false,
   );
-  const [resolvedGcpProjectId, setResolvedGcpProjectId] = useState<string | null>(gcpProjectIdProp);
   const [loading, setLoading] = useState<boolean>(externalCredentials === undefined);
   const [error, setError] = useState<string | null>(null);
 
-  // Built-in Vertex ADC live status probe state
   const [testingAdc, setTestingAdc] = useState(false);
   const [adcProbeResult, setAdcProbeResult] = useState<ProviderCredentialTestResponse | null>(null);
-
-  // Row-level live test state (for GCP Secret Manager credentials)
   const [testingRowId, setTestingRowId] = useState<string | null>(null);
 
-  // Add External Credential Drawer state
-  const [addOpen, setAddOpen] = useState(false);
+  // Add drawer
+  const [internalAddOpen, setInternalAddOpen] = useState(false);
+  const addOpen = addDrawerOpen !== undefined ? addDrawerOpen : internalAddOpen;
+  const setAddOpen = useCallback(
+    (next: boolean) => {
+      if (onAddDrawerOpenChange) onAddDrawerOpenChange(next);
+      else setInternalAddOpen(next);
+    },
+    [onAddDrawerOpenChange],
+  );
+
   const [addStorageMode, setAddStorageMode] =
     useState<ProviderCredentialStorageMode>('gcp_secret_manager');
   const [addProvider, setAddProvider] = useState<ModelProvider>('anthropic');
@@ -211,7 +189,7 @@ export function ProviderCredentialsTab({
   const [addSaving, setAddSaving] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
 
-  // Rotate Key Drawer state
+  // Rotate drawer
   const [rotateTarget, setRotateTarget] = useState<ProviderCredential | null>(null);
   const [rotateSecretRef, setRotateSecretRef] = useState('');
   const [rotateApiKey, setRotateApiKey] = useState('');
@@ -226,29 +204,10 @@ export function ProviderCredentialsTab({
   const [rotating, setRotating] = useState(false);
   const [rotateError, setRotateError] = useState<string | null>(null);
 
-  // Inline Delete Confirmation state
+  // Delete dialog
   const [deleteTarget, setDeleteTarget] = useState<ProviderCredential | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-
-  // Sync optional controlled props when parent updates them
-  useEffect(() => {
-    if (externalCredentials !== undefined) {
-      setCredentials(externalCredentials);
-    }
-  }, [externalCredentials]);
-
-  useEffect(() => {
-    if (externalAllowVault !== undefined) {
-      setAllowManagedVaultApiKeys(externalAllowVault);
-    }
-  }, [externalAllowVault]);
-
-  useEffect(() => {
-    if (gcpProjectIdProp !== null) {
-      setResolvedGcpProjectId(gcpProjectIdProp);
-    }
-  }, [gcpProjectIdProp]);
 
   const loadCredentials = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -258,7 +217,7 @@ export function ProviderCredentialsTab({
       setCredentials(res.credentials);
       setAllowManagedVaultApiKeys(res.allowManagedVaultApiKeys);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load provider credentials');
+      setError(err instanceof Error ? err.message : 'Provider keys could not be loaded.');
     } finally {
       setLoading(false);
     }
@@ -268,25 +227,26 @@ export function ProviderCredentialsTab({
     void loadCredentials(externalCredentials !== undefined);
   }, [loadCredentials, externalCredentials]);
 
-  // Resolve default GCP project ID from readiness endpoint if not provided by parent
+  // Reset Add drawer fields whenever it opens
   useEffect(() => {
-    if (gcpProjectIdProp) return;
-    let active = true;
-    void getModelOnboardingReadiness()
-      .then((res) => {
-        if (!active) return;
-        if (res.defaultGcpProjectId) {
-          setResolvedGcpProjectId(res.defaultGcpProjectId);
-        }
-        setAllowManagedVaultApiKeys(res.allowManagedVaultApiKeys);
-      })
-      .catch(() => {
-        // Non-blocking hint lookup
-      });
-    return () => {
-      active = false;
-    };
-  }, [gcpProjectIdProp]);
+    if (!addOpen) return;
+    setAddStorageMode('gcp_secret_manager');
+    setAddProvider('anthropic');
+    setAddName('');
+    setAddSecretRef(
+      gcpProjectId
+        ? `projects/${gcpProjectId}/secrets/agy-ext-anthropic-prod/versions/latest`
+        : '',
+    );
+    setAddApiKey('');
+    setShowAddApiKey(false);
+    setAddApiBase('');
+    setAddApiVersion('2024-10-21');
+    setAddExpiresDate('');
+    setAddTestResult(null);
+    setAddTestStale(false);
+    setAddError(null);
+  }, [addOpen, gcpProjectId]);
 
   const externalOnlyCredentials = useMemo(
     () => credentials.filter((c) => c.storageMode !== 'gcp_adc_keyless'),
@@ -309,30 +269,8 @@ export function ProviderCredentialsTab({
     rotateTestResult?.ok && rotateTestedFingerprint === rotateCandidateFingerprint,
   );
 
-  function openAddDrawer() {
-    if (!canManageCredentials) return;
-    setAddStorageMode('gcp_secret_manager');
-    setAddProvider('anthropic');
-    setAddName('');
-    setAddSecretRef(
-      resolvedGcpProjectId
-        ? `projects/${resolvedGcpProjectId}/secrets/agy-ext-anthropic-prod/versions/latest`
-        : '',
-    );
-    setAddApiKey('');
-    setShowAddApiKey(false);
-    setAddApiBase('');
-    setAddApiVersion('2024-10-21');
-    setAddExpiresDate('');
-    setAddTestResult(null);
-    setAddTestStale(false);
-    setAddError(null);
-    setAddOpen(true);
-  }
-
   function closeAddDrawer() {
     if (addSaving) return;
-    // Clear write-only secret material immediately from component memory
     setAddApiKey('');
     setShowAddApiKey(false);
     setAddOpen(false);
@@ -343,26 +281,21 @@ export function ProviderCredentialsTab({
   }
 
   function validateAddForm(): string | null {
-    if (addName.trim().length < 2) {
-      return 'Enter a Display Name (at least 2 characters).';
-    }
+    if (addName.trim().length < 2) return 'Enter a display name of at least 2 characters.';
     const baseErr = validateApiBaseClient(addApiBase, addProvider);
     if (baseErr) return baseErr;
 
     if (addStorageMode === 'gcp_secret_manager') {
-      const refErr = validateSecretManagerRefClient(addSecretRef);
-      if (refErr) return refErr;
-    } else if (addStorageMode === 'litellm_encrypted_vault') {
-      if (!allowManagedVaultApiKeys) {
-        return 'Managed Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).';
-      }
-      const trimmedKey = addApiKey.trim();
-      if (trimmedKey.length < 4) {
-        return 'Enter a valid external provider API key (minimum 4 characters).';
-      }
-      if (containsEnvInterpolation(trimmedKey)) {
-        return 'API key must not contain environment variable interpolation (os.environ/ or ${...}).';
-      }
+      return validateSecretManagerRefClient(addSecretRef);
+    }
+    if (!allowManagedVaultApiKeys) {
+      return 'Managed encrypted vault keys are turned off in Guardrails. Use Google Cloud Secret Manager instead.';
+    }
+    if (addApiKey.trim().length < 4) {
+      return 'Enter a valid provider API key.';
+    }
+    if (containsEnvInterpolation(addApiKey)) {
+      return 'API key cannot contain environment variable interpolation.';
     }
     return null;
   }
@@ -380,15 +313,13 @@ export function ProviderCredentialsTab({
         setAddError(refErr);
         return;
       }
-    } else if (addStorageMode === 'litellm_encrypted_vault') {
+    } else {
       if (!allowManagedVaultApiKeys) {
-        setAddError(
-          'Managed Encrypted Vault API keys are disabled by enterprise policy. Use GCP Secret Manager (agy-ext-*).',
-        );
+        setAddError('Managed encrypted vault keys are turned off in Guardrails.');
         return;
       }
       if (addApiKey.trim().length < 4) {
-        setAddError('Enter an API key before running a live connectivity test.');
+        setAddError('Enter an API key before testing.');
         return;
       }
     }
@@ -410,8 +341,7 @@ export function ProviderCredentialsTab({
       });
       setAddTestResult(res);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Credential connectivity test failed';
-      setAddError(msg);
+      setAddError(err instanceof Error ? err.message : 'Connection test failed.');
       setAddTestResult(null);
     } finally {
       setAddTesting(false);
@@ -447,16 +377,13 @@ export function ProviderCredentialsTab({
       setAddOpen(false);
       pushToast({
         variant: 'success',
-        title: `Added credential "${created.name}"`,
-        description:
-          created.storageMode === 'gcp_secret_manager'
-            ? 'Registered GCP Secret Manager reference (zero plaintext stored in Control Plane).'
-            : 'Encrypted credential metadata saved; raw API key never stored in Control Plane DB.',
+        title: `Saved provider key "${created.name}"`,
+        description: 'Raw API keys are never shown again after saving.',
       });
       await loadCredentials(true);
       await onCredentialsChanged?.();
     } catch (err) {
-      setAddError(err instanceof Error ? err.message : 'Failed to save provider credential');
+      setAddError(err instanceof Error ? err.message : 'Could not save provider key.');
     } finally {
       setAddSaving(false);
     }
@@ -473,14 +400,14 @@ export function ProviderCredentialsTab({
       setAdcProbeResult(res);
       pushToast({
         variant: res.ok ? 'success' : 'warning',
-        title: res.ok ? 'GCP Vertex AI ADC Verified' : 'Vertex AI ADC Advisory',
+        title: res.ok ? 'Google Cloud Vertex AI access verified' : 'Google Cloud access check failed',
         description: res.message,
       });
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'ADC probe failed',
-        description: err instanceof Error ? err.message : 'Unable to probe Vertex AI ADC',
+        title: 'Connection test failed',
+        description: err instanceof Error ? err.message : 'Could not verify Google Cloud access.',
       });
     } finally {
       setTestingAdc(false);
@@ -500,7 +427,7 @@ export function ProviderCredentialsTab({
         variant: res.ok ? 'success' : 'warning',
         title: res.ok
           ? `Verified "${cred.name}" (${formatLatency(res.latencyMs)})`
-          : `Verification failed for "${cred.name}"`,
+          : `Test failed for "${cred.name}"`,
         description: res.message,
       });
       await loadCredentials(true);
@@ -508,8 +435,8 @@ export function ProviderCredentialsTab({
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Credential test failed',
-        description: err instanceof Error ? err.message : 'Unable to test credential',
+        title: 'Test failed',
+        description: err instanceof Error ? err.message : 'Could not test provider key.',
       });
     } finally {
       setTestingRowId(null);
@@ -544,19 +471,17 @@ export function ProviderCredentialsTab({
         setRotateError(refErr);
         return false;
       }
-    } else if (target.storageMode === 'litellm_encrypted_vault') {
+    } else {
       if (!allowManagedVaultApiKeys) {
-        setRotateError(
-          'Managed Encrypted Vault keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
-        );
+        setRotateError('Managed encrypted vault keys are turned off in Guardrails.');
         return false;
       }
       if (rotateApiKey.trim().length < 4) {
-        setRotateError('Enter the replacement API key (minimum 4 characters) before testing.');
+        setRotateError('Enter the replacement API key before testing.');
         return false;
       }
       if (containsEnvInterpolation(rotateApiKey)) {
-        setRotateError('Replacement API key must not contain environment variable interpolation.');
+        setRotateError('Replacement API key cannot contain environment variable interpolation.');
         return false;
       }
     }
@@ -576,13 +501,10 @@ export function ProviderCredentialsTab({
       });
       setRotateTestResult(res);
       setRotateTestedFingerprint(fpAtStart);
-      if (!res.ok) {
-        setRotateError(res.message);
-      }
+      if (!res.ok) setRotateError(res.message);
       return res.ok;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Live verification of replacement key failed';
-      setRotateError(msg);
+      setRotateError(err instanceof Error ? err.message : 'Replacement key test failed.');
       setRotateTestResult(null);
       setRotateTestedFingerprint(null);
       return false;
@@ -596,7 +518,6 @@ export function ProviderCredentialsTab({
     if (!rotateTarget) return;
     setRotateError(null);
 
-    // Strictly verify live FIRST before rotating any bound LiteLLM models
     if (!isRotateTestFreshPass) {
       const passed = await runRotateLiveTest(rotateTarget);
       if (!passed) return;
@@ -620,13 +541,13 @@ export function ProviderCredentialsTab({
         title: `Rotated "${updated.name}"`,
         description:
           boundCount > 0
-            ? `Verified live and atomically updated ${pluralize(boundCount, 'bound LiteLLM model route')}.`
-            : 'Verified live and updated credential version in the vault.',
+            ? `Verified and updated ${pluralize(boundCount, 'connected model')}.`
+            : 'Verified and updated the saved key reference.',
       });
       await loadCredentials(true);
       await onCredentialsChanged?.();
     } catch (err) {
-      setRotateError(err instanceof Error ? err.message : 'Failed to rotate credential');
+      setRotateError(err instanceof Error ? err.message : 'Could not rotate provider key.');
     } finally {
       setRotating(false);
     }
@@ -640,448 +561,248 @@ export function ProviderCredentialsTab({
       await deleteProviderCredential(deleteTarget.credentialId);
       pushToast({
         variant: 'info',
-        title: `Deleted credential "${deleteTarget.name}"`,
-        description: 'Removed external provider credential metadata from the vault.',
+        title: `Deleted provider key "${deleteTarget.name}"`,
       });
       setDeleteTarget(null);
       await loadCredentials(true);
       await onCredentialsChanged?.();
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'CREDENTIAL_IN_USE') {
-        setDeleteError(err.message);
-      } else {
-        setDeleteError(err instanceof Error ? err.message : 'Unable to delete provider credential');
-      }
+      setDeleteError(
+        err instanceof ApiError && err.code === 'CREDENTIAL_IN_USE'
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Could not delete provider key.',
+      );
     } finally {
       setDeleting(false);
     }
   }
 
   if (loading && credentials.length === 0) {
-    return <LoadingLedger rows={4} />;
+    return <Skeleton className="h-60 w-full" />;
   }
+
   if (error && credentials.length === 0) {
-    return <ErrorBanner message={error} onRetry={() => void loadCredentials(false)} />;
+    return <LoadError what="Provider keys" detail={error} onRetry={() => void loadCredentials(false)} />;
   }
 
   return (
-    <div className="space-y-4" data-testid="provider-credentials-tab">
-      {/* Inline Delete Confirmation / CREDENTIAL_IN_USE Guard Banner */}
-      {deleteTarget ? (
-        <section
-          role="alertdialog"
-          aria-label="Confirm provider credential deletion"
-          data-testid="delete-credential-confirm-banner"
-          className={`preline-card flex flex-wrap items-center justify-between gap-4 p-4 ${
-            (deleteTarget.boundModelCount ?? 0) > 0
-              ? 'border-status-alert-border bg-status-alert-bg/55'
-              : 'border-status-blocked-border bg-status-blocked-bg/55'
-          }`}
-        >
-          <div className="flex items-start gap-3">
-            <AlertTriangle
-              className={`mt-0.5 h-4 w-4 shrink-0 ${
-                (deleteTarget.boundModelCount ?? 0) > 0
-                  ? 'text-status-alert'
-                  : 'text-status-blocked'
-              }`}
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <div className="space-y-1 text-xs">
-              {(deleteTarget.boundModelCount ?? 0) > 0 ? (
-                <>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="font-semibold text-status-alert">
-                      Cannot delete &ldquo;{deleteTarget.name}&rdquo; — credential is in active use
-                    </p>
-                    <StatusTag label="CREDENTIAL_IN_USE" tone="alert" mono />
-                  </div>
-                  <p className="text-mid">
-                    <strong className="font-mono-tabular text-ink">
-                      {pluralize(deleteTarget.boundModelCount ?? 0, 'model')}
-                    </strong>{' '}
-                    currently reference this credential. Reassign or remove those model routes
-                    before deleting this credential.
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p className="font-semibold text-status-blocked">
-                    Delete credential &ldquo;{deleteTarget.name}&rdquo; (
-                    {formatProviderLabel(deleteTarget.provider)})?
-                  </p>
-                  <p className="text-mid">
-                    Removes this credential from the Control Plane vault. Underlying GCP Secret
-                    Manager secrets are untouched and remain managed in Google Cloud.
-                  </p>
-                </>
-              )}
-              {deleteError ? (
-                <p
-                  data-testid="delete-credential-error"
-                  className="font-medium text-status-blocked"
-                >
-                  {deleteError}
+    <div className="space-y-5" data-testid="provider-credentials-tab">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-small text-mid">
+        <p>
+          Raw API keys are never displayed after saving.{' '}
+          {allowManagedVaultApiKeys
+            ? 'Both Google Cloud Secret Manager references and managed encrypted vault keys are allowed.'
+            : 'Only Google Cloud Secret Manager references are allowed by Guardrails policy.'}
+        </p>
+      </div>
+
+      <div className="relative overflow-x-auto rounded-xl border border-line bg-card">
+        <table className="w-full border-collapse text-left text-body">
+          <thead>
+            <tr>
+              <th scope="col" className="ledger-th">
+                Provider and name
+              </th>
+              <th scope="col" className="ledger-th">
+                Storage
+              </th>
+              <th scope="col" className="ledger-th">
+                Key reference
+              </th>
+              <th scope="col" className="ledger-th text-right">
+                Models
+              </th>
+              <th scope="col" className="ledger-th">
+                Expiry
+              </th>
+              <th scope="col" className="ledger-th">
+                Status
+              </th>
+              <th scope="col" aria-label="Actions" className="ledger-th text-right" />
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {/* Built-in keyless Google Cloud ADC row */}
+            <tr data-testid="credential-row-gcp-adc-keyless" className="hover:bg-surface-hover">
+              <td className="px-3.5 py-3 align-top">
+                <p className="font-semibold text-ink">Google Cloud Vertex AI</p>
+                <p className="mt-0.5 text-small text-muted">
+                  {gatewayServiceAccountEmail || gcpProjectId || 'Built-in service account'}
                 </p>
-              ) : null}
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={deleting}
-              onClick={() => {
-                setDeleteTarget(null);
-                setDeleteError(null);
-              }}
-              className="ledger-btn-secondary text-xs"
-            >
-              {(deleteTarget.boundModelCount ?? 0) > 0 ? 'Dismiss' : 'Cancel'}
-            </button>
-            {(deleteTarget.boundModelCount ?? 0) === 0 ? (
-              <button
-                type="button"
-                data-testid="btn-confirm-delete-credential"
-                disabled={deleting}
-                onClick={() => void handleConfirmDelete()}
-                className="ledger-btn-danger text-xs"
-              >
-                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                {deleting ? 'Deleting…' : 'Confirm Delete'}
-              </button>
-            ) : null}
-          </div>
-        </section>
-      ) : null}
-
-      {/* Preline Admin Credential Vault Card + Hairline Table */}
-      <section className="preline-card overflow-hidden bg-card">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-ink">Provider Credential Vault</h2>
-              <StatusTag
-                label={allowManagedVaultApiKeys ? 'SM + VAULT' : 'SECRET MANAGER ONLY'}
-                tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
-                mono
-              />
-            </div>
-            <p className="mt-0.5 text-xs text-muted">
-              Keyless GCP Vertex AI ADC and external vendor credentials with live test-before-rotate.
-              Zero plaintext keys stored in Control Plane DB.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!canManageCredentials ? (
-              <StatusTag label="Read-only · Org Admin required" tone="neutral" />
-            ) : null}
-            <button
-              type="button"
-              data-testid="credentials-refresh-btn"
-              aria-label="Refresh provider credentials"
-              onClick={() => void loadCredentials(true)}
-              className="ledger-btn-secondary h-8 px-2.5 text-xs"
-            >
-              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Refresh
-            </button>
-            {canManageCredentials ? (
-              <button
-                type="button"
-                id="btn-add-external-credential"
-                data-testid="btn-add-external-credential"
-                aria-label="Add external provider credential"
-                onClick={openAddDrawer}
-                className="ledger-btn-primary h-8 px-3 text-xs"
-              >
-                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                Add External Credential
-              </button>
-            ) : null}
-          </div>
-        </header>
-
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr>
-                <th className="ledger-th px-4">Credential</th>
-                <th className="ledger-th px-3">Storage</th>
-                <th className="ledger-th px-3">Ref / Key</th>
-                <th className="ledger-th px-2.5 text-center">Models</th>
-                <th className="ledger-th px-3">Status</th>
-                <th className="ledger-th px-3">Tested</th>
-                <th className="ledger-th px-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {/* Built-in Non-Deletable GCP Vertex AI ADC (Keyless) Row */}
-              <tr
-                data-testid="credential-row-gcp-adc-keyless"
-                className="bg-positive-soft/25 transition-colors hover:bg-positive-soft/40"
-              >
-                <td className="px-4 py-3.5">
-                  <div className="flex items-center gap-2.5">
-                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-status-healthy-border bg-positive-soft text-positive">
-                      <Cloud className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <p className="font-semibold text-ink">GCP Vertex AI ADC</p>
-                        <StatusTag label="IN-PERIMETER" tone="healthy" mono />
-                      </div>
-                      <p
-                        title={
-                          gatewayServiceAccountEmail
-                            ? `Google Cloud Vertex AI · Gateway SA: ${gatewayServiceAccountEmail}`
-                            : resolvedGcpProjectId
-                              ? `Google Cloud Vertex AI · project ${resolvedGcpProjectId}`
-                              : 'Google Cloud Vertex AI · Active Cloud Run Gateway Service Account'
-                        }
-                        className="max-w-[215px] truncate font-mono-tabular text-[11px] text-muted"
-                      >
-                        {gatewayServiceAccountEmail
-                          ? `Vertex AI · ${gatewayServiceAccountEmail}`
-                          : resolvedGcpProjectId
-                            ? `Vertex AI · ${resolvedGcpProjectId}`
-                            : 'Google Cloud Vertex AI (OAuth2 ADC)'}
-                      </p>
-                    </div>
-                  </div>
-                </td>
-                <td className="whitespace-nowrap px-3 py-3.5">
-                  <StatusTag label="Keyless ADC" tone="healthy" />
-                </td>
-                <td className="px-3 py-3.5">
-                  <span
-                    title="Workload Identity / ADC (No API Key)"
-                    className="block max-w-[165px] truncate font-mono-tabular text-[11px] text-mid"
-                  >
-                    Workload Identity / ADC
+              </td>
+              <td className="px-3.5 py-3 align-top text-small text-ink">
+                Keyless Google Cloud (ADC)
+              </td>
+              <td className="px-3.5 py-3 align-top text-small text-muted">No key needed</td>
+              <td className="px-3.5 py-3 text-right align-top text-small whitespace-nowrap text-ink">
+                All Vertex AI
+              </td>
+              <td className="px-3.5 py-3 align-top text-small text-muted">Does not expire</td>
+              <td className="px-3.5 py-3 align-top whitespace-nowrap">
+                {adcProbeResult && !adcProbeResult.ok ? (
+                  <StatusTag label="Needs attention" tone="alert" />
+                ) : adcProbeResult?.ok ? (
+                  <span className="text-small text-positive">
+                    Verified ({formatLatency(adcProbeResult.latencyMs)})
                   </span>
-                </td>
-                <td className="whitespace-nowrap px-2.5 py-3.5 text-center">
-                  <StatusTag label="All Vertex" tone="neutral" mono />
-                </td>
-                <td className="whitespace-nowrap px-3 py-3.5">
-                  <div className="inline-flex items-center gap-1.5">
-                    <SignalStrengthBars
-                      level={adcProbeResult && !adcProbeResult.ok ? 'medium' : 'healthy'}
-                    />
-                    <StatusTag
-                      label={adcProbeResult && !adcProbeResult.ok ? 'Advisory' : 'Verified'}
-                      tone={adcProbeResult && !adcProbeResult.ok ? 'alert' : 'healthy'}
-                    />
-                  </div>
-                </td>
-                <td className="whitespace-nowrap px-3 py-3.5 text-[11px] text-mid">
-                  {adcProbeResult ? (
-                    <span className="font-mono-tabular">
-                      Probed ({formatLatency(adcProbeResult.latencyMs)})
-                    </span>
-                  ) : (
-                    <span>Auto OAuth2</span>
-                  )}
-                </td>
-                <td className="whitespace-nowrap px-4 py-3.5 text-right">
-                  <div className="inline-flex items-center justify-end gap-1.5">
-                    <button
-                      type="button"
-                      data-testid="btn-test-adc-keyless"
-                      aria-label="Test GCP Vertex AI ADC connection"
-                      disabled={testingAdc}
-                      onClick={() => void handleTestAdcKeyless()}
-                      className="ledger-btn-secondary h-7 px-2 py-0 text-[11px] text-plot"
-                    >
-                      <Play className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                      {testingAdc ? 'Testing…' : 'Test ADC'}
-                    </button>
+                ) : (
+                  <span className="text-small text-ink">Active</span>
+                )}
+              </td>
+              <td className="px-3.5 py-3 text-right align-top whitespace-nowrap">
+                <button
+                  type="button"
+                  data-testid="btn-test-adc-keyless"
+                  disabled={testingAdc}
+                  onClick={() => void handleTestAdcKeyless()}
+                  className="ledger-btn-secondary"
+                >
+                  {testingAdc ? 'Testing…' : 'Test'}
+                </button>
+              </td>
+            </tr>
+
+            {/* External provider keys */}
+            {externalOnlyCredentials.map((cred) => {
+              const isSecretManager = cred.storageMode === 'gcp_secret_manager';
+              const boundCount = cred.boundModelCount ?? 0;
+              const exp = expiryMeta(cred.expiresAt);
+              const referenceDisplay =
+                cred.secretManagerRef || cred.maskedKeyPreview || 'Encrypted key';
+
+              const menuItems: MenuItem[] = [];
+              if (canManageCredentials) {
+                if (isSecretManager) {
+                  menuItems.push({
+                    id: 'rotate',
+                    label: 'Rotate key',
+                    onSelect: () => openRotateDrawer(cred),
+                  });
+                }
+                menuItems.push({
+                  id: 'delete',
+                  label: 'Delete key',
+                  danger: true,
+                  onSelect: () => {
+                    setDeleteError(null);
+                    setDeleteTarget(cred);
+                  },
+                });
+              }
+
+              return (
+                <tr
+                  key={cred.credentialId}
+                  data-testid={`credential-row-${cred.credentialId}`}
+                  className="hover:bg-surface-hover"
+                >
+                  <td className="px-3.5 py-3 align-top">
+                    <p className="font-semibold text-ink">{cred.name}</p>
+                    <p className="mt-0.5 text-small text-muted">
+                      {formatProviderLabel(cred.provider)}
+                      {cred.apiBase ? ` · ${cred.apiBase}` : ''}
+                    </p>
+                  </td>
+                  <td className="px-3.5 py-3 align-top text-small text-ink">
+                    {storageModeLabel(cred.storageMode)}
+                  </td>
+                  <td className="max-w-[220px] px-3.5 py-3 align-top">
                     <span
-                      title="Built-in keyless Google Cloud ADC cannot be deleted"
-                      className="inline-flex items-center gap-1 rounded-md border border-line bg-paper px-1.5 py-1 text-[10.5px] font-medium text-muted"
+                      title={referenceDisplay}
+                      className="block truncate font-code text-caption text-mid"
                     >
-                      <Lock className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                      Built-in
+                      {referenceDisplay}
                     </span>
-                  </div>
-                </td>
-              </tr>
-
-              {/* Configured External Provider Credentials */}
-              {externalOnlyCredentials.map((cred) => {
-                const statusBadge = credentialStatusTag(cred.status);
-                const modeBadge = storageModeBadge(cred.storageMode);
-                const boundCount = cred.boundModelCount ?? 0;
-                const isSecretManager = cred.storageMode === 'gcp_secret_manager';
-                const fingerprintOrRef = cred.secretManagerRef || cred.maskedKeyPreview || '—';
-                const providerSubtitle = `${formatProviderLabel(cred.provider)} · ${
-                  cred.apiBase ? cred.apiBase : cred.credentialId
-                }${cred.apiVersion ? ` · v=${cred.apiVersion}` : ''}`;
-                const signalLevel =
-                  cred.status === 'verified'
-                    ? 'healthy'
-                    : cred.status === 'error'
-                      ? 'high'
-                      : cred.status === 'unverified'
-                        ? 'medium'
-                        : 'info';
-
-                return (
-                  <tr
-                    key={cred.credentialId}
-                    data-testid={`credential-row-${cred.credentialId}`}
-                    className="transition-colors hover:bg-surface-hover"
-                  >
-                    <td className="px-4 py-3.5">
-                      <div className="flex items-center gap-2.5">
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-paper text-plot">
-                          <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        </span>
-                        <div className="min-w-0">
-                          <p
-                            title={cred.name}
-                            className="max-w-[195px] truncate font-semibold text-ink"
-                          >
-                            {cred.name}
-                          </p>
-                          <p
-                            title={providerSubtitle}
-                            className="max-w-[215px] truncate font-mono-tabular text-[11px] text-muted"
-                          >
-                            {providerSubtitle}
-                          </p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-3.5">
-                      <StatusTag label={modeBadge.label} tone={modeBadge.tone} />
-                    </td>
-                    <td className="px-3 py-3.5">
-                      <span
-                        title={fingerprintOrRef}
-                        className="block max-w-[165px] truncate font-mono-tabular text-[11.5px] text-ink"
-                      >
-                        {fingerprintOrRef}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-2.5 py-3.5 text-center">
-                      <span
-                        className={`inline-flex min-w-[26px] items-center justify-center rounded-md border px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold ${
-                          boundCount > 0
-                            ? 'border-accent-border bg-accent-subtle text-plot'
-                            : 'border-line bg-paper text-muted'
-                        }`}
-                      >
-                        {boundCount}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-3.5">
-                      <span
-                        title={cred.lastTestMessage ?? undefined}
-                        className="inline-flex items-center gap-1.5"
-                      >
-                        <SignalStrengthBars level={signalLevel} />
-                        <StatusTag label={statusBadge.label} tone={statusBadge.tone} />
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-3.5 text-[11px]">
-                      <div className="space-y-0.5">
-                        <p className="text-mid" title={formatDateTime(cred.lastTestedAt)}>
-                          <span className="font-mono-tabular text-ink">
-                            {formatRelativeTime(cred.lastTestedAt)}
+                  </td>
+                  <td className="px-3.5 py-3 text-right align-top font-mono-tabular text-small whitespace-nowrap text-ink">
+                    {boundCount}
+                  </td>
+                  <td className="px-3.5 py-3 align-top text-small whitespace-nowrap">
+                    <span
+                      className={
+                        exp.tone === 'blocked'
+                          ? 'font-medium text-status-blocked'
+                          : exp.tone === 'alert'
+                            ? 'font-medium text-status-alert'
+                            : 'text-muted'
+                      }
+                    >
+                      {exp.label}
+                    </span>
+                  </td>
+                  <td className="px-3.5 py-3 align-top whitespace-nowrap">
+                    {cred.status === 'error' ? (
+                      <StatusTag label="Error" tone="blocked" />
+                    ) : cred.status === 'unverified' ? (
+                      <StatusTag label="Unverified" tone="alert" />
+                    ) : cred.status === 'disabled' ? (
+                      <StatusTag label="Disabled" tone="neutral" />
+                    ) : (
+                      <span className="text-small text-ink">
+                        Verified
+                        {cred.lastTestedAt ? (
+                          <span className="ml-1 text-caption text-muted">
+                            · {formatRelativeTime(cred.lastTestedAt)}
                           </span>
-                        </p>
-                        <p className="text-muted" title={formatDateTime(cred.rotatedAt)}>
-                          Rot:{' '}
-                          <span className="font-mono-tabular">
-                            {cred.rotatedAt ? formatRelativeTime(cred.rotatedAt) : 'Initial'}
-                          </span>
-                          {cred.expiresAt ? (
-                            <span className="ml-1 text-status-alert">
-                              · Exp {formatShortDate(cred.expiresAt)}
-                            </span>
-                          ) : null}
-                        </p>
-                      </div>
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3.5 text-right">
-                      {canManageCredentials ? (
-                        <div className="inline-flex items-center justify-end gap-1">
-                          {isSecretManager ? (
-                            <button
-                              type="button"
-                              data-testid={`test-credential-${cred.credentialId}`}
-                              aria-label={`Test ${cred.name}`}
-                              title={`Test ${cred.name}`}
-                              disabled={testingRowId === cred.credentialId}
-                              onClick={() => void handleTestExistingCredential(cred)}
-                              className="ledger-btn-secondary h-7 px-2 py-0 text-[11px] text-plot"
-                            >
-                              <Play className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                              {testingRowId === cred.credentialId ? 'Testing…' : 'Test'}
-                            </button>
-                          ) : null}
+                        ) : null}
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-3.5 py-3 text-right align-top whitespace-nowrap">
+                    {canManageCredentials ? (
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {isSecretManager ? (
+                          <button
+                            type="button"
+                            data-testid={`test-credential-${cred.credentialId}`}
+                            disabled={testingRowId === cred.credentialId}
+                            onClick={() => void handleTestExistingCredential(cred)}
+                            className="ledger-btn-secondary"
+                          >
+                            {testingRowId === cred.credentialId ? 'Testing…' : 'Test'}
+                          </button>
+                        ) : (
                           <button
                             type="button"
                             data-testid={`rotate-credential-${cred.credentialId}`}
-                            aria-label={`Rotate ${cred.name}`}
-                            title={`Rotate ${cred.name}`}
                             onClick={() => openRotateDrawer(cred)}
-                            className="ledger-btn-secondary h-7 px-2 py-0 text-[11px]"
+                            className="ledger-btn-secondary"
                           >
-                            <RotateCcw className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
                             Rotate
                           </button>
-                          <button
-                            type="button"
-                            data-testid={`delete-credential-${cred.credentialId}`}
-                            aria-label={`Delete ${cred.name}`}
-                            title={
-                              boundCount > 0
-                                ? `In use by ${pluralize(boundCount, 'model')}`
-                                : `Delete ${cred.name}`
-                            }
-                            onClick={() => {
-                              setDeleteError(null);
-                              setDeleteTarget(cred);
-                            }}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-line bg-card text-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="text-[11px] text-muted">View only</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                        )}
+                        <MenuButton
+                          label={`More actions for ${cred.name}`}
+                          icon
+                          items={menuItems}
+                        />
+                      </div>
+                    ) : (
+                      <span className="text-small text-muted">View only</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
 
-        {externalOnlyCredentials.length === 0 ? (
-          <div className="border-t border-line bg-paper/40">
-            <PrelineEmptyState
-              title="No external provider API keys registered"
-              description="All Vertex AI Model Garden & Dedicated Endpoint models run keyless via GCP ADC above. Add an external credential only when onboarding direct third-party vendor endpoints."
-              actionLabel={canManageCredentials ? 'Add External Credential' : undefined}
-              onAction={canManageCredentials ? openAddDrawer : undefined}
-            />
-          </div>
-        ) : null}
-      </section>
+      {externalOnlyCredentials.length === 0 ? (
+        <EmptyNote
+          title="No external provider keys added"
+          body="Models hosted on Vertex AI use Google Cloud access automatically. Add a provider key only when connecting a third-party model vendor directly."
+        />
+      ) : null}
 
-      {/* ================================================================= */}
-      {/* ADD EXTERNAL CREDENTIAL SLIDE-OVER DRAWER                         */}
-      {/* ================================================================= */}
+      {/* Add External Credential Drawer */}
       <SlideOverDrawer
         open={addOpen}
         onClose={closeAddDrawer}
-        title="Add External Provider Credential"
-        subtitle="Test live connectivity before registering. Plaintext API keys are never persisted in Control Plane DB."
+        title="Add provider key"
+        subtitle="Test the connection before saving. Raw API keys are never stored in plain text or shown again."
         widthClass="max-w-xl"
         testId="add-credential-drawer"
         footer={
@@ -1099,10 +820,10 @@ export function ProviderCredentialsTab({
               data-testid="btn-test-add-credential"
               disabled={addTesting || addSaving}
               onClick={() => void handleTestAddCredential()}
-              className="ledger-btn-secondary text-plot"
+              className="ledger-btn-secondary"
             >
-              <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
-              {addTesting ? 'Testing Live…' : 'Test Connection Live'}
+              <Play className="size-3.5" aria-hidden="true" />
+              {addTesting ? 'Testing…' : 'Test connection'}
             </button>
             <button
               type="submit"
@@ -1111,8 +832,7 @@ export function ProviderCredentialsTab({
               disabled={addSaving || addTesting}
               className="ledger-btn-primary"
             >
-              <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
-              {addSaving ? 'Saving…' : 'Save Credential'}
+              {addSaving ? 'Saving…' : 'Save key'}
             </button>
           </>
         }
@@ -1122,20 +842,18 @@ export function ProviderCredentialsTab({
             <div
               role="alert"
               data-testid="add-credential-error"
-              className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 px-3.5 py-2.5 text-xs text-status-blocked"
+              className="border-l-2 border-status-blocked pl-3 text-body text-status-blocked"
             >
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
-              <span className="leading-relaxed">{addError}</span>
+              {addError}
             </div>
           ) : null}
 
-          {/* Storage Mode Selection */}
           <div className="space-y-2">
-            <span className="ledger-label">Credential Storage Mode</span>
+            <span className="ledger-label whitespace-normal">Storage method</span>
             <div
               className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
               role="radiogroup"
-              aria-label="Credential storage mode"
+              aria-label="Storage method"
             >
               <button
                 type="button"
@@ -1148,19 +866,16 @@ export function ProviderCredentialsTab({
                   setAddError(null);
                   markAddTestStale();
                 }}
-                className={`flex flex-col justify-between rounded-xl border p-3.5 text-left transition-colors ${
+                className={`rounded-xl border p-3.5 text-left transition-colors ${
                   addStorageMode === 'gcp_secret_manager'
-                    ? 'border-plot bg-accent-subtle/55 ring-1 ring-plot/25'
+                    ? 'border-plot bg-accent-subtle/50'
                     : 'border-line bg-card hover:bg-surface-hover'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-ink">GCP Secret Manager</span>
-                  <StatusTag label="RECOMMENDED" tone="healthy" mono />
-                </div>
-                <p className="mt-1.5 text-[11px] leading-relaxed text-mid">
-                  Reference an <code className="font-mono-tabular">agy-ext-*</code> secret in GCP
-                  Secret Manager. Gateway resolves via ADC at request time.
+                <p className="text-body font-semibold text-ink">Google Cloud Secret Manager</p>
+                <p className="mt-1 text-caption text-mid">
+                  Recommended. Point to an <code className="font-code">agy-ext-*</code> secret in
+                  Google Cloud.
                 </p>
               </button>
 
@@ -1170,52 +885,41 @@ export function ProviderCredentialsTab({
                 aria-checked={addStorageMode === 'litellm_encrypted_vault'}
                 data-testid="storage-mode-litellm_encrypted_vault"
                 disabled={!allowManagedVaultApiKeys}
-                aria-disabled={!allowManagedVaultApiKeys}
                 onClick={() => {
                   if (!allowManagedVaultApiKeys) return;
                   setAddStorageMode('litellm_encrypted_vault');
                   setAddError(null);
                   markAddTestStale();
                 }}
-                className={`flex flex-col justify-between rounded-xl border p-3.5 text-left transition-colors ${
+                className={`rounded-xl border p-3.5 text-left transition-colors ${
                   !allowManagedVaultApiKeys
                     ? 'cursor-not-allowed border-line bg-paper opacity-60'
                     : addStorageMode === 'litellm_encrypted_vault'
-                      ? 'border-plot bg-accent-subtle/55 ring-1 ring-plot/25'
+                      ? 'border-plot bg-accent-subtle/50'
                       : 'border-line bg-card hover:bg-surface-hover'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-ink">Managed Encrypted Vault</span>
-                  <StatusTag
-                    label={allowManagedVaultApiKeys ? 'SALT KEY' : 'DISABLED BY POLICY'}
-                    tone={allowManagedVaultApiKeys ? 'alert' : 'neutral'}
-                    mono
-                  />
-                </div>
-                <p className="mt-1.5 text-[11px] leading-relaxed text-mid">
+                <p className="text-body font-semibold text-ink">Managed encrypted vault</p>
+                <p className="mt-1 text-caption text-mid">
                   {allowManagedVaultApiKeys
-                    ? 'Write-only API key encrypted by LiteLLM (LITELLM_SALT_KEY); only masked preview stored.'
-                    : 'Disabled by allowManagedVaultApiKeys=false policy. Enable in Ops Settings or use Secret Manager.'}
+                    ? 'Write-only key stored encrypted; only a masked hint stays visible.'
+                    : 'Turned off in Guardrails. Use Google Cloud Secret Manager.'}
                 </p>
               </button>
             </div>
           </div>
 
-          {/* Provider & Display Name */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="cred-provider" className="ledger-label">
-                External Provider
+              <label htmlFor="cred-provider" className="ledger-label whitespace-normal">
+                Provider
               </label>
               <select
                 id="cred-provider"
-                aria-label="External Provider"
                 data-testid="cred-provider-select"
                 value={addProvider}
                 onChange={(e) => {
-                  const next = e.target.value as ModelProvider;
-                  setAddProvider(next);
+                  setAddProvider(e.target.value as ModelProvider);
                   setAddError(null);
                   markAddTestStale();
                 }}
@@ -1228,9 +932,10 @@ export function ProviderCredentialsTab({
                 ))}
               </select>
             </div>
+
             <div>
-              <label htmlFor="cred-display-name" className="ledger-label">
-                Display Name
+              <label htmlFor="cred-display-name" className="ledger-label whitespace-normal">
+                Name
               </label>
               <input
                 id="cred-display-name"
@@ -1239,7 +944,7 @@ export function ProviderCredentialsTab({
                 required
                 minLength={2}
                 maxLength={120}
-                placeholder="e.g. Anthropic Production Key"
+                placeholder="e.g. Anthropic production key"
                 value={addName}
                 onChange={(e) => setAddName(e.target.value)}
                 className="ledger-input"
@@ -1247,36 +952,32 @@ export function ProviderCredentialsTab({
             </div>
           </div>
 
-          {/* Secret Material Input (strictly matched to storage mode) */}
           {addStorageMode === 'gcp_secret_manager' ? (
-            <div className="rounded-xl border border-line bg-paper p-4 space-y-2">
-              <label htmlFor="cred-secret-ref" className="ledger-label">
-                GCP Secret Manager Reference (<code className="font-mono-tabular">agy-ext-*</code>)
+            <div>
+              <label htmlFor="cred-secret-ref" className="ledger-label whitespace-normal">
+                Secret Manager reference
               </label>
               <input
                 id="cred-secret-ref"
                 data-testid="cred-secret-ref-input"
                 type="text"
                 required
-                placeholder={`projects/${resolvedGcpProjectId || 'my-gcp-project'}/secrets/agy-ext-${addProvider}-prod/versions/latest`}
+                placeholder={`projects/${gcpProjectId || 'my-project'}/secrets/agy-ext-${addProvider}-prod/versions/latest`}
                 value={addSecretRef}
                 onChange={(e) => {
                   setAddSecretRef(e.target.value);
                   markAddTestStale();
                 }}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-code"
               />
               <p className="ledger-hint">
-                Must start with <code className="font-mono-tabular">agy-ext-</code> inside the
-                deployment GCP project. Grant{' '}
-                <code className="font-mono-tabular">roles/secretmanager.secretAccessor</code> to the
-                Gateway SA.
+                Secret names must begin with <code className="font-code">agy-ext-</code>.
               </p>
             </div>
           ) : (
-            <div className="rounded-xl border border-line bg-paper p-4 space-y-2">
-              <label htmlFor="cred-api-key" className="ledger-label">
-                External Provider API Key (Write-Only)
+            <div>
+              <label htmlFor="cred-api-key" className="ledger-label whitespace-normal">
+                Provider API key
               </label>
               <div className="relative">
                 <input
@@ -1286,42 +987,40 @@ export function ProviderCredentialsTab({
                   required
                   autoComplete="new-password"
                   spellCheck={false}
-                  placeholder="sk-..."
+                  placeholder="sk-…"
                   value={addApiKey}
                   onChange={(e) => {
                     setAddApiKey(e.target.value);
                     markAddTestStale();
                   }}
-                  className="ledger-input pr-10 font-mono-tabular text-xs"
+                  className="ledger-input pr-10 font-code"
                 />
                 <button
                   type="button"
                   aria-label={showAddApiKey ? 'Hide API key' : 'Show API key'}
                   onClick={() => setShowAddApiKey((prev) => !prev)}
-                  className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"
                 >
                   {showAddApiKey ? (
-                    <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <EyeOff className="size-4" aria-hidden="true" />
                   ) : (
-                    <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <Eye className="size-4" aria-hidden="true" />
                   )}
                 </button>
               </div>
               <p className="ledger-hint">
-                Write-only secret: encrypted via LiteLLM vault and masked immediately (e.g.{' '}
-                <code className="font-mono-tabular">sk-...9f2A</code>). Never returned in GET APIs.
+                Stored encrypted; only a masked preview (such as <code className="font-code">sk-...9f2A</code>) is kept.
               </p>
             </div>
           )}
 
-          {/* Optional API Base, Azure API Version, and Expiry Date */}
-          <div className="space-y-4 rounded-xl border border-line bg-paper p-4">
+          <div className="space-y-4 border-t border-line pt-4">
             <div>
-              <label htmlFor="cred-api-base" className="ledger-label">
-                API Base URL{' '}
+              <label htmlFor="cred-api-base" className="ledger-label whitespace-normal">
+                API base address{' '}
                 {addProvider === 'azure_openai' || addProvider === 'custom_openai'
-                  ? '(Required)'
-                  : '(Optional Override)'}
+                  ? '(required)'
+                  : '(optional)'}
               </label>
               <input
                 id="cred-api-base"
@@ -1334,19 +1033,15 @@ export function ProviderCredentialsTab({
                   setAddApiBase(e.target.value);
                   markAddTestStale();
                 }}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-code"
               />
-              <p className="ledger-hint">
-                SSRF Guard: public <code className="font-mono-tabular">https://</code> hosts only.
-                Localhost, RFC1918 private networks, and cloud metadata IPs are strictly blocked.
-              </p>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {addProvider === 'azure_openai' ? (
                 <div>
-                  <label htmlFor="cred-api-version" className="ledger-label">
-                    Azure API Version
+                  <label htmlFor="cred-api-version" className="ledger-label whitespace-normal">
+                    Azure API version
                   </label>
                   <input
                     id="cred-api-version"
@@ -1358,15 +1053,14 @@ export function ProviderCredentialsTab({
                       setAddApiVersion(e.target.value);
                       markAddTestStale();
                     }}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-code"
                   />
-                  <p className="ledger-hint">Sent as ?api-version=... to Azure OpenAI.</p>
                 </div>
               ) : null}
 
               <div className={addProvider === 'azure_openai' ? '' : 'sm:col-span-2'}>
-                <label htmlFor="cred-expires-at" className="ledger-label">
-                  Key Expiry Date (Optional Rotation Reminder)
+                <label htmlFor="cred-expires-at" className="ledger-label whitespace-normal">
+                  Expiry date (optional)
                 </label>
                 <input
                   id="cred-expires-at"
@@ -1374,93 +1068,50 @@ export function ProviderCredentialsTab({
                   type="date"
                   value={addExpiresDate}
                   onChange={(e) => setAddExpiresDate(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
                 <p className="ledger-hint">
-                  Tracks scheduled credential rotation in the Vault ledger.
+                  Shows a reminder on System health 30 days before the key expires.
                 </p>
               </div>
             </div>
           </div>
 
-          {/* Live Test Result Panel */}
           {addTestResult ? (
             <div
               data-testid="add-credential-test-result"
-              className={`rounded-xl border p-4 text-xs space-y-2.5 ${
-                addTestResult.ok
-                  ? 'border-status-healthy-border bg-positive-soft/40'
-                  : 'border-status-blocked-border bg-status-blocked-bg/45'
-              }`}
+              className="space-y-1.5 rounded-xl border border-line bg-paper p-3.5 text-small"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
                   {addTestResult.ok ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-positive" strokeWidth={2} />
+                    <CheckCircle2 className="size-4 text-positive" aria-hidden="true" />
                   ) : (
-                    <XCircle className="h-4 w-4 shrink-0 text-status-blocked" strokeWidth={2} />
+                    <XCircle className="size-4 text-status-blocked" aria-hidden="true" />
                   )}
-                  <span className="font-semibold text-ink">
-                    {addTestResult.ok ? 'Live Connection Verified' : 'Live Connection Failed'}
-                  </span>
-                  {addTestStale ? (
-                    <StatusTag label="Edited — re-test" tone="alert" />
-                  ) : null}
-                </div>
-                <div className="flex items-center gap-2 font-mono-tabular text-[11px] text-mid">
-                  {addTestResult.maskedKeyPreview ? (
-                    <span className="rounded bg-card px-1.5 py-0.5 border border-line">
-                      {addTestResult.maskedKeyPreview}
-                    </span>
-                  ) : null}
-                  <span>{formatLatency(addTestResult.latencyMs)}</span>
-                </div>
+                  {addTestResult.ok ? 'Connection verified' : 'Connection failed'}
+                </span>
+                <span className="font-mono-tabular text-caption text-muted">
+                  {formatLatency(addTestResult.latencyMs)}
+                </span>
               </div>
-
-              <p className="leading-relaxed text-ink">{addTestResult.message}</p>
-
-              {addTestResult.remediation ? (
-                <p className="rounded-md border border-line bg-card px-2.5 py-1.5 text-[11px] text-mid">
-                  <strong>Remediation:</strong> {addTestResult.remediation}
+              <p className="text-mid">{addTestResult.message}</p>
+              {addTestStale ? (
+                <p className="text-caption text-status-alert">
+                  Details changed since this test. Run Test connection again before saving.
                 </p>
-              ) : null}
-
-              {addTestResult.discoveredUpstreamModels &&
-              addTestResult.discoveredUpstreamModels.length > 0 ? (
-                <div className="space-y-1.5 pt-1">
-                  <p className="text-[11px] font-medium text-mid">
-                    Discovered Upstream Models ({addTestResult.discoveredUpstreamModels.length}):
-                  </p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {addTestResult.discoveredUpstreamModels.slice(0, 12).map((mid) => (
-                      <span
-                        key={mid}
-                        className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[10.5px] text-ink"
-                      >
-                        {mid}
-                      </span>
-                    ))}
-                    {addTestResult.discoveredUpstreamModels.length > 12 ? (
-                      <span className="font-mono-tabular text-[11px] text-muted">
-                        +{addTestResult.discoveredUpstreamModels.length - 12} more
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
               ) : null}
             </div>
           ) : null}
         </form>
       </SlideOverDrawer>
 
-      {/* ================================================================= */}
-      {/* ROTATE KEY SLIDE-OVER DRAWER (TESTS LIVE FIRST!)                  */}
-      {/* ================================================================= */}
+      {/* Rotate Key Drawer */}
       <SlideOverDrawer
         open={rotateTarget !== null}
         onClose={closeRotateDrawer}
-        title={rotateTarget ? `Rotate Credential — ${rotateTarget.name}` : 'Rotate Credential'}
-        subtitle="New secret is live-tested first before atomically re-binding all connected LiteLLM routes."
+        title={rotateTarget ? `Rotate ${rotateTarget.name}` : 'Rotate key'}
+        subtitle="The replacement key is tested first before updating any connected models."
         widthClass="max-w-lg"
         testId="rotate-credential-drawer"
         footer={
@@ -1480,10 +1131,10 @@ export function ProviderCredentialsTab({
               onClick={() => {
                 if (rotateTarget) void runRotateLiveTest(rotateTarget);
               }}
-              className="ledger-btn-secondary text-plot"
+              className="ledger-btn-secondary"
             >
-              <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
-              {rotateTesting ? 'Testing Live…' : 'Test New Key Live'}
+              <Play className="size-3.5" aria-hidden="true" />
+              {rotateTesting ? 'Testing…' : 'Test new key'}
             </button>
             <button
               type="submit"
@@ -1492,12 +1143,12 @@ export function ProviderCredentialsTab({
               disabled={rotating || rotateTesting || !rotateTarget}
               className="ledger-btn-primary"
             >
-              <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <RotateCcw className="size-3.5" aria-hidden="true" />
               {rotating
-                ? 'Rotating Routes…'
+                ? 'Rotating…'
                 : isRotateTestFreshPass
-                  ? 'Rotate Atomically'
-                  : 'Test Live & Rotate'}
+                  ? 'Rotate key'
+                  : 'Test and rotate'}
             </button>
           </>
         }
@@ -1508,59 +1159,37 @@ export function ProviderCredentialsTab({
               <div
                 role="alert"
                 data-testid="rotate-credential-error"
-                className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 px-3.5 py-2.5 text-xs text-status-blocked"
+                className="border-l-2 border-status-blocked pl-3 text-body text-status-blocked"
               >
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
-                <span className="leading-relaxed">{rotateError}</span>
+                {rotateError}
               </div>
             ) : null}
 
-            {/* Current Metadata Summary */}
-            <div className="rounded-xl border border-line bg-paper p-3.5 text-xs space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-ink">
-                  {formatProviderLabel(rotateTarget.provider)}
-                </span>
-                <StatusTag
-                  label={storageModeBadge(rotateTarget.storageMode).label}
-                  tone={storageModeBadge(rotateTarget.storageMode).tone}
-                />
-              </div>
-              <p className="font-mono-tabular text-[11px] text-mid break-all">
-                Current: {rotateTarget.secretManagerRef || rotateTarget.maskedKeyPreview || '—'}
-              </p>
-              <p className="text-[11px] text-muted">
-                Atomically re-binds{' '}
-                <strong className="font-mono-tabular text-ink">
-                  {pluralize(rotateTarget.boundModelCount ?? 0, 'active LiteLLM model route')}
-                </strong>{' '}
-                only after live verification passes.
-              </p>
-            </div>
+            <p className="text-small text-mid">
+              {formatProviderLabel(rotateTarget.provider)} ·{' '}
+              {pluralize(rotateTarget.boundModelCount ?? 0, 'connected model')} will switch over
+              automatically once verification passes.
+            </p>
 
             {rotateTarget.storageMode === 'gcp_secret_manager' ? (
               <div>
-                <label htmlFor="rotate-secret-ref" className="ledger-label">
-                  New GCP Secret Manager Ref / Version
+                <label htmlFor="rotate-secret-ref" className="ledger-label whitespace-normal">
+                  New Secret Manager reference or version
                 </label>
                 <input
                   id="rotate-secret-ref"
                   data-testid="rotate-secret-ref-input"
                   type="text"
                   required
-                  placeholder="projects/<project>/secrets/agy-ext-.../versions/2"
                   value={rotateSecretRef}
                   onChange={(e) => setRotateSecretRef(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-code"
                 />
-                <p className="ledger-hint">
-                  Point to a new pinned secret version or <code className="font-mono-tabular">/versions/latest</code>.
-                </p>
               </div>
             ) : (
               <div>
-                <label htmlFor="rotate-api-key" className="ledger-label">
-                  Replacement Provider API Key (Write-Only)
+                <label htmlFor="rotate-api-key" className="ledger-label whitespace-normal">
+                  Replacement API key
                 </label>
                 <div className="relative">
                   <input
@@ -1571,55 +1200,52 @@ export function ProviderCredentialsTab({
                     disabled={!allowManagedVaultApiKeys}
                     autoComplete="new-password"
                     spellCheck={false}
-                    placeholder="sk-..."
+                    placeholder="sk-…"
                     value={rotateApiKey}
                     onChange={(e) => setRotateApiKey(e.target.value)}
-                    className="ledger-input pr-10 font-mono-tabular text-xs"
+                    className="ledger-input pr-10 font-code"
                   />
                   <button
                     type="button"
                     aria-label={showRotateApiKey ? 'Hide API key' : 'Show API key'}
                     onClick={() => setShowRotateApiKey((prev) => !prev)}
-                    className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"
+                    className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"
                   >
                     {showRotateApiKey ? (
-                      <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <EyeOff className="size-4" aria-hidden="true" />
                     ) : (
-                      <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <Eye className="size-4" aria-hidden="true" />
                     )}
                   </button>
                 </div>
-                <p className="ledger-hint">
-                  Tested live first, then encrypted into bound LiteLLM model routes.
-                </p>
               </div>
             )}
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label htmlFor="rotate-expires-at" className="ledger-label">
-                  New Expiry Date (Optional)
+                <label htmlFor="rotate-expires-at" className="ledger-label whitespace-normal">
+                  New expiry date (optional)
                 </label>
                 <input
                   id="rotate-expires-at"
                   type="date"
                   value={rotateExpiresDate}
                   onChange={(e) => setRotateExpiresDate(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
               </div>
               <div>
-                <label htmlFor="rotate-reason" className="ledger-label">
-                  Audit Reason (Optional)
+                <label htmlFor="rotate-reason" className="ledger-label whitespace-normal">
+                  Reason (optional)
                 </label>
                 <input
                   id="rotate-reason"
                   type="text"
                   maxLength={250}
-                  placeholder="Scheduled 90-day key rotation"
+                  placeholder="Scheduled key rotation"
                   value={rotateReason}
                   onChange={(e) => setRotateReason(e.target.value)}
-                  className="ledger-input text-xs"
+                  className="ledger-input"
                 />
               </div>
             </div>
@@ -1627,47 +1253,95 @@ export function ProviderCredentialsTab({
             {rotateTestResult ? (
               <div
                 data-testid="rotate-credential-test-result"
-                className={`rounded-xl border p-3.5 text-xs space-y-2 ${
-                  rotateTestResult.ok && isRotateTestFreshPass
-                    ? 'border-status-healthy-border bg-positive-soft/40'
-                    : rotateTestResult.ok
-                      ? 'border-status-alert-border bg-status-alert-bg/45'
-                      : 'border-status-blocked-border bg-status-blocked-bg/45'
-                }`}
+                className="space-y-1.5 rounded-xl border border-line bg-paper p-3.5 text-small"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
                     {rotateTestResult.ok && isRotateTestFreshPass ? (
-                      <CheckCircle2 className="h-4 w-4 text-positive" strokeWidth={2} />
+                      <CheckCircle2 className="size-4 text-positive" aria-hidden="true" />
                     ) : (
-                      <XCircle className="h-4 w-4 text-status-blocked" strokeWidth={2} />
+                      <XCircle className="size-4 text-status-blocked" aria-hidden="true" />
                     )}
                     {rotateTestResult.ok && isRotateTestFreshPass
-                      ? 'Replacement Key Verified — Ready to Rotate'
+                      ? 'Replacement key verified'
                       : rotateTestResult.ok
-                        ? 'Input changed — re-test required before rotate'
-                        : 'Replacement Key Verification Failed'}
+                        ? 'Input changed — test again'
+                        : 'Verification failed'}
                   </span>
-                  <span className="font-mono-tabular text-[11px] text-mid">
+                  <span className="font-mono-tabular text-caption text-muted">
                     {formatLatency(rotateTestResult.latencyMs)}
                   </span>
                 </div>
-                <p className="text-ink">{rotateTestResult.message}</p>
-                {rotateTestResult.maskedKeyPreview ? (
-                  <p className="font-mono-tabular text-[11px] text-mid">
-                    New Fingerprint: {rotateTestResult.maskedKeyPreview}
-                  </p>
-                ) : null}
-                {rotateTestResult.remediation ? (
-                  <p className="rounded border border-line bg-card px-2.5 py-1.5 text-[11px] text-mid">
-                    {rotateTestResult.remediation}
-                  </p>
-                ) : null}
+                <p className="text-mid">{rotateTestResult.message}</p>
               </div>
             ) : null}
           </form>
         ) : null}
       </SlideOverDrawer>
+
+      {/* Delete confirmation dialog */}
+      {deleteTarget ? (
+        <Dialog
+          title={
+            (deleteTarget.boundModelCount ?? 0) > 0
+              ? `Cannot delete "${deleteTarget.name}"`
+              : `Delete "${deleteTarget.name}"?`
+          }
+          busy={deleting}
+          onClose={() => {
+            setDeleteTarget(null);
+            setDeleteError(null);
+          }}
+          testId="delete-credential-confirm-banner"
+          footer={
+            <>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteError(null);
+                }}
+                className="ledger-btn-secondary"
+              >
+                {(deleteTarget.boundModelCount ?? 0) > 0 ? 'Close' : 'Cancel'}
+              </button>
+              {(deleteTarget.boundModelCount ?? 0) === 0 ? (
+                <button
+                  type="button"
+                  data-testid="btn-confirm-delete-credential"
+                  disabled={deleting}
+                  onClick={() => void handleConfirmDelete()}
+                  className="ledger-btn-danger"
+                >
+                  {deleting ? 'Deleting…' : 'Delete key'}
+                </button>
+              ) : null}
+            </>
+          }
+        >
+          <div className="space-y-2 text-body text-mid">
+            {(deleteTarget.boundModelCount ?? 0) > 0 ? (
+              <p>
+                <strong className="text-ink">
+                  {pluralize(deleteTarget.boundModelCount ?? 0, 'model')}
+                </strong>{' '}
+                still use this key. Update or remove those models first before deleting the key.
+              </p>
+            ) : (
+              <p>
+                This removes the key reference from the console. Any underlying secret stored in
+                Google Cloud Secret Manager stays untouched.
+              </p>
+            )}
+            {deleteError ? (
+              <p data-testid="delete-credential-error" className="text-status-blocked">
+                {deleteError}
+              </p>
+            ) : null}
+          </div>
+        </Dialog>
+      ) : null}
     </div>
   );
 }

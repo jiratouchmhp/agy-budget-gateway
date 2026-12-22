@@ -629,7 +629,7 @@ describe('Collecting alerts from Pub/Sub', () => {
     const team = (await app.services.repo.getTeam(SEED_TEAM_IDS.paymentsCore))!;
     expect(subject).toBe(`${team.name} has used 86% of the monthly budget`);
     expect(body).toContain('$8,600.00 of the $10,000.00 monthly budget');
-    expect(body).toContain(`${PORTAL_URL}/?tab=access`);
+    expect(body).toContain(`${PORTAL_URL}/inbox?item=budget:team:${SEED_TEAM_IDS.paymentsCore}`);
     expect(webhooks).toEqual([]);
 
     // Pub/Sub may deliver the same message again

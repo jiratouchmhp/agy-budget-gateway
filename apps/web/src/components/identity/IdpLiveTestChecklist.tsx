@@ -137,11 +137,11 @@ function userPreviewOutcomeSpec(outcome: IdpTestUserResolutionPreview['outcome']
 } {
   switch (outcome) {
     case 'mapped':
-      return { label: 'MAPPED', tone: 'healthy' };
+      return { label: 'Mapped', tone: 'healthy' };
     case 'jit_default_team':
-      return { label: 'JIT DEFAULT', tone: 'cobalt' };
+      return { label: 'Default team', tone: 'cobalt' };
     case 'denied':
-      return { label: 'DENIED', tone: 'blocked' };
+      return { label: 'Denied', tone: 'blocked' };
   }
 }
 
@@ -199,8 +199,8 @@ export function IdpLiveTestChecklist({
         <div className="flex items-center gap-2.5">
           <RefreshCw className="h-4 w-4 animate-spin text-plot" strokeWidth={1.75} />
           <div>
-            <p className="text-xs font-semibold text-ink">Running live IdP verification…</p>
-            <p className="text-[11px] text-muted">
+            <p className="text-small font-semibold text-ink">Running live IdP verification…</p>
+            <p className="text-caption text-muted">
               Checking discovery metadata, JWKS signature keys, directory permissions, and group
               resolution.
             </p>
@@ -245,12 +245,12 @@ export function IdpLiveTestChecklist({
               <StatusTag label="Config changed — re-test" tone="alert" />
             </span>
           ) : null}
-          <span className="font-mono-tabular text-[11px] text-mid">
+          <span className="font-mono-tabular text-caption text-mid">
             {Math.round(result.totalLatencyMs)} ms
           </span>
           <span className="text-line">·</span>
           <span
-            className="font-mono-tabular text-[11px] text-muted"
+            className="font-mono-tabular text-caption text-muted"
             title={formatDateTime(result.testedAt)}
           >
             Tested {formatRelativeTime(result.testedAt)}
@@ -258,7 +258,7 @@ export function IdpLiveTestChecklist({
           {checks.length > 0 ? (
             <>
               <span className="hidden text-line sm:inline">·</span>
-              <span className="hidden font-mono-tabular text-[11px] text-muted sm:inline">
+              <span className="hidden font-mono-tabular text-caption text-muted sm:inline">
                 {passCount} passed
                 {warnCount > 0 ? ` · ${warnCount} warn` : ''}
                 {failCount > 0 ? ` · ${failCount} failed` : ''}
@@ -273,7 +273,7 @@ export function IdpLiveTestChecklist({
             data-testid="idp-live-test-rerun-btn"
             disabled={loading}
             onClick={onRerun}
-            className={`ledger-btn-secondary ${compact ? 'h-7 px-2.5 text-[11.5px]' : 'h-8 px-3 text-xs'}`}
+            className={`ledger-btn-secondary ${compact ? 'h-7 px-2.5 text-caption' : 'h-8 px-3 text-small'}`}
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
@@ -287,7 +287,7 @@ export function IdpLiveTestChecklist({
       {/* Plain-English overall message if helpful */}
       {result.message ? (
         <div className={`border-b border-line bg-card ${compact ? 'px-3.5 py-2' : 'px-4 py-2.5'}`}>
-          <p className="text-xs leading-relaxed text-mid">{result.message}</p>
+          <p className="text-small leading-relaxed text-mid">{result.message}</p>
         </div>
       ) : null}
 
@@ -308,18 +308,18 @@ export function IdpLiveTestChecklist({
                 {renderCheckIcon(check.status)}
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-ink">{check.label}</span>
+                    <span className="text-small font-semibold text-ink">{check.label}</span>
                     {typeof check.latencyMs === 'number' ? (
-                      <span className="rounded border border-line bg-paper px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-muted">
+                      <span className="rounded border border-line bg-paper px-1.5 py-0.5 font-mono-tabular text-caption text-muted">
                         {Math.round(check.latencyMs)} ms
                       </span>
                     ) : null}
                   </div>
-                  <p className="mt-0.5 text-xs leading-relaxed text-mid">{check.detail}</p>
+                  <p className="mt-0.5 text-small leading-relaxed text-mid">{check.detail}</p>
 
                   {check.remediation ? (
                     <div
-                      className={`mt-2 flex flex-wrap items-start justify-between gap-2 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed ${remediationBoxClasses(check.status)}`}
+                      className={`mt-2 flex flex-wrap items-start justify-between gap-2 rounded-lg border px-3 py-2 text-caption leading-relaxed ${remediationBoxClasses(check.status)}`}
                     >
                       <p className="min-w-0 flex-1 break-words">{check.remediation}</p>
                       {copyTarget ? (
@@ -328,7 +328,7 @@ export function IdpLiveTestChecklist({
                           data-testid={`idp-check-copy-${check.id}`}
                           onClick={() => handleCopy(check.id, copyTarget.value)}
                           title={`Copy ${copyTarget.value}`}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-card px-2 py-1 font-mono-tabular text-[10.5px] font-medium text-ink transition-colors hover:border-plot hover:text-plot"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-card px-2 py-1 font-mono-tabular text-caption font-medium text-ink transition-colors hover:border-plot hover:text-plot"
                         >
                           {isCopied ? (
                             <Check className="h-3 w-3 text-positive" strokeWidth={2} />
@@ -358,7 +358,7 @@ export function IdpLiveTestChecklist({
           className={`border-t border-line bg-paper ${rowPad}`}
         >
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] font-semibold text-ink">
+            <span className="text-caption font-semibold text-ink">
               {discoveredGroups.length} live group{discoveredGroups.length === 1 ? '' : 's'}{' '}
               discovered:
             </span>
@@ -366,11 +366,11 @@ export function IdpLiveTestChecklist({
               <span
                 key={`${group.provider}-${group.groupId}`}
                 title={group.groupId}
-                className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-caption text-ink"
               >
                 <span className="max-w-[180px] truncate">{group.displayName}</span>
                 {typeof group.memberCount === 'number' ? (
-                  <span className="text-[10px] text-muted">({group.memberCount})</span>
+                  <span className="text-caption text-muted">({group.memberCount})</span>
                 ) : null}
               </span>
             ))}
@@ -378,7 +378,7 @@ export function IdpLiveTestChecklist({
               <button
                 type="button"
                 onClick={() => setShowAllGroups(true)}
-                className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-plot hover:border-plot"
+                className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-caption font-medium text-plot hover:border-plot"
               >
                 +{hiddenGroupsCount} more
               </button>
@@ -386,7 +386,7 @@ export function IdpLiveTestChecklist({
               <button
                 type="button"
                 onClick={() => setShowAllGroups(false)}
-                className="rounded-md border border-line bg-card px-2 py-0.5 text-[11px] font-medium text-mid hover:text-ink"
+                className="rounded-md border border-line bg-card px-2 py-0.5 text-caption font-medium text-mid hover:text-ink"
               >
                 Show fewer
               </button>
@@ -408,14 +408,14 @@ export function IdpLiveTestChecklist({
             onClick={() => setUserTesterOpen((prev) => !prev)}
             className={`flex w-full items-center justify-between gap-2 text-left transition-colors hover:bg-surface-hover ${rowPad}`}
           >
-            <span className="flex items-center gap-2 text-xs font-medium text-ink">
+            <span className="flex items-center gap-2 text-small font-medium text-ink">
               {userTesterOpen ? (
                 <ChevronDown className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
               ) : (
                 <ChevronRight className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
               )}
               <UserCheck className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
-              Test User / Group Access Resolution
+              Test user and group access resolution
             </span>
             {result.userPreview ? (
               <StatusTag
@@ -424,7 +424,7 @@ export function IdpLiveTestChecklist({
                 mono
               />
             ) : (
-              <span className="text-[11px] text-muted">Preview BU, Team &amp; Role</span>
+              <span className="text-caption text-muted">Preview unit, team, and role</span>
             )}
           </button>
 
@@ -477,7 +477,7 @@ export function IdpLiveTestChecklist({
                     data-testid="idp-test-access-btn"
                     disabled={loading || !onRerun || (!testUserEmail.trim() && !sampleGroups.trim())}
                     onClick={() => onRerun?.()}
-                    className="ledger-btn-primary h-9 w-full px-3 text-xs"
+                    className="ledger-btn-primary h-9 w-full px-3 text-small"
                   >
                     {loading ? 'Testing…' : 'Test Access'}
                   </button>
@@ -496,20 +496,20 @@ export function IdpLiveTestChecklist({
                         tone={userPreviewOutcomeSpec(result.userPreview.outcome).tone}
                         mono
                       />
-                      <span className="font-mono-tabular text-xs font-medium text-ink">
+                      <span className="font-mono-tabular text-small font-medium text-ink">
                         {result.userPreview.email}
                       </span>
                     </div>
                     {result.userPreview.resolvedMappingId ? (
-                      <span className="font-mono-tabular text-[10.5px] text-muted">
+                      <span className="font-mono-tabular text-caption text-muted">
                         rule: {result.userPreview.resolvedMappingId}
                       </span>
                     ) : null}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-2 rounded-md border border-line bg-paper px-3 py-2 text-xs sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-2 rounded-md border border-line bg-paper px-3 py-2 text-small sm:grid-cols-3">
                     <div>
-                      <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                      <p className="text-caption font-medium text-muted">
                         Business Unit
                       </p>
                       <p className="mt-0.5 font-medium text-ink">
@@ -517,7 +517,7 @@ export function IdpLiveTestChecklist({
                       </p>
                     </div>
                     <div>
-                      <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                      <p className="text-caption font-medium text-muted">
                         Team
                       </p>
                       <p className="mt-0.5 font-medium text-ink">
@@ -525,7 +525,7 @@ export function IdpLiveTestChecklist({
                       </p>
                     </div>
                     <div>
-                      <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                      <p className="text-caption font-medium text-muted">
                         Assigned Role
                       </p>
                       <p className="mt-0.5 font-medium text-ink">
@@ -538,11 +538,11 @@ export function IdpLiveTestChecklist({
 
                   {result.userPreview.matchedGroups.length > 0 ? (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-muted">Matched groups:</span>
+                      <span className="text-caption text-muted">Matched groups:</span>
                       {result.userPreview.matchedGroups.map((g) => (
                         <span
                           key={g}
-                          className="rounded border border-blue-2 bg-blue-1/50 px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-blue-5"
+                          className="rounded border border-blue-2 bg-blue-1/50 px-1.5 py-0.5 font-mono-tabular text-caption text-blue-5"
                         >
                           {g}
                         </span>
@@ -550,7 +550,7 @@ export function IdpLiveTestChecklist({
                     </div>
                   ) : null}
 
-                  <p className="text-xs leading-relaxed text-mid">{result.userPreview.reason}</p>
+                  <p className="text-small leading-relaxed text-mid">{result.userPreview.reason}</p>
                 </div>
               ) : null}
             </div>

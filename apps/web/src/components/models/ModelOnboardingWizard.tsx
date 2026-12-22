@@ -55,7 +55,6 @@ import {
   createModel,
   createProviderCredential,
   discoverModelGarden,
-  getHierarchy,
   getModelOnboardingReadiness,
   getProviderCredentials,
   testCandidateModel,
@@ -164,11 +163,11 @@ const EXTERNAL_UPSTREAM_PLACEHOLDERS: Record<ModelProvider, string> = {
 };
 
 const READINESS_SHORT_LABELS: Record<string, string> = {
-  gateway_router: 'Gateway Router',
-  redis_policy_sync: 'Redis Sync',
-  vertex_ai_adc: 'Vertex ADC',
+  gateway_router: 'Gateway',
+  redis_policy_sync: 'Budget cache',
+  vertex_ai_adc: 'Vertex AI',
   model_armor_guardrail: 'Model Armor',
-  credential_vault: 'Credential Vault',
+  credential_vault: 'Provider keys',
 };
 
 function defaultWireProtocolFor(
@@ -564,33 +563,11 @@ export function ModelOnboardingWizard({
     void loadVaultCredentials();
     void runDiscoverGarden('', 'global', false);
 
-    if (teamsProp === undefined) {
-      void getHierarchy({ includeUsers: false })
-        .then((tree) => {
-          const flat: ModelWizardTeamOption[] = [];
-          for (const org of tree.organizations) {
-            for (const bu of org.businessUnits) {
-              for (const t of bu.teams) {
-                flat.push({
-                  teamId: t.teamId,
-                  name: t.name,
-                  buId: bu.buId,
-                  buName: bu.name,
-                  active: t.active,
-                });
-              }
-            }
-          }
-          setLoadedTeams(flat);
-          if (flat.length > 0) {
-            setSelectedPilotTeamIds([flat[0].teamId]);
-          }
-        })
-        .catch(() => {
-          // Non-blocking team lookup
-        });
-    } else if (teamsProp.length > 0) {
+    if (teamsProp && teamsProp.length > 0) {
+      setLoadedTeams(teamsProp);
       setSelectedPilotTeamIds([teamsProp[0].teamId]);
+    } else {
+      setLoadedTeams([]);
     }
   }, [open, existingModels, teamsProp, loadReadiness, loadVaultCredentials, runDiscoverGarden]);
 
@@ -1322,11 +1299,11 @@ export function ModelOnboardingWizard({
       pushToast({
         variant: 'success',
         title: isDraftSave
-          ? `Saved "${created.displayName}" as Inactive Draft`
-          : `Published "${created.displayName}" (${lifecycleStatus.toUpperCase()})`,
+          ? `Saved "${created.displayName}" as a draft`
+          : `Added "${created.displayName}"`,
         description: isDraftSave
-          ? 'Model saved to catalog as an inactive draft. Complete pre-flight verification before promoting.'
-          : 'Registered on LiteLLM OSS Gateway, synced live to Redis (agy:model:*), and ready for governed inference.',
+          ? 'Saved as a draft. Complete the preflight check before turning it on.'
+          : 'Synced to the gateway and ready to use.',
       });
       onClose();
     } catch (err) {
@@ -1402,10 +1379,10 @@ export function ModelOnboardingWizard({
     <aside
       data-testid="model-wizard-live-summary"
       aria-label="Live model configuration summary"
-      className="rounded-xl border border-line bg-paper p-4 space-y-3.5 text-xs lg:sticky lg:top-0"
+      className="rounded-xl border border-line bg-paper p-4 space-y-3.5 text-small lg:sticky lg:top-0"
     >
       <div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+        <span className="text-caption font-semibold text-muted">
           Live Summary
         </span>
         <StatusTag
@@ -1429,7 +1406,7 @@ export function ModelOnboardingWizard({
         }`}
       >
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+          <span className="text-caption font-semibold text-muted">
             Pre-Flight Gate
           </span>
           <span className="inline-flex items-center gap-1.5">
@@ -1437,27 +1414,27 @@ export function ModelOnboardingWizard({
             <StatusTag label={preFlightGateInfo.label} tone={preFlightGateInfo.tone} />
           </span>
         </div>
-        <p className="text-[11px] leading-snug text-mid">{preFlightGateInfo.detail}</p>
+        <p className="text-caption leading-snug text-mid">{preFlightGateInfo.detail}</p>
       </div>
 
       {/* Live Configuration Properties */}
-      <dl className="divide-y divide-line/80 text-xs">
+      <dl className="divide-y divide-line/80 text-small">
         <div className="py-2 first:pt-0">
-          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">Route ID</dt>
+          <dt className="text-caption font-medium text-muted">Route ID</dt>
           <dd className="mt-0.5 truncate font-mono-tabular font-semibold text-ink">
             {modelId.trim() || <span className="font-normal text-muted">Not set yet</span>}
           </dd>
           {displayName.trim() ? (
-            <dd className="truncate text-[11px] text-mid">{displayName.trim()}</dd>
+            <dd className="truncate text-caption text-mid">{displayName.trim()}</dd>
           ) : null}
         </div>
 
         <div className="py-2">
-          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+          <dt className="text-caption font-medium text-muted">
             Backend &amp; Auth
           </dt>
           <dd className="mt-0.5 font-medium text-ink">{selectedSourceLabel}</dd>
-          <dd className="mt-0.5 truncate font-mono-tabular text-[11px] text-muted">
+          <dd className="mt-0.5 truncate font-mono-tabular text-caption text-muted">
             {sourceChoice === 'external_provider_key'
               ? selectedCredential?.name || 'No credential selected'
               : `Keyless ADC · ${vertexLocation || 'global'}`}
@@ -1465,21 +1442,21 @@ export function ModelOnboardingWizard({
         </div>
 
         <div className="py-2">
-          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+          <dt className="text-caption font-medium text-muted">
             Wire Protocol
           </dt>
           <dd className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono-tabular">
-            <span className="rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-semibold text-ink uppercase">
+            <span className="rounded border border-line bg-card px-1.5 py-0.5 text-caption font-semibold text-ink">
               {wireProtocol}
             </span>
-            <span className="text-[11px] text-mid">
+            <span className="text-caption text-mid">
               {formatProviderLabel(provider)} · {formatTierLabel(tier)}
             </span>
           </dd>
         </div>
 
         <div className="py-2">
-          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+          <dt className="text-caption font-medium text-muted">
             Pricing (/1M)
           </dt>
           <dd className="mt-0.5 font-mono-tabular font-semibold text-ink">
@@ -1487,19 +1464,19 @@ export function ModelOnboardingWizard({
             <span className="font-normal text-muted">/</span>{' '}
             {formatModelRate(Number(outputUsd) || 0)}
           </dd>
-          <dd className="font-mono-tabular text-[11px] text-muted">
+          <dd className="font-mono-tabular text-caption text-muted">
             Cache{' '}
             <span className="font-medium text-positive">
               {formatModelRate(Number(cachedUsd) || 0)}
             </span>
           </dd>
-          <dd className="mt-0.5 truncate font-mono-tabular text-[10.5px] text-status-downgraded">
+          <dd className="mt-0.5 truncate font-mono-tabular text-caption text-status-downgraded">
             90% → {downgradeTarget.trim() || 'Economy floor'}
           </dd>
         </div>
 
         <div className="pt-2">
-          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+          <dt className="text-caption font-medium text-muted">
             Target Rollout
           </dt>
           <dd className="mt-0.5 font-medium text-ink">
@@ -1533,14 +1510,14 @@ export function ModelOnboardingWizard({
         <header className="flex items-start justify-between gap-4 border-b border-line px-6 py-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[16px] font-semibold text-ink">Onboard AI Model</h2>
+              <h2 className="text-lead font-semibold text-ink">Onboard AI Model</h2>
               <StatusTag
                 label={egressBoundary === 'in_perimeter_gcp' ? 'IN-PERIMETER GCP' : 'EXTERNAL EGRESS'}
                 tone={egressBoundary === 'in_perimeter_gcp' ? 'healthy' : 'alert'}
                 mono
               />
             </div>
-            <p className="mt-0.5 text-xs text-mid">
+            <p className="mt-0.5 text-small text-mid">
               Configure endpoint, credentials, and FinOps pricing — live pre-flight verification must
               complete before publishing.
             </p>
@@ -1561,16 +1538,16 @@ export function ModelOnboardingWizard({
         <section
           aria-label="Platform prerequisite readiness"
           data-testid="model-wizard-readiness-strip"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-card px-6 py-2.5 text-[11px]"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-card px-6 py-2.5 text-caption"
         >
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-[10.5px] font-semibold tracking-[0.05em] text-muted uppercase">
+            <span className="mr-1 text-caption font-semibold text-muted">
               Readiness:
             </span>
             {loadingReadiness && !readiness ? (
               <span className="inline-flex items-center gap-1.5 text-mid">
                 <RefreshCw className="h-3 w-3 animate-spin text-plot" strokeWidth={1.75} aria-hidden="true" />
-                Checking Gateway, Redis, ADC, Model Armor &amp; Vault…
+                Checking gateway, budget cache, Vertex AI, Model Armor, and keys…
               </span>
             ) : readiness ? (
               <>
@@ -1597,7 +1574,7 @@ export function ModelOnboardingWizard({
             onClick={() => void loadReadiness()}
             aria-label="Refresh platform readiness"
             title="Re-check platform prerequisites"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-caption font-medium text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
           >
             <RefreshCw
               className={`h-3 w-3 ${loadingReadiness ? 'animate-spin' : ''}`}
@@ -1640,7 +1617,7 @@ export function ModelOnboardingWizard({
                       setStep(5);
                     }
                   }}
-                  className={`flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                  className={`flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-small transition-colors ${
                     isCurrent
                       ? 'bg-card font-semibold text-ink shadow-[var(--shadow-ledger)] ring-1 ring-plot/30'
                       : isComplete
@@ -1649,7 +1626,7 @@ export function ModelOnboardingWizard({
                   }`}
                 >
                   <span
-                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono-tabular text-[10.5px] font-semibold ${
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono-tabular text-caption font-semibold ${
                       isCurrent
                         ? 'bg-plot text-white'
                         : isComplete
@@ -1672,7 +1649,7 @@ export function ModelOnboardingWizard({
             <div
               role="alert"
               data-testid="model-wizard-readiness-blocked-alert"
-              className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 px-3.5 py-2.5 text-xs text-status-blocked"
+              className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/65 px-3.5 py-2.5 text-small text-status-blocked"
             >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
               <div>
@@ -1691,7 +1668,7 @@ export function ModelOnboardingWizard({
             <div
               role="alert"
               data-testid="model-wizard-step-error"
-              className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
+              className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-small text-status-blocked"
             >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
               <span className="leading-relaxed">{stepError}</span>
@@ -1704,10 +1681,10 @@ export function ModelOnboardingWizard({
           {step === 1 ? (
             <div data-testid="model-wizard-panel-1" className="space-y-5">
               <div>
-                <h3 className="text-sm font-semibold text-ink">
+                <h3 className="text-body font-semibold text-ink">
                   Choose Model Source &amp; Egress Boundary
                 </h3>
-                <p className="mt-0.5 text-xs text-mid">
+                <p className="mt-0.5 text-small text-mid">
                   Select where inference runs. In-perimeter Vertex AI sources run keyless via GCP
                   ADC and reconcile against Cloud Billing Export automatically.
                 </p>
@@ -1739,10 +1716,10 @@ export function ModelOnboardingWizard({
                       <StatusTag label="RECOMMENDED" tone="healthy" mono />
                     </div>
                     <div>
-                      <p className="text-[13px] font-semibold text-ink">
+                      <p className="text-small font-semibold text-ink">
                         Vertex AI Model Garden (MaaS / Publisher)
                       </p>
-                      <p className="mt-1 text-xs leading-relaxed text-mid">
+                      <p className="mt-1 text-small leading-relaxed text-mid">
                         1P Gemini 4 and 3P publisher models (Claude, GPT, Llama, DeepSeek, Mistral)
                         hosted inside GCP Vertex AI.
                       </p>
@@ -1776,10 +1753,10 @@ export function ModelOnboardingWizard({
                       <StatusTag label="SELF-HOSTED GCP" tone="cobalt" mono />
                     </div>
                     <div>
-                      <p className="text-[13px] font-semibold text-ink">
+                      <p className="text-small font-semibold text-ink">
                         Vertex AI Dedicated Endpoint
                       </p>
-                      <p className="mt-1 text-xs leading-relaxed text-mid">
+                      <p className="mt-1 text-small leading-relaxed text-mid">
                         Custom fine-tuned or open-weight models deployed to a dedicated Vertex AI
                         Endpoint in your project.
                       </p>
@@ -1813,10 +1790,10 @@ export function ModelOnboardingWizard({
                       <StatusTag label="EXTERNAL EGRESS" tone="alert" mono />
                     </div>
                     <div>
-                      <p className="text-[13px] font-semibold text-ink">
+                      <p className="text-small font-semibold text-ink">
                         External Provider — Custom API Key
                       </p>
-                      <p className="mt-1 text-xs leading-relaxed text-mid">
+                      <p className="mt-1 text-small leading-relaxed text-mid">
                         Direct vendor APIs (Anthropic, OpenAI, xAI, Azure OpenAI, DeepSeek, Mistral)
                         or custom OpenAI-compatible gateways.
                       </p>
@@ -1831,10 +1808,10 @@ export function ModelOnboardingWizard({
               </div>
 
               {/* Boundary & Governance Preview */}
-              <div className="rounded-xl border border-line bg-paper p-4 text-xs">
+              <div className="rounded-xl border border-line bg-paper p-4 text-small">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div>
-                    <p className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+                    <p className="text-caption font-semibold text-muted">
                       Egress Boundary
                     </p>
                     <p className="mt-1 font-semibold text-ink">
@@ -1844,7 +1821,7 @@ export function ModelOnboardingWizard({
                     </p>
                   </div>
                   <div>
-                    <p className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+                    <p className="text-caption font-semibold text-muted">
                       Authentication
                     </p>
                     <p className="mt-1 font-semibold text-ink">
@@ -1854,7 +1831,7 @@ export function ModelOnboardingWizard({
                     </p>
                   </div>
                   <div>
-                    <p className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+                    <p className="text-caption font-semibold text-muted">
                       FinOps Reconciliation
                     </p>
                     <p className="mt-1 font-semibold text-ink">
@@ -1881,11 +1858,11 @@ export function ModelOnboardingWizard({
             <div data-testid="model-wizard-panel-2" className="space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h3 className="text-sm font-semibold text-ink">
+                  <h3 className="text-body font-semibold text-ink">
                     {selectedSourceLabel} — Endpoint &amp;{' '}
                     {sourceChoice === 'external_provider_key' ? 'Credential' : 'Routing'}
                   </h3>
-                  <p className="mt-0.5 text-xs text-mid">
+                  <p className="mt-0.5 text-small text-mid">
                     {sourceChoice === 'vertex_model_garden_maas'
                       ? 'Pick a Model Garden preset or discover live publisher models from your GCP project.'
                       : sourceChoice === 'vertex_dedicated_endpoint'
@@ -1899,7 +1876,7 @@ export function ModelOnboardingWizard({
                     data-testid="btn-discover-model-garden"
                     disabled={discoveringGarden}
                     onClick={() => void runDiscoverGarden(vertexProject, vertexLocation, true)}
-                    className="ledger-btn-secondary h-8 px-3 text-xs text-plot"
+                    className="ledger-btn-secondary h-8 px-3 text-small text-plot"
                   >
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${discoveringGarden ? 'animate-spin' : ''}`}
@@ -1922,7 +1899,7 @@ export function ModelOnboardingWizard({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Sparkles className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
-                        <span className="text-xs font-semibold text-ink">
+                        <span className="text-small font-semibold text-ink">
                           Model Garden Quick-Fill Presets
                         </span>
                         {discoveryStatus ? (
@@ -1947,7 +1924,7 @@ export function ModelOnboardingWizard({
                           placeholder="Search models or publishers…"
                           value={presetSearch}
                           onChange={(e) => setPresetSearch(e.target.value)}
-                          className="preline-search-soft h-8 min-h-0 pl-8 text-xs"
+                          className="preline-search-soft h-8 min-h-0 pl-8 text-small"
                         />
                       </div>
                     </div>
@@ -1964,7 +1941,7 @@ export function ModelOnboardingWizard({
                           type="button"
                           aria-pressed={presetFamily === fam.key}
                           onClick={() => setPresetFamily(fam.key)}
-                          className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-caption font-medium transition-colors ${
                             presetFamily === fam.key
                               ? 'border-accent-border bg-accent-subtle text-plot'
                               : 'border-line bg-card text-mid hover:bg-well hover:text-ink'
@@ -2008,14 +1985,14 @@ export function ModelOnboardingWizard({
                               }`}
                             >
                               <div className="flex items-start justify-between gap-1.5">
-                                <span className="truncate text-xs font-semibold text-ink">
+                                <span className="truncate text-small font-semibold text-ink">
                                   {p.displayName}
                                 </span>
-                                <span className="shrink-0 font-mono-tabular text-[10px] text-muted">
+                                <span className="shrink-0 font-mono-tabular text-caption text-muted">
                                   {formatModelRate(p.inputUsdPer1m)}/{formatModelRate(p.outputUsdPer1m)}
                                 </span>
                               </div>
-                              <div className="mt-1 flex flex-wrap items-center gap-1 text-[10.5px] text-muted">
+                              <div className="mt-1 flex flex-wrap items-center gap-1 text-caption text-muted">
                                 <span>{formatProviderLabel(p.provider)}</span>
                                 <span>·</span>
                                 <span className="font-mono-tabular">{p.defaultLocation}</span>
@@ -2031,7 +2008,7 @@ export function ModelOnboardingWizard({
                         })}
                       </div>
                     ) : (
-                      <p className="rounded-lg border border-dashed border-line bg-card px-3 py-4 text-center text-xs text-muted">
+                      <p className="rounded-lg border border-dashed border-line bg-card px-3 py-4 text-center text-small text-muted">
                         {discoveringGarden
                           ? 'Loading Model Garden presets…'
                           : 'No presets match that filter — enter a custom Vertex AI publisher model below.'}
@@ -2039,7 +2016,7 @@ export function ModelOnboardingWizard({
                     )}
 
                     {discoveryMessage ? (
-                      <p className="text-[11px] text-muted">{discoveryMessage}</p>
+                      <p className="text-caption text-muted">{discoveryMessage}</p>
                     ) : null}
                   </div>
 
@@ -2057,7 +2034,7 @@ export function ModelOnboardingWizard({
                           placeholder="my-gcp-project-id"
                           value={vertexProject}
                           onChange={(e) => setVertexProject(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                         <p className="ledger-hint">
                           Auto-filled from Control Plane readiness; uses Gateway keyless ADC.
@@ -2072,7 +2049,7 @@ export function ModelOnboardingWizard({
                           data-testid="wiz-vertex-location"
                           value={vertexLocation}
                           onChange={(e) => setVertexLocation(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         >
                           {Array.from(new Set([...VERTEX_MAAS_REGIONS, vertexLocation]))
                             .filter(Boolean)
@@ -2100,7 +2077,7 @@ export function ModelOnboardingWizard({
                         placeholder="vertex_ai/claude-sonnet-5-5"
                         value={upstreamModelId}
                         onChange={(e) => setUpstreamModelId(e.target.value)}
-                        className="ledger-input font-mono-tabular text-xs"
+                        className="ledger-input font-mono-tabular text-small"
                       />
                       <p className="ledger-hint">
                         LiteLLM Vertex AI publisher route identifier (e.g.{' '}
@@ -2127,10 +2104,10 @@ export function ModelOnboardingWizard({
                             setModelId(e.target.value);
                             setInCatalogPresetSource(null);
                           }}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                         {duplicateModelExists ? (
-                          <p className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-status-blocked">
+                          <p className="mt-1 flex flex-wrap items-center gap-1.5 text-caption font-medium text-status-blocked">
                             <span>
                               Already exists in catalog — append a custom suffix (e.g.{' '}
                               <code className="font-mono-tabular">-pilot</code>).
@@ -2146,7 +2123,7 @@ export function ModelOnboardingWizard({
                             </button>
                           </p>
                         ) : inCatalogPresetSource ? (
-                          <p className="mt-1 text-[11px] text-mid">
+                          <p className="mt-1 text-caption text-mid">
                             <code className="font-mono-tabular text-ink">
                               {inCatalogPresetSource}
                             </code>{' '}
@@ -2171,7 +2148,7 @@ export function ModelOnboardingWizard({
                           placeholder="Claude Sonnet 5.5"
                           value={displayName}
                           onChange={(e) => setDisplayName(e.target.value)}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         />
                       </div>
                     </div>
@@ -2191,7 +2168,7 @@ export function ModelOnboardingWizard({
                               defaultWireProtocolFor('vertex_model_garden_maas', next),
                             );
                           }}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         >
                           {VERTEX_MAAS_PROVIDERS.map((p) => (
                             <option key={p} value={p}>
@@ -2208,7 +2185,7 @@ export function ModelOnboardingWizard({
                           id="wiz-tier-maas"
                           value={tier}
                           onChange={(e) => setTier(e.target.value as ModelTier)}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         >
                           <option value="flash_lite">Flash-Lite</option>
                           <option value="flash">Flash</option>
@@ -2224,7 +2201,7 @@ export function ModelOnboardingWizard({
                           id="wiz-wire-maas"
                           value={wireProtocol}
                           onChange={(e) => setWireProtocol(e.target.value as ModelWireProtocol)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         >
                           <option value="genai">genai (Native Vertex Gemini)</option>
                           <option value="anthropic">anthropic (Messages API)</option>
@@ -2242,7 +2219,7 @@ export function ModelOnboardingWizard({
                   {dedicatedEndpoints.length > 0 ? (
                     <div className="rounded-xl border border-line bg-paper p-4 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-ink">
+                        <span className="text-small font-semibold text-ink">
                           Live Discovered Dedicated Endpoints ({dedicatedEndpoints.length})
                         </span>
                         <StatusTag label="LIVE VERTEX" tone="healthy" mono />
@@ -2263,14 +2240,14 @@ export function ModelOnboardingWizard({
                               }`}
                             >
                               <div className="flex items-center justify-between gap-2">
-                                <span className="truncate text-xs font-semibold text-ink">
+                                <span className="truncate text-small font-semibold text-ink">
                                   {ep.displayName}
                                 </span>
-                                <span className="font-mono-tabular text-[10.5px] text-muted">
+                                <span className="font-mono-tabular text-caption text-muted">
                                   {ep.location}
                                 </span>
                               </div>
-                              <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-mid">
+                              <p className="mt-0.5 truncate font-mono-tabular text-caption text-mid">
                                 Endpoint ID: {ep.endpointId} · {ep.deployedModelsCount} deployed
                               </p>
                             </button>
@@ -2293,7 +2270,7 @@ export function ModelOnboardingWizard({
                           placeholder="1234567890123456789"
                           value={vertexEndpointId}
                           onChange={(e) => setVertexEndpointId(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                         <p className="ledger-hint">
                           Numeric Endpoint ID or full{' '}
@@ -2312,7 +2289,7 @@ export function ModelOnboardingWizard({
                           data-testid="wiz-dedicated-wire"
                           value={wireProtocol}
                           onChange={(e) => setWireProtocol(e.target.value as ModelWireProtocol)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         >
                           <option value="openai">openai (vLLM / OpenAI-Compatible OpenAPI)</option>
                           <option value="genai">genai (Vertex AI Native GenerateContent)</option>
@@ -2332,7 +2309,7 @@ export function ModelOnboardingWizard({
                           placeholder="my-gcp-project-id"
                           value={vertexProject}
                           onChange={(e) => setVertexProject(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                       </div>
                       <div>
@@ -2344,7 +2321,7 @@ export function ModelOnboardingWizard({
                           data-testid="wiz-dedicated-location"
                           value={vertexLocation}
                           onChange={(e) => setVertexLocation(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         >
                           {Array.from(new Set([...VERTEX_DEDICATED_REGIONS, vertexLocation]))
                             .filter(Boolean)
@@ -2369,10 +2346,10 @@ export function ModelOnboardingWizard({
                           placeholder="llama-4-custom-ft"
                           value={modelId}
                           onChange={(e) => setModelId(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                         {duplicateModelExists ? (
-                          <p className="mt-1 text-[11px] font-medium text-status-blocked">
+                          <p className="mt-1 text-caption font-medium text-status-blocked">
                             Model ID already exists in catalog.
                           </p>
                         ) : null}
@@ -2388,7 +2365,7 @@ export function ModelOnboardingWizard({
                           placeholder="Llama 4 Fine-Tuned (Internal)"
                           value={displayName}
                           onChange={(e) => setDisplayName(e.target.value)}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         />
                       </div>
                     </div>
@@ -2404,7 +2381,7 @@ export function ModelOnboardingWizard({
                           placeholder="meta-llama/Llama-4-Scout"
                           value={upstreamModelId}
                           onChange={(e) => setUpstreamModelId(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                       </div>
                       <div>
@@ -2415,7 +2392,7 @@ export function ModelOnboardingWizard({
                           id="wiz-dedicated-provider"
                           value={provider}
                           onChange={(e) => setProvider(e.target.value as ModelProvider)}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         >
                           {VERTEX_MAAS_PROVIDERS.concat(['custom_openai']).map((p) => (
                             <option key={p} value={p}>
@@ -2432,7 +2409,7 @@ export function ModelOnboardingWizard({
                           id="wiz-dedicated-tier"
                           value={tier}
                           onChange={(e) => setTier(e.target.value as ModelTier)}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         >
                           <option value="flash_lite">Flash-Lite</option>
                           <option value="flash">Flash</option>
@@ -2462,7 +2439,7 @@ export function ModelOnboardingWizard({
                           onChange={(e) =>
                             handleExternalProviderChange(e.target.value as ModelProvider)
                           }
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         >
                           {EXTERNAL_PROVIDERS.map((p) => (
                             <option key={p} value={p}>
@@ -2488,7 +2465,7 @@ export function ModelOnboardingWizard({
                                 openInlineCredentialCreator();
                               }
                             }}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-plot hover:text-blue-5"
+                            className="inline-flex items-center gap-1 text-caption font-semibold text-plot hover:text-blue-5"
                           >
                             <Plus className="h-3 w-3" strokeWidth={2} />
                             {inlineCredOpen ? 'Cancel Inline Add' : 'Add Credential Inline'}
@@ -2508,7 +2485,7 @@ export function ModelOnboardingWizard({
                               setApiBase(chosen.apiBase);
                             }
                           }}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         >
                           <option value="">
                             {loadingCredentials
@@ -2532,7 +2509,7 @@ export function ModelOnboardingWizard({
 
                     {/* Selected Credential Metadata Pill */}
                     {selectedCredential ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-card px-3 py-2 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-card px-3 py-2 text-caption">
                         <div className="flex flex-wrap items-center gap-2">
                           <KeyRound className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
                           <span className="font-semibold text-ink">{selectedCredential.name}</span>
@@ -2572,7 +2549,7 @@ export function ModelOnboardingWizard({
                     {selectedCredential?.storageMode === 'litellm_encrypted_vault' &&
                     allowManagedVaultApiKeys &&
                     !inlineCredOpen ? (
-                      <div className="rounded-lg border border-status-alert-border bg-status-alert-bg/35 p-3 space-y-2 text-xs">
+                      <div className="rounded-lg border border-status-alert-border bg-status-alert-bg/35 p-3 space-y-2 text-small">
                         <label htmlFor="wiz-ephemeral-vault-key" className="ledger-label text-ink">
                           One-Time API Key for Live Gateway Probe &amp; Binding (Encrypted Vault)
                         </label>
@@ -2586,7 +2563,7 @@ export function ModelOnboardingWizard({
                             placeholder="Paste key once if remote LiteLLM Gateway requires route registration…"
                             value={ephemeralVaultKey}
                             onChange={(e) => setEphemeralVaultKey(e.target.value)}
-                            className="ledger-input pr-10 font-mono-tabular text-xs"
+                            className="ledger-input pr-10 font-mono-tabular text-small"
                           />
                           <button
                             type="button"
@@ -2601,7 +2578,7 @@ export function ModelOnboardingWizard({
                             )}
                           </button>
                         </div>
-                        <p className="text-[11px] text-mid">
+                        <p className="text-caption text-mid">
                           Control Plane never stores plaintext vault keys. Use a{' '}
                           <code className="font-mono-tabular">GCP Secret Manager (agy-ext-*)</code>{' '}
                           credential for zero-key reuse across multiple models.
@@ -2616,14 +2593,14 @@ export function ModelOnboardingWizard({
                         className="rounded-xl border border-accent-border bg-card p-4 space-y-3.5"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-ink">
+                          <span className="text-small font-semibold text-ink">
                             Create &amp; Bind External Credential ({formatProviderLabel(provider)})
                           </span>
                           <StatusTag label="SAVES TO VAULT" tone="cobalt" mono />
                         </div>
 
                         {inlineCredError ? (
-                          <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/60 px-3 py-2 text-xs text-status-blocked">
+                          <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/60 px-3 py-2 text-small text-status-blocked">
                             {inlineCredError}
                           </div>
                         ) : null}
@@ -2636,7 +2613,7 @@ export function ModelOnboardingWizard({
                               setInlineCredApiKey('');
                               setInlineCredTestRes(null);
                             }}
-                            className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                            className={`rounded-lg border px-3 py-2 text-left text-small transition-colors ${
                               inlineCredStorageMode === 'gcp_secret_manager'
                                 ? 'border-plot bg-accent-subtle/50 font-semibold text-ink'
                                 : 'border-line bg-paper text-mid'
@@ -2652,7 +2629,7 @@ export function ModelOnboardingWizard({
                               setInlineCredStorageMode('litellm_encrypted_vault');
                               setInlineCredTestRes(null);
                             }}
-                            className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                            className={`rounded-lg border px-3 py-2 text-left text-small transition-colors ${
                               !allowManagedVaultApiKeys
                                 ? 'cursor-not-allowed border-line bg-paper text-muted opacity-60'
                                 : inlineCredStorageMode === 'litellm_encrypted_vault'
@@ -2676,7 +2653,7 @@ export function ModelOnboardingWizard({
                               type="text"
                               value={inlineCredName}
                               onChange={(e) => setInlineCredName(e.target.value)}
-                              className="ledger-input text-xs"
+                              className="ledger-input text-small"
                             />
                           </div>
                           <div>
@@ -2689,7 +2666,7 @@ export function ModelOnboardingWizard({
                               placeholder="https://..."
                               value={inlineCredApiBase}
                               onChange={(e) => setInlineCredApiBase(e.target.value)}
-                              className="ledger-input font-mono-tabular text-xs"
+                              className="ledger-input font-mono-tabular text-small"
                             />
                           </div>
                         </div>
@@ -2706,7 +2683,7 @@ export function ModelOnboardingWizard({
                               placeholder={`projects/${readiness?.defaultGcpProjectId || 'my-project'}/secrets/agy-ext-${provider}-prod/versions/latest`}
                               value={inlineCredSecretRef}
                               onChange={(e) => setInlineCredSecretRef(e.target.value)}
-                              className="ledger-input font-mono-tabular text-xs"
+                              className="ledger-input font-mono-tabular text-small"
                             />
                           </div>
                         ) : (
@@ -2724,7 +2701,7 @@ export function ModelOnboardingWizard({
                                 placeholder="sk-..."
                                 value={inlineCredApiKey}
                                 onChange={(e) => setInlineCredApiKey(e.target.value)}
-                                className="ledger-input pr-10 font-mono-tabular text-xs"
+                                className="ledger-input pr-10 font-mono-tabular text-small"
                               />
                               <button
                                 type="button"
@@ -2752,14 +2729,14 @@ export function ModelOnboardingWizard({
                               type="text"
                               value={inlineCredApiVersion}
                               onChange={(e) => setInlineCredApiVersion(e.target.value)}
-                              className="ledger-input font-mono-tabular text-xs"
+                              className="ledger-input font-mono-tabular text-small"
                             />
                           </div>
                         ) : null}
 
                         {inlineCredTestRes ? (
                           <div
-                            className={`rounded-lg border px-3 py-2 text-xs ${
+                            className={`rounded-lg border px-3 py-2 text-small ${
                               inlineCredTestRes.ok
                                 ? 'border-status-healthy-border bg-positive-soft/45 text-ink'
                                 : 'border-status-blocked-border bg-status-blocked-bg/45 text-status-blocked'
@@ -2778,7 +2755,7 @@ export function ModelOnboardingWizard({
                             type="button"
                             disabled={inlineCredTesting || inlineCredSaving}
                             onClick={() => void handleTestInlineCredential()}
-                            className="ledger-btn-secondary h-8 px-3 text-xs text-plot"
+                            className="ledger-btn-secondary h-8 px-3 text-small text-plot"
                           >
                             <Play className="h-3 w-3" strokeWidth={1.75} />
                             {inlineCredTesting ? 'Testing…' : 'Test Key Live'}
@@ -2788,7 +2765,7 @@ export function ModelOnboardingWizard({
                             data-testid="btn-save-inline-credential"
                             disabled={inlineCredSaving || inlineCredTesting}
                             onClick={() => void handleSaveInlineCredential()}
-                            className="ledger-btn-primary h-8 px-3 text-xs"
+                            className="ledger-btn-primary h-8 px-3 text-small"
                           >
                             <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
                             {inlineCredSaving ? 'Saving…' : 'Save & Bind Credential'}
@@ -2812,7 +2789,7 @@ export function ModelOnboardingWizard({
                           placeholder={EXTERNAL_UPSTREAM_PLACEHOLDERS[provider]}
                           value={upstreamModelId}
                           onChange={(e) => setUpstreamModelId(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                         <p className="ledger-hint">
                           Exact model or Azure deployment name passed to{' '}
@@ -2828,7 +2805,7 @@ export function ModelOnboardingWizard({
                           data-testid="wiz-ext-wire"
                           value={wireProtocol}
                           onChange={(e) => setWireProtocol(e.target.value as ModelWireProtocol)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         >
                           <option value="openai">openai (OpenAI Chat Completions)</option>
                           <option value="anthropic">anthropic (Anthropic Messages API)</option>
@@ -2855,7 +2832,7 @@ export function ModelOnboardingWizard({
                         }
                         value={apiBase}
                         onChange={(e) => setApiBase(e.target.value)}
-                        className="ledger-input font-mono-tabular text-xs"
+                        className="ledger-input font-mono-tabular text-small"
                       />
                       <p className="ledger-hint">
                         SSRF Guard: public <code className="font-mono-tabular">https://</code>{' '}
@@ -2875,10 +2852,10 @@ export function ModelOnboardingWizard({
                           placeholder="ext-gpt-4.1"
                           value={modelId}
                           onChange={(e) => setModelId(e.target.value)}
-                          className="ledger-input font-mono-tabular text-xs"
+                          className="ledger-input font-mono-tabular text-small"
                         />
                         {duplicateModelExists ? (
-                          <p className="mt-1 text-[11px] font-medium text-status-blocked">
+                          <p className="mt-1 text-caption font-medium text-status-blocked">
                             Already exists in catalog.
                           </p>
                         ) : null}
@@ -2894,7 +2871,7 @@ export function ModelOnboardingWizard({
                           placeholder="GPT-4.1 (Direct OpenAI)"
                           value={displayName}
                           onChange={(e) => setDisplayName(e.target.value)}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         />
                       </div>
                       <div>
@@ -2905,7 +2882,7 @@ export function ModelOnboardingWizard({
                           id="wiz-ext-tier"
                           value={tier}
                           onChange={(e) => setTier(e.target.value as ModelTier)}
-                          className="ledger-input text-xs"
+                          className="ledger-input text-small"
                         >
                           <option value="flash_lite">Flash-Lite</option>
                           <option value="flash">Flash</option>
@@ -2926,13 +2903,12 @@ export function ModelOnboardingWizard({
           {step === 3 ? (
             <div data-testid="model-wizard-panel-3" className="space-y-5">
               <div>
-                <h3 className="text-sm font-semibold text-ink">
+                <h3 className="text-body font-semibold text-ink">
                   FinOps Token Pricing &amp; 90% Downgrade Guardrails
                 </h3>
-                <p className="mt-0.5 text-xs text-mid">
-                  Rates sync to Redis (<code className="font-mono-tabular">agy:model:*</code>) in
-                  micro-USD for real-time reservation, chargeback, and automatic 90% budget
-                  downgrade enforcement.
+                <p className="mt-0.5 text-small text-mid">
+                  Rates sync immediately to the gateway for real-time spend tracking, chargeback,
+                  and 90% auto-downgrade enforcement.
                 </p>
               </div>
 
@@ -2950,7 +2926,7 @@ export function ModelOnboardingWizard({
                     max="10000"
                     value={inputUsd}
                     onChange={(e) => setInputUsd(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   />
                 </div>
                 <div>
@@ -2966,7 +2942,7 @@ export function ModelOnboardingWizard({
                     max="10000"
                     value={outputUsd}
                     onChange={(e) => setOutputUsd(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   />
                 </div>
                 <div>
@@ -2982,7 +2958,7 @@ export function ModelOnboardingWizard({
                     max="10000"
                     value={cachedUsd}
                     onChange={(e) => setCachedUsd(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   />
                 </div>
                 <div>
@@ -2998,7 +2974,7 @@ export function ModelOnboardingWizard({
                     max="10000"
                     value={thinkingUsd}
                     onChange={(e) => setThinkingUsd(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   />
                 </div>
               </div>
@@ -3016,7 +2992,7 @@ export function ModelOnboardingWizard({
                     max="10000000"
                     value={longThreshold}
                     onChange={(e) => setLongThreshold(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   />
                 </div>
                 <div>
@@ -3031,7 +3007,7 @@ export function ModelOnboardingWizard({
                     max="20"
                     value={longMultiplier}
                     onChange={(e) => setLongMultiplier(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   />
                 </div>
                 <div>
@@ -3043,7 +3019,7 @@ export function ModelOnboardingWizard({
                     data-testid="wiz-downgrade-target"
                     value={downgradeTarget}
                     onChange={(e) => setDowngradeTarget(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   >
                     <option value="">None (Economy floor)</option>
                     {downgradeCandidates.map((m) => (
@@ -3063,10 +3039,10 @@ export function ModelOnboardingWizard({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
                   <div>
-                    <p className="text-xs font-semibold text-ink">
+                    <p className="text-small font-semibold text-ink">
                       Live Sample Request Cost Estimator
                     </p>
-                    <p className="text-[11px] text-mid">
+                    <p className="text-caption text-mid">
                       Simulated 100K input tokens (50% cached) + 4K output tokens
                     </p>
                   </div>
@@ -3082,30 +3058,30 @@ export function ModelOnboardingWizard({
                 </div>
                 <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="rounded-lg border border-line bg-paper p-3">
-                    <span className="block text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <span className="block text-caption font-medium text-muted">
                       Estimated Request Cost
                     </span>
-                    <p className="mt-1 font-mono-tabular text-lg font-semibold text-ink">
+                    <p className="mt-1 font-mono-tabular text-title font-semibold text-ink">
                       {formatCurrency(sampleCost.costUsd, 4)}
                     </p>
                   </div>
                   <div className="rounded-lg border border-line bg-paper p-3">
-                    <span className="block text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <span className="block text-caption font-medium text-muted">
                       50% Cache Savings
                     </span>
-                    <p className="mt-1 font-mono-tabular text-lg font-semibold text-positive">
+                    <p className="mt-1 font-mono-tabular text-title font-semibold text-positive">
                       {formatCurrency(sampleCost.cacheSavingsUsd, 4)}
                     </p>
                   </div>
                   <div className="rounded-lg border border-line bg-paper p-3">
-                    <span className="block text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <span className="block text-caption font-medium text-muted">
                       Catalog Rates Summary
                     </span>
-                    <p className="mt-1 font-mono-tabular text-xs font-semibold text-ink">
+                    <p className="mt-1 font-mono-tabular text-small font-semibold text-ink">
                       {formatModelRate(Number(inputUsd) || 0)} in /{' '}
                       {formatModelRate(Number(outputUsd) || 0)} out
                     </p>
-                    <p className="mt-0.5 font-mono-tabular text-[11px] text-muted">
+                    <p className="mt-0.5 font-mono-tabular text-caption text-muted">
                       Cached: {formatModelRate(Number(cachedUsd) || 0)}
                     </p>
                   </div>
@@ -3121,10 +3097,10 @@ export function ModelOnboardingWizard({
             <div data-testid="model-wizard-panel-4" className="space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h3 className="text-sm font-semibold text-ink">
+                  <h3 className="text-body font-semibold text-ink">
                     Pre-Flight Status Check &amp; Live Verification
                   </h3>
-                  <p className="mt-0.5 text-xs text-mid">
+                  <p className="mt-0.5 text-small text-mid">
                     Every critical check (platform readiness, SSRF &amp; route safety, credentials,
                     and live inference smoke test) must complete before publishing.
                   </p>
@@ -3133,7 +3109,7 @@ export function ModelOnboardingWizard({
                   <button
                     type="button"
                     onClick={() => setShowProbeOptions((prev) => !prev)}
-                    className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                    className="ledger-btn-secondary h-8 px-2.5 text-small"
                   >
                     {showProbeOptions ? 'Hide Probe Prompt' : 'Edit Probe Prompt'}
                   </button>
@@ -3142,7 +3118,7 @@ export function ModelOnboardingWizard({
                     data-testid="model-wizard-rerun-checks-btn"
                     disabled={testingCandidate}
                     onClick={() => void runCandidatePreFlight()}
-                    className="ledger-btn-primary h-8 px-3 text-xs"
+                    className="ledger-btn-primary h-8 px-3 text-small"
                   >
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${testingCandidate ? 'animate-spin' : ''}`}
@@ -3163,7 +3139,7 @@ export function ModelOnboardingWizard({
                     rows={2}
                     value={probePrompt}
                     onChange={(e) => setProbePrompt(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular text-small"
                   />
                 </div>
               ) : null}
@@ -3173,7 +3149,7 @@ export function ModelOnboardingWizard({
                 <div
                   data-testid="model-wizard-preflight-loading"
                   aria-busy="true"
-                  className="flex items-center gap-3 rounded-xl border border-line bg-paper px-4 py-4 text-xs"
+                  className="flex items-center gap-3 rounded-xl border border-line bg-paper px-4 py-4 text-small"
                 >
                   <RefreshCw className="h-4 w-4 animate-spin text-plot" strokeWidth={1.75} />
                   <div>
@@ -3191,7 +3167,7 @@ export function ModelOnboardingWizard({
                 <div
                   role="alert"
                   data-testid="model-wizard-preflight-header"
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-blocked-border bg-status-blocked-bg/60 px-4 py-3.5 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-blocked-border bg-status-blocked-bg/60 px-4 py-3.5 text-small"
                 >
                   <div className="flex items-start gap-2.5">
                     <XCircle
@@ -3209,7 +3185,7 @@ export function ModelOnboardingWizard({
               ) : testResult ? (
                 <div
                   data-testid="model-wizard-preflight-header"
-                  className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-xs ${
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-small ${
                     preFlightCompleted
                       ? 'border-status-healthy-border bg-positive-soft/45'
                       : isTestStale || isVerificationExpired
@@ -3263,7 +3239,7 @@ export function ModelOnboardingWizard({
                       </p>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-caption">
                     <span className="rounded-md border border-line bg-card px-2 py-0.5 text-ink">
                       {formatLatency(testResult.totalLatencyMs)}
                     </span>
@@ -3285,7 +3261,7 @@ export function ModelOnboardingWizard({
                 <div className="ledger-surface overflow-hidden">
                   <ul className="divide-y divide-line" data-testid="model-wizard-preflight-checks">
                     {testResult.checks.map((chk) => (
-                      <li key={chk.id} className="px-4 py-3 text-xs space-y-1.5">
+                      <li key={chk.id} className="px-4 py-3 text-small space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             {renderCheckStatusIcon(chk.status)}
@@ -3302,7 +3278,7 @@ export function ModelOnboardingWizard({
                               mono
                             />
                           </div>
-                          <div className="flex items-center gap-2 font-mono-tabular text-[11px] text-muted">
+                          <div className="flex items-center gap-2 font-mono-tabular text-caption text-muted">
                             {typeof chk.latencyMs === 'number' ? (
                               <span>{formatLatency(chk.latencyMs)}</span>
                             ) : null}
@@ -3324,7 +3300,7 @@ export function ModelOnboardingWizard({
                         <p className="pl-6 leading-relaxed text-mid">{chk.detail}</p>
                         {chk.remediation ? (
                           <div
-                            className={`ml-6 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed ${
+                            className={`ml-6 rounded-lg border px-3 py-2 text-caption leading-relaxed ${
                               chk.status === 'fail'
                                 ? 'border-status-blocked-border bg-status-blocked-bg/40 text-ink'
                                 : 'border-status-alert-border bg-status-alert-bg/40 text-ink'
@@ -3344,7 +3320,7 @@ export function ModelOnboardingWizard({
               {testResult && (testResult.probeResponseText || testResult.probeUsage) ? (
                 <div
                   data-testid="model-wizard-probe-preview"
-                  className="rounded-xl border border-line bg-paper p-4 space-y-2.5 text-xs"
+                  className="rounded-xl border border-line bg-paper p-4 space-y-2.5 text-small"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
@@ -3358,7 +3334,7 @@ export function ModelOnboardingWizard({
                         mono
                       />
                       {testResult.probeUsage ? (
-                        <span className="font-mono-tabular text-[11px] text-mid">
+                        <span className="font-mono-tabular text-caption text-mid">
                           {formatTokens(testResult.probeUsage.inputTokens)} in /{' '}
                           {formatTokens(testResult.probeUsage.outputTokens)} out ·{' '}
                           <strong className="text-ink">
@@ -3369,7 +3345,7 @@ export function ModelOnboardingWizard({
                     </div>
                   </div>
                   {testResult.probeResponseText ? (
-                    <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-card p-3 font-mono-tabular text-[11.5px] leading-relaxed text-ink">
+                    <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-card p-3 font-mono-tabular text-caption leading-relaxed text-ink">
                       {testResult.probeResponseText}
                     </pre>
                   ) : null}
@@ -3378,7 +3354,7 @@ export function ModelOnboardingWizard({
 
               {/* Explicit Inactive Draft Bypass Link */}
               {!preFlightCompleted ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-line bg-paper px-4 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-line bg-paper px-4 py-2.5 text-small">
                   <span className="text-mid">
                     Publishing to Pilot or Active is locked until all critical checks pass.
                   </span>
@@ -3407,10 +3383,10 @@ export function ModelOnboardingWizard({
           {step === 5 ? (
             <div data-testid="model-wizard-panel-5" className="space-y-5">
               <div>
-                <h3 className="text-sm font-semibold text-ink">
+                <h3 className="text-body font-semibold text-ink">
                   Rollout Scope, Compliance Sign-Off &amp; Publish
                 </h3>
-                <p className="mt-0.5 text-xs text-mid">
+                <p className="mt-0.5 text-small text-mid">
                   Choose initial rollout exposure, confirm governance boundaries, and register this
                   model into the live gateway catalog.
                 </p>
@@ -3420,7 +3396,7 @@ export function ModelOnboardingWizard({
                 <div
                   role="alert"
                   data-testid="model-wizard-publish-error"
-                  className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
+                  className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-small text-status-blocked"
                 >
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
                   <span>{publishError}</span>
@@ -3430,7 +3406,7 @@ export function ModelOnboardingWizard({
               {/* Pre-Flight Verification Stamp */}
               <div
                 data-testid="model-wizard-review-verification-stamp"
-                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs ${
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-small ${
                   preFlightCompleted
                     ? 'border-status-healthy-border bg-positive-soft/45'
                     : 'border-status-alert-border bg-status-alert-bg/45'
@@ -3449,7 +3425,7 @@ export function ModelOnboardingWizard({
                   </span>
                 </div>
                 {preFlightCompleted ? (
-                  <span className="font-mono-tabular text-[11px] text-positive">
+                  <span className="font-mono-tabular text-caption text-positive">
                     {passedChecksCount}/{totalChecksCount} checks passed · Token expires in{' '}
                     {formatCountdownSeconds(verificationRemainingSec)}
                   </span>
@@ -3457,7 +3433,7 @@ export function ModelOnboardingWizard({
                   <button
                     type="button"
                     onClick={() => setStep(4)}
-                    className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                    className="ledger-btn-secondary h-7 px-2.5 text-caption"
                   >
                     Return to Step 4 Checks
                   </button>
@@ -3489,12 +3465,12 @@ export function ModelOnboardingWizard({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-ink">
+                      <span className="text-small font-semibold text-ink">
                         Pilot (Selected Teams Only)
                       </span>
                       <StatusTag label="RECOMMENDED" tone="cobalt" mono />
                     </div>
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-mid">
+                    <p className="mt-1.5 text-caption leading-relaxed text-mid">
                       Restricts inference to selected pilot teams before promoting org-wide.
                     </p>
                   </button>
@@ -3516,12 +3492,12 @@ export function ModelOnboardingWizard({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-ink">
+                      <span className="text-small font-semibold text-ink">
                         Active (Org-Wide GA)
                       </span>
                       <StatusTag label="GA" tone="healthy" mono />
                     </div>
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-mid">
+                    <p className="mt-1.5 text-caption leading-relaxed text-mid">
                       Immediately enabled across all teams and included in MDM configs.
                     </p>
                   </button>
@@ -3540,12 +3516,12 @@ export function ModelOnboardingWizard({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-ink">
+                      <span className="text-small font-semibold text-ink">
                         Draft (Saved, Inactive)
                       </span>
                       <StatusTag label="INACTIVE" tone="neutral" mono />
                     </div>
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-mid">
+                    <p className="mt-1.5 text-caption leading-relaxed text-mid">
                       Saved in Control Plane catalog without exposing to developers or routing.
                     </p>
                   </button>
@@ -3559,10 +3535,10 @@ export function ModelOnboardingWizard({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <p className="text-xs font-semibold text-ink">
+                        <p className="text-small font-semibold text-ink">
                           Pilot Team Access ({selectedPilotTeamIds.length} selected)
                         </p>
-                        <p className="text-[11px] text-mid">
+                        <p className="text-caption text-mid">
                           Only members of checked teams can invoke{' '}
                           <code className="font-mono-tabular">{modelId.trim()}</code> during Pilot.
                         </p>
@@ -3574,13 +3550,13 @@ export function ModelOnboardingWizard({
                           placeholder="Filter teams…"
                           value={teamSearch}
                           onChange={(e) => setTeamSearch(e.target.value)}
-                          className="ledger-input h-8 min-h-0 w-48 text-xs"
+                          className="ledger-input h-8 min-h-0 w-48 text-small"
                         />
                       ) : null}
                     </div>
 
                     {filteredTeams.length === 0 ? (
-                      <p className="text-xs text-muted">
+                      <p className="text-small text-muted">
                         No teams found — switch to Active (Org-Wide GA) or create a team first.
                       </p>
                     ) : (
@@ -3590,7 +3566,7 @@ export function ModelOnboardingWizard({
                           return (
                             <label
                               key={team.teamId}
-                              className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                              className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-small transition-colors ${
                                 checked
                                   ? 'border-plot bg-accent-subtle/50 text-ink'
                                   : 'border-line bg-card text-mid hover:text-ink'
@@ -3606,7 +3582,7 @@ export function ModelOnboardingWizard({
                               <span className="min-w-0 truncate">
                                 <strong className="font-medium text-ink">{team.name}</strong>
                                 {team.buName ? (
-                                  <span className="ml-1 text-[11px] text-muted">
+                                  <span className="ml-1 text-caption text-muted">
                                     ({team.buName})
                                   </span>
                                 ) : null}
@@ -3624,7 +3600,7 @@ export function ModelOnboardingWizard({
               {egressBoundary === 'external_egress' ? (
                 <label
                   data-testid="model-wizard-compliance-ack"
-                  className="flex cursor-pointer items-start gap-3 rounded-xl border border-status-alert-border bg-status-alert-bg/45 p-4 text-xs text-ink"
+                  className="flex cursor-pointer items-start gap-3 rounded-xl border border-status-alert-border bg-status-alert-bg/45 p-4 text-small text-ink"
                 >
                   <input
                     id="wiz-compliance-ack"
@@ -3656,29 +3632,29 @@ export function ModelOnboardingWizard({
               {/* Executive Review Summary Card */}
               <div
                 data-testid="model-wizard-review-summary"
-                className="rounded-xl border border-line bg-paper p-5 space-y-4 text-xs"
+                className="rounded-xl border border-line bg-paper p-5 space-y-4 text-small"
               >
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Model &amp; Source
                     </p>
                     <p className="mt-1 font-semibold text-ink">{displayName.trim() || modelId}</p>
-                    <p className="font-mono-tabular text-[11px] text-mid">{modelId.trim()}</p>
-                    <p className="mt-0.5 text-[11px] text-muted">{selectedSourceLabel}</p>
+                    <p className="font-mono-tabular text-caption text-mid">{modelId.trim()}</p>
+                    <p className="mt-0.5 text-caption text-muted">{selectedSourceLabel}</p>
                   </div>
 
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Backend &amp; Wire Protocol
                     </p>
                     <p className="mt-1 font-mono-tabular font-semibold text-ink">
                       {deploymentBackend}
                     </p>
-                    <p className="font-mono-tabular text-[11px] text-mid">
+                    <p className="font-mono-tabular text-caption text-mid">
                       wire: {wireProtocol} · {formatProviderLabel(provider)} ({formatTierLabel(tier)})
                     </p>
-                    <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-muted">
+                    <p className="mt-0.5 truncate font-mono-tabular text-caption text-muted">
                       {sourceChoice === 'vertex_dedicated_endpoint'
                         ? `endpoint: ${vertexEndpointId.trim()} (${vertexLocation})`
                         : sourceChoice === 'vertex_model_garden_maas'
@@ -3688,7 +3664,7 @@ export function ModelOnboardingWizard({
                   </div>
 
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Credential (Masked)
                     </p>
                     {sourceChoice === 'external_provider_key' ? (
@@ -3696,7 +3672,7 @@ export function ModelOnboardingWizard({
                         <p className="mt-1 font-semibold text-ink">
                           {selectedCredential?.name ?? 'Selected Credential'}
                         </p>
-                        <p className="truncate font-mono-tabular text-[11px] text-mid">
+                        <p className="truncate font-mono-tabular text-caption text-mid">
                           {selectedCredential?.secretManagerRef ||
                             selectedCredential?.maskedKeyPreview ||
                             'Masked Vault Secret'}
@@ -3707,7 +3683,7 @@ export function ModelOnboardingWizard({
                         <p className="mt-1 font-semibold text-positive">
                           GCP Vertex AI ADC (Keyless)
                         </p>
-                        <p className="font-mono-tabular text-[11px] text-mid">
+                        <p className="font-mono-tabular text-caption text-mid">
                           Project: {vertexProject.trim() || readiness?.defaultGcpProjectId || 'Default'}
                         </p>
                       </>
@@ -3717,7 +3693,7 @@ export function ModelOnboardingWizard({
 
                 <div className="grid grid-cols-1 gap-4 border-t border-line pt-4 sm:grid-cols-3">
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Boundary &amp; Billing
                     </p>
                     <p className="mt-1 font-semibold text-ink">
@@ -3725,26 +3701,26 @@ export function ModelOnboardingWizard({
                         ? 'In-Perimeter GCP'
                         : 'External Egress'}
                     </p>
-                    <p className="font-mono-tabular text-[11px] text-mid">
+                    <p className="font-mono-tabular text-caption text-mid">
                       {billingReconciliation}
                     </p>
                   </div>
 
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       FinOps Pricing &amp; Downgrade
                     </p>
                     <p className="mt-1 font-mono-tabular font-semibold text-ink">
                       {formatModelRate(Number(inputUsd) || 0)} in /{' '}
                       {formatModelRate(Number(outputUsd) || 0)} out
                     </p>
-                    <p className="font-mono-tabular text-[11px] text-mid">
+                    <p className="font-mono-tabular text-caption text-mid">
                       90% fallback: {downgradeTarget.trim() || 'Economy floor'}
                     </p>
                   </div>
 
                   <div>
-                    <p className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+                    <p className="text-caption font-medium text-muted">
                       Rollout Stage
                     </p>
                     <p className="mt-1 font-semibold text-ink">
@@ -3754,7 +3730,7 @@ export function ModelOnboardingWizard({
                           ? 'Active (Org-Wide GA)'
                           : 'Draft (Saved, Inactive)'}
                     </p>
-                    <p className="text-[11px] text-mid">
+                    <p className="text-caption text-mid">
                       {preFlightCompleted
                         ? 'Pre-Flight Verification: COMPLETED'
                         : 'Draft Only (Not Routed)'}

@@ -24,36 +24,64 @@ function formatCurrency(usd: number | null | undefined, decimals?: number): stri
   });
 }
 
-/** Single-hue Pocket Studio blue ramp mapped deterministically to tool categories. */
-const CATEGORY_BAR_FILL: Record<ToolCategory, string> = {
+/** Single-hue blue ramp mapped deterministically to tool categories (including raw DB aliases). */
+const CATEGORY_BAR_FILL: Record<string, string> = {
   filesystem: 'bg-blue-5',
   terminal: 'bg-blue-4',
+  shell: 'bg-blue-4',
   mcp: 'bg-blue-3',
-  code_search: 'bg-blue-2',
-  web_browser: 'bg-blue-1',
+  code_search: 'bg-blue-3',
+  browser: 'bg-blue-2',
+  web_browser: 'bg-blue-2',
+  web: 'bg-blue-1',
   subagent: 'bg-blue-4',
   planning: 'bg-blue-2',
-  hook: 'bg-well',
-  command: 'bg-well',
-  other: 'bg-well',
+  hook: 'bg-previous',
+  command: 'bg-previous',
+  other: 'bg-previous',
 };
 
+const CATEGORY_DISPLAY_LABELS: Record<string, string> = {
+  filesystem: 'Files and edits',
+  terminal: 'Terminal',
+  shell: 'Terminal',
+  mcp: 'MCP servers',
+  code_search: 'Code search',
+  browser: 'Browser',
+  web_browser: 'Web and browser',
+  web: 'Web search',
+  subagent: 'Subagents',
+  planning: 'Planning',
+  hook: 'Hooks',
+  command: 'Commands',
+  other: 'Other',
+};
+
+export function formatToolCategoryLabel(category: string, fallback?: string): string {
+  const key = category.trim().toLowerCase();
+  if (CATEGORY_DISPLAY_LABELS[key]) return CATEGORY_DISPLAY_LABELS[key];
+  if (fallback && /[A-Z]/.test(fallback)) return fallback;
+  return key.replace(/_/g, ' ').replace(/^\w/, (ch) => ch.toUpperCase());
+}
+
 const DAILY_SEGMENTS = [
-  { key: 'filesystem', label: 'Filesystem', fill: 'bg-blue-5' },
+  { key: 'filesystem', label: 'Files', fill: 'bg-blue-5' },
   { key: 'terminal', label: 'Terminal', fill: 'bg-blue-4' },
-  { key: 'mcp', label: 'MCP', fill: 'bg-blue-3' },
+  { key: 'mcp', label: 'MCP servers', fill: 'bg-blue-3' },
   { key: 'codeSearch', label: 'Code search', fill: 'bg-blue-2' },
-  { key: 'otherCombined', label: 'Web / Subagent / Other', fill: 'bg-blue-1' },
+  { key: 'otherCombined', label: 'Other', fill: 'bg-blue-1' },
 ] as const;
 
 export function ToolDailyTrendPanel({
   dailyTrend,
   totalInvocations,
   errorRatePct,
+  flat = false,
 }: {
   dailyTrend: ToolDailyPoint[];
   totalInvocations: number;
   errorRatePct: number;
+  flat?: boolean;
 }) {
   const [mode, setMode] = useState<'invocations' | 'error_rate'>('invocations');
   const maxInv = Math.max(1, ...dailyTrend.map((d) => d.totalInvocations));
@@ -61,82 +89,92 @@ export function ToolDailyTrendPanel({
 
   return (
     <article
-      className="flex flex-col rounded-xl border border-line bg-card p-6 shadow-[0_2px_8px_rgb(2_6_23/0.04)]"
+      className={cn(
+        'flex flex-col',
+        flat ? '' : 'rounded-xl border border-line bg-card p-6 shadow-[var(--shadow-ledger)]',
+      )}
       data-testid="tools-daily-trend-panel"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="text-[15.5px] leading-6 font-semibold text-ink">
+          <h3 className="text-lead font-semibold text-ink">
             Daily tool activity
           </h3>
-          <p className="mt-0.5 text-[12.5px] text-mid">
+          <p className="mt-0.5 text-small text-muted">
             {mode === 'invocations'
-              ? 'Coalesced tool executions by category'
-              : 'Daily tool error & denial rate across active scopes'}
+              ? 'Tool calls per day grouped by category'
+              : 'Share of tool calls that failed or were denied each day'}
           </p>
         </div>
 
         <div className="flex items-center gap-3">
           <div className="text-right">
-            <p className="font-mono-tabular text-[22px] leading-7 font-bold tracking-[-0.02em] text-ink">
+            <p className="font-mono-tabular text-title font-semibold text-ink">
               {mode === 'invocations'
-                ? totalInvocations.toLocaleString()
+                ? totalInvocations.toLocaleString('en-US')
                 : formatPercent(errorRatePct)}
             </p>
-            <p className="text-[11px] text-muted">
-              {mode === 'invocations' ? 'total invocations' : 'blended error rate'}
+            <p className="text-caption text-muted">
+              {mode === 'invocations' ? 'total calls' : 'failure rate'}
             </p>
           </div>
           <div
             role="group"
-            aria-label="Daily tool trend metric"
-            className="inline-flex rounded-lg bg-well p-0.5 text-[11.5px]"
+            aria-label="Daily tool trend view"
+            className="inline-flex rounded-lg border border-line bg-well p-0.5 text-small"
           >
             <button
               type="button"
               onClick={() => setMode('invocations')}
               className={cn(
-                'rounded-md px-2 py-1 font-medium transition-colors',
-                mode === 'invocations' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
+                'rounded-md px-2.5 py-1 font-medium transition-colors',
+                mode === 'invocations'
+                  ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                  : 'text-mid hover:text-ink',
               )}
             >
-              Volume
+              Calls
             </button>
             <button
               type="button"
               onClick={() => setMode('error_rate')}
               className={cn(
-                'rounded-md px-2 py-1 font-medium transition-colors',
-                mode === 'error_rate' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
+                'rounded-md px-2.5 py-1 font-medium transition-colors',
+                mode === 'error_rate'
+                  ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                  : 'text-mid hover:text-ink',
               )}
             >
-              Errors %
+              Failures
             </button>
           </div>
         </div>
       </div>
 
       {dailyTrend.length === 0 ? (
-        <div className="mt-6 flex h-[170px] items-center justify-center rounded-lg border border-dashed border-line text-[12.5px] text-muted">
-          No tool invocations recorded in this window yet.
+        <div className="mt-5 py-8 text-small text-muted">
+          No tool calls recorded in this period yet.
         </div>
       ) : (
         <>
-          <div className="mt-5 flex h-[170px] items-end gap-1.5">
+          <div className="mt-5 flex h-[160px] items-end gap-1.5">
             {dailyTrend.map((d) => {
               const otherCombined = d.webBrowser + d.subagent + d.planning + d.other;
               if (mode === 'error_rate') {
-                const barH = d.errorRatePct > 0 ? Math.max(6, Math.round((d.errorRatePct / maxErr) * 100)) : 2;
+                const barH =
+                  d.errorRatePct > 0
+                    ? Math.max(6, Math.round((d.errorRatePct / maxErr) * 100))
+                    : 2;
                 return (
                   <div
                     key={d.date}
-                    title={`${d.date}: ${d.errorRatePct.toFixed(1)}% error rate (${d.errorCount}/${d.totalInvocations})`}
-                    className="flex h-full flex-1 items-end rounded-[6px] bg-well/65"
+                    title={`${d.date}: ${d.errorRatePct.toFixed(1)}% failed (${d.errorCount} of ${d.totalInvocations})`}
+                    className="flex h-full flex-1 items-end rounded-[4px] bg-well/65"
                   >
                     <div
                       style={{ height: `${barH}%` }}
                       className={cn(
-                        'w-full rounded-[6px] transition-all',
+                        'w-full rounded-[4px] transition-all',
                         d.errorRatePct >= 15
                           ? 'bg-status-blocked'
                           : d.errorRatePct > 0
@@ -163,15 +201,15 @@ export function ToolDailyTrendPanel({
               return (
                 <div
                   key={d.date}
-                  title={`${d.date}: ${d.totalInvocations} calls (FS ${d.filesystem}, Term ${d.terminal}, MCP ${d.mcp}, Search ${d.codeSearch}, Other ${otherCombined})`}
-                  className="flex h-full flex-1 flex-col justify-end rounded-[6px] bg-well/60"
+                  title={`${d.date}: ${d.totalInvocations.toLocaleString('en-US')} calls`}
+                  className="flex h-full flex-1 flex-col justify-end rounded-[4px] bg-well/60"
                 >
                   {d.totalInvocations === 0 ? (
                     <div className="h-[3px] w-full rounded-full bg-line" />
                   ) : (
                     <div
                       style={{ height: `${totalPct}%` }}
-                      className="flex w-full flex-col-reverse overflow-hidden rounded-[6px]"
+                      className="flex w-full flex-col-reverse overflow-hidden rounded-[4px]"
                     >
                       {DAILY_SEGMENTS.map((seg) => {
                         const val = segValues[seg.key];
@@ -191,7 +229,7 @@ export function ToolDailyTrendPanel({
             })}
           </div>
 
-          <div className="mt-2 flex justify-between font-mono-tabular text-[11px] text-muted">
+          <div className="mt-2 flex justify-between font-mono-tabular text-caption text-muted">
             <span>{formatShortDate(dailyTrend[0].date)}</span>
             {dailyTrend.length > 2 ? (
               <span>{formatShortDate(dailyTrend[Math.floor(dailyTrend.length / 2)].date)}</span>
@@ -200,10 +238,10 @@ export function ToolDailyTrendPanel({
           </div>
 
           {mode === 'invocations' ? (
-            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1.5 text-[11.5px] text-mid">
+            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1.5 text-caption text-mid">
               {DAILY_SEGMENTS.map((seg) => (
                 <span key={seg.key} className="inline-flex items-center gap-1.5">
-                  <span className={cn('size-2 rounded-[2px]', seg.fill)} />
+                  <span aria-hidden="true" className={cn('size-2 rounded-[2px]', seg.fill)} />
                   {seg.label}
                 </span>
               ))}
@@ -221,50 +259,54 @@ export function ToolCategoryMixCard({
   mcpSharePct,
   onSelectCategory,
   activeCategory,
+  flat = false,
 }: {
   categoryMix: ToolCategoryMixRow[];
   totalInvocations: number;
   mcpSharePct: number;
   activeCategory: 'all' | ToolCategory;
   onSelectCategory: (cat: 'all' | ToolCategory) => void;
+  flat?: boolean;
 }) {
   return (
     <article
-      className="flex flex-col rounded-xl border border-line bg-card p-6 shadow-[0_2px_8px_rgb(2_6_23/0.04)]"
+      className={cn(
+        'flex flex-col',
+        flat ? '' : 'rounded-xl border border-line bg-card p-6 shadow-[var(--shadow-ledger)]',
+      )}
       data-testid="tools-category-mix-card"
     >
       <div className="flex items-start justify-between gap-2">
         <div>
-          <h3 className="text-[15.5px] leading-6 font-semibold text-ink">
-            Tool category &amp; MCP mix
+          <h3 className="text-lead font-semibold text-ink">
+            Tool categories
           </h3>
-          <p className="mt-0.5 text-[12.5px] text-mid">
-            Click a category to filter the leaderboard and breakdown
+          <p className="mt-0.5 text-small text-muted">
+            Select a category to filter the breakdown below.
           </p>
         </div>
         <div className="text-right">
-          <p className="font-mono-tabular text-[22px] leading-7 font-bold tracking-[-0.02em] text-ink">
+          <p className="font-mono-tabular text-title font-semibold text-ink">
             {formatPercent(mcpSharePct)}
           </p>
-          <p className="text-[11px] text-muted">MCP share</p>
+          <p className="text-caption text-muted">MCP share</p>
         </div>
       </div>
 
       {categoryMix.length === 0 ? (
-        <div className="mt-6 flex h-[170px] items-center justify-center rounded-lg border border-dashed border-line text-[12.5px] text-muted">
-          No category distribution yet.
+        <div className="mt-5 py-8 text-small text-muted">
+          No category data yet.
         </div>
       ) : (
         <>
-          <div className="mt-5 flex h-6 gap-1">
+          <div className="mt-5 flex h-4 gap-1">
             {categoryMix.slice(0, 6).map((c) => (
               <span
                 key={c.category}
-                title={`${c.label}: ${c.invocations.toLocaleString()} (${c.sharePct.toFixed(1)}%)`}
+                title={`${formatToolCategoryLabel(c.category, c.label)}: ${c.invocations.toLocaleString('en-US')} (${c.sharePct.toFixed(1)}%)`}
                 className={cn(
-                  'rounded-md transition-opacity',
-                  CATEGORY_BAR_FILL[c.category] ?? 'bg-well',
-                  c.category !== 'other' && 'hatch',
+                  'rounded-sm transition-opacity',
+                  CATEGORY_BAR_FILL[c.category] ?? 'bg-blue-2',
                   activeCategory !== 'all' && activeCategory !== c.category && 'opacity-30',
                 )}
                 style={{ flexGrow: Math.max(1, c.invocations) }}
@@ -272,7 +314,7 @@ export function ToolCategoryMixCard({
             ))}
           </div>
 
-          <ul className="mt-4 space-y-1.5 text-[12.5px]">
+          <ul className="mt-4 divide-y divide-line text-body">
             {categoryMix.slice(0, 7).map((c) => {
               const isSelected = activeCategory === c.category;
               return (
@@ -280,25 +322,27 @@ export function ToolCategoryMixCard({
                   <button
                     type="button"
                     onClick={() => onSelectCategory(isSelected ? 'all' : c.category)}
+                    aria-pressed={isSelected}
                     className={cn(
-                      'flex w-full items-center gap-2.5 rounded-lg px-2 py-1 text-left transition-colors',
-                      isSelected ? 'bg-well text-ink' : 'hover:bg-well/60 text-ink',
+                      'flex w-full items-center gap-2.5 px-1.5 py-2 text-left transition-colors',
+                      isSelected ? 'bg-well text-ink font-medium' : 'text-ink hover:bg-surface-hover',
                     )}
                   >
                     <span
+                      aria-hidden="true"
                       className={cn(
-                        'size-2.5 shrink-0 rounded-[3px]',
-                        CATEGORY_BAR_FILL[c.category] ?? 'bg-well',
+                        'size-2.5 shrink-0 rounded-[2px]',
+                        CATEGORY_BAR_FILL[c.category] ?? 'bg-blue-2',
                       )}
                     />
-                    <span className="font-medium">{c.label}</span>
+                    <span className="font-medium">{formatToolCategoryLabel(c.category, c.label)}</span>
                     {c.errorCount > 0 ? (
-                      <span className="rounded bg-status-blocked-bg px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-status-blocked">
-                        {c.errorRatePct.toFixed(0)}% err
+                      <span className="font-mono-tabular text-caption text-status-blocked">
+                        {c.errorRatePct.toFixed(0)}% failed
                       </span>
                     ) : null}
                     <span className="ml-auto font-mono-tabular text-mid">
-                      {c.invocations.toLocaleString()}{' '}
+                      {c.invocations.toLocaleString('en-US')}{' '}
                       <span className="text-muted">({c.sharePct.toFixed(1)}%)</span>
                     </span>
                   </button>
@@ -310,7 +354,7 @@ export function ToolCategoryMixCard({
             <button
               type="button"
               onClick={() => onSelectCategory('all')}
-              className="mt-2 self-start text-[11.5px] font-medium text-plot hover:underline"
+              className="mt-2 self-start text-small font-medium text-plot hover:underline"
             >
               Clear category filter
             </button>
@@ -325,15 +369,18 @@ type LeaderboardMetric = 'invocations' | 'spend' | 'error_rate' | 'latency';
 
 export function TopToolsLeaderboardCard({
   tools,
+  flat = false,
 }: {
   tools: ToolLeaderboardRow[];
+  flat?: boolean;
 }) {
   const [metric, setMetric] = useState<LeaderboardMetric>('invocations');
 
   const ranked = [...tools]
     .sort((a, b) => {
       if (metric === 'spend') return b.attributedUsd - a.attributedUsd;
-      if (metric === 'error_rate') return b.errorRatePct - a.errorRatePct || b.invocations - a.invocations;
+      if (metric === 'error_rate')
+        return b.errorRatePct - a.errorRatePct || b.invocations - a.invocations;
       if (metric === 'latency') return (b.p95DurationMs ?? -1) - (a.p95DurationMs ?? -1);
       return b.invocations - a.invocations;
     })
@@ -354,30 +401,33 @@ export function TopToolsLeaderboardCard({
 
   return (
     <article
-      className="flex flex-col rounded-xl border border-line bg-card p-6 shadow-[0_2px_8px_rgb(2_6_23/0.04)]"
+      className={cn(
+        'flex flex-col',
+        flat ? '' : 'rounded-xl border border-line bg-card p-6 shadow-[var(--shadow-ledger)]',
+      )}
       data-testid="tools-leaderboard-card"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h3 className="text-[15.5px] leading-6 font-semibold text-ink">
-            Top tools leaderboard
+          <h3 className="text-lead font-semibold text-ink">
+            Most-used tools
           </h3>
-          <p className="mt-0.5 text-[12.5px] text-mid">
-            Ranked by volume, attributed LLM cost, errors, or client p95 runtime
+          <p className="mt-0.5 text-small text-muted">
+            Ranked by call volume, attributed spend, failure rate, or slowest runs.
           </p>
         </div>
 
         <div
           role="group"
-          aria-label="Top tools metric"
-          className="inline-flex rounded-lg bg-well p-0.5 text-[11.5px]"
+          aria-label="Rank tools by"
+          className="inline-flex rounded-lg border border-line bg-well p-0.5 text-small"
         >
           {(
             [
               ['invocations', 'Calls'],
               ['spend', 'Spend'],
-              ['error_rate', 'Errors'],
-              ['latency', 'p95 ms'],
+              ['error_rate', 'Failures'],
+              ['latency', 'Slowest'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -385,8 +435,10 @@ export function TopToolsLeaderboardCard({
               type="button"
               onClick={() => setMetric(id)}
               className={cn(
-                'rounded-md px-2 py-1 font-medium transition-colors',
-                metric === id ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
+                'rounded-md px-2.5 py-1 font-medium transition-colors',
+                metric === id
+                  ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                  : 'text-mid hover:text-ink',
               )}
             >
               {label}
@@ -396,11 +448,11 @@ export function TopToolsLeaderboardCard({
       </div>
 
       {ranked.length === 0 ? (
-        <div className="mt-6 flex h-[200px] items-center justify-center rounded-lg border border-dashed border-line text-[12.5px] text-muted">
+        <div className="mt-5 py-8 text-small text-muted">
           No tool calls match the current filter.
         </div>
       ) : (
-        <div className="mt-4 space-y-2.5">
+        <div className="mt-4 space-y-3">
           {ranked.map((row, idx) => {
             const val =
               metric === 'spend'
@@ -413,29 +465,29 @@ export function TopToolsLeaderboardCard({
             const widthPct = val > 0 ? Math.max(4, Math.round((val / maxVal) * 100)) : 2;
             const formattedVal =
               metric === 'spend'
-                ? formatCurrency(row.attributedUsd, 3)
+                ? formatCurrency(row.attributedUsd, 2)
                 : metric === 'error_rate'
                   ? formatPercent(row.errorRatePct)
                   : metric === 'latency'
-                    ? row.p95DurationMs !== null
+                    ? row.p95DurationMs !== null && row.p95DurationMs > 0
                       ? formatLatency(row.p95DurationMs)
-                      : 'Wire only'
-                    : row.invocations.toLocaleString();
+                      : 'Not reported'
+                    : row.invocations.toLocaleString('en-US');
 
             return (
               <div key={row.toolName} className="space-y-1">
-                <div className="flex items-center justify-between gap-2 text-[12px]">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="truncate font-mono-tabular font-medium text-ink">
+                <div className="flex flex-wrap items-baseline justify-between gap-2 text-body">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+                    <span className="font-code text-small font-medium text-ink">
                       {row.toolName}
                     </span>
                     {row.mcpServer ? (
-                      <span className="shrink-0 rounded bg-blue-1/70 px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold text-blue-5">
-                        mcp:{row.mcpServer}
+                      <span className="text-caption text-mid">
+                        MCP: {row.mcpServer}
                       </span>
                     ) : null}
                   </div>
-                  <span className="shrink-0 font-mono-tabular font-semibold text-ink">
+                  <span className="shrink-0 font-mono-tabular text-small font-semibold text-ink">
                     {formattedVal}
                   </span>
                 </div>
@@ -469,33 +521,40 @@ export function McpAndWorkflowHealthCard({
   clientFleet,
   avgLlmCallsPerAgentTurn,
   totalAgentTurns,
+  flat = false,
 }: {
   mcpServers: McpServerUsageRow[];
   hookOutcomes: HookOutcomeRow[];
   clientFleet: ClientFleetRow[];
   avgLlmCallsPerAgentTurn: number | null;
   totalAgentTurns: number;
+  flat?: boolean;
 }) {
   return (
     <article
-      className="flex flex-col rounded-xl border border-line bg-card p-6 shadow-[0_2px_8px_rgb(2_6_23/0.04)]"
+      className={cn(
+        'flex flex-col',
+        flat ? '' : 'rounded-xl border border-line bg-card p-6 shadow-[var(--shadow-ledger)]',
+      )}
       data-testid="tools-workflow-health-card"
     >
       <div className="flex items-start justify-between gap-2">
         <div>
-          <h3 className="text-[15.5px] leading-6 font-semibold text-ink">
-            MCP servers, hooks &amp; client fleet
+          <h3 className="text-lead font-semibold text-ink">
+            MCP servers, hooks, and clients
           </h3>
-          <p className="mt-0.5 text-[12.5px] text-mid">
-            Agent loop depth, MCP payload tax, hook blocks, and client OTLP versions
+          <p className="mt-0.5 text-small text-muted">
+            External integrations, hook decisions, and active editor versions.
           </p>
         </div>
         <div className="text-right">
-          <p className="font-mono-tabular text-[22px] leading-7 font-bold tracking-[-0.02em] text-ink">
-            {avgLlmCallsPerAgentTurn !== null ? `${avgLlmCallsPerAgentTurn.toFixed(1)}×` : '—'}
+          <p className="font-mono-tabular text-title font-semibold text-ink">
+            {avgLlmCallsPerAgentTurn !== null ? `${avgLlmCallsPerAgentTurn.toFixed(1)}×` : 'Not measured'}
           </p>
-          <p className="text-[11px] text-muted">
-            {totalAgentTurns > 0 ? `LLM calls/turn (${totalAgentTurns} turns)` : 'Enable OTLP for turns'}
+          <p className="text-caption text-muted">
+            {totalAgentTurns > 0
+              ? `Model calls per turn (${totalAgentTurns.toLocaleString('en-US')} turns)`
+              : 'Needs IDE client telemetry'}
           </p>
         </div>
       </div>
@@ -503,29 +562,32 @@ export function McpAndWorkflowHealthCard({
       <div className="mt-4 space-y-4">
         {/* MCP Server Top List */}
         <div>
-          <p className="text-[11px] font-semibold tracking-wider text-muted uppercase">
+          <p className="text-small font-medium text-mid">
             Active MCP servers ({mcpServers.length})
           </p>
           {mcpServers.length === 0 ? (
-            <p className="mt-1.5 text-[12px] text-muted">
-              No MCP server tool calls observed in this period.
+            <p className="mt-1.5 text-small text-muted">
+              No MCP server tool calls recorded in this period.
             </p>
           ) : (
-            <ul className="mt-1.5 space-y-1.5 text-[12px]">
-              {mcpServers.slice(0, 4).map((m) => (
+            <ul className="mt-1.5 divide-y divide-line text-body">
+              {mcpServers.slice(0, 5).map((m) => (
                 <li
                   key={m.mcpServer}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-line bg-paper px-2.5 py-1.5"
+                  className="flex flex-wrap items-baseline justify-between gap-2 py-2"
                 >
                   <div className="min-w-0">
-                    <span className="font-mono-tabular font-semibold text-ink">{m.mcpServer}</span>
-                    <span className="ml-2 text-[11px] text-muted">
-                      {m.toolCount} tools · {m.uniqueUsers} users
+                    <span className="font-code text-small font-medium text-ink">{m.mcpServer}</span>
+                    <span className="ml-2 text-small text-muted">
+                      {m.toolCount} {m.toolCount === 1 ? 'tool' : 'tools'} · {m.uniqueUsers}{' '}
+                      {m.uniqueUsers === 1 ? 'person' : 'people'}
                     </span>
                   </div>
-                  <div className="shrink-0 font-mono-tabular text-[11.5px] text-mid">
-                    <strong className="text-ink">{m.invocations}</strong> calls ·{' '}
-                    {formatTokens(m.resultEstTokens)} tok
+                  <div className="shrink-0 font-mono-tabular text-small text-mid">
+                    <strong className="font-semibold text-ink">
+                      {m.invocations.toLocaleString('en-US')}
+                    </strong>{' '}
+                    calls · {formatTokens(m.resultEstTokens)} tokens
                   </div>
                 </li>
               ))}
@@ -534,22 +596,22 @@ export function McpAndWorkflowHealthCard({
         </div>
 
         {/* Hooks & Client Fleet */}
-        <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 border-t border-line pt-3.5 sm:grid-cols-2">
           <div>
-            <p className="text-[11px] font-semibold tracking-wider text-muted uppercase">
+            <p className="text-small font-medium text-mid">
               Lifecycle hooks ({hookOutcomes.length})
             </p>
             {hookOutcomes.length === 0 ? (
-              <p className="mt-1 text-[11.5px] text-muted">No hook telemetry reported yet.</p>
+              <p className="mt-1 text-small text-muted">No hook events reported yet.</p>
             ) : (
-              <ul className="mt-1.5 space-y-1 text-[11.5px]">
+              <ul className="mt-1.5 space-y-1.5 text-small">
                 {hookOutcomes.slice(0, 4).map((h) => (
-                  <li key={h.hookName} className="flex items-center justify-between gap-2">
-                    <span className="truncate font-mono-tabular text-ink">{h.hookName}</span>
+                  <li key={h.hookName} className="flex items-baseline justify-between gap-2">
+                    <span className="font-code text-caption text-ink">{h.hookName}</span>
                     <span className="shrink-0 font-mono-tabular text-mid">
-                      {h.invocations}
+                      {h.invocations.toLocaleString('en-US')}
                       {h.deniedCount > 0 ? (
-                        <span className="ml-1 font-semibold text-status-blocked">
+                        <span className="ml-1 font-medium text-status-blocked">
                           ({h.deniedCount} denied)
                         </span>
                       ) : null}
@@ -561,30 +623,41 @@ export function McpAndWorkflowHealthCard({
           </div>
 
           <div>
-            <p className="text-[11px] font-semibold tracking-wider text-muted uppercase">
-              Client fleet &amp; OTLP
+            <p className="text-small font-medium text-mid">
+              Connected clients
             </p>
             {clientFleet.length === 0 ? (
-              <p className="mt-1 text-[11.5px] text-muted">No active clients recorded.</p>
+              <p className="mt-1 text-small text-muted">No active clients recorded.</p>
             ) : (
-              <ul className="mt-1.5 space-y-1 text-[11.5px]">
-                {clientFleet.slice(0, 4).map((cf) => (
-                  <li
-                    key={`${cf.clientSurface}-${cf.clientVersion}`}
-                    className="flex items-center justify-between gap-2"
-                  >
-                    <span className="truncate text-ink">
-                      <span className="font-medium">{cf.clientSurface}</span>{' '}
-                      <span className="font-mono-tabular text-muted">{cf.clientVersion}</span>
-                    </span>
-                    <span className="shrink-0 font-mono-tabular text-mid">
-                      {cf.uniqueUsers}u ·{' '}
-                      <span className={cf.otlpEnabled ? 'font-semibold text-positive' : 'text-muted'}>
-                        {cf.otlpEnabled ? 'OTLP' : 'Wire'}
+              <ul className="mt-1.5 space-y-1.5 text-small">
+                {clientFleet.slice(0, 4).map((cf) => {
+                  const showVersion =
+                    cf.clientVersion &&
+                    cf.clientVersion !== 'gateway-wire-only' &&
+                    cf.clientVersion !== 'unknown';
+                  return (
+                    <li
+                      key={`${cf.clientSurface}-${cf.clientVersion}`}
+                      className="flex items-baseline justify-between gap-2"
+                    >
+                      <span className="text-ink">
+                        <span className="font-medium">{cf.clientSurface}</span>
+                        {showVersion ? (
+                          <span className="ml-1.5 font-mono-tabular text-caption text-muted">
+                            {cf.clientVersion}
+                          </span>
+                        ) : null}
                       </span>
-                    </span>
-                  </li>
-                ))}
+                      <span className="shrink-0 font-mono-tabular text-mid">
+                        {cf.uniqueUsers.toLocaleString('en-US')}{' '}
+                        {cf.uniqueUsers === 1 ? 'person' : 'people'} ·{' '}
+                        <span className={cf.otlpEnabled ? 'font-medium text-positive' : 'text-muted'}>
+                          {cf.otlpEnabled ? 'IDE telemetry' : 'Gateway only'}
+                        </span>
+                      </span>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

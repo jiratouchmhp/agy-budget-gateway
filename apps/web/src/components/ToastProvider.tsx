@@ -38,22 +38,22 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     { icon: React.ReactNode; barClass: string; iconClass: string }
   > = {
     success: {
-      icon: <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
+      icon: <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
       barClass: 'border-l-positive',
       iconClass: 'text-positive',
     },
     error: {
-      icon: <XCircle className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
+      icon: <XCircle className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
       barClass: 'border-l-status-blocked',
       iconClass: 'text-status-blocked',
     },
     warning: {
-      icon: <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
+      icon: <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
       barClass: 'border-l-status-alert',
       iconClass: 'text-status-alert',
     },
     info: {
-      icon: <Info className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
+      icon: <Info className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
       barClass: 'border-l-plot',
       iconClass: 'text-plot',
     },
@@ -87,9 +87,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               >
                 <span className={`mt-0.5 ${cfg.iconClass}`}>{cfg.icon}</span>
                 <div className="min-w-0 flex-1">
-                  <p className="text-[13px] font-semibold text-ink-primary">{t.title}</p>
+                  <p className="text-small font-semibold text-ink-primary">{t.title}</p>
                   {t.description ? (
-                    <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
+                    <p className="mt-0.5 text-small leading-relaxed text-ink-secondary">
                       {t.description}
                     </p>
                   ) : null}
@@ -98,9 +98,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                   type="button"
                   onClick={() => dismissToast(t.id)}
                   aria-label="Dismiss notification"
-                  className="rounded p-0.5 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink-primary"
+                  className="rounded p-1 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </motion.div>
             );

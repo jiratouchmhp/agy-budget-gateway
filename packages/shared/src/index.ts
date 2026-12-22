@@ -8,6 +8,9 @@ import type {
 
 export * from './types.js';
 export * from './rbac.js';
+export * from './currency.js';
+export * from './inbox.js';
+export * from './monthSummary.js';
 export {
   MICRO_USD,
   DEFAULT_BUDGET_THRESHOLDS,

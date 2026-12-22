@@ -252,7 +252,7 @@ export function onIapSessionExpired(listener: () => void): () => void {
   };
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -327,7 +327,7 @@ function unwrapArray<T>(data: unknown, keys: string[]): T[] {
   return [];
 }
 
-function toQueryString(params: Record<string, string | number | undefined | null>): string {
+export function toQueryString(params: Record<string, string | number | undefined | null>): string {
   const sp = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== '') {

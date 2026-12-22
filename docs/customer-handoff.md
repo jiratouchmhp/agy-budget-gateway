@@ -16,8 +16,8 @@ Customers evaluating Antigravity often ask how this gateway compares to Gemini E
 
 - **How are tokens billed without seat licenses?** Every gateway request calls Vertex AI (`aiplatform.googleapis.com`) using `agy-gateway-sa` (`roles/aiplatform.user`) and bills strictly per token to your GCP Cloud Billing account. Gemini Enterprise contract attribution stays intact through `User-Agent` and `X-Goog-Api-Client` headers.
 - **Why don't developers need GCP IAM or WIF pools in gateway mode?** Developers authenticate directly against the Control Plane using your corporate IdP. Once `~/.gemini/config/config.json` or MDM `admin_settings.json` is installed, Antigravity App, CLI, and IDEs skip the Google Cloud, WIF, and billing prompts automatically.
-- **How do we support hybrid direct users without losing FinOps visibility?** Export a Direct GCP PAYG / WIF profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Gateway → Guardrails & Settings → Distribution & MDM**. It locks `licenseType: "paygo"`, `gcpProjectId`, `gcpLocation`, and optional `wifProvider` so direct users stay on Pay-As-You-Go billing.
-- **How do we avoid double-counting when both modes run together?** Link `BQ_AGY_VERTEX_DIRECT_TABLE` (Vertex AI Request-Response table) or `BQ_AGY_VERTEX_AUDIT_TABLE` (`aiplatform.googleapis.com` Data Access Audit Sink) in **Gateway → Guardrails & Settings → Telemetry & Alerts**. **Dashboard → Overview** and **Dashboard → Chargeback & FOCUS** combine gateway and direct spend while excluding `agy-gateway-sa`.
+- **How do we support hybrid direct users without losing FinOps visibility?** Export a Direct GCP PAYG / WIF profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Settings → Installers**. It locks `licenseType: "paygo"`, `gcpProjectId`, `gcpLocation`, and optional `wifProvider` so direct users stay on Pay-As-You-Go billing.
+- **How do we avoid double-counting when both modes run together?** Link `BQ_AGY_VERTEX_DIRECT_TABLE` (Vertex AI Request-Response table) or `BQ_AGY_VERTEX_AUDIT_TABLE` (`aiplatform.googleapis.com` Data Access Audit Sink) in **Settings → Usage data**. **Home**, **Costs**, and **Chargeback** combine gateway and direct spend while excluding `agy-gateway-sa`.
 
 ## 1. APAC Region and Data Residency Matrix
 
@@ -51,7 +51,7 @@ These estimates cover always-on gateway and governance infrastructure using on-d
 | Component | `pilot` (Zonal / Trial) | `ha_prod` (Regional HA) | Notes |
 | :--- | :---: | :---: | :--- |
 | Cloud Run — LiteLLM Gateway (`4 vCPU`, `8 GiB`, min 1, `cpu_idle=false`) + OTel sidecar | ~$220–$300 / mo | ~$300–$600+ / mo | Scales up to 20 instances under heavy concurrent SSE traffic |
-| Cloud Run — Control Plane (`2 vCPU`, `2 GiB`, min 1) | ~$55–$90 / mo | ~$90–$180 / mo | Serves Admin Console, **My Workspace** portal, and API |
+| Cloud Run — Control Plane (`2 vCPU`, `2 GiB`, min 1) | ~$55–$90 / mo | ~$90–$180 / mo | Serves Admin Console, **My usage** portal, and API |
 | Cloud SQL PostgreSQL 16 | ~$110–$140 / mo (`ZONAL`, `db-custom-2-7680`) | ~$450–$560 / mo (`REGIONAL`, `db-custom-4-15360`) | Includes SSD storage and PITR backups |
 | Memorystore for Redis 7.2 | ~$35–$45 / mo (`BASIC`, 1 GiB) | ~$240–$300 / mo (`STANDARD_HA`, 4 GiB) | Sub-millisecond 5-scope Lua ledger |
 | Cloud NAT, Secret Manager, Cloud KMS, BigQuery, Pub/Sub, Model Armor | ~$30–$60 / mo | ~$80–$200 / mo | Model Armor and Cloud DLP scale with inspected token volume |
@@ -69,8 +69,8 @@ Complete these items before your kickoff call so Day-0 deployment and Day-1 SSO 
 - [ ] Deploying engineer granted `roles/owner`, or the scoped roles listed in [Getting Started](getting-started.md#required-gcp-iam-permissions).
 - [ ] Primary `REGION` confirmed against the APAC Residency Matrix above.
 - [ ] For staging or prod GitOps: versioned GCS bucket created for remote Terraform state using [infra/terraform/backend.tf.example](../infra/terraform/backend.tf.example).
-- [ ] Optional: BigQuery Cloud Billing Export table FQN (`project.dataset.gcp_billing_export_v1_...`) identified for **Dashboard → Overview** reconciliation.
-- [ ] Optional: Enable third-party partner models (Anthropic Claude, OpenAI GPT, xAI Grok) in Vertex AI Model Garden if needed beyond Gemini 4. You can onboard them post-deploy via **Gateway → Models & Vault → + Onboard Model**.
+- [ ] Optional: BigQuery Cloud Billing Export table FQN (`project.dataset.gcp_billing_export_v1_...`) identified for **Settings → Usage data** reconciliation.
+- [ ] Optional: Enable third-party partner models (Anthropic Claude, OpenAI GPT, xAI Grok) in Vertex AI Model Garden if needed beyond Gemini 4. You can onboard them post-deploy via **Models → + Add model**.
 
 ### Identity Provider (Pick One)
 
@@ -127,19 +127,19 @@ When using Google Cloud Identity, grant **Groups Reader** to the printed `Contro
 
 ### Step 3 — Live 5-minute customer walkthrough
 
-1. **Identity and RBAC:** Open **Access → Identity & SSO** to show synced IdP groups and role mappings. Verify that `finops_viewer` sees cost reports and CSV export with no prompt text or write actions, while `developer` sees only **My Workspace**.
+1. **Identity and RBAC:** Open **Identity and access → Sign-in** to show synced IdP groups and role mappings. Verify that `finops_viewer` sees cost reports and CSV export with no prompt text or write actions, while `developer` sees only **My usage** (`/me`).
 2. **Workstation onboarding (no static API keys on disk):**
-   - Open **My Workspace** and run 1-click `antigravity://` enrollment into `agy-connect.vsix`, or enroll `agy-connect` CLI with hardware-bound ES256 DPoP tokens.
+   - Open **My usage** (`/me`) and run 1-click `antigravity://` enrollment into `agy-connect.vsix`, or enroll `agy-connect` CLI with hardware-bound ES256 DPoP tokens.
    - Send a live prompt to `gemini-4-hydrogen`, then view personal spend, token breakdown, and remaining budget in the VS Code **Antigravity Usage** sidebar or with `agy-connect usage --once`.
-   - For a fast pilot shortcut, mint a temporary Phase 1 static key in **My Workspace**, run `client/setup/setup_laptop_unix.sh` or `.ps1`, and run `agy models`.
-3. **Progressive budget enforcement:** Lower a test user's monthly cap in **Budgets → People Directory** (or **Budgets → Org & BU Structure**).
+   - For a fast pilot shortcut, mint a temporary Phase 1 static key in **My usage**, run `client/setup/setup_laptop_unix.sh` or `.ps1`, and run `agy models`.
+3. **Progressive budget enforcement:** Lower a test user's monthly cap in **People** (or org/BU/team caps in **Budgets**).
    - At 90% spend, confirm auto-downgrade from `gemini-4-neon` to `gemini-4-hydrogen` (`X-AGY-Budget-Action: downgraded`).
    - At 100% spend, confirm the hard cap stops requests with `HTTP 429` and a `/?mode=portal&action=topup` link.
-   - Approve a top-up in **Budgets → Approvals** and confirm requests succeed right away.
+   - Approve the request in **Inbox** and confirm calls succeed right away.
 4. **Model Armor masking and split-plane BigQuery:**
-   - Send a prompt with synthetic SSN `123-45-6780` and verify `[US_SOCIAL_SECURITY_NUMBER]` masking in **Access → Audit & Traces → SOC Prompt Audit**.
-   - Send a prompt-injection attempt and verify the `HTTP 400` block and `[BLOCKED_BY_MODEL_ARMOR:...]` badge in **SOC Prompt Audit**.
-   - Switch to **Access → Audit & Traces → FinOps Ledger** to confirm Plane A contains zero prompt text. Click **Export CSV** for Finance chargeback, and open **Admin Changes** to review policy updates.
+   - Send a prompt with synthetic SSN `123-45-6780` and verify `[US_SOCIAL_SECURITY_NUMBER]` masking in **Audit log → Security findings**.
+   - Send a prompt-injection attempt and verify the `HTTP 400` block in **Audit log → Security findings** (and waiting triage item in **Inbox**).
+   - Switch to **Costs → Requests** to confirm Plane A contains zero prompt text. Click **Export** for Finance CSV/chargeback, and open **Audit log → Admin changes** to review policy updates.
 
 ### Step 4 — Clean teardown after POV
 

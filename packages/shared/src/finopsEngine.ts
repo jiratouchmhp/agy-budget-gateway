@@ -7,6 +7,7 @@
  * identical, zero-mock results backed strictly by live telemetry.
  */
 
+import { formatDisplayCurrency } from './currency.js';
 import {
   DEFAULT_MODEL_PRICING_MAP,
   computeCostBreakdown,
@@ -563,42 +564,17 @@ export interface RecommendationContext {
   exchangeRateToUsd?: number;
 }
 
-const REC_CURRENCY_SYMBOLS: Record<DisplayCurrency, string> = {
-  USD: '$',
-  THB: '฿',
-  SGD: 'S$',
-  IDR: 'Rp',
-  JPY: '¥',
-  AUD: 'A$',
-};
-
 function formatRecommendationMoney(
   usd: number,
   currency: DisplayCurrency = 'USD',
   exchangeRateToUsd = 1,
   decimals = 0,
 ): string {
-  const safeUsd = Number.isFinite(usd) ? usd : 0;
-  if (!currency || currency === 'USD') {
-    return `$${safeUsd.toFixed(decimals)}`;
-  }
-  const rate =
-    Number.isFinite(exchangeRateToUsd) && exchangeRateToUsd > 0 ? exchangeRateToUsd : 1;
-  const converted = safeUsd * rate;
-  const sym = REC_CURRENCY_SYMBOLS[currency] ?? `${currency} `;
-  const resolvedDecimals =
-    currency === 'JPY' || currency === 'IDR'
-      ? 0
-      : currency === 'THB'
-        ? Math.abs(converted) >= 100 || Math.abs(converted) === 0
-          ? 0
-          : decimals
-        : decimals;
-  const formatted = new Intl.NumberFormat('en-US', {
-    minimumFractionDigits: resolvedDecimals,
-    maximumFractionDigits: resolvedDecimals,
-  }).format(Math.abs(converted));
-  return `${converted < 0 ? '-' : ''}${sym}${formatted}`;
+  return formatDisplayCurrency(usd, {
+    currency,
+    exchangeRateToUsd,
+    decimals,
+  });
 }
 
 /**
@@ -643,7 +619,7 @@ export function generateFinOpsRecommendations(
         scopeType: ctx.scopeType,
         scopeId: ctx.scopeId,
         scopeName: ctx.scopeName,
-        actionLabel: 'Model in Simulator',
+        actionLabel: 'Plan a change',
         actionTarget: 'simulator',
       });
     }
@@ -703,7 +679,7 @@ export function generateFinOpsRecommendations(
       scopeType: ctx.scopeType,
       scopeId: ctx.scopeId,
       scopeName: ctx.scopeName,
-      actionLabel: 'Inspect Audit Logs',
+      actionLabel: 'View requests',
       actionTarget: 'audit_logs',
     });
   }
@@ -711,34 +687,45 @@ export function generateFinOpsRecommendations(
   // Rule 5: Runaway agentic loop bursts detected
   if (ctx.runawayBursts.length > 0) {
     const topBurst = ctx.runawayBursts[0];
+    const burstModelName =
+      getDefaultModelPricing(topBurst.topModel)?.displayName ?? topBurst.topModel;
+    const avgTokens = Math.max(0, Math.round(topBurst.avgInputTokens));
+    const formattedAvgTokens =
+      avgTokens >= 1_000_000
+        ? `${(avgTokens / 1_000_000).toFixed(1)}M`
+        : avgTokens >= 1_000
+          ? `${Math.round(avgTokens / 1_000).toLocaleString('en-US')}k`
+          : avgTokens.toLocaleString('en-US');
+    const reqWord = topBurst.requestCount === 1 ? 'request' : 'requests';
     recs.push({
       id: `rec-runaway-${topBurst.userId}-${topBurst.hourIso}`,
       category: 'model_routing',
       severity: 'high',
-      title: `Runaway burst detected for ${topBurst.displayName} (${fmtMoney(topBurst.spendUsd, 2)} in 1 hr)`,
-      detail: `${topBurst.requestCount} requests in a single hour on ${topBurst.topModel} (avg ${Math.round(topBurst.avgInputTokens / 1000)}k input tok). Set a daily cap or TPM/RPM ceiling to stop unattended agent loops.`,
+      title: `Runaway burst detected for ${topBurst.displayName} (${fmtMoney(topBurst.spendUsd, 2)} in 1 hour)`,
+      detail: `${topBurst.requestCount.toLocaleString('en-US')} ${reqWord} in a single hour on ${burstModelName} (average ${formattedAvgTokens} input tokens). Set a daily cap or per-minute limit to stop unattended agent loops.`,
       estimatedMonthlySavingsUsd: null,
       scopeType: 'team',
       scopeId: topBurst.teamId,
       scopeName: topBurst.teamName,
-      actionLabel: 'Review Cap Policy',
+      actionLabel: 'Review cap policy',
       actionTarget: 'policy_drawer',
     });
   }
 
   // Rule 6: Chronic Top-Up Friction
   for (const chronic of ctx.chronicTopUpScopes.slice(0, 2)) {
+    const reqWord = chronic.approvedCount === 1 ? 'extra budget request' : 'extra budget requests';
     recs.push({
       id: `rec-chronic-topup-${chronic.scopeId}`,
       category: 'chronic_topups',
       severity: 'medium',
-      title: `${chronic.scopeName} needed ${chronic.approvedCount} approved top-ups in 30 days`,
-      detail: `Average approved top-up is +${fmtMoney(chronic.avgRequestedUsd, 0)}. Consider raising the base monthly cap instead of handling recurring manual emergency approvals.`,
+      title: `${chronic.scopeName} needed ${chronic.approvedCount} approved ${reqWord} in 30 days`,
+      detail: `Average approved increase is +${fmtMoney(chronic.avgRequestedUsd, 0)}. Consider raising the base monthly cap instead of handling recurring manual approvals.`,
       estimatedMonthlySavingsUsd: null,
       scopeType: chronic.scopeType,
       scopeId: chronic.scopeId,
       scopeName: chronic.scopeName,
-      actionLabel: 'Adjust Base Cap',
+      actionLabel: 'Adjust base cap',
       actionTarget: 'policy_drawer',
     });
   }
@@ -760,19 +747,19 @@ export function generateFinOpsRecommendations(
     });
   }
 
-  // Rule 8: Stale / Idle Phase 1 Static Keys
+  // Rule 8: Stale / Idle Static Keys
   if (ctx.idlePhase1KeysCount > 0) {
     recs.push({
       id: `rec-idle-keys-${ctx.scopeId}`,
       category: 'idle_keys',
       severity: 'info',
-      title: `${ctx.idlePhase1KeysCount} active Phase 1 key${ctx.idlePhase1KeysCount === 1 ? '' : 's'} with ${fmtMoney(0, 0)} spend in period`,
-      detail: `Review and revoke unused testing keys or migrate workstations to corporate mTLS certificates to tighten access hygiene.`,
+      title: `${ctx.idlePhase1KeysCount} active static ${ctx.idlePhase1KeysCount === 1 ? 'key' : 'keys'} with ${fmtMoney(0, 0)} spend in period`,
+      detail: `Review and revoke unused static keys or move workstations to sign-in tokens or corporate certificates to tighten access hygiene.`,
       estimatedMonthlySavingsUsd: null,
       scopeType: ctx.scopeType,
       scopeId: ctx.scopeId,
       scopeName: ctx.scopeName,
-      actionLabel: 'Inspect Active Keys',
+      actionLabel: 'Inspect active keys',
       actionTarget: 'active_keys',
     });
   }

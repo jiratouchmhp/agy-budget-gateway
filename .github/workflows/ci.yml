@@ -34,6 +34,12 @@ jobs:
           pnpm --filter @agy/api build
           pnpm --filter @agy/web build
 
+      - name: Check web text and typography
+        run: node scripts/check-web-text.mjs
+
+      - name: Run Web UI unit tests
+        run: pnpm --filter @agy/web test
+
       - name: Run Control Plane API test suite
         run: pnpm --filter @agy/api test
 

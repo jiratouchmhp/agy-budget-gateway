@@ -33,9 +33,9 @@ export function LoadingLedger({ rows = 6 }: { rows?: number }) {
 
 function deriveErrorBannerTitle(message: string): string {
   const text = (message ?? '').trim();
-  if (!text) return 'Unable to load view';
+  if (!text) return 'Could not load this view';
   if (/\b404\b|not found|does not exist|not enrolled/i.test(text)) {
-    return 'Resource not found';
+    return 'Not found';
   }
   if (
     /\b(401|403)\b|forbidden|unauthorized|permission|access denied|insufficient|session expired/i.test(
@@ -52,9 +52,9 @@ function deriveErrorBannerTitle(message: string): string {
       text,
     )
   ) {
-    return 'Unable to reach Control Plane API';
+    return 'Could not reach the server';
   }
-  return 'Unable to load view';
+  return 'Could not load this view';
 }
 
 export function ErrorBanner({
@@ -74,10 +74,10 @@ export function ErrorBanner({
       className="ledger-surface flex flex-col items-start justify-between gap-4 border-status-blocked-border bg-status-blocked-bg/50 p-5 sm:flex-row sm:items-center"
     >
       <div className="flex items-start gap-3">
-        <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-status-blocked" strokeWidth={1.75} />
+        <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-status-blocked" strokeWidth={1.75} aria-hidden="true" />
         <div>
-          <h3 className="text-sm font-semibold text-ink">{resolvedTitle}</h3>
-          <p className="mt-0.5 text-xs leading-relaxed text-mid">{message}</p>
+          <h3 className="text-body font-semibold text-ink">{resolvedTitle}</h3>
+          <p className="mt-0.5 text-small leading-relaxed text-mid">{message}</p>
         </div>
       </div>
       {onRetry ? (
@@ -87,8 +87,8 @@ export function ErrorBanner({
           data-testid="error-retry-btn"
           className="ledger-btn-secondary shrink-0"
         >
-          <RefreshCwIcon className="size-3.5" />
-          Retry
+          <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+          Try again
         </button>
       ) : null}
     </div>
@@ -106,8 +106,8 @@ export function EmptyState({
 }) {
   return (
     <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-      <p className="text-sm font-semibold text-ink">{title}</p>
-      <p className="mt-1 max-w-md text-xs leading-relaxed text-muted">{description}</p>
+      <p className="text-body font-semibold text-ink">{title}</p>
+      <p className="mt-1 max-w-md text-small leading-relaxed text-muted">{description}</p>
       {action ? <div className="mt-4">{action}</div> : null}
     </div>
   );

@@ -28,7 +28,7 @@ interface StatusTagProps {
 export function StatusTag({ label, tone, mono = false, className = '' }: StatusTagProps) {
   return (
     <span
-      className={`inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11.5px] font-medium leading-4 ${
+      className={`inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-caption font-medium leading-4 ${
         mono ? 'font-mono-tabular' : ''
       } ${TONE_CLASSES[tone]} ${className}`}
     >
@@ -40,13 +40,13 @@ export function StatusTag({ label, tone, mono = false, className = '' }: StatusT
 export function BudgetStatusTag({ status }: { status: BudgetStatus }) {
   switch (status) {
     case 'healthy':
-      return <StatusTag label="Healthy" tone="healthy" />;
+      return <StatusTag label="On track" tone="healthy" />;
     case 'alert':
       return <StatusTag label="Near cap" tone="alert" />;
     case 'downgraded':
-      return <StatusTag label="Downgraded" tone="downgraded" />;
+      return <StatusTag label="Cheaper model" tone="downgraded" />;
     case 'blocked':
-      return <StatusTag label="Blocked" tone="blocked" />;
+      return <StatusTag label="Stopped at cap" tone="blocked" />;
   }
 }
 
@@ -69,7 +69,7 @@ export function BudgetDecisionTag({
     code.includes('REDIS_UNAVAILABLE') ||
     code.includes('BUDGET_SERVICE_UNAVAILABLE')
   ) {
-    return <StatusTag label="Fail-closed 503" tone="blocked" mono />;
+    return <StatusTag label="Service unavailable" tone="blocked" />;
   }
 
   if (
@@ -78,7 +78,7 @@ export function BudgetDecisionTag({
     code.includes('PROMPT_BLOCKED') ||
     code.includes('CONTENT_BLOCKED')
   ) {
-    return <StatusTag label="Model Armor 400" tone="blocked" mono />;
+    return <StatusTag label="Blocked by Model Armor" tone="blocked" />;
   }
 
   if (
@@ -90,7 +90,7 @@ export function BudgetDecisionTag({
     code.includes('SUSPENDED') ||
     code.includes('OFFBOARDED')
   ) {
-    return <StatusTag label="Policy 403" tone="alert" mono />;
+    return <StatusTag label="Not allowed" tone="alert" />;
   }
 
   if (httpStatus === 429) {
@@ -102,44 +102,44 @@ export function BudgetDecisionTag({
       (code.includes('QUOTA') && !code.includes('BUDGET')) ||
       (decision !== 'BLOCK' && !code.includes('BUDGET'));
     if (isUpstreamRateLimit) {
-      return <StatusTag label="Upstream 429" tone="alert" mono />;
+      return <StatusTag label="Provider rate limit" tone="alert" />;
     }
-    return <StatusTag label="Budget 429" tone="blocked" mono />;
+    return <StatusTag label="Stopped at cap" tone="blocked" />;
   }
 
   if (typeof httpStatus === 'number' && httpStatus >= 500) {
-    return <StatusTag label={`Upstream ${httpStatus}`} tone="blocked" mono />;
+    return <StatusTag label={`Provider error (${httpStatus})`} tone="blocked" mono />;
   }
 
   switch (decision) {
     case 'ALLOW':
-      return <StatusTag label="ALLOW" tone="healthy" mono />;
+      return <StatusTag label="Allowed" tone="healthy" />;
     case 'DOWNGRADE':
-      return <StatusTag label="DOWNGRADE" tone="downgraded" mono />;
+      return <StatusTag label="Cheaper model" tone="downgraded" />;
     case 'BLOCK':
-      return <StatusTag label="Budget 429" tone="blocked" mono />;
+      return <StatusTag label="Stopped at cap" tone="blocked" />;
   }
 }
 
 export function ModelArmorVerdictTag({ verdict }: { verdict: ModelArmorVerdict }) {
   switch (verdict) {
     case 'PASS':
-      return <StatusTag label="PASS" tone="healthy" mono />;
+      return <StatusTag label="Passed" tone="healthy" />;
     case 'MASKED':
-      return <StatusTag label="SDP MASKED" tone="alert" mono />;
+      return <StatusTag label="Masked" tone="alert" />;
     case 'BLOCKED':
-      return <StatusTag label="BLOCKED" tone="blocked" mono />;
+      return <StatusTag label="Blocked" tone="blocked" />;
   }
 }
 
 export function TopUpStatusTag({ status }: { status: TopUpStatus }) {
   switch (status) {
     case 'pending':
-      return <StatusTag label="Pending" tone="alert" />;
+      return <StatusTag label="Waiting" tone="alert" />;
     case 'approved':
       return <StatusTag label="Approved" tone="healthy" />;
     case 'rejected':
-      return <StatusTag label="Rejected" tone="blocked" />;
+      return <StatusTag label="Declined" tone="blocked" />;
     case 'expired':
       return <StatusTag label="Expired" tone="neutral" />;
   }
@@ -159,16 +159,16 @@ export function UserStatusTag({ status }: { status: UserStatus }) {
 export function ReconciliationStatusTag({ status }: { status: ReconciliationStatus }) {
   switch (status) {
     case 'RECONCILED':
-      return <StatusTag label="Reconciled" tone="healthy" />;
+      return <StatusTag label="Matched" tone="healthy" />;
     case 'PENDING_BILLING_EXPORT':
-      return <StatusTag label="Pending Export" tone="neutral" />;
+      return <StatusTag label="Waiting for billing export" tone="neutral" />;
     case 'RATE_DRIFT_REVIEW':
-      return <StatusTag label="Rate Drift Review" tone="alert" />;
+      return <StatusTag label="Rate difference" tone="alert" />;
     case 'MISSING_BILLING_DATA':
-      return <StatusTag label="Missing Data" tone="blocked" />;
+      return <StatusTag label="Missing billing data" tone="blocked" />;
     case 'QUERY_FAILED':
-      return <StatusTag label="Query Failed" tone="blocked" />;
+      return <StatusTag label="Could not check" tone="blocked" />;
     case 'NOT_CONFIGURED':
-      return <StatusTag label="Export Not Configured" tone="neutral" />;
+      return <StatusTag label="Billing export not set up" tone="neutral" />;
   }
 }

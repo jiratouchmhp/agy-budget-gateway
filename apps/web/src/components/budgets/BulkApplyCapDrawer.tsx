@@ -1,0 +1,549 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { BulkApplyDailyCapMode, BusinessUnitNode } from '@agy/shared';
+import { bulkApplyCap, type BulkApplyCapResponse } from '../../api/client';
+import { cn } from '../../utils/cn';
+import { formatDisplayCurrency, pluralize } from '../../utils/format';
+import { SlideOverDrawer } from '../SlideOverDrawer';
+import { useToast } from '../ToastProvider';
+import { FactList } from '../ui/Page';
+import type { DirectoryPerson, FlatTeam } from './budgetsUtils';
+
+export interface BulkApplyCapDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  onApplied: () => void;
+  isTeamManager: boolean;
+  userTeamId: string | null;
+  manageableUnits: readonly BusinessUnitNode[];
+  manageableTeams: readonly FlatTeam[];
+  defaultUnitId?: string;
+  defaultTeamId?: string;
+  selectedUsers?: readonly DirectoryPerson[];
+}
+
+export function BulkApplyCapDrawer({
+  open,
+  onClose,
+  onApplied,
+  isTeamManager,
+  userTeamId,
+  manageableUnits,
+  manageableTeams,
+  defaultUnitId,
+  defaultTeamId,
+  selectedUsers = [],
+}: BulkApplyCapDrawerProps) {
+  const { pushToast } = useToast();
+
+  const [targetType, setTargetType] = useState<
+    'selected_users' | 'users_in_team' | 'users_in_bu'
+  >('users_in_team');
+  const [parentId, setParentId] = useState('');
+  const [monthlyUsd, setMonthlyUsd] = useState('250');
+  const [monthlyUncapped, setMonthlyUncapped] = useState(false);
+  const [dailyCapMode, setDailyCapMode] = useState<BulkApplyDailyCapMode>('keep');
+  const [dailyUsd, setDailyUsd] = useState('35');
+  const [preview, setPreview] = useState<BulkApplyCapResponse | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setPreview(null);
+    setDailyCapMode('keep');
+    setMonthlyUncapped(false);
+    setMonthlyUsd('250');
+    setDailyUsd('35');
+
+    if (selectedUsers.length > 0) {
+      setTargetType('selected_users');
+      setParentId('');
+    } else if (isTeamManager && userTeamId) {
+      setTargetType('users_in_team');
+      setParentId(userTeamId);
+    } else if (defaultTeamId && manageableTeams.some((t) => t.teamId === defaultTeamId)) {
+      setTargetType('users_in_team');
+      setParentId(defaultTeamId);
+    } else if (defaultUnitId && manageableUnits.some((u) => u.buId === defaultUnitId)) {
+      setTargetType('users_in_bu');
+      setParentId(defaultUnitId);
+    } else if (manageableTeams[0]) {
+      setTargetType('users_in_team');
+      setParentId(manageableTeams[0].teamId);
+    } else if (manageableUnits[0]) {
+      setTargetType('users_in_bu');
+      setParentId(manageableUnits[0].buId);
+    } else {
+      setTargetType('users_in_team');
+      setParentId('');
+    }
+  }, [open, selectedUsers.length, isTeamManager, userTeamId, defaultTeamId, defaultUnitId, manageableTeams, manageableUnits]);
+
+  const targetLabel = useMemo(() => {
+    if (targetType === 'selected_users') {
+      return pluralize(selectedUsers.length, 'selected person', 'selected people');
+    }
+    if (!parentId) return 'Not chosen';
+    if (targetType === 'users_in_team') {
+      const tm = manageableTeams.find((t) => t.teamId === parentId);
+      return tm ? `${tm.name} (${tm.buName})` : parentId;
+    }
+    const unit = manageableUnits.find((u) => u.buId === parentId);
+    return unit ? unit.name : parentId;
+  }, [targetType, selectedUsers.length, parentId, manageableTeams, manageableUnits]);
+
+  function validateInput(): { monthlyNum: number; dailyNum: number | null | undefined } | null {
+    if (targetType === 'selected_users') {
+      if (selectedUsers.length === 0) {
+        setError('Select at least one person from the list.');
+        return null;
+      }
+    } else if (!parentId) {
+      setError('Choose a team or business unit first.');
+      return null;
+    }
+
+    const monthlyNum = monthlyUncapped ? 0 : Number(monthlyUsd);
+    if (!monthlyUncapped && (!Number.isFinite(monthlyNum) || monthlyNum < 0)) {
+      setError('Monthly cap must be $0 or higher.');
+      return null;
+    }
+
+    let dailyNum: number | null | undefined = undefined;
+    if (dailyCapMode === 'set') {
+      const parsedDaily = Number(dailyUsd);
+      if (dailyUsd.trim() === '' || !Number.isFinite(parsedDaily) || parsedDaily < 0) {
+        setError('Enter a valid daily cap ($0 or higher).');
+        return null;
+      }
+      dailyNum = parsedDaily;
+    } else if (dailyCapMode === 'remove') {
+      dailyNum = null;
+    }
+
+    return { monthlyNum, dailyNum };
+  }
+
+  function buildScopePayload() {
+    if (targetType === 'selected_users') {
+      return { userIds: selectedUsers.map((u) => u.userId) };
+    }
+    if (targetType === 'users_in_team') {
+      return { teamId: parentId };
+    }
+    return { buId: parentId };
+  }
+
+  async function handlePreviewImpact() {
+    const validated = validateInput();
+    if (!validated) return;
+    setPreviewing(true);
+    setError(null);
+    try {
+      const res = await bulkApplyCap({
+        ...buildScopePayload(),
+        monthlyUsdLimit: validated.monthlyNum,
+        monthlyUncapped,
+        dailyCapMode,
+        ...(dailyCapMode === 'set' ? { dailyUsdLimit: validated.dailyNum } : {}),
+        dryRun: true,
+      });
+      setPreview(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not calculate preview. Try again.');
+    } finally {
+      setPreviewing(false);
+    }
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!preview) {
+      await handlePreviewImpact();
+      return;
+    }
+    const validated = validateInput();
+    if (!validated) return;
+
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await bulkApplyCap({
+        ...buildScopePayload(),
+        monthlyUsdLimit: validated.monthlyNum,
+        monthlyUncapped,
+        dailyCapMode,
+        ...(dailyCapMode === 'set' ? { dailyUsdLimit: validated.dailyNum } : {}),
+        dryRun: false,
+      });
+      pushToast({
+        variant: 'success',
+        title: `Updated caps for ${pluralize(res.updatedCount, 'person', 'people')}`,
+        description: monthlyUncapped
+          ? `Removed individual monthly caps across ${targetLabel}.`
+          : `Set monthly cap to ${formatDisplayCurrency(validated.monthlyNum, { decimals: 0 })} across ${targetLabel}.`,
+      });
+      onApplied();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update caps. Try again.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const affectedCount = preview?.affectedCount ?? preview?.affectedUserCount ?? 0;
+
+  return (
+    <SlideOverDrawer
+      open={open}
+      onClose={onClose}
+      title="Set cap for many people"
+      subtitle="Preview who is affected before updating personal monthly and daily caps."
+      testId="bulk-apply-drawer"
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={onClose}
+            className="ledger-btn-secondary"
+            disabled={saving || previewing}
+          >
+            Cancel
+          </button>
+          {preview ? (
+            <>
+              <button
+                type="button"
+                id="btn-bulk-repreview"
+                onClick={() => void handlePreviewImpact()}
+                className="ledger-btn-secondary"
+                disabled={saving || previewing}
+              >
+                {previewing ? 'Checking…' : 'Check again'}
+              </button>
+              <button
+                type="submit"
+                form="bulk-apply-form"
+                id="btn-bulk-confirm-apply"
+                data-testid="btn-bulk-confirm-apply"
+                className="ledger-btn-primary"
+                disabled={saving || previewing || affectedCount === 0}
+              >
+                {saving
+                  ? 'Applying…'
+                  : `Apply to ${pluralize(affectedCount, 'person', 'people')}`}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              id="btn-bulk-preview-impact"
+              data-testid="btn-bulk-preview-impact"
+              onClick={() => void handlePreviewImpact()}
+              className="ledger-btn-primary"
+              disabled={previewing}
+            >
+              {previewing ? 'Checking…' : 'Preview changes'}
+            </button>
+          )}
+        </>
+      }
+    >
+      <form id="bulk-apply-form" onSubmit={handleSubmit} className="space-y-5">
+        <FactList
+          className="border-y border-line"
+          items={[
+            { label: 'Applies to', value: targetLabel },
+            {
+              label: 'New monthly cap',
+              value: monthlyUncapped
+                ? 'No personal cap'
+                : formatDisplayCurrency(Number(monthlyUsd) || 0, { decimals: 0 }),
+            },
+            {
+              label: 'Daily cap',
+              value:
+                dailyCapMode === 'keep'
+                  ? 'Keep each person’s current limit'
+                  : dailyCapMode === 'remove'
+                    ? 'Remove daily cap'
+                    : `${formatDisplayCurrency(Number(dailyUsd) || 0, { decimals: 0 })} / day`,
+            },
+          ]}
+        />
+
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
+          >
+            {error}
+          </div>
+        ) : null}
+
+        <div>
+          <label htmlFor="bulk-target-type" className="ledger-label">
+            Who to update
+          </label>
+          <select
+            id="bulk-target-type"
+            value={targetType}
+            onChange={(e) => {
+              const next = e.target.value as 'selected_users' | 'users_in_team' | 'users_in_bu';
+              setTargetType(next);
+              setPreview(null);
+              if (next === 'users_in_team') {
+                setParentId(
+                  isTeamManager && userTeamId ? userTeamId : (manageableTeams[0]?.teamId ?? ''),
+                );
+              } else if (next === 'users_in_bu') {
+                setParentId(manageableUnits[0]?.buId ?? '');
+              }
+            }}
+            className="ledger-input"
+          >
+            {selectedUsers.length > 0 ? (
+              <option value="selected_users">
+                Selected people ({selectedUsers.length})
+              </option>
+            ) : null}
+            <option value="users_in_team">Everyone active in a team</option>
+            {!isTeamManager ? (
+              <option value="users_in_bu">Everyone active in a business unit</option>
+            ) : null}
+          </select>
+        </div>
+
+        {targetType === 'selected_users' ? (
+          <div
+            data-testid="bulk-selected-users-summary"
+            className="border-y border-line py-3 text-small"
+          >
+            <p className="font-medium text-ink">
+              Updating {pluralize(selectedUsers.length, 'selected person', 'selected people')}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {selectedUsers.slice(0, 6).map((su) => (
+                <span
+                  key={su.userId}
+                  className="rounded-full border border-line bg-well px-2.5 py-0.5 text-caption font-medium text-ink"
+                >
+                  {su.displayName}
+                </span>
+              ))}
+              {selectedUsers.length > 6 ? (
+                <span className="rounded-full bg-well px-2.5 py-0.5 font-mono-tabular text-caption text-mid">
+                  +{selectedUsers.length - 6} more
+                </span>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div>
+            <label htmlFor="bulk-parent-id" className="ledger-label">
+              {targetType === 'users_in_team' ? 'Team' : 'Business unit'}
+            </label>
+            <select
+              id="bulk-parent-id"
+              value={parentId}
+              onChange={(e) => {
+                setParentId(e.target.value);
+                setPreview(null);
+              }}
+              required
+              className="ledger-input"
+            >
+              {targetType === 'users_in_team'
+                ? manageableTeams
+                    .filter((t) => !isTeamManager || t.teamId === userTeamId)
+                    .map((t) => (
+                      <option key={t.teamId} value={t.teamId}>
+                        {t.name} ({t.buName} · {pluralize(t.userCount, 'person', 'people')})
+                      </option>
+                    ))
+                : manageableUnits.map((u) => (
+                    <option key={u.buId} value={u.buId}>
+                      {u.name} ({pluralize(u.teamCount, 'team')} ·{' '}
+                      {pluralize(u.userCount, 'person', 'people')})
+                    </option>
+                  ))}
+            </select>
+          </div>
+        )}
+
+        <div>
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <label htmlFor="bulk-monthly" className="text-caption font-medium text-mid">
+              Monthly cap (USD)
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
+              <input
+                type="checkbox"
+                checked={monthlyUncapped}
+                onChange={(e) => {
+                  setMonthlyUncapped(e.target.checked);
+                  setPreview(null);
+                }}
+                className="rounded border-line accent-plot"
+              />
+              No personal cap
+            </label>
+          </div>
+          <input
+            id="bulk-monthly"
+            type="number"
+            min="0"
+            step="1"
+            required={!monthlyUncapped}
+            disabled={monthlyUncapped}
+            value={monthlyUncapped ? '' : monthlyUsd}
+            placeholder={monthlyUncapped ? 'Use team and unit caps only' : '250'}
+            onChange={(e) => {
+              setMonthlyUsd(e.target.value);
+              setPreview(null);
+            }}
+            className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
+          />
+        </div>
+
+        <div className="space-y-2.5 border-t border-line pt-4">
+          <span className="ledger-label">Daily cap</span>
+          <div
+            role="radiogroup"
+            aria-label="Daily cap action"
+            data-testid="bulk-daily-cap-mode"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+          >
+            {(
+              [
+                {
+                  id: 'keep' as BulkApplyDailyCapMode,
+                  label: 'Keep current',
+                  hint: 'Leave each person’s daily cap as is',
+                },
+                {
+                  id: 'set' as BulkApplyDailyCapMode,
+                  label: 'Set daily cap',
+                  hint: 'Apply one daily limit to everyone',
+                },
+                {
+                  id: 'remove' as BulkApplyDailyCapMode,
+                  label: 'Remove daily cap',
+                  hint: 'Clear individual daily limits',
+                },
+              ] as const
+            ).map((opt) => {
+              const selected = dailyCapMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  id={`bulk-daily-mode-${opt.id}`}
+                  data-testid={`bulk-daily-mode-${opt.id}`}
+                  role="radio"
+                  aria-checked={selected}
+                  onClick={() => {
+                    setDailyCapMode(opt.id);
+                    setPreview(null);
+                  }}
+                  className={cn(
+                    'rounded-lg border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                    selected
+                      ? 'border-plot bg-accent-subtle text-ink'
+                      : 'border-line bg-card text-ink hover:bg-surface-hover',
+                  )}
+                >
+                  <p className="text-small font-semibold text-ink">{opt.label}</p>
+                  <p className="mt-0.5 text-caption text-mid">{opt.hint}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          {dailyCapMode === 'set' ? (
+            <div className="pt-1">
+              <label htmlFor="bulk-daily" className="ledger-label">
+                Daily cap (USD)
+              </label>
+              <input
+                id="bulk-daily"
+                data-testid="bulk-daily-input"
+                type="number"
+                min="0"
+                step="1"
+                required
+                placeholder="35"
+                value={dailyUsd}
+                onChange={(e) => {
+                  setDailyUsd(e.target.value);
+                  setPreview(null);
+                }}
+                className="ledger-input font-mono-tabular"
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {preview ? (
+          <div
+            data-testid="bulk-apply-preview"
+            className="space-y-3 border-t border-line pt-4 text-small"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-body font-semibold text-ink">Preview</span>
+              <span className="font-mono-tabular text-small font-medium text-plot">
+                {pluralize(affectedCount, 'active person', 'active people')} affected
+              </span>
+            </div>
+
+            {(preview.customCapsOverriddenCount ?? 0) > 0 ? (
+              <p className="text-small text-status-alert">
+                {pluralize(preview.customCapsOverriddenCount ?? 0, 'person', 'people')} currently
+                have custom caps that will be replaced.
+              </p>
+            ) : null}
+
+            {preview.sampleUsers && preview.sampleUsers.length > 0 ? (
+              <ul className="divide-y divide-line rounded-xl border border-line bg-card">
+                {preview.sampleUsers.slice(0, 6).map((su) => (
+                  <li
+                    key={su.userId}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-caption"
+                  >
+                    <span className="font-medium text-ink">{su.displayName}</span>
+                    <span className="font-mono-tabular text-mid">
+                      {su.currentMonthlyUncapped
+                        ? 'No cap'
+                        : formatDisplayCurrency(su.currentMonthlyUsdLimit, { decimals: 0 })}{' '}
+                      →{' '}
+                      <strong className="font-semibold text-ink">
+                        {monthlyUncapped
+                          ? 'No cap'
+                          : formatDisplayCurrency(su.nextMonthlyUsdLimit, { decimals: 0 })}
+                      </strong>
+                      {' · daily '}
+                      {su.currentDailyUsdLimit === null
+                        ? 'none'
+                        : formatDisplayCurrency(su.currentDailyUsdLimit, { decimals: 0 })}{' '}
+                      →{' '}
+                      <strong className="font-semibold text-ink">
+                        {su.nextDailyUsdLimit === null
+                          ? 'none'
+                          : formatDisplayCurrency(su.nextDailyUsdLimit, { decimals: 0 })}
+                      </strong>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-small text-muted">No active people match this selection.</p>
+            )}
+          </div>
+        ) : null}
+      </form>
+    </SlideOverDrawer>
+  );
+}

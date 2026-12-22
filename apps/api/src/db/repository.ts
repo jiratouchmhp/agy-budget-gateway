@@ -751,6 +751,18 @@ export interface CreateAccessReviewItemSeed {
   activeDeviceCount?: number;
 }
 
+export interface SocFindingMetadataRow {
+  auditId: string;
+  eventTs: string;
+  userEmail: string;
+  buId: string;
+  teamId: string;
+  servedModel: string;
+  modelArmorVerdict: ModelArmorVerdict;
+  detectedFindings: string[];
+  triageStatus: SocTriageStatus | null;
+}
+
 export interface CreateAccessReviewCampaignRecordInput extends CreateAccessReviewCampaignInput {
   items?: CreateAccessReviewItemSeed[];
 }
@@ -809,6 +821,11 @@ export interface ControlPlaneRepository {
     buId?: string;
     teamId?: string;
     status?: UserStatus;
+  }): Promise<User[]>;
+  listIdentityConflictUsers(): Promise<User[]>;
+  listUsersByIdsOrEmails(filter: {
+    userIds?: readonly string[];
+    emails?: readonly string[];
   }): Promise<User[]>;
   getUser(userId: string): Promise<User | null>;
   getUserByEmail(email: string): Promise<User | null>;
@@ -1060,6 +1077,13 @@ export interface ControlPlaneRepository {
     includeFullBody?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }>;
   getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null>;
+  listRecentSocFindingMetadata(filter: {
+    sinceIso: string;
+    buId?: string;
+    userEmail?: string;
+    includeClosed?: boolean;
+    limit?: number;
+  }): Promise<SocFindingMetadataRow[]>;
   purgeExpiredSocAuditEvents(retentionDays: number): Promise<number>;
   getSocTriageMap(auditIds: string[]): Promise<Map<string, SocCaseTriage>>;
   upsertSocTriage(
@@ -1144,6 +1168,7 @@ export interface ControlPlaneRepository {
   listBudgetAlerts(filter?: {
     limit?: number;
     acknowledged?: boolean;
+    sinceIso?: string;
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }>;
   acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null>;
   acknowledgeBudgetAlertsByIds(alertIds: string[]): Promise<number>;
@@ -1255,6 +1280,7 @@ export interface ControlPlaneRepository {
     scopeType?: AccessReviewScopeType;
     scopeId?: string;
   }): Promise<AccessReviewCampaign[]>;
+  listOpenAccessReviewsForInbox(buId?: string): Promise<AccessReviewCampaign[]>;
   getAccessReviewWithItems(reviewId: string): Promise<AccessReviewWithItems | null>;
   createAccessReviewCampaign(
     input: CreateAccessReviewCampaignRecordInput,
@@ -4338,6 +4364,49 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(`SELECT * FROM users ${where} ORDER BY display_name ASC`)
       .all(...params) as SqlRow[];
     return rows.map(mapUserRow);
+  }
+
+  public async listIdentityConflictUsers(): Promise<User[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM users WHERE identity_conflict = 1 ORDER BY updated_at DESC')
+      .all() as SqlRow[];
+    return rows.map(mapUserRow);
+  }
+
+  public async listUsersByIdsOrEmails(filter: {
+    userIds?: readonly string[];
+    emails?: readonly string[];
+  }): Promise<User[]> {
+    const ids = Array.from(new Set((filter.userIds ?? []).map((id) => id.trim()).filter(Boolean)));
+    const emails = Array.from(
+      new Set((filter.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean)),
+    );
+    if (ids.length === 0 && emails.length === 0) return [];
+    const byId = new Map<string, User>();
+    const chunkSize = 300;
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const chunk = ids.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.conn()
+        .prepare(`SELECT * FROM users WHERE user_id IN (${placeholders})`)
+        .all(...chunk) as SqlRow[];
+      for (const row of rows) {
+        const u = mapUserRow(row);
+        byId.set(u.userId, u);
+      }
+    }
+    for (let i = 0; i < emails.length; i += chunkSize) {
+      const chunk = emails.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.conn()
+        .prepare(`SELECT * FROM users WHERE LOWER(email) IN (${placeholders})`)
+        .all(...chunk) as SqlRow[];
+      for (const row of rows) {
+        const u = mapUserRow(row);
+        byId.set(u.userId, u);
+      }
+    }
+    return Array.from(byId.values());
   }
 
   public async getUser(userId: string): Promise<User | null> {
@@ -7827,6 +7896,55 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return row ? mapSocRow(row) : null;
   }
 
+  public async listRecentSocFindingMetadata(filter: {
+    sinceIso: string;
+    buId?: string;
+    userEmail?: string;
+    includeClosed?: boolean;
+    limit?: number;
+  }): Promise<SocFindingMetadataRow[]> {
+    const clauses: string[] = [
+      's.event_ts >= ?',
+      "s.model_armor_verdict != 'PASS'",
+    ];
+    const params: Array<string | number> = [filter.sinceIso];
+    if (filter.buId) {
+      clauses.push('s.bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter.userEmail) {
+      clauses.push('LOWER(s.user_email) = ?');
+      params.push(filter.userEmail.trim().toLowerCase());
+    }
+    if (!filter.includeClosed) {
+      clauses.push("(t.triage_status IS NULL OR t.triage_status NOT IN ('resolved', 'false_positive'))");
+    }
+    const limit = Math.min(10_000, Math.max(1, filter.limit ?? 5_000));
+    const rows = this.conn()
+      .prepare(
+        `SELECT s.audit_id, s.event_ts, s.user_email, s.bu_id, s.team_id,
+                s.served_model, s.model_armor_verdict, s.detected_findings_json,
+                t.triage_status
+         FROM soc_audit_events s
+         LEFT JOIN soc_case_triage t ON t.audit_id = s.audit_id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY s.event_ts DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as SqlRow[];
+    return rows.map((r) => ({
+      auditId: toStr(r.audit_id),
+      eventTs: toStr(r.event_ts),
+      userEmail: toStr(r.user_email),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      servedModel: toStr(r.served_model),
+      modelArmorVerdict: toStr(r.model_armor_verdict, 'MASKED') as ModelArmorVerdict,
+      detectedFindings: parseJson<string[]>(r.detected_findings_json, []),
+      triageStatus: toNullStr(r.triage_status) as SocTriageStatus | null,
+    }));
+  }
+
   public async purgeExpiredSocAuditEvents(retentionDays: number): Promise<number> {
     if (!Number.isFinite(retentionDays) || retentionDays < 1) return 0;
     const cutoffIso = new Date(Date.now() - Math.floor(retentionDays) * 86_400_000).toISOString();
@@ -8432,12 +8550,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async listBudgetAlerts(filter?: {
     limit?: number;
     acknowledged?: boolean;
+    sinceIso?: string;
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (filter?.acknowledged !== undefined) {
       clauses.push('acknowledged = ?');
       params.push(filter.acknowledged ? 1 : 0);
+    }
+    if (filter?.sinceIso) {
+      clauses.push('event_ts >= ?');
+      params.push(filter.sinceIso);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const countRow = this.conn()
@@ -9568,6 +9691,32 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          LEFT JOIN access_review_items i ON i.review_id = r.review_id
          ${where}
          GROUP BY r.review_id
+         ORDER BY r.created_at DESC`,
+      )
+      .all(...params) as SqlRow[];
+    return rows.map(mapAccessReviewCampaignRow);
+  }
+
+  public async listOpenAccessReviewsForInbox(buId?: string): Promise<AccessReviewCampaign[]> {
+    const clauses: string[] = ["r.status IN ('open', 'in_progress')"];
+    const params: string[] = [];
+    if (buId) {
+      clauses.push('i.bu_id = ?');
+      params.push(buId);
+    }
+    const rows = this.conn()
+      .prepare(
+        `SELECT r.*,
+                COUNT(i.item_id) AS total_items,
+                SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END) AS pending_items,
+                SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END) AS certified_items,
+                SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END) AS revoked_items,
+                SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END) AS downgraded_items
+         FROM access_reviews r
+         INNER JOIN access_review_items i ON i.review_id = r.review_id
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY r.review_id
+         HAVING SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END) > 0
          ORDER BY r.created_at DESC`,
       )
       .all(...params) as SqlRow[];

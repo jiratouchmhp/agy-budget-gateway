@@ -49,14 +49,14 @@ If you pass `--create-project` to `infra/scripts/deploy.sh`, you also need `role
 
 Confirm that billing is linked to your target project and that the four default Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) are callable in Vertex AI Global.
 
-To serve partner models from Anthropic, OpenAI, or xAI, enable them in Vertex AI Model Garden first. You can then onboard them post-deploy from **Gateway → Models & Vault → + Onboard Model** without redeploying, or uncomment them in `gateway/config.yaml` before deploying. See [Day-2 Operations](operations.md) for ongoing model management.
+To serve partner models from Anthropic, OpenAI, or xAI, enable them in Vertex AI Model Garden first. You can then onboard them post-deploy from **Models → + Add model** without redeploying, or uncomment them in `gateway/config.yaml` before deploying. See [Day-2 Operations](operations.md) for ongoing model management.
 
 ## Choose Your Starting Path
 
 You can deploy in two clean ways depending on whether your corporate identity provider is ready today:
 
-1. **Start with Ready Admin (Standalone Local, Zero Mock Data):** Run `./setup.sh --starter` (or choose Option 1 in `./setup.sh`). It asks only for your GCP Project ID, Region, and Admin Email, sets `AUTH_MODE=local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, and `MODE=multi_device`, and needs no Google Workspace Admin Console access up front. After deploy, sign in directly to the Admin Console, add local users with generated initial passwords under **Budgets -> People**, or connect your corporate IdP anytime under **Access -> Identity & SSO**.
-2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` and choose Option 2 (`gcp_identity`) or Option 3 (`oidc_sso`), or pass `--gcp-identity` / `--oidc` with `--non-interactive`. You can also switch between **Platform-Managed Roles** (IdP syncs users and automatic offboarding only) and **IdP Group-Mapped Roles** later in **Access -> Identity & SSO**.
+1. **Start with Ready Admin (Standalone Local, Zero Mock Data):** Run `./setup.sh --starter` (or choose Option 1 in `./setup.sh`). It asks only for your GCP Project ID, Region, and Admin Email, sets `AUTH_MODE=local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, and `MODE=multi_device`, and needs no Google Workspace Admin Console access up front. After deploy, sign in directly to the Admin Console, add local users with generated initial passwords under **People**, or connect your corporate IdP anytime under **Identity and access → Sign-in**.
+2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` and choose Option 2 (`gcp_identity`) or Option 3 (`oidc_sso`), or pass `--gcp-identity` / `--oidc` with `--non-interactive`. You can also switch between **Platform-Managed Roles** (IdP syncs users and automatic offboarding only) and **IdP Group-Mapped Roles** later in **Identity and access → Sign-in**.
 
 ## Path A: Interactive Setup (`./setup.sh` or `make init`)
 
@@ -347,7 +347,7 @@ Passing `--delete-project` to `infra/scripts/destroy.sh` scans for non-`agy-*` C
 ## Next Steps
 
 - Run a clean local starter (`make start-local`) or the seeded walkthrough (`make demo-local`) in the [Demo Guide](../DEMOGUIDE.md).
-- Manage local users, connect your corporate IdP, choose Platform-Managed or Group-Mapped roles, and review the 5-role permissions matrix in [Admin and Developer Onboarding](onboarding.md).
+- Manage local users, connect your corporate IdP, choose Platform-Managed or Group-Mapped roles, and review the 6-role permissions matrix in [Admin and Developer Onboarding](onboarding.md).
 - Review Pay-As-You-Go billing, APAC data residency, monthly cost estimates, and the IT checklist in [Customer Handoff and APAC Replication](customer-handoff.md).
 - Inspect architecture, IAM, sizing, and security boundaries in [Infrastructure and Security](infrastructure.md).
 - Bookmark [Day-2 Operations](operations.md) for model onboarding, budget management, and incident recovery.

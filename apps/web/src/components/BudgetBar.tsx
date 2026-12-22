@@ -1,4 +1,3 @@
-import { motion } from 'framer-motion';
 import type { BudgetStatus } from '@agy/shared';
 
 interface BudgetBarProps {
@@ -11,6 +10,7 @@ interface BudgetBarProps {
   showTicks?: boolean;
   showTickLabels?: boolean;
   compact?: boolean;
+  ariaLabel?: string;
   className?: string;
 }
 
@@ -32,14 +32,14 @@ function resolveFillColor(
 
   switch (effectiveStatus) {
     case 'blocked':
-      return 'bg-status-blocked hatch';
+      return 'bg-status-blocked';
     case 'downgraded':
-      return 'bg-status-downgraded hatch';
+      return 'bg-status-downgraded';
     case 'alert':
-      return 'bg-status-alert hatch';
+      return 'bg-status-alert';
     case 'healthy':
     default:
-      return 'bg-blue-4 hatch';
+      return 'bg-blue-4';
   }
 }
 
@@ -50,9 +50,10 @@ export function BudgetBar({
   alertPct2 = 85,
   downgradePct = 90,
   hardStopPct = 100,
-  showTicks = true,
+  showTicks = false,
   showTickLabels = false,
   compact = false,
+  ariaLabel,
   className = '',
 }: BudgetBarProps) {
   const safePct = Number.isFinite(utilizationPct) ? Math.max(0, utilizationPct) : 0;
@@ -69,33 +70,33 @@ export function BudgetBar({
     <div className={`w-full ${className}`}>
       <div
         role="progressbar"
+        aria-label={ariaLabel ?? `${Math.round(safePct)}% of cap used`}
         aria-valuenow={Math.round(safePct)}
         aria-valuemin={0}
         aria-valuemax={100}
         className={`relative w-full overflow-hidden rounded-full bg-well ${
-          compact ? 'h-2' : 'h-2.5'
+          compact ? 'h-1.5' : 'h-2'
         }`}
       >
-        <motion.div
-          initial={false}
-          animate={{ width: `${clampedWidth}%` }}
-          transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
-          className={`h-full rounded-full ${fillClass}`}
+        <div
+          style={{ width: `${clampedWidth}%` }}
+          className={`h-full rounded-full transition-[width] duration-300 ease-out ${fillClass}`}
         />
-        {showTicks &&
-          ticks
-            .filter((t) => t.pct > 0 && t.pct < 100)
-            .map((tick) => (
-              <span
-                key={tick.pct}
-                title={`Threshold: ${tick.label}`}
-                style={{ left: `${tick.pct}%` }}
-                className="pointer-events-none absolute top-0 bottom-0 w-px bg-card/90"
-              />
-            ))}
+        {showTicks
+          ? ticks
+              .filter((t) => t.pct > 0 && t.pct < 100)
+              .map((tick) => (
+                <span
+                  key={tick.pct}
+                  title={`Threshold: ${tick.label}`}
+                  style={{ left: `${tick.pct}%` }}
+                  className="pointer-events-none absolute top-0 bottom-0 w-px bg-card/90"
+                />
+              ))
+          : null}
       </div>
       {showTickLabels ? (
-        <div className="relative mt-1 h-3.5 text-[10px] font-mono-tabular text-muted">
+        <div className="relative mt-1.5 h-4 text-caption font-mono-tabular text-muted">
           <span className="absolute left-0">0%</span>
           <span style={{ left: `${alertPct1}%` }} className="absolute -translate-x-1/2">
             {alertPct1}%

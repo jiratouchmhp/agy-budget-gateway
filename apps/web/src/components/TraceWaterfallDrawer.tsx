@@ -1,21 +1,16 @@
 import { useEffect, useState } from 'react';
 import type { TraceDetailResponse, TraceSpan } from '@agy/shared';
 import {
-  Activity,
   ChevronDown,
   ChevronRight,
-  Clock,
-  Database,
   ExternalLink,
   FileText,
-  Hash,
-  Layers,
 } from 'lucide-react';
 import { getTraceDetail } from '../api/client';
 import { formatLatency } from '../utils/format';
-import { PropertyGridRow } from './preline/PrelinePrimitives';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { StatusTag } from './StatusTag';
+import { FactList, LoadError, Skeleton } from './ui/Page';
 
 interface TraceWaterfallDrawerProps {
   traceId: string | null;
@@ -24,13 +19,13 @@ interface TraceWaterfallDrawerProps {
 }
 
 const SPAN_BAR_COLOR: Record<TraceSpan['status'], string> = {
-  ok: 'bg-blue-4 hatch',
-  warning: 'bg-status-downgraded hatch',
-  error: 'bg-status-blocked hatch',
+  ok: 'bg-blue-4',
+  warning: 'bg-status-downgraded',
+  error: 'bg-status-blocked',
 };
 
 const SPAN_NODE_DOT: Record<TraceSpan['status'], string> = {
-  ok: 'bg-positive',
+  ok: 'bg-positive-fill',
   warning: 'bg-status-downgraded',
   error: 'bg-status-blocked',
 };
@@ -41,17 +36,51 @@ function getTraceSourceBadge(source: TraceDetailResponse['source']): {
 } {
   switch (source) {
     case 'cloud_trace':
-      return { label: 'LIVE CLOUD TRACE', tone: 'healthy' };
+      return { label: 'Cloud Trace', tone: 'healthy' };
     case 'bigquery_measured':
-      return { label: 'MEASURED BIGQUERY', tone: 'cobalt' };
+      return { label: 'Measured telemetry', tone: 'cobalt' };
     case 'bigquery_estimated':
-      return { label: 'ESTIMATED (LEGACY)', tone: 'alert' };
+      return { label: 'Estimated timing', tone: 'alert' };
     case 'bigquery':
-      return { label: 'BIGQUERY TELEMETRY', tone: 'neutral' };
+      return { label: 'BigQuery', tone: 'neutral' };
     case 'sql':
-      return { label: 'SQL LEDGER', tone: 'neutral' };
+      return { label: 'Recorded log', tone: 'neutral' };
     default:
-      return { label: 'LIVE SESSION', tone: 'neutral' };
+      return { label: 'Live session', tone: 'neutral' };
+  }
+}
+
+function getSpanDisplayName(name: string): string {
+  switch (name) {
+    case 'agy.gateway.request':
+      return 'Gateway request';
+    case 'gateway_auth':
+      return 'Sign-in check';
+    case 'redis_budget_check':
+    case 'agy.budget.check':
+      return 'Budget check';
+    case 'model_armor_scan':
+    case 'agy.model_armor.scan':
+      return 'Model Armor scan';
+    case 'vertex_ai_stream':
+      return 'Model response';
+    default:
+      if (name.startsWith('execute_tool ')) {
+        return name.slice('execute_tool '.length);
+      }
+      return name;
+  }
+}
+
+function getSpanStatusLabel(status: TraceSpan['status']): string {
+  switch (status) {
+    case 'error':
+      return 'Failed';
+    case 'warning':
+      return 'Warning';
+    case 'ok':
+    default:
+      return 'OK';
   }
 }
 
@@ -87,6 +116,7 @@ export function TraceWaterfallDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedSpanId, setExpandedSpanId] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     if (!traceId) {
@@ -114,7 +144,6 @@ export function TraceWaterfallDrawer({
       setError(null);
       setLoading(false);
 
-      // Quietly enrich with backend trace (e.g. Cloud Trace URL & BigQuery spans) if available
       getTraceDetail(traceId)
         .then((res) => {
           if (cancelled) return;
@@ -124,7 +153,7 @@ export function TraceWaterfallDrawer({
           }
         })
         .catch(() => {
-          // Keep preloaded spans cleanly with zero error state
+          // Keep preloaded spans cleanly
         });
 
       return () => {
@@ -142,7 +171,7 @@ export function TraceWaterfallDrawer({
       })
       .catch((err) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : 'Unable to fetch OTel trace');
+        setError(err instanceof Error ? err.message : 'Unable to load request timeline');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -151,7 +180,7 @@ export function TraceWaterfallDrawer({
     return () => {
       cancelled = true;
     };
-  }, [traceId, preloadedSpans]);
+  }, [traceId, preloadedSpans, reloadTick]);
 
   const totalMs = Math.max(trace?.totalDurationMs ?? 1, 1);
   const sourceBadge = getTraceSourceBadge(trace?.source);
@@ -161,8 +190,8 @@ export function TraceWaterfallDrawer({
     <SlideOverDrawer
       open={traceId !== null}
       onClose={onClose}
-      title="OpenTelemetry Request Waterfall"
-      subtitle={traceId ? `Trace ID: ${traceId}` : undefined}
+      title="Request timeline"
+      subtitle={traceId ? `Trace ${traceId}` : undefined}
       widthClass="max-w-2xl"
       testId="trace-waterfall-drawer"
       footer={
@@ -176,7 +205,7 @@ export function TraceWaterfallDrawer({
               data-testid="btn-open-cloud-logging"
               className="ledger-btn-secondary"
             >
-              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+              <FileText className="size-3.5" aria-hidden="true" />
               Open in Cloud Logging
             </a>
           ) : null}
@@ -187,10 +216,10 @@ export function TraceWaterfallDrawer({
               rel="noopener noreferrer"
               id="btn-open-cloud-trace-footer"
               data-testid="btn-open-cloud-trace"
-              className="ledger-btn-primary"
+              className="ledger-btn-secondary"
             >
-              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              Open in Google Cloud Trace
+              <ExternalLink className="size-3.5" aria-hidden="true" />
+              Open in Cloud Trace
             </a>
           ) : null}
           <button type="button" onClick={onClose} className="ledger-btn-secondary">
@@ -200,74 +229,65 @@ export function TraceWaterfallDrawer({
       }
     >
       {loading ? (
-        <div className="space-y-3 py-4">
-          {[0, 1, 2, 3].map((i) => (
-            <div key={i} className="h-12 animate-pulse rounded-lg bg-well" />
-          ))}
+        <div className="space-y-3 py-2" aria-busy="true">
+          <Skeleton className="h-28 w-full" />
+          <Skeleton className="h-14 w-full" />
+          <Skeleton className="h-14 w-full" />
+          <Skeleton className="h-14 w-full" />
         </div>
       ) : error ? (
-        <div className="rounded-xl border border-status-blocked-border bg-status-blocked-bg p-4 text-xs text-status-blocked">
-          {error}
-        </div>
+        <LoadError
+          what="Request timeline"
+          detail={error}
+          onRetry={() => setReloadTick((n) => n + 1)}
+        />
       ) : trace && trace.spans.length > 0 ? (
-        <div className="space-y-5">
-          {/* Preline CRM Notion-Style PropertyGridRow Header Summary (External Links Stay in Sticky Footer) */}
-          <div className="rounded-xl border border-line bg-card px-4 py-1 shadow-2xs">
-            <PropertyGridRow
-              icon={<Database className="h-3.5 w-3.5 text-plot" aria-hidden="true" />}
-              label="Telemetry Source"
-            >
-              <StatusTag label={sourceBadge.label} tone={sourceBadge.tone} mono />
-            </PropertyGridRow>
-            <PropertyGridRow
-              icon={<Hash className="h-3.5 w-3.5" aria-hidden="true" />}
-              label="Trace ID"
-            >
-              <span
-                title={trace.traceId}
-                className="block truncate font-mono-tabular text-xs font-medium text-ink"
-              >
-                {trace.traceId}
-              </span>
-            </PropertyGridRow>
-            <PropertyGridRow
-              icon={<Clock className="h-3.5 w-3.5 text-plot" aria-hidden="true" />}
-              label="Total Duration"
-            >
-              <span className="font-mono-tabular text-xs font-semibold text-ink">
-                {formatLatency(trace.totalDurationMs)}
-              </span>
-            </PropertyGridRow>
-            <PropertyGridRow
-              icon={<Layers className="h-3.5 w-3.5" aria-hidden="true" />}
-              label="Spans"
-            >
-              <span className="font-mono-tabular text-xs font-semibold text-ink">
-                {trace.spans.length} captured
-              </span>
-            </PropertyGridRow>
-            <PropertyGridRow
-              icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />}
-              label="Request ID"
-            >
-              <span
-                title={trace.requestId}
-                className="block truncate font-mono-tabular text-xs font-medium text-mid"
-              >
-                {trace.requestId}
-              </span>
-            </PropertyGridRow>
-          </div>
+        <div className="space-y-6">
+          <FactList
+            items={[
+              {
+                label: 'Timing source',
+                value: <StatusTag label={sourceBadge.label} tone={sourceBadge.tone} />,
+              },
+              {
+                label: 'Total duration',
+                value: formatLatency(trace.totalDurationMs),
+              },
+              {
+                label: 'Steps recorded',
+                value: String(trace.spans.length),
+              },
+              {
+                label: 'Trace ID',
+                value: (
+                  <span
+                    title={trace.traceId}
+                    className="inline-block max-w-[280px] truncate align-bottom font-code text-small font-medium text-ink"
+                  >
+                    {trace.traceId}
+                  </span>
+                ),
+              },
+              {
+                label: 'Request ID',
+                value: (
+                  <span
+                    title={trace.requestId}
+                    className="inline-block max-w-[280px] truncate align-bottom font-code text-small font-medium text-mid"
+                  >
+                    {trace.requestId}
+                  </span>
+                ),
+              },
+            ]}
+          />
 
-          {/* Preline CRM Activity Vertical Timeline + Millisecond Waterfall */}
-          <div className="overflow-hidden rounded-xl border border-line bg-card shadow-2xs">
-            <div className="grid grid-cols-12 border-b border-line bg-paper px-3.5 py-2 text-[10.5px] font-semibold tracking-wider text-muted uppercase">
-              <div className="col-span-5 pl-5">Span Timeline / Service</div>
+          <div className="overflow-hidden rounded-xl border border-line bg-card">
+            <div className="grid grid-cols-12 border-b border-line bg-paper px-3.5 py-2 text-caption font-medium text-muted">
+              <div className="col-span-5 pl-5">Step</div>
               <div className="col-span-7 flex justify-between font-mono-tabular">
                 <span>0ms</span>
-                <span>{formatLatency(Math.round(totalMs * 0.25))}</span>
                 <span>{formatLatency(Math.round(totalMs * 0.5))}</span>
-                <span>{formatLatency(Math.round(totalMs * 0.75))}</span>
                 <span>{formatLatency(totalMs)}</span>
               </div>
             </div>
@@ -294,7 +314,6 @@ export function TraceWaterfallDrawer({
                       className="grid w-full grid-cols-12 items-center gap-2 px-3.5 py-3 text-left transition-colors hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40"
                     >
                       <div className="relative col-span-5 flex min-w-0 items-center gap-2">
-                        {/* Vertical CRM Activity Timeline Axis */}
                         <div
                           aria-hidden="true"
                           className="relative flex w-4 shrink-0 flex-col items-center self-stretch"
@@ -316,34 +335,38 @@ export function TraceWaterfallDrawer({
                         >
                           {isExpanded ? (
                             <ChevronDown
-                              className="h-3.5 w-3.5 shrink-0 text-muted"
+                              className="size-3.5 shrink-0 text-muted"
                               aria-hidden="true"
                             />
                           ) : (
                             <ChevronRight
-                              className="h-3.5 w-3.5 shrink-0 text-muted"
+                              className="size-3.5 shrink-0 text-muted"
                               aria-hidden="true"
                             />
                           )}
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <p className="truncate font-mono-tabular text-xs font-semibold text-ink">
-                                {span.name}
+                              <p
+                                title={span.name}
+                                className="truncate text-small font-semibold text-ink"
+                              >
+                                {getSpanDisplayName(span.name)}
                               </p>
                               {span.name.startsWith('execute_tool') ? (
-                                <span className="shrink-0 rounded bg-blue-1/70 px-1 py-0 font-mono-tabular text-[9.5px] font-semibold text-blue-5">
-                                  TOOL
+                                <span className="shrink-0 rounded bg-accent-subtle px-1.5 py-0 text-caption font-medium text-plot">
+                                  Tool
                                 </span>
                               ) : null}
                             </div>
-                            <p className="truncate text-[11px] text-muted">{span.service}</p>
+                            <p title={span.service} className="truncate text-caption text-muted">
+                              {span.service}
+                            </p>
                           </div>
                         </div>
                       </div>
 
                       <div className="col-span-7 flex items-center gap-2.5">
                         <div className="relative h-5 flex-1 rounded bg-well">
-                          {/* Subtle quarter-grid reference lines */}
                           <span className="pointer-events-none absolute top-0 bottom-0 left-1/4 w-px bg-line/70" />
                           <span className="pointer-events-none absolute top-0 bottom-0 left-1/2 w-px bg-line/70" />
                           <span className="pointer-events-none absolute top-0 bottom-0 left-3/4 w-px bg-line/70" />
@@ -352,7 +375,7 @@ export function TraceWaterfallDrawer({
                             className={`absolute top-1 bottom-1 rounded-sm ${SPAN_BAR_COLOR[span.status]}`}
                           />
                         </div>
-                        <span className="w-14 shrink-0 text-right font-mono-tabular text-[11px] font-medium text-mid">
+                        <span className="w-16 shrink-0 text-right font-mono-tabular text-caption font-medium text-mid">
                           {formatLatency(span.durationMs)}
                         </span>
                       </div>
@@ -367,11 +390,11 @@ export function TraceWaterfallDrawer({
                           />
                         ) : null}
                         <div className="mb-2 flex items-center justify-between">
-                          <span className="text-[11px] font-semibold text-mid">
-                            Span Attributes
+                          <span className="text-caption font-medium text-mid">
+                            Details
                           </span>
                           <StatusTag
-                            label={span.status.toUpperCase()}
+                            label={getSpanStatusLabel(span.status)}
                             tone={
                               span.status === 'error'
                                 ? 'blocked'
@@ -379,25 +402,29 @@ export function TraceWaterfallDrawer({
                                   ? 'downgraded'
                                   : 'healthy'
                             }
-                            mono
                           />
                         </div>
                         {attrEntries.length > 0 ? (
-                          <dl className="grid grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
+                          <dl className="divide-y divide-line/60">
                             {attrEntries.map(([k, v]) => (
                               <div
                                 key={k}
-                                className="flex items-baseline justify-between gap-2 border-b border-line/60 pb-1 text-[11.5px]"
+                                className="flex items-baseline justify-between gap-4 py-1.5 text-caption"
                               >
-                                <dt className="truncate font-mono-tabular text-muted">{k}</dt>
-                                <dd className="truncate font-mono-tabular font-medium text-ink">
+                                <dt title={k} className="shrink-0 font-code text-muted">
+                                  {k}
+                                </dt>
+                                <dd
+                                  title={String(v)}
+                                  className="min-w-0 truncate text-right font-code font-medium text-ink"
+                                >
                                   {String(v)}
                                 </dd>
                               </div>
                             ))}
                           </dl>
                         ) : (
-                          <p className="text-xs text-muted">No span attributes recorded.</p>
+                          <p className="text-small text-muted">No extra details recorded.</p>
                         )}
                       </div>
                     ) : null}
@@ -408,8 +435,8 @@ export function TraceWaterfallDrawer({
           </div>
         </div>
       ) : (
-        <p className="py-8 text-center text-xs text-muted">
-          No OpenTelemetry spans found for this trace.
+        <p className="py-8 text-center text-body text-muted">
+          No timeline steps were recorded for this request.
         </p>
       )}
     </SlideOverDrawer>

@@ -163,6 +163,7 @@ import {
   type RunawayBurstThresholdOptions,
   type ScopeAggregate,
   type ScopeSpendRollup,
+  type SocFindingMetadataRow,
   type ToolUsageQueryFilter,
   type UpdateIdpSourcePatch,
   type UpdateIdpSyncDiagnosticsInput,
@@ -3060,6 +3061,39 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const res = await this.query(
       `SELECT * FROM users ${where} ORDER BY display_name ASC`,
+      params,
+    );
+    return res.rows.map(mapUserRow);
+  }
+
+  public async listIdentityConflictUsers(): Promise<User[]> {
+    const res = await this.query(
+      'SELECT * FROM users WHERE identity_conflict = TRUE ORDER BY updated_at DESC',
+    );
+    return res.rows.map(mapUserRow);
+  }
+
+  public async listUsersByIdsOrEmails(filter: {
+    userIds?: readonly string[];
+    emails?: readonly string[];
+  }): Promise<User[]> {
+    const ids = Array.from(new Set((filter.userIds ?? []).map((id) => id.trim()).filter(Boolean)));
+    const emails = Array.from(
+      new Set((filter.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean)),
+    );
+    if (ids.length === 0 && emails.length === 0) return [];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (ids.length > 0) {
+      params.push(ids);
+      clauses.push(`user_id::text = ANY($${params.length}::text[])`);
+    }
+    if (emails.length > 0) {
+      params.push(emails);
+      clauses.push(`LOWER(email) = ANY($${params.length}::text[])`);
+    }
+    const res = await this.query(
+      `SELECT * FROM users WHERE ${clauses.join(' OR ')}`,
       params,
     );
     return res.rows.map(mapUserRow);
@@ -6412,6 +6446,55 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapSocRow(res.rows[0]) : null;
   }
 
+  public async listRecentSocFindingMetadata(filter: {
+    sinceIso: string;
+    buId?: string;
+    userEmail?: string;
+    includeClosed?: boolean;
+    limit?: number;
+  }): Promise<SocFindingMetadataRow[]> {
+    const clauses: string[] = [
+      's.event_ts >= $1::timestamptz',
+      "s.model_armor_verdict != 'PASS'",
+    ];
+    const params: unknown[] = [filter.sinceIso];
+    if (filter.buId) {
+      params.push(filter.buId);
+      clauses.push(`s.bu_id = $${params.length}`);
+    }
+    if (filter.userEmail) {
+      params.push(filter.userEmail.trim().toLowerCase());
+      clauses.push(`LOWER(s.user_email) = $${params.length}`);
+    }
+    if (!filter.includeClosed) {
+      clauses.push("(t.triage_status IS NULL OR t.triage_status NOT IN ('resolved', 'false_positive'))");
+    }
+    const limit = Math.min(10_000, Math.max(1, filter.limit ?? 5_000));
+    params.push(limit);
+    const res = await this.query(
+      `SELECT s.audit_id, s.event_ts, s.user_email, s.bu_id, s.team_id,
+              s.served_model, s.model_armor_verdict, s.detected_findings_json,
+              t.triage_status
+       FROM soc_audit_events s
+       LEFT JOIN soc_case_triage t ON t.audit_id = s.audit_id
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY s.event_ts DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    return res.rows.map((r) => ({
+      auditId: String(r.audit_id),
+      eventTs: toIso(r.event_ts),
+      userEmail: String(r.user_email),
+      buId: String(r.bu_id),
+      teamId: String(r.team_id),
+      servedModel: String(r.served_model),
+      modelArmorVerdict: String(r.model_armor_verdict ?? 'MASKED') as ModelArmorVerdict,
+      detectedFindings: parseJson<string[]>(r.detected_findings_json, []),
+      triageStatus: toNullStr(r.triage_status) as SocTriageStatus | null,
+    }));
+  }
+
   public async purgeExpiredSocAuditEvents(retentionDays: number): Promise<number> {
     if (!Number.isFinite(retentionDays) || retentionDays < 1) return 0;
     const cutoffIso = new Date(Date.now() - Math.floor(retentionDays) * 86_400_000).toISOString();
@@ -6969,12 +7052,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async listBudgetAlerts(filter?: {
     limit?: number;
     acknowledged?: boolean;
+    sinceIso?: string;
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filter?.acknowledged !== undefined) {
       params.push(filter.acknowledged);
       clauses.push(`acknowledged = $${params.length}`);
+    }
+    if (filter?.sinceIso) {
+      params.push(filter.sinceIso);
+      clauses.push(`event_ts >= $${params.length}::timestamptz`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const countRes = await this.query(
@@ -8043,6 +8131,31 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        LEFT JOIN access_review_items i ON i.review_id = r.review_id
        ${where}
        GROUP BY r.review_id
+       ORDER BY r.created_at DESC`,
+      params,
+    );
+    return res.rows.map(mapAccessReviewCampaignRow);
+  }
+
+  public async listOpenAccessReviewsForInbox(buId?: string): Promise<AccessReviewCampaign[]> {
+    const clauses: string[] = ["r.status IN ('open', 'in_progress')"];
+    const params: unknown[] = [];
+    if (buId) {
+      params.push(buId);
+      clauses.push(`i.bu_id = $${params.length}`);
+    }
+    const res = await this.query(
+      `SELECT r.*,
+              COUNT(i.item_id)::int AS total_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END), 0)::int AS pending_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END), 0)::int AS certified_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END), 0)::int AS revoked_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END), 0)::int AS downgraded_items
+       FROM access_reviews r
+       INNER JOIN access_review_items i ON i.review_id = r.review_id
+       WHERE ${clauses.join(' AND ')}
+       GROUP BY r.review_id
+       HAVING COALESCE(SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END), 0) > 0
        ORDER BY r.created_at DESC`,
       params,
     );

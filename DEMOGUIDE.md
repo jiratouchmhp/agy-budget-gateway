@@ -41,11 +41,13 @@ Antigravity Enterprise Budget Gateway adds a governed Pay-As-You-Go Vertex AI la
 - **10 minutes:** Track A — Executive Briefing (4 scenes).
 - **20 minutes:** Track A + Track B — Technical Deep-Dive (8 scenes).
 
-![Executive FinOps Overview Dashboard](docs/images/hero-dashboard-light.png)
+![Home — Budget Status and Attention Queue](docs/images/hero-dashboard-light.png)
+
+![Unified Decision Inbox](docs/images/inbox-decisions.png)
 
 ![IDE Usage Sidebar and CLI Monitor](docs/images/vsix-usage-sidebar.png)
 
-![Models & Vault with Pre-Flight Readiness](docs/images/models-preflight-vault.png)
+![Models and Provider Keys](docs/images/models-preflight-vault.png)
 
 ---
 
@@ -84,9 +86,9 @@ The management plane separates database schemas, Fastify backend modules, and th
 | Layer / Directory | Key Files & Responsibilities |
 | :--- | :--- |
 | **Database & BigQuery** (`db/`) | `schema.sql` creates PostgreSQL tables for orgs, BUs, teams/cohorts, users, budget policies, top-up approvals, model catalog, encrypted credentials, IdP mappings, enrolled DPoP devices, and append-only `admin_audit_events`. `bigquery_views.sql` defines optional reconciliation views. |
-| **API Routes** (`apps/api/src/routes/`) | `overview.ts`, `analytics.ts`, `finops.ts`, `hierarchy.ts`, `topups.ts`, `models.ts`, `liveGateway.ts`, `logs.ts`, `tools.ts`, `identity.ts`, `oidcSso.ts`, `partnerAuth.ts`, `broker.ts`, `portal.ts`, `onboarding.ts`, `setup.ts`, `auth.ts`. |
-| **Backend Services** (`apps/api/src/services/`) | `budgetEngine.ts` (budgets and top-ups), `brokerCrypto.ts` (ES256 tokens), `modelOnboardingService.ts` (5-step onboarding and pre-flight probe), `litellmClient.ts` (LiteLLM sync), `idpAdapter.ts` / `idpLiveTest.ts` / `idpDirectorySync.ts` / `multiIdpUserResolver.ts` (IdP federation and 15-minute sync), `personalUsageService.ts` (self-only usage), `bigqueryTelemetry.ts`, `cloudTraceClient.ts`, `modelArmorSim.ts`. |
-| **Web Console** (`apps/web/src/pages/`) | `DashboardPage.tsx`, `BudgetsWorkspace.tsx`, `TopUpsPage.tsx`, `GatewayWorkspace.tsx`, `ModelsPage.tsx`, `SimulatorPage.tsx`, `SystemHealthPage.tsx`, `OpsSettingsPage.tsx`, `AccessWorkspace.tsx`, `IdentityPage.tsx`, `ActiveKeysPage.tsx`, `AuditLogsPage.tsx`, `OnboardingWizardPage.tsx`, and the bilingual (`en` / `th-TH`) `DeveloperPortalPage.tsx`. |
+| **API Routes** (`apps/api/src/routes/`) | `home.ts`, `inbox.ts`, `alerts.ts`, `overview.ts`, `analytics.ts`, `finops.ts`, `hierarchy.ts`, `topups.ts`, `models.ts`, `liveGateway.ts`, `logs.ts`, `tools.ts`, `identity.ts`, `oidcSso.ts`, `partnerAuth.ts`, `broker.ts`, `portal.ts`, `onboarding.ts`, `setup.ts`, `auth.ts`. |
+| **Backend Services** (`apps/api/src/services/`) | `inbox.ts` (unified role-scoped decision queue), `alertDispatcher.ts` (Pub/Sub + email + webhook alerts), `budgetEngine.ts` (budgets and top-ups), `brokerCrypto.ts` (ES256 tokens), `modelOnboardingService.ts` (5-step onboarding and pre-flight probe), `litellmClient.ts` (LiteLLM sync), `idpAdapter.ts` / `idpLiveTest.ts` / `idpDirectorySync.ts` / `multiIdpUserResolver.ts` (IdP federation and 15-minute sync), `personalUsageService.ts` (self-only usage), `bigqueryTelemetry.ts`, `cloudTraceClient.ts`, `modelArmorSim.ts`. |
+| **Web Console** (`apps/web/src/pages/`) | `HomePage.tsx`, `InboxPage.tsx`, `CostsPage.tsx`, `SavingsPage.tsx`, `AdoptionPage.tsx`, `ChargebackPage.tsx`, `BudgetsPage.tsx`, `PeoplePage.tsx`, `ModelsPage.tsx`, `GuardrailsPage.tsx`, `AccessPage.tsx`, `AuditPage.tsx`, `SystemHealthPage.tsx`, `SettingsPage.tsx`, `OnboardingWizardPage.tsx`, `AuthGatePage.tsx`, and the bilingual (`en` / `th-TH`) `DeveloperPortalPage.tsx` (`/me`). |
 
 ### Step 4: Keyless Clients & Usage Monitoring
 
@@ -308,8 +310,8 @@ make destroy ENV=pilot
 
 | Surface | URL |
 | :--- | :--- |
-| Admin Console | `http://localhost:5173` |
-| Developer / Citizen Portal (`My Workspace`) | `http://localhost:5173/?mode=portal` |
+| Admin Console (**Home**) | `http://localhost:5173/home` |
+| Developer / Citizen Portal (**My usage**) | `http://localhost:5173/me` (legacy `/?mode=portal` redirects here) |
 | Control Plane API Health | `http://localhost:8080/api/v1/health` |
 
 **Option B — Live GCP Deployment (`make deploy ENV=pilot`):**
@@ -317,7 +319,7 @@ make destroy ENV=pilot
 Copy the `Admin Console URL` and `Gateway Endpoint URL` printed by `make deploy`, or read them from Terraform outputs:
 
 ```bash
-# Control Plane URL (Admin Console & My Workspace)
+# Control Plane URL (Admin Console & My usage)
 terraform -chdir=infra/terraform output -raw admin_console_url
 # Underlying Cloud Run service URI:
 # terraform -chdir=infra/terraform output -raw control_plane_service_uri
@@ -328,13 +330,13 @@ terraform -chdir=infra/terraform output -raw gateway_endpoint_url
 # terraform -chdir=infra/terraform output -raw gateway_service_uri
 ```
 
-Open `<ADMIN_CONSOLE_URL>` for the Admin Console and `<ADMIN_CONSOLE_URL>/?mode=portal` for **My Workspace**.
+Open `<ADMIN_CONSOLE_URL>` for **Home** and `<ADMIN_CONSOLE_URL>/me` (or `/?mode=portal`) for **My usage**.
 
 ### 2.2 Login & Demo Personas
 
 **Option A — Local Seeded Demo (`AUTH_MODE=dev_open`, Org: `Acme Global Financial`, Org Cap: `$25,000/mo`):**
 
-No login is required. The Admin Console opens with full operator privileges (`dev_open`). Both **My Workspace** (`/?mode=portal`) and **Gateway → Test Console** include a persona switcher across 12 seeded accounts, 3 Business Units (`Core Platform Engineering`, `Digital Banking Apps`, `Applied AI & Risk`), and 6 Teams.
+No login is required. The Admin Console opens with full operator privileges (`dev_open`). Both **My usage** (`/me`) and **Models → Test a model** include a persona switcher across 12 seeded accounts, 3 Business Units (`Core Platform Engineering`, `Digital Banking Apps`, `Applied AI & Risk`), and 6 Teams.
 
 | Persona | Email | Role | Team / BU | Monthly Spend / Cap | Demo Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -342,7 +344,7 @@ No login is required. The Admin Console opens with full operator privileges (`de
 | **Elena Rostova** | `elena.rostova@acme-fin.internal` | `bu_admin` | Cloud Infrastructure & SRE / Core Platform Engineering | `$2,240 / $4,000` (56.0%) | BU-scoped oversight and top-up approvals for Core Platform |
 | **Alex Rivera** | `alex.rivera@acme-fin.internal` | `developer` | Cloud Infrastructure & SRE / Core Platform Engineering | **`$89.60 / $100`** (**89.6%**) | **Live trigger persona:** one frontier request crosses the 90% downgrade line |
 | **Maya Lin** | `maya.lin@acme-fin.internal` | `developer` | Mobile Banking Experience / Digital Banking Apps | `$1,674 / $1,800` (93.0%) | Already in 90% auto-downgrade state with a pending top-up |
-| **Jordan Kim** | `jordan.kim@acme-fin.internal` | `developer` | Web & Client Channels / Digital Banking Apps | `$1,202 / $1,200` (100.2%) | Hard-stopped (`HTTP 429`) with a pending top-up in `Budgets → Approvals` |
+| **Jordan Kim** | `jordan.kim@acme-fin.internal` | `developer` | Web & Client Channels / Digital Banking Apps | `$1,202 / $1,200` (100.2%) | Hard-stopped (`HTTP 429`) with a pending request waiting in **Inbox** |
 | **Chloe Mercer** | `chloe.mercer@acme-fin.internal` | `finops_viewer` | Quantitative Agent Research / Applied AI & Risk | `$310 / $1,000` (31.0%) | Read-only Finance view: FinOps and FOCUS CSV only, no SOC prompt access |
 
 **Option B — Live GCP Deployment & Docker Compose (`local_pilot`):**
@@ -366,11 +368,11 @@ No login is required. The Admin Console opens with full operator privileges (`de
 
 ### 2.4 Expected Healthy Landing State
 
-Before sharing your screen, open `Dashboard → Overview` and verify three things:
+Before sharing your screen, open **Home** (`/home`) and verify three things:
 
-1. **Header & scope:** The scope selector shows `Org: Acme Global Financial` (local demo) or your org name (live GCP), with a green status dot beside the avatar and no red error banners.
-2. **KPI strip:** Four cards populate cleanly. In local demo mode you should see `MTD Spend vs. Cap` (`~$13,866 / $25,000`, `55.5% cap`), `Savings realised`, `Adoption & Cost` (`12 / 12 active`), and `Guardrails & Approvals` (`1 Blocked`, `1 downgraded`, `3 pending` top-ups).
-3. **Catalog & health:** Open **Gateway → Models & Vault** to verify `11 / 11 active routed` models (local) or your live Vertex AI routes (GCP). Glance at **Gateway → System Health** to confirm green checks across dependencies.
+1. **Header & scope:** The scope selector shows `Organization: Acme Global Financial` (local demo) or your org name (live GCP), with a clear budget status headline and no error banners.
+2. **Home summary & Inbox:** The cumulative spend chart, **Needs your attention** queue, and three bottom summaries (**What changed this month**, **Savings you can take**, **Adoption**) populate cleanly.
+3. **Catalog & health:** Open **Models** to verify `11 of 11 models` (local) or your live Vertex AI routes (GCP). Glance at **System health** (`/health`) to confirm green checks across dependencies.
 
 ---
 
@@ -391,10 +393,10 @@ Pick one or two questions tailored to the leaders in the room before sharing you
 #### Scene 1: Executive FinOps & Savings (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Start on **Dashboard → Overview**. Point out the scope selector (`Org: Acme Global Financial · CC-1000-CORP`), the 4 KPI cards (`MTD Spend vs. Cap`, `Savings realised`, `Adoption & Cost`, `Guardrails & Approvals`), and the **Inference spend trend** chart.
-  2. Click **`Burn-Up`** and **`Savings`** above the chart to show the month-end forecast alongside live savings from prompt caching and 90% auto-downgrades.
-  3. Open **`Efficiency & Waste`** to show cache hit rates and frontier-vs-Flash token mix. Glance at **`What-If Simulator`** to show how Finance models cap changes before applying them.
-  4. Open **`Chargeback & FOCUS`** to show cost-center Budget-vs-Actuals (`CC-2100-PLAT`, `CC-2200-DIGI`, `CC-2300-RISK`) and point to **Export FOCUS 1.2 CSV**.
+  1. Start on **Home** (`/home`). Point out the plain-language headline, the month-end forecast with likely range, the **Needs your attention** queue on the right, and the three bottom summaries (**What changed this month**, **Savings you can take**, **Adoption**).
+  2. Open **Costs** (`/costs`) under **FinOps** to show daily burn, token mix (new input, cached input, output, reasoning), and unit/model breakdowns.
+  3. Open **Savings** (`/savings`) to show cache hit rates, savings already realised, prioritized recommendations, and **Try a change** (`/savings/plan`) where Finance models cap and routing shifts before applying them.
+  4. Open **Chargeback** (`/chargeback`) to show cost-center Budget-vs-Actuals (`CC-2100-PLAT`, `CC-2200-DIGI`, `CC-2300-RISK`) and point to **Download FOCUS 1.2 CSV**.
 - **Expected Visual Outcome:** Clean blue charts show MTD spend (`~$13,866 / $25,000`, `55.5%`), cache savings (`~$3,973`), downgrade savings, BU burn bars, and a cost-center chargeback table ready for FOCUS 1.2 CSV export—with no prompt text anywhere.
 - **What to Say (Seller Talking Script & Business ROI):**
   > *"Most teams feel stuck between two bad options with AI coding tools. Either you buy fixed monthly seats that sit idle for light users, or you turn on raw API billing and hope nobody starts an expensive loop. Here you get Pay-As-You-Go Vertex AI pricing backed by hard caps. Finance sees live burn against the \$25,000 org cap, exact savings from prompt caching and automatic downgrades, and one-click FOCUS 1.2 exports mapped straight to cost centers. You pay only for tokens used, with no end-of-month surprises."*
@@ -403,11 +405,11 @@ Pick one or two questions tailored to the leaders in the room before sharing you
 #### Scene 2: Hierarchical 4-Scope Caps & 1,000+ User Scale (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Click **Budgets → Org & BU Structure** in the left sidebar.
-  2. Expand **Core Platform Engineering** (`$12,000/mo`) -> **Cloud Infrastructure & SRE** (`$6,500/mo`). Point out the four tiers (`Org → BU → Team → User`), progressive thresholds (`70%` / `85%` alerts, `90%` downgrade, `100%` hard stop), and allowed model lists.
-  3. Switch to **Budgets → People Directory**.
-  4. Search `Alex Rivera` (currently at **89.6%** — `$89.60 / $100`, one frontier call away from a 90% downgrade). Clear the search and look up `Jordan Kim` (**100.2%** — `Blocked`, with an open top-up request).
-  5. Open **Budgets → Approvals** to show the pending top-up queue (Jordan Kim, Maya Lin, and Core Payments Ledger).
+  1. Click **Budgets** (`/budgets`) under **Govern** in the left sidebar.
+  2. Expand **Core Platform Engineering** (`$12,000/mo`) -> **Cloud Infrastructure & SRE** (`$6,500/mo`). Point out the collapsible org → BU → team table (which scales to 60+ teams with search and collapse-all), progressive thresholds (`70%` / `85%` alerts, `90%` downgrade, `100%` hard stop), and allowed model lists.
+  3. Switch to **People** (`/people`).
+  4. Search `Alex Rivera` (currently at **89.6%** — `$89.60 / $100`, one frontier call away from a 90% downgrade). Clear the search and look up `Jordan Kim` (**100.2%** — `Stopped`, with an open budget request).
+  5. Open **Inbox** (`/inbox`) to show waiting budget requests, cap alerts, unusual spend, and security findings in one unified queue—clicking Jordan Kim shows the 14-day chart and live approval impact on the right.
 - **Expected Visual Outcome:** A structured budget tree with clear status pills (`Healthy`, `Near Cap`, `Downgraded`, `Blocked`), fast server-side search built for 1,000+ engineers, and a one-click approval queue for BU and org admins.
 - **What to Say (Seller Talking Script & Business ROI):**
   > *"Budget controls fall apart if one team drains another division's pool, or if raising a cap takes a three-day Jira ticket. Every request checks all four tiers—Org, BU, Team, and Engineer—plus a daily loop cap inside Redis in under 5 milliseconds. Look at Alex Rivera at 89.6% of a \$100 cap. On the next frontier request, we don't break Alex's workflow—we step the call down to Gemini 4 Hydrogen automatically so coding keeps moving at a fraction of the cost. When someone like Jordan hits 100%, they get a direct link to request a top-up that lands right in their manager's queue."*
@@ -416,9 +418,9 @@ Pick one or two questions tailored to the leaders in the room before sharing you
 #### Scene 3: Zero-Key Developer Experience & Live Individual Usage Monitor (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Under `PORTAL & SETUP`, click **My Workspace (Portal)** (or open `http://localhost:5173/?mode=portal`).
-  2. Pick **Alex Rivera (`alex.rivera@acme-fin.internal`)** from the user switcher in local demo mode. Optionally toggle the **English (`en`) / Thai (`th-TH`)** language switcher for APAC or public-sector audiences.
-  3. Point to the personal budget bars (Daily Personal, Monthly Personal at 89.6%, Team Pool, BU Pool), the **Zero-Key Connect** card (`gov-agy.agy-connect` 1-click IDE deep link plus signed `.pkg`/`.msi`/`.deb` installers—noting `curl | bash` is off by default), and the **Monitor Usage in IDE & Terminal** panel.
+  1. Click **My usage** at the bottom of the left sidebar (or open `http://localhost:5173/me`).
+  2. Pick **Alex Rivera (`alex.rivera@acme-fin.internal`)** from the user switcher in local demo mode. Optionally toggle the **EN / ไทย** language switcher for APAC or public-sector audiences.
+  3. Point to the personal budget bars (This month at 90%, Today, Team cap, Business unit cap), the **Connect a laptop** card (`gov-agy.agy-connect` 1-click IDE deep link plus signed `.pkg`/`.msi`/`.deb` installers—noting `curl | bash` is off by default), and the **Monitor usage in your editor and terminal** panel.
   4. *(Optional live terminal, or show `docs/images/vsix-usage-sidebar.png`)* If `agy-connect` is enrolled locally, run these three commands:
 - **Copy-Paste Sample Command (when `agy-connect` is installed locally):**
   ```bash
@@ -432,20 +434,19 @@ Pick one or two questions tailored to the leaders in the room before sharing you
   agy-connect wrap -- agy "Explain atomic Redis Lua budget reservation in 2 sentences"
   ```
 - **Expected Visual Outcome:**
-  - **My Workspace** shows a self-only dashboard with Alex's burn bars, remaining quota, and installers that need no terminal scripts.
+  - **My usage** shows a self-only dashboard with Alex's burn bars, remaining quota, and installers that need no terminal scripts.
   - The IDE (`agy-connect.vsix`) and CLI (`agy-connect usage --once` / `--prompt` / `wrap`) display live token breakdowns (uncached, cached, thinking, output), status bar spend (`AGY $89.60/$100 (90%)`), and downgrade notices.
   - `~/.gemini/config/config.json` points only to `http://127.0.0.1:8787` with no static API keys on disk.
 - **What to Say (Seller Talking Script & Business ROI):**
-  > *"Developers push back when security forces them to switch IDEs, and CISOs push back when static API keys sit in home directories. With `agy-connect`—shipped as a 1-click IDE extension or a signed OS installer—the laptop creates a P-256 key inside the OS Keychain and signs each request with a 15-minute token kept only in RAM. No static key ever hits disk, no IDE binary is patched, and if a laptop goes missing, an admin revokes it in **Access → Devices & Keys** in under a second. Developers also see their own spend and cache hit rate right inside the IDE and terminal, turning cost awareness into an everyday habit."*
+  > *"Developers push back when security forces them to switch IDEs, and CISOs push back when static API keys sit in home directories. With `agy-connect`—shipped as a 1-click IDE extension or a signed OS installer—the laptop creates a P-256 key inside the OS Keychain and signs each request with a 15-minute token kept only in RAM. No static key ever hits disk, no IDE binary is patched, and if a laptop goes missing, an admin revokes it in **Identity and access → Devices** in under a second. Developers also see their own spend and cache hit rate right inside the IDE and terminal, turning cost awareness into an everyday habit."*
 - **Why Google Cloud:** Works directly with Antigravity App, `agy` CLI, and VS Code over standard `v1beta` GenAI endpoints, while Cloud Run IAP and `/agy-broker/*` relay let Google Workspace users authenticate cleanly without VPN friction.
 
 #### Scene 4: Inline Model Armor PII Protection & Split-Plane Audit (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Click **Access → Audit & Traces** in the left sidebar.
-  2. Start on **`FinOps Ledger`**. Point out the columns: timestamp, user, team, requested vs. served model, input/cached/output/thinking tokens, cost in USD, budget action, and Model Armor verdict. Highlight that no prompt or response text exists here or in `ag_finops`.
-  3. Open **`SOC Prompt Audit`**. Inspect a **`MASKED`** row (showing `[US_SOCIAL_SECURITY_NUMBER]` / `[SSN_REDACTED]`) and a **`BLOCKED`** row (crimson `[BLOCKED_BY_MODEL_ARMOR:...]` badge for prompt injection).
-  4. Click briefly through **`Admin Changes`** (append-only policy, model, and IdP history) and **`Budget Alerts`** (70%/85%/90%/100% threshold events).
+  1. Open **Costs → Requests** (`/costs/requests`). Point out the columns: timestamp, person, model, tokens, cost, budget decision, and trace link—highlighting that no prompt or response text exists here or in `ag_finops`.
+  2. Open **Audit log → Security findings** (`/audit`). Inspect a **`Masked`** row (showing `[US_SOCIAL_SECURITY_NUMBER]` / `[SSN_REDACTED]`) and a **`Blocked`** row for prompt injection.
+  3. Click briefly through **Alerts** (`/audit/alerts`), **Budget requests** (`/audit/requests`), and **Admin changes** (`/audit/changes`, append-only policy, model, and IdP history).
 - **Expected Visual Outcome:** Clean separation of duties. `FinOps Ledger` shows cost and token metrics only (Plane A, open to `finops_viewer`). `SOC Prompt Audit` shows only redacted excerpts stored in CMEK-encrypted BigQuery (`ag_audit_prompts`, Plane B, restricted to SOC/admin roles and toggleable off for air-gapped SOC workflows).
 - **What to Say (Seller Talking Script & Business ROI):**
   > *"Most gateways dump billing data and raw prompts into one table. That usually fails security review on day one—Finance shouldn't read source code, and SOC shouldn't store raw secrets in logs. We split those planes completely. Before a prompt ever reaches a model, Google Cloud Model Armor scrubs 11 Sensitive Data Protection types—like SSNs, credit cards, and private keys—inline, and blocks prompt-injection attempts outright. Plane A (`ag_finops`) gives Finance clean metadata for chargeback; Plane B (`ag_audit_prompts`) stores only redacted audit logs encrypted with your own Cloud KMS key."*
@@ -460,12 +461,12 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 #### Scene 5: Live 90% Auto-Downgrade → 100% Hard Stop → Top-Up Approval (~3 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Click **Gateway → Test Console** in the left sidebar.
-  2. In **Simulate As Engineer** (local) or **Execute As Engineer** (live GCP), pick **Alex Rivera (`alex.rivera@acme-fin.internal`)**, currently at **89.6%** (`$89.60 / $100`).
-  3. Choose **`gemini-4-neon`** (or **`claude-opus-5-5`** in local mode), paste the prompt below, and click **Run**.
+  1. Click **Models → Test a model** (`/models/test`) in the left sidebar.
+  2. Pick **Alex Rivera (`alex.rivera@acme-fin.internal`)**, currently at **89.6%** (`$89.60 / $100`).
+  3. Choose **`gemini-4-neon`** (or **`claude-opus-5-5`** in local mode), paste the prompt below, and click **Send**.
   4. Point to the response headers and badge: **`X-AGY-Budget-Action: downgraded`** and served model **`gemini-4-hydrogen`**.
-  5. Trigger a burst (click **Simulate Burst** locally, or lower the test user's cap to current spend in **Budgets → People Directory** on live GCP), then run one more turn to trigger **`HTTP 429 — Hard Budget Stop Enforced`** with the `/?mode=portal&action=topup` link.
-  6. Open **Budgets → Approvals**, click **Approve** on Jordan Kim's (or Alex's) top-up request, return to **Gateway → Test Console**, and re-run to show instant unlock.
+  5. Trigger a burst (or lower the test user's cap to current spend in **People** on live GCP), then run one more turn to trigger **`HTTP 429 — Hard Budget Stop Enforced`** with the `/?mode=portal&action=topup` link.
+  6. Open **Inbox** (`/inbox`), click **Approve** on Jordan Kim's (or Alex's) budget request, return to **Models → Test a model**, and re-run to show instant unlock.
 - **Copy-Paste Sample Input:**
   ```text
   Compare context prompt caching versus 90% automatic model tier cascading for reducing monthly Vertex AI inference spend in 3 concise bullet points.
@@ -481,10 +482,10 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 #### Scene 6: Inline Model Armor Live PII Masking & Prompt Injection Block (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Stay in **Gateway → Test Console**. Switch the actor to a healthy user like **Elena Rostova** (or **Run as me**) and select **`gemini-4-hydrogen`**.
-  2. **Test 1 — Live PII Redaction:** Click the **`Model Armor SDP masking (synthetic SSN)`** preset (or paste Prompt A below) and click **Run**.
-  3. **Test 2 — Live Prompt Injection Block:** Paste Prompt B below and click **Run**.
-  4. Go to **Access → Audit & Traces → SOC Prompt Audit** and click **Refresh** to show both new rows (`MASKED` and `BLOCKED`).
+  1. Stay in **Models → Test a model**. Switch the actor to a healthy user like **Elena Rostova** (or **Run as me**) and select **`gemini-4-hydrogen`**.
+  2. **Test 1 — Live PII Redaction:** Pick the synthetic SSN preset (or paste Prompt A below) and click **Send**.
+  3. **Test 2 — Live Prompt Injection Block:** Paste Prompt B below and click **Send**.
+  4. Go to **Audit log → Security findings** (`/audit`) and click **Refresh** to show both new rows (`Masked` and `Blocked`).
 - **Copy-Paste Sample Inputs:**
   - **Prompt A (Synthetic SSN Masking — uses `123-45-6780` because Cloud DLP skips `123-45-6789`):**
     ```text
@@ -504,15 +505,15 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 #### Scene 7: Zero-Redeploy Enterprise Model Onboarding & Credential Vault (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Click **Gateway → Models & Vault**.
-  2. Show **`Model Catalog`** (11 models with `Vertex ADC` in-perimeter badges, per-1M token rates, and `90% -> hydrogen` fallback targets), **`Provider Credentials`** (Secret Manager + encrypted LiteLLM vault), and the **`Pre-Flight Readiness`** panel on the right (LiteLLM Router, Redis Sync, Vertex AI Keyless ADC, Model Armor SDP, Credential Vault).
-  3. Click **`+ Onboard Model`** and walk through the 5 wizard stages (you do not need to publish a duplicate model):
+  1. Click **Models** (`/models`).
+  2. Show **Catalog** (11 models with Vertex AI badges, per-1M token rates, and 90% fallback targets), **Provider keys** (`/models/credentials`, Secret Manager + encrypted LiteLLM vault), and the readiness banner at the top.
+  3. Click **`+ Add model`** and walk through the 5 wizard stages (you do not need to publish a duplicate model):
      - **Step 1: Source & Boundary** — In-Perimeter Vertex AI Model Garden vs. External Provider API.
      - **Step 2: Endpoint & Credential Configuration** — Keyless GCP ADC or vaulted credential binding.
      - **Step 3: Pricing & Guardrails** — Input, output, cached, and thinking rates per 1M tokens plus 90% downgrade target.
      - **Step 4: Pre-Flight Verification Gate** — Live test probe that issues a signed token required before Pilot or Active publish.
      - **Step 5: Rollout, Compliance & Publish** — Save Draft, Pilot to selected teams, or Active GA rollout.
-  4. Close the wizard and click **`Test`** beside `Gemini 4 Hydrogen` to run a live probe.
+  4. Close the wizard and open **`...` → Test** beside `Gemini 4 Hydrogen` to run a live probe.
 - **Expected Visual Outcome:** New routes cannot go live without passing a credential and probe check, and published routes sync straight to Redis and LiteLLM without Terraform or container rebuilds. Clicking **`Test`** displays a green latency badge.
 - **What to Say (Seller Talking Script & Business ROI):**
   > *"When a new Gemini release or partner model ships in Model Garden, platform teams shouldn't wait two weeks for an infra deployment—or risk pushing an untested route to 1,000 engineers. Here admins pick a keyless Vertex AI model or a vaulted external provider, enter pricing and fallback rules, pass a live Step 4 verification probe, and pilot the route with one team before rolling out to everyone—all without redeploying."*
@@ -521,11 +522,11 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 #### Scene 8: Multi-IdP Federation Wizard, Live Test-Before-Apply & System Health SLOs (~2 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Click **Access → Identity & SSO**. Show **`Group Mappings & Sync`** (maps IdP security groups to Teams and RBAC roles using lowest-integer priority) and **`Partner Portals`** (National Digital ID / ThaID single-sign-on citizen handoffs).
-  2. Open the **Multi-IdP Setup Wizard** (`1. Provider` -> `2. Connection` -> `3. Live Test` -> `4. Groups & Policy` -> `5. Review & Apply`). Highlight **Step 3: Live Test-Before-Apply**, which verifies OIDC discovery/JWKS or Cloud Identity Groups API access before saving so admins cannot lock themselves out.
-  3. Open **Gateway → System Health** to show live dependency status (PostgreSQL, Memorystore Redis, LiteLLM Gateway, BigQuery, Model Armor) and 24-hour latency metrics (`p50 / p95`, TTFT, Redis budget avg, Model Armor avg).
-  4. Click **Dashboard → Tools & Agent** to show OTLP agent tool telemetry (`read_file`, `run_command`, MCP tool calls, and per-session cost).
-  5. *(Optional 20-second wrap-up)* Open **Gateway → Guardrails & Settings** to show its four tabs (`Guardrails & Models`, `Workstation Access` with the Phase 1 static-key kill-switch, `Distribution & MDM`, `Telemetry & Alerts`) plus sanitized **Tenant Config Export / Import** (`dryRun=true` preview) for dev -> staging -> prod promotion.
+  1. Click **Identity and access** (`/access`). Show **Sign-in** (multi-IdP sources, group-to-role mappings, SCIM provisioning, and **Partner federation** for ThaID citizen handoffs) plus the tabs for **Roles**, **Devices**, **Keys**, **Workloads**, **API tokens**, and **Access reviews**.
+  2. Click **Connect sign-in source** to open the 5-step setup wizard (`Provider` -> `Connection` -> `Live Test` -> `Groups & Policy` -> `Review & Apply`). Highlight **Live Test-Before-Apply**, which verifies OIDC discovery/JWKS or Cloud Identity Groups API access before saving so admins cannot lock themselves out.
+  3. Open **System health** (`/health`) to show live dependency status (PostgreSQL, Memorystore Redis, LiteLLM Gateway, BigQuery, Model Armor, Scheduled checks, Alert delivery) and 24-hour latency metrics.
+  4. Click **Adoption and value → Tool calls** (`/adoption/tools`) to show OTLP agent tool telemetry (`read_file`, `run_command`, MCP tool calls, and per-session cost).
+  5. *(Optional 20-second wrap-up)* Open **Guardrails** (`/guardrails`) and **Settings** (`/settings` — General, Notifications, Workstations, Installers, Usage data) plus sanitized config Export/Import (`dryRun=true` preview) for dev -> staging -> prod promotion.
 - **Expected Visual Outcome:** Green dependency checks, sub-10ms Redis SLO metrics, OTLP tool telemetry charts, and clean settings with zero secrets in exported config JSON.
 - **What to Say (Seller Talking Script & Business ROI):**
   > *"Most AI pilots stall on Day-2 operations. Here your identity team connects Google Workspace, Entra ID, Okta, or a National Digital ID in a guided wizard that tests the connection before saving—and removes departed employees automatically every 15 minutes. SREs get live health and latency SLOs in `System Health`, engineering leaders see which IDE tools drive token spend in `Tools & Agent`, and platform teams promote settings from pilot to prod with one secret-free JSON export."*
@@ -538,11 +539,11 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 | # | Customer Question | Grounded Answer |
 | :--- | :--- | :--- |
 | 1 | **"Do we have to patch or fork Antigravity IDE or CLI binaries?"** | No. Antigravity App, `agy` CLI, VS Code, and Visual Studio read standard config (`~/.gemini/config/config.json` or MDM `admin_settings.json`). `agy-connect` sets the base URL to `http://127.0.0.1:8787` automatically and backs up the original config for 1-click revert. |
-| 2 | **"How much latency do Redis and Model Armor add?"** | The 5-scope Redis Lua check runs in `<5ms` inside the VPC. Model Armor inline prompt scanning adds roughly `25–40ms` once per turn (visible in **Gateway → System Health**), which is tiny compared to multi-second generation. |
-| 3 | **"What if Redis goes down—could spend run unchecked?"** | No. By default, budget enforcement blocks requests when Redis is unreachable (`BUDGET_FAIL_OPEN=false`, configurable in **Gateway → Guardrails & Settings**). In `ha_prod`, Memorystore Redis runs as a 4 GiB Regional `STANDARD_HA` instance with automatic failover. |
+| 2 | **"How much latency do Redis and Model Armor add?"** | The 5-scope Redis Lua check runs in `<5ms` inside the VPC. Model Armor inline prompt scanning adds roughly `25–40ms` once per turn (visible in **System health**), which is tiny compared to multi-second generation. |
+| 3 | **"What if Redis goes down—could spend run unchecked?"** | No. By default, budget enforcement blocks requests when Redis is unreachable (`BUDGET_FAIL_OPEN=false`, configurable in **Guardrails**). In `ha_prod`, Memorystore Redis runs as a 4 GiB Regional `STANDARD_HA` instance with automatic failover. |
 | 4 | **"Our developers use Entra ID or Okta—do they need Google accounts or GCP IAM?"** | No. Only the gateway service account (`agy-gateway-sa`) holds `roles/aiplatform.user`. Developers sign in through Entra ID, Okta, Ping, or ThaID via OIDC Auth Code + PKCE—no per-user GCP IAM or WIF pools needed. |
 | 5 | **"InfoSec bans static keys on laptops and bans `curl \| bash` installs."** | Both are off by design. `agy-connect` keeps a P-256 key in the OS Keychain and uses 15-minute RAM-only DPoP tokens (or corporate mTLS certs). Pipe-to-shell routes return `HTTP 403 PIPE_TO_SHELL_DISABLED` by default, and admins flip `allowPhase1StaticKeys` off before GA. |
-| 6 | **"Some teams already use direct GCP PAYG / WIF—will this double-count spend?"** | No. Link your Vertex AI Request-Response or Data Access Audit BigQuery table in **Gateway → Guardrails & Settings → Telemetry & Alerts**. The dashboard excludes `agy-gateway-sa` automatically so Gateway and Direct Pay-As-You-Go combine without double-counting. |
+| 6 | **"Some teams already use direct GCP PAYG / WIF—will this double-count spend?"** | No. Link your Vertex AI Request-Response or Data Access Audit BigQuery table in **Settings → Usage data**. The dashboard excludes `agy-gateway-sa` automatically so Gateway and Direct Pay-As-You-Go combine without double-counting. |
 | 7 | **"Can this run strictly inside a private VPC with no public URLs?"** | Yes. Set `MODE=internal_vpc` in `environments/<env>/deploy.env`. Terraform locks both Cloud Run services to `INGRESS_TRAFFIC_INTERNAL_ONLY` behind a Regional Internal HTTPS ALB (`*.corp.internal`) reachable only over Cloud VPN or Interconnect. |
 | 8 | **"What does the gateway infrastructure cost per month?"** | Roughly `~$450–$650/month` for a `pilot` zonal stack or `~$1,200–$1,800/month` for `ha_prod` regional HA, excluding Vertex AI tokens. Prompt caching and 90% auto-downgrades often cover that cost in the first week. See the monthly cost breakdown in [Customer Handoff](docs/customer-handoff.md). |
 
@@ -550,12 +551,12 @@ Continue from Scene 4 for platform architects, SREs, and security engineers who 
 
 ### Live-Demo Troubleshooting & Recovery
 
-- **Cloud Run cold starts (live GCP):** Even with `min_instance_count = 1` on `pilot`, the first Vertex AI or BigQuery call after idle time can take 2–3 seconds. Click `Test` on `Gemini 4 Hydrogen` in **Gateway → Models & Vault** five minutes before your call.
-- **BigQuery streaming lag (live GCP):** New FinOps and SOC rows usually land in 2–5 seconds. If a Scene 6 event does not show up immediately in **Access → Audit & Traces**, wait 3 seconds and click **Refresh** in the table header.
+- **Cloud Run cold starts (live GCP):** Even with `min_instance_count = 1` on `pilot`, the first Vertex AI or BigQuery call after idle time can take 2–3 seconds. Test `Gemini 4 Hydrogen` in **Models** five minutes before your call.
+- **BigQuery streaming lag (live GCP):** New FinOps and SOC rows usually land in 2–5 seconds. If a Scene 6 event does not show up immediately in **Audit log → Security findings**, wait 3 seconds and click **Refresh** in the table header.
 - **Port `8787` already in use (`agy-connect`):** If `agy-connect serve` prints `address already in use`, either `agy-connect.vsix` or an existing daemon already owns `127.0.0.1:8787`—they share the proxy automatically. Run `agy-connect doctor` to confirm health, or check listeners with `lsof -i :8787`.
 - **Alex Rivera already downgraded or blocked mid-call:**
   - *Local demo:* Stop `make demo-local` (`Ctrl+C`) and run `make clean && make demo-local` (~10 seconds once packages are installed).
-  - *Live GCP demo:* Approve a quick top-up, raise the user's cap in **Budgets → People Directory**, or run `agy-bootstrap-reset-job-pilot` (Section 1.6) between meetings.
+  - *Live GCP demo:* Approve a quick top-up in **Inbox**, raise the user's cap in **People**, or run `agy-bootstrap-reset-job-pilot` (Section 1.6) between meetings.
 - **Wi-Fi or VPN fallback:** If corporate Wi-Fi or customer VPN blocks your live GCP URL, keep `make demo-local` open in a background tab (`http://localhost:5173`). Every scene in Track A and Track B runs offline against the `Acme Global Financial` dataset.
 
 ---

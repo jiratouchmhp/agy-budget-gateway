@@ -16,7 +16,7 @@ Spend caps, model allowlists, and burst rate limits work together on every reque
 
 ### Updating policies and hierarchy
 
-Open **Budgets → Org & BU Structure** for org, BU, and team caps, or **Budgets → People Directory** for individual users. The console reconciles live spend across PostgreSQL, BigQuery `ag_finops`, and Redis (including inflight reservations).
+Open **Budgets** (`/budgets`) for collapsible org, BU, and team caps, or **People** (`/people`) for individual users. The console reconciles live spend across PostgreSQL, BigQuery `ag_finops`, and Redis (including inflight reservations).
 
 - Use 1-click presets (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`) or **Bulk Apply Cap** for BU- or team-wide edits.
 - Set any cap to `$0` to freeze a scope immediately. Enable **Uncapped** to inherit parent caps without a local ceiling.
@@ -32,9 +32,9 @@ curl -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/<USER_UUID>" \
 
 ### FinOps analytics and 3-source PAYG telemetry
 
-Open **Dashboard** (`GET /api/v1/analytics/usage`) to review Vertex AI Pay-As-You-Go spend, adoption, savings, and Org → BU → Team → User drill-downs across `7d`, `14d`, `30d`, `mtd`, `last_month`, or any billing month (`YYYY-MM`).
+Open **Home** (`/home`) for the month-end budget summary and **Costs** (`/costs`, `GET /api/v1/analytics/usage`) for Vertex AI Pay-As-You-Go spend, token mix, and Org → BU → Team → User drill-downs across `7d`, `14d`, `30d`, `mtd`, `last_month`, or any billing month (`YYYY-MM`).
 
-- **Savings realised:** Adds up what prompt caching and automatic downgrades saved on calls that were charged. A comparison with buying seats appears only after an admin has entered your own seat price in **Gateway → Guardrails & Settings → Telemetry & Alerts**. It counts active people only. Leave the price blank to hide it.
+- **Savings realised:** Open **Savings** (`/savings`) to see what prompt caching and automatic downgrades saved on calls that were charged. A comparison with buying seats appears on **Adoption and value** (`/adoption`) only after an admin enters and confirms your own seat price in **Settings → General**. It counts active people only. Leave the price blank to hide it.
 - **Token anatomy & forecasting:** Breaks each call into Uncached Input, Cached Input (90–95% discount), Output, and Thinking tokens with exact USD cost. Includes additive `tok/s` and `TPM` velocity, a 90-day heatmap, `Bars` / `K-Line (OHLC)` views, one month-end forecast with a likely range, `2x` 7-day spike flags, and formula-safe CSV exports.
 - **Role isolation:** Applies equally across all three sources (`developer` sees self; `team_manager` sees own team; `finops_viewer`, `bu_admin`, and `org_admin` see the whole org).
 
@@ -44,13 +44,13 @@ Click **Unified PAYG** in the top filter bar to check source health, inspect `Lo
 | :--- | :--- | :--- |
 | **Custom Gateway Logs** (`custom_logs`) | Per-request records from `gateway/callbacks.py` (`ag_finops.inference_usage_events` or Cloud SQL `finops_events`). Captures 4-way tokens, budget actions, latency, and client surface (`hub`, `cli`, `vscode`, `visual_studio`, `acp`). | Enabled automatically. Primary gateway ledger. |
 | **LiteLLM Native** (`litellm`) | Daily and per-model rollups from LiteLLM OSS (`/user/daily/activity/aggregated` and `/team/list`). | Enabled automatically. Used for live drift cross-checks against `custom_logs`. |
-| **Direct Vertex AI PAYG** (`antigravity_direct`) | Developers calling `aiplatform.googleapis.com` directly (`direct_paygo` via Cloud Identity or Workforce Identity Federation). Reads Source 3A (`BQ_AGY_VERTEX_DIRECT_TABLE`, `full_response.usageMetadata`) or Source 3B (`BQ_AGY_VERTEX_AUDIT_TABLE`, Cloud Logging sink for `protoPayload.serviceName="aiplatform.googleapis.com"`). | Set the table FQN and copy the `gcloud logging sinks create` command under **Gateway → Guardrails & Settings → Telemetry & Alerts**. Verify via **Test** (`POST /api/v1/ops/test-telemetry-source`). Excludes `agy-gateway-sa` and `auth_method=gateway`. |
+| **Direct Vertex AI PAYG** (`antigravity_direct`) | Developers calling `aiplatform.googleapis.com` directly (`direct_paygo` via Cloud Identity or Workforce Identity Federation). Reads Source 3A (`BQ_AGY_VERTEX_DIRECT_TABLE`, `full_response.usageMetadata`) or Source 3B (`BQ_AGY_VERTEX_AUDIT_TABLE`, Cloud Logging sink for `protoPayload.serviceName="aiplatform.googleapis.com"`). | Set the table FQN and copy the `gcloud logging sinks create` command under **Settings → Usage data**. Verify via **Test** (`POST /api/v1/ops/test-telemetry-source`). Excludes `agy-gateway-sa` and `auth_method=gateway`. |
 
 > **Anti-double-counting rule:** Because `custom_logs` and `litellm` observe the same gateway traffic, **All Unified (`source=all`)** sums `Gateway (Custom Logs, falling back to LiteLLM if Custom Logs is empty) + Direct Vertex AI PAYG` — never `Custom Logs + LiteLLM`.
 
 ### Top-up approvals and emergency overrides
 
-At 100% spend, the Gateway returns HTTP `429` with a direct link to `<CONTROL_PLANE_URL>/?mode=portal&action=topup`. Review requests in **Budgets → Approvals** (`GET /api/v1/topups?status=pending`). `team_manager` can approve their own team, and `bu_admin` can approve their own BU.
+At 100% spend, the Gateway returns HTTP `429` with a direct link to `<CONTROL_PLANE_URL>/?mode=portal&action=topup` (which opens **My usage** with the request drawer ready). Review requests in **Inbox** (`/inbox`, `GET /api/v1/topups?status=pending`) or inspect history in **Audit log → Budget requests** (`/audit/requests`). `team_manager` can approve their own team, and `bu_admin` can approve their own BU.
 
 Approvals execute inside a conditional PostgreSQL transaction (`status = 'pending'`) to prevent double crediting. Each grant tracks its own expiry (`active_topup_grants_json`, `1` to `31` days) and syncs immediately to both monthly (`agy:policy:<scope>:<id>`) and daily (`agy:policy:user_daily:<user_id>`) Redis keys, clearing HTTP `429` on the next call.
 
@@ -68,15 +68,16 @@ curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/emergency" \
 
 ### Alert settings and FinOps operating cadence
 
-Configure Slack/Teams webhooks (verify via `POST /api/v1/ops/test-webhook`), alert email recipients (see [Set up alert emails](#set-up-alert-emails)), default new-user caps, `seatBenchmarkUsdPerUser`, efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), reset timezone, and distribution settings in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts via `POST /api/v1/logs/alerts/:alertId/ack` or `.../ack-all`. **My Workspace** (`/?mode=portal`) supports English (`en`) and Thai (`th-TH`).
+Configure Slack/Teams webhooks (verify via `POST /api/v1/ops/test-webhook`) and alert email recipients in **Settings → Notifications**, default caps and seat comparison in **Settings → General**, BigQuery tables in **Settings → Usage data**, and distribution channels in **Settings → Installers** (`PUT /api/v1/ops/settings`). Acknowledge alerts in **Inbox** or **Audit log → Alerts** (`POST /api/v1/logs/alerts/:alertId/ack` or `.../ack-all`). **My usage** (`/me`) supports English (`EN`) and Thai (`ไทย`).
 
 | Cadence | Console View & Endpoint | Operational Action |
 | :--- | :--- | :--- |
-| **Monday briefing** | **Dashboard → Chargeback & FOCUS** (`POST /api/v1/analytics/digest/send`) | Send the Executive FinOps Digest on demand, or set `enable_weekly_finops_digest = true` in Terraform for automated Monday `08:00 UTC` delivery. |
-| **Mid-month triage** | **Dashboard → Overview** & **Efficiency & Waste** (`GET /api/v1/analytics/efficiency`) | Inspect Burn-Up and Anatomy views for spikes, review Pareto concentration and runaway bursts, and jump straight to **Trace** or **Cap**. |
-| **Policy modeling** | **Dashboard → What-If Simulator** | Adjust the 4 sliders against live history to estimate savings and see how many users would hit 90% downgrade or 100% hard stop. |
-| **Month-end close** | **Dashboard → Chargeback & FOCUS** (`GET /api/v1/analytics/chargeback`, `.../focus/export.csv`) | Rebalance under-utilized (`<25%`) pools toward constrained (`>=90%`) teams and export FOCUS 1.2 CSV (`ListCost` vs. `EffectiveCost`). |
-| **Self-service coaching** | **My Workspace** (`/?mode=portal`) | Engineers view their 14-day spend sparkline, month-end forecast, allowed models, and cache/thinking tips before hitting caps. |
+| **Daily check** | **Home** & **Inbox** (`/home`, `/inbox`) | Check month-end pace in one glance and approve waiting requests, acknowledge cap alerts, or resolve unusual spend and security findings. |
+| **Monday briefing** | **Chargeback** (`POST /api/v1/analytics/digest/send`) | Send the Executive FinOps Digest on demand, or set `enable_weekly_finops_digest = true` in Terraform for automated Monday `08:00 UTC` delivery. |
+| **Mid-month triage** | **Costs** & **Savings** (`GET /api/v1/analytics/efficiency`) | Inspect daily spend and token mix for spikes, review cache/long-context opportunities and runaway bursts, and jump straight to **Requests** or **Budgets**. |
+| **Policy modeling** | **Savings → Try a change** (`/savings/plan`) | Adjust the levers against live history to estimate monthly savings and preview how many people would hit 90% downgrade or 100% hard stop. |
+| **Month-end close** | **Chargeback** (`/chargeback`, `GET /api/v1/analytics/chargeback`, `.../focus/export.csv`) | Rebalance under-utilized (`<25%`) pools toward constrained (`>=90%`) teams, lock closed months, and export FOCUS 1.2 CSV (`ListCost` vs. `EffectiveCost`). |
+| **Self-service coaching** | **My usage** (`/me`) | Engineers view their 14-day spend chart, month-end forecast, allowed models, and cache savings before hitting caps. |
 
 ### How alerts travel
 
@@ -93,7 +94,7 @@ There are two kinds of alerts, and they start in different places.
 
 Each alert is sent once. If the Control Plane is down, Pub/Sub tries again for about 15 minutes. After five failed attempts it moves the alert to `agy-budget-alerts-dlq-sub-<env>` and keeps it there for 7 days. An alert that waited longer than a day is saved in the console, but no longer sent.
 
-To check that alerts arrive, open **Gateway → System Health** and look at **Alert delivery**. It says whether email is set up and when the last alert came in. It warns when alert emails fail, for example because the mail password expired, and when an alert from the Gateway never arrived. In the second case:
+To check that alerts arrive, open **System health** (`/health`) and look at **Alert delivery**. It says whether email is set up and when the last alert came in. It warns when alert emails fail, for example because the mail password expired, and when an alert from the Gateway never arrived. In the second case:
 
 ```bash
 # 1. Read the alerts that could not be delivered:
@@ -107,7 +108,7 @@ gcloud logging read 'resource.labels.service_name="agy-control-plane-<ENV>" AND 
 gcloud pubsub topics publish "agy-budget-alerts-<ENV>" --project="my-gcp-project" --message='<DATA>'
 ```
 
-Acknowledging the alert in **Access → Audit & Traces** also clears the warning.
+Acknowledging the alert in **Inbox** or **Audit log → Alerts** also clears the warning.
 
 ### Set up alert emails
 
@@ -132,7 +133,7 @@ Until a mail server or an email service is set up, nobody receives an alert by e
    Leave out the last two lines for a relay that trusts your network address instead of a password.
 
 3. **Deploy:** `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env --skip-build`.
-4. **Save the recipients** in **Gateway → Guardrails & Settings → Telemetry & Alerts → Alert email recipients**.
+4. **Save the recipients** in **Settings → Notifications → Alert email recipients**.
 5. **Press "Send test email".** It sends a real message through the same path as every alert, and shows what the mail server answered.
 
 | The test says | What to do |
@@ -151,11 +152,11 @@ If your company sends email through a web service instead, set `ALERT_EMAIL_WEBH
 
 Three checks run at five past every hour, without anyone pressing a button:
 
-- **Unusual spend.** Compares each person, team, business unit, and organization with their own normal weekday or weekend, and sends one message about a sudden rise. The message names who started it, and lists the team, unit, and organization totals that went up with it. Everything found in the same hour goes into the same message. A rise that lasts for hours or days is reported once. You hear about it again if spend goes back to normal and then rises again, or if it goes on after someone marked it as resolved in **Dashboard → Efficiency & Waste**. The first run also lists unusual days of the past five weeks there, but sends no messages about them.
+- **Unusual spend.** Compares each person, team, business unit, and organization with their own normal weekday or weekend, and sends one message about a sudden rise. The message names who started it, and lists the team, unit, and organization totals that went up with it. Everything found in the same hour goes into the same message. A rise that lasts for hours or days is reported once. You hear about it again if spend goes back to normal and then rises again, or if it goes on after someone marked it as resolved in **Inbox** or **Audit log → Alerts**. The first run also lists unusual days of the past five weeks there, but sends no messages about them.
 - **Old prompt records.** Removes records that are older than your retention setting.
 - **Finished top-ups.** Closes top-ups whose end date has passed.
 
-Open **Gateway → System Health** and look at **Scheduled checks**. It shows when they last ran and what they found. It warns when they have never run, when the last run is more than 3 hours old, and when one of them failed.
+Open **System health** (`/health`) and look at **Scheduled checks**. It shows when they last ran and what they found. It warns when they have never run, when the last run is more than 3 hours old, and when one of them failed.
 
 ```bash
 # Run them now:
@@ -173,7 +174,7 @@ An installation without Cloud Scheduler runs the same checks inside the Control 
 
 ## 2. Model Catalog, Live Onboarding, and Credential Rotation
 
-Four first-party Gemini 4 models ship enabled in `gateway/config.yaml` for reliable cold starts. Seven Vertex AI Model Garden partner models ship pre-priced and disabled until onboarded via **Gateway → Models & Vault** (`store_model_in_db: true`, zero Cloud Run redeploy). Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` read this catalog.
+Four first-party Gemini 4 models ship enabled in `gateway/config.yaml` for reliable cold starts. Seven Vertex AI Model Garden partner models ship pre-priced and disabled until onboarded via **Models** (`/models`, `store_model_in_db: true`, zero Cloud Run redeploy). Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` read this catalog.
 
 ### Canonical model catalog (December 2026 USD per 1M tokens)
 
@@ -208,7 +209,7 @@ Model lifecycle rules:
 
 ### External Provider Credential Vaulting and Zero-Downtime Rotation
 
-Raw external API keys never enter Control Plane PostgreSQL, `GET` responses, admin audit logs, or `/api/v1/ops/export-config`. Manage credentials under **Gateway → Models & Vault → Provider Credentials** (`/api/v1/model-credentials`, `org_admin` only).
+Raw external API keys never enter Control Plane PostgreSQL, `GET` responses, admin audit logs, or `/api/v1/ops/export-config`. Manage credentials under **Models → Provider keys** (`/models/credentials`, `/api/v1/model-credentials`, `org_admin` only).
 
 | Storage Mode | Runtime Resolution | Governance Posture |
 | :--- | :--- | :--- |
@@ -235,7 +236,7 @@ Both modes run a live test-before-rotate check so bad keys never break live rout
 
 Catalog edits (`POST`/`PATCH`/`DELETE /api/v1/models`) write straight to `agy:model:<model_id>`. Gateway workers refresh model hashes and `agy:ops:settings` every 15 seconds with no redeploy.
 
-Test any enabled model without installing `agy` via **Test Live** / **Gateway → Test Console** or API. On Cloud Run, this mints a 5-minute key, routes through the live Gateway (`executionMode: "live_gateway"`), revokes the key immediately, and returns `servedModel`, `responseText`, `budgetAction`, `modelArmorVerdict`, `usage`, and `latencyMs`:
+Test any enabled model without installing `agy` via **Models → Test a model** (`/models/test`) or API. On Cloud Run, this mints a 5-minute key, routes through the live Gateway (`executionMode: "live_gateway"`), revokes the key immediately, and returns `servedModel`, `responseText`, `budgetAction`, `modelArmorVerdict`, `usage`, and `latencyMs`:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
@@ -283,7 +284,7 @@ gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name=
 
 ### Multi-IdP user lifecycle
 
-Connect multiple identity providers in **Access → Identity & SSO** (`/api/v1/identity/sources`). Every user maps to one canonical `user_id` and budget cap across external subjects in `user_identities`. Configure policies via `PUT /api/v1/identity/policies`:
+Connect multiple identity providers in **Identity and access → Sign-in** (`/access`, `/api/v1/identity/sources`). Every user maps to one canonical `user_id` and budget cap across external subjects in `user_identities`. Configure policies via `PUT /api/v1/identity/policies`:
 
 | Policy Setting | Options & Behavior |
 | :--- | :--- |
@@ -296,7 +297,7 @@ Connect multiple identity providers in **Access → Identity & SSO** (`/api/v1/i
 With SCIM, Entra ID or Okta tells the platform about new and removed people itself, so nobody has to wait for the 15-minute sync. When Google IAP protects the Control Plane, an identity provider cannot reach it. The Gateway can pass its calls on, but only after you turn that on:
 
 1. Add `ENABLE_SCIM_RELAY="true"` to `environments/<env>/deploy.env` and run `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env --skip-build`.
-2. Open **Access → Identity & SSO**, edit the identity source, and switch on **Let this provider add and remove people through SCIM**.
+2. Open **Identity and access → Sign-in**, edit the identity source, and switch on **Let this provider add and remove people through SCIM**.
 3. Press **Generate SCIM Token** and copy the token. It is shown once. Copy the SCIM address shown next to it as well. It looks like `<GATEWAY_URL>/scim/v2`.
 4. Enter both at your identity provider. In Entra ID they are **Tenant URL** and **Secret token** under **Provisioning**. In Okta they are the SCIM base URL and the bearer token.
 5. Turn off group push there. The platform takes people through SCIM, not groups. New people join the default team of the identity source.
@@ -318,7 +319,7 @@ Without Google IAP (`oidc_sso` or `local_pilot`), skip step 1: the console shows
 
 ### Closing Phase 1 keys, instant offboarding, and `<1s` device revocation
 
-Once `agy-connect` or corporate mTLS certificates are live, disable Phase 1 static virtual keys in **Gateway → Guardrails & Settings → Workstation Access** (or via API). This sets `allow_phase1_static_keys = false` (`HTTP 403 PHASE1_STATIC_KEYS_DISABLED`), blocks live `phase1_portal` traffic, and deletes `phase1_portal` keys in LiteLLM while keeping `citizen_dpop`, `mtls_cert`, `phase2_broker`, and admin probes intact.
+Once `agy-connect` or corporate mTLS certificates are live, disable Phase 1 static virtual keys in **Settings → Workstations** (`/settings/workstations`) or via API. This sets `allow_phase1_static_keys = false` (`HTTP 403 PHASE1_STATIC_KEYS_DISABLED`), blocks live `phase1_portal` traffic, and deletes `phase1_portal` keys in LiteLLM while keeping `citizen_dpop`, `mtls_cert`, `phase2_broker`, and admin probes intact.
 
 Do not wait for the 15-minute sync during terminations or lost-laptop incidents. Revoking a user marks them `offboarded` in PostgreSQL and updates Redis `agy:user_email:<email>` and `agy:user_id:<userId>`. Within 5 seconds, the Gateway rejects their mTLS cert and `agy_bt_` tokens (`HTTP 403`), LiteLLM deletes all Phase 1 (30d) and Phase 2 (4h) keys, and `agy_session` cookies fail (`HTTP 403 USER_INACTIVE`).
 
@@ -386,7 +387,7 @@ In-flight 15-minute `agy_bt_<jwt>` tokens signed by the old key receive one `HTT
 
 ### Tenant Config Export and Import (promoting across environments)
 
-An `org_admin` can export a sanitized JSON snapshot from **Gateway → Guardrails & Settings** or via API. Exports include orgs, BUs, teams, budget policies, model catalog pricing, guardrails, IdP settings, group mappings, and partner configs, with all secrets, credentials, and users stripped:
+An `org_admin` can export a sanitized JSON snapshot from **Settings → General** or via API. Exports include orgs, BUs, teams, budget policies, model catalog pricing, guardrails, IdP settings, group mappings, and partner configs, with all secrets, credentials, and users stripped:
 
 ```bash
 curl -fsS "${CONTROL_PLANE_URL}/api/v1/ops/export-config" -H "Authorization: Bearer <ORG_ADMIN_TOKEN>" -o tenant-config.json
@@ -431,7 +432,7 @@ If `/agy-broker/*` returns `502` or `503`: verify `CONTROL_PLANE_INTERNAL_URL` a
 
 ## 4. Observability, BigQuery SQL, Cloud Trace, and Tool Telemetry
 
-Export CSV ledgers directly from the UI: **Dashboard → CSV** (`GET /api/v1/analytics/usage/export.csv`), **Budgets → People Directory → CSV** (`GET /api/v1/users/export.csv`), and **Access → Audit & Traces → Export CSV** (`GET /api/v1/logs/finops/export.csv`, up to 25,000 rows).
+Export CSV ledgers directly from the UI: **Costs → Export** (`GET /api/v1/analytics/usage/export.csv`), **People → Export CSV** (`GET /api/v1/users/export.csv`), and **Costs → Requests → Export** (`GET /api/v1/logs/finops/export.csv`, up to 25,000 rows).
 
 ### BigQuery FinOps and SOC SQL queries
 
@@ -511,17 +512,17 @@ gcloud logging read \
 
 `agy-litellm-gateway-<env>` runs with `OTEL_TRACES_SAMPLER=always_on` (`gateway_otel_traces_sampler`) and propagates W3C `traceparent` and `X-Cloud-Trace-Context`. It emits `agy.model_armor.prompt`, `agy.budget.check`, and `agy.model_armor.response` spans even on `429`, `403`, `400`, and `90%` downgrade requests. Both services emit correlated JSON logs (`severity`, `logging.googleapis.com/trace`, `logging.googleapis.com/spanId`; `200` `/healthz` probes are suppressed).
 
-Click any row in **Access → Audit & Traces** to open the 3-tier Trace Waterfall (`GET /api/v1/logs/traces/:traceId`, RBAC-scoped), with direct links to `cloudTraceUrl` and `cloudLoggingUrl`:
+Click any row in **Costs → Requests** to open the 3-tier Trace Waterfall (`GET /api/v1/logs/traces/:traceId`, RBAC-scoped), with direct links to `cloudTraceUrl` and `cloudLoggingUrl`:
 
 1. **`cloud_trace`:** Live Google Cloud Trace API spans (requires `roles/cloudtrace.user` on `agy-control-plane-sa-<env>`).
 2. **`bigquery_measured`:** Persisted stage timings (`budget_check_ms`, `model_armor_ms`, `ttft_ms`, `latency_ms`) once Cloud Trace ages out.
 3. **`bigquery_estimated`:** Labeled fallback for pre-migration rows.
 
-Open **Gateway → System Health** (`GET /api/v1/ops/health-summary`) for live dependency pings and 24h SLO metrics, and **Access → Devices & Keys** (`GET /api/v1/broker/devices`, `GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) for device and key audits. Terraform (`enable_monitoring_alerts = true`) creates 9 Cloud Monitoring alerts: errors in the Gateway and the Control Plane, slow Gateway answers, Redis memory, Cloud SQL CPU and disk, budget alerts that could not be delivered, and failures of the directory sync and the hourly checks. They go to `alert_notification_email` (or `admin_user_email`).
+Open **System health** (`/health`, `GET /api/v1/ops/health-summary`) for live dependency pings and 24h SLO metrics, and **Identity and access → Devices / Keys** (`GET /api/v1/broker/devices`, `GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) for device and key audits. Terraform (`enable_monitoring_alerts = true`) creates 9 Cloud Monitoring alerts: errors in the Gateway and the Control Plane, slow Gateway answers, Redis memory, Cloud SQL CPU and disk, budget alerts that could not be delivered, and failures of the directory sync and the hourly checks. They go to `alert_notification_email` (or `admin_user_email`).
 
 ### Dual-layer tool-level telemetry
 
-Gateway mode bypasses native telemetry (`businessaicode.googleapis.com`), so tool usage writes metadata-only rows to `ag_finops.tool_usage_events`. View `ag_finops.v_tool_usage_unified` and `GET /api/v1/analytics/tools` merge both layers by `tool_call_id`. Client OTLP latency and status win while Gateway cost and schema metrics stay intact across **Dashboard → Tools & Agent**, **Audit & Traces → Tools**, and Trace Waterfall `execute_tool` spans.
+Gateway mode bypasses native telemetry (`businessaicode.googleapis.com`), so tool usage writes metadata-only rows to `ag_finops.tool_usage_events`. View `ag_finops.v_tool_usage_unified` and `GET /api/v1/analytics/tools` merge both layers by `tool_call_id`. Client OTLP latency and status win while Gateway cost and schema metrics stay intact across **Adoption and value → Tool calls**, **Costs → Tool calls**, and Trace Waterfall `execute_tool` spans.
 
 | Layer | Source & Coverage | Captured Metadata (Zero Prompts / Arguments / Stdout) |
 | :--- | :--- | :--- |
@@ -568,14 +569,14 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 | :--- | :--- | :--- |
 | Gateway `401` (`DEVICE_REVOKED` or `TOKEN_REUSE_DETECTED`) | Device revoked, evicted by `maxDevicesPerUser`, or rotated refresh token replayed | Check `GET /api/v1/broker/devices`; re-enroll with `agy-connect login --gateway-url <URL>` (investigate theft first on `TOKEN_REUSE_DETECTED`). |
 | Gateway `401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted `> ±120s` from UTC, or `jti` replayed within 180s | Run `agy-connect doctor`, sync NTP (`sntp` / `w32tm /resync` / `timedatectl`), and retry. |
-| Gateway `401` (virtual key) | Missing `Authorization: Bearer sk-...`, expired key, Phase 1 closed, or revoked user | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Workstation Access**; migrate to `agy-connect` or mTLS. |
+| Gateway `401` (virtual key) | Missing `Authorization: Bearer sk-...`, expired key, Phase 1 closed, or revoked user | Check user status in **Identity and access → Sign-in** and static key setting in **Settings → Workstations**; migrate to `agy-connect` or mTLS. |
 | `/setup/install.sh` or `install.ps1` returns `403` (`PIPE_TO_SHELL_DISABLED`) | Pipe-to-shell scripts are off by default (`allowPipeToShellInstallers: false`) | Use the IDE extension or signed OS installer (`GET /setup/manifest`), or opt in under **Distribution & MDM** for internal pilots. |
 | `agy-connect enroll-uri` fails (`rejected by pinned broker host policy`) | Deep link targets a host outside compile-time `PinnedBrokerHosts` (or phishing) | Verify the official agency domain; if migrating domains, rebuild clients with updated `pinned_broker_hosts` in `.github/workflows/release-client.yml`. |
 | Gateway or Control Plane `403` (`COHORT_EXPIRED`) | Assigned team's `expiresAt` timestamp elapsed | Check `GET /api/v1/hierarchy`; extend via `PATCH /api/v1/hierarchy/teams/:teamId` and roll Control Plane for immediate Redis refresh. |
 | Gateway `403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | `enforceAntigravityClientOnly` enabled and caller omitted Antigravity paths/headers | Route through Antigravity via `agy-connect`, or disable `enforceAntigravityClientOnly` in `PUT /api/v1/ops/settings`. |
 | Partner handoff `401` (`ASSERTION_REPLAYED` / `ASSERTION_TTL_EXCEEDED`) | Reused `jti`, or assertion JWT `exp - iat > 300s` | Mint a fresh UUID `jti` per call and keep assertion TTL `<= 300` seconds. |
 | `/agy-broker/*` returns `502` or `503` | `CONTROL_PLANE_INTERNAL_URL` missing on Gateway, or `agy-gateway-sa-<env>` lacks invoker/IAP roles | Verify Gateway env vars and Control Plane IAM/IAP bindings in `modules/cloud_run`, then test `curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"`. |
-| No alert emails | No mail server set up, no recipients saved, or alerts are not collected | Read **Alert delivery** in **Gateway → System Health**, then follow [Set up alert emails](#set-up-alert-emails) or [How alerts travel](#how-alerts-travel). |
+| No alert emails | No mail server set up, no recipients saved, or alerts are not collected | Read **Alert delivery** in **System health**, then follow [Set up alert emails](#set-up-alert-emails) or [How alerts travel](#how-alerts-travel). |
 | **Scheduled checks** warns in System Health | The hourly job is missing, paused, or failing | Follow [See whether the scheduled checks are running](#see-whether-the-scheduled-checks-are-running). |
 | Control Plane API `401` | Expired `agy_session` cookie, missing Bearer JWT under `OIDC_ENFORCE=true`, or missing IAP headers | Sign in again via SSO or `/api/v1/auth/login`; verify `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, or `TRUST_IAP_HEADERS=true`. |
 | Admin Console `302` or `403` | Missing from `iap_access_members`, unmapped IdP group under `deny` (`UNMAPPED_IDP_GROUP`), retired bootstrap password (`BOOTSTRAP_ADMIN_RETIRED`), `FORBIDDEN_ROLE`, or `USER_INACTIVE` | Add principal to `iap_access_members` and redeploy (`--skip-build`); add user to mapped group; use SSO once bootstrap is retired; verify role/status. |

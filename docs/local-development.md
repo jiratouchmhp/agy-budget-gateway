@@ -28,7 +28,7 @@ make demo-local
 | :--- | :--- | :--- |
 | Control Plane API | `http://localhost:8080` | Fastify + `tsx watch`; health check at `http://localhost:8080/healthz` |
 | Admin Console | `http://localhost:5173` | Vite + React 19; proxies `/api`, `/gateway`, and `/healthz` to `:8080` |
-| **My Workspace** (Portal) | `http://localhost:5173/?mode=portal` | Developer self-service view |
+| **My usage** (Portal) | `http://localhost:5173/me` | Developer self-service view (legacy `/?mode=portal` redirects here) |
 
 For daily coding—or when passing custom env vars—install dependencies once and start the watchers directly:
 
@@ -49,7 +49,7 @@ When `NODE_ENV=development` runs without `DATABASE_URL` or `REDIS_HOST`, the API
 - An in-memory atomic budget engine matching `gateway/redis_budget.lua`.
 - `AUTH_MODE=dev_open`, removing the login wall so you can switch roles in the UI.
 - `SEED_MODE=demo`, seeding the **Acme Global Financial** org, BUs, teams, users, spend history, alerts, and traces.
-- `ENABLE_GATEWAY_SIMULATOR=true`, letting **Gateway → Test Console** and **Dashboard → What-If Simulator** run offline without Vertex AI.
+- `ENABLE_GATEWAY_SIMULATOR=true`, letting **Models → Test a model** and **Savings → Try a change** run offline without Vertex AI.
 
 Clear build outputs and reset `.data/` SQLite state anytime:
 
@@ -113,12 +113,13 @@ Individual build and test targets:
 | :--- | :--- |
 | `setup.sh` | Day-0 prerequisite check (`--doctor`) and interactive or non-interactive environment wizard |
 | `packages/shared/src/` | Shared types (`types.ts`), Zod schemas (`schemas.ts`), pricing and micro-USD math (`pricing.ts`), FinOps engine (`finopsEngine.ts`), and tool analytics (`toolAnalyticsEngine.ts`) |
-| `apps/api/src/routes/` | Fastify HTTP routes: `analytics.ts`, `auth.ts`, `broker.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `identity.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `setup.ts`, `tools.ts`, `topups.ts` |
-| `apps/api/src/services/` | Core services: `bigqueryTelemetry.ts`, `brokerCrypto.ts`, `budgetEngine.ts`, `cloudTraceClient.ts`, `idpAdapter.ts`, `idpDirectorySync.ts`, `idpLiveTest.ts`, `litellmClient.ts`, `modelArmorSim.ts`, `modelOnboardingService.ts`, `multiIdpUserResolver.ts`, `personalUsageService.ts`, `rateLimiter.ts`, `sessionAuth.ts`, `telemetryAggregator.ts` |
+| `apps/api/src/routes/` | Fastify HTTP routes: `alerts.ts`, `analytics.ts`, `auth.ts`, `broker.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `home.ts`, `identity.ts`, `inbox.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `setup.ts`, `tools.ts`, `topups.ts` |
+| `apps/api/src/services/` | Core services: `alertDispatcher.ts`, `bigqueryTelemetry.ts`, `brokerCrypto.ts`, `budgetEngine.ts`, `cloudTraceClient.ts`, `idpAdapter.ts`, `idpDirectorySync.ts`, `idpLiveTest.ts`, `inbox.ts`, `litellmClient.ts`, `modelArmorSim.ts`, `modelOnboardingService.ts`, `multiIdpUserResolver.ts`, `personalUsageService.ts`, `rateLimiter.ts`, `sessionAuth.ts`, `telemetryAggregator.ts` |
 | `apps/api/src/db/` | SQLite (`repository.ts`) and PostgreSQL (`pgRepository.ts`) stores, `bootstrap.ts` (`SEED_MODE=bootstrap`), and `seed.ts` (`SEED_MODE=demo`) |
 | `apps/api/src/idpSyncJob.ts` | Cloud Run v2 Job entrypoint for scheduled 15-minute IdP directory sync |
+| `apps/api/src/maintenanceJob.ts` | Cloud Run v2 Job entrypoint for hourly unusual-spend checks, prompt retention, and expired top-up cleanup |
 | `apps/api/src/bootstrapResetJob.ts` | Cloud Run v2 Job entrypoint for scoped staging DB and Redis reset |
-| `apps/web/src/pages/` | React 19 workspaces (`DashboardPage`, `BudgetsWorkspace`, `GatewayWorkspace`, `AccessWorkspace`, `DeveloperPortalPage`) and supporting pages (`OnboardingWizardPage`, `AuthGatePage`, `ModelsPage`, `SimulatorPage`, `SystemHealthPage`, `OpsSettingsPage`, `IdentityPage`, `ActiveKeysPage`, `AuditLogsPage`, `TopUpsPage`) |
+| `apps/web/src/pages/` | React 19 pages for the 14-link navigation (`HomePage`, `InboxPage`, `CostsPage`, `SavingsPage`, `AdoptionPage`, `ChargebackPage`, `BudgetsPage`, `PeoplePage`, `ModelsPage`, `GuardrailsPage`, `AccessPage`, `AuditPage`, `SystemHealthPage`, `SettingsPage`), plus `DeveloperPortalPage` (`/me`), `OnboardingWizardPage`, and `AuthGatePage` |
 | `gateway/` | LiteLLM `config.yaml`, `callbacks.py` (compat, Model Armor, hierarchical budget), `custom_auth.py` (DPoP and broker auth), `otel_ingest.py`, `redis_budget.lua`, `entrypoint.sh`, and Python tests (`tests/`) |
 | `client/` | Go broker CLI (`agy-connect/`), VS Code and Antigravity extension (`agy-connect-vscode/`), MDM profiles for Jamf, Intune, and Linux (`mdm/`), Phase 1 setup scripts (`setup/`), and legacy Phase 2 Python loopback helper (`loopback_helper/`) |
 | `packaging/` | Native installer specs and build scripts: macOS `.pkg` (`macos/`), Windows `.msi` (`windows/`), Linux `.deb`/`.rpm` (`linux/`), Homebrew formula (`homebrew/`), and WinGet manifest (`winget/`) |

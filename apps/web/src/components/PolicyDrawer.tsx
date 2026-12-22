@@ -7,26 +7,18 @@ import type {
   ScopeType,
 } from '@agy/shared';
 import { DEFAULT_DOWNGRADE_MAP } from '@agy/shared';
-import {
-  ArrowRight,
-  ChevronDown,
-  ChevronRight,
-  DollarSign,
-  Flame,
-  Gauge,
-  Layers,
-  Save,
-  ShieldCheck,
-  Wrench,
-  X,
-} from 'lucide-react';
+import { ArrowRight, X } from 'lucide-react';
 import { upsertBudgetPolicy } from '../api/client';
-import { formatCurrency, formatScopeLabel, formatSpendPrecise } from '../utils/format';
+import {
+  formatDisplayCurrency,
+  formatProviderLabel,
+  formatScopeLabel,
+  formatSpendPrecise,
+} from '../utils/format';
 import { BudgetBar } from './BudgetBar';
-import { PropertyGridRow } from './preline/PrelinePrimitives';
 import { SlideOverDrawer } from './SlideOverDrawer';
-import { BudgetStatusTag, StatusTag } from './StatusTag';
 import { useToast } from './ToastProvider';
+import { FactList } from './ui/Page';
 
 export interface PolicyTarget {
   scopeType: ScopeType;
@@ -57,6 +49,13 @@ function parseGovernanceList(raw: string): string[] {
         .filter(Boolean),
     ),
   );
+}
+
+function fallbackModelDisplayName(modelId: string): string {
+  return modelId
+    .replace(/^vertex_ai\//i, '')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b([a-z])/g, (m) => m.toUpperCase());
 }
 
 interface ChipListInputProps {
@@ -105,18 +104,20 @@ function ChipListInput({
                 key={chip}
                 className={
                   tone === 'blocked'
-                    ? 'inline-flex items-center gap-1 rounded-full border border-status-blocked-border bg-status-blocked-bg/70 px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-status-blocked'
-                    : 'inline-flex items-center gap-1 rounded-full border border-line bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-ink'
+                    ? 'inline-flex items-center gap-1 rounded-full border border-status-blocked-border bg-status-blocked-bg px-2.5 py-0.5 text-caption font-medium text-status-blocked'
+                    : 'inline-flex items-center gap-1 rounded-full border border-line bg-well px-2.5 py-0.5 text-caption font-medium text-ink'
                 }
               >
-                <span className="max-w-[200px] truncate">{chip}</span>
+                <span className="max-w-[200px] truncate" title={chip}>
+                  {chip}
+                </span>
                 <button
                   type="button"
                   aria-label={`Remove ${chip}`}
                   onClick={() => onItemsChange(items.filter((x) => x !== chip))}
                   className="rounded-full p-0.5 transition-colors hover:bg-black/10 dark:hover:bg-white/10"
                 >
-                  <X className="size-2.5" strokeWidth={2.2} />
+                  <X className="size-3" strokeWidth={2} aria-hidden="true" />
                 </button>
               </span>
             ))}
@@ -152,7 +153,7 @@ function ChipListInput({
           onBlur={() => {
             if (draft.trim()) commitDraft(draft);
           }}
-          className="w-full bg-transparent px-1 py-0.5 font-mono-tabular text-xs text-ink placeholder:text-muted focus:outline-none"
+          className="w-full bg-transparent px-1 py-0.5 text-small text-ink placeholder:text-muted focus:outline-none"
         />
       </div>
       <p className="ledger-hint">{hint}</p>
@@ -189,10 +190,8 @@ export function PolicyDrawer({
   const [maxToolSchemaEstTokens, setMaxToolSchemaEstTokens] = useState('');
   const [maxInputTokensPerRequest, setMaxInputTokensPerRequest] = useState('');
   const [maxCostUsdPerRequest, setMaxCostUsdPerRequest] = useState('');
-  const [showMcpGuardrails, setShowMcpGuardrails] = useState(false);
   const [downgradeMap, setDowngradeMap] = useState<Record<string, string>>({});
   const [enforcementMode, setEnforcementMode] = useState<BudgetEnforcementMode>('enforce');
-  const [showAdvancedMap, setShowAdvancedMap] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -268,22 +267,24 @@ export function PolicyDrawer({
         ? String(target.policy.maxCostUsdPerRequest)
         : '',
     );
-    setShowMcpGuardrails(
-      existingAllowedMcp.length > 0 ||
-        existingBlockedMcp.length > 0 ||
-        existingBlockedTools.length > 0 ||
-        target.policy.maxToolSchemaEstTokens != null ||
-        target.policy.maxInputTokensPerRequest != null ||
-        target.policy.maxCostUsdPerRequest != null,
-    );
     setDowngradeMap({
       ...DEFAULT_DOWNGRADE_MAP,
       ...(target.policy.downgradeMap ?? {}),
     });
     setEnforcementMode(target.policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce');
-    setShowAdvancedMap(false);
     setFormError(null);
   }, [target]);
+
+  const modelNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of models) {
+      map.set(m.modelId, m.displayName);
+    }
+    return map;
+  }, [models]);
+
+  const modelLabel = (modelId: string) =>
+    modelNameById.get(modelId) ?? fallbackModelDisplayName(modelId);
 
   const frontierModels = useMemo(() => {
     const fromCatalog = models.filter((m) => m.tier === 'pro' || m.tier === 'frontier');
@@ -376,6 +377,17 @@ export function PolicyDrawer({
     Number.isFinite(parsedMonthly) &&
     parsedMonthly > target.parentLimitUsd;
 
+  const moreLimitsCount =
+    (tpmLimit.trim() !== '' ? 1 : 0) +
+    (rpmLimit.trim() !== '' ? 1 : 0) +
+    (maxParallelRequests.trim() !== '' ? 1 : 0) +
+    (allowedMcpServers.length > 0 ? 1 : 0) +
+    (blockedMcpServers.length > 0 ? 1 : 0) +
+    (blockedTools.length > 0 ? 1 : 0) +
+    (maxToolSchemaEstTokens.trim() !== '' ? 1 : 0) +
+    (maxInputTokensPerRequest.trim() !== '' ? 1 : 0) +
+    (maxCostUsdPerRequest.trim() !== '' ? 1 : 0);
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!target) return;
@@ -415,28 +427,30 @@ export function PolicyDrawer({
       maxCostUsdPerRequest.trim() !== '' ? Number(maxCostUsdPerRequest) : null;
 
     if (!Number.isFinite(mLimit) || mLimit < 0) {
-      setFormError('Monthly USD limit must be a non-negative number.');
+      setFormError('Monthly cap must be $0 or higher.');
       return;
     }
     if (dLimit !== null && (!Number.isFinite(dLimit) || dLimit < 0)) {
-      setFormError('Daily USD guardrail must be a non-negative number.');
+      setFormError('Daily cap must be $0 or higher.');
       return;
     }
     if (parsedTpm !== null && (!Number.isFinite(parsedTpm) || parsedTpm < 1000)) {
-      setFormError('LiteLLM TPM limit must be at least 1,000 tokens/min (or empty for unlimited).');
+      setFormError('Tokens per minute must be at least 1,000, or left blank for no limit.');
       return;
     }
     if (parsedRpm !== null && (!Number.isFinite(parsedRpm) || parsedRpm < 1)) {
-      setFormError('LiteLLM RPM limit must be at least 1 request/min (or empty for unlimited).');
+      setFormError('Requests per minute must be at least 1, or left blank for no limit.');
       return;
     }
     if (parsedParallel !== null && (!Number.isFinite(parsedParallel) || parsedParallel < 1)) {
-      setFormError('Max parallel requests must be at least 1 (or empty for unlimited).');
+      setFormError('Concurrent requests must be at least 1, or left blank for no limit.');
       return;
     }
     if (
       parsedMaxToolSchema !== null &&
-      (!Number.isFinite(parsedMaxToolSchema) || parsedMaxToolSchema < 0 || parsedMaxToolSchema > 10_000_000)
+      (!Number.isFinite(parsedMaxToolSchema) ||
+        parsedMaxToolSchema < 0 ||
+        parsedMaxToolSchema > 10_000_000)
     ) {
       setFormError('Max tool schema tokens must be between 0 and 10,000,000.');
       return;
@@ -454,16 +468,18 @@ export function PolicyDrawer({
       parsedMaxCostUsd !== null &&
       (!Number.isFinite(parsedMaxCostUsd) || parsedMaxCostUsd < 0 || parsedMaxCostUsd > 100_000)
     ) {
-      setFormError('Max cost USD per request must be between 0 and 100,000.');
+      setFormError('Max cost per request must be between $0 and $100,000.');
       return;
     }
     if (!(a1 <= a2 && a2 <= dg && dg <= hs)) {
-      setFormError('Thresholds must be ordered: Alert 1 ≤ Alert 2 ≤ Downgrade ≤ Hard Stop.');
+      setFormError(
+        'Thresholds must increase in order: Alert 1 ≤ Alert 2 ≤ Cheaper model ≤ Stop requests.',
+      );
       return;
     }
     if (restrictModels && allowedModelIds.length === 0) {
       setFormError(
-        'Select at least one allowed model when restricting access, or switch back to "Inherit all enabled models".',
+        'Select at least one allowed model, or switch back to using the parent’s models.',
       );
       return;
     }
@@ -494,38 +510,72 @@ export function PolicyDrawer({
       });
       pushToast({
         variant: 'success',
-        title: `Budget policy saved for ${target.scopeName}`,
+        title: `Saved cap for ${target.scopeName}`,
         description: `${
           monthlyUncapped
-            ? 'Uncapped at this scope'
+            ? 'No monthly cap at this level'
             : mLimit === 0
-              ? 'Frozen ($0 hard stop)'
-              : `Monthly ceiling ${formatCurrency(mLimit, 2)}`
-        }${dLimit !== null ? ` · Daily cap ${formatCurrency(dLimit, 2)}` : ''}${
-          enforcementMode === 'shadow' ? ' · Shadow Mode (Dry-Run)' : ''
-        }${
-          parsedTpm || parsedRpm || parsedParallel ? ' · LiteLLM velocity synced' : ''
-        }.`,
+              ? 'Paused at $0'
+              : `Monthly cap ${formatDisplayCurrency(mLimit, { decimals: 0 })}`
+        }${dLimit !== null ? ` · Daily cap ${formatDisplayCurrency(dLimit, { decimals: 0 })}` : ''}${
+          enforcementMode === 'shadow' ? ' · Log only' : ''
+        }. Takes effect on new requests right away.`,
       });
       onSaved();
       onClose();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Failed to save budget policy');
+      setFormError(err instanceof Error ? err.message : 'Could not save budget cap. Try again.');
     } finally {
       setSaving(false);
     }
   }
 
+  const projectedStatusLabel = monthlyUncapped
+    ? 'No cap'
+    : projectedStatus === 'blocked'
+      ? 'Will stop new requests right away'
+      : projectedStatus === 'downgraded'
+        ? 'Will move to a cheaper model right away'
+        : projectedStatus === 'alert'
+          ? 'Near the cap'
+          : 'Within cap';
+
+  const summaryFacts = target
+    ? [
+        {
+          label: formatScopeLabel(target.scopeType),
+          value: target.scopeName,
+        },
+        {
+          label: 'Used this month',
+          value: (
+            <>
+              {formatSpendPrecise(target.monthlySpendUsd)}
+              {target.activeTopupUsd > 0 ? (
+                <span className="ml-2 text-caption font-medium text-positive">
+                  (+{formatDisplayCurrency(target.activeTopupUsd, { decimals: 0 })} extra)
+                </span>
+              ) : null}
+            </>
+          ),
+        },
+        {
+          label: 'Projected cap',
+          value: monthlyUncapped
+            ? 'No cap'
+            : previewEffectiveLimit === 0
+              ? '$0 (stops requests)'
+              : `${formatDisplayCurrency(previewEffectiveLimit, { decimals: 0 })} (${previewPct.toFixed(0)}% used)`,
+        },
+      ]
+    : [];
+
   return (
     <SlideOverDrawer
       open={target !== null}
       onClose={onClose}
-      title={target ? `Edit Budget Policy — ${target.scopeName}` : 'Edit Budget Policy'}
-      subtitle={
-        target
-          ? `${formatScopeLabel(target.scopeType)} (${target.scopeId}) · Persists to DB & syncs to Redis`
-          : undefined
-      }
+      title={target ? `Edit cap — ${target.scopeName}` : 'Edit cap'}
+      subtitle="Changes apply to new requests right away."
       testId="policy-drawer"
       footer={
         <>
@@ -546,93 +596,17 @@ export function PolicyDrawer({
             className="ledger-btn-primary"
             disabled={saving}
           >
-            <Save className="size-3.5" strokeWidth={1.75} />
-            {saving ? 'Saving Policy…' : 'Save & Sync Policy'}
+            {saving ? 'Saving…' : 'Save cap'}
           </button>
         </>
       }
     >
       {target ? (
         <form id="policy-editor-form" onSubmit={handleSubmit} className="space-y-6">
-          {/* Preline CRM Notion-Style PropertyGridRow Summary Header */}
-          <div className="rounded-xl border border-line bg-paper/60 px-4 py-1.5">
-            <PropertyGridRow icon={<Layers className="size-3.5" />} label="Scope">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid uppercase">
-                  {formatScopeLabel(target.scopeType)}
-                </span>
-                <span className="truncate font-medium text-ink">{target.scopeName}</span>
-                <code className="font-mono-tabular text-[11px] text-muted">{target.scopeId}</code>
-              </div>
-            </PropertyGridRow>
-            <PropertyGridRow icon={<Flame className="size-3.5" />} label="Current Burn">
-              <div className="flex flex-wrap items-center gap-2 font-mono-tabular">
-                <span className="font-semibold text-ink">
-                  {formatSpendPrecise(target.monthlySpendUsd)}
-                </span>
-                <span className="text-[11.5px] text-muted">MTD</span>
-                {target.activeTopupUsd > 0 ? (
-                  <span className="rounded-full border border-status-healthy-border bg-positive-soft px-2 py-0.5 text-[10.5px] font-medium text-positive">
-                    +{formatCurrency(target.activeTopupUsd, 2)} top-up
-                  </span>
-                ) : null}
-              </div>
-            </PropertyGridRow>
-            <PropertyGridRow icon={<DollarSign className="size-3.5" />} label="Monthly Cap">
-              <div className="flex flex-wrap items-center gap-2 font-mono-tabular">
-                <span className="font-semibold text-ink">
-                  {monthlyUncapped
-                    ? 'Uncapped'
-                    : previewEffectiveLimit === 0
-                      ? '$0.00 (Hard-stop freeze)'
-                      : formatCurrency(previewEffectiveLimit, 2)}
-                </span>
-                {!monthlyUncapped && previewEffectiveLimit > 0 ? (
-                  <span className="rounded-full bg-well px-2 py-0.5 text-[11px] font-medium text-mid">
-                    {previewPct.toFixed(1)}% projected
-                  </span>
-                ) : null}
-              </div>
-            </PropertyGridRow>
-            <PropertyGridRow
-              icon={<ShieldCheck className="size-3.5" />}
-              label="Guardrail Status"
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                {monthlyUncapped ? (
-                  <StatusTag label="Uncapped" tone="neutral" />
-                ) : (
-                  <BudgetStatusTag status={projectedStatus} />
-                )}
-                {enforcementMode === 'shadow' ? (
-                  <StatusTag label="Shadow (Dry-Run)" tone="alert" mono />
-                ) : null}
-                <span className="font-mono-tabular text-[11px] text-muted">
-                  {alertPct1 || 70}/{alertPct2 || 85}/{downgradePct || 90}/{hardStopPct || 100}%
-                </span>
-              </div>
-            </PropertyGridRow>
-          </div>
-
-          {/* Live Projected Impact Bar */}
-          <div className="rounded-xl border border-line bg-card p-4">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-xs font-medium text-mid">Projected Monthly Utilization</span>
-              <span className="font-mono-tabular text-xs font-semibold text-ink">
-                {monthlyUncapped
-                  ? `${formatCurrency(target.monthlySpendUsd, 2)} · Uncapped at this scope`
-                  : previewEffectiveLimit === 0
-                    ? `${formatCurrency(target.monthlySpendUsd, 2)} / $0.00 (Hard-stop freeze)`
-                    : `${formatCurrency(target.monthlySpendUsd, 2)} / ${formatCurrency(previewEffectiveLimit, 2)} (${previewPct.toFixed(1)}%)`}
-              </span>
-            </div>
-            <div className="mt-2.5">
-              {monthlyUncapped ? (
-                <div
-                  aria-label="Uncapped monthly budget"
-                  className="h-2 w-full rounded-full bg-well"
-                />
-              ) : (
+          <div className="space-y-3">
+            <FactList items={summaryFacts} className="border-y border-line" />
+            {!monthlyUncapped ? (
+              <div className="space-y-1.5">
                 <BudgetBar
                   utilizationPct={previewPct}
                   status={projectedStatus}
@@ -642,78 +616,48 @@ export function PolicyDrawer({
                   hardStopPct={Number(hardStopPct) || 100}
                   showTicks
                   showTickLabels
+                  ariaLabel={`Projected spend is ${Math.round(previewPct)}% of cap`}
                 />
-              )}
-            </div>
-            {target.activeTopupUsd > 0 ? (
-              <p className="mt-2 font-mono-tabular text-[11px] text-positive">
-                Includes active temporary top-up: +{formatCurrency(target.activeTopupUsd, 2)}
-              </p>
+                {projectedStatus !== 'healthy' ? (
+                  <p
+                    className={`pt-2 text-small font-medium ${
+                      projectedStatus === 'blocked'
+                        ? 'text-status-blocked'
+                        : projectedStatus === 'downgraded'
+                          ? 'text-status-downgraded'
+                          : 'text-status-alert'
+                    }`}
+                  >
+                    {projectedStatusLabel}
+                  </p>
+                ) : null}
+              </div>
             ) : null}
           </div>
 
           {formError ? (
             <div
               role="alert"
-              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
+              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
             >
               {formError}
             </div>
           ) : null}
 
-          {/* Dollar Ceilings */}
+          {/* Primary spend caps */}
           <section className="space-y-4 border-t border-line pt-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                Financial Spend Ceilings (USD · Redis Lua)
-              </h3>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAlertPct1('70');
-                    setAlertPct2('85');
-                    setDowngradePct('90');
-                    setHardStopPct('100');
-                  }}
-                  className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
-                >
-                  Enterprise Strict
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAlertPct1('60');
-                    setAlertPct2('75');
-                    setDowngradePct('80');
-                    setHardStopPct('100');
-                  }}
-                  className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
-                >
-                  Early Downgrade
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAlertPct1('80');
-                    setAlertPct2('95');
-                    setDowngradePct('100');
-                    setHardStopPct('100');
-                  }}
-                  className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
-                >
-                  Alerts + Hard Cap
-                </button>
-              </div>
-            </div>
+            <h3 className="text-body font-semibold text-ink">Monthly cap</h3>
 
             <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
               <div>
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="policy-monthly-limit" className="ledger-label">
-                    Monthly Ceiling (USD)
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="policy-monthly-limit"
+                    className="text-caption font-medium text-mid"
+                  >
+                    Monthly cap (USD)
                   </label>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-mid">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
                     <input
                       id="policy-monthly-uncapped"
                       type="checkbox"
@@ -721,7 +665,7 @@ export function PolicyDrawer({
                       onChange={(e) => setMonthlyUncapped(e.target.checked)}
                       className="rounded border-line accent-plot"
                     />
-                    Uncapped
+                    No cap
                   </label>
                 </div>
                 <input
@@ -733,19 +677,20 @@ export function PolicyDrawer({
                   required={!monthlyUncapped}
                   disabled={monthlyUncapped}
                   value={monthlyUncapped ? '' : monthlyUsdLimit}
-                  placeholder={monthlyUncapped ? 'No cap at this scope' : '0.00'}
+                  placeholder={monthlyUncapped ? 'No cap at this level' : '0.00'}
                   onChange={(e) => setMonthlyUsdLimit(e.target.value)}
                   className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
                 />
                 <p className="ledger-hint">
                   {monthlyUncapped
-                    ? 'No monthly ceiling at this level — parent & child ceilings remain active.'
-                    : 'Set $0 to freeze this scope immediately (100% hard stop). Check Uncapped to inherit parent caps only.'}
+                    ? 'No limit at this level. Parent and child caps still apply.'
+                    : 'Set $0 to stop new requests right away.'}
                 </p>
                 {exceedsParent ? (
-                  <p className="mt-1.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-2.5 py-1.5 text-[11px] text-status-alert">
-                    Child cap exceeds parent ceiling ({formatCurrency(target.parentLimitUsd ?? 0, 0)}
-                    ) — requests will still stop at the parent cap.
+                  <p className="mt-1.5 text-small text-status-alert">
+                    Above the parent cap of{' '}
+                    {formatDisplayCurrency(target.parentLimitUsd ?? 0, { decimals: 0 })}. Requests
+                    still stop at the parent cap.
                   </p>
                 ) : null}
               </div>
@@ -753,7 +698,7 @@ export function PolicyDrawer({
               {target.scopeType === 'user' ? (
                 <div>
                   <label htmlFor="policy-daily-limit" className="ledger-label">
-                    Daily Loop Cap (USD)
+                    Daily cap (USD)
                   </label>
                   <input
                     id="policy-daily-limit"
@@ -761,159 +706,195 @@ export function PolicyDrawer({
                     type="number"
                     step="0.01"
                     min="0"
-                    placeholder="e.g. 25.00"
+                    placeholder="No daily cap"
                     value={dailyUsdLimit}
                     onChange={(e) => setDailyUsdLimit(e.target.value)}
                     className="ledger-input font-mono-tabular"
                   />
-                  <p className="ledger-hint">
-                    Per-engineer circuit breaker (`user_daily`) that stops runaway loops overnight.
-                  </p>
+                  <p className="ledger-hint">Stops runaway loops overnight.</p>
                 </div>
               ) : (
-                <div className="rounded-lg border border-line bg-paper/60 p-3 text-[11.5px] leading-relaxed text-mid">
-                  <strong className="font-semibold text-ink">Scope Rule:</strong>{' '}
+                <p className="pt-5 text-small text-mid">
                   {target.scopeType === 'org'
-                    ? 'Organization monthly USD is the CFO hard ceiling across all BUs.'
+                    ? 'The organization cap applies across every business unit.'
                     : target.scopeType === 'bu'
-                      ? 'Business Unit monthly USD governs Cost-Center allocation.'
-                      : 'Team monthly USD pools member spend. Daily loop caps apply at the User level; use LiteLLM TPM/RPM below for team burst protection.'}
-                </div>
+                      ? 'The business unit cap covers every team inside this unit.'
+                      : 'The team cap pools spend across everyone in this team. Daily caps are set per person.'}
+                </p>
               )}
             </div>
           </section>
 
-          {/* LiteLLM Native Velocity Guardrails (Team & User scopes only) */}
-          {target.scopeType === 'team' || target.scopeType === 'user' ? (
-            <section
-              className="space-y-3 border-t border-line pt-5"
-              data-testid="policy-litellm-velocity"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Gauge className="size-3.5 text-plot" strokeWidth={1.75} />
-                  <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                    Token &amp; Request Velocity (Native LiteLLM OSS)
-                  </h3>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (target.scopeType === 'team') {
-                        setTpmLimit('4000000');
-                        setRpmLimit('300');
-                        setMaxParallelRequests('25');
-                      } else {
-                        setTpmLimit('500000');
-                        setRpmLimit('60');
-                        setMaxParallelRequests('5');
-                      }
-                    }}
-                    className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
-                  >
-                    {target.scopeType === 'team'
-                      ? 'Team Preset (4M TPM)'
-                      : 'Dev Preset (500K TPM)'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTpmLimit('');
-                      setRpmLimit('');
-                      setMaxParallelRequests('');
-                    }}
-                    className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-ink"
-                  >
-                    Unlimited
-                  </button>
-                </div>
+          {/* Thresholds */}
+          <section className="space-y-3 border-t border-line pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-body font-semibold text-ink">When to warn or stop</h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlertPct1('70');
+                    setAlertPct2('85');
+                    setDowngradePct('90');
+                    setHardStopPct('100');
+                  }}
+                  className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-mid hover:border-line-strong hover:text-ink"
+                >
+                  Standard
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlertPct1('60');
+                    setAlertPct2('75');
+                    setDowngradePct('80');
+                    setHardStopPct('100');
+                  }}
+                  className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-mid hover:border-line-strong hover:text-ink"
+                >
+                  Cheaper earlier
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlertPct1('80');
+                    setAlertPct2('95');
+                    setDowngradePct('100');
+                    setHardStopPct('100');
+                  }}
+                  className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-mid hover:border-line-strong hover:text-ink"
+                >
+                  Alert then stop
+                </button>
               </div>
-              <p className="text-[11.5px] text-muted">
-                Synced directly to LiteLLM{' '}
-                <code className="font-mono-tabular text-mid">
-                  {target.scopeType === 'team' ? '/team/update' : '/key/update'}
-                </code>{' '}
-                (Redis-backed). Leave blank for unlimited burst throughput.
-              </p>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div>
-                  <label htmlFor="policy-tpm-limit" className="ledger-label">
-                    Tokens / Min (TPM)
-                  </label>
-                  <input
-                    id="policy-tpm-limit"
-                    data-testid="policy-tpm-limit"
-                    type="number"
-                    min="1000"
-                    step="1"
-                    placeholder="Unlimited"
-                    value={tpmLimit}
-                    onChange={(e) => setTpmLimit(e.target.value)}
-                    className="ledger-input font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="policy-rpm-limit" className="ledger-label">
-                    Requests / Min (RPM)
-                  </label>
-                  <input
-                    id="policy-rpm-limit"
-                    data-testid="policy-rpm-limit"
-                    type="number"
-                    min="1"
-                    step="1"
-                    placeholder="Unlimited"
-                    value={rpmLimit}
-                    onChange={(e) => setRpmLimit(e.target.value)}
-                    className="ledger-input font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="policy-parallel-limit" className="ledger-label">
-                    Max Parallel
-                  </label>
-                  <input
-                    id="policy-parallel-limit"
-                    data-testid="policy-parallel-limit"
-                    type="number"
-                    min="1"
-                    step="1"
-                    placeholder="Unlimited"
-                    value={maxParallelRequests}
-                    onChange={(e) => setMaxParallelRequests(e.target.value)}
-                    className="ledger-input font-mono-tabular"
-                  />
-                </div>
-              </div>
-            </section>
-          ) : null}
+            </div>
 
-          {/* Per-Scope Model Allowlist (Strict Intersection: Org ∩ BU ∩ Team ∩ User) */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="policy-alert1" className="ledger-label">
+                  First alert (%)
+                </label>
+                <input
+                  id="policy-alert1"
+                  type="number"
+                  min="1"
+                  max="100"
+                  value={alertPct1}
+                  onChange={(e) => setAlertPct1(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="policy-alert2" className="ledger-label">
+                  Second alert (%)
+                </label>
+                <input
+                  id="policy-alert2"
+                  type="number"
+                  min="1"
+                  max="100"
+                  value={alertPct2}
+                  onChange={(e) => setAlertPct2(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="policy-downgrade" className="ledger-label text-status-downgraded">
+                  Cheaper model (%)
+                </label>
+                <input
+                  id="policy-downgrade"
+                  type="number"
+                  min="1"
+                  max="100"
+                  value={downgradePct}
+                  onChange={(e) => setDowngradePct(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="policy-hardstop" className="ledger-label text-status-blocked">
+                  Stop requests (%)
+                </label>
+                <input
+                  id="policy-hardstop"
+                  type="number"
+                  min="1"
+                  max="100"
+                  value={hardStopPct}
+                  onChange={(e) => setHardStopPct(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+            </div>
+
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 pt-1"
+              data-testid="policy-enforcement-mode"
+            >
+              <span className="text-small font-medium text-ink">Action at limit</span>
+              <div
+                role="radiogroup"
+                aria-label="Action at limit"
+                className="inline-flex rounded-lg border border-line bg-well p-0.5 text-caption"
+              >
+                <button
+                  type="button"
+                  id="policy-mode-enforce"
+                  data-testid="policy-mode-enforce"
+                  role="radio"
+                  aria-checked={enforcementMode === 'enforce'}
+                  onClick={() => setEnforcementMode('enforce')}
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    enforcementMode === 'enforce'
+                      ? 'bg-card text-ink shadow-xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Enforce
+                </button>
+                <button
+                  type="button"
+                  id="policy-mode-shadow"
+                  data-testid="policy-mode-shadow"
+                  role="radio"
+                  aria-checked={enforcementMode === 'shadow'}
+                  onClick={() => setEnforcementMode('shadow')}
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    enforcementMode === 'shadow'
+                      ? 'bg-card text-status-alert shadow-xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Log only
+                </button>
+              </div>
+            </div>
+            <p className="text-small text-mid">
+              {enforcementMode === 'shadow'
+                ? 'Log only records when a cap would trigger without switching models or stopping work.'
+                : 'Enforce switches requests to a cheaper model and stops new requests at the cap.'}
+            </p>
+          </section>
+
+          {/* Allowed models */}
           <section
             className="space-y-3 border-t border-line pt-5"
             data-testid="policy-model-allowlist"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <ShieldCheck className="size-3.5 text-plot" strokeWidth={1.75} />
-                <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                  Allowed Models (Compliance Allowlist)
-                </h3>
-              </div>
-              <div className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[11px]">
+              <h3 className="text-body font-semibold text-ink">Allowed models</h3>
+              <div className="inline-flex rounded-lg border border-line bg-well p-0.5 text-caption">
                 <button
                   type="button"
                   id="policy-allowlist-inherit"
                   aria-pressed={!restrictModels}
                   onClick={() => setRestrictModels(false)}
-                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
-                    !restrictModels
-                      ? 'bg-card text-ink shadow-xs'
-                      : 'text-muted hover:text-ink'
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    !restrictModels ? 'bg-card text-ink shadow-xs' : 'text-muted hover:text-ink'
                   }`}
                 >
-                  Inherit All
+                  Use parent’s list
                 </button>
                 <button
                   type="button"
@@ -929,65 +910,55 @@ export function PolicyDrawer({
                       );
                     }
                   }}
-                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
-                    restrictModels
-                      ? 'bg-card text-ink shadow-xs'
-                      : 'text-muted hover:text-ink'
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    restrictModels ? 'bg-card text-ink shadow-xs' : 'text-muted hover:text-ink'
                   }`}
                 >
-                  Restrict
+                  Choose models
                 </button>
               </div>
             </div>
 
             {!restrictModels ? (
-              <p className="text-[11.5px] text-muted">
-                Inherits all org-enabled models permitted by parent scopes (Org → BU → Team → User).
-                Switch to <strong className="text-ink">Restrict</strong> to confine this scope to
-                specific 1P or 3P models.
+              <p className="text-small text-mid">
+                Uses every model enabled for the organization and parent levels.
               </p>
             ) : (
               <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-[11px] text-muted">
-                    Strict intersection enforced at Gateway (HTTP 403 outside intersection) and MDM
-                    profiles.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAllowedModelIds(
-                          enabledCatalogModels
-                            .filter((m) => m.provider === 'google')
-                            .map((m) => m.modelId),
-                        )
-                      }
-                      className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
-                    >
-                      1P Gemini 4 Only
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAllowedModelIds(
-                          enabledCatalogModels
-                            .filter((m) => m.tier === 'flash' || m.tier === 'flash_lite')
-                            .map((m) => m.modelId),
-                        )
-                      }
-                      className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
-                    >
-                      Economy Floor Only
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAllowedModelIds(enabledCatalogModels.map((m) => m.modelId))}
-                      className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-ink"
-                    >
-                      Select All
-                    </button>
-                  </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAllowedModelIds(
+                        enabledCatalogModels
+                          .filter((m) => m.provider === 'google')
+                          .map((m) => m.modelId),
+                      )
+                    }
+                    className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-mid hover:border-line-strong hover:text-ink"
+                  >
+                    Google only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAllowedModelIds(
+                        enabledCatalogModels
+                          .filter((m) => m.tier === 'flash' || m.tier === 'flash_lite')
+                          .map((m) => m.modelId),
+                      )
+                    }
+                    className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-mid hover:border-line-strong hover:text-ink"
+                  >
+                    Cheaper models only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllowedModelIds(enabledCatalogModels.map((m) => m.modelId))}
+                    className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-muted hover:text-ink"
+                  >
+                    Select all
+                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 gap-1.5 rounded-xl border border-line bg-card p-2.5 sm:grid-cols-2">
@@ -999,12 +970,10 @@ export function PolicyDrawer({
                         key={m.modelId}
                         title={
                           blockedByAncestors
-                            ? `Restricted by parent scope: ${blockedByAncestors.join(', ')}`
+                            ? `Restricted above by ${blockedByAncestors.join(', ')}`
                             : undefined
                         }
-                        className={`flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-surface-hover ${
-                          blockedByAncestors ? 'opacity-70' : ''
-                        }`}
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-small transition-colors hover:bg-surface-hover"
                       >
                         <input
                           type="checkbox"
@@ -1012,15 +981,17 @@ export function PolicyDrawer({
                           onChange={() => toggleAllowedModel(m.modelId)}
                           className="rounded border-line accent-plot"
                         />
-                        <span className="min-w-0 flex-1 truncate font-mono-tabular text-[11.5px] font-medium text-ink">
-                          {m.modelId}
+                        <span className="min-w-0 flex-1 text-small font-medium text-ink">
+                          {m.displayName}
                         </span>
                         {blockedByAncestors ? (
-                          <span className="shrink-0 rounded border border-status-alert-border bg-status-alert-bg/60 px-1.5 py-0.5 text-[9.5px] font-medium text-status-alert">
-                            Parent blocked
+                          <span className="shrink-0 text-caption font-medium text-status-alert">
+                            Blocked above
                           </span>
                         ) : (
-                          <span className="text-[10px] text-muted uppercase">{m.provider}</span>
+                          <span className="shrink-0 text-caption text-muted">
+                            {formatProviderLabel(m.provider)}
+                          </span>
                         )}
                       </label>
                     );
@@ -1029,124 +1000,153 @@ export function PolicyDrawer({
               </div>
             )}
 
-            {/* Effective Allowed Models Intersection Summary (Org ∩ BU ∩ Team ∩ User) */}
             <div
               data-testid="policy-effective-models-summary"
-              className={`space-y-2 rounded-xl border p-3.5 ${
-                enabledCatalogModels.length > 0 && effectiveAllowedModelIds.length === 0
-                  ? 'border-status-blocked-border bg-status-blocked-bg/40'
-                  : activeAncestorConstraints.length > 0 || restrictModels
-                    ? 'border-accent-border bg-accent-subtle/35'
-                    : 'border-line bg-paper/60'
-              }`}
+              className="space-y-1.5 text-small text-mid"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11.5px] font-semibold text-ink">
-                  Effective Allowed Models (Org ∩ BU ∩ Team ∩ User)
-                </span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[10.5px] font-semibold ${
-                    enabledCatalogModels.length > 0 && effectiveAllowedModelIds.length === 0
-                      ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
-                      : 'border-line bg-card text-mid'
-                  }`}
-                >
-                  {effectiveAllowedModelIds.length} of {enabledCatalogModels.length} enabled
-                </span>
-              </div>
-
+              <p className="text-caption font-medium text-muted">
+                Effective models: {effectiveAllowedModelIds.length} of {enabledCatalogModels.length}{' '}
+                enabled
+              </p>
               {activeAncestorConstraints.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mid">
-                  <span className="font-medium text-muted">Parent constraints:</span>
-                  {activeAncestorConstraints.map((ancestor) => (
-                    <span
-                      key={ancestor.scopeLabel}
-                      title={ancestor.allowedModels.join(', ')}
-                      className="inline-flex items-center gap-1 rounded-md border border-status-alert-border bg-status-alert-bg/50 px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-status-alert"
-                    >
-                      {ancestor.scopeLabel} ({ancestor.allowedModels.length})
-                    </span>
-                  ))}
-                </div>
+                <p className="text-caption text-status-alert">
+                  Limited by parent rules:{' '}
+                  {activeAncestorConstraints
+                    .map((a) => `${a.scopeLabel} (${a.allowedModels.length})`)
+                    .join(', ')}
+                </p>
               ) : null}
-
-              {enabledCatalogModels.length === 0 ? (
-                <p className="text-[11px] text-muted">
-                  No catalog models are currently enabled org-wide.
+              {enabledCatalogModels.length > 0 && effectiveAllowedModelIds.length === 0 ? (
+                <p className="text-small font-medium text-status-blocked">
+                  No models overlap with the parent list. All requests will be stopped until at
+                  least one model is shared.
                 </p>
-              ) : effectiveAllowedModelIds.length === 0 ? (
-                <p className="text-[11.5px] leading-relaxed text-status-blocked">
-                  Zero models remain in the intersection of parent and local allowlists. Requests at
-                  this scope will fail closed with HTTP 403 until at least one model overlaps.
-                </p>
-              ) : (
-                <div className="flex flex-wrap gap-1.5">
-                  {effectiveAllowedModelIds.map((modelId) => (
-                    <span
-                      key={modelId}
-                      className="inline-flex items-center rounded-full border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-ink"
-                    >
-                      {modelId}
-                    </span>
-                  ))}
-                </div>
-              )}
+              ) : null}
             </div>
           </section>
 
-          {/* Collapsible MCP, Tool & Per-Request Guardrails */}
-          <section
-            className="space-y-3 border-t border-line pt-5"
-            data-testid="policy-mcp-tool-guardrails"
-          >
-            <button
-              type="button"
-              id="policy-mcp-guardrails-toggle"
-              data-testid="policy-mcp-guardrails-toggle"
-              aria-expanded={showMcpGuardrails}
-              onClick={() => setShowMcpGuardrails((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 text-left"
-            >
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Wrench className="size-3.5 text-plot" strokeWidth={1.75} />
-                  <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                    MCP, Tool &amp; Per-Request Guardrails
-                  </h3>
-                  {(() => {
-                    const activeCount =
-                      (allowedMcpServers.length > 0 ? 1 : 0) +
-                      (blockedMcpServers.length > 0 ? 1 : 0) +
-                      (blockedTools.length > 0 ? 1 : 0) +
-                      (maxToolSchemaEstTokens.trim() !== '' ? 1 : 0) +
-                      (maxInputTokensPerRequest.trim() !== '' ? 1 : 0) +
-                      (maxCostUsdPerRequest.trim() !== '' ? 1 : 0);
-                    return activeCount > 0 ? (
-                      <span className="rounded-full border border-blue-2 bg-blue-1 px-2 py-0.5 font-mono-tabular text-[10px] font-semibold text-blue-5">
-                        {activeCount} active
-                      </span>
-                    ) : null;
-                  })()}
-                </div>
-                <p className="mt-0.5 text-xs text-muted">
-                  Restrict MCP servers, block high-risk tools, and enforce per-request token or USD
-                  ceilings at the Gateway.
-                </p>
-              </div>
-              {showMcpGuardrails ? (
-                <ChevronDown className="size-4 shrink-0 text-muted" />
-              ) : (
-                <ChevronRight className="size-4 shrink-0 text-muted" />
-              )}
-            </button>
+          {/* Collapsed More limits: rate limits, tool guardrails, single-request caps, and cheaper model routing */}
+          <details className="border-t border-line pt-4">
+            <summary className="cursor-pointer select-none text-body font-semibold text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded">
+              More limits
+              {moreLimitsCount > 0 ? (
+                <span className="ml-2 font-mono-tabular text-small font-normal text-muted">
+                  ({moreLimitsCount} set)
+                </span>
+              ) : null}
+            </summary>
 
-            {showMcpGuardrails ? (
-              <div className="space-y-4 rounded-xl border border-line bg-paper/60 p-4">
+            <div className="mt-4 space-y-6">
+              {target.scopeType === 'team' || target.scopeType === 'user' ? (
+                <section className="space-y-3" data-testid="policy-litellm-velocity">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-small font-semibold text-ink">Rate limits</h4>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (target.scopeType === 'team') {
+                            setTpmLimit('4000000');
+                            setRpmLimit('300');
+                            setMaxParallelRequests('25');
+                          } else {
+                            setTpmLimit('500000');
+                            setRpmLimit('60');
+                            setMaxParallelRequests('5');
+                          }
+                        }}
+                        className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-mid hover:border-line-strong hover:text-ink"
+                      >
+                        {target.scopeType === 'team' ? 'Team default' : 'Individual default'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTpmLimit('');
+                          setRpmLimit('');
+                          setMaxParallelRequests('');
+                        }}
+                        className="rounded-md border border-line bg-card px-2 py-1 text-caption font-medium text-muted hover:text-ink"
+                      >
+                        No limit
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-small text-muted">
+                    Leave blank for no rate limit on bursts.
+                  </p>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label htmlFor="policy-tpm-limit" className="ledger-label">
+                        Tokens / min
+                      </label>
+                      <input
+                        id="policy-tpm-limit"
+                        data-testid="policy-tpm-limit"
+                        type="number"
+                        min="1000"
+                        step="1"
+                        placeholder="No limit"
+                        value={tpmLimit}
+                        onChange={(e) => setTpmLimit(e.target.value)}
+                        className="ledger-input font-mono-tabular"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="policy-rpm-limit" className="ledger-label">
+                        Requests / min
+                      </label>
+                      <input
+                        id="policy-rpm-limit"
+                        data-testid="policy-rpm-limit"
+                        type="number"
+                        min="1"
+                        step="1"
+                        placeholder="No limit"
+                        value={rpmLimit}
+                        onChange={(e) => setRpmLimit(e.target.value)}
+                        className="ledger-input font-mono-tabular"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="policy-parallel-limit" className="ledger-label">
+                        Concurrent requests
+                      </label>
+                      <input
+                        id="policy-parallel-limit"
+                        data-testid="policy-parallel-limit"
+                        type="number"
+                        min="1"
+                        step="1"
+                        placeholder="No limit"
+                        value={maxParallelRequests}
+                        onChange={(e) => setMaxParallelRequests(e.target.value)}
+                        className="ledger-input font-mono-tabular"
+                      />
+                    </div>
+                  </div>
+                </section>
+              ) : null}
+
+              <section
+                className="space-y-4 border-t border-line pt-4"
+                data-testid="policy-mcp-tool-guardrails"
+              >
+                <div>
+                  <h4 className="text-small font-semibold text-ink">
+                    Tools and single-request limits
+                  </h4>
+                  <p className="mt-0.5 text-small text-muted">
+                    Restrict MCP servers, block specific tools, or cap the size and cost of one
+                    request.
+                  </p>
+                </div>
+
                 <ChipListInput
                   id="policy-allowed-mcp-servers"
-                  label="Allowed MCP Servers (Optional Allowlist)"
+                  label="Allowed MCP servers (optional)"
                   placeholder="e.g. github, jira, bigquery"
-                  hint="Leave empty to inherit all MCP servers permitted by parent scopes."
+                  hint="Leave blank to allow all servers permitted by parent levels."
                   items={allowedMcpServers}
                   draft={allowedMcpDraft}
                   onDraftChange={setAllowedMcpDraft}
@@ -1155,9 +1155,9 @@ export function PolicyDrawer({
 
                 <ChipListInput
                   id="policy-blocked-mcp-servers"
-                  label="Blocked MCP Servers"
-                  placeholder="e.g. filesystem-unrestricted, shell-exec"
-                  hint="Explicitly denied MCP servers (comma-separated); takes precedence over allowlists."
+                  label="Blocked MCP servers"
+                  placeholder="e.g. shell-exec"
+                  hint="Blocked servers always override allowlists."
                   items={blockedMcpServers}
                   draft={blockedMcpDraft}
                   onDraftChange={setBlockedMcpDraft}
@@ -1167,9 +1167,9 @@ export function PolicyDrawer({
 
                 <ChipListInput
                   id="policy-blocked-tools"
-                  label="Blocked Tool Names"
+                  label="Blocked tool names"
                   placeholder="e.g. run_command, delete_database"
-                  hint="Individual tool identifiers blocked at the Gateway with HTTP 403."
+                  hint="Requests calling these tools are rejected."
                   items={blockedTools}
                   draft={blockedToolsDraft}
                   onDraftChange={setBlockedToolsDraft}
@@ -1177,14 +1177,10 @@ export function PolicyDrawer({
                   tone="blocked"
                 />
 
-                <div className="grid grid-cols-1 items-start gap-3 border-t border-line pt-3.5 sm:grid-cols-3">
+                <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-3">
                   <div>
-                    <label
-                      htmlFor="policy-max-tool-schema-tokens"
-                      className="ledger-label"
-                      title="Max Tool Schema Tokens"
-                    >
-                      Max Tool Schema
+                    <label htmlFor="policy-max-tool-schema-tokens" className="ledger-label">
+                      Max tool schema tokens
                     </label>
                     <input
                       id="policy-max-tool-schema-tokens"
@@ -1193,21 +1189,16 @@ export function PolicyDrawer({
                       min="0"
                       max="10000000"
                       step="500"
-                      placeholder="Unlimited"
+                      placeholder="No limit"
                       value={maxToolSchemaEstTokens}
                       onChange={(e) => setMaxToolSchemaEstTokens(e.target.value)}
                       className="ledger-input font-mono-tabular"
                     />
-                    <p className="ledger-hint">Caps bloated MCP tool schema tokens.</p>
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="policy-max-input-tokens"
-                      className="ledger-label"
-                      title="Max Input Tokens / Request"
-                    >
-                      Max Input / Req
+                    <label htmlFor="policy-max-input-tokens" className="ledger-label">
+                      Max input tokens / req
                     </label>
                     <input
                       id="policy-max-input-tokens"
@@ -1216,21 +1207,16 @@ export function PolicyDrawer({
                       min="0"
                       max="10000000"
                       step="1000"
-                      placeholder="Unlimited"
+                      placeholder="No limit"
                       value={maxInputTokensPerRequest}
                       onChange={(e) => setMaxInputTokensPerRequest(e.target.value)}
                       className="ledger-input font-mono-tabular"
                     />
-                    <p className="ledger-hint">Rejects oversized single prompts (tokens).</p>
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="policy-max-cost-usd"
-                      className="ledger-label"
-                      title="Max Cost / Request (USD)"
-                    >
-                      Max Cost / Req ($)
+                    <label htmlFor="policy-max-cost-usd" className="ledger-label">
+                      Max cost / req (USD)
                     </label>
                     <input
                       id="policy-max-cost-usd"
@@ -1239,242 +1225,67 @@ export function PolicyDrawer({
                       min="0"
                       max="100000"
                       step="0.05"
-                      placeholder="Unlimited"
+                      placeholder="No limit"
                       value={maxCostUsdPerRequest}
                       onChange={(e) => setMaxCostUsdPerRequest(e.target.value)}
                       className="ledger-input font-mono-tabular"
                     />
-                    <p className="ledger-hint">Circuit breaker per inference call (USD).</p>
                   </div>
                 </div>
-              </div>
-            ) : null}
-          </section>
+              </section>
 
-          {/* Enforcement Mode (Enforce vs Shadow Dry-Run) */}
-          <section
-            className="space-y-3 border-t border-line pt-5"
-            data-testid="policy-enforcement-mode"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <ShieldCheck className="size-3.5 text-plot" strokeWidth={1.75} />
-                <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                  Enforcement Mode
-                </h3>
-              </div>
-              <div
-                role="radiogroup"
-                aria-label="Budget enforcement mode"
-                className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[11px]"
-              >
-                <button
-                  type="button"
-                  id="policy-mode-enforce"
-                  data-testid="policy-mode-enforce"
-                  role="radio"
-                  aria-checked={enforcementMode === 'enforce'}
-                  onClick={() => setEnforcementMode('enforce')}
-                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
-                    enforcementMode === 'enforce'
-                      ? 'bg-card text-ink shadow-xs'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
-                  Enforce
-                </button>
-                <button
-                  type="button"
-                  id="policy-mode-shadow"
-                  data-testid="policy-mode-shadow"
-                  role="radio"
-                  aria-checked={enforcementMode === 'shadow'}
-                  onClick={() => setEnforcementMode('shadow')}
-                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
-                    enforcementMode === 'shadow'
-                      ? 'bg-card text-status-alert shadow-xs'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
-                  Shadow (Dry-Run)
-                </button>
-              </div>
-            </div>
-            <p
-              className={`rounded-xl border px-3.5 py-2.5 text-[11.5px] leading-relaxed ${
-                enforcementMode === 'shadow'
-                  ? 'border-status-alert-border bg-status-alert-bg/45 text-mid'
-                  : 'border-line bg-paper/60 text-muted'
-              }`}
-            >
-              {enforcementMode === 'shadow' ? (
-                <>
-                  <strong className="font-semibold text-ink">Shadow Mode (Dry-Run):</strong>{' '}
-                  Evaluates thresholds and logs{' '}
-                  <code className="font-mono-tabular text-ink">SHADOW_DOWNGRADE</code> /{' '}
-                  <code className="font-mono-tabular text-ink">SHADOW_BLOCK</code> telemetry without
-                  rewriting models or interrupting developers.
-                </>
-              ) : (
-                <>
-                  <strong className="font-semibold text-ink">Enforce Mode:</strong> Gateway
-                  actively rewrites Frontier/Pro requests at the downgrade threshold and returns
-                  HTTP 429 at the hard-stop limit. Switch to{' '}
-                  <strong className="text-ink">Shadow (Dry-Run)</strong> to log{' '}
-                  <code className="font-mono-tabular text-mid">SHADOW_BLOCK</code> /{' '}
-                  <code className="font-mono-tabular text-mid">SHADOW_DOWNGRADE</code> without
-                  interrupting developers.
-                </>
-              )}
-            </p>
-          </section>
-
-          {/* Threshold Enforcement Tiers */}
-          <section className="space-y-3 border-t border-line pt-5">
-            <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-              Graduated Enforcement Thresholds (%)
-            </h3>
-            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-              <div>
-                <label htmlFor="policy-alert1" className="ledger-label">
-                  Alert 1 (%)
-                </label>
-                <input
-                  id="policy-alert1"
-                  type="number"
-                  min="1"
-                  max="100"
-                  value={alertPct1}
-                  onChange={(e) => setAlertPct1(e.target.value)}
-                  className="ledger-input font-mono-tabular"
-                />
-                <p className="ledger-hint">First threshold alert notification.</p>
-              </div>
-              <div>
-                <label htmlFor="policy-alert2" className="ledger-label">
-                  Alert 2 (%)
-                </label>
-                <input
-                  id="policy-alert2"
-                  type="number"
-                  min="1"
-                  max="100"
-                  value={alertPct2}
-                  onChange={(e) => setAlertPct2(e.target.value)}
-                  className="ledger-input font-mono-tabular"
-                />
-                <p className="ledger-hint">Escalation warning prior to downgrade.</p>
-              </div>
-              <div>
-                <label
-                  htmlFor="policy-downgrade"
-                  className="ledger-label text-status-downgraded"
-                >
-                  Auto-Downgrade (%)
-                </label>
-                <input
-                  id="policy-downgrade"
-                  type="number"
-                  min="1"
-                  max="100"
-                  value={downgradePct}
-                  onChange={(e) => setDowngradePct(e.target.value)}
-                  className="ledger-input font-mono-tabular"
-                />
-                <p className="ledger-hint">Routes Pro/Frontier models to economy floor.</p>
-              </div>
-              <div>
-                <label htmlFor="policy-hardstop" className="ledger-label text-status-blocked">
-                  Hard Stop (%)
-                </label>
-                <input
-                  id="policy-hardstop"
-                  type="number"
-                  min="1"
-                  max="100"
-                  value={hardStopPct}
-                  onChange={(e) => setHardStopPct(e.target.value)}
-                  className="ledger-input font-mono-tabular"
-                />
-                <p className="ledger-hint">Fail-closed HTTP 429 until topped up.</p>
-              </div>
-            </div>
-          </section>
-
-          {/* Collapsible 90% Auto-Downgrade Model Rewrite Map */}
-          <section className="space-y-3 border-t border-line pt-5">
-            <button
-              type="button"
-              aria-expanded={showAdvancedMap}
-              onClick={() => setShowAdvancedMap((prev) => !prev)}
-              className="flex w-full items-center justify-between text-left"
-            >
-              <div>
-                <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                  {downgradePct || 90}% Auto-Downgrade Routing Map ({frontierModels.length} models)
-                </h3>
-                <p className="mt-0.5 text-xs text-muted">
-                  Defaults to routing Frontier/Pro models to{' '}
-                  <code className="font-mono-tabular text-mid">gemini-4-hydrogen</code>. Click to
-                  customize.
-                </p>
-              </div>
-              {showAdvancedMap ? (
-                <ChevronDown className="size-4 text-muted" />
-              ) : (
-                <ChevronRight className="size-4 text-muted" />
-              )}
-            </button>
-            {showAdvancedMap ? (
-              <div className="divide-y divide-line rounded-xl border border-line bg-card">
-                {frontierModels.map((sourceModel) => (
-                  <div
-                    key={sourceModel}
-                    className="flex items-center justify-between gap-3 px-3 py-2.5"
-                  >
-                    <span className="truncate font-mono-tabular text-xs font-medium text-ink">
-                      {sourceModel}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <ArrowRight className="size-3.5 shrink-0 text-muted" />
-                      <select
-                        aria-label={`Downgrade target for ${sourceModel}`}
-                        value={downgradeMap[sourceModel] ?? 'gemini-4-hydrogen'}
-                        onChange={(e) =>
-                          setDowngradeMap((prev) => ({
-                            ...prev,
-                            [sourceModel]: e.target.value,
-                          }))
-                        }
-                        className="ledger-input w-44 py-1 font-mono-tabular text-xs"
-                      >
-                        {fallbackOptions.map((fb) => (
-                          <option key={fb} value={fb}>
-                            {fb}
-                          </option>
-                        ))}
-                      </select>
+              <section className="space-y-3 border-t border-line pt-4">
+                <div>
+                  <h4 className="text-small font-semibold text-ink">
+                    Cheaper model routing at {downgradePct || 90}%
+                  </h4>
+                  <p className="mt-0.5 text-small text-muted">
+                    Choose which model handles requests once spend reaches {downgradePct || 90}%.
+                  </p>
+                </div>
+                <div className="divide-y divide-line rounded-xl border border-line bg-card">
+                  {frontierModels.map((sourceModel) => (
+                    <div
+                      key={sourceModel}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"
+                    >
+                      <span className="text-small font-medium text-ink">
+                        {modelLabel(sourceModel)}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <ArrowRight
+                          className="size-3.5 shrink-0 text-muted"
+                          aria-hidden="true"
+                        />
+                        <select
+                          aria-label={`Cheaper model for ${modelLabel(sourceModel)}`}
+                          value={downgradeMap[sourceModel] ?? 'gemini-4-hydrogen'}
+                          onChange={(e) =>
+                            setDowngradeMap((prev) => ({
+                              ...prev,
+                              [sourceModel]: e.target.value,
+                            }))
+                          }
+                          className="ledger-input w-48 py-1 text-small"
+                        >
+                          {fallbackOptions.map((fb) => (
+                            <option key={fb} value={fb}>
+                              {modelLabel(fb)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </section>
-
-          {/* Org-Wide Billing Reset Timezone (Read-Only Alignment) */}
-          <section className="rounded-xl border border-line bg-paper/60 px-4 py-3 text-xs text-mid">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-ink">Billing Cycle Reset</span>
-              <code className="rounded border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11.5px] text-ink">
-                00:00 {orgTimezone}
-              </code>
+                  ))}
+                </div>
+              </section>
             </div>
-            <p className="mt-1 text-[11px] text-muted">
-              Daily and monthly budget counters reset consistently across the organization in{' '}
-              <code className="font-mono-tabular text-mid">{orgTimezone}</code>. Change org-wide
-              under <strong className="text-ink">Gateway → Guardrails &amp; Settings</strong>.
-            </p>
-          </section>
+          </details>
+
+          <p className="border-t border-line pt-3 text-small text-muted">
+            Monthly and daily totals reset at 00:00 {orgTimezone}. Change the reset time in
+            Settings.
+          </p>
         </form>
       ) : null}
     </SlideOverDrawer>

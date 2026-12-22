@@ -1048,6 +1048,15 @@ function consoleLink(services: DispatchServices, opsSettings: OpsSettings, query
   return query ? `${host}/?${query}` : host;
 }
 
+function inboxItemLink(services: DispatchServices, opsSettings: OpsSettings, itemId: string): string {
+  const host = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const encoded = encodeURIComponent(itemId).replace(/%3A/g, ':');
+  const path = `/inbox?item=${encoded}`;
+  return host ? `${host}${path}` : path;
+}
+
 function describeBudgetEffect(
   alert: BudgetAlertEvent,
   opsSettings: OpsSettings,
@@ -1120,7 +1129,7 @@ export async function dispatchBudgetAlertNotification(
     ...(alert.requestedModel && alert.requestedModel !== 'unknown'
       ? [`Model requested: ${alert.requestedModel}`]
       : []),
-    `See all alerts: ${consoleLink(services, opsSettings, 'tab=access&sub=audit&plane=alerts')}`,
+    `See it in the Inbox: ${inboxItemLink(services, opsSettings, `budget:${policyScope}:${alert.scopeId}`)}`,
   ];
 
   return dispatchAlert(
@@ -1201,7 +1210,7 @@ async function sendSpendMessage(
   }
   const lines = [
     ...message.lines,
-    `Review it: ${consoleLink(services, opsSettings, 'tab=dashboard&dashTab=efficiency')}`,
+    `Review it: ${inboxItemLink(services, opsSettings, `spend:${message.anomalyId}`)}`,
   ];
   return dispatchAlert(
     services,

@@ -100,7 +100,7 @@ export function AttachedKpiTabStrip({
             }`}
           >
             <div className="flex items-center justify-between gap-1.5">
-              <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-muted">
+              <div className="flex min-w-0 items-center gap-1.5 text-small font-medium text-muted">
                 {item.icon ? (
                   <span className="shrink-0 text-muted transition-colors group-hover:text-ink">
                     {item.icon}
@@ -109,18 +109,18 @@ export function AttachedKpiTabStrip({
                 <span className="truncate">{item.label}</span>
               </div>
               {item.badge ? (
-                <span className="shrink-0 whitespace-nowrap rounded-full border border-line bg-well px-1.5 py-0.5 text-[10px] font-medium text-mid">
+                <span className="shrink-0 whitespace-nowrap rounded-full border border-line bg-well px-1.5 py-0.5 text-caption font-medium text-mid">
                   {item.badge}
                 </span>
               ) : null}
             </div>
 
             <div className="mt-2.5 flex items-baseline justify-between gap-2">
-              <span className="truncate text-[24px] font-medium leading-tight tracking-tight text-ink tabular-nums-strict">
+              <span className="truncate text-display font-medium leading-tight tracking-tight text-ink tabular-nums-strict">
                 {item.value}
               </span>
               {item.delta ? (
-                <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-mid tabular-nums-strict">
+                <span className="inline-flex shrink-0 items-center gap-1 text-small font-medium text-mid tabular-nums-strict">
                   {direction === 'up' ? (
                     <TrendingUp className={`h-3.5 w-3.5 ${deltaIconColor}`} aria-hidden="true" />
                   ) : direction === 'down' ? (
@@ -134,7 +134,7 @@ export function AttachedKpiTabStrip({
             </div>
 
             {item.subtext ? (
-              <p className="mt-1.5 truncate text-[11.5px] text-muted">{item.subtext}</p>
+              <p className="mt-1.5 truncate text-caption text-muted">{item.subtext}</p>
             ) : null}
           </button>
         );
@@ -237,14 +237,14 @@ export function SparklineKpiCard({
   const innerContent = (
     <>
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-muted">
+        <span className="truncate text-caption font-semibold text-muted">
           {label}
         </span>
         {icon ? <span className="shrink-0 text-muted">{icon}</span> : null}
       </div>
 
       <div className="mt-2.5 flex items-center justify-between gap-3">
-        <span className="truncate text-[24px] font-semibold leading-tight tracking-tight text-ink tabular-nums-strict">
+        <span className="truncate text-display font-semibold leading-tight tracking-tight text-ink tabular-nums-strict">
           {value}
         </span>
         {sparkSvg}
@@ -253,7 +253,7 @@ export function SparklineKpiCard({
       {delta || baseline ? (
         <div className="mt-3 flex min-w-0 items-center gap-2">
           {delta ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-well px-2 py-0.5 text-[11px] font-medium text-ink tabular-nums-strict">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-well px-2 py-0.5 text-caption font-medium text-ink tabular-nums-strict">
               {deltaDirection === 'up' ? (
                 <TrendingUp className="h-3 w-3 text-teal" aria-hidden="true" />
               ) : deltaDirection === 'down' ? (
@@ -265,7 +265,7 @@ export function SparklineKpiCard({
             </span>
           ) : null}
           {baseline ? (
-            <span className="truncate text-[11.5px] text-muted">{baseline}</span>
+            <span className="truncate text-caption text-muted">{baseline}</span>
           ) : null}
         </div>
       ) : null}
@@ -333,14 +333,14 @@ export function BarOverlayLeaderboard({
     <section className={`preline-card flex flex-col overflow-hidden ${className}`}>
       <header className="flex items-start justify-between gap-3 px-5 pb-3 pt-4">
         <div className="min-w-0">
-          <h3 className="truncate text-sm font-semibold text-ink">{title}</h3>
-          {subtitle ? <p className="mt-0.5 truncate text-xs text-muted">{subtitle}</p> : null}
+          <h3 className="truncate text-body font-semibold text-ink">{title}</h3>
+          {subtitle ? <p className="mt-0.5 truncate text-small text-muted">{subtitle}</p> : null}
         </div>
         {headerRight ? <div className="shrink-0">{headerRight}</div> : null}
       </header>
 
       {columns && rows.length > 0 ? (
-        <div className="flex items-center gap-3 px-5 pb-2 text-[11px] font-medium uppercase tracking-wider text-muted">
+        <div className="flex items-center gap-3 px-5 pb-2 text-caption font-medium text-muted">
           <span className="min-w-0 flex-1 truncate">{columns[0]}</span>
           <span className="w-[76px] shrink-0 text-right">{columns[1]}</span>
           {hasSecondary ? (
@@ -351,7 +351,7 @@ export function BarOverlayLeaderboard({
 
       <div className="flex-1 space-y-1.5 px-5 pb-4">
         {rows.length === 0 ? (
-          <div className="py-8 text-center text-xs text-muted">{emptyText}</div>
+          <div className="py-8 text-center text-small text-muted">{emptyText}</div>
         ) : (
           rows.map((row) => {
             const pct = clampPct(row.sharePct);
@@ -369,19 +369,19 @@ export function BarOverlayLeaderboard({
                   ) : null}
                   <div className="relative z-10 flex min-w-0 items-center gap-2">
                     {row.icon ? <span className="shrink-0 text-mid">{row.icon}</span> : null}
-                    <span className="truncate text-[13px] font-medium text-ink">{row.label}</span>
+                    <span className="truncate text-small font-medium text-ink">{row.label}</span>
                     {row.sublabel ? (
-                      <span className="truncate text-[11.5px] text-muted">{row.sublabel}</span>
+                      <span className="truncate text-caption text-muted">{row.sublabel}</span>
                     ) : null}
                   </div>
                 </div>
 
-                <span className="w-[76px] shrink-0 text-right text-[13px] font-medium text-ink tabular-nums-strict">
+                <span className="w-[76px] shrink-0 text-right text-small font-medium text-ink tabular-nums-strict">
                   {row.primaryValue}
                 </span>
 
                 {hasSecondary ? (
-                  <span className="w-[60px] shrink-0 text-right text-xs text-muted tabular-nums-strict">
+                  <span className="w-[60px] shrink-0 text-right text-small text-muted tabular-nums-strict">
                     {row.secondaryValue ?? '—'}
                   </span>
                 ) : null}
@@ -414,7 +414,7 @@ export function BarOverlayLeaderboard({
         <button
           type="button"
           onClick={onFooterClick}
-          className="w-full border-t border-line px-5 py-3 text-center text-xs font-medium text-plot transition-colors hover:bg-paper focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40"
+          className="w-full border-t border-line px-5 py-3 text-center text-small font-medium text-plot transition-colors hover:bg-paper focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40"
         >
           {footerLabel}
         </button>
@@ -460,7 +460,7 @@ export function SegmentedMicroMeter({
   return (
     <div className={className}>
       {label || valueText ? (
-        <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+        <div className="mb-1.5 flex items-center justify-between gap-2 text-small">
           {label ? <span className="truncate text-muted">{label}</span> : <span />}
           {valueText ? (
             <span className="shrink-0 font-medium text-ink tabular-nums-strict">{valueText}</span>
@@ -547,7 +547,7 @@ export function SignalStrengthBars({
           />
         ))}
       </span>
-      {label ? <span className="text-xs font-medium text-mid">{label}</span> : null}
+      {label ? <span className="text-small font-medium text-mid">{label}</span> : null}
     </span>
   );
 }
@@ -628,7 +628,7 @@ export function ProportionalSegmentBar({
         <div className={`mt-4 grid gap-4 ${legendGridClass}`}>
           {segments.map((seg) => (
             <div key={seg.id} className="min-w-0">
-              <div className="truncate text-xl font-semibold leading-tight tracking-tight text-ink tabular-nums-strict">
+              <div className="truncate text-title font-semibold leading-tight tracking-tight text-ink tabular-nums-strict">
                 {seg.count}
               </div>
               <div className="mt-1 flex min-w-0 items-center gap-1.5">
@@ -642,7 +642,7 @@ export function ProportionalSegmentBar({
                     }`}
                   />
                 )}
-                <span className="truncate text-xs text-muted">{seg.label}</span>
+                <span className="truncate text-small text-muted">{seg.label}</span>
               </div>
             </div>
           ))}
@@ -749,12 +749,12 @@ export function SemiCircleArcGauge({
   return (
     <div className={className}>
       <div className="flex flex-wrap items-baseline gap-2">
-        <span className="text-2xl font-semibold leading-tight tracking-tight text-ink tabular-nums-strict">
+        <span className="text-display font-semibold leading-tight tracking-tight text-ink tabular-nums-strict">
           {headline}
         </span>
         {delta ? (
           <span
-            className={`inline-flex items-center gap-1 text-xs font-medium tabular-nums-strict ${
+            className={`inline-flex items-center gap-1 text-small font-medium tabular-nums-strict ${
               deltaPositive ? 'text-teal' : 'text-status-blocked'
             }`}
           >
@@ -767,7 +767,7 @@ export function SemiCircleArcGauge({
           </span>
         ) : null}
       </div>
-      {subtitle ? <p className="mt-0.5 text-xs text-muted">{subtitle}</p> : null}
+      {subtitle ? <p className="mt-0.5 text-small text-muted">{subtitle}</p> : null}
 
       <div className="mt-3 flex justify-center">
         <svg
@@ -808,11 +808,11 @@ export function SemiCircleArcGauge({
                   className="h-2 w-2 shrink-0 rounded-full"
                   style={{ backgroundColor: seg.color }}
                 />
-                <span className="truncate text-sm font-semibold text-ink tabular-nums-strict">
+                <span className="truncate text-body font-semibold text-ink tabular-nums-strict">
                   {seg.value}
                 </span>
               </div>
-              <p className="mt-0.5 truncate pl-4 text-xs text-muted">{seg.label}</p>
+              <p className="mt-0.5 truncate pl-4 text-small text-muted">{seg.label}</p>
             </div>
           ))}
         </div>
@@ -971,8 +971,8 @@ export function PrelineEmptyState({
         </svg>
       )}
 
-      <h3 className="text-sm font-semibold text-ink">{title}</h3>
-      <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted">{description}</p>
+      <h3 className="text-body font-semibold text-ink">{title}</h3>
+      <p className="mt-1 max-w-sm text-small leading-relaxed text-muted">{description}</p>
 
       {actionLabel && onAction ? (
         <button type="button" onClick={onAction} className="ledger-btn-primary mt-4">
@@ -1004,11 +1004,11 @@ export function PropertyGridRow({
     <div
       className={`grid grid-cols-1 items-center gap-1.5 border-b border-line/70 py-2 last:border-b-0 sm:grid-cols-[130px_minmax(0,1fr)] sm:gap-3 ${className}`}
     >
-      <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-muted">
+      <div className="flex min-w-0 items-center gap-2 text-small font-medium text-muted">
         {icon ? <span className="shrink-0 text-muted">{icon}</span> : null}
         <span className="truncate">{label}</span>
       </div>
-      <div className="min-w-0 text-[13px] text-ink">{children}</div>
+      <div className="min-w-0 text-small text-ink">{children}</div>
     </div>
   );
 }

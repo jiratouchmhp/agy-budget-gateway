@@ -2,6 +2,7 @@ import {
   computeCostBreakdown,
   getDefaultModelPricing,
   isValidBigQueryTableFqn,
+  normalizeSecurityFindingCode,
   parseWifOrCloudIdentityPrincipal,
   resolveModelAlias,
   usdToMicroUsd,
@@ -56,6 +57,26 @@ const BQ_QUERY_TIMEOUT_MS = 25_000;
 const BQ_MAX_POLL_ATTEMPTS = 12;
 const BQ_MAX_RESULT_PAGES = 200;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
+const BQ_SOC_FINDINGS_CACHE_TTL_MS = 60_000;
+
+export interface GroupedSocFindingRecord {
+  auditId: string;
+  eventTs: string;
+  servedModel: string;
+  modelArmorVerdict: ModelArmorVerdict;
+}
+
+export interface GroupedSocFindingBucket {
+  userEmail: string;
+  buId: string;
+  teamId: string;
+  findingCode: string;
+  totalCount: number;
+  latestEventTs: string;
+  hasBlocked: boolean;
+  auditIds: string[];
+  records: GroupedSocFindingRecord[];
+}
 
 /**
  * Leaves out the checks an admin runs when adding a model. They are kept in the request log but
@@ -396,6 +417,11 @@ export class BigQueryTelemetryService {
     string,
     { expiresAtMs: number; value: AttributionAndOutcomes }
   >();
+  private readonly socFindingsCache = new Map<
+    string,
+    { expiresAtMs: number; value: GroupedSocFindingBucket[] }
+  >();
+  private readonly socFindingsInflight = new Map<string, Promise<GroupedSocFindingBucket[]>>();
 
   constructor(
     private readonly config: Pick<
@@ -522,6 +548,7 @@ export class BigQueryTelemetryService {
     this.toolRollupCache.clear();
     this.monthlyRollupCache.clear();
     this.attributionOutcomesCache.clear();
+    this.socFindingsCache.clear();
   }
 
   private async getAccessToken(): Promise<string> {
@@ -2397,6 +2424,209 @@ export class BigQueryTelemetryService {
     });
 
     return { events, total };
+  }
+
+  /**
+   * One grouped, 7-day partition-limited metadata-only query for Inbox security findings,
+   * cached for 60 seconds. Never selects or returns prompt or response text.
+   */
+  public async getGroupedSocFindingsLast7Days(options?: {
+    buId?: string;
+    now?: Date;
+  }): Promise<GroupedSocFindingBucket[]> {
+    if (!this.socTable) return [];
+    const buId = options?.buId?.trim() || '';
+    const cacheKey = buId || '__all__';
+    const nowMs = options?.now ? options.now.getTime() : this.now();
+    const cached = this.socFindingsCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      return cached.value;
+    }
+    const existingInflight = this.socFindingsInflight.get(cacheKey);
+    if (existingInflight) {
+      return existingInflight;
+    }
+
+    const sinceIso = new Date(nowMs - 7 * 86_400_000).toISOString();
+    const job = (async (): Promise<GroupedSocFindingBucket[]> => {
+      const projectId = this.socTable.split('.')[0];
+      const clauses: string[] = [
+        'event_ts >= @sinceTs',
+        "COALESCE(model_armor_verdict, 'PASS') != 'PASS'",
+      ];
+      const params: BqQueryParameter[] = [
+        {
+          name: 'sinceTs',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: sinceIso },
+        },
+      ];
+      if (buId) {
+        clauses.push('bu_id = @buId');
+        params.push({
+          name: 'buId',
+          parameterType: { type: 'STRING' },
+          parameterValue: { value: buId },
+        });
+      }
+
+      const sql = `
+        WITH recent AS (
+          SELECT
+            CONCAT('aud-', request_id) AS audit_id,
+            event_ts,
+            LOWER(TRIM(COALESCE(user_email, ''))) AS user_email,
+            COALESCE(bu_id, '') AS bu_id,
+            COALESCE(team_id, '') AS team_id,
+            COALESCE(served_model, '') AS served_model,
+            COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+            COALESCE(
+              NULLIF(TRIM(SPLIT(REGEXP_REPLACE(COALESCE(detected_findings, ''), r'[\\[\\]"\\s]', ''), ',')[SAFE_OFFSET(0)]), ''),
+              CASE
+                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)PROMPT_INJECTION|PI_AND_JAILBREAK') THEN 'PROMPT_INJECTION'
+                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)PRIVATE_KEY_REDACTED') THEN 'PRIVATE_KEY_BLOCK'
+                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)API_KEY_REDACTED|GCP_API_KEY|AUTH_TOKEN') THEN 'API_KEY_SECRET'
+                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)CREDIT_CARD_REDACTED|CREDIT_CARD_NUMBER') THEN 'CREDIT_CARD'
+                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)SSN_REDACTED|US_SOCIAL_SECURITY_NUMBER') THEN 'US_SSN'
+                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)EMAIL_REDACTED|EMAIL_ADDRESS') THEN 'EMAIL_ADDRESS'
+                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)PHONE_REDACTED|PHONE_NUMBER') THEN 'PHONE_NUMBER'
+                WHEN COALESCE(model_armor_verdict, 'PASS') = 'BLOCKED' THEN 'MODEL_ARMOR_POLICY'
+                ELSE 'MODEL_ARMOR_SDP'
+              END
+            ) AS finding_code
+          FROM \`${this.socTable}\`
+          WHERE ${clauses.join(' AND ')}
+        )
+        SELECT
+          user_email,
+          ANY_VALUE(bu_id) AS bu_id,
+          ANY_VALUE(team_id) AS team_id,
+          finding_code,
+          COUNT(*) AS total_count,
+          FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(event_ts), 'UTC') AS latest_event_ts,
+          LOGICAL_OR(model_armor_verdict = 'BLOCKED') AS has_blocked,
+          TO_JSON_STRING(ARRAY_AGG(audit_id ORDER BY event_ts DESC LIMIT 500)) AS audit_ids_json,
+          TO_JSON_STRING(
+            ARRAY_AGG(
+              STRUCT(
+                audit_id AS auditId,
+                FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS eventTs,
+                served_model AS servedModel,
+                model_armor_verdict AS modelArmorVerdict
+              )
+              ORDER BY event_ts DESC
+              LIMIT 200
+            )
+          ) AS records_json
+        FROM recent
+        WHERE user_email != ''
+        GROUP BY user_email, finding_code
+        ORDER BY has_blocked DESC, MAX(event_ts) DESC
+        LIMIT 500
+      `;
+
+      const rows = await this.runQuery(projectId, sql, params);
+      const mergedByKey = new Map<string, GroupedSocFindingBucket>();
+      for (const r of rows) {
+        const userEmail = toStr(r.user_email).trim().toLowerCase();
+        if (!userEmail) continue;
+        let auditIds: string[] = [];
+        try {
+          const parsed = JSON.parse(toStr(r.audit_ids_json, '[]')) as unknown;
+          if (Array.isArray(parsed)) {
+            auditIds = parsed.map((id) => String(id ?? '').trim()).filter(Boolean);
+          }
+        } catch {
+          auditIds = [];
+        }
+        let records: GroupedSocFindingRecord[] = [];
+        try {
+          const parsed = JSON.parse(toStr(r.records_json, '[]')) as unknown;
+          if (Array.isArray(parsed)) {
+            records = parsed
+              .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+              .map((item) => ({
+                auditId: toStr(item.auditId ?? item.audit_id),
+                eventTs: parseBqTimestamp(item.eventTs ?? item.event_ts),
+                servedModel: toStr(item.servedModel ?? item.served_model),
+                modelArmorVerdict: toStr(
+                  item.modelArmorVerdict ?? item.model_armor_verdict,
+                  'MASKED',
+                ) as ModelArmorVerdict,
+              }))
+              .filter((rec) => Boolean(rec.auditId));
+          }
+        } catch {
+          records = [];
+        }
+        if (auditIds.length === 0 && records.length > 0) {
+          auditIds = records.map((rec) => rec.auditId);
+        }
+        const findingCode = normalizeSecurityFindingCode(toStr(r.finding_code));
+        const rowCount = Math.max(auditIds.length, Math.round(toNum(r.total_count)));
+        const rowLatestTs = parseBqTimestamp(r.latest_event_ts);
+        const rowHasBlocked = toBool(r.has_blocked);
+        const rowBuId = toStr(r.bu_id);
+        const rowTeamId = toStr(r.team_id);
+
+        const bucketKey = `${userEmail}:${findingCode}`;
+        const existing = mergedByKey.get(bucketKey);
+        if (!existing) {
+          mergedByKey.set(bucketKey, {
+            userEmail,
+            buId: rowBuId,
+            teamId: rowTeamId,
+            findingCode,
+            totalCount: rowCount,
+            latestEventTs: rowLatestTs,
+            hasBlocked: rowHasBlocked,
+            auditIds,
+            records,
+          });
+        } else {
+          const mergedAuditIds = Array.from(new Set([...existing.auditIds, ...auditIds])).slice(0, 500);
+          const recordsById = new Map<string, GroupedSocFindingRecord>();
+          for (const rec of existing.records) recordsById.set(rec.auditId, rec);
+          for (const rec of records) {
+            if (!recordsById.has(rec.auditId)) recordsById.set(rec.auditId, rec);
+          }
+          const mergedRecords = Array.from(recordsById.values())
+            .sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs))
+            .slice(0, 200);
+          const latestEventTs =
+            Date.parse(rowLatestTs) > Date.parse(existing.latestEventTs)
+              ? rowLatestTs
+              : existing.latestEventTs;
+          mergedByKey.set(bucketKey, {
+            userEmail,
+            buId: existing.buId || rowBuId,
+            teamId: existing.teamId || rowTeamId,
+            findingCode,
+            totalCount: Math.max(mergedAuditIds.length, existing.totalCount + rowCount),
+            latestEventTs,
+            hasBlocked: existing.hasBlocked || rowHasBlocked,
+            auditIds: mergedAuditIds,
+            records: mergedRecords,
+          });
+        }
+      }
+
+      const buckets: GroupedSocFindingBucket[] = Array.from(mergedByKey.values()).sort((a, b) => {
+        if (a.hasBlocked !== b.hasBlocked) return a.hasBlocked ? -1 : 1;
+        return Date.parse(b.latestEventTs) - Date.parse(a.latestEventTs);
+      });
+
+      this.socFindingsCache.set(cacheKey, {
+        expiresAtMs: this.now() + BQ_SOC_FINDINGS_CACHE_TTL_MS,
+        value: buckets,
+      });
+      return buckets;
+    })().finally(() => {
+      this.socFindingsInflight.delete(cacheKey);
+    });
+
+    this.socFindingsInflight.set(cacheKey, job);
+    return job;
   }
 
   /**

@@ -4,19 +4,23 @@
 :root {
   /* Preline v5 Pro Light Tokens */
   --paper: #f9fafb;
+  --canvas: var(--paper);
   --card: #ffffff;
   --ink: #1e2939;
   --mid: #4a5565;
-  --muted: #6a7282;
+  --muted: #5f6775;
   --subtle: #99a1af;
   --line: #e5e7eb;
   --line-strong: #d1d5dc;
 
   /* Brand & Primary Accent */
   --plot: #155dfc;
+  --plot-fill: #155dfc;
   --plot-hover: #1447e6;
   --secondary-ink: #101828;
-  --positive: #00a63e;
+  /* Text green. Use --positive-fill for dots and bars, where text contrast does not apply. */
+  --positive: #007a33;
+  --positive-fill: #00a63e;
   --teal: #00bba7;
   --positive-soft: #ecfdf5;
   --well: #f3f4f6;
@@ -38,11 +42,11 @@
   --accent-border: #bedbff;
 
   --status-healthy-border: #bbf0d0;
-  --status-alert: #b45309;
+  --status-alert: #9a4808;
   --status-alert-bg: #fef3c7;
   --status-alert-border: #fde68a;
 
-  --status-downgraded: #c2410c;
+  --status-downgraded: #b03a0a;
   --status-downgraded-bg: #ffedd5;
   --status-downgraded-border: #fed7aa;
 
@@ -85,6 +89,7 @@
 html.dark {
   /* Preline v5 Pro Dark Mode Tokens */
   --paper: #171717;
+  --canvas: var(--paper);
   --card: #262626;
   --ink: #e5e5e5;
   --mid: #d4d4d4;
@@ -95,8 +100,10 @@ html.dark {
   --well: #323232;
   --previous: #525252;
 
-  --plot: #2b7fff;
-  --plot-hover: #155dfc;
+  /* Text/link blue passes AA (>= 5:1) on dark canvas, card and well; --plot-fill keeps white button text AA (>= 5.2:1). */
+  --plot: #60a5fa;
+  --plot-fill: #155dfc;
+  --plot-hover: #1d4ed8;
   --secondary-ink: #f3f4f6;
   --blue-1: rgb(37 99 235 / 0.22);
   --blue-2: rgb(59 130 246 / 0.38);
@@ -104,7 +111,8 @@ html.dark {
   --blue-4: #2b7fff;
   --blue-5: #60a5fa;
 
-  --positive: #22c55e;
+  --positive: #4ade80;
+  --positive-fill: #22c55e;
   --teal: #2dd4bf;
   --positive-soft: rgb(34 197 94 / 0.14);
 
@@ -122,7 +130,7 @@ html.dark {
   --status-downgraded-bg: rgb(249 115 22 / 0.16);
   --status-downgraded-border: rgb(249 115 22 / 0.35);
 
-  --status-blocked: #f87171;
+  --status-blocked: #fca5a5;
   --status-blocked-bg: rgb(239 68 68 / 0.16);
   --status-blocked-border: rgb(239 68 68 / 0.35);
   --status-blocked-hover-bg: rgb(239 68 68 / 0.26);
@@ -172,6 +180,7 @@ html.dark {
   --color-plot: var(--plot);
   --color-secondary-ink: var(--secondary-ink);
   --color-positive: var(--positive);
+  --color-positive-fill: var(--positive-fill);
   --color-teal: var(--teal);
   --color-positive-soft: var(--positive-soft);
   --color-well: var(--well);
@@ -186,7 +195,7 @@ html.dark {
   --color-chart-orange: var(--chart-orange);
 
   /* Semantic App Aliases mapped to Preline v5 Tokens */
-  --color-canvas: var(--paper);
+  --color-canvas: var(--canvas);
   --color-surface: var(--card);
   --color-surface-subtle: var(--well);
   --color-surface-hover: var(--surface-hover);
@@ -226,7 +235,24 @@ html.dark {
   --color-chart-third-party: var(--blue-5);
   --color-chart-cache: var(--previous);
 
-  /* Typography */
+  /*
+    Typography: six sizes and no others. The built-in Tailwind sizes are switched off so that a
+    size outside this list has no effect and is easy to notice.
+  */
+  --text-*: initial;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --text-small: 0.8125rem;
+  --text-small--line-height: 1.25rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-lead: 1rem;
+  --text-lead--line-height: 1.5rem;
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.75rem;
+  --text-display: 1.75rem;
+  --text-display--line-height: 2.25rem;
+
   --font-sans: "Inter", "Noto Sans Thai", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
@@ -240,7 +266,7 @@ html.dark {
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: var(--paper);
+    background-color: var(--canvas);
     color: var(--ink);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
@@ -250,7 +276,9 @@ html.dark {
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: var(--paper);
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    background-color: var(--canvas);
     color: var(--ink);
   }
 
@@ -265,8 +293,15 @@ html.dark {
   }
 }
 
-/* Precision Tabular Numerals for financial figures, percentages, token counts, latencies, and API keys */
+/* Aligned digits for money, percentages, counts and times */
 .font-mono-tabular {
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+code,
+kbd,
+pre,
+.font-code {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums lining-nums;
 }
@@ -323,7 +358,7 @@ html.dark {
     border-radius: 9999px;
     background-color: var(--secondary-ink);
     color: var(--card);
-    font-size: 0.6875rem;
+    font-size: 0.75rem;
     line-height: 1;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
@@ -397,7 +432,7 @@ html.dark {
 
   .ledger-hint {
     margin-top: 0.25rem;
-    font-size: 0.6875rem;
+    font-size: 0.75rem;
     line-height: 1rem;
     color: var(--muted);
   }
@@ -429,15 +464,15 @@ html.dark {
     justify-content: center;
     gap: 0.4rem;
     white-space: nowrap;
-    background-color: var(--plot);
+    background-color: var(--plot-fill);
     color: #ffffff;
     font-weight: 500;
     font-size: 0.8125rem;
     line-height: 1.25rem;
     padding: 0.45rem 0.9rem;
     border-radius: 8px;
-    border: 1px solid var(--plot);
-    box-shadow: 0 1px 2px color-mix(in srgb, var(--plot) 22%, transparent);
+    border: 1px solid var(--plot-fill);
+    box-shadow: 0 1px 2px color-mix(in srgb, var(--plot-fill) 22%, transparent);
     transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease, box-shadow 140ms ease;
   }
 
@@ -516,10 +551,8 @@ html.dark {
 
   /* Crisp Preline Table Header */
   .ledger-th {
-    font-size: 0.6875rem;
+    font-size: 0.75rem;
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
     color: var(--muted);
     background-color: var(--paper);
     border-bottom: 1px solid var(--line);
@@ -541,6 +574,16 @@ html.dark {
     font-weight: 600;
     color: var(--positive);
     font-variant-numeric: tabular-nums;
+  }
+
+  @media (max-width: 639px) {
+    .ledger-btn-primary,
+    .ledger-btn-secondary,
+    .ledger-btn-danger,
+    .ledger-input,
+    .preline-search-soft {
+      min-height: 2.5rem;
+    }
   }
 }
 

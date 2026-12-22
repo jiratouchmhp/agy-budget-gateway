@@ -1,31 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  ROLE_DESCRIPTIONS,
-  type BusinessUnitNode,
-  type IdpProvider,
-  type OpsCapabilities,
-  type OrgNode,
-  type TeamNode,
-  type UserNode,
-  type UserRole,
-  type UserStatus,
+import type {
+  BusinessUnitNode,
+  IdpProvider,
+  OpsCapabilities,
+  OrgNode,
+  TeamNode,
+  UserNode,
+  UserRole,
+  UserStatus,
 } from '@agy/shared';
-import {
-  Building2,
-  Check,
-  Copy,
-  DollarSign,
-  Eye,
-  EyeOff,
-  Flame,
-  KeyRound,
-  Layers,
-  RefreshCw,
-  Save,
-  ShieldCheck,
-  UserPlus,
-  Users,
-} from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, RefreshCw } from 'lucide-react';
 import {
   createBusinessUnit,
   createTeam,
@@ -36,11 +20,10 @@ import {
   updateTeam,
   updateUser,
 } from '../api/client';
-import { formatCurrency, formatSpendPrecise, pluralize } from '../utils/format';
-import { PropertyGridRow } from './preline/PrelinePrimitives';
+import { formatDisplayCurrency, formatSpendPrecise, pluralize } from '../utils/format';
 import { SlideOverDrawer } from './SlideOverDrawer';
-import { BudgetStatusTag, StatusTag, UserStatusTag } from './StatusTag';
 import { useToast } from './ToastProvider';
+import { FactList } from './ui/Page';
 
 export type EntityDrawerState =
   | { kind: 'edit-org'; org: OrgNode }
@@ -62,6 +45,21 @@ interface CreateEntityDrawerProps {
   onSaved: () => void;
 }
 
+const PLAIN_ROLE_DESCRIPTIONS: Record<UserRole, string> = {
+  org_admin:
+    'Manages the whole organization: budgets, people, models, guardrails, sign-in settings, and audit logs.',
+  bu_admin:
+    'Manages teams, people, caps, and budget requests inside their own business unit; read-only access to models and settings.',
+  team_manager:
+    'Sees their team’s spend, edits member caps (except their own), approves team budget requests, and manages devices and keys.',
+  finops_viewer:
+    'Read-only access to organization spend, savings, adoption, chargeback, and system health.',
+  security_auditor:
+    'Read-only access to security findings, audit logs, roles, and system health; cannot change budgets or access.',
+  developer:
+    'Views their own usage, sets up their editor connection, and asks for extra budget.',
+};
+
 const UPPER_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const LOWER_CHARS = 'abcdefghijkmnopqrstuvwxyz';
 const DIGIT_CHARS = '23456789';
@@ -81,7 +79,6 @@ function generateStrongPassword(length = 16): string {
   for (let i = chars.length; i < targetLen; i += 1) {
     chars.push(ALL_PASSWORD_CHARS[bytes[i] % ALL_PASSWORD_CHARS.length]);
   }
-  // Fisher-Yates shuffle using CSPRNG
   for (let i = chars.length - 1; i > 0; i -= 1) {
     const j = bytes[targetLen + i] % (i + 1);
     const tmp = chars[i];
@@ -112,7 +109,6 @@ export function CreateEntityDrawer({
         ? isOrgAdmin
         : !actorRole || actorRole === 'org_admin';
 
-  // Shared fields
   const [orgId, setOrgId] = useState('');
   const [buId, setBuId] = useState('');
   const [teamId, setTeamId] = useState('');
@@ -128,7 +124,6 @@ export function CreateEntityDrawer({
   const [showInitialPassword, setShowInitialPassword] = useState(false);
   const [copiedInitialPassword, setCopiedInitialPassword] = useState(false);
 
-  // Edit-user local password reset state
   const [resetPanelOpen, setResetPanelOpen] = useState(false);
   const [resetPassword, setResetPassword] = useState('');
   const [showResetPassword, setShowResetPassword] = useState(false);
@@ -147,12 +142,12 @@ export function CreateEntityDrawer({
     () => organizations.find((o) => o.orgId === orgId) ?? organizations[0],
     [organizations, orgId],
   );
-  const availableBUs = useMemo(() => selectedOrg?.businessUnits ?? [], [selectedOrg]);
-  const selectedBU = useMemo(
-    () => availableBUs.find((b) => b.buId === buId) ?? availableBUs[0],
-    [availableBUs, buId],
+  const availableUnits = useMemo(() => selectedOrg?.businessUnits ?? [], [selectedOrg]);
+  const selectedUnit = useMemo(
+    () => availableUnits.find((b) => b.buId === buId) ?? availableUnits[0],
+    [availableUnits, buId],
   );
-  const availableTeams = useMemo(() => selectedBU?.teams ?? [], [selectedBU]);
+  const availableTeams = useMemo(() => selectedUnit?.teams ?? [], [selectedUnit]);
 
   useEffect(() => {
     if (!state) return;
@@ -192,12 +187,12 @@ export function CreateEntityDrawer({
     } else if (state.kind === 'team') {
       const targetOrgId = state.defaultOrgId || organizations[0]?.orgId || '';
       const org = organizations.find((o) => o.orgId === targetOrgId) ?? organizations[0];
-      const defaultBu =
+      const defaultUnit =
         org?.businessUnits.find((b) => b.buId === state.defaultBuId) ??
         org?.businessUnits.find((b) => b.active) ??
         org?.businessUnits[0];
       setOrgId(org?.orgId ?? '');
-      setBuId(defaultBu?.buId ?? '');
+      setBuId(defaultUnit?.buId ?? '');
       setName('');
       setEmail('');
       setEntityStatus('active');
@@ -213,16 +208,16 @@ export function CreateEntityDrawer({
     } else if (state.kind === 'user') {
       const targetOrgId = state.defaultOrgId || organizations[0]?.orgId || '';
       const org = organizations.find((o) => o.orgId === targetOrgId) ?? organizations[0];
-      const bu =
+      const unit =
         org?.businessUnits.find((b) => b.buId === state.defaultBuId) ??
         org?.businessUnits.find((b) => b.active) ??
         org?.businessUnits[0];
       const team =
-        bu?.teams.find((t) => t.teamId === state.defaultTeamId) ??
-        bu?.teams.find((t) => t.active) ??
-        bu?.teams[0];
+        unit?.teams.find((t) => t.teamId === state.defaultTeamId) ??
+        unit?.teams.find((t) => t.active) ??
+        unit?.teams[0];
       setOrgId(org?.orgId ?? '');
-      setBuId(bu?.buId ?? '');
+      setBuId(unit?.buId ?? '');
       setTeamId(team?.teamId ?? '');
       setName('');
       setEmail('');
@@ -248,7 +243,6 @@ export function CreateEntityDrawer({
     }
   }, [state, organizations, capabilities?.activeIdpProvider]);
 
-  // Keep teamId valid when switching BU
   useEffect(() => {
     if (!state || (state.kind !== 'user' && state.kind !== 'edit-user')) return;
     if (availableTeams.length > 0 && !availableTeams.some((t) => t.teamId === teamId)) {
@@ -271,7 +265,7 @@ export function CreateEntityDrawer({
         });
         pushToast({
           variant: 'success',
-          title: `Organization "${name.trim()}" updated`,
+          title: `Updated "${name.trim()}"`,
         });
       } else if (state.kind === 'bu') {
         await createBusinessUnit({
@@ -284,8 +278,8 @@ export function CreateEntityDrawer({
         });
         pushToast({
           variant: 'success',
-          title: `Business Unit "${name.trim()}" created`,
-          description: 'Initial budget policy provisioned and added to hierarchy.',
+          title: `Added business unit "${name.trim()}"`,
+          description: 'Its monthly budget cap is active right away.',
         });
       } else if (state.kind === 'edit-bu') {
         await updateBusinessUnit(state.bu.buId, {
@@ -296,7 +290,7 @@ export function CreateEntityDrawer({
         });
         pushToast({
           variant: 'success',
-          title: `Business Unit "${name.trim()}" updated`,
+          title: `Updated business unit "${name.trim()}"`,
         });
       } else if (state.kind === 'team') {
         await createTeam({
@@ -310,8 +304,8 @@ export function CreateEntityDrawer({
         });
         pushToast({
           variant: 'success',
-          title: `Team "${name.trim()}" created`,
-          description: 'Assigned to Business Unit with active monthly budget guardrail.',
+          title: `Added team "${name.trim()}"`,
+          description: 'Its monthly budget cap is active right away.',
         });
       } else if (state.kind === 'edit-team') {
         await updateTeam(state.team.teamId, {
@@ -323,12 +317,16 @@ export function CreateEntityDrawer({
         });
         pushToast({
           variant: 'success',
-          title: `Team "${name.trim()}" updated`,
+          title: `Updated team "${name.trim()}"`,
         });
       } else if (state.kind === 'user') {
         const trimmedPassword = initialPassword.trim();
-        if (isLocalIdpProvider(idpProvider) && trimmedPassword.length > 0 && trimmedPassword.length < 10) {
-          setError('Initial password must be at least 10 characters.');
+        if (
+          isLocalIdpProvider(idpProvider) &&
+          trimmedPassword.length > 0 &&
+          trimmedPassword.length < 10
+        ) {
+          setError('Password must be at least 10 characters.');
           setSaving(false);
           return;
         }
@@ -341,17 +339,19 @@ export function CreateEntityDrawer({
           role,
           status,
           idpProvider,
-          ...(isLocalIdpProvider(idpProvider) && trimmedPassword ? { password: trimmedPassword } : {}),
+          ...(isLocalIdpProvider(idpProvider) && trimmedPassword
+            ? { password: trimmedPassword }
+            : {}),
           monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
           dailyUsdLimit: dailyUsdLimit.trim() !== '' ? Number(dailyUsdLimit) : null,
         });
         pushToast({
           variant: 'success',
-          title: `Provisioned ${name.trim()}`,
+          title: `Added ${name.trim()}`,
           description:
             isLocalIdpProvider(idpProvider) && trimmedPassword
-              ? 'Local account, initial password, and budget ceilings are active.'
-              : 'User account and budget ceilings are immediately active.',
+              ? 'Account, password, and budget caps are active right away.'
+              : 'Account and budget caps are active right away.',
         });
       } else if (state.kind === 'edit-user') {
         await updateUser(state.user.userId, {
@@ -364,13 +364,13 @@ export function CreateEntityDrawer({
         pushToast({
           variant: 'success',
           title: `Updated ${name.trim()}`,
-          description: 'Team assignment, role, and lifecycle status saved.',
+          description: 'Team, role, and account status were saved.',
         });
       }
       onSaved();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Operation failed');
+      setError(err instanceof Error ? err.message : 'Could not save changes. Try again.');
     } finally {
       setSaving(false);
     }
@@ -393,11 +393,11 @@ export function CreateEntityDrawer({
       pushToast({
         variant: 'success',
         title: `Password updated for ${state.user.displayName}`,
-        description: 'New local sign-in password is active immediately.',
+        description: 'They can sign in with the new password right away.',
       });
       onSaved();
     } catch (err) {
-      setResetPasswordError(err instanceof Error ? err.message : 'Failed to update password');
+      setResetPasswordError(err instanceof Error ? err.message : 'Could not update password.');
     } finally {
       setSavingPassword(false);
     }
@@ -417,30 +417,30 @@ export function CreateEntityDrawer({
     } catch {
       pushToast({
         variant: 'warning',
-        title: 'Clipboard unavailable',
-        description: 'Copy the password manually from the input field.',
+        title: 'Could not copy automatically',
+        description: 'Copy the password directly from the field.',
       });
     }
   }
 
   const titleMap = {
-    'edit-org': 'Edit Organization',
-    bu: 'New Business Unit',
-    'edit-bu': 'Edit Business Unit',
-    team: 'New Engineering Team',
-    'edit-team': 'Edit Engineering Team',
-    user: 'Provision User',
-    'edit-user': 'Edit & Reassign User',
+    'edit-org': 'Edit organization',
+    bu: 'Add business unit',
+    'edit-bu': 'Edit business unit',
+    team: 'Add team',
+    'edit-team': 'Edit team',
+    user: 'Add person',
+    'edit-user': 'Edit person',
   };
 
   const subtitleMap = {
-    'edit-org': 'Update organization display name and finance cost center.',
-    bu: 'Create a top-level cost center under your Organization with its own monthly ceiling.',
-    'edit-bu': 'Update Business Unit name, finance cost center, owner email, or lifecycle status.',
-    team: 'Create a team under a Business Unit with manager approval routing.',
-    'edit-team': 'Rename team, move to another Business Unit, update manager email, or deactivate.',
-    user: 'Bind a developer identity to a BU/Team with personal monthly & daily loop guardrails.',
-    'edit-user': 'Reassign BU/Team membership, change RBAC role, or suspend/reactivate account.',
+    'edit-org': 'Update the organization name and finance cost centre.',
+    bu: 'Create a business unit with its own monthly budget cap.',
+    'edit-bu': 'Update the business unit name, cost centre, owner, or status.',
+    team: 'Create a team inside a business unit with its own monthly cap.',
+    'edit-team': 'Rename the team, move it to another unit, change its manager, or archive it.',
+    user: 'Give someone access in a team with their own monthly and daily caps.',
+    'edit-user': 'Move someone to another team, change their role, or update their status.',
   };
 
   const isEditMode =
@@ -448,33 +448,13 @@ export function CreateEntityDrawer({
     state?.kind === 'edit-bu' ||
     state?.kind === 'edit-team' ||
     state?.kind === 'edit-user';
-  const isEditingIdpManagedUser =
+  const isEditingSyncedUser =
     state?.kind === 'edit-user' && !isLocalIdpProvider(state.user.idpProvider);
-  const isRoleIdpManaged =
-    isEditingIdpManagedUser && capabilities?.roleManagementMode !== 'platform_managed';
+  const isRoleDirectoryManaged =
+    isEditingSyncedUser && capabilities?.roleManagementMode !== 'platform_managed';
   const canResetLocalPassword =
     state?.kind === 'edit-user' &&
     (isLocalIdpProvider(state.user.idpProvider) || userHasLocalPassword);
-
-  const summaryScopeBadge =
-    state?.kind === 'edit-org'
-      ? 'Organization'
-      : state?.kind === 'bu' || state?.kind === 'edit-bu'
-        ? 'Business Unit'
-        : state?.kind === 'team' || state?.kind === 'edit-team'
-          ? 'Team'
-          : 'User';
-
-  const summaryEntityId =
-    state?.kind === 'edit-org'
-      ? state.org.orgId
-      : state?.kind === 'edit-bu'
-        ? state.bu.buId
-        : state?.kind === 'edit-team'
-          ? state.team.teamId
-          : state?.kind === 'edit-user'
-            ? state.user.userId
-            : null;
 
   const existingMetrics =
     state?.kind === 'edit-org'
@@ -486,6 +466,21 @@ export function CreateEntityDrawer({
           : state?.kind === 'edit-user'
             ? state.user
             : null;
+
+  const summaryFacts = existingMetrics
+    ? [
+        {
+          label: 'Used this month',
+          value: `${formatSpendPrecise(existingMetrics.monthlySpendUsd)} (${pluralize(existingMetrics.requestCount, 'request')})`,
+        },
+        {
+          label: 'Monthly cap',
+          value: existingMetrics.policy.monthlyUncapped
+            ? 'No cap'
+            : formatDisplayCurrency(existingMetrics.effectiveLimitUsd, { decimals: 0 }),
+        },
+      ]
+    : [];
 
   return (
     <SlideOverDrawer
@@ -513,141 +508,46 @@ export function CreateEntityDrawer({
             className="ledger-btn-primary"
             disabled={saving}
           >
-            {isEditMode ? <Save className="size-3.5" strokeWidth={1.75} /> : null}
-            {!isEditMode && state?.kind === 'bu' ? (
-              <Building2 className="size-3.5" strokeWidth={1.75} />
-            ) : null}
-            {!isEditMode && state?.kind === 'team' ? (
-              <Users className="size-3.5" strokeWidth={1.75} />
-            ) : null}
-            {!isEditMode && state?.kind === 'user' ? (
-              <UserPlus className="size-3.5" strokeWidth={1.75} />
-            ) : null}
             {saving
               ? 'Saving…'
               : isEditMode
-                ? 'Save Changes'
+                ? 'Save changes'
                 : state
                   ? titleMap[state.kind]
-                  : 'Create'}
+                  : 'Save'}
           </button>
         </>
       }
     >
       {state ? (
         <form id="entity-crud-form" onSubmit={handleSubmit} className="space-y-5">
-          {/* Preline CRM Notion-Style PropertyGridRow Summary Header */}
-          <div className="rounded-xl border border-line bg-paper/60 px-4 py-1.5">
-            <PropertyGridRow icon={<Layers className="size-3.5" />} label="Scope">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid uppercase">
-                  {summaryScopeBadge}
-                </span>
-                <span className="truncate font-medium text-ink">
-                  {name.trim() || (isEditMode ? 'Untitled' : `New ${summaryScopeBadge}`)}
-                </span>
-                {summaryEntityId ? (
-                  <code className="font-mono-tabular text-[11px] text-muted">
-                    {summaryEntityId}
-                  </code>
-                ) : selectedBU && state.kind !== 'bu' ? (
-                  <span className="truncate text-[11px] text-muted">under {selectedBU.name}</span>
-                ) : selectedOrg ? (
-                  <span className="truncate text-[11px] text-muted">under {selectedOrg.name}</span>
-                ) : null}
-              </div>
-            </PropertyGridRow>
-
-            <PropertyGridRow icon={<Flame className="size-3.5" />} label="Current Burn">
-              {existingMetrics ? (
-                <div className="flex flex-wrap items-center gap-2 font-mono-tabular">
-                  <span className="font-semibold text-ink">
-                    {formatSpendPrecise(existingMetrics.monthlySpendUsd)}
-                  </span>
-                  <span className="text-[11px] text-muted">
-                    MTD · {pluralize(existingMetrics.requestCount, 'req')}
-                  </span>
-                </div>
-              ) : (
-                <span className="font-mono-tabular text-xs text-muted">$0.00 (New provision)</span>
-              )}
-            </PropertyGridRow>
-
-            <PropertyGridRow icon={<DollarSign className="size-3.5" />} label="Monthly Cap">
-              {existingMetrics ? (
-                <span className="font-mono-tabular font-semibold text-ink">
-                  {existingMetrics.policy.monthlyUncapped
-                    ? 'Uncapped'
-                    : formatCurrency(existingMetrics.effectiveLimitUsd, 0)}
-                </span>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2 font-mono-tabular">
-                  <span className="font-semibold text-ink">
-                    {monthlyUsdLimit ? formatCurrency(Number(monthlyUsdLimit) || 0, 0) : 'Default'}
-                  </span>
-                  {state.kind === 'user' && dailyUsdLimit.trim() !== '' ? (
-                    <span className="text-[11px] text-muted">
-                      · {formatCurrency(Number(dailyUsdLimit) || 0, 0)}/day
-                    </span>
-                  ) : null}
-                </div>
-              )}
-            </PropertyGridRow>
-
-            <PropertyGridRow
-              icon={<ShieldCheck className="size-3.5" />}
-              label="Guardrail Status"
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                {existingMetrics ? (
-                  <>
-                    <BudgetStatusTag status={existingMetrics.status} />
-                    {state.kind === 'edit-user' ? (
-                      <UserStatusTag status={status} />
-                    ) : (
-                      <StatusTag
-                        label={entityStatus === 'active' ? 'Active' : 'Archived'}
-                        tone={entityStatus === 'active' ? 'healthy' : 'neutral'}
-                      />
-                    )}
-                  </>
-                ) : (
-                  <StatusTag label="Active on provision" tone="cobalt" />
-                )}
-              </div>
-            </PropertyGridRow>
-          </div>
+          {summaryFacts.length > 0 ? (
+            <FactList items={summaryFacts} className="border-y border-line" />
+          ) : null}
 
           {error ? (
             <div
               role="alert"
-              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
+              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
             >
               {error}
             </div>
           ) : null}
 
-          {isEditingIdpManagedUser ? (
-            <div
+          {isEditingSyncedUser ? (
+            <p
               data-testid="edit-user-idp-managed-notice"
-              className="rounded-xl border border-line bg-paper/70 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-mid"
+              className="border-l-2 border-line-strong pl-3 text-small text-mid"
             >
-              <strong className="font-semibold text-ink">IdP-synced account:</strong> Fields tagged{' '}
-              <span className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                IdP-managed
-              </span>{' '}
-              are synchronized from corporate directory group mappings and may be updated on the
-              next IdP sync. Manual admin suspensions are preserved across sync runs.
-            </div>
+              This account is synced from your company sign-in directory. Fields marked “Synced” may
+              be updated on the next directory sync; manual suspensions stay in place.
+            </p>
           ) : null}
 
-          {/* Hierarchy Placement Section */}
           {(!isEditMode && organizations.length > 1) ||
           (state.kind !== 'edit-org' && state.kind !== 'bu' && state.kind !== 'edit-bu') ? (
-            <section className="space-y-4 border-t border-line pt-4">
-              <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                Hierarchy Placement
-              </h3>
+            <section className="space-y-4">
+              <h3 className="text-body font-semibold text-ink">Placement</h3>
 
               {!isEditMode && organizations.length > 1 ? (
                 <div>
@@ -662,7 +562,7 @@ export function CreateEntityDrawer({
                   >
                     {organizations.map((org) => (
                       <option key={org.orgId} value={org.orgId}>
-                        {org.name} ({org.orgId})
+                        {org.name}
                       </option>
                     ))}
                   </select>
@@ -675,13 +575,11 @@ export function CreateEntityDrawer({
               state.kind === 'edit-user' ? (
                 <div>
                   <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <label htmlFor="entity-bu" className="block text-xs font-medium text-mid">
-                      Business Unit
+                    <label htmlFor="entity-bu" className="text-caption font-medium text-mid">
+                      Business unit
                     </label>
-                    {isEditingIdpManagedUser ? (
-                      <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                        IdP-managed
-                      </span>
+                    {isEditingSyncedUser ? (
+                      <span className="text-caption text-muted">Synced</span>
                     ) : null}
                   </div>
                   <select
@@ -692,20 +590,20 @@ export function CreateEntityDrawer({
                     required
                     className="ledger-input"
                   >
-                    {availableBUs.map((bu) => (
+                    {availableUnits.map((unit) => (
                       <option
-                        key={bu.buId}
-                        value={bu.buId}
-                        disabled={!bu.active && bu.buId !== buId}
+                        key={unit.buId}
+                        value={unit.buId}
+                        disabled={!unit.active && unit.buId !== buId}
                       >
-                        {bu.name} ({bu.buId}){!bu.active ? ' · Archived' : ''}
+                        {unit.name}
+                        {!unit.active ? ' (archived)' : ''}
                       </option>
                     ))}
                   </select>
                   {state.kind === 'edit-team' ? (
                     <p className="ledger-hint">
-                      Moving a team automatically updates its members&apos; Business Unit and syncs
-                      Redis caps.
+                      Moving this team moves all of its members into the chosen unit right away.
                     </p>
                   ) : null}
                 </div>
@@ -714,13 +612,11 @@ export function CreateEntityDrawer({
               {state.kind === 'user' || state.kind === 'edit-user' ? (
                 <div>
                   <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <label htmlFor="entity-team" className="block text-xs font-medium text-mid">
+                    <label htmlFor="entity-team" className="text-caption font-medium text-mid">
                       Team
                     </label>
-                    {isEditingIdpManagedUser ? (
-                      <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                        IdP-managed
-                      </span>
+                    {isEditingSyncedUser ? (
+                      <span className="text-caption text-muted">Synced</span>
                     ) : null}
                   </div>
                   <select
@@ -737,7 +633,8 @@ export function CreateEntityDrawer({
                         value={team.teamId}
                         disabled={!team.active && team.teamId !== teamId}
                       >
-                        {team.name} ({team.teamId}){!team.active ? ' · Archived' : ''}
+                        {team.name}
+                        {!team.active ? ' (archived)' : ''}
                       </option>
                     ))}
                   </select>
@@ -746,21 +643,18 @@ export function CreateEntityDrawer({
             </section>
           ) : null}
 
-          {/* Identity & Metadata Section */}
           <section className="space-y-4 border-t border-line pt-4">
-            <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-              Identity &amp; Ownership
-            </h3>
+            <h3 className="text-body font-semibold text-ink">Details</h3>
 
             <div>
               <label htmlFor="entity-name" className="ledger-label">
                 {state.kind === 'edit-org'
-                  ? 'Organization Name'
+                  ? 'Organization name'
                   : state.kind === 'user' || state.kind === 'edit-user'
-                    ? 'Full Display Name'
+                    ? 'Full name'
                     : state.kind === 'bu' || state.kind === 'edit-bu'
-                      ? 'Business Unit Name'
-                      : 'Team Name'}
+                      ? 'Business unit name'
+                      : 'Team name'}
               </label>
               <input
                 id="entity-name"
@@ -772,7 +666,7 @@ export function CreateEntityDrawer({
                   state.kind === 'edit-org'
                     ? 'e.g. Acme Engineering'
                     : state.kind === 'bu' || state.kind === 'edit-bu'
-                      ? 'e.g. Cloud Infrastructure'
+                      ? 'e.g. Core Platform'
                       : state.kind === 'team' || state.kind === 'edit-team'
                         ? 'e.g. Payments Core'
                         : 'e.g. Jordan Kim'
@@ -795,33 +689,33 @@ export function CreateEntityDrawer({
                   value={state.org.orgId}
                   disabled
                   readOnly
-                  className="ledger-input font-mono-tabular"
+                  className="ledger-input font-code"
                 />
-                <p className="ledger-hint">Immutable organization identifier.</p>
+                <p className="ledger-hint">Cannot be changed after setup.</p>
               </div>
             ) : null}
 
             {state.kind === 'bu' || state.kind === 'team' ? (
               <div>
                 <label htmlFor="entity-slug" className="ledger-label">
-                  Slug Identifier
+                  Short ID (optional)
                 </label>
                 <input
                   id="entity-slug"
                   type="text"
-                  placeholder={state.kind === 'bu' ? 'bu-cloud-infra' : 'team-payments-core'}
+                  placeholder={state.kind === 'bu' ? 'bu-core-platform' : 'team-payments-core'}
                   value={slugId}
                   onChange={(e) => setSlugId(e.target.value)}
-                  className="ledger-input font-mono-tabular"
+                  className="ledger-input font-code"
                 />
-                <p className="ledger-hint">Optional — auto-generated from name if left blank.</p>
+                <p className="ledger-hint">Generated from the name if you leave this blank.</p>
               </div>
             ) : null}
 
             {state.kind === 'edit-org' || state.kind === 'bu' || state.kind === 'edit-bu' ? (
               <div>
                 <label htmlFor="entity-cost-center" className="ledger-label">
-                  {state.kind === 'edit-org' ? 'Cost Center' : 'Finance Cost Center Code'}
+                  Cost centre code (optional)
                 </label>
                 <input
                   id="entity-cost-center"
@@ -832,26 +726,22 @@ export function CreateEntityDrawer({
                   onChange={(e) => setCostCenter(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
-                {state.kind === 'edit-org' ? (
-                  <p className="ledger-hint">Optional finance chargeback cost center code.</p>
-                ) : null}
+                <p className="ledger-hint">Used on monthly chargeback reports.</p>
               </div>
             ) : null}
 
             {state.kind !== 'edit-org' ? (
               <div>
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="entity-email" className="ledger-label">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label htmlFor="entity-email" className="text-caption font-medium text-mid">
                     {state.kind === 'bu' || state.kind === 'edit-bu'
-                      ? 'BU Admin Email'
+                      ? 'Unit owner email (optional)'
                       : state.kind === 'team' || state.kind === 'edit-team'
-                        ? 'Team Manager Email'
-                        : 'Corporate Email'}
+                        ? 'Team manager email'
+                        : 'Work email'}
                   </label>
-                  {isEditingIdpManagedUser ? (
-                    <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                      IdP-managed
-                    </span>
+                  {isEditingSyncedUser ? (
+                    <span className="text-caption text-muted">Synced</span>
                   ) : null}
                 </div>
                 <input
@@ -865,27 +755,25 @@ export function CreateEntityDrawer({
                   placeholder="name@company.example.com"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className="ledger-input font-mono-tabular"
+                  className="ledger-input"
                 />
-                {state.kind === 'bu' || state.kind === 'edit-bu' ? (
-                  <p className="ledger-hint">
-                    Optional primary finance owner for this Business Unit.
-                  </p>
-                ) : null}
               </div>
             ) : null}
 
             {state.kind === 'team' || state.kind === 'edit-team' ? (
               <div>
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="entity-team-expires-at" className="ledger-label">
-                    Cohort Expiry Date (Optional)
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="entity-team-expires-at"
+                    className="text-caption font-medium text-mid"
+                  >
+                    End date for temporary group (optional)
                   </label>
                   {expiresAtDate ? (
                     <button
                       type="button"
                       onClick={() => setExpiresAtDate('')}
-                      className="text-[11px] font-medium text-plot hover:underline"
+                      className="text-caption font-medium text-plot hover:underline"
                     >
                       Clear date
                     </button>
@@ -900,8 +788,7 @@ export function CreateEntityDrawer({
                   className="ledger-input font-mono-tabular"
                 />
                 <p className="ledger-hint">
-                  Optional UTC end-of-day expiry for time-boxed cohorts or pilot grants (leave empty
-                  for ongoing teams).
+                  Leave blank for an ongoing team. Useful for short pilots or contractor groups.
                 </p>
               </div>
             ) : null}
@@ -918,15 +805,15 @@ export function CreateEntityDrawer({
                   className="ledger-input"
                 >
                   <option value="active">Active</option>
-                  <option value="inactive">Inactive (Archive from active hierarchy)</option>
+                  <option value="inactive">Archived</option>
                 </select>
                 {entityStatus === 'inactive' ? (
-                  <p className="mt-1.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-2.5 py-1.5 text-[11.5px] text-status-alert">
+                  <p className="mt-1.5 text-small text-status-alert">
                     {state.kind === 'edit-bu' && state.bu.userCount > 0
-                      ? `Warning: ${state.bu.userCount.toLocaleString('en-US')} user(s) still belong to this Business Unit. Reassign active members before archiving.`
+                      ? `${pluralize(state.bu.userCount, 'person', 'people')} still belong to this unit. Move them before archiving.`
                       : state.kind === 'edit-team' && state.team.userCount > 0
-                        ? `Warning: ${state.team.userCount.toLocaleString('en-US')} user(s) still belong to this Team. Historical MTD spend stays visible under archived teams.`
-                        : 'Deactivating hides this scope from new assignments while preserving historical FinOps logs.'}
+                        ? `${pluralize(state.team.userCount, 'person', 'people')} still belong to this team. Past spend stays visible when you show archived teams.`
+                        : 'Archiving hides this from new assignments while keeping past spend records.'}
                   </p>
                 ) : null}
               </div>
@@ -936,14 +823,12 @@ export function CreateEntityDrawer({
               <div className="space-y-4">
                 <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
                   <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="entity-role" className="ledger-label">
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <label htmlFor="entity-role" className="text-caption font-medium text-mid">
                         Role
                       </label>
-                      {isRoleIdpManaged ? (
-                        <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                          IdP-managed
-                        </span>
+                      {isRoleDirectoryManaged ? (
+                        <span className="text-caption text-muted">Synced</span>
                       ) : null}
                     </div>
                     <select
@@ -954,17 +839,20 @@ export function CreateEntityDrawer({
                       className="ledger-input"
                     >
                       <option value="developer">Developer</option>
-                      <option value="team_manager">Team Manager</option>
-                      <option value="bu_admin">BU Admin</option>
-                      {canAssignOrgAdmin ? <option value="org_admin">Org Admin</option> : null}
-                      <option value="finops_viewer">FinOps Viewer</option>
+                      <option value="team_manager">Team manager</option>
+                      <option value="bu_admin">Unit admin</option>
+                      {canAssignOrgAdmin ? (
+                        <option value="org_admin">Organization admin</option>
+                      ) : null}
+                      <option value="finops_viewer">FinOps viewer</option>
+                      <option value="security_auditor">Security auditor</option>
                     </select>
                   </div>
 
                   {state.kind === 'user' ? (
                     <div>
                       <label htmlFor="entity-idp" className="ledger-label">
-                        Identity Provider
+                        Sign-in method
                       </label>
                       <select
                         id="entity-idp"
@@ -973,16 +861,16 @@ export function CreateEntityDrawer({
                         onChange={(e) => setIdpProvider(e.target.value as IdpProvider)}
                         className="ledger-input"
                       >
-                        <option value="standalone_local">Standalone Local (No IdP)</option>
+                        <option value="standalone_local">Local account</option>
                         <option value="gcp_cloud_identity">Google Cloud Identity</option>
                         <option value="entra_id">Microsoft Entra ID</option>
-                        <option value="generic_oidc">Generic OIDC SSO</option>
+                        <option value="generic_oidc">Company sign-in (OIDC)</option>
                       </select>
                     </div>
                   ) : (
                     <div>
                       <label htmlFor="entity-status" className="ledger-label">
-                        Account Status
+                        Account status
                       </label>
                       <select
                         id="entity-status"
@@ -992,32 +880,35 @@ export function CreateEntityDrawer({
                       >
                         <option value="active">Active</option>
                         <option value="suspended">Suspended</option>
-                        <option value="offboarded">Offboarded</option>
+                        <option value="offboarded">Left the company</option>
                       </select>
                     </div>
                   )}
                 </div>
 
-                <p
-                  data-testid="entity-role-description"
-                  className="rounded-lg border border-line bg-paper/60 px-3 py-2 text-[11.5px] leading-relaxed text-mid"
-                >
-                  {ROLE_DESCRIPTIONS[role]}
+                <p data-testid="entity-role-description" className="text-small text-mid">
+                  {PLAIN_ROLE_DESCRIPTIONS[role]}
                 </p>
 
-                {/* Initial Local Password (Create mode for standalone_local / self_serve) */}
+                {state.kind === 'edit-user' && status !== 'active' ? (
+                  <p className="text-small text-status-alert">
+                    {status === 'suspended'
+                      ? 'Suspending pauses access right away. You can restore access later.'
+                      : 'Marking someone as left the company stops their access and keeps their past spend for reporting.'}
+                  </p>
+                ) : null}
+
                 {state.kind === 'user' && isLocalIdpProvider(idpProvider) ? (
                   <div
                     data-testid="entity-initial-password-section"
-                    className="space-y-2 rounded-xl border border-line bg-paper/60 p-3.5"
+                    className="space-y-2 border-t border-line pt-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <label
                         htmlFor="entity-initial-password"
-                        className="flex items-center gap-1.5 text-xs font-medium text-ink"
+                        className="text-caption font-medium text-mid"
                       >
-                        <KeyRound className="size-3.5 text-plot" strokeWidth={1.75} />
-                        Initial Password
+                        Initial password (optional)
                       </label>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -1030,9 +921,9 @@ export function CreateEntityDrawer({
                             setShowInitialPassword(true);
                             setCopiedInitialPassword(false);
                           }}
-                          className="ledger-btn-secondary h-7 px-2 text-[11px]"
+                          className="ledger-btn-secondary h-8 px-2.5 text-caption"
                         >
-                          <RefreshCw className="size-3" strokeWidth={1.8} />
+                          <RefreshCw className="size-3" strokeWidth={1.8} aria-hidden="true" />
                           Generate
                         </button>
                         <button
@@ -1041,12 +932,12 @@ export function CreateEntityDrawer({
                           data-testid="btn-copy-initial-password"
                           disabled={!initialPassword}
                           onClick={() => void copyToClipboard(initialPassword, 'initial')}
-                          className="ledger-btn-secondary h-7 px-2 text-[11px] disabled:opacity-45"
+                          className="ledger-btn-secondary h-8 px-2.5 text-caption disabled:opacity-45"
                         >
                           {copiedInitialPassword ? (
-                            <Check className="size-3 text-positive" strokeWidth={2} />
+                            <Check className="size-3 text-positive" strokeWidth={2} aria-hidden="true" />
                           ) : (
-                            <Copy className="size-3" strokeWidth={1.8} />
+                            <Copy className="size-3" strokeWidth={1.8} aria-hidden="true" />
                           )}
                           {copiedInitialPassword ? 'Copied' : 'Copy'}
                         </button>
@@ -1059,45 +950,41 @@ export function CreateEntityDrawer({
                         type={showInitialPassword ? 'text' : 'password'}
                         minLength={initialPassword ? 10 : undefined}
                         autoComplete="new-password"
-                        placeholder="Minimum 10 characters (optional)"
+                        placeholder="At least 10 characters"
                         value={initialPassword}
                         onChange={(e) => setInitialPassword(e.target.value)}
-                        className="ledger-input pr-9 font-mono-tabular text-xs"
+                        className="ledger-input pr-10 font-code"
                       />
                       <button
                         type="button"
                         aria-label={showInitialPassword ? 'Hide password' : 'Show password'}
                         onClick={() => setShowInitialPassword((v) => !v)}
-                        className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted transition-colors hover:text-ink"
+                        className="absolute top-1/2 right-2 grid size-7 -translate-y-1/2 place-items-center rounded text-muted transition-colors hover:text-ink"
                       >
                         {showInitialPassword ? (
-                          <EyeOff className="size-3.5" strokeWidth={1.8} />
+                          <EyeOff className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
                         ) : (
-                          <Eye className="size-3.5" strokeWidth={1.8} />
+                          <Eye className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
                         )}
                       </button>
                     </div>
                     <p className="ledger-hint">
-                      Set an initial local sign-in password (10+ characters) so this user can sign
-                      in immediately without an external IdP.
+                      Lets this person sign in immediately with email and password.
                     </p>
                   </div>
                 ) : null}
 
-                {/* Reset Local Password (Edit mode for local users or users with local password) */}
                 {canResetLocalPassword ? (
                   <div
                     data-testid="entity-reset-password-section"
-                    className="space-y-3 rounded-xl border border-line bg-paper/60 p-3.5"
+                    className="space-y-3 border-t border-line pt-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <KeyRound className="size-3.5 text-plot" strokeWidth={1.75} />
-                        <span className="text-xs font-semibold text-ink">Local Password</span>
-                        <StatusTag
-                          label={userHasLocalPassword ? 'Password set' : 'No password'}
-                          tone={userHasLocalPassword ? 'healthy' : 'neutral'}
-                        />
+                      <div>
+                        <p className="text-small font-medium text-ink">Local password</p>
+                        <p className="text-caption text-muted">
+                          {userHasLocalPassword ? 'Password is set' : 'No password set yet'}
+                        </p>
                       </div>
                       <button
                         type="button"
@@ -1107,26 +994,29 @@ export function CreateEntityDrawer({
                           setResetPanelOpen((v) => !v);
                           setResetPasswordError(null);
                         }}
-                        className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                        className="ledger-btn-secondary"
                       >
-                        {resetPanelOpen ? 'Close' : 'Reset Local Password'}
+                        {resetPanelOpen ? 'Cancel reset' : 'Reset password'}
                       </button>
                     </div>
 
                     {resetPanelOpen ? (
-                      <div className="space-y-2.5 border-t border-line pt-3">
+                      <div className="space-y-2.5 pt-1">
                         {resetPasswordError ? (
                           <p
                             role="alert"
-                            className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-2.5 py-1.5 text-[11.5px] text-status-blocked"
+                            className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-2.5 py-2 text-small text-status-blocked"
                           >
                             {resetPasswordError}
                           </p>
                         ) : null}
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label htmlFor="entity-reset-password" className="text-xs font-medium text-mid">
-                            New Password (min 10 characters)
+                          <label
+                            htmlFor="entity-reset-password"
+                            className="text-caption font-medium text-mid"
+                          >
+                            New password (at least 10 characters)
                           </label>
                           <div className="flex items-center gap-1.5">
                             <button
@@ -1140,9 +1030,9 @@ export function CreateEntityDrawer({
                                 setCopiedResetPassword(false);
                                 setResetPasswordError(null);
                               }}
-                              className="ledger-btn-secondary h-7 px-2 text-[11px]"
+                              className="ledger-btn-secondary h-8 px-2.5 text-caption"
                             >
-                              <RefreshCw className="size-3" strokeWidth={1.8} />
+                              <RefreshCw className="size-3" strokeWidth={1.8} aria-hidden="true" />
                               Generate
                             </button>
                             <button
@@ -1151,12 +1041,12 @@ export function CreateEntityDrawer({
                               data-testid="btn-copy-reset-password"
                               disabled={!resetPassword}
                               onClick={() => void copyToClipboard(resetPassword, 'reset')}
-                              className="ledger-btn-secondary h-7 px-2 text-[11px] disabled:opacity-45"
+                              className="ledger-btn-secondary h-8 px-2.5 text-caption disabled:opacity-45"
                             >
                               {copiedResetPassword ? (
-                                <Check className="size-3 text-positive" strokeWidth={2} />
+                                <Check className="size-3 text-positive" strokeWidth={2} aria-hidden="true" />
                               ) : (
-                                <Copy className="size-3" strokeWidth={1.8} />
+                                <Copy className="size-3" strokeWidth={1.8} aria-hidden="true" />
                               )}
                               {copiedResetPassword ? 'Copied' : 'Copy'}
                             </button>
@@ -1169,24 +1059,24 @@ export function CreateEntityDrawer({
                             data-testid="entity-reset-password-input"
                             type={showResetPassword ? 'text' : 'password'}
                             autoComplete="new-password"
-                            placeholder="Enter or generate a 10+ character password"
+                            placeholder="Enter or generate a password"
                             value={resetPassword}
                             onChange={(e) => {
                               setResetPassword(e.target.value);
                               setResetPasswordError(null);
                             }}
-                            className="ledger-input pr-9 font-mono-tabular text-xs"
+                            className="ledger-input pr-10 font-code"
                           />
                           <button
                             type="button"
                             aria-label={showResetPassword ? 'Hide new password' : 'Show new password'}
                             onClick={() => setShowResetPassword((v) => !v)}
-                            className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted transition-colors hover:text-ink"
+                            className="absolute top-1/2 right-2 grid size-7 -translate-y-1/2 place-items-center rounded text-muted transition-colors hover:text-ink"
                           >
                             {showResetPassword ? (
-                              <EyeOff className="size-3.5" strokeWidth={1.8} />
+                              <EyeOff className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
                             ) : (
-                              <Eye className="size-3.5" strokeWidth={1.8} />
+                              <Eye className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
                             )}
                           </button>
                         </div>
@@ -1198,10 +1088,9 @@ export function CreateEntityDrawer({
                             data-testid="btn-save-reset-password"
                             disabled={savingPassword || resetPassword.trim().length < 10}
                             onClick={() => void handleSaveResetPassword()}
-                            className="ledger-btn-primary h-8 px-3 text-xs disabled:opacity-50"
+                            className="ledger-btn-secondary"
                           >
-                            <KeyRound className="size-3.5" strokeWidth={1.8} />
-                            {savingPassword ? 'Saving…' : 'Save New Password'}
+                            {savingPassword ? 'Saving…' : 'Save new password'}
                           </button>
                         </div>
                       </div>
@@ -1214,13 +1103,11 @@ export function CreateEntityDrawer({
 
           {!isEditMode ? (
             <section className="space-y-3 border-t border-line pt-4">
-              <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
-                Initial Budget Guardrails
-              </h3>
+              <h3 className="text-body font-semibold text-ink">Starting budget cap</h3>
               <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
                 <div>
                   <label htmlFor="entity-monthly-limit" className="ledger-label">
-                    Monthly Ceiling (USD)
+                    Monthly cap (USD)
                   </label>
                   <input
                     id="entity-monthly-limit"
@@ -1232,13 +1119,13 @@ export function CreateEntityDrawer({
                     onChange={(e) => setMonthlyUsdLimit(e.target.value)}
                     className="ledger-input font-mono-tabular"
                   />
-                  <p className="ledger-hint">Initial monthly budget allocation.</p>
+                  <p className="ledger-hint">Can be adjusted any time.</p>
                 </div>
 
                 {state.kind === 'user' ? (
                   <div>
                     <label htmlFor="entity-daily-limit" className="ledger-label">
-                      Daily Loop Cap (USD)
+                      Daily cap (USD)
                     </label>
                     <input
                       id="entity-daily-limit"
@@ -1249,7 +1136,7 @@ export function CreateEntityDrawer({
                       onChange={(e) => setDailyUsdLimit(e.target.value)}
                       className="ledger-input font-mono-tabular"
                     />
-                    <p className="ledger-hint">Protects against runaway agent loops.</p>
+                    <p className="ledger-hint">Stops runaway loops overnight.</p>
                   </div>
                 ) : null}
               </div>

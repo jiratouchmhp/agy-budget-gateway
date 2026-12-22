@@ -181,10 +181,10 @@ export function formatCompactUsd(usd: number | null | undefined): string {
 }
 
 /**
- * Formats actual spend amounts for Org/BU/Team summary bars and compact cards:
+ * Formats actual spend amounts for organization, unit, and team summary bars:
  * preserves 2-decimal precision for small non-zero spend ($0.01–$99.99, e.g. $2.28, $0.08)
  * and sub-cent precision below $0.01, while keeping $0 and $100+ compact whole dollars.
- * Honors the active org display currency when a non-USD currency is configured.
+ * Honors the active organization display currency when a non-USD currency is configured.
  */
 export function formatSpendPrecise(amount: number | null | undefined): string {
   const safe = typeof amount === 'number' && Number.isFinite(amount) ? amount : 0;
@@ -267,7 +267,7 @@ export function formatRelativeTime(iso: string | null | undefined): string {
 export function formatProviderLabel(provider: string): string {
   switch (provider) {
     case 'google':
-      return 'Google (1P)';
+      return 'Google';
     case 'anthropic':
       return 'Anthropic';
     case 'openai':
@@ -283,7 +283,7 @@ export function formatProviderLabel(provider: string): string {
     case 'azure_openai':
       return 'Azure OpenAI';
     case 'custom_openai':
-      return 'Custom OpenAI-Compatible';
+      return 'Custom OpenAI-compatible';
     default:
       return provider;
   }
@@ -307,23 +307,23 @@ export function formatTierLabel(tier: string): string {
 export function formatScopeLabel(scope: string): string {
   switch (scope) {
     case 'user_daily':
-      return 'User Daily';
+      return 'Daily personal';
     case 'user_monthly':
-      return 'User Monthly';
+      return 'Monthly personal';
     case 'team_monthly':
-      return 'Team Monthly';
+      return 'Team monthly';
     case 'bu_monthly':
-      return 'BU Monthly';
+      return 'Unit monthly';
     case 'org_monthly':
-      return 'Org Monthly';
+      return 'Organization monthly';
     case 'org':
       return 'Organization';
     case 'bu':
-      return 'Business Unit';
+      return 'Business unit';
     case 'team':
       return 'Team';
     case 'user':
-      return 'User';
+      return 'Person';
     default:
       return scope;
   }
@@ -332,13 +332,15 @@ export function formatScopeLabel(scope: string): string {
 export function formatRoleLabel(role: string): string {
   switch (role) {
     case 'org_admin':
-      return 'Org Admin';
+      return 'Organization admin';
     case 'bu_admin':
-      return 'BU Admin';
+      return 'Unit admin';
     case 'team_manager':
-      return 'Team Manager';
+      return 'Team manager';
     case 'finops_viewer':
-      return 'FinOps Viewer';
+      return 'FinOps viewer';
+    case 'security_auditor':
+      return 'Security auditor';
     case 'developer':
       return 'Developer';
     default:
@@ -352,11 +354,15 @@ export function formatIdpProviderLabel(provider: string): string {
       return 'Google Cloud Identity';
     case 'entra_id':
       return 'Microsoft Entra ID';
+    case 'okta':
+      return 'Okta';
+    case 'saml':
+      return 'SAML sign-in';
     case 'generic_oidc':
-      return 'Generic OIDC SSO';
+      return 'Company sign-in (OIDC)';
     case 'standalone_local':
     case 'self_serve':
-      return 'Standalone Local (No IdP)';
+      return 'Local accounts';
     default:
       return provider;
   }
@@ -365,15 +371,15 @@ export function formatIdpProviderLabel(provider: string): string {
 export function formatAuthModeLabel(mode: string): string {
   switch (mode) {
     case 'gcp_identity':
-      return 'GCP IAP / Identity';
+      return 'Google sign-in';
     case 'oidc_sso':
-      return 'OIDC SSO';
+      return 'Company sign-in (OIDC)';
     case 'local_pilot':
-      return 'Local Pilot';
+      return 'Local accounts';
     case 'self_serve':
-      return 'Standalone Local';
+      return 'Local accounts';
     case 'dev_open':
-      return 'Dev Open';
+      return 'Local development';
     default:
       return mode;
   }
@@ -382,11 +388,11 @@ export function formatAuthModeLabel(mode: string): string {
 export function formatSyncModeLabel(mode: string): string {
   switch (mode) {
     case 'directory_api_live':
-      return 'Live Directory API';
+      return 'Live directory sync';
     case 'jit_claims_only':
-      return 'JIT Claims Only';
+      return 'On sign-in only';
     case 'standalone_local':
-      return 'Standalone Local';
+      return 'Local accounts';
     default:
       return mode;
   }
@@ -397,17 +403,17 @@ export function formatAuthMethodLabel(raw: string | null | undefined): string {
   if (!trimmed) return 'Unknown';
   switch (trimmed.toLowerCase()) {
     case 'phase1_portal':
-      return 'Phase 1 Static Key';
+      return 'Key';
     case 'phase2_broker':
-      return 'Zero-Exposure Broker (DPoP)';
+      return 'Secure connection';
     case 'phase2_loopback':
-      return 'Loopback SSO';
+      return 'Local sign-in';
     case 'citizen_dpop':
-      return 'Citizen DPoP';
+      return 'Secure connection';
     case 'mtls_cert':
-      return 'mTLS Workstation Cert';
+      return 'Device certificate';
     case 'direct_paygo':
-      return 'Direct Vertex PAYG';
+      return 'Direct Vertex AI';
     default:
       return trimmed
         .replace(/[_-]+/g, ' ')
