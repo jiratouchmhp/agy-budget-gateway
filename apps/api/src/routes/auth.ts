@@ -377,6 +377,17 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
 
     const newHash = hashPassword(input.newPassword);
     await services.repo.setUserPasswordHash(authUser.userId, newHash);
+    const nextSessionVersion = await services.repo.bumpUserSessionVersion(authUser.userId);
+    const rotatedToken = await createSessionToken(
+      { ...authUser, sessionVersion: nextSessionVersion },
+      services.sessionSecret,
+    );
+    reply.header(
+      'Set-Cookie',
+      buildSessionCookieHeader(rotatedToken, {
+        secure: isSecureCookieRequest(req, services.config.nodeEnv),
+      }),
+    );
 
     await recordAdminAudit(services, req, {
       action: 'user.password_changed',
@@ -393,8 +404,12 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     return reply.code(200).send({ updated: true });
   });
 
-  // Logout (clears `agy_session` cookie)
+  // Logout (revokes server-side session version & clears `agy_session` cookie)
   app.post('/api/v1/auth/logout', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && !authUser.userId.startsWith('sa:')) {
+      await services.repo.bumpUserSessionVersion(authUser.userId);
+    }
     reply.header(
       'Set-Cookie',
       buildClearSessionCookieHeader({

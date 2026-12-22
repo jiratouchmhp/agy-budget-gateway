@@ -22,6 +22,7 @@ import {
   type FinOpsEvent,
   type ModelCatalogEntry,
   type ModelProvider,
+  type PersonalRecentRequestItem,
   type ToolCategory,
   type ToolUsageEvent,
   type User,
@@ -485,7 +486,7 @@ function mapRecentRequest(ev: FinOpsEvent): BrokerRecentRequestItem {
   const thinkingTokens = Math.max(0, Math.round(ev.thinkingTokens || 0));
   const latencyMs = Math.max(0, Math.round(ev.latencyMs || 0));
   const tokensPerSec =
-    latencyMs > 0 && outputTokens > 0
+    latencyMs > 0 && outputTokens + thinkingTokens > 0
       ? computeThroughputRates({
           timedTokens: inputTokens + cachedInputTokens + outputTokens + thinkingTokens,
           timedOutputTokens: outputTokens + thinkingTokens,
@@ -512,6 +513,43 @@ function mapRecentRequest(ev: FinOpsEvent): BrokerRecentRequestItem {
     clientSurface: ev.clientSurface || 'antigravity',
     traceId: ev.traceId || '',
   };
+}
+
+export function mapPersonalRecentRequests(
+  events: readonly FinOpsEvent[],
+  limit = RECENT_REQUESTS_LIMIT,
+): PersonalRecentRequestItem[] {
+  return events
+    .filter((ev) => !isSyntheticProbeRecord(ev))
+    .sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs))
+    .slice(0, limit)
+    .map(mapRecentRequest);
+}
+
+/**
+ * Fetches and normalizes the last N real personal inference requests for a single user
+ * (excluding synthetic `__agy_probe_*` probes), shared by `/api/v1/broker/me/usage` and `/api/v1/portal/me`.
+ */
+export async function fetchPersonalRecentRequests(
+  services: AppServices,
+  userId: string,
+  limit = RECENT_REQUESTS_LIMIT,
+): Promise<PersonalRecentRequestItem[]> {
+  const fetchLimit = Math.max(RECENT_REQUESTS_FETCH_LIMIT, limit * 2);
+  const recentEventsRes = services.bqTelemetry.isFinOpsEnabled
+    ? await services.bqTelemetry
+        .listFinOpsEvents({ userId, limit: fetchLimit })
+        .catch(() =>
+          services.repo.listFinOpsEvents({
+            userId,
+            limit: fetchLimit,
+          }),
+        )
+    : await services.repo.listFinOpsEvents({
+        userId,
+        limit: fetchLimit,
+      });
+  return mapPersonalRecentRequests(recentEventsRes.events, limit);
 }
 
 function buildDailyLimitScope(params: {
@@ -725,11 +763,10 @@ export async function buildBrokerPersonalUsage(
       errorCount: t.errorCount,
     }));
 
-  const recentRequests: BrokerRecentRequestItem[] = recentEventsRes.events
-    .filter((ev) => !isSyntheticProbeRecord(ev))
-    .sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs))
-    .slice(0, RECENT_REQUESTS_LIMIT)
-    .map(mapRecentRequest);
+  const recentRequests: BrokerRecentRequestItem[] = mapPersonalRecentRequests(
+    recentEventsRes.events,
+    RECENT_REQUESTS_LIMIT,
+  );
 
   const userPolicy = userPolicyRaw ?? makeFallbackPolicy('user', user.userId);
   const teamPolicy = teamPolicyRaw ?? makeFallbackPolicy('team', user.teamId);
@@ -787,7 +824,7 @@ export async function buildBrokerPersonalUsage(
     Boolean(options?.isRelay),
   );
   const portalUrl = endpoints.controlPlaneHost;
-  const topUpUrl = portalUrl ? `${portalUrl}/?mode=portal#topup` : '/?mode=portal#topup';
+  const topUpUrl = portalUrl ? `${portalUrl}/?mode=portal&action=topup` : '/?mode=portal&action=topup';
 
   return {
     user: {

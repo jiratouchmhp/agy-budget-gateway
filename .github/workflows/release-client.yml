@@ -21,6 +21,16 @@ on:
         required: false
         type: string
         default: ""
+      winget_package_id:
+        description: "Winget PackageIdentifier (default: Antigravity.AgyConnect; override via AGY_WINGET_PACKAGE_ID or input, e.g. ThailandGov.AgyConnect)"
+        required: false
+        type: string
+        default: ""
+      winget_publisher:
+        description: "Winget Publisher display name (default: Antigravity Enterprise Platform; override via AGY_WINGET_PUBLISHER or input)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -36,6 +46,8 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       pinned_broker_hosts: ${{ steps.meta.outputs.pinned_broker_hosts }}
       download_base_url: ${{ steps.meta.outputs.download_base_url }}
+      winget_package_id: ${{ steps.meta.outputs.winget_package_id }}
+      winget_publisher: ${{ steps.meta.outputs.winget_publisher }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,8 +57,12 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PINNED_HOSTS: ${{ inputs.pinned_broker_hosts }}
           INPUT_DOWNLOAD_BASE: ${{ inputs.download_base_url }}
+          INPUT_WINGET_PACKAGE_ID: ${{ inputs.winget_package_id }}
+          INPUT_WINGET_PUBLISHER: ${{ inputs.winget_publisher }}
           VAR_PINNED_HOSTS: ${{ vars.AGY_PINNED_BROKER_HOSTS }}
           VAR_DOWNLOAD_BASE: ${{ vars.AGY_OFFICIAL_DOWNLOAD_BASE_URL }}
+          VAR_WINGET_PACKAGE_ID: ${{ vars.AGY_WINGET_PACKAGE_ID }}
+          VAR_WINGET_PUBLISHER: ${{ vars.AGY_WINGET_PUBLISHER }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
@@ -86,16 +102,31 @@ jobs:
             exit 1
           fi
 
+          WINGET_PACKAGE_ID="${INPUT_WINGET_PACKAGE_ID:-${VAR_WINGET_PACKAGE_ID:-Antigravity.AgyConnect}}"
+          if ! printf '%s' "${WINGET_PACKAGE_ID}" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9][A-Za-z0-9_-]*)+$'; then
+            echo "ERROR: Invalid winget_package_id '${WINGET_PACKAGE_ID}' (expected Publisher.Package, e.g. Antigravity.AgyConnect)." >&2
+            exit 1
+          fi
+
+          WINGET_PUBLISHER="${INPUT_WINGET_PUBLISHER:-${VAR_WINGET_PUBLISHER:-Antigravity Enterprise Platform}}"
+          if printf '%s' "${WINGET_PUBLISHER}" | grep -qE '[\r\n<>]'; then
+            echo "ERROR: winget_publisher contains unsupported characters." >&2
+            exit 1
+          fi
+
           {
             echo "version=${VERSION}"
             echo "tag=${TAG}"
             echo "pinned_broker_hosts=${PINNED_HOSTS}"
             echo "download_base_url=${DOWNLOAD_BASE}"
+            echo "winget_package_id=${WINGET_PACKAGE_ID}"
+            echo "winget_publisher=${WINGET_PUBLISHER}"
           } >> "${GITHUB_OUTPUT}"
 
           echo "Resolved release version=${VERSION} tag=${TAG}"
           echo "Download base URL=${DOWNLOAD_BASE}"
           echo "PinnedBrokerHosts=${PINNED_HOSTS:-<unpinned>}"
+          echo "Winget=${WINGET_PACKAGE_ID} (${WINGET_PUBLISHER})"
 
   build_macos:
     name: macOS Universal .pkg (Optional Developer ID & Notarization)
@@ -439,6 +470,8 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           DOWNLOAD_BASE_URL: ${{ needs.prepare.outputs.download_base_url }}
+          WINGET_PACKAGE_ID: ${{ needs.prepare.outputs.winget_package_id }}
+          WINGET_PUBLISHER: ${{ needs.prepare.outputs.winget_publisher }}
         run: |
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/release-dist"
@@ -472,6 +505,8 @@ jobs:
           dist_dir = pathlib.Path(sys.argv[1])
           version = os.environ["RELEASE_VERSION"]
           base_url = os.environ["DOWNLOAD_BASE_URL"].rstrip("/")
+          winget_pkg_id = os.environ.get("WINGET_PACKAGE_ID", "Antigravity.AgyConnect").strip() or "Antigravity.AgyConnect"
+          winget_publisher = os.environ.get("WINGET_PUBLISHER", "Antigravity Enterprise Platform").strip() or "Antigravity Enterprise Platform"
 
           sums = {}
           for line in (dist_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
@@ -479,16 +514,22 @@ jobs:
               if len(parts) >= 2:
                   sums[parts[1].lstrip("*")] = parts[0].lower()
 
-          winget_tpl = pathlib.Path("packaging/winget/ThailandGov.AgyConnect.yaml").read_text(encoding="utf-8")
+          winget_tpl_path = pathlib.Path("packaging/winget/AgyConnect.yaml")
+          if not winget_tpl_path.exists():
+              winget_tpl_path = pathlib.Path("packaging/winget/ThailandGov.AgyConnect.yaml")
+          winget_tpl = winget_tpl_path.read_text(encoding="utf-8")
           winget_out = (
               winget_tpl
+              .replace("__WINGET_PACKAGE_ID__", winget_pkg_id)
+              .replace("__WINGET_PUBLISHER__", winget_publisher)
               .replace("__VERSION__", version)
               .replace("__DOWNLOAD_BASE_URL__", base_url)
               .replace("__SHA256_WINDOWS_AMD64_MSI__", sums["agy-connect-windows-amd64.msi"].upper())
               .replace("__SHA256_WINDOWS_ARM64_MSI__", sums["agy-connect-windows-arm64.msi"].upper())
           )
           assert not re.search(r"__[A-Z0-9_]+__", winget_out), "Unreplaced Winget template placeholder!"
-          (dist_dir / "ThailandGov.AgyConnect.yaml").write_text(winget_out, encoding="utf-8")
+          winget_out_name = f"{winget_pkg_id}.yaml"
+          (dist_dir / winget_out_name).write_text(winget_out, encoding="utf-8")
 
           brew_tpl = pathlib.Path("packaging/homebrew/agy-connect.rb").read_text(encoding="utf-8")
           brew_out = (
@@ -502,7 +543,7 @@ jobs:
           )
           assert not re.search(r"__[A-Z0-9_]+__", brew_out), "Unreplaced Homebrew template placeholder!"
           (dist_dir / "agy-connect.rb").write_text(brew_out, encoding="utf-8")
-          print("[OK] Rendered ThailandGov.AgyConnect.yaml and agy-connect.rb")
+          print(f"[OK] Rendered {winget_out_name} and agy-connect.rb")
           PY
 
       - name: Sign SHA256SUMS with Sigstore cosign keyless OIDC
@@ -549,6 +590,7 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+          WINGET_PACKAGE_ID: ${{ needs.prepare.outputs.winget_package_id }}
         run: |
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/release-dist"
@@ -563,7 +605,7 @@ jobs:
           - **Windows Per-User Installers:** \`agy-connect-windows-amd64.msi\`, \`agy-connect-windows-arm64.msi\`
           - **Linux Native Packages:** \`agy-connect-linux-amd64.{deb,rpm}\`, \`agy-connect-linux-arm64.{deb,rpm}\`
           - **Standalone CLI Binaries:** \`agy-connect-{darwin,linux,windows}-*\`
-          - **Package Manager Manifests:** \`ThailandGov.AgyConnect.yaml\` (Winget), \`agy-connect.rb\` (Homebrew)
+          - **Package Manager Manifests:** \`${WINGET_PACKAGE_ID}.yaml\` (Winget), \`agy-connect.rb\` (Homebrew)
           - **Verification:** \`SHA256SUMS\` + Sigstore keyless OIDC bundle (\`SHA256SUMS.sigstore.json\`, \`SHA256SUMS.sig\`, \`SHA256SUMS.pem\`)
           - **Compile-time PinnedBrokerHosts:** \`${PINNED_BROKER_HOSTS:-unpinned}\`
           EOF

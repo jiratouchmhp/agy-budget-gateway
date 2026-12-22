@@ -543,6 +543,37 @@ def _merge_stream_usage(request_data: Dict[str, Any], frame: Any) -> None:
     _sync_metadata_key(request_data, "_agy_stream_usage", merged)
 
 
+def _parse_cohort_expiry_epoch(raw: Any) -> Optional[float]:
+    """Parse unix seconds, unix ms, or ISO-8601 string into unix epoch seconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if v <= 0:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+        if v <= 0:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    except ValueError:
+        pass
+    try:
+        parsed_dt = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+        return parsed_dt.timestamp()
+    except ValueError:
+        return None
+
+
+_MODEL_VERSION_SUFFIX_RE = re.compile(r"(?:-\d{3,8}|@\d{3,8})$")
+
+
 def _normalize_model_id(raw_model: Any) -> str:
     """Normalize provider-prefixed, path-qualified, or effort-suffixed model IDs."""
     if not raw_model:
@@ -2005,23 +2036,178 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         except Exception:
             pass
 
-    async def _sanitize_text(self, method: str, text: str) -> Tuple[str, str, List[str]]:
+    async def _sanitize_text(
+        self,
+        method: str,
+        text: str,
+        *,
+        direction: Optional[str] = None,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Tuple[str, str, List[str]]:
         if not text:
             return "PASS", text, []
-        body_key = "userPromptData" if method == "sanitizeUserPrompt" else "modelResponseData"
+        eff_method = method
+        if not eff_method and direction:
+            eff_method = (
+                "sanitizeUserPrompt" if direction == "prompt" else "sanitizeModelResponse"
+            )
+        if direction == "prompt":
+            body_key = "userPromptData"
+        elif direction == "response":
+            body_key = "modelResponseData"
+        else:
+            body_key = (
+                "userPromptData" if eff_method == "sanitizeUserPrompt" else "modelResponseData"
+            )
+        stage = "prompt" if body_key == "userPromptData" else "response"
         try:
-            api_resp = await self._call_model_armor(method, {body_key: {"text": text}})
+            api_resp = await self._call_model_armor(eff_method, {body_key: {"text": text}})
             return self._evaluate_sanitization_result(api_resp, text)
-        except HTTPException:
+        except HTTPException as exc:
+            if exc.status_code == 503 and isinstance(request_data, dict):
+                await self._handle_model_armor_unavailable(
+                    user_api_key_dict=user_api_key_dict,
+                    data=request_data,
+                    stage=stage,
+                )
             raise
         except Exception as exc:
-            logger.exception("Native GenAI Model Armor %s failed: %s", method, exc)
+            logger.exception("Native GenAI Model Armor %s failed: %s", eff_method, exc)
             if self._fail_on_error:
+                if isinstance(request_data, dict):
+                    await self._handle_model_armor_unavailable(
+                        user_api_key_dict=user_api_key_dict,
+                        data=request_data,
+                        stage=stage,
+                    )
                 raise HTTPException(
                     status_code=503,
                     detail="Enterprise Model Armor guardrail temporarily unavailable (fail-closed).",
                 ) from exc
             return "PASS", text, []
+
+    async def _handle_model_armor_unavailable(
+        self,
+        *,
+        user_api_key_dict: Any,
+        data: Dict[str, Any],
+        stage: str,
+    ) -> None:
+        """Release pre-call inflight reservation and emit FinOps 503 telemetry on Model Armor outage."""
+        if not isinstance(data, dict):
+            return
+        if _lookup_metadata_key(data, "_agy_ma_503_handled"):
+            return
+        _sync_metadata_key(data, "_agy_ma_503_handled", True)
+
+        budget_cb = globals().get("hierarchical_budget")
+        ctx = _lookup_metadata_key(data, "_agy_ctx")
+        ma_state = _lookup_metadata_key(data, "_agy_model_armor")
+        model_armor_ms: Optional[int] = None
+        if isinstance(ma_state, dict):
+            total_ma = float(ma_state.get("prompt_ms") or 0.0) + float(
+                ma_state.get("response_ms") or 0.0
+            )
+            if total_ma > 0:
+                model_armor_ms = int(round(total_ma))
+
+        extracted_trace_id, extracted_span_id = _extract_trace_context(data)
+        already_emitted = False
+        if isinstance(ctx, dict) and ctx.get("hierarchy"):
+            hierarchy = ctx["hierarchy"]
+            request_id = str(ctx.get("request_id") or uuid.uuid4())
+            trace_id = _normalize_trace_id(ctx.get("trace_id")) or extracted_trace_id
+            span_id = str(ctx.get("span_id") or extracted_span_id)
+            requested_model = str(
+                ctx.get("requested_model")
+                or _extract_requested_model(data, default="gemini-4-hydrogen")
+            )
+            served_model = str(ctx.get("served_model") or requested_model)
+            started_ms = int(ctx.get("started_at_ms") or int(time.time() * 1000))
+            latency_ms = max(int(time.time() * 1000) - started_ms, 0)
+            auth_method = str(ctx.get("auth_method") or _extract_auth_method(user_api_key_dict))
+            client_surface = str(ctx.get("client_surface") or _extract_client_surface(data))
+            budget_check_ms = ctx.get("budget_check_ms")
+            ttft_ms = ctx.get("ttft_ms")
+            already_emitted = bool(ctx.get("_finops_emitted"))
+            ctx["_finops_emitted"] = True
+            if budget_cb is not None and not ctx.get("_settled"):
+                try:
+                    await budget_cb._settle_once(ctx, 0)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release inflight reservation after Model Armor 503: %s",
+                        exc,
+                    )
+        else:
+            hierarchy = HierarchicalBudgetCallback._extract_hierarchy(user_api_key_dict)
+            request_id = str(uuid.uuid4())
+            trace_id = extracted_trace_id
+            span_id = extracted_span_id
+            requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
+            served_model = requested_model
+            latency_ms = model_armor_ms or 0
+            auth_method = _extract_auth_method(user_api_key_dict)
+            client_surface = _extract_client_surface(data) or "antigravity"
+            budget_check_ms = None
+            ttft_ms = None
+
+        if already_emitted:
+            return
+
+        _log_structured(
+            "ERROR",
+            f"Model Armor unavailable during {stage} scan (fail-closed 503)",
+            trace_id=trace_id,
+            span_id=span_id,
+            request_id=request_id,
+            user_email=hierarchy["user_email"],
+            bu_id=hierarchy["bu_id"],
+            team_id=hierarchy["team_id"],
+            auth_method=auth_method,
+            requested_model=requested_model,
+            served_model=served_model,
+            budget_action="BLOCK",
+            triggered_scope=f"model_armor_{stage}",
+            http_status=503,
+            error_code="MODEL_ARMOR_UNAVAILABLE",
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+        )
+
+        if (
+            budget_cb is None
+            or getattr(budget_cb, "_bq_client", None) is None
+            or not getattr(budget_cb, "_bq_finops_table", "")
+        ):
+            return
+
+        budget_cb._enqueue_telemetry(
+            lambda: budget_cb._emit_finops_row(
+                request_id=request_id,
+                trace_id=trace_id,
+                hierarchy=hierarchy,
+                requested_model=requested_model,
+                served_model=served_model,
+                budget_action="BLOCK",
+                triggered_scope=f"model_armor_{stage}",
+                tokens=(0, 0, 0, 0),
+                cost_usd=0.0,
+                latency_ms=latency_ms,
+                http_status=503,
+                client_surface=client_surface,
+                auth_method=auth_method,
+                error_code="MODEL_ARMOR_UNAVAILABLE",
+                ttft_ms=ttft_ms,
+                budget_check_ms=budget_check_ms,
+                model_armor_ms=model_armor_ms,
+            ),
+            label="BigQuery FinOps insert on Model Armor 503",
+            client=budget_cb._bq_client,
+        )
 
     @staticmethod
     def _ensure_ma_state(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -2394,7 +2580,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     async def _scan_one(target_idx: int) -> Tuple[int, Tuple[str, str, List[str]]]:
                         item = scan_items[target_idx]
                         async with sem:
-                            res = await self._sanitize_text("sanitizeUserPrompt", item["text"])
+                            res = await self._sanitize_text(
+                                "sanitizeUserPrompt",
+                                item["text"],
+                                direction="prompt",
+                                request_data=data,
+                                user_api_key_dict=user_api_key_dict,
+                            )
                         if item["is_system"]:
                             await self._set_cached_system_verdict(
                                 effective_tpl, item["text"], res[0], res[1], res[2]
@@ -2468,6 +2660,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         status_code=400,
                         detail="Request blocked by Enterprise Model Armor policy.",
                     )
+            except HTTPException as exc:
+                if exc.status_code == 503:
+                    ma_state["prompt_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                    await self._handle_model_armor_unavailable(
+                        user_api_key_dict=user_api_key_dict,
+                        data=data,
+                        stage="prompt",
+                    )
+                raise
             finally:
                 ma_state["prompt_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
                 if span is not None:
@@ -2485,14 +2686,181 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         ma_state["sanitized_prompt"] = sanitized_prompt
         return data
 
+    @classmethod
+    def _collect_json_string_slots(cls, node: Any) -> List[Tuple[str, Callable[[str], None]]]:
+        """Recursively collect mutable non-empty string leaves from nested dicts/lists."""
+        slots: List[Tuple[str, Callable[[str], None]]] = []
+        if isinstance(node, dict):
+            for key, val in list(node.items()):
+                if isinstance(val, str):
+                    if val and val != "redacted-by-litellm":
+                        slots.append((val, lambda masked, d=node, k=key: d.__setitem__(k, masked)))
+                elif isinstance(val, (dict, list)):
+                    slots.extend(cls._collect_json_string_slots(val))
+        elif isinstance(node, list):
+            for idx, val in enumerate(node):
+                if isinstance(val, str):
+                    if val and val != "redacted-by-litellm":
+                        slots.append((val, lambda masked, arr=node, i=idx: arr.__setitem__(i, masked)))
+                elif isinstance(val, (dict, list)):
+                    slots.extend(cls._collect_json_string_slots(val))
+        return slots
+
+    async def _scan_response_text_slot(
+        self,
+        text: str,
+        setter: Callable[[str], None],
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Tuple[bool, str]:
+        """Scan one response text leaf via Model Armor and apply BLOCKED/MASKED/PASS handling."""
+        t0 = time.monotonic()
+        try:
+            verdict, sanitized_text, filters = await self._sanitize_text(
+                "sanitizeModelResponse",
+                text,
+                direction="response",
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+        finally:
+            ma_state["response_ms"] = round(
+                float(ma_state.get("response_ms") or 0.0)
+                + (time.monotonic() - t0) * 1000.0,
+                2,
+            )
+        ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
+        if filters:
+            for flt in filters:
+                if flt not in ma_state["matched_filters"]:
+                    ma_state["matched_filters"].append(flt)
+        if verdict == "BLOCKED":
+            ma_state["verdict"] = "BLOCKED"
+            ma_state["response_verdict"] = "BLOCKED"
+            if not observe_only:
+                raise HTTPException(
+                    status_code=400,
+                    detail="MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
+                )
+            return False, "[OBSERVED_POLICY_VIOLATION]"
+        if verdict == "MASKED":
+            mutated = False
+            if not observe_only:
+                setter(sanitized_text)
+                mutated = True
+            ma_state["response_verdict"] = self._merge_verdict(
+                ma_state["response_verdict"], "MASKED"
+            )
+            ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
+            return mutated, sanitized_text
+        ma_state["response_verdict"] = self._merge_verdict(
+            ma_state["response_verdict"], "PASS"
+        )
+        ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
+        return False, text
+
+    async def _sanitize_tool_args_value(
+        self,
+        value: Any,
+        write_back: Callable[[Any], None],
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Tuple[bool, List[str]]:
+        """Sanitize structured dict/list or JSON-string tool-call arguments preserving valid JSON."""
+        if isinstance(value, (dict, list)):
+            slots = self._collect_json_string_slots(value)
+            if not slots:
+                return False, []
+            mutated = False
+            out_texts: List[str] = []
+            for leaf_text, leaf_setter in slots:
+                did_mutate, san_txt = await self._scan_response_text_slot(
+                    leaf_text,
+                    leaf_setter,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                mutated = mutated or did_mutate
+                out_texts.append(san_txt)
+            return mutated, out_texts
+
+        if isinstance(value, str) and value and value != "redacted-by-litellm":
+            parsed: Any = None
+            parsed_ok = False
+            try:
+                parsed = json.loads(value)
+                parsed_ok = True
+            except Exception:
+                parsed_ok = False
+
+            if parsed_ok and isinstance(parsed, (dict, list)):
+                slots = self._collect_json_string_slots(parsed)
+                if not slots:
+                    return False, []
+                mutated = False
+                out_texts = []
+                for leaf_text, leaf_setter in slots:
+                    did_mutate, san_txt = await self._scan_response_text_slot(
+                        leaf_text,
+                        leaf_setter,
+                        ma_state,
+                        observe_only=observe_only,
+                        request_data=request_data,
+                        user_api_key_dict=user_api_key_dict,
+                    )
+                    mutated = mutated or did_mutate
+                    out_texts.append(san_txt)
+                if mutated and not observe_only:
+                    write_back(json.dumps(parsed, ensure_ascii=False))
+                return mutated, out_texts
+
+            if parsed_ok and isinstance(parsed, str):
+                if not parsed or parsed == "redacted-by-litellm":
+                    return False, []
+                box = [parsed]
+                did_mutate, san_txt = await self._scan_response_text_slot(
+                    parsed,
+                    lambda masked: box.__setitem__(0, masked),
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                if did_mutate and not observe_only:
+                    write_back(json.dumps(box[0], ensure_ascii=False))
+                return did_mutate, [san_txt]
+
+            # Raw non-JSON or partial JSON string fallback
+            did_mutate, san_txt = await self._scan_response_text_slot(
+                value,
+                write_back,
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            return did_mutate, [san_txt]
+
+        return False, []
+
     async def _sanitize_genai_candidates(
         self,
         response_obj: Any,
         ma_state: Dict[str, Any],
         *,
         observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
     ) -> Tuple[bool, List[str]]:
-        """Sanitize candidates[*].content.parts[*].text in-place. Returns (mutated, texts)."""
+        """Sanitize candidates[*].content.parts[*].text and functionCall.args in-place."""
         candidates = _safe_field(response_obj, "candidates")
         if not isinstance(candidates, list):
             return False, []
@@ -2506,52 +2874,42 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 continue
             for part in parts:
                 text = _safe_field(part, "text")
-                if not isinstance(text, str) or not text:
-                    continue
-                t0 = time.monotonic()
-                try:
-                    verdict, sanitized_text, filters = await self._sanitize_text(
-                        "sanitizeModelResponse", text
+                if isinstance(text, str) and text and text != "redacted-by-litellm":
+                    setter: Callable[[str], None] = (
+                        (lambda m_txt, p=part: p.__setitem__("text", m_txt))
+                        if isinstance(part, dict)
+                        else (lambda m_txt, p=part: setattr(p, "text", m_txt))
                     )
-                finally:
-                    ma_state["response_ms"] = round(
-                        float(ma_state.get("response_ms") or 0.0)
-                        + (time.monotonic() - t0) * 1000.0,
-                        2,
+                    did_mutate, san_txt = await self._scan_response_text_slot(
+                        text,
+                        setter,
+                        ma_state,
+                        observe_only=observe_only,
+                        request_data=request_data,
+                        user_api_key_dict=user_api_key_dict,
                     )
-                ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
-                if filters:
-                    for flt in filters:
-                        if flt not in ma_state["matched_filters"]:
-                            ma_state["matched_filters"].append(flt)
-                if verdict == "BLOCKED":
-                    ma_state["verdict"] = "BLOCKED"
-                    ma_state["response_verdict"] = "BLOCKED"
-                    if not observe_only:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Response blocked by Enterprise Model Armor policy.",
+                    mutated = mutated or did_mutate
+                    sanitized_texts.append(san_txt)
+
+                fc = _safe_field(part, "functionCall") or _safe_field(part, "function_call")
+                if fc is not None:
+                    args = _safe_field(fc, "args")
+                    if args is not None:
+                        write_args: Callable[[Any], None] = (
+                            (lambda val, f=fc: f.__setitem__("args", val))
+                            if isinstance(fc, dict)
+                            else (lambda val, f=fc: setattr(f, "args", val))
                         )
-                    sanitized_texts.append("[OBSERVED_POLICY_VIOLATION]")
-                    continue
-                if verdict == "MASKED":
-                    if not observe_only:
-                        if isinstance(part, dict):
-                            part["text"] = sanitized_text
-                        else:
-                            setattr(part, "text", sanitized_text)
-                        mutated = True
-                    ma_state["response_verdict"] = self._merge_verdict(
-                        ma_state["response_verdict"], "MASKED"
-                    )
-                    ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
-                    sanitized_texts.append(sanitized_text)
-                else:
-                    ma_state["response_verdict"] = self._merge_verdict(
-                        ma_state["response_verdict"], "PASS"
-                    )
-                    ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
-                    sanitized_texts.append(text)
+                        fc_mutated, fc_texts = await self._sanitize_tool_args_value(
+                            args,
+                            write_args,
+                            ma_state,
+                            observe_only=observe_only,
+                            request_data=request_data,
+                            user_api_key_dict=user_api_key_dict,
+                        )
+                        mutated = mutated or fc_mutated
+                        sanitized_texts.extend(fc_texts)
         return mutated, sanitized_texts
 
     async def _sanitize_non_native_response(
@@ -2560,79 +2918,189 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         ma_state: Dict[str, Any],
         *,
         observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
     ) -> Tuple[bool, List[str]]:
-        """Sanitize OpenAI `choices[*].message.content` or Anthropic `content[*].text` in-place."""
-        slots: List[Tuple[str, Callable[[str], None]]] = []
+        """Sanitize OpenAI text/tool_calls and Anthropic text/tool_use inputs in-place."""
+        mutated = False
+        sanitized_texts: List[str] = []
 
+        # 1. OpenAI choices[*].message / choices[*].delta (content + tool_calls + legacy function_call)
         choices = _safe_field(response_obj, "choices")
         if isinstance(choices, list):
             for ch in choices:
-                msg = _safe_field(ch, "message")
-                if msg is None:
-                    continue
-                content = _safe_field(msg, "content")
-                if isinstance(content, str) and content and content != "redacted-by-litellm":
-                    if isinstance(msg, dict):
-                        slots.append((content, lambda m_txt, m_obj=msg: m_obj.__setitem__("content", m_txt)))
-                    else:
-                        slots.append((content, lambda m_txt, m_obj=msg: setattr(m_obj, "content", m_txt)))
+                seen_objs: List[int] = []
+                for container in (_safe_field(ch, "message"), _safe_field(ch, "delta")):
+                    if container is None or id(container) in seen_objs:
+                        continue
+                    seen_objs.append(id(container))
 
+                    content = _safe_field(container, "content")
+                    if isinstance(content, str) and content and content != "redacted-by-litellm":
+                        setter: Callable[[str], None] = (
+                            (lambda m_txt, m_obj=container: m_obj.__setitem__("content", m_txt))
+                            if isinstance(container, dict)
+                            else (lambda m_txt, m_obj=container: setattr(m_obj, "content", m_txt))
+                        )
+                        did_mutate, san_txt = await self._scan_response_text_slot(
+                            content,
+                            setter,
+                            ma_state,
+                            observe_only=observe_only,
+                            request_data=request_data,
+                            user_api_key_dict=user_api_key_dict,
+                        )
+                        mutated = mutated or did_mutate
+                        sanitized_texts.append(san_txt)
+
+                    tcs = _safe_field(container, "tool_calls")
+                    if isinstance(tcs, list):
+                        for tc in tcs:
+                            fn = _safe_field(tc, "function")
+                            if fn is None:
+                                continue
+                            raw_args = _safe_field(fn, "arguments")
+                            if raw_args is None:
+                                continue
+                            write_fn_args: Callable[[Any], None] = (
+                                (lambda val, f=fn: f.__setitem__("arguments", val))
+                                if isinstance(fn, dict)
+                                else (lambda val, f=fn: setattr(f, "arguments", val))
+                            )
+                            tc_mut, tc_texts = await self._sanitize_tool_args_value(
+                                raw_args,
+                                write_fn_args,
+                                ma_state,
+                                observe_only=observe_only,
+                                request_data=request_data,
+                                user_api_key_dict=user_api_key_dict,
+                            )
+                            mutated = mutated or tc_mut
+                            sanitized_texts.extend(tc_texts)
+
+                    legacy_fc = _safe_field(container, "function_call")
+                    if legacy_fc is not None:
+                        raw_largs = _safe_field(legacy_fc, "arguments")
+                        if raw_largs is not None:
+                            write_largs: Callable[[Any], None] = (
+                                (lambda val, f=legacy_fc: f.__setitem__("arguments", val))
+                                if isinstance(legacy_fc, dict)
+                                else (lambda val, f=legacy_fc: setattr(f, "arguments", val))
+                            )
+                            l_mut, l_texts = await self._sanitize_tool_args_value(
+                                raw_largs,
+                                write_largs,
+                                ma_state,
+                                observe_only=observe_only,
+                                request_data=request_data,
+                                user_api_key_dict=user_api_key_dict,
+                            )
+                            mutated = mutated or l_mut
+                            sanitized_texts.extend(l_texts)
+
+        # 2. Anthropic content[*] (`text` and `tool_use.input`)
         anth_content = _safe_field(response_obj, "content")
         if isinstance(anth_content, list):
             for block in anth_content:
                 txt = _safe_field(block, "text")
                 if isinstance(txt, str) and txt and txt != "redacted-by-litellm":
-                    if isinstance(block, dict):
-                        slots.append((txt, lambda m_txt, b=block: b.__setitem__("text", m_txt)))
-                    else:
-                        slots.append((txt, lambda m_txt, b=block: setattr(b, "text", m_txt)))
-
-        if not slots:
-            return False, []
-
-        mutated = False
-        sanitized_texts: List[str] = []
-        for text, setter in slots:
-            t0 = time.monotonic()
-            try:
-                verdict, sanitized_text, filters = await self._sanitize_text(
-                    "sanitizeModelResponse", text
-                )
-            finally:
-                ma_state["response_ms"] = round(
-                    float(ma_state.get("response_ms") or 0.0) + (time.monotonic() - t0) * 1000.0,
-                    2,
-                )
-            ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
-            if filters:
-                for flt in filters:
-                    if flt not in ma_state["matched_filters"]:
-                        ma_state["matched_filters"].append(flt)
-            if verdict == "BLOCKED":
-                ma_state["verdict"] = "BLOCKED"
-                ma_state["response_verdict"] = "BLOCKED"
-                if not observe_only:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Response blocked by Enterprise Model Armor policy.",
+                    b_setter: Callable[[str], None] = (
+                        (lambda m_txt, b=block: b.__setitem__("text", m_txt))
+                        if isinstance(block, dict)
+                        else (lambda m_txt, b=block: setattr(b, "text", m_txt))
                     )
-                sanitized_texts.append("[OBSERVED_POLICY_VIOLATION]")
-                continue
-            if verdict == "MASKED":
-                if not observe_only:
-                    setter(sanitized_text)
-                    mutated = True
-                ma_state["response_verdict"] = self._merge_verdict(
-                    ma_state["response_verdict"], "MASKED"
+                    did_mutate, san_txt = await self._scan_response_text_slot(
+                        txt,
+                        b_setter,
+                        ma_state,
+                        observe_only=observe_only,
+                        request_data=request_data,
+                        user_api_key_dict=user_api_key_dict,
+                    )
+                    mutated = mutated or did_mutate
+                    sanitized_texts.append(san_txt)
+
+                if str(_safe_field(block, "type") or "").strip().lower() == "tool_use":
+                    tool_input = _safe_field(block, "input")
+                    if tool_input is not None:
+                        write_input: Callable[[Any], None] = (
+                            (lambda val, b=block: b.__setitem__("input", val))
+                            if isinstance(block, dict)
+                            else (lambda val, b=block: setattr(b, "input", val))
+                        )
+                        tu_mut, tu_texts = await self._sanitize_tool_args_value(
+                            tool_input,
+                            write_input,
+                            ma_state,
+                            observe_only=observe_only,
+                            request_data=request_data,
+                            user_api_key_dict=user_api_key_dict,
+                        )
+                        mutated = mutated or tu_mut
+                        sanitized_texts.extend(tu_texts)
+
+        # 3. Anthropic streaming content_block (`tool_use.input`) or delta (`text` / `partial_json`)
+        content_block = _safe_field(response_obj, "content_block")
+        if (
+            content_block is not None
+            and str(_safe_field(content_block, "type") or "").strip().lower() == "tool_use"
+        ):
+            cb_input = _safe_field(content_block, "input")
+            if cb_input is not None:
+                write_cb_in: Callable[[Any], None] = (
+                    (lambda val, b=content_block: b.__setitem__("input", val))
+                    if isinstance(content_block, dict)
+                    else (lambda val, b=content_block: setattr(b, "input", val))
                 )
-                ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
-                sanitized_texts.append(sanitized_text)
-            else:
-                ma_state["response_verdict"] = self._merge_verdict(
-                    ma_state["response_verdict"], "PASS"
+                cb_mut, cb_texts = await self._sanitize_tool_args_value(
+                    cb_input,
+                    write_cb_in,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
                 )
-                ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
-                sanitized_texts.append(text)
+                mutated = mutated or cb_mut
+                sanitized_texts.extend(cb_texts)
+
+        top_delta = _safe_field(response_obj, "delta")
+        if top_delta is not None:
+            d_txt = _safe_field(top_delta, "text")
+            if isinstance(d_txt, str) and d_txt and d_txt != "redacted-by-litellm":
+                d_setter: Callable[[str], None] = (
+                    (lambda m_txt, d=top_delta: d.__setitem__("text", m_txt))
+                    if isinstance(top_delta, dict)
+                    else (lambda m_txt, d=top_delta: setattr(d, "text", m_txt))
+                )
+                did_mutate, san_txt = await self._scan_response_text_slot(
+                    d_txt,
+                    d_setter,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                mutated = mutated or did_mutate
+                sanitized_texts.append(san_txt)
+
+            p_json = _safe_field(top_delta, "partial_json")
+            if isinstance(p_json, str) and p_json and p_json != "redacted-by-litellm":
+                write_pj: Callable[[Any], None] = (
+                    (lambda val, d=top_delta: d.__setitem__("partial_json", val))
+                    if isinstance(top_delta, dict)
+                    else (lambda val, d=top_delta: setattr(d, "partial_json", val))
+                )
+                pj_mut, pj_texts = await self._sanitize_tool_args_value(
+                    p_json,
+                    write_pj,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                mutated = mutated or pj_mut
+                sanitized_texts.extend(pj_texts)
+
         return mutated, sanitized_texts
 
     async def async_post_call_success_hook(
@@ -2658,7 +3126,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if mode == "disabled":
             return response
 
-        ma_state = self._ensure_ma_state(data if isinstance(data, dict) else {})
+        req_data = data if isinstance(data, dict) else {}
+        ma_state = self._ensure_ma_state(req_data)
         with _otel_span(
             "agy.model_armor.response",
             data,
@@ -2667,11 +3136,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             try:
                 if has_candidates:
                     _, texts = await self._sanitize_genai_candidates(
-                        response, ma_state, observe_only=(mode == "observe_only")
+                        response,
+                        ma_state,
+                        observe_only=(mode == "observe_only"),
+                        request_data=req_data,
+                        user_api_key_dict=user_api_key_dict,
                     )
                 else:
                     _, texts = await self._sanitize_non_native_response(
-                        response, ma_state, observe_only=(mode == "observe_only")
+                        response,
+                        ma_state,
+                        observe_only=(mode == "observe_only"),
+                        request_data=req_data,
+                        user_api_key_dict=user_api_key_dict,
                     )
             except HTTPException as exc:
                 if span is not None:
@@ -2683,10 +3160,16 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
                     await self._emit_blocked_audit(
                         user_api_key_dict=user_api_key_dict,
-                        data=data if isinstance(data, dict) else {},
+                        data=req_data,
                         stage="response",
                         matched_filters=list(ma_state.get("matched_filters") or []),
                         sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+                    )
+                elif exc.status_code == 503:
+                    await self._handle_model_armor_unavailable(
+                        user_api_key_dict=user_api_key_dict,
+                        data=req_data,
+                        stage="response",
                     )
                 raise
             if span is not None:
@@ -2723,15 +3206,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             headers["X-AGY-Model-Armor-Findings"] = ",".join(str(f) for f in findings)
         return headers
 
-    @staticmethod
-    def _parse_sse_frame_text(
+    @classmethod
+    def _parse_sse_frame_channels(
+        cls,
         raw_event: str,
         request_data: Dict[str, Any],
-    ) -> Tuple[Optional[Dict[str, Any]], List[str], str, List[Callable[[str], None]], bool]:
-        """Parse one SSE event, capture usage metadata, and extract mutable text slots.
-
-        Returns `(frame, other_lines, combined_text, slot_setters, is_terminal)`.
-        """
+    ) -> Dict[str, Any]:
+        """Parse one SSE event into separate text, tool-arg delta, and structured-tool channels."""
         lines = raw_event.splitlines()
         data_lines: List[str] = []
         other_lines: List[str] = []
@@ -2741,29 +3222,49 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             else:
                 other_lines.append(line)
 
+        empty_res: Dict[str, Any] = {
+            "frame": None,
+            "other_lines": other_lines,
+            "text": "",
+            "text_setters": [],
+            "tool_delta_text": "",
+            "tool_delta_setters": [],
+            "tool_delta_index": None,
+            "has_structured_tools": False,
+            "structured_tool_slots": [],
+            "is_terminal": False,
+            "is_block_stop": False,
+        }
         if not data_lines:
-            return None, other_lines, "", [], False
+            return empty_res
 
         payload_str = "\n".join(data_lines).strip()
         if not payload_str or payload_str == "[DONE]":
-            return None, other_lines, "", [], payload_str == "[DONE]"
+            empty_res["is_terminal"] = payload_str == "[DONE]"
+            return empty_res
 
         try:
             frame = json.loads(payload_str)
         except json.JSONDecodeError:
-            return None, other_lines, "", [], False
+            return empty_res
 
         if not isinstance(frame, dict):
-            return None, other_lines, "", [], False
+            return empty_res
 
         # Capture stream usageMetadata / OpenAI usage / Anthropic message_start usage
         _merge_stream_usage(request_data, frame)
 
         texts: List[str] = []
-        setters: List[Callable[[str], None]] = []
+        text_setters: List[Callable[[str], None]] = []
+        tool_delta_texts: List[str] = []
+        tool_delta_setters: List[Callable[[str], None]] = []
+        tool_delta_index: Optional[int] = None
+        structured_tool_slots: List[Tuple[str, Callable[[str], None]]] = []
+        has_structured_tools = False
         is_terminal = False
+        is_block_stop = False
 
-        # 1. Native GenAI candidates[*].content.parts[*].text
+        # 1. Native GenAI candidates[*].content.parts[*].text & functionCall.args
         candidates = frame.get("candidates")
         if isinstance(candidates, list):
             for cand in candidates:
@@ -2776,11 +3277,26 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if not isinstance(parts, list):
                     continue
                 for part in parts:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                    if not isinstance(part, dict):
+                        continue
+                    if isinstance(part.get("text"), str) and part["text"]:
                         texts.append(part["text"])
-                        setters.append(lambda val, p=part: p.__setitem__("text", val))
+                        text_setters.append(lambda val, p=part: p.__setitem__("text", val))
+                    fc = part.get("functionCall") or part.get("function_call")
+                    if isinstance(fc, dict) and fc.get("args") is not None:
+                        args_val = fc.get("args")
+                        if isinstance(args_val, (dict, list)):
+                            slots = cls._collect_json_string_slots(args_val)
+                            if slots:
+                                has_structured_tools = True
+                                structured_tool_slots.extend(slots)
+                        elif isinstance(args_val, str) and args_val:
+                            has_structured_tools = True
+                            structured_tool_slots.append(
+                                (args_val, lambda val, f=fc: f.__setitem__("args", val))
+                            )
 
-        # 2. OpenAI choices[*].delta.content / message.content
+        # 2. OpenAI choices[*].delta / message (content + tool_calls[*].function.arguments)
         choices = frame.get("choices")
         if isinstance(choices, list):
             for ch in choices:
@@ -2788,21 +3304,167 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     continue
                 if ch.get("finish_reason"):
                     is_terminal = True
-                delta = ch.get("delta") or ch.get("message")
-                if isinstance(delta, dict) and isinstance(delta.get("content"), str) and delta["content"]:
-                    texts.append(delta["content"])
-                    setters.append(lambda val, d=delta: d.__setitem__("content", val))
+                delta = ch.get("delta")
+                msg = ch.get("message")
+                if isinstance(delta, dict):
+                    if isinstance(delta.get("content"), str) and delta["content"]:
+                        texts.append(delta["content"])
+                        text_setters.append(lambda val, d=delta: d.__setitem__("content", val))
+                    tcs = delta.get("tool_calls")
+                    if isinstance(tcs, list):
+                        for pos, tc in enumerate(tcs):
+                            if not isinstance(tc, dict):
+                                continue
+                            fn = tc.get("function")
+                            if not isinstance(fn, dict):
+                                continue
+                            raw_args = fn.get("arguments")
+                            if isinstance(raw_args, str) and raw_args:
+                                tool_delta_texts.append(raw_args)
+                                tool_delta_setters.append(
+                                    lambda val, f=fn: f.__setitem__("arguments", val)
+                                )
+                                idx_val = tc.get("index")
+                                tool_delta_index = (
+                                    int(idx_val)
+                                    if isinstance(idx_val, int) and not isinstance(idx_val, bool)
+                                    else pos
+                                )
+                            elif isinstance(raw_args, (dict, list)):
+                                slots = cls._collect_json_string_slots(raw_args)
+                                if slots:
+                                    has_structured_tools = True
+                                    structured_tool_slots.extend(slots)
+                elif isinstance(msg, dict):
+                    if isinstance(msg.get("content"), str) and msg["content"]:
+                        texts.append(msg["content"])
+                        text_setters.append(lambda val, m=msg: m.__setitem__("content", val))
+                    tcs = msg.get("tool_calls")
+                    if isinstance(tcs, list):
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            fn = tc.get("function")
+                            if not isinstance(fn, dict):
+                                continue
+                            raw_args = fn.get("arguments")
+                            if isinstance(raw_args, (dict, list)):
+                                slots = cls._collect_json_string_slots(raw_args)
+                                if slots:
+                                    has_structured_tools = True
+                                    structured_tool_slots.extend(slots)
+                            elif isinstance(raw_args, str) and raw_args:
+                                has_structured_tools = True
+                                structured_tool_slots.append(
+                                    (raw_args, lambda val, f=fn: f.__setitem__("arguments", val))
+                                )
 
-        # 3. Anthropic SSE content_block_delta
-        if frame.get("type") == "content_block_delta":
+        # 3. Anthropic SSE frames (content_block_start / content_block_delta / content_block_stop)
+        ev_type = str(frame.get("type") or "")
+        if ev_type == "content_block_delta":
             delta = frame.get("delta")
-            if isinstance(delta, dict) and isinstance(delta.get("text"), str) and delta["text"]:
-                texts.append(delta["text"])
-                setters.append(lambda val, d=delta: d.__setitem__("text", val))
-        elif frame.get("type") in ("message_stop", "message_delta"):
+            if isinstance(delta, dict):
+                if isinstance(delta.get("text"), str) and delta["text"]:
+                    texts.append(delta["text"])
+                    text_setters.append(lambda val, d=delta: d.__setitem__("text", val))
+                if isinstance(delta.get("partial_json"), str) and delta["partial_json"]:
+                    tool_delta_texts.append(delta["partial_json"])
+                    tool_delta_setters.append(
+                        lambda val, d=delta: d.__setitem__("partial_json", val)
+                    )
+                    idx_val = frame.get("index")
+                    if isinstance(idx_val, int) and not isinstance(idx_val, bool):
+                        tool_delta_index = idx_val
+        elif ev_type == "content_block_start":
+            cb_obj = frame.get("content_block")
+            if (
+                isinstance(cb_obj, dict)
+                and str(cb_obj.get("type") or "").strip().lower() == "tool_use"
+                and cb_obj.get("input") is not None
+            ):
+                cb_in = cb_obj.get("input")
+                if isinstance(cb_in, (dict, list)):
+                    slots = cls._collect_json_string_slots(cb_in)
+                    if slots:
+                        has_structured_tools = True
+                        structured_tool_slots.extend(slots)
+                elif isinstance(cb_in, str) and cb_in:
+                    has_structured_tools = True
+                    structured_tool_slots.append(
+                        (cb_in, lambda val, b=cb_obj: b.__setitem__("input", val))
+                    )
+        elif ev_type == "content_block_stop":
+            is_block_stop = True
+        elif ev_type in ("message_stop", "message_delta"):
             is_terminal = True
 
-        return frame, other_lines, "".join(texts), setters, is_terminal
+        # 4. Anthropic non-delta `content[*]` tool_use blocks inside an SSE frame
+        anth_content = frame.get("content")
+        if isinstance(anth_content, list):
+            for blk in anth_content:
+                if not isinstance(blk, dict):
+                    continue
+                if str(blk.get("type") or "").strip().lower() == "tool_use" and blk.get("input") is not None:
+                    b_in = blk.get("input")
+                    if isinstance(b_in, (dict, list)):
+                        slots = cls._collect_json_string_slots(b_in)
+                        if slots:
+                            has_structured_tools = True
+                            structured_tool_slots.extend(slots)
+                    elif isinstance(b_in, str) and b_in:
+                        has_structured_tools = True
+                        structured_tool_slots.append(
+                            (b_in, lambda val, b=blk: b.__setitem__("input", val))
+                        )
+
+        return {
+            "frame": frame,
+            "other_lines": other_lines,
+            "text": "".join(texts),
+            "text_setters": text_setters,
+            "tool_delta_text": "".join(tool_delta_texts),
+            "tool_delta_setters": tool_delta_setters,
+            "tool_delta_index": tool_delta_index,
+            "has_structured_tools": has_structured_tools,
+            "structured_tool_slots": structured_tool_slots,
+            "is_terminal": is_terminal,
+            "is_block_stop": is_block_stop,
+        }
+
+    @classmethod
+    def _parse_sse_frame_text(
+        cls,
+        raw_event: str,
+        request_data: Dict[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], List[str], str, List[Callable[[str], None]], bool]:
+        """Parse one SSE event, capture usage metadata, and extract mutable text & tool-arg slots.
+
+        Returns `(frame, other_lines, combined_text, slot_setters, is_terminal)`.
+        """
+        ch = cls._parse_sse_frame_channels(raw_event, request_data)
+        frame = ch["frame"]
+        if frame is None:
+            return None, ch["other_lines"], "", [], bool(ch["is_terminal"])
+
+        combined_parts: List[str] = []
+        setters: List[Callable[[str], None]] = []
+        if ch["text"]:
+            combined_parts.append(ch["text"])
+            setters.extend(ch["text_setters"])
+        if ch["tool_delta_text"]:
+            combined_parts.append(ch["tool_delta_text"])
+            setters.extend(ch["tool_delta_setters"])
+        if ch["structured_tool_slots"]:
+            for leaf_txt, leaf_setter in ch["structured_tool_slots"]:
+                combined_parts.append(leaf_txt)
+                setters.append(leaf_setter)
+        return (
+            frame,
+            ch["other_lines"],
+            "".join(combined_parts),
+            setters,
+            bool(ch["is_terminal"]),
+        )
 
     async def _flush_buffered_sse_window(
         self,
@@ -2810,6 +3472,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         ma_state: Dict[str, Any],
         *,
         observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
     ) -> List[str]:
         """Scan accumulated SSE text window in ONE Model Armor call and return formatted events."""
         if not pending_events:
@@ -2819,7 +3483,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         t0 = time.monotonic()
         try:
             verdict, sanitized_text, filters = await self._sanitize_text(
-                "sanitizeModelResponse", combined_text
+                "sanitizeModelResponse",
+                combined_text,
+                direction="response",
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
             )
         finally:
             ma_state["response_ms"] = round(
@@ -2839,7 +3507,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if not observe_only:
                 raise HTTPException(
                     status_code=400,
-                    detail="Response blocked by Enterprise Model Armor policy.",
+                    detail="MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
                 )
             ma_state["sanitized_response_chunks"].append("[OBSERVED_POLICY_VIOLATION]")
             ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
@@ -2878,6 +3546,158 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
         return [ev["raw"] for ev in pending_events]
 
+    async def _flush_buffered_tool_sse_window(
+        self,
+        pending_tool_events: List[Dict[str, Any]],
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> List[str]:
+        """Scan accumulated streamed tool-call argument deltas preserving valid JSON on MASKED."""
+        if not pending_tool_events:
+            return []
+
+        combined_json = "".join(ev["text"] for ev in pending_tool_events)
+        box = [combined_json]
+        mutated, texts = await self._sanitize_tool_args_value(
+            combined_json,
+            lambda val: box.__setitem__(0, str(val)),
+            ma_state,
+            observe_only=observe_only,
+            request_data=request_data,
+            user_api_key_dict=user_api_key_dict,
+        )
+        if texts:
+            ma_state["sanitized_response_chunks"].extend(texts)
+            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+        if not mutated or observe_only:
+            return [ev["raw"] for ev in pending_tool_events]
+
+        masked_payload = box[0]
+        out_events: List[str] = []
+        placed = False
+        for ev in pending_tool_events:
+            for setter in ev["setters"]:
+                if not placed:
+                    setter(masked_payload)
+                    placed = True
+                else:
+                    setter("")
+            rebuilt = list(ev["other_lines"])
+            rebuilt.append(f"data: {json.dumps(ev['frame'], ensure_ascii=False)}")
+            out_events.append("\n".join(rebuilt))
+        return out_events
+
+    async def _sanitize_sse_structured_tools(
+        self,
+        frame: Dict[str, Any],
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> bool:
+        """Sanitize structured tool-call objects (GenAI functionCall.args / Anthropic tool_use.input) in-place."""
+        mutated = False
+        texts: List[str] = []
+        if isinstance(frame.get("candidates"), list):
+            for cand in frame["candidates"]:
+                if not isinstance(cand, dict):
+                    continue
+                content = cand.get("content")
+                parts = content.get("parts") if isinstance(content, dict) else None
+                if not isinstance(parts, list):
+                    continue
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    fc = part.get("functionCall") or part.get("function_call")
+                    if isinstance(fc, dict) and fc.get("args") is not None:
+                        fc_mut, fc_texts = await self._sanitize_tool_args_value(
+                            fc["args"],
+                            lambda val, f=fc: f.__setitem__("args", val),
+                            ma_state,
+                            observe_only=observe_only,
+                            request_data=request_data,
+                            user_api_key_dict=user_api_key_dict,
+                        )
+                        mutated = mutated or fc_mut
+                        texts.extend(fc_texts)
+
+        if isinstance(frame.get("choices"), list):
+            for ch in frame["choices"]:
+                if not isinstance(ch, dict):
+                    continue
+                for container in (ch.get("message"), ch.get("delta")):
+                    if not isinstance(container, dict):
+                        continue
+                    tcs = container.get("tool_calls")
+                    if not isinstance(tcs, list):
+                        continue
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function")
+                        if not isinstance(fn, dict):
+                            continue
+                        raw_args = fn.get("arguments")
+                        # Only scan dict/list args or non-delta message args here (delta str is buffered)
+                        if isinstance(raw_args, (dict, list)) or (
+                            container is ch.get("message") and isinstance(raw_args, str) and raw_args
+                        ):
+                            tc_mut, tc_texts = await self._sanitize_tool_args_value(
+                                raw_args,
+                                lambda val, f=fn: f.__setitem__("arguments", val),
+                                ma_state,
+                                observe_only=observe_only,
+                                request_data=request_data,
+                                user_api_key_dict=user_api_key_dict,
+                            )
+                            mutated = mutated or tc_mut
+                            texts.extend(tc_texts)
+
+        cb_obj = frame.get("content_block")
+        if (
+            isinstance(cb_obj, dict)
+            and str(cb_obj.get("type") or "").strip().lower() == "tool_use"
+            and cb_obj.get("input") is not None
+        ):
+            cb_mut, cb_texts = await self._sanitize_tool_args_value(
+                cb_obj["input"],
+                lambda val, b=cb_obj: b.__setitem__("input", val),
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            mutated = mutated or cb_mut
+            texts.extend(cb_texts)
+
+        if isinstance(frame.get("content"), list):
+            for blk in frame["content"]:
+                if (
+                    isinstance(blk, dict)
+                    and str(blk.get("type") or "").strip().lower() == "tool_use"
+                    and blk.get("input") is not None
+                ):
+                    b_mut, b_texts = await self._sanitize_tool_args_value(
+                        blk["input"],
+                        lambda val, b=blk: b.__setitem__("input", val),
+                        ma_state,
+                        observe_only=observe_only,
+                        request_data=request_data,
+                        user_api_key_dict=user_api_key_dict,
+                    )
+                    mutated = mutated or b_mut
+                    texts.extend(b_texts)
+
+        if texts:
+            ma_state["sanitized_response_chunks"].extend(texts)
+            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+        return mutated
+
     async def _process_sse_event(
         self,
         raw_event: str,
@@ -2887,23 +3707,56 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
     ) -> str:
         """Parse and scan one standalone SSE event (helper preserved for direct callers)."""
-        frame, other_lines, text, setters, _ = self._parse_sse_frame_text(raw_event, request_data)
-        if not text or frame is None:
+        ch = self._parse_sse_frame_channels(raw_event, request_data)
+        frame = ch["frame"]
+        if frame is None:
             return raw_event
-        flushed = await self._flush_buffered_sse_window(
-            [
-                {
-                    "raw": raw_event,
-                    "frame": frame,
-                    "other_lines": other_lines,
-                    "text": text,
-                    "setters": setters,
-                }
-            ],
-            ma_state,
-            observe_only=observe_only,
-        )
-        return flushed[0] if flushed else raw_event
+
+        effective_raw = raw_event
+        if ch["has_structured_tools"]:
+            tool_mut = await self._sanitize_sse_structured_tools(
+                frame, ma_state, observe_only=observe_only, request_data=request_data
+            )
+            if tool_mut:
+                rebuilt = list(ch["other_lines"])
+                rebuilt.append(f"data: {json.dumps(frame, ensure_ascii=False)}")
+                effective_raw = "\n".join(rebuilt)
+
+        if ch["tool_delta_text"]:
+            flushed_tool = await self._flush_buffered_tool_sse_window(
+                [
+                    {
+                        "raw": effective_raw,
+                        "frame": frame,
+                        "other_lines": ch["other_lines"],
+                        "text": ch["tool_delta_text"],
+                        "setters": ch["tool_delta_setters"],
+                    }
+                ],
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+            )
+            effective_raw = flushed_tool[0] if flushed_tool else effective_raw
+
+        if ch["text"]:
+            flushed = await self._flush_buffered_sse_window(
+                [
+                    {
+                        "raw": effective_raw,
+                        "frame": frame,
+                        "other_lines": ch["other_lines"],
+                        "text": ch["text"],
+                        "setters": ch["text_setters"],
+                    }
+                ],
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+            )
+            return flushed[0] if flushed else effective_raw
+
+        return effective_raw
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -2932,24 +3785,106 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         emit_bytes: Optional[bool] = None
         pending_events: List[Dict[str, Any]] = []
         pending_chars = 0
+        pending_tool_events: List[Dict[str, Any]] = []
+        pending_tool_chars = 0
+        pending_tool_index: Optional[int] = None
 
         def _encode_out(event_text: str) -> Any:
             out_frame = f"{event_text}\n\n"
             return out_frame.encode("utf-8") if emit_bytes else out_frame
 
-        async def _handle_sse_event(event_body: str) -> List[Any]:
+        async def _flush_text_pending() -> List[Any]:
             nonlocal pending_chars
-            out_chunks: List[Any] = []
-            frame, other_lines, text, setters, is_terminal = self._parse_sse_frame_text(
-                event_body, req_data
+            if not pending_events:
+                return []
+            flushed = await self._flush_buffered_sse_window(
+                pending_events,
+                ma_state,
+                observe_only=observe_only,
+                request_data=req_data,
+                user_api_key_dict=user_api_key_dict,
             )
-            if text and frame is not None:
+            pending_events.clear()
+            pending_chars = 0
+            return [_encode_out(ev_str) for ev_str in flushed]
+
+        async def _flush_tool_pending() -> List[Any]:
+            nonlocal pending_tool_chars, pending_tool_index
+            if not pending_tool_events:
+                return []
+            flushed = await self._flush_buffered_tool_sse_window(
+                pending_tool_events,
+                ma_state,
+                observe_only=observe_only,
+                request_data=req_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            pending_tool_events.clear()
+            pending_tool_chars = 0
+            pending_tool_index = None
+            return [_encode_out(ev_str) for ev_str in flushed]
+
+        async def _handle_sse_event(event_body: str) -> List[Any]:
+            nonlocal pending_chars, pending_tool_chars, pending_tool_index
+            out_chunks: List[Any] = []
+            ch = self._parse_sse_frame_channels(event_body, req_data)
+            frame = ch["frame"]
+            other_lines = ch["other_lines"]
+            text = ch["text"]
+            text_setters = ch["text_setters"]
+            tool_delta_text = ch["tool_delta_text"]
+            tool_delta_setters = ch["tool_delta_setters"]
+            tool_delta_idx = ch["tool_delta_index"]
+            has_structured_tools = ch["has_structured_tools"]
+            is_terminal = ch["is_terminal"]
+            is_block_stop = ch["is_block_stop"]
+
+            effective_raw = event_body
+            if frame is not None and has_structured_tools:
+                # Flush any prior buffered text/tool deltas before emitting this structured tool frame
+                out_chunks.extend(await _flush_text_pending())
+                out_chunks.extend(await _flush_tool_pending())
+                tool_mutated = await self._sanitize_sse_structured_tools(
+                    frame,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=req_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                if tool_mutated:
+                    rebuilt = list(other_lines)
+                    rebuilt.append(f"data: {json.dumps(frame, ensure_ascii=False)}")
+                    effective_raw = "\n".join(rebuilt)
+
+            if frame is not None and tool_delta_text:
+                out_chunks.extend(await _flush_text_pending())
+                if (
+                    pending_tool_events
+                    and pending_tool_index is not None
+                    and tool_delta_idx is not None
+                    and tool_delta_idx != pending_tool_index
+                ):
+                    out_chunks.extend(await _flush_tool_pending())
+                pending_tool_events.append({
+                    "raw": effective_raw,
+                    "frame": frame,
+                    "other_lines": other_lines,
+                    "text": tool_delta_text,
+                    "setters": tool_delta_setters,
+                })
+                pending_tool_chars += len(tool_delta_text)
+                if tool_delta_idx is not None:
+                    pending_tool_index = tool_delta_idx
+                if pending_tool_chars >= self._sse_scan_window_chars or is_terminal:
+                    out_chunks.extend(await _flush_tool_pending())
+            elif frame is not None and text:
+                out_chunks.extend(await _flush_tool_pending())
                 pending_events.append({
-                    "raw": event_body,
+                    "raw": effective_raw,
                     "frame": frame,
                     "other_lines": other_lines,
                     "text": text,
-                    "setters": setters,
+                    "setters": text_setters,
                 })
                 pending_chars += len(text)
                 should_flush = (
@@ -2958,23 +3893,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     or bool(_SENTENCE_BOUNDARY_RE.search(text))
                 )
                 if should_flush:
-                    flushed = await self._flush_buffered_sse_window(
-                        pending_events, ma_state, observe_only=observe_only
-                    )
-                    pending_events.clear()
-                    pending_chars = 0
-                    for ev_str in flushed:
-                        out_chunks.append(_encode_out(ev_str))
+                    out_chunks.extend(await _flush_text_pending())
             else:
-                if pending_events:
-                    flushed = await self._flush_buffered_sse_window(
-                        pending_events, ma_state, observe_only=observe_only
-                    )
-                    pending_events.clear()
-                    pending_chars = 0
-                    for ev_str in flushed:
-                        out_chunks.append(_encode_out(ev_str))
-                out_chunks.append(_encode_out(event_body))
+                out_chunks.extend(await _flush_text_pending())
+                out_chunks.extend(await _flush_tool_pending())
+                out_chunks.append(_encode_out(effective_raw))
+                if is_block_stop:
+                    pending_tool_index = None
             return out_chunks
 
         try:
@@ -2997,16 +3922,29 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         _sync_metadata_key(req_data, "_agy_stream_usage", usage_meta)
                     if _safe_field(chunk, "candidates") is not None:
                         _, texts = await self._sanitize_genai_candidates(
-                            chunk, ma_state, observe_only=observe_only
+                            chunk,
+                            ma_state,
+                            observe_only=observe_only,
+                            request_data=req_data,
+                            user_api_key_dict=user_api_key_dict,
                         )
                         if texts:
                             ma_state["sanitized_response_chunks"].extend(texts)
                             ma_state["sanitized_response"] = "".join(
                                 ma_state["sanitized_response_chunks"]
                             )
-                    elif _safe_field(chunk, "choices") is not None:
+                    elif (
+                        _safe_field(chunk, "choices") is not None
+                        or isinstance(_safe_field(chunk, "content"), list)
+                        or _safe_field(chunk, "content_block") is not None
+                        or _safe_field(chunk, "delta") is not None
+                    ):
                         _, texts = await self._sanitize_non_native_response(
-                            chunk, ma_state, observe_only=observe_only
+                            chunk,
+                            ma_state,
+                            observe_only=observe_only,
+                            request_data=req_data,
+                            user_api_key_dict=user_api_key_dict,
                         )
                         if texts:
                             ma_state["sanitized_response_chunks"].extend(texts)
@@ -3036,15 +3974,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 for out_chunk in await _handle_sse_event(buffer):
                     yield out_chunk
 
-            # Flush any remaining buffered SSE text window at stream EOF
-            if pending_events:
-                flushed = await self._flush_buffered_sse_window(
-                    pending_events, ma_state, observe_only=observe_only
-                )
-                pending_events.clear()
-                pending_chars = 0
-                for ev_str in flushed:
-                    yield _encode_out(ev_str)
+            # Flush any remaining buffered SSE text or tool-argument windows at stream EOF
+            for out_chunk in await _flush_text_pending():
+                yield out_chunk
+            for out_chunk in await _flush_tool_pending():
+                yield out_chunk
         except HTTPException as exc:
             if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
                 await self._emit_blocked_audit(
@@ -3053,6 +3987,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     stage="response",
                     matched_filters=list(ma_state.get("matched_filters") or []),
                     sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+                )
+            elif exc.status_code == 503:
+                await self._handle_model_armor_unavailable(
+                    user_api_key_dict=user_api_key_dict,
+                    data=req_data,
+                    stage="response",
                 )
             raise
         finally:
@@ -3166,8 +4106,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             os.getenv("BUDGET_RESERVATION_TTL_SEC", "3600")
         )  # Align with 60m streaming timeout
         self._config_cache_ttl_sec: float = DEFAULT_CONFIG_CACHE_TTL_SEC
+        self._user_cache_ttl_sec: float = float(os.getenv("MTLS_IDENTITY_CACHE_TTL_SEC", "5"))
         self._model_cache: Dict[str, Tuple[float, Optional[Dict[str, str]]]] = {}
         self._allowlist_cache: Dict[str, Tuple[float, Optional[Set[str]]]] = {}
+        self._user_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
         self._ops_cache: Optional[Tuple[float, Dict[str, str]]] = None
         self._bg_tasks: Set[asyncio.Task[Any]] = set()
         self._webhook_client: Any = None
@@ -3620,6 +4562,259 @@ class HierarchicalBudgetCallback(CustomLogger):
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _compute_effective_limit_micro(
+        pol: Mapping[str, Any],
+        now_epoch: Optional[int] = None,
+    ) -> int:
+        """Compute effective scope limit in micro-USD using per-grant `active_topups_json` expiry."""
+        lim_m = _safe_int(pol.get("limit_micro_usd"))
+        now_ep = int(time.time()) if now_epoch is None else int(now_epoch)
+        top_m = 0
+        raw_grants = pol.get("active_topups_json")
+        if isinstance(raw_grants, bytes):
+            raw_grants = raw_grants.decode("utf-8", errors="replace")
+        parsed_grants = False
+        if isinstance(raw_grants, str) and raw_grants.strip() and raw_grants.strip() != "[]":
+            try:
+                grants = json.loads(raw_grants)
+                if isinstance(grants, list):
+                    parsed_grants = True
+                    for g in grants:
+                        if isinstance(g, dict):
+                            amt = _safe_int(g.get("amount_micro_usd"))
+                            exp = _safe_int(g.get("expires_epoch"))
+                            if amt > 0 and (exp == 0 or now_ep == 0 or now_ep < exp):
+                                top_m += amt
+            except Exception:
+                parsed_grants = False
+        if not parsed_grants:
+            top_m = _safe_int(pol.get("topup_micro_usd"))
+            exp_ep = _safe_int(pol.get("topup_expires_epoch"))
+            if exp_ep > 0 and now_ep > exp_ep:
+                top_m = 0
+        return lim_m + top_m
+
+    @staticmethod
+    def _parse_alert_email_recipients(ops_cfg: Optional[Mapping[str, Any]]) -> List[str]:
+        """Parse `alertEmailRecipients` from `agy:ops:settings` (JSON array or comma-separated)."""
+        if not isinstance(ops_cfg, Mapping):
+            return []
+        raw: Any = None
+        for key in ("alert_email_recipients_json", "alert_email_recipients", "alertEmailRecipients"):
+            val = ops_cfg.get(key)
+            if val is not None and str(val).strip() != "":
+                raw = val
+                break
+        if raw is None:
+            return []
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        if isinstance(raw, str):
+            trimmed = raw.strip()
+            if not trimmed:
+                return []
+            try:
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+            return [part.strip() for part in trimmed.split(",") if part.strip()]
+        return []
+
+    @staticmethod
+    def _parse_pilot_team_ids(model_cfg: Optional[Mapping[str, Any]]) -> Optional[Set[str]]:
+        """Return non-empty allowed pilot team ID set when `lifecycle_status == 'pilot'`."""
+        if not isinstance(model_cfg, Mapping) or not model_cfg:
+            return None
+        lifecycle = str(model_cfg.get("lifecycle_status") or "").strip().lower()
+        if lifecycle != "pilot":
+            return None
+        raw = model_cfg.get("pilot_team_ids")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            raw = model_cfg.get("pilot_team_ids_json")
+        if raw is None:
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        parsed: Any = raw
+        if isinstance(raw, str):
+            trimmed = raw.strip()
+            if not trimmed or trimmed == "[]":
+                return None
+            try:
+                parsed = json.loads(trimmed)
+            except Exception:
+                return None
+        if isinstance(parsed, list):
+            teams = {str(t).strip() for t in parsed if str(t).strip()}
+            return teams if teams else None
+        return None
+
+    async def _get_virtual_key_user_identity(self, user_id: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Check instant user revocation and fetch cached `agy:user_id:<userId>` for virtual keys.
+
+        Returns `(is_revoked, user_record_or_none)`.
+        """
+        uid = str(user_id or "").strip()
+        if not uid or uid == "anonymous":
+            return False, None
+        if self._is_redis_circuit_open():
+            cached = self._user_cache.get(uid)
+            return False, (cached[1] if cached is not None else None)
+        try:
+            r = await self._get_redis()
+            get_fn = getattr(r, "get", None)
+            if not callable(get_fn):
+                return False, None
+            rev_raw = await get_fn(f"agy:revoked:user:{uid}")
+            if isinstance(rev_raw, bytes):
+                rev_raw = rev_raw.decode("utf-8", errors="replace")
+            if rev_raw is not None and str(rev_raw).strip().lower() not in ("", "0", "false"):
+                self._user_cache.pop(uid, None)
+                return True, None
+
+            now_mono = time.monotonic()
+            cached = self._user_cache.get(uid)
+            if cached is not None and now_mono < cached[0]:
+                return False, cached[1]
+
+            raw = await get_fn(f"agy:user_id:{uid}")
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            record: Optional[Dict[str, Any]] = None
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        record = parsed
+                except Exception:
+                    record = None
+            elif isinstance(raw, dict):
+                record = raw
+            self._user_cache[uid] = (now_mono + self._user_cache_ttl_sec, record)
+            return False, record
+        except Exception as exc:
+            self._trip_redis_circuit(exc)
+            logger.debug("Optional Redis user identity read failed for %s: %s", uid, exc)
+            cached = self._user_cache.get(uid)
+            return False, (cached[1] if cached is not None else None)
+
+    def _build_fail_open_ctx(
+        self,
+        *,
+        data: Dict[str, Any],
+        request_id: str,
+        trace_id: str,
+        span_id: str,
+        hierarchy: Dict[str, str],
+        requested_model: str,
+        client_surface: str,
+        client_ip_hash: Optional[str],
+        auth_method: str,
+        budget_check_ms: int,
+        now_utc: dt.datetime,
+        org_tz_name: str = "UTC",
+        model_cfg: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Build a lightweight fail-open `_agy_ctx` so FinOps & SOC telemetry still emit cleanly."""
+        req_tool_meta = _extract_request_tool_metadata(data)
+        egress_boundary, wire_protocol = self._extract_model_routing_metadata(model_cfg)
+        is_deprecated = bool(
+            isinstance(model_cfg, dict)
+            and str(model_cfg.get("lifecycle_status") or "").strip().lower() == "deprecated"
+        )
+        deprecation_notice = (
+            str(model_cfg.get("deprecation_notice") or "").strip() or None
+            if is_deprecated and isinstance(model_cfg, dict)
+            else None
+        )
+        replacement_model_id = (
+            str(model_cfg.get("replacement_model_id") or "").strip() or None
+            if is_deprecated and isinstance(model_cfg, dict)
+            else None
+        )
+        now_ms = int(time.time() * 1000)
+        return {
+            "fail_open": True,
+            "request_id": request_id,
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "hierarchy": hierarchy,
+            "org_id": hierarchy["org_id"],
+            "bu_id": hierarchy["bu_id"],
+            "team_id": hierarchy["team_id"],
+            "user_id": hierarchy["user_id"],
+            "requested_model": requested_model,
+            "served_model": requested_model,
+            "egress_boundary": egress_boundary,
+            "wire_protocol": wire_protocol,
+            "budget_action": "ALLOW",
+            "downgraded": False,
+            "triggered_scope": "redis_fail_open",
+            "model_deprecated": is_deprecated,
+            "deprecation_notice": deprecation_notice,
+            "replacement_model_id": replacement_model_id,
+            "client_surface": client_surface,
+            "client_ip_hash": client_ip_hash,
+            "auth_method": auth_method,
+            "budget_check_ms": budget_check_ms,
+            "ttft_ms": None,
+            "declared_tool_count": req_tool_meta["declared_tool_count"],
+            "declared_mcp_tool_count": req_tool_meta["declared_mcp_tool_count"],
+            "tool_schema_est_tokens": req_tool_meta["tool_schema_est_tokens"],
+            "request_tool_results": req_tool_meta["tool_results"],
+            "reserved_micro_usd": 0,
+            "reservation_micro_usd": 0,
+            "prompt_est_input_tokens": 0,
+            "start_ts": now_utc.timestamp(),
+            "started_at_ms": now_ms,
+            "now_iso": now_utc.isoformat(),
+            "org_tz": org_tz_name,
+            "_settled": False,
+            "_finops_emitted": False,
+        }
+
+    async def _resolve_actual_served_model(
+        self,
+        response_obj: Any,
+        fallback_served_model: str,
+    ) -> Tuple[str, Optional[Dict[str, str]]]:
+        """Inspect response_obj for actual post-fallback catalog model and return (model_id, model_cfg)."""
+        base_model = _normalize_model_id(fallback_served_model) or fallback_served_model
+        raw_resp_model: Any = None
+        if response_obj is not None and response_obj != "redacted-by-litellm":
+            for attr in ("model", "modelVersion", "model_version"):
+                val = _safe_field(response_obj, attr)
+                if isinstance(val, str) and val.strip():
+                    raw_resp_model = val.strip()
+                    break
+
+        if raw_resp_model:
+            norm_actual = _normalize_model_id(raw_resp_model)
+            candidates: List[str] = []
+            if norm_actual:
+                candidates.append(norm_actual)
+                stripped = _MODEL_VERSION_SUFFIX_RE.sub("", norm_actual)
+                if stripped and stripped != norm_actual:
+                    stripped_norm = _normalize_model_id(stripped)
+                    if stripped_norm and stripped_norm not in candidates:
+                        candidates.append(stripped_norm)
+
+            for cand in candidates:
+                if cand == base_model:
+                    cfg = await self._get_model_config(base_model)
+                    return base_model, cfg
+                cfg = await self._get_model_config(cand)
+                if cfg is not None or cand in FALLBACK_PRICING_PER_1M:
+                    return cand, cfg
+
+        cfg = await self._get_model_config(base_model)
+        return base_model, cfg
+
     async def _record_alerts_and_dispatch_webhooks(
         self,
         *,
@@ -3679,6 +4874,8 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         slack_url = str(ops_cfg.get("slack_webhook_url") or "").strip()
         teams_url = str(ops_cfg.get("teams_webhook_url") or "").strip()
+        alert_email_recipients = self._parse_alert_email_recipients(ops_cfg)
+        now_epoch = int(now_utc.timestamp())
 
         r: Any = None
         try:
@@ -3700,17 +4897,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                 scope_label,
                 (hierarchy["user_id"], scope_label, "", "", ""),
             )
-            action_taken = (
-                "BLOCK"
-                if threshold_pct >= 100
-                else "DOWNGRADE"
-                if threshold_pct >= 90
-                else "NOTIFY"
-            )
 
             settled_micro = 0
             inflight_micro = 0
             effective_limit_micro = 0
+            pol: Dict[str, Any] = {}
             if r is not None and spend_key and policy_key:
                 try:
                     get_fn = getattr(r, "get", None)
@@ -3722,16 +4913,23 @@ class HierarchicalBudgetCallback(CustomLogger):
                             raw_inflight = await get_fn(inflight_key)
                             inflight_micro = _safe_int(raw_inflight)
                     if callable(hgetall_fn):
-                        pol = await hgetall_fn(policy_key)
-                        if isinstance(pol, dict) and pol:
-                            lim_m = _safe_int(pol.get("limit_micro_usd"))
-                            top_m = _safe_int(pol.get("topup_micro_usd"))
-                            exp_ep = _safe_int(pol.get("topup_expires_epoch"))
-                            if exp_ep > 0 and int(time.time()) > exp_ep:
-                                top_m = 0
-                            effective_limit_micro = lim_m + top_m
+                        raw_pol = await hgetall_fn(policy_key)
+                        if isinstance(raw_pol, dict) and raw_pol:
+                            pol = raw_pol
+                            effective_limit_micro = self._compute_effective_limit_micro(
+                                pol, now_epoch=now_epoch
+                            )
                 except Exception:
                     pass
+
+            scope_downgrade_pct = _safe_int_default(pol.get("downgrade_pct"), 90) if pol else 90
+            scope_hard_stop_pct = _safe_int_default(pol.get("hard_stop_pct"), 100) if pol else 100
+            if threshold_pct >= scope_hard_stop_pct:
+                action_taken = "BLOCK"
+            elif threshold_pct >= scope_downgrade_pct:
+                action_taken = "DOWNGRADE"
+            else:
+                action_taken = "NOTIFY"
 
             # Projected spend matches the exact numerator evaluated by redis_budget.lua:
             # - Admitted calls already added est_reservation into `inflight_key`
@@ -3761,8 +4959,33 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "requestedModel": requested_model,
                 "actionTaken": action_taken,
                 "userEmail": hierarchy["user_email"],
+                "alertEmailRecipients": list(alert_email_recipients),
                 "acknowledged": False,
             }
+
+            if self._pubsub_client and self._alerts_topic:
+                pubsub_payload = {
+                    "event_type": "BUDGET_THRESHOLD_CROSSED",
+                    "timestamp": now_utc.isoformat(),
+                    "scope": scope_label,
+                    "threshold_pct": threshold_pct,
+                    "actualPct": alert_obj["actualPct"],
+                    "actionTaken": action_taken,
+                    "spendUsd": spend_usd,
+                    "effectiveLimitUsd": effective_limit_usd,
+                    "hierarchy": hierarchy,
+                    "requested_model": requested_model,
+                    "topup_url": self._portal_topup_url(),
+                    "alertEmailRecipients": list(alert_email_recipients),
+                }
+                encoded = json.dumps(pubsub_payload).encode("utf-8")
+                self._enqueue_telemetry(
+                    lambda data_bytes=encoded: self._pubsub_client.publish(
+                        self._alerts_topic, data_bytes
+                    ),
+                    label="Pub/Sub budget threshold alert",
+                    client=self._pubsub_client,
+                )
 
             if r is not None:
                 lpush_fn = getattr(r, "lpush", None)
@@ -4115,28 +5338,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             pol = await hgetall_fn(policy_key)
             if not isinstance(pol, dict) or not pol:
                 return None, None
-            lim_m = _safe_int(pol.get("limit_micro_usd"))
-            top_m = 0
-            raw_grants = pol.get("active_topups_json")
-            now_ep = int(time.time())
-            if isinstance(raw_grants, str) and raw_grants.strip() and raw_grants.strip() != "[]":
-                try:
-                    grants = json.loads(raw_grants)
-                    if isinstance(grants, list):
-                        for g in grants:
-                            if isinstance(g, dict):
-                                amt = _safe_int(g.get("amount_micro_usd"))
-                                exp = _safe_int(g.get("expires_epoch"))
-                                if amt > 0 and (exp == 0 or now_ep < exp):
-                                    top_m += amt
-                except Exception:
-                    pass
-            else:
-                top_m = _safe_int(pol.get("topup_micro_usd"))
-                exp_ep = _safe_int(pol.get("topup_expires_epoch"))
-                if exp_ep > 0 and now_ep > exp_ep:
-                    top_m = 0
-            eff_lim = lim_m + top_m
+            eff_lim = self._compute_effective_limit_micro(pol)
             if eff_lim <= 0:
                 return 0.0, 0.0
             settled_m = _safe_int(await get_fn(spend_key)) if callable(get_fn) else 0
@@ -4151,9 +5353,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         hierarchy: Dict[str, str],
         alerts_csv: str,
         model: str,
+        *,
+        ops_cfg: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not alerts_csv or not self._pubsub_client or not self._alerts_topic:
             return
+        effective_ops = ops_cfg if ops_cfg is not None else (self._ops_cache[1] if self._ops_cache else {})
+        recipients = self._parse_alert_email_recipients(effective_ops)
         for item in alerts_csv.split(","):
             if ":" not in item:
                 continue
@@ -4168,6 +5374,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "hierarchy": hierarchy,
                 "requested_model": model,
                 "topup_url": self._portal_topup_url(),
+                "alertEmailRecipients": list(recipients),
             }
             encoded = json.dumps(payload).encode("utf-8")
             self._enqueue_telemetry(
@@ -4442,12 +5649,31 @@ class HierarchicalBudgetCallback(CustomLogger):
                         status_code=503,
                         detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
                     )
+                cached_model_entry = self._model_cache.get(_normalize_model_id(requested_model))
+                cached_model_cfg = cached_model_entry[1] if cached_model_entry is not None else None
+                await _resolve_and_inject_external_secret_key(data)
+                fail_open_ctx = self._build_fail_open_ctx(
+                    data=data,
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    client_surface=client_surface,
+                    client_ip_hash=client_ip_hash,
+                    auth_method=auth_method,
+                    budget_check_ms=check_ms,
+                    now_utc=now_utc,
+                    org_tz_name=str(cached_ops.get("default_reset_timezone", "UTC") or "UTC"),
+                    model_cfg=cached_model_cfg,
+                )
+                _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
                 return data
 
             # Pipeline cold pre-call model, ops, and scope allowlist lookups in 1 Redis RTT
             await self._prefetch_precall_config(requested_model, hierarchy)
 
-            # 1. Live Redis model enablement check (fail-closed HTTP 403 when disabled by enterprise policy)
+            # 1. Live Redis model enablement & pilot team scoping check (fail-closed HTTP 403)
             model_cfg = await self._get_model_config(requested_model)
             if (
                 model_cfg is not None
@@ -4479,6 +5705,39 @@ class HierarchicalBudgetCallback(CustomLogger):
                 raise HTTPException(
                     status_code=403,
                     detail=f"Model '{requested_model}' is disabled by enterprise policy",
+                )
+
+            pilot_team_ids = self._parse_pilot_team_ids(model_cfg)
+            if pilot_team_ids is not None and hierarchy["team_id"] not in pilot_team_ids:
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "MODEL_PILOT_RESTRICTED")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope="model_pilot",
+                    http_status=403,
+                    error_code="MODEL_PILOT_RESTRICTED",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message=f"Model '{requested_model}' restricted to pilot teams",
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"MODEL_PILOT_RESTRICTED: Model '{requested_model}' is restricted to "
+                        f"designated pilot teams and not enabled for team '{hierarchy['team_id']}'."
+                    ),
                 )
 
             # 2. Live Redis Ops guardrail settings (15s TTL cached)
@@ -4523,6 +5782,115 @@ class HierarchicalBudgetCallback(CustomLogger):
                         "Use corporate mTLS workstation certificates managed by IT."
                     ),
                 )
+
+            # 2b. Virtual key (`sk-...`) user active status & cohort expiration check via `agy:user_id:<userId>`
+            raw_api_key = str(
+                user_api_key_dict.get("api_key", "")
+                if isinstance(user_api_key_dict, dict)
+                else getattr(user_api_key_dict, "api_key", "")
+                or ""
+            ).strip()
+            is_virtual_key = (
+                raw_api_key.startswith("sk-")
+                or auth_method in ("virtual_key", "phase1_portal", "phase2_broker", "phase2_loopback")
+            )
+            if is_virtual_key and hierarchy["user_id"] and hierarchy["user_id"] != "anonymous":
+                is_revoked, vk_user_rec = await self._get_virtual_key_user_identity(
+                    hierarchy["user_id"]
+                )
+                if is_revoked:
+                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "USER_INACTIVE")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="auth_policy",
+                        http_status=403,
+                        error_code="USER_INACTIVE",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message=f"Blocked revoked virtual key user '{hierarchy['user_email']}'",
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail="USER_INACTIVE: Your account access has been revoked or suspended.",
+                    )
+                if isinstance(vk_user_rec, dict):
+                    vk_status = str(
+                        vk_user_rec.get("status")
+                        or vk_user_rec.get("user_status")
+                        or "active"
+                    ).strip().lower()
+                    if vk_status != "active" or vk_user_rec.get("team_active") is False:
+                        check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                        if span is not None:
+                            try:
+                                span.set_attribute("agy.error_code", "USER_INACTIVE")
+                                span.set_attribute("agy.budget.action", "BLOCK")
+                            except Exception:
+                                pass
+                        await self._emit_policy_rejection_telemetry(
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            span_id=span_id,
+                            hierarchy=hierarchy,
+                            requested_model=requested_model,
+                            triggered_scope="auth_policy",
+                            http_status=403,
+                            error_code="USER_INACTIVE",
+                            client_surface=client_surface,
+                            auth_method=auth_method,
+                            latency_ms=check_ms + (ma_prompt_ms or 0),
+                            budget_check_ms=check_ms,
+                            model_armor_ms=ma_prompt_ms,
+                            message=f"Blocked inactive virtual key user '{hierarchy['user_email']}' ({vk_status})",
+                        )
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"USER_INACTIVE: User account status is '{vk_status}'.",
+                        )
+                    vk_cohort_exp = vk_user_rec.get("cohort_expires_at")
+                    if vk_cohort_exp is not None and str(vk_cohort_exp).strip() != "":
+                        parsed_exp = _parse_cohort_expiry_epoch(vk_cohort_exp)
+                        if parsed_exp is None or time.time() > parsed_exp:
+                            check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                            if span is not None:
+                                try:
+                                    span.set_attribute("agy.error_code", "COHORT_EXPIRED")
+                                    span.set_attribute("agy.budget.action", "BLOCK")
+                                except Exception:
+                                    pass
+                            await self._emit_policy_rejection_telemetry(
+                                request_id=request_id,
+                                trace_id=trace_id,
+                                span_id=span_id,
+                                hierarchy=hierarchy,
+                                requested_model=requested_model,
+                                triggered_scope="auth_policy",
+                                http_status=403,
+                                error_code="COHORT_EXPIRED",
+                                client_surface=client_surface,
+                                auth_method=auth_method,
+                                latency_ms=check_ms + (ma_prompt_ms or 0),
+                                budget_check_ms=check_ms,
+                                model_armor_ms=ma_prompt_ms,
+                                message=f"Blocked expired cohort for virtual key user '{hierarchy['user_email']}'",
+                            )
+                            raise HTTPException(
+                                status_code=403,
+                                detail="COHORT_EXPIRED: Your cohort access period has expired.",
+                            )
 
             # 3. Per-scope model allowlist enforcement (strict intersection: org ∩ bu ∩ team ∩ user)
             effective_allowed = await self._get_effective_allowed_models(hierarchy)
@@ -4628,12 +5996,29 @@ class HierarchicalBudgetCallback(CustomLogger):
                         status_code=503,
                         detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
                     ) from exc
+                await _resolve_and_inject_external_secret_key(data)
+                fail_open_ctx = self._build_fail_open_ctx(
+                    data=data,
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    client_surface=client_surface,
+                    client_ip_hash=client_ip_hash,
+                    auth_method=auth_method,
+                    budget_check_ms=check_ms,
+                    now_utc=now_utc,
+                    org_tz_name=org_tz_name,
+                    model_cfg=model_cfg,
+                )
+                _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
                 return data
 
             budget_check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
 
-            # Fire deduplicated Pub/Sub notifications, push to Redis `agy:alerts:recent` & dispatch webhooks
-            self._publish_alerts_async(hierarchy, alerts_csv, requested_model)
+            # Fire deduplicated Pub/Sub notifications (with alertEmailRecipients), push to Redis
+            # `agy:alerts:recent` & dispatch Slack/Teams webhooks
             if alerts_csv:
                 await self._record_alerts_and_dispatch_webhooks(
                     hierarchy=hierarchy,
@@ -4763,9 +6148,11 @@ class HierarchicalBudgetCallback(CustomLogger):
 
             served_model = requested_model
             effective_action = action
+            downgraded = False
             if action == "DOWNGRADE":
                 if not auto_downgrade_enabled:
                     effective_action = "ALLOW"
+                    downgraded = False
                     logger.info(
                         "Auto-downgrade disabled via agy:ops:settings; allowing %s for %s (%s=%d%%)",
                         requested_model,
@@ -4781,9 +6168,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         model_cfg=model_cfg,
                         effective_allowed=effective_allowed,
                     )
-                    if downgrade_target:
+                    if downgrade_target and downgrade_target != requested_model:
                         served_model = downgrade_target
                         data["model"] = served_model
+                        downgraded = True
                         logger.info(
                             "Downgraded request %s for %s (%s=%d%%): %s -> %s",
                             request_id,
@@ -4793,6 +6181,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                             requested_model,
                             served_model,
                         )
+                    else:
+                        effective_action = "ALLOW"
+                        downgraded = False
 
             served_model_cfg = (
                 model_cfg
@@ -4800,6 +6191,29 @@ class HierarchicalBudgetCallback(CustomLogger):
                 else await self._get_model_config(served_model)
             )
             egress_boundary, wire_protocol = self._extract_model_routing_metadata(served_model_cfg)
+
+            dep_cfg: Optional[Dict[str, str]] = None
+            if (
+                isinstance(served_model_cfg, dict)
+                and str(served_model_cfg.get("lifecycle_status") or "").strip().lower() == "deprecated"
+            ):
+                dep_cfg = served_model_cfg
+            elif (
+                isinstance(model_cfg, dict)
+                and str(model_cfg.get("lifecycle_status") or "").strip().lower() == "deprecated"
+            ):
+                dep_cfg = model_cfg
+            model_deprecated = dep_cfg is not None
+            deprecation_notice = (
+                str(dep_cfg.get("deprecation_notice") or "").strip() or None
+                if dep_cfg is not None
+                else None
+            )
+            replacement_model_id = (
+                str(dep_cfg.get("replacement_model_id") or "").strip() or None
+                if dep_cfg is not None
+                else None
+            )
 
             if span is not None:
                 try:
@@ -4825,12 +6239,20 @@ class HierarchicalBudgetCallback(CustomLogger):
             "trace_id": trace_id,
             "span_id": span_id,
             "hierarchy": hierarchy,
+            "org_id": hierarchy["org_id"],
+            "bu_id": hierarchy["bu_id"],
+            "team_id": hierarchy["team_id"],
+            "user_id": hierarchy["user_id"],
             "requested_model": requested_model,
             "served_model": served_model,
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
             "budget_action": effective_action,
+            "downgraded": downgraded,
             "triggered_scope": triggered_scope,
+            "model_deprecated": model_deprecated,
+            "deprecation_notice": deprecation_notice,
+            "replacement_model_id": replacement_model_id,
             "user_monthly_spend_usd": user_snapshot.get("user_monthly_spend_usd"),
             "user_monthly_limit_usd": user_snapshot.get("user_monthly_limit_usd"),
             "user_monthly_uncapped": bool(user_snapshot.get("user_monthly_uncapped", False)),
@@ -4847,10 +6269,13 @@ class HierarchicalBudgetCallback(CustomLogger):
             "tool_schema_est_tokens": req_tool_meta["tool_schema_est_tokens"],
             "request_tool_results": req_tool_meta["tool_results"],
             "reserved_micro_usd": est_reservation_micro,
+            "reservation_micro_usd": est_reservation_micro,
             "prompt_est_input_tokens": prompt_est_input_tokens,
+            "start_ts": now_utc.timestamp(),
             "started_at_ms": int(time.time() * 1000),
             "now_iso": now_utc.isoformat(),
             "org_tz": org_tz_name,
+            "fail_open": False,
             "_settled": False,
             "_finops_emitted": False,
         }
@@ -5056,6 +6481,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         ctx = _lookup_metadata_key(data, "_agy_ctx")
         if not isinstance(ctx, dict) or not ctx:
             return {}
+        if response is not None and response != "redacted-by-litellm":
+            actual_served, _ = await self._resolve_actual_served_model(
+                response, str(ctx.get("served_model", ""))
+            )
+            if actual_served and actual_served != ctx.get("served_model"):
+                ctx["served_model"] = actual_served
         headers: Dict[str, str] = {
             "X-AGY-Requested-Model": str(ctx.get("requested_model", "")),
             "X-AGY-Served-Model": str(ctx.get("served_model", "")),
@@ -5071,6 +6502,14 @@ class HierarchicalBudgetCallback(CustomLogger):
             headers["X-AGY-Triggered-Scope"] = str(ctx.get("triggered_scope", ""))
         else:
             headers["X-AGY-Budget-Action"] = "allowed"
+        if ctx.get("model_deprecated"):
+            headers["Deprecation"] = "true"
+            if ctx.get("replacement_model_id"):
+                headers["X-AGY-Replacement-Model"] = str(ctx["replacement_model_id"]).strip()
+            if ctx.get("deprecation_notice"):
+                clean_notice = re.sub(r"[\r\n]+", " ", str(ctx["deprecation_notice"])).strip()
+                if clean_notice:
+                    headers["X-AGY-Deprecation-Notice"] = clean_notice[:256]
         self._append_user_budget_headers(headers, ctx)
         return headers
 
@@ -5193,6 +6632,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         if ctx.get("_settled"):
             return False
         ctx["_settled"] = True
+        if ctx.get("fail_open"):
+            return False
         max_retries = 2
         for attempt in range(max_retries + 1):
             try:
@@ -5555,8 +6996,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         tool_schema_est_tokens = int(ctx.get("tool_schema_est_tokens") or 0)
         proposed_tool_names = [t["tool_name"] for t in proposed_tools]
 
-        served_model = ctx["served_model"]
-        model_cfg = await self._get_model_config(served_model)
+        served_model, model_cfg = await self._resolve_actual_served_model(
+            response_obj, ctx["served_model"]
+        )
+        ctx["served_model"] = served_model
         cfg_egress, cfg_proto = self._extract_model_routing_metadata(model_cfg)
         egress_boundary = cfg_egress or ctx.get("egress_boundary")
         wire_protocol = cfg_proto or ctx.get("wire_protocol")

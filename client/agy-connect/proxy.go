@@ -352,6 +352,7 @@ func (m *TokenManager) executeTokenRefresh(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("DPoP", dpopProof)
+	req.Header.Set("X-AGY-Client-Version", Version)
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {

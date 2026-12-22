@@ -26,6 +26,7 @@ import {
 import {
   aggregatePersonalUsageBuckets,
   computePersonalToolStats,
+  fetchPersonalRecentRequests,
   isSyntheticProbeRecord,
 } from '../services/personalUsageService.js';
 import {
@@ -323,7 +324,12 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       } else {
         const iap = getIapIdentity(req);
         if (authUser) {
-          targetUser = (await services.repo.getUser(authUser.userId)) ?? authUser;
+          targetUser = await services.repo.getUser(authUser.userId);
+          // Synthetic allowlisted admin service accounts (`sa:*`) have virtual `orgId/buId/teamId = 'system'`
+          // and no row in `users`; fall through to the first active user below rather than 404ing.
+          if (!targetUser && !authUser.userId.startsWith('sa:')) {
+            targetUser = authUser;
+          }
         } else if (iap) {
           targetUser = await services.repo.getUserByEmail(iap.email);
         }
@@ -399,12 +405,22 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         }
       }
       const effectiveAllowedModels = models
-        .filter(
-          (m) =>
-            m.enabled &&
-            (effectiveAllowedSet === null ||
-              effectiveAllowedSet.has(resolveModelAlias(m.modelId))),
-        )
+        .filter((m) => {
+          if (!m.enabled) return false;
+          const lifecycle = m.lifecycleStatus ?? 'active';
+          if (lifecycle === 'draft') return false;
+          if (lifecycle === 'pilot') {
+            const pilotTeams = m.pilotTeamIds ?? [];
+            if (!pilotTeams.includes(targetUser.teamId)) return false;
+          }
+          if (
+            effectiveAllowedSet !== null &&
+            !effectiveAllowedSet.has(resolveModelAlias(m.modelId))
+          ) {
+            return false;
+          }
+          return true;
+        })
         .map((m) => ({
           modelId: m.modelId,
           displayName: m.displayName,
@@ -423,7 +439,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       const coachingSinceIso = [monthStartIso, fourteenDaysAgoIso].sort()[0];
       const useBq = services.bqTelemetry.isFinOpsEnabled;
 
-      const [userBuckets, teamBuckets, userSignals, userRawTools] = await Promise.all([
+      const [userBuckets, teamBuckets, userSignals, userRawTools, recentRequests] = await Promise.all([
         (useBq
           ? services.bqTelemetry
               .getUsageAnalyticsBuckets({ userId: targetUser.userId, sinceIso: coachingSinceIso }, tz)
@@ -466,6 +482,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
               })
               .then((r) => r.events)
               .catch(() => [])),
+        fetchPersonalRecentRequests(services, targetUser.userId).catch(() => []),
       ]);
 
       const topTools = computePersonalToolStats(userRawTools)
@@ -617,6 +634,49 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
       coaching.topTools = topTools;
 
+      const extensionPublisherId = opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect';
+      const snippetModels =
+        effectiveAllowedModels.length > 0
+          ? effectiveAllowedModels
+          : [
+              {
+                modelId: 'gemini-4-hydrogen',
+                displayName: 'Gemini 4 Hydrogen',
+                provider: 'google' as const,
+                tier: 'flash' as const,
+              },
+            ];
+      const defaultSnippetModel =
+        snippetModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
+        snippetModels.find((m) => m.tier === 'flash') ??
+        snippetModels[0];
+      const defaultModelId = defaultSnippetModel.modelId;
+      const snippetModelIdsCsv = snippetModels.map((m) => m.modelId).join(',');
+      const flashTierIds = snippetModels.filter((m) => m.tier === 'flash').map((m) => m.modelId);
+      const explicitFlashLiteIds = snippetModels
+        .filter((m) => m.tier === 'flash_lite')
+        .map((m) => m.modelId);
+      const flashLiteTierIds =
+        explicitFlashLiteIds.length > 0
+          ? explicitFlashLiteIds
+          : flashTierIds.length > 0
+            ? [flashTierIds[0]]
+            : [defaultModelId];
+      const proTierIds = snippetModels
+        .filter((m) => m.tier === 'pro' || m.tier === 'frontier')
+        .map((m) => m.modelId);
+      const defaultFlashId = flashTierIds[0] ?? defaultModelId;
+      const defaultFlashLiteId = flashLiteTierIds[0] ?? defaultModelId;
+      const defaultProId =
+        proTierIds.find((id) => id === 'gemini-4-neon') ?? proTierIds[0] ?? defaultModelId;
+      const snippetModelList = snippetModels.map((m) => ({
+        modelId: m.modelId,
+        displayName: m.displayName,
+        provider: m.provider,
+        ...(m.tier !== 'flash_lite' ? { supportsThinking: true } : {}),
+        ...(m.provider === 'anthropic' ? { supportsThoughtCirculation: true } : {}),
+      }));
+
       const response: PortalMeResponse = {
         user: userNode,
         team: {
@@ -659,7 +719,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
         allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
-        extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+        extensionPublisherId,
         extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
         officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
         hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
@@ -672,47 +732,56 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         mtlsEnabled: services.config.mtlsEnabled,
         effectiveAllowedModels,
         coaching,
+        recentRequests,
         keys,
         recentTopups,
         setupSnippets: {
           mtlsMacosLinux: [
             `# Production Enterprise mTLS (zero API key, zero login — managed by IT / MDM):`,
-            `sudo bash client/setup/setup_laptop_unix.sh --mode mtls --gateway-url "${gwHost}" --cert ./client.pem --key ./client.key`,
+            `# Install the IT MDM bundle from ${publicEndpoints.setupBaseUrl} or verify active workstation mTLS:`,
+            `agy-connect doctor`,
             `agy models`,
           ].join('\n'),
           mtlsWindowsPowerShell: [
-            `# Production Enterprise mTLS (run PowerShell as Administrator):`,
-            `.\\client\\setup\\setup_laptop_windows.ps1 -Mode mtls -GatewayUrl "${gwHost}" -ClientCertPath .\\client.pem -ClientKeyPath .\\client.key`,
+            `# Production Enterprise mTLS (managed by IT / Intune MDM):`,
+            `# Verify corporate workstation mTLS configuration & allowed models:`,
+            `agy-connect doctor`,
             `agy models`,
           ].join('\n'),
           macosLinux: [
-            `# 1-command unified setup (App + CLI + VS Code via ~/.gemini/config/config.json — zero sudo):`,
-            `bash client/setup/setup_laptop_unix.sh --gateway-url "${gwHost}" --api-key "<PASTE_YOUR_PERSONAL_KEY>" --profile ~/.zshrc`,
+            `# Recommended v1.1.0 zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
+            `# Option A (IDE Extension): Install '${extensionPublisherId}' from ${publicEndpoints.setupBaseUrl}/extension.vsix and click "Sign In"`,
+            `# Option B (CLI v1.1.0): Enroll with ES256 + DPoP hardware-bound session:`,
+            `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
+            `agy-connect usage`,
             ``,
-            `# Or manual shell env vars (CLI / terminal-launched IDEs):`,
+            `# Or manual Phase 1 shell env vars (Testing / POC Only — dynamically scoped to your allowed models):`,
             `export AGY_LLM_GATEWAY_URL="${gwHost}"`,
             `export AGY_LLM_GATEWAY_API_KEY="<PASTE_YOUR_PERSONAL_KEY>"`,
             `export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"`,
-            `export AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"`,
-            `export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"`,
-            `export AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"`,
-            `export AGY_LLM_GATEWAY_TIER_PRO="gemini-4-neon"`,
-            `agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
+            `export AGY_LLM_GATEWAY_MODELS="${snippetModelIdsCsv}"`,
+            `export AGY_LLM_GATEWAY_TIER_FLASH_LITE="${defaultFlashLiteId}"`,
+            `export AGY_LLM_GATEWAY_TIER_FLASH="${defaultFlashId}"`,
+            `export AGY_LLM_GATEWAY_TIER_PRO="${defaultProId}"`,
+            `agy models && agy --model ${defaultModelId} -p "What is 2 + 2? Answer with only the digit 4."`,
           ].join('\n'),
           windowsPowerShell: [
-            `# 1-command unified setup (App + CLI + VS Code via %USERPROFILE%\\.gemini\\config\\config.json):`,
-            `.\\client\\setup\\setup_laptop_windows.ps1 -GatewayUrl "${gwHost}" -ApiKey "<PASTE_YOUR_PERSONAL_KEY>"`,
+            `# Recommended v1.1.0 zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
+            `# Option A (IDE Extension): Install '${extensionPublisherId}' from ${publicEndpoints.setupBaseUrl}/extension.vsix and click "Sign In"`,
+            `# Option B (CLI v1.1.0): Enroll with ES256 + DPoP hardware-bound session:`,
+            `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
+            `agy-connect usage`,
             ``,
-            `# Or manual PowerShell session env vars:`,
+            `# Or manual PowerShell session env vars (Testing / POC Only — dynamically scoped to your allowed models):`,
             `$env:AGY_LLM_GATEWAY_URL = "${gwHost}"`,
             `$env:AGY_LLM_GATEWAY_API_KEY = "<PASTE_YOUR_PERSONAL_KEY>"`,
             `$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"`,
-            `$env:AGY_LLM_GATEWAY_MODELS = "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"`,
-            `$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-4-hydrogen"`,
-            `$env:AGY_LLM_GATEWAY_TIER_FLASH = "gemini-4-hydrogen"`,
-            `$env:AGY_LLM_GATEWAY_TIER_PRO = "gemini-4-neon"`,
+            `$env:AGY_LLM_GATEWAY_MODELS = "${snippetModelIdsCsv}"`,
+            `$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "${defaultFlashLiteId}"`,
+            `$env:AGY_LLM_GATEWAY_TIER_FLASH = "${defaultFlashId}"`,
+            `$env:AGY_LLM_GATEWAY_TIER_PRO = "${defaultProId}"`,
             `agy models`,
-            `agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
+            `agy --model ${defaultModelId} -p "What is 2 + 2? Answer with only the digit 4."`,
           ].join('\n'),
           userConfigJson: JSON.stringify(
             {
@@ -724,17 +793,12 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
                 routeWebFetch: false,
               },
               models: {
-                defaultModelId: 'gemini-4-hydrogen',
-                list: [
-                  { modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google', supportsThinking: true },
-                  { modelId: 'gemini-4-neon', displayName: 'Gemini 4 Neon', provider: 'google', supportsThinking: true },
-                  { modelId: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', provider: 'google', supportsThinking: true },
-                  { modelId: 'gemini-4-argon', displayName: 'Gemini 4 Argon', provider: 'google', supportsThinking: true },
-                ],
+                defaultModelId,
+                list: snippetModelList,
                 tiers: {
-                  flashLite: ['gemini-4-hydrogen'],
-                  flash: ['gemini-4-hydrogen'],
-                  pro: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon'],
+                  flashLite: flashLiteTierIds,
+                  flash: flashTierIds.length > 0 ? flashTierIds : [defaultModelId],
+                  pro: proTierIds.length > 0 ? proTierIds : [defaultModelId],
                 },
               },
             },
@@ -742,11 +806,14 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             2,
           ),
           phase2Helper: [
-            `export AGY_CONTROL_PLANE_URL="${cpHost}"`,
-            `export AGY_REMOTE_GATEWAY_URL="${gwHost}"`,
-            `python3 client/loopback_helper/agy_auth_helper.py`,
+            `# v1.1.0 Zero-Key-Exposure ES256 + DPoP Broker (recommended):`,
+            `# Option A (Zero-Terminal): Install VS Code / Antigravity IDE VSIX (${extensionPublisherId}) from ${publicEndpoints.setupBaseUrl}/extension.vsix`,
+            `# Option B (CLI Daemon): Run agy-connect v1.1.0 local loopback proxy:`,
+            `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
+            `agy-connect proxy --daemon`,
+            `agy-connect usage`,
           ].join('\n'),
-          curlTest: `curl -N -X POST "${gwHost}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse" \\\n  -H "Authorization: Bearer <PASTE_YOUR_PERSONAL_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize our gateway budget status"}]}]}'`,
+          curlTest: `curl -N -X POST "${gwHost}/v1beta/models/${defaultModelId}:streamGenerateContent?alt=sse" \\\n  -H "Authorization: Bearer <PASTE_YOUR_PERSONAL_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize our gateway budget status"}]}]}'`,
         },
       };
       return response;

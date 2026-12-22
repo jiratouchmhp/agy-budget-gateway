@@ -23,6 +23,7 @@ import {
   type BudgetDecision,
   type ComponentHealthCheck,
   type EnabledOidcSourceSummary,
+  type ExpiringCredentialAlert,
   type IdpProvider,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
@@ -378,6 +379,72 @@ function computeEffectiveAllowedModelSet(
   return effective;
 }
 
+const CREDENTIAL_EXPIRY_WINDOW_DAYS = 30;
+
+async function scanExpiringProviderCredentials(services: AppServices): Promise<{
+  expiringCredentials: ExpiringCredentialAlert[];
+  expiredBoundToActiveModels: ExpiringCredentialAlert[];
+  expiredCount: number;
+  expiringSoonCount: number;
+}> {
+  const [credentials, models] = await Promise.all([
+    services.repo.listProviderCredentials(),
+    services.repo.listModels(),
+  ]);
+
+  const activeBoundCredentialIds = new Set<string>();
+  for (const m of models) {
+    if (m.enabled && (m.lifecycleStatus ?? 'active') !== 'draft' && m.credentialId) {
+      activeBoundCredentialIds.add(m.credentialId);
+    }
+  }
+
+  const nowMs = Date.now();
+  const windowMs = CREDENTIAL_EXPIRY_WINDOW_DAYS * 86_400_000;
+  const expiringCredentials: ExpiringCredentialAlert[] = [];
+  const expiredBoundToActiveModels: ExpiringCredentialAlert[] = [];
+
+  for (const cred of credentials) {
+    if (cred.status === 'disabled' || !cred.expiresAt) continue;
+    const expMs = Date.parse(cred.expiresAt);
+    if (!Number.isFinite(expMs)) continue;
+    const diffMs = expMs - nowMs;
+    if (diffMs > windowMs) continue;
+
+    const expired = diffMs <= 0;
+    const daysRemaining = expired ? 0 : Math.max(0, Math.ceil(diffMs / 86_400_000));
+    const entry: ExpiringCredentialAlert = {
+      credentialId: cred.credentialId,
+      displayName: cred.name,
+      provider: cred.provider,
+      expiresAt: cred.expiresAt,
+      expired,
+      daysRemaining,
+    };
+    expiringCredentials.push(entry);
+    if (expired && activeBoundCredentialIds.has(cred.credentialId)) {
+      expiredBoundToActiveModels.push(entry);
+    }
+  }
+
+  expiringCredentials.sort(
+    (a, b) =>
+      Number(b.expired) - Number(a.expired) ||
+      a.daysRemaining - b.daysRemaining ||
+      a.displayName.localeCompare(b.displayName),
+  );
+
+  const expiredCount = expiringCredentials.filter((c) => c.expired).length;
+  const expiringSoonCount = expiringCredentials.length - expiredCount;
+
+  return {
+    expiringCredentials,
+    expiredBoundToActiveModels,
+    expiredCount,
+    expiringSoonCount,
+  };
+}
+
 export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppServices): void {
   // -------------------------------------------------------------------------
   // Model Garden Catalog, Onboarding Pre-Flight Gate & Pricing CRUD
@@ -468,7 +535,61 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   });
 
   app.get('/api/v1/models/onboarding-readiness', async () => {
-    return checkModelOnboardingReadiness(services);
+    const [readiness, credScan] = await Promise.all([
+      checkModelOnboardingReadiness(services),
+      scanExpiringProviderCredentials(services),
+    ]);
+
+    if (credScan.expiringCredentials.length === 0) {
+      return {
+        ...readiness,
+        expiringCredentials: [],
+      };
+    }
+
+    const activeExpiredNames = credScan.expiredBoundToActiveModels
+      .map((c) => `${c.displayName} (${c.provider})`)
+      .join(', ');
+    const expiringNames = credScan.expiringCredentials
+      .map((c) =>
+        c.expired
+          ? `${c.displayName} (expired)`
+          : `${c.displayName} (${c.daysRemaining}d remaining)`,
+      )
+      .join(', ');
+
+    const checks = readiness.checks.map((check) => {
+      if (check.id !== 'credential_vault') return check;
+      if (credScan.expiredBoundToActiveModels.length > 0) {
+        return {
+          ...check,
+          severity: 'warning' as const,
+          status: 'warn' as const,
+          detail: `${check.detail} DEGRADED: ${credScan.expiredBoundToActiveModels.length} expired credential(s) bound to active model(s): ${activeExpiredNames}.`,
+          remediation:
+            'Rotate expired provider credentials immediately in Model Garden -> Provider Credentials.',
+        };
+      }
+      return {
+        ...check,
+        severity: 'warning' as const,
+        status: 'warn' as const,
+        detail: `${check.detail} ${credScan.expiringCredentials.length} provider credential(s) expired or expiring within ${CREDENTIAL_EXPIRY_WINDOW_DAYS} days: ${expiringNames}.`,
+        remediation:
+          'Plan rotation for expiring provider credentials in Model Garden -> Provider Credentials.',
+      };
+    });
+
+    const overallStatus =
+      readiness.overallStatus === 'blocked' ? 'blocked' : 'degraded';
+
+    return {
+      ...readiness,
+      overallStatus,
+      readyToOnboard: overallStatus !== 'blocked',
+      checks,
+      expiringCredentials: credScan.expiringCredentials,
+    };
   });
 
   app.get<{
@@ -1195,6 +1316,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       }
     }
 
+    if (input.apiBase !== undefined) {
+      const safeApiBase = assertSafeModelApiBase(input.apiBase);
+      if (!safeApiBase.ok) {
+        return reply.code(400).send({
+          error: safeApiBase.error,
+          code: 'INVALID_API_BASE',
+        });
+      }
+    }
+
     // Guard against disabling a model that is actively configured as a 90% downgrade target
     if (input.enabled === false && before.enabled && !force) {
       const { referencingModels, referencingPoliciesCount } = await findDowngradeTargetReferences(
@@ -1221,6 +1352,80 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
     }
     await services.budgetEngine.syncModelToRedis(updated);
+
+    // Best-effort propagation of pricing, routing & enabled changes to live LiteLLM DB route
+    const needsLiteLlmSync =
+      input.inputUsdPer1m !== undefined ||
+      input.outputUsdPer1m !== undefined ||
+      input.cachedInputUsdPer1m !== undefined ||
+      input.upstreamModelId !== undefined ||
+      input.vertexProject !== undefined ||
+      input.vertexLocation !== undefined ||
+      input.vertexEndpointId !== undefined ||
+      input.apiBase !== undefined ||
+      input.deploymentBackend !== undefined ||
+      input.wireProtocol !== undefined ||
+      input.credentialId !== undefined ||
+      input.enabled !== undefined;
+
+    if (services.litellmClient.isRemote && needsLiteLlmSync) {
+      let targetLitellmModelId: string | null = updated.litellmModelId ?? null;
+      try {
+        if (!targetLitellmModelId) {
+          const detailed = await services.litellmClient.listDetailedModels().catch(() => null);
+          const matched = findDetailedModelMatch(updated, detailed);
+          if (matched?.isDbModel && matched.litellmModelId) {
+            targetLitellmModelId = matched.litellmModelId;
+          }
+        }
+        if (targetLitellmModelId) {
+          const boundCred = updated.credentialId
+            ? await services.repo.getProviderCredential(updated.credentialId)
+            : null;
+          const payload = buildLiteLlmModelPayload(
+            {
+              modelId: updated.modelId,
+              provider: updated.provider,
+              deploymentBackend: updated.deploymentBackend ?? 'vertex_model_garden_maas',
+              wireProtocol: updated.wireProtocol,
+              upstreamModelId: updated.upstreamModelId ?? null,
+              vertexProject: updated.vertexProject ?? null,
+              vertexLocation: updated.vertexLocation ?? null,
+              vertexEndpointId: updated.vertexEndpointId ?? null,
+              apiBase: updated.apiBase ?? boundCred?.apiBase ?? null,
+              inputUsdPer1m: updated.inputUsdPer1m,
+              outputUsdPer1m: updated.outputUsdPer1m,
+              cachedInputUsdPer1m: updated.cachedInputUsdPer1m,
+            },
+            {
+              defaultProjectId: resolveDeploymentGcpProjectId(services),
+              secretManagerRef:
+                boundCred?.storageMode === 'gcp_secret_manager'
+                  ? boundCred.secretManagerRef
+                  : null,
+              apiVersion: boundCred?.apiVersion ?? null,
+            },
+          );
+          await services.litellmClient.updateRegisteredModel(targetLitellmModelId, {
+            model_name: payload.model_name,
+            litellm_params: payload.litellm_params,
+            model_info: {
+              ...(payload.model_info ?? {}),
+              agy_enabled: updated.enabled,
+            },
+          });
+        }
+      } catch (err) {
+        req.log.warn(
+          {
+            modelId: updated.modelId,
+            litellmModelId: targetLitellmModelId,
+            err: sanitizeRouteError(err instanceof Error ? err.message : String(err)),
+          },
+          'Non-fatal LiteLLM /model/update sync warning after model PATCH (DB and Redis updated)',
+        );
+      }
+    }
     await recordAdminAudit(services, req, {
       action: 'model.update',
       targetType: 'model',
@@ -2247,11 +2452,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         }
       }
 
-      const [opsSettings, idpConfig, allKeys, localSlo24h] = await Promise.all([
+      const [opsSettings, idpConfig, allKeys, localSlo24h, credScan] = await Promise.all([
         services.repo.getOpsSettings(),
         services.repo.getIdpConfig(),
         services.repo.listIssuedKeys({ activeOnly: false }),
         probes.bqSlo24h !== null ? Promise.resolve(null) : computeLocalSqlSlo24h(since24hIso),
+        scanExpiringProviderCredentials(services),
       ]);
 
       const {
@@ -2410,6 +2616,28 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               : `Last synced ${idpConfig.lastSyncAt} (interval ${idpConfig.syncIntervalMinutes}m)`,
       });
 
+      if (credScan.expiringCredentials.length > 0) {
+        const hasExpiredActive = credScan.expiredBoundToActiveModels.length > 0;
+        const summaryNames = (
+          hasExpiredActive ? credScan.expiredBoundToActiveModels : credScan.expiringCredentials
+        )
+          .map((c) =>
+            c.expired
+              ? `${c.displayName} (${c.provider}, expired)`
+              : `${c.displayName} (${c.provider}, ${c.daysRemaining}d left)`,
+          )
+          .join(', ');
+        components.push({
+          id: 'provider_credentials',
+          label: 'Provider Credentials',
+          status: hasExpiredActive ? 'degraded' : 'healthy',
+          latencyMs: null,
+          detail: hasExpiredActive
+            ? `${credScan.expiredBoundToActiveModels.length} expired provider credential(s) bound to active model(s): ${summaryNames}`
+            : `${credScan.expiringCredentials.length} provider credential(s) expiring within ${CREDENTIAL_EXPIRY_WINDOW_DAYS} days: ${summaryNames}`,
+        });
+      }
+
       const nowMs = Date.now();
       const activeKeys = allKeys.filter((k) => !k.revokedAt && Date.parse(k.expiresAt) > nowMs);
       const activePhase1Keys = activeKeys.filter((k) => k.authPhase === 'phase1_portal').length;
@@ -2443,6 +2671,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           activeLoopbackKeys,
         },
         lastIdpSyncAt: idpConfig.lastSyncAt,
+        expiringCredentials: credScan.expiringCredentials,
       };
       return response;
     },
@@ -2892,9 +3121,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       teamPolicy?.allowedModelIds,
     ]);
 
-    const enabledModels = models.filter(
-      (m) => m.enabled && (effectiveAllowed === null || effectiveAllowed.has(resolveModelAlias(m.modelId))),
-    );
+    const enabledModels = models.filter((m) => {
+      if (!m.enabled) return false;
+      const lifecycle: ModelLifecycleStatus = m.lifecycleStatus ?? 'active';
+      if (lifecycle === 'draft') return false;
+      if (lifecycle === 'pilot') {
+        if (!scopedTeam) return false;
+        const pilotTeams = m.pilotTeamIds ?? [];
+        if (!pilotTeams.includes(scopedTeam.teamId)) return false;
+      }
+      if (effectiveAllowed !== null && !effectiveAllowed.has(resolveModelAlias(m.modelId))) {
+        return false;
+      }
+      return true;
+    });
     const defaultFlash =
       enabledModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
       enabledModels.find((m) => m.tier === 'flash') ??

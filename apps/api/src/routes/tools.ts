@@ -1,15 +1,22 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  TOOL_CATEGORY_LABELS,
   ToolAnalyticsQuerySchema,
   ToolLogsQuerySchema,
   buildToolsExportCsv,
   coalesceToolUsageEvents,
   computeToolAnalytics,
+  type McpServerUsageRow,
   type PaginatedToolLogsResponse,
   type ScopeType,
+  type ToolCategoryMixRow,
+  type ToolDailyPoint,
+  type ToolLeaderboardRow,
+  type ToolScopeBreakdownRow,
   type ToolUsageAnalyticsResponse,
   type UsageTimeRange,
 } from '@agy/shared';
+import type { BigQueryToolAnalyticsRollup } from '../services/bigqueryTelemetry.js';
 import {
   getDateKeyInTz,
   getLocalMidnightIsoInTz,
@@ -88,6 +95,258 @@ function computeToolRangeWindow(
     dayKeys,
     previousSinceIso,
     previousUntilIso: sinceIso,
+  };
+}
+
+function roundToolMetric(val: number, decimals = 4): number {
+  const f = 10 ** decimals;
+  return Math.round(val * f) / f;
+}
+
+function buildToolAnalyticsFromPushDown(params: {
+  rollup: BigQueryToolAnalyticsRollup;
+  dayKeys: string[];
+  childScopeType: ScopeType;
+  scopeLabels: Map<string, { name: string; subtitle?: string | null }>;
+  inferenceTotals: {
+    totalRequests: number;
+    totalInputTokens: number;
+    totalSchemaEstTokens: number;
+    blendedInputUsdPer1m: number;
+  };
+  otlpEndpointUrl: string;
+  search?: string;
+  sortBy?: 'invocations_desc' | 'spend_desc' | 'error_rate_desc' | 'latency_desc' | 'name_asc';
+  page?: number;
+  pageSize?: number;
+}) {
+  const { rollup, dayKeys, childScopeType, scopeLabels, inferenceTotals, otlpEndpointUrl } = params;
+  const totalInvocations = rollup.summary.totalInvocations;
+  const mcpInvocations = rollup.summary.mcpInvocations;
+  const builtinInvocations = Math.max(0, totalInvocations - mcpInvocations);
+  const errorCount = rollup.summary.errorCount;
+  const deniedCount = rollup.summary.deniedCount;
+  const canceledCount = rollup.summary.canceledCount;
+  const successCount = Math.max(0, totalInvocations - errorCount - deniedCount - canceledCount);
+  const successRatePct =
+    totalInvocations > 0 ? roundToolMetric((successCount / totalInvocations) * 100, 1) : 100;
+
+  const toolResultEstTokens = rollup.summary.toolResultEstTokens;
+  const toolSchemaEstTokens =
+    inferenceTotals.totalSchemaEstTokens > 0
+      ? inferenceTotals.totalSchemaEstTokens
+      : rollup.summary.dedupWireSchemaTokens;
+  const combinedToolInputTokens = toolSchemaEstTokens + toolResultEstTokens;
+  const toolTokenTaxSharePct =
+    inferenceTotals.totalInputTokens > 0
+      ? roundToolMetric(
+          Math.min(100, (combinedToolInputTokens / inferenceTotals.totalInputTokens) * 100),
+          1,
+        )
+      : null;
+  const estimatedToolTokenTaxUsd = roundToolMetric(
+    (combinedToolInputTokens / 1_000_000) * inferenceTotals.blendedInputUsdPer1m,
+    4,
+  );
+  const avgToolsPerInferenceTurn =
+    inferenceTotals.totalRequests > 0
+      ? roundToolMetric(totalInvocations / inferenceTotals.totalRequests, 2)
+      : 0;
+  const invocationsDeltaPct =
+    rollup.summary.previousPeriodInvocations > 0
+      ? roundToolMetric(
+          ((totalInvocations - rollup.summary.previousPeriodInvocations) /
+            rollup.summary.previousPeriodInvocations) *
+            100,
+          1,
+        )
+      : null;
+
+  const dailyMap = new Map<string, ToolDailyPoint>();
+  for (const dk of dayKeys) {
+    dailyMap.set(dk, {
+      date: dk,
+      totalInvocations: 0,
+      errorCount: 0,
+      errorRatePct: 0,
+      filesystem: 0,
+      terminal: 0,
+      codeSearch: 0,
+      mcp: 0,
+      webBrowser: 0,
+      subagent: 0,
+      planning: 0,
+      other: 0,
+    });
+  }
+  for (const d of rollup.dailyTrend) {
+    dailyMap.set(d.date, {
+      ...d,
+      errorRatePct:
+        d.totalInvocations > 0 ? roundToolMetric((d.errorCount / d.totalInvocations) * 100, 1) : 0,
+    });
+  }
+  const dailyTrend = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+  const categoryMix: ToolCategoryMixRow[] = rollup.categoryMix
+    .map((c) => ({
+      category: c.category,
+      label: TOOL_CATEGORY_LABELS[c.category] ?? c.category,
+      invocations: c.invocations,
+      sharePct:
+        totalInvocations > 0 ? roundToolMetric((c.invocations / totalInvocations) * 100, 1) : 0,
+      errorCount: c.errorCount,
+      errorRatePct: c.invocations > 0 ? roundToolMetric((c.errorCount / c.invocations) * 100, 1) : 0,
+      attributedUsd: roundToolMetric(c.attributedUsd, 4),
+    }))
+    .sort((a, b) => b.invocations - a.invocations);
+
+  let allTools: ToolLeaderboardRow[] = rollup.tools.map((t) => {
+    const toolSuccessCount = Math.max(0, t.invocations - t.errorCount - t.deniedCount - t.canceledCount);
+    const bad = t.errorCount + t.deniedCount;
+    return {
+      toolName: t.toolName,
+      category: t.category,
+      mcpServer: t.mcpServer,
+      invocations: t.invocations,
+      sharePct:
+        totalInvocations > 0 ? roundToolMetric((t.invocations / totalInvocations) * 100, 1) : 0,
+      successCount: toolSuccessCount,
+      errorCount: t.errorCount,
+      deniedCount: t.deniedCount,
+      canceledCount: t.canceledCount,
+      successRatePct:
+        t.invocations > 0 ? roundToolMetric((toolSuccessCount / t.invocations) * 100, 1) : 100,
+      errorRatePct: t.invocations > 0 ? roundToolMetric((bad / t.invocations) * 100, 1) : 0,
+      p50DurationMs: t.p50DurationMs,
+      p95DurationMs: t.p95DurationMs,
+      avgResultEstTokens: t.avgResultEstTokens,
+      attributedUsd: roundToolMetric(t.attributedUsd, 4),
+      uniqueUsers: t.uniqueUsers,
+      primarySource: t.primarySource,
+    };
+  });
+
+  const searchLower = (params.search ?? '').trim().toLowerCase();
+  if (searchLower) {
+    allTools = allTools.filter(
+      (t) =>
+        t.toolName.toLowerCase().includes(searchLower) ||
+        t.category.toLowerCase().includes(searchLower) ||
+        (t.mcpServer ?? '').toLowerCase().includes(searchLower),
+    );
+  }
+
+  const sortBy = params.sortBy ?? 'invocations_desc';
+  allTools.sort((a, b) => {
+    switch (sortBy) {
+      case 'spend_desc':
+        return b.attributedUsd - a.attributedUsd || b.invocations - a.invocations;
+      case 'error_rate_desc':
+        return b.errorRatePct - a.errorRatePct || b.invocations - a.invocations;
+      case 'latency_desc':
+        return (b.p95DurationMs ?? -1) - (a.p95DurationMs ?? -1) || b.invocations - a.invocations;
+      case 'name_asc':
+        return a.toolName.localeCompare(b.toolName);
+      case 'invocations_desc':
+      default:
+        return b.invocations - a.invocations || b.attributedUsd - a.attributedUsd;
+    }
+  });
+
+  const page = Math.max(1, params.page ?? 1);
+  const pageSize = Math.max(1, params.pageSize ?? 25);
+  const totalTools = allTools.length;
+  const totalPages = Math.max(1, Math.ceil(totalTools / pageSize));
+  const topTools = allTools.slice((page - 1) * pageSize, page * pageSize);
+
+  const mcpServers: McpServerUsageRow[] = rollup.mcpServers
+    .map((m) => ({
+      mcpServer: m.mcpServer,
+      toolCount: m.toolCount,
+      topTools: m.topTools,
+      invocations: m.invocations,
+      shareOfMcpPct:
+        mcpInvocations > 0 ? roundToolMetric((m.invocations / mcpInvocations) * 100, 1) : 0,
+      errorRatePct: m.invocations > 0 ? roundToolMetric((m.errorCount / m.invocations) * 100, 1) : 0,
+      p95DurationMs: m.p95DurationMs,
+      attributedUsd: roundToolMetric(m.attributedUsd, 4),
+      resultEstTokens: m.resultEstTokens,
+      uniqueUsers: m.uniqueUsers,
+    }))
+    .sort((a, b) => b.invocations - a.invocations);
+
+  const byScope: ToolScopeBreakdownRow[] = rollup.byScope
+    .map((s) => {
+      const lbl = scopeLabels.get(s.scopeId);
+      return {
+        scopeType: childScopeType,
+        scopeId: s.scopeId,
+        scopeName: lbl?.name ?? s.fallbackName,
+        subtitle: lbl?.subtitle ?? null,
+        invocations: s.invocations,
+        mcpInvocations: s.mcpInvocations,
+        errorCount: s.errorCount,
+        errorRatePct:
+          s.invocations > 0 ? roundToolMetric((s.errorCount / s.invocations) * 100, 1) : 0,
+        attributedUsd: roundToolMetric(s.attributedUsd, 4),
+        resultEstTokens: s.resultEstTokens,
+        topTool: s.topTool,
+        uniqueUsers: s.uniqueUsers,
+      };
+    })
+    .sort((a, b) => b.invocations - a.invocations);
+
+  return {
+    coverage: {
+      gatewayWireActive: rollup.coverage.gatewayWireEvents > 0,
+      gatewayWireEvents: rollup.coverage.gatewayWireEvents,
+      clientOtlpActive: rollup.coverage.clientOtlpEvents > 0,
+      clientOtlpEvents: rollup.coverage.clientOtlpEvents,
+      clientOtlpUsers: rollup.coverage.clientOtlpUsers,
+      deduplicatedCount: rollup.coverage.deduplicatedCount,
+      otlpEndpointUrl,
+    },
+    summary: {
+      totalInvocations,
+      previousPeriodInvocations: rollup.summary.previousPeriodInvocations,
+      invocationsDeltaPct,
+      builtinInvocations,
+      mcpInvocations,
+      mcpSharePct:
+        totalInvocations > 0 ? roundToolMetric((mcpInvocations / totalInvocations) * 100, 1) : 0,
+      successRatePct,
+      errorCount,
+      deniedCount,
+      canceledCount,
+      activeMcpServers: mcpServers.length,
+      distinctToolsUsed: rollup.tools.length,
+      toolSchemaEstTokens,
+      toolResultEstTokens,
+      toolTokenTaxSharePct,
+      estimatedToolTokenTaxUsd,
+      avgToolsPerInferenceTurn,
+      p50DurationMs: rollup.summary.p50DurationMs,
+      p95DurationMs: rollup.summary.p95DurationMs,
+      avgLlmCallsPerAgentTurn: rollup.summary.avgLlmCallsPerAgentTurn,
+      totalAgentTurns: rollup.summary.totalAgentTurns,
+      totalHookEvaluations: rollup.summary.totalHookEvaluations,
+      hookDeniedCount: rollup.summary.hookDeniedCount,
+    },
+    dailyTrend,
+    categoryMix,
+    topTools,
+    allTools,
+    mcpServers,
+    hookOutcomes: rollup.hookOutcomes,
+    clientFleet: rollup.clientFleet,
+    byScope,
+    tablePagination: {
+      page,
+      pageSize,
+      totalTools,
+      totalPages,
+    },
   };
 }
 
@@ -221,6 +480,98 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       limit: 20_000,
     };
 
+    const infTotalsPromise = services.bqTelemetry.isFinOpsEnabled
+      ? services.bqTelemetry
+          .getInferenceToolTokenSummary({
+            ...scopeFilter,
+            sinceIso: win.sinceIso,
+            untilIso: win.untilIso,
+          })
+          .catch(() => ({
+            totalRequests: 0,
+            totalInputTokens: 0,
+            totalSchemaEstTokens: 0,
+            totalEstimatedUsd: 0,
+          }))
+      : services.repo.getInferenceToolTokenSummary({
+          ...scopeFilter,
+          sinceIso: win.sinceIso,
+          untilIso: win.untilIso,
+        });
+
+    const gwHost = (opsSettings.gatewayPublicHost || services.config.gatewayPublicHost || '').replace(/\/+$/, '');
+    const otlpEndpointUrl = `${gwHost}/agy-otel`;
+
+    // Prefer SQL push-down rollup over `v_tool_usage_unified` when BigQuery is configured so
+    // enterprise-scale tool usage never silently truncates at 20,000 raw rows in Node memory.
+    let pushDownRollup: BigQueryToolAnalyticsRollup | null = null;
+    if (useBq) {
+      try {
+        pushDownRollup = await services.bqTelemetry.getToolAnalyticsRollup({
+          currentFilter,
+          previousFilter: prevFilter,
+          timeZone: tz,
+          childScopeType,
+        });
+      } catch (err) {
+        req.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'BigQuery SQL push-down tool rollup unavailable; falling back to bounded raw event scan',
+        );
+        pushDownRollup = null;
+      }
+    }
+
+    if (pushDownRollup) {
+      const infTotals = await infTotalsPromise;
+      const blendedInputUsdPer1m =
+        infTotals.totalInputTokens > 0 && infTotals.totalEstimatedUsd > 0
+          ? Math.min(20, Math.max(0.25, (infTotals.totalEstimatedUsd / infTotals.totalInputTokens) * 1_000_000 * 0.55))
+          : 2.0;
+      const computed = buildToolAnalyticsFromPushDown({
+        rollup: pushDownRollup,
+        dayKeys: win.dayKeys,
+        childScopeType,
+        scopeLabels,
+        inferenceTotals: {
+          totalRequests: infTotals.totalRequests,
+          totalInputTokens: infTotals.totalInputTokens,
+          totalSchemaEstTokens: infTotals.totalSchemaEstTokens,
+          blendedInputUsdPer1m,
+        },
+        otlpEndpointUrl,
+        search: query.search,
+        sortBy: query.sortBy,
+        page: query.page,
+        pageSize: query.pageSize,
+      });
+
+      const response: ToolUsageAnalyticsResponse & {
+        coverage: ToolUsageAnalyticsResponse['coverage'] & { truncated: boolean };
+      } = {
+        generatedAt: now.toISOString(),
+        timezone: tz,
+        source: 'bigquery',
+        range: query.range,
+        month: query.month ?? null,
+        scope: { scopeType, scopeId, scopeName },
+        coverage: {
+          ...computed.coverage,
+          truncated: false,
+        },
+        summary: computed.summary,
+        dailyTrend: computed.dailyTrend,
+        categoryMix: computed.categoryMix,
+        topTools: computed.topTools,
+        mcpServers: computed.mcpServers,
+        hookOutcomes: computed.hookOutcomes,
+        clientFleet: computed.clientFleet,
+        byScope: computed.byScope,
+        tablePagination: computed.tablePagination,
+      };
+      return { response, allTools: computed.allTools };
+    }
+
     const [currentEvents, prevEvents, infTotals] = await Promise.all([
       useBq
         ? services.bqTelemetry.listToolUsageEventsForRange(currentFilter)
@@ -228,24 +579,7 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       useBq
         ? services.bqTelemetry.listToolUsageEventsForRange(prevFilter)
         : services.repo.listToolUsageEvents(prevFilter).then((r) => r.events),
-      (services.bqTelemetry.isFinOpsEnabled
-        ? services.bqTelemetry
-            .getInferenceToolTokenSummary({
-              ...scopeFilter,
-              sinceIso: win.sinceIso,
-              untilIso: win.untilIso,
-            })
-            .catch(() => ({
-              totalRequests: 0,
-              totalInputTokens: 0,
-              totalSchemaEstTokens: 0,
-              totalEstimatedUsd: 0,
-            }))
-        : services.repo.getInferenceToolTokenSummary({
-            ...scopeFilter,
-            sinceIso: win.sinceIso,
-            untilIso: win.untilIso,
-          })),
+      infTotalsPromise,
     ]);
 
     const prevCoalesced = coalesceToolUsageEvents(prevEvents).events.filter(
@@ -255,9 +589,6 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       infTotals.totalInputTokens > 0 && infTotals.totalEstimatedUsd > 0
         ? Math.min(20, Math.max(0.25, (infTotals.totalEstimatedUsd / infTotals.totalInputTokens) * 1_000_000 * 0.55))
         : 2.0;
-
-    const gwHost = (opsSettings.gatewayPublicHost || services.config.gatewayPublicHost || '').replace(/\/+$/, '');
-    const otlpEndpointUrl = `${gwHost}/agy-otel`;
 
     const computed = computeToolAnalytics({
       rawEvents: currentEvents,

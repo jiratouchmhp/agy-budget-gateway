@@ -838,7 +838,20 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
     expect(hybridLocalLogin.statusCode).toBe(200);
     expect(hybridLocalLogin.cookie).toMatch(/^agy_session=.+/);
 
-    // 4. Retire bootstrap local password -> local password login returns 403 BOOTSTRAP_ADMIN_RETIRED
+    // 4a. ONB-01 lockout guard: retiring bootstrap local password BEFORE an org_admin
+    // completes a verified SSO login is rejected with 409 SSO_ADMIN_UNVERIFIED
+    const unverifiedRetireRes = await built.app.inject({
+      method: 'PUT',
+      url: '/api/v1/identity/config',
+      headers: { cookie: adminCookie },
+      payload: { bootstrapAdminRetired: true },
+    });
+    expect(unverifiedRetireRes.statusCode).toBe(409);
+    expect(unverifiedRetireRes.json().code).toBe('SSO_ADMIN_UNVERIFIED');
+
+    // 4b. After a verified SSO org_admin login is recorded, retiring bootstrap local password
+    // succeeds (200) -> local password login returns 403 BOOTSTRAP_ADMIN_RETIRED
+    await built.services.repo.recordVerifiedAdminSsoLogin('admin@local.dev');
     const retireRes = await built.app.inject({
       method: 'PUT',
       url: '/api/v1/identity/config',

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  DisplayCurrency,
   IssueKeyResponse,
   IssuedKey,
   OpsCapabilities,
@@ -17,6 +18,7 @@ import type {
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -81,12 +83,14 @@ import {
   usePortalLocale,
 } from '../i18n/portalCopy';
 import {
-  formatCurrency,
   formatDateTime,
+  formatDisplayCurrency,
   formatIdpProviderLabel,
+  formatLatency,
   formatPercent,
   formatRoleLabel,
   formatTokens,
+  formatUsdSubtitle,
 } from '../utils/format';
 
 type SetupOsTab = 'unix' | 'windows' | 'jetbrains';
@@ -256,6 +260,55 @@ const USAGE_MONITOR_COPY: Record<'en' | 'th', UsageMonitorLocaleCopy> = {
     ],
     cliFootnote:
       'รองรับ --json, --prompt (สำหรับแสดงในพรอมต์เชลล์), shell-init สำหรับ bash / powershell และตั้ง AGY_USAGE_FOOTER=0 เพื่อปิดสรุปท้ายคำสั่งได้',
+  },
+};
+
+const RECENT_REQUESTS_COPY: Record<
+  'en' | 'th',
+  {
+    title: string;
+    subtitle: string;
+    emptyTitle: string;
+    emptyDescription: string;
+    colTime: string;
+    colModel: string;
+    colTokens: string;
+    colCost: string;
+    colLatency: string;
+    colTrace: string;
+    downgradedPill: string;
+    blockedPill: string;
+  }
+> = {
+  en: {
+    title: 'Recent Requests & Model Activity',
+    subtitle: 'Latest inference calls routed through your workspace gateway with live token, cost, and speed telemetry.',
+    emptyTitle: 'No recent requests recorded yet',
+    emptyDescription:
+      'Once you send prompts from Antigravity IDE, CLI, or JetBrains, your recent model calls, token counts, costs, and trace IDs will appear here.',
+    colTime: 'Time',
+    colModel: 'Requested → Served Model',
+    colTokens: 'Tokens (In / Out / Cached)',
+    colCost: 'Cost',
+    colLatency: 'Latency / Speed',
+    colTrace: 'Trace ID',
+    downgradedPill: 'Downgraded',
+    blockedPill: 'Blocked',
+  },
+  th: {
+    title: 'คำขอล่าสุดและกิจกรรมโมเดล',
+    subtitle: 'ประวัติการเรียกใช้งานโมเดลล่าสุดผ่านเกตเวย์ พร้อมโทเค็น ค่าใช้จ่าย ความเร็ว และ Trace ID',
+    emptyTitle: 'ยังไม่มีคำขอล่าสุดในระบบ',
+    emptyDescription:
+      'เมื่อเริ่มใช้งานผ่าน Antigravity IDE, CLI หรือ JetBrains รายการคำขอ โทเค็น ค่าใช้จ่าย และรหัส Trace จะปรากฏที่นี่โดยอัตโนมัติ',
+    colTime: 'เวลา',
+    colModel: 'โมเดลที่ร้องขอ → ที่ให้บริการ',
+    colTokens: 'โทเค็น (In / Out / Cached)',
+    colCost: 'ค่าใช้จ่าย',
+    colLatency: 'เวลาตอบสนอง / ความเร็ว',
+    colTrace: 'Trace ID',
+    downgradedPill: 'ลดรุ่นอัตโนมัติ',
+    blockedPill: 'ถูกบล็อก',
   },
 };
 
@@ -844,28 +897,53 @@ export function DeveloperPortalPage({
 
   const currentUserId = currentCtx?.user.userId ?? '';
 
-  // EUX-10: Scope-aware deep-link from HTTP 429 error messages:
-  // /?mode=portal&action=topup&scope=<user_monthly|user_daily|team_monthly|team|bu_monthly|bu>
+  // EUX-10: Scope-aware deep-link from HTTP 429 error messages & broker topUpUrl:
+  // Supports both `/?mode=portal&action=topup&scope=...` AND legacy `#topup` URL hash.
   useEffect(() => {
     if (!currentCtx) return;
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('action')?.toLowerCase() === 'topup') {
-      const rawScope = (params.get('scope') || '').trim().toLowerCase();
+
+    const openTopUpFromUrl = () => {
+      const params = new URLSearchParams(window.location.search);
+      const rawHash = (window.location.hash || '').replace(/^#\/?/, '').trim();
+      const [hashPath, hashQuery] = rawHash.split('?');
+      const hashParams = new URLSearchParams(hashQuery ?? '');
+      const hasActionParam = params.get('action')?.toLowerCase() === 'topup';
+      const hasTopupHash = hashPath.toLowerCase() === 'topup';
+      if (!hasActionParam && !hasTopupHash) return;
+
+      const rawScope = (params.get('scope') || hashParams.get('scope') || '')
+        .trim()
+        .toLowerCase();
       const scopes: TopUpScopeOption[] = [
         {
           scopeType: 'user',
           scopeId: currentCtx.user.userId,
           scopeName: currentCtx.user.displayName || currentCtx.user.email,
+          monthlySpendUsd: currentCtx.user.monthlySpendUsd,
+          effectiveLimitUsd: currentCtx.user.effectiveLimitUsd,
+          monthlyUncapped: Boolean(
+            currentCtx.user.monthlyUncapped ?? currentCtx.user.policy?.monthlyUncapped,
+          ),
+          activeTopupUsd: currentCtx.user.activeTopupUsd ?? 0,
+          status: currentCtx.user.effectiveStatus ?? currentCtx.user.status,
         },
         {
           scopeType: 'team',
           scopeId: currentCtx.team.teamId,
           scopeName: currentCtx.team.name,
+          monthlySpendUsd: currentCtx.team.monthlySpendUsd,
+          effectiveLimitUsd: currentCtx.team.effectiveLimitUsd,
+          monthlyUncapped: Boolean(currentCtx.team.monthlyUncapped),
+          status: currentCtx.team.status,
         },
         {
           scopeType: 'bu',
           scopeId: currentCtx.bu.buId,
           scopeName: currentCtx.bu.name,
+          monthlySpendUsd: currentCtx.bu.monthlySpendUsd,
+          effectiveLimitUsd: currentCtx.bu.effectiveLimitUsd,
+          monthlyUncapped: Boolean(currentCtx.bu.monthlyUncapped),
+          status: currentCtx.bu.status,
         },
       ];
       if (rawScope === 'team' || rawScope === 'team_monthly') {
@@ -901,11 +979,18 @@ export function DeveloperPortalPage({
           availableScopes: scopes,
         });
       }
-      params.delete('action');
-      params.delete('scope');
-      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+      if (hasActionParam) {
+        params.delete('action');
+        params.delete('scope');
+      }
+      const nextHash = hasTopupHash ? '' : window.location.hash;
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${nextHash}`;
       window.history.replaceState({}, '', nextUrl);
-    }
+    };
+
+    openTopUpFromUrl();
+    window.addEventListener('hashchange', openTopUpFromUrl);
+    return () => window.removeEventListener('hashchange', openTopUpFromUrl);
   }, [currentCtx]);
 
   useEffect(() => {
@@ -925,6 +1010,26 @@ export function DeveloperPortalPage({
       cancelled = true;
     };
   }, [currentUserId]);
+
+  const portalDisplayCurrency: DisplayCurrency =
+    portalMe?.displayCurrency ?? capabilities?.displayCurrency ?? 'USD';
+  const portalExchangeRate: number =
+    typeof portalMe?.exchangeRateToUsd === 'number' &&
+    Number.isFinite(portalMe.exchangeRateToUsd) &&
+    portalMe.exchangeRateToUsd > 0
+      ? portalMe.exchangeRateToUsd
+      : typeof capabilities?.exchangeRateToUsd === 'number' &&
+          Number.isFinite(capabilities.exchangeRateToUsd) &&
+          capabilities.exchangeRateToUsd > 0
+        ? capabilities.exchangeRateToUsd
+        : 1;
+  const isPortalUsd = portalDisplayCurrency === 'USD';
+  const fmtPortalMoney = (usd: number | null | undefined, decimals?: number) =>
+    formatDisplayCurrency(usd, {
+      currency: portalDisplayCurrency,
+      rate: portalExchangeRate,
+      decimals,
+    });
 
   const deploymentProfile =
     setupManifest?.deploymentProfile ??
@@ -953,10 +1058,10 @@ export function DeveloperPortalPage({
         if (res.policy.monthlyUncapped) {
           quotaParts.push(copy.common.uncapped);
         } else {
-          quotaParts.push(`${formatCurrency(res.policy.monthlyUsdLimit, 0)}/mo`);
+          quotaParts.push(`${fmtPortalMoney(res.policy.monthlyUsdLimit, 0)}/mo`);
         }
         if (res.policy.dailyUsdLimit !== null && res.policy.dailyUsdLimit !== undefined) {
-          quotaParts.push(`${formatCurrency(res.policy.dailyUsdLimit, 0)}/day`);
+          quotaParts.push(`${fmtPortalMoney(res.policy.dailyUsdLimit, 0)}/day`);
         }
       }
       const quotaDetail = quotaParts.length > 0 ? ` (${quotaParts.join(' · ')})` : '';
@@ -1413,6 +1518,34 @@ export function DeveloperPortalPage({
     `python3 client/loopback_helper/agy_auth_helper.py`,
   ].join('\n');
 
+  const effectiveModels =
+    portalMe?.effectiveAllowedModels && portalMe.effectiveAllowedModels.length > 0
+      ? portalMe.effectiveAllowedModels
+      : [];
+  const effectiveModelIds = effectiveModels.map((m) => m.modelId);
+  const flashLiteModelIds = effectiveModels
+    .filter((m) => m.tier === 'flash_lite')
+    .map((m) => m.modelId);
+  const flashModelIds = effectiveModels
+    .filter((m) => m.tier === 'flash')
+    .map((m) => m.modelId);
+  const proFrontierModelIds = effectiveModels
+    .filter((m) => m.tier === 'pro' || m.tier === 'frontier')
+    .map((m) => m.modelId);
+  const defaultFlashModelId =
+    flashModelIds[0] ?? flashLiteModelIds[0] ?? effectiveModelIds[0] ?? 'gemini-4-hydrogen';
+  const defaultFlashLiteModelId = flashLiteModelIds[0] ?? defaultFlashModelId;
+  const defaultProModelId =
+    proFrontierModelIds[0] ??
+    effectiveModelIds[effectiveModelIds.length - 1] ??
+    defaultFlashModelId;
+  const tierFlashLiteIds =
+    flashLiteModelIds.length > 0 ? flashLiteModelIds : [defaultFlashLiteModelId];
+  const tierFlashIds = flashModelIds.length > 0 ? flashModelIds : [defaultFlashModelId];
+  const tierProIds = proFrontierModelIds.length > 0 ? proFrontierModelIds : [defaultProModelId];
+  const jetBrainsModelsEnv =
+    effectiveModelIds.length > 0 ? effectiveModelIds.join(',') : defaultFlashModelId;
+
   const setupCommands: Record<SetupOsTab, { label: string; note: string; code: string }> = {
     unix: {
       label: 'macOS / Linux (App + CLI)',
@@ -1430,7 +1563,7 @@ export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
 export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT="${gatewayUrl}/agy-otel"
 export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL="http/json"
 export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${activeKeyToken}"
-agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
+agy models && agy --model ${defaultFlashModelId} -p "What is 2 + 2? Answer with only the digit 4."`,
     },
     windows: {
       label: 'Windows (App + CLI)',
@@ -1441,7 +1574,7 @@ agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only 
   -ApiKey "${activeKeyToken}"
 
 agy models
-agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
+agy --model ${defaultFlashModelId} -p "What is 2 + 2? Answer with only the digit 4."`,
     },
     jetbrains: {
       label: 'JetBrains / Zed (ACP)',
@@ -1450,10 +1583,10 @@ agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`
 AGY_LLM_GATEWAY_URL=${gatewayUrl}
 AGY_LLM_GATEWAY_API_KEY=${activeKeyToken}
 AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
-AGY_LLM_GATEWAY_MODELS=gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon
-AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-4-hydrogen
-AGY_LLM_GATEWAY_TIER_FLASH=gemini-4-hydrogen
-AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
+AGY_LLM_GATEWAY_MODELS=${jetBrainsModelsEnv}
+AGY_LLM_GATEWAY_TIER_FLASH_LITE=${defaultFlashLiteModelId}
+AGY_LLM_GATEWAY_TIER_FLASH=${defaultFlashModelId}
+AGY_LLM_GATEWAY_TIER_PRO=${defaultProModelId}
 ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${gatewayUrl}/agy-otel
 ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
@@ -1461,6 +1594,23 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
   };
 
   function handleDownloadUserConfigJson() {
+    const configModelList =
+      effectiveModels.length > 0
+        ? effectiveModels.map((m) => ({
+            modelId: m.modelId,
+            displayName: m.displayName,
+            provider: m.provider,
+            supportsThinking: m.tier !== 'flash_lite',
+          }))
+        : [
+            {
+              modelId: defaultFlashModelId,
+              displayName: defaultFlashModelId,
+              provider: 'google' as const,
+              supportsThinking: true,
+            },
+          ];
+
     const userCfg = {
       gateway: {
         enabled: true,
@@ -1470,37 +1620,12 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
         routeWebFetch: false,
       },
       models: {
-        defaultModelId: 'gemini-4-hydrogen',
-        list: [
-          {
-            modelId: 'gemini-4-hydrogen',
-            displayName: 'Gemini 4 Hydrogen (Workhorse)',
-            provider: 'google',
-            supportsThinking: true,
-          },
-          {
-            modelId: 'gemini-4-neon',
-            displayName: 'Gemini 4 Neon (Balanced Pro)',
-            provider: 'google',
-            supportsThinking: true,
-          },
-          {
-            modelId: 'gemini-4-carbon',
-            displayName: 'Gemini 4 Carbon (Frontier Reasoning)',
-            provider: 'google',
-            supportsThinking: true,
-          },
-          {
-            modelId: 'gemini-4-argon',
-            displayName: 'Gemini 4 Argon (Frontier Reasoning)',
-            provider: 'google',
-            supportsThinking: true,
-          },
-        ],
+        defaultModelId: defaultFlashModelId,
+        list: configModelList,
         tiers: {
-          flashLite: ['gemini-4-hydrogen'],
-          flash: ['gemini-4-hydrogen'],
-          pro: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon'],
+          flashLite: tierFlashLiteIds,
+          flash: tierFlashIds,
+          pro: tierProIds,
         },
       },
     };
@@ -1637,9 +1762,10 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
               {activeTopupUsd > 0 ? (
                 <span
                   data-testid="portal-active-topup-badge"
+                  title={formatUsdSubtitle(activeTopupUsd, 2) ?? undefined}
                   className="inline-flex items-center gap-1 rounded-full bg-positive-soft px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-positive"
                 >
-                  {tp.tempTopupPrefix} +{formatCurrency(activeTopupUsd, 2)}
+                  {tp.tempTopupPrefix} +{fmtPortalMoney(activeTopupUsd)}
                   {topupExpiresAt
                     ? ` · ${tp.topupExpiresPrefix} ${formatDateTime(topupExpiresAt)}`
                     : ''}
@@ -1706,12 +1832,15 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                     : '—'}
               </span>
             </div>
-            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-              {formatCurrency(currentCtx.user.dailySpendUsd, 2)}{' '}
+            <p
+              title={formatUsdSubtitle(currentCtx.user.dailySpendUsd, 2) ?? undefined}
+              className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary"
+            >
+              {fmtPortalMoney(currentCtx.user.dailySpendUsd)}{' '}
               <span className="text-xs font-normal text-ink-muted">
                 /{' '}
                 {currentCtx.user.dailyLimitUsd !== null
-                  ? formatCurrency(currentCtx.user.dailyLimitUsd, 0)
+                  ? fmtPortalMoney(currentCtx.user.dailyLimitUsd, 0)
                   : copy.common.uncapped}
               </span>
             </p>
@@ -1734,13 +1863,16 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   : formatPercent(currentCtx.user.utilizationPct)}
               </span>
             </div>
-            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-              {formatCurrency(currentCtx.user.monthlySpendUsd, 2)}{' '}
+            <p
+              title={formatUsdSubtitle(currentCtx.user.monthlySpendUsd, 2) ?? undefined}
+              className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary"
+            >
+              {fmtPortalMoney(currentCtx.user.monthlySpendUsd)}{' '}
               <span className="text-xs font-normal text-ink-muted">
                 /{' '}
                 {userMonthlyUncapped
                   ? copy.common.uncapped
-                  : formatCurrency(currentCtx.user.effectiveLimitUsd, 0)}
+                  : fmtPortalMoney(currentCtx.user.effectiveLimitUsd, 0)}
               </span>
             </p>
             <div className="mt-2.5">
@@ -1776,13 +1908,16 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   : formatPercent(currentCtx.team.utilizationPct)}
               </span>
             </div>
-            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-              {formatCurrency(currentCtx.team.monthlySpendUsd, 2)}{' '}
+            <p
+              title={formatUsdSubtitle(currentCtx.team.monthlySpendUsd, 2) ?? undefined}
+              className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary"
+            >
+              {fmtPortalMoney(currentCtx.team.monthlySpendUsd)}{' '}
               <span className="text-xs font-normal text-ink-muted">
                 /{' '}
                 {teamMonthlyUncapped
                   ? copy.common.uncapped
-                  : formatCurrency(currentCtx.team.effectiveLimitUsd, 0)}
+                  : fmtPortalMoney(currentCtx.team.effectiveLimitUsd, 0)}
               </span>
             </p>
             <div className="mt-2.5">
@@ -1818,13 +1953,16 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   : formatPercent(currentCtx.bu.utilizationPct)}
               </span>
             </div>
-            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-              {formatCurrency(currentCtx.bu.monthlySpendUsd, 2)}{' '}
+            <p
+              title={formatUsdSubtitle(currentCtx.bu.monthlySpendUsd, 2) ?? undefined}
+              className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary"
+            >
+              {fmtPortalMoney(currentCtx.bu.monthlySpendUsd)}{' '}
               <span className="text-xs font-normal text-ink-muted">
                 /{' '}
                 {buMonthlyUncapped
                   ? copy.common.uncapped
-                  : formatCurrency(currentCtx.bu.effectiveLimitUsd, 0)}
+                  : fmtPortalMoney(currentCtx.bu.effectiveLimitUsd, 0)}
               </span>
             </p>
             <div className="mt-2.5">
@@ -3147,7 +3285,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                 />
                 {(s?.cacheSavingsUsd ?? 0) > 0 ? (
                   <StatusTag
-                    label={`Cache saved ${formatCurrency(s?.cacheSavingsUsd ?? 0, 2)}`}
+                    label={`Cache saved ${fmtPortalMoney(s?.cacheSavingsUsd ?? 0)}`}
                     tone="healthy"
                     mono
                   />
@@ -3177,28 +3315,28 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                     <div
                       style={{ flexGrow: Math.max(2, uncachedPct) }}
                       className="h-full rounded-md bg-blue-5 hatch"
-                      title={`Uncached Input: ${formatCurrency(s?.inputCostUsd ?? 0, 4)}`}
+                      title={`Uncached Input: ${fmtPortalMoney(s?.inputCostUsd ?? 0, isPortalUsd ? 4 : undefined)}`}
                     />
                   ) : null}
                   {outputPct > 0 ? (
                     <div
                       style={{ flexGrow: Math.max(2, outputPct) }}
                       className="h-full rounded-md bg-blue-4 hatch"
-                      title={`Output: ${formatCurrency(s?.outputCostUsd ?? 0, 4)}`}
+                      title={`Output: ${fmtPortalMoney(s?.outputCostUsd ?? 0, isPortalUsd ? 4 : undefined)}`}
                     />
                   ) : null}
                   {thinkingPct > 0 ? (
                     <div
                       style={{ flexGrow: Math.max(2, thinkingPct) }}
                       className="h-full rounded-md bg-blue-3 hatch"
-                      title={`Thinking: ${formatCurrency(s?.thinkingCostUsd ?? 0, 4)}`}
+                      title={`Thinking: ${fmtPortalMoney(s?.thinkingCostUsd ?? 0, isPortalUsd ? 4 : undefined)}`}
                     />
                   ) : null}
                   {cachedPct > 0 ? (
                     <div
                       style={{ flexGrow: Math.max(2, cachedPct) }}
                       className="h-full rounded-md bg-blue-2 hatch"
-                      title={`Cached Input: ${formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}`}
+                      title={`Cached Input: ${fmtPortalMoney(s?.cachedInputCostUsd ?? 0, isPortalUsd ? 4 : undefined)}`}
                     />
                   ) : null}
                 </>
@@ -3211,8 +3349,11 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   <span className="size-2.5 rounded-[3px] bg-blue-5" />
                   <span>Uncached Input</span>
                 </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
-                  {formatCurrency(s?.inputCostUsd ?? 0, 4)}
+                <p
+                  title={formatUsdSubtitle(s?.inputCostUsd ?? 0, 4) ?? undefined}
+                  className="mt-1 font-mono-tabular text-sm font-semibold text-ink"
+                >
+                  {fmtPortalMoney(s?.inputCostUsd ?? 0, isPortalUsd ? 4 : undefined)}
                 </p>
                 <p className="font-mono-tabular text-[11px] text-muted">
                   {formatTokens(s?.uncachedInputTokens ?? 0)} tokens
@@ -3224,8 +3365,11 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   <span className="size-2.5 rounded-[3px] bg-blue-4" />
                   <span>Output</span>
                 </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
-                  {formatCurrency(s?.outputCostUsd ?? 0, 4)}
+                <p
+                  title={formatUsdSubtitle(s?.outputCostUsd ?? 0, 4) ?? undefined}
+                  className="mt-1 font-mono-tabular text-sm font-semibold text-ink"
+                >
+                  {fmtPortalMoney(s?.outputCostUsd ?? 0, isPortalUsd ? 4 : undefined)}
                 </p>
                 <p className="font-mono-tabular text-[11px] text-muted">
                   {formatTokens(s?.outputTokens ?? 0)} tokens
@@ -3237,8 +3381,11 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   <span className="size-2.5 rounded-[3px] bg-blue-3" />
                   <span>Thinking / Reasoning</span>
                 </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
-                  {formatCurrency(s?.thinkingCostUsd ?? 0, 4)}
+                <p
+                  title={formatUsdSubtitle(s?.thinkingCostUsd ?? 0, 4) ?? undefined}
+                  className="mt-1 font-mono-tabular text-sm font-semibold text-ink"
+                >
+                  {fmtPortalMoney(s?.thinkingCostUsd ?? 0, isPortalUsd ? 4 : undefined)}
                 </p>
                 <p className="font-mono-tabular text-[11px] text-muted">
                   {formatTokens(s?.thinkingTokens ?? 0)} tokens
@@ -3255,12 +3402,15 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                     {formatPercent(s?.cacheHitRatePct ?? 0)} hit
                   </span>
                 </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
-                  {formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}
+                <p
+                  title={formatUsdSubtitle(s?.cachedInputCostUsd ?? 0, 4) ?? undefined}
+                  className="mt-1 font-mono-tabular text-sm font-semibold text-ink"
+                >
+                  {fmtPortalMoney(s?.cachedInputCostUsd ?? 0, isPortalUsd ? 4 : undefined)}
                 </p>
                 <p className="font-mono-tabular text-[11px] text-muted">
                   {formatTokens(s?.cachedInputTokens ?? 0)} tok · saved{' '}
-                  {formatCurrency(s?.cacheSavingsUsd ?? 0, 3)}
+                  {fmtPortalMoney(s?.cacheSavingsUsd ?? 0, isPortalUsd ? 3 : undefined)}
                 </p>
               </div>
             </div>
@@ -3284,8 +3434,11 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
               <p className="mt-0.5 text-[12px] text-muted">{tp.coachingSubtitle}</p>
             </div>
             <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[12px]">
-              <span className="rounded-md bg-well px-2 py-0.5 text-ink">
-                Est. EOM <strong>{formatCurrency(portalMe.coaching.projectedEomUsd, 2)}</strong>
+              <span
+                title={formatUsdSubtitle(portalMe.coaching.projectedEomUsd, 2) ?? undefined}
+                className="rounded-md bg-well px-2 py-0.5 text-ink"
+              >
+                Est. EOM <strong>{fmtPortalMoney(portalMe.coaching.projectedEomUsd)}</strong>
               </span>
               {portalMe.coaching.projectedCrossingDate ? (
                 <span className="rounded-md bg-status-alert-bg px-2 py-0.5 font-semibold text-status-alert">
@@ -3319,7 +3472,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                       return (
                         <div
                           key={b.date}
-                          title={`${b.date}: ${formatCurrency(b.spendUsd, 3)} (${b.requests} req)`}
+                          title={`${b.date}: ${fmtPortalMoney(b.spendUsd, isPortalUsd ? 3 : undefined)} (${b.requests} req)`}
                           className="flex h-full flex-1 items-end rounded-sm bg-well/60"
                         >
                           <span
@@ -3349,7 +3502,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   label: m.displayName,
                   sublabel: `${m.requestSharePct.toFixed(0)}% reqs`,
                   sharePct: m.spendSharePct,
-                  primaryValue: formatCurrency(m.spendUsd, 3),
+                  primaryValue: fmtPortalMoney(m.spendUsd, isPortalUsd ? 3 : undefined),
                   secondaryValue: `${m.spendSharePct.toFixed(0)}%`,
                 }))}
               />
@@ -3430,6 +3583,145 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
         </section>
       ) : null}
 
+      {/* Recent Requests & Model Activity */}
+      {(() => {
+        const rr = RECENT_REQUESTS_COPY[locale];
+        const recentRequests = portalMe?.recentRequests ?? [];
+        return (
+          <section
+            aria-label={rr.title}
+            data-testid="portal-recent-requests"
+            className="preline-card overflow-hidden"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-[14.5px] font-semibold text-ink">{rr.title}</h2>
+                  {recentRequests.length > 0 ? (
+                    <span className="rounded-full border border-line bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                      {recentRequests.length}
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-xs text-mid">{rr.subtitle}</p>
+              </div>
+              {portalDisplayCurrency !== 'USD' ? (
+                <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 font-mono-tabular text-[11px] text-muted">
+                  {portalDisplayCurrency}
+                </span>
+              ) : null}
+            </div>
+
+            {recentRequests.length === 0 ? (
+              <PrelineEmptyState
+                title={rr.emptyTitle}
+                description={rr.emptyDescription}
+                className="py-8"
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[760px] border-collapse text-left text-xs xl:min-w-0">
+                  <thead>
+                    <tr>
+                      <th className="ledger-th">{rr.colTime}</th>
+                      <th className="ledger-th">{rr.colModel}</th>
+                      <th className="ledger-th text-right">{rr.colTokens}</th>
+                      <th className="ledger-th text-right">{rr.colCost}</th>
+                      <th className="ledger-th text-right">{rr.colLatency}</th>
+                      <th className="ledger-th text-right">{rr.colTrace}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {recentRequests.slice(0, 20).map((req, idx) => {
+                      const isDowngraded =
+                        req.budgetAction === 'downgraded' ||
+                        (Boolean(req.servedModel) &&
+                          Boolean(req.requestedModel) &&
+                          req.servedModel !== req.requestedModel);
+                      const isBlocked = req.budgetAction === 'blocked';
+                      const shortTrace = req.traceId ? req.traceId.slice(0, 8) : '—';
+                      return (
+                        <tr
+                          key={req.traceId ? `${req.traceId}-${idx}` : `${req.timestamp}-${idx}`}
+                          data-testid="portal-recent-request-row"
+                          className="transition-colors hover:bg-surface-hover"
+                        >
+                          <td className="whitespace-nowrap px-4 py-2.5 font-mono-tabular text-[11.5px] text-mid">
+                            {formatDateTime(req.timestamp)}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono-tabular text-[11.5px]">
+                              {isDowngraded ? (
+                                <>
+                                  <span className="text-muted line-through">
+                                    {req.requestedModel}
+                                  </span>
+                                  <ArrowRight
+                                    className="size-3 shrink-0 text-muted"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="font-medium text-ink">{req.servedModel}</span>
+                                  <span className="rounded-full border border-status-downgraded-border bg-status-downgraded-bg px-1.5 py-0.25 font-sans text-[10px] font-medium text-status-downgraded">
+                                    {rr.downgradedPill}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="font-medium text-ink">
+                                    {req.servedModel || req.requestedModel}
+                                  </span>
+                                  {isBlocked ? (
+                                    <span className="rounded-full border border-status-blocked-border bg-status-blocked-bg px-1.5 py-0.25 font-sans text-[10px] font-medium text-status-blocked">
+                                      {rr.blockedPill}
+                                    </span>
+                                  ) : null}
+                                </>
+                              )}
+                            </div>
+                            {req.clientSurface ? (
+                              <span className="mt-0.5 block text-[10.5px] text-muted">
+                                {req.clientSurface}
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-[11.5px] text-mid">
+                            <span className="text-ink">{formatTokens(req.inputTokens)}</span>
+                            <span className="mx-1 text-muted">/</span>
+                            <span className="text-ink">{formatTokens(req.outputTokens)}</span>
+                            <span className="mx-1 text-muted">/</span>
+                            <span className={req.cachedInputTokens > 0 ? 'text-positive' : 'text-muted'}>
+                              {formatTokens(req.cachedInputTokens)}
+                            </span>
+                          </td>
+                          <td
+                            title={formatUsdSubtitle(req.costUsd, 4) ?? undefined}
+                            className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular font-semibold text-ink"
+                          >
+                            {fmtPortalMoney(req.costUsd, isPortalUsd ? 4 : undefined)}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-[11.5px] text-mid">
+                            <span className="text-ink">
+                              {req.latencyMs > 0 ? formatLatency(req.latencyMs) : '—'}
+                            </span>
+                            <span className="ml-1.5 text-[11px] text-muted">
+                              {req.tokensPerSec > 0 ? `${Math.round(req.tokensPerSec)} tok/s` : ''}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-[11px] text-muted">
+                            <span title={req.traceId || undefined}>{shortTrace}</span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
       {/* My Top-Up Requests History */}
       <section className="ledger-surface overflow-hidden" data-testid="portal-topups-history">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
@@ -3459,8 +3751,11 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
               >
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono-tabular font-semibold text-ink-primary">
-                      +{formatCurrency(req.requestedUsd, 2)} · {req.durationDays}d
+                    <span
+                      title={formatUsdSubtitle(req.requestedUsd, 2) ?? undefined}
+                      className="font-mono-tabular font-semibold text-ink-primary"
+                    >
+                      +{fmtPortalMoney(req.requestedUsd)} · {req.durationDays}d
                     </span>
                     <TopUpStatusTag status={req.status} />
                     <span className="text-[11px] text-ink-muted">{req.scopeName}</span>

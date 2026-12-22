@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import {
   CreateTopUpInputSchema,
   DecideTopUpInputSchema,
@@ -20,6 +20,160 @@ import {
   resolveActorEmail,
   type AppServices,
 } from './context.js';
+
+export interface TopUpWebhookNotificationParams {
+  services: AppServices;
+  log: FastifyBaseLogger;
+  event: 'created' | 'approved' | 'rejected' | 'emergency';
+  scopeLabel: string;
+  amountUsd: number;
+  durationDays: number;
+  actorLabel: string;
+  requesterLabel?: string;
+  note?: string | null;
+  expiresAt?: string | null;
+  requestId?: string | null;
+}
+
+export async function dispatchTopUpWebhookNotification(
+  params: TopUpWebhookNotificationParams,
+): Promise<void> {
+  const { services, log, event, scopeLabel, amountUsd, durationDays, actorLabel } = params;
+  try {
+    const opsSettings = await services.repo.getOpsSettings();
+    const slackUrl = opsSettings.slackWebhookUrl?.trim() || '';
+    const teamsUrl = opsSettings.teamsWebhookUrl?.trim() || '';
+    if (!slackUrl && !teamsUrl) return;
+
+    const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
+      .trim()
+      .replace(/\/+$/, '');
+    const approvalLink = baseHost
+      ? `${baseHost}/?tab=budgets&sub=approvals`
+      : '/?tab=budgets&sub=approvals';
+    const usdStr = `$${amountUsd.toFixed(2)}`;
+    const noteText = params.note?.trim() || '';
+
+    let slackText: string;
+    let teamsTitle: string;
+    let teamsSummary: string;
+    let teamsColor: string;
+    let teamsBody: string;
+
+    if (event === 'created') {
+      slackText =
+        `Top-Up Approval Requested: ${actorLabel} requested +${usdStr} (${durationDays}d) for ${scopeLabel}.` +
+        (noteText ? ` Justification: "${noteText}".` : '') +
+        ` Review: ${approvalLink}`;
+      teamsTitle = `Budget Top-Up Approval Needed (+${usdStr})`;
+      teamsSummary = `Top-Up Request (+${usdStr}) — ${scopeLabel}`;
+      teamsColor = '2E6FFF';
+      teamsBody =
+        `**Requester:** ${actorLabel}\n\n**Scope:** ${scopeLabel}\n\n**Duration:** ${durationDays} days` +
+        (noteText ? `\n\n**Justification:** ${noteText}` : '') +
+        `\n\n[Review & Decide](${approvalLink})`;
+    } else if (event === 'approved') {
+      slackText =
+        `Top-Up Approved: ${actorLabel} approved +${usdStr} (${durationDays}d) for ${scopeLabel}` +
+        (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
+        (params.expiresAt ? `; expires ${params.expiresAt}` : '') +
+        (noteText ? `. Note: "${noteText}"` : '') +
+        `.`;
+      teamsTitle = `Budget Top-Up Approved (+${usdStr})`;
+      teamsSummary = `Top-Up Approved (+${usdStr}) — ${scopeLabel}`;
+      teamsColor = '1E8E3E';
+      teamsBody =
+        `**Approver:** ${actorLabel}` +
+        (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
+        `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
+        (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
+        (noteText ? `\n\n**Decision Note:** ${noteText}` : '');
+    } else if (event === 'rejected') {
+      slackText =
+        `Top-Up Rejected: ${actorLabel} rejected +${usdStr} (${durationDays}d) request for ${scopeLabel}` +
+        (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
+        (noteText ? `. Reason: "${noteText}"` : '') +
+        `.`;
+      teamsTitle = `Budget Top-Up Rejected (+${usdStr})`;
+      teamsSummary = `Top-Up Rejected (+${usdStr}) — ${scopeLabel}`;
+      teamsColor = 'D93025';
+      teamsBody =
+        `**Reviewer:** ${actorLabel}` +
+        (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
+        `\n\n**Scope:** ${scopeLabel}\n\n**Requested Amount:** +${usdStr} (${durationDays} days)` +
+        (noteText ? `\n\n**Decision Note:** ${noteText}` : '');
+    } else {
+      slackText =
+        `Emergency Top-Up Applied: ${actorLabel} applied +${usdStr} (${durationDays}d) emergency boost to ${scopeLabel}` +
+        (params.expiresAt ? ` (expires ${params.expiresAt})` : '') +
+        (noteText ? `. Reason: "${noteText}"` : '') +
+        `.`;
+      teamsTitle = `Emergency Budget Top-Up Applied (+${usdStr})`;
+      teamsSummary = `Emergency Top-Up (+${usdStr}) — ${scopeLabel}`;
+      teamsColor = 'F29900';
+      teamsBody =
+        `**Operator:** ${actorLabel}\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
+        (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
+        (noteText ? `\n\n**Reason:** ${noteText}` : '');
+    }
+
+    const deliver = async (channel: 'slack' | 'teams', url: string, payload: unknown) => {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          log.warn(
+            { channel, event, statusCode: res.status, scopeLabel, requestId: params.requestId ?? null },
+            'Top-up webhook returned non-2xx status',
+          );
+        }
+      } catch (err) {
+        log.warn(
+          {
+            channel,
+            event,
+            scopeLabel,
+            requestId: params.requestId ?? null,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'Top-up webhook delivery failed',
+        );
+      }
+    };
+
+    const deliveries: Array<Promise<void>> = [];
+    if (slackUrl && isSafeHttpsIssuerUrl(slackUrl)) {
+      deliveries.push(deliver('slack', slackUrl, { text: slackText }));
+    }
+    if (teamsUrl && isSafeHttpsIssuerUrl(teamsUrl)) {
+      deliveries.push(
+        deliver('teams', teamsUrl, {
+          '@type': 'MessageCard',
+          '@context': 'http://schema.org/extensions',
+          summary: teamsSummary,
+          themeColor: teamsColor,
+          title: teamsTitle,
+          text: teamsBody,
+        }),
+      );
+    }
+    await Promise.all(deliveries);
+  } catch (err) {
+    log.warn(
+      {
+        event,
+        scopeLabel,
+        requestId: params.requestId ?? null,
+        err: err instanceof Error ? err.message : String(err),
+      },
+      'Top-up webhook notification failed unexpectedly',
+    );
+  }
+}
 
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
   // List Top-Up requests with role-scoped visibility, server-computed `canDecide`, and pagination
@@ -194,27 +348,79 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
-    const isSelfScopedRole =
-      authUser !== undefined &&
-      (authUser.role === 'developer' || authUser.role === 'finops_viewer');
-    if (isSelfScopedRole && authUser) {
-      if (input.scopeType === 'user' && input.scopeId !== authUser.userId) {
+    if (authUser) {
+      if (authUser.role === 'finops_viewer') {
         return reply.code(403).send({
-          error: 'Non-manager users can only request personal top-ups for their own account',
-          code: 'FORBIDDEN_USER_SCOPE',
+          error: 'FinOps viewers have read-only access and cannot submit budget top-up requests',
+          code: 'FORBIDDEN_ROLE',
         });
       }
-      if (input.scopeType === 'team' && input.scopeId !== authUser.teamId) {
-        return reply.code(403).send({
-          error: 'Non-manager users can only request team top-ups for their own team',
-          code: 'FORBIDDEN_USER_SCOPE',
-        });
-      }
-      if (input.scopeType === 'bu' && input.scopeId !== authUser.buId) {
-        return reply.code(403).send({
-          error: 'Non-manager users can only request BU top-ups for their own business unit',
-          code: 'FORBIDDEN_USER_SCOPE',
-        });
+      if (authUser.role === 'developer') {
+        if (input.scopeType === 'user' && input.scopeId !== authUser.userId) {
+          return reply.code(403).send({
+            error: 'Developers can only request personal top-ups for their own account',
+            code: 'FORBIDDEN_USER_SCOPE',
+          });
+        }
+        if (input.scopeType === 'team' && input.scopeId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Developers can only request team top-ups for their own team',
+            code: 'FORBIDDEN_USER_SCOPE',
+          });
+        }
+        if (input.scopeType === 'bu' && input.scopeId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'Developers can only request BU top-ups for their own business unit',
+            code: 'FORBIDDEN_USER_SCOPE',
+          });
+        }
+      } else if (authUser.role === 'team_manager') {
+        if (input.scopeType === 'bu') {
+          return reply.code(403).send({
+            error: 'Team managers can only request top-ups for their own team or team members',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+        if (input.scopeType === 'team' && input.scopeId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only request team top-ups for their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+        if (input.scopeType === 'user') {
+          const targetUser = await services.repo.getUser(input.scopeId);
+          if (!targetUser || targetUser.teamId !== authUser.teamId) {
+            return reply.code(403).send({
+              error: 'Team managers can only request personal top-ups for members of their own team',
+              code: 'FORBIDDEN_TEAM_SCOPE',
+            });
+          }
+        }
+      } else if (authUser.role === 'bu_admin') {
+        if (input.scopeType === 'bu' && input.scopeId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only request business unit top-ups for their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (input.scopeType === 'team') {
+          const targetTeam = await services.repo.getTeam(input.scopeId);
+          if (!targetTeam || targetTeam.buId !== authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins can only request team top-ups for teams within their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+        }
+        if (input.scopeType === 'user') {
+          const targetUser = await services.repo.getUser(input.scopeId);
+          if (!targetUser || targetUser.buId !== authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins can only request personal top-ups for users within their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+        }
       }
     }
 
@@ -264,59 +470,17 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     });
 
     // Non-blocking approver notification via configured Slack/Teams webhooks (BUD-05)
-    void (async () => {
-      try {
-        const opsSettings = await services.repo.getOpsSettings();
-        const slackUrl = opsSettings.slackWebhookUrl?.trim() || '';
-        const teamsUrl = opsSettings.teamsWebhookUrl?.trim() || '';
-        if (!slackUrl && !teamsUrl) return;
-
-        const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
-          .trim()
-          .replace(/\/+$/, '');
-        const approvalLink = baseHost
-          ? `${baseHost}/?tab=budgets&sub=approvals`
-          : '/?tab=budgets&sub=approvals';
-        const scopeLabel = `${created.scopeType}:${created.scopeName || created.scopeId}`;
-        const requesterLabel = `${requester.displayName} (${requester.email})`;
-        const summaryText =
-          `Top-Up Approval Requested: ${requesterLabel} requested +$${created.requestedUsd.toFixed(2)} ` +
-          `(${created.durationDays}d) for ${scopeLabel}. ` +
-          `Justification: "${created.justification}". Review: ${approvalLink}`;
-
-        const deliveries: Array<Promise<unknown>> = [];
-        if (slackUrl && isSafeHttpsIssuerUrl(slackUrl)) {
-          deliveries.push(
-            fetch(slackUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ text: summaryText }),
-              signal: AbortSignal.timeout(5_000),
-            }).catch(() => {}),
-          );
-        }
-        if (teamsUrl && isSafeHttpsIssuerUrl(teamsUrl)) {
-          deliveries.push(
-            fetch(teamsUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                '@type': 'MessageCard',
-                '@context': 'http://schema.org/extensions',
-                summary: `Top-Up Request (+$${created.requestedUsd.toFixed(2)}) — ${scopeLabel}`,
-                themeColor: '2E6FFF',
-                title: `Budget Top-Up Approval Needed (+$${created.requestedUsd.toFixed(2)})`,
-                text: `**Requester:** ${requesterLabel}\n\n**Scope:** ${scopeLabel}\n\n**Duration:** ${created.durationDays} days\n\n**Justification:** ${created.justification}\n\n[Review & Decide](${approvalLink})`,
-              }),
-              signal: AbortSignal.timeout(5_000),
-            }).catch(() => {}),
-          );
-        }
-        await Promise.all(deliveries);
-      } catch {
-        // Non-blocking notification — never fail request creation
-      }
-    })();
+    void dispatchTopUpWebhookNotification({
+      services,
+      log: req.log,
+      event: 'created',
+      scopeLabel: `${created.scopeType}:${created.scopeName || created.scopeId}`,
+      amountUsd: created.requestedUsd,
+      durationDays: created.durationDays,
+      actorLabel: `${requester.displayName} (${requester.email})`,
+      note: created.justification,
+      requestId: created.requestId,
+    });
 
     return reply.code(201).send(created);
   });
@@ -475,6 +639,21 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       },
     });
 
+    // Non-blocking Slack/Teams decision notification
+    void dispatchTopUpWebhookNotification({
+      services,
+      log: req.log,
+      event: input.decision,
+      scopeLabel: `${txResult.topup.scopeType}:${txResult.topup.scopeName || txResult.topup.scopeId}`,
+      amountUsd: txResult.topup.requestedUsd,
+      durationDays: txResult.topup.durationDays,
+      actorLabel: approverEmail,
+      requesterLabel: `${txResult.topup.requesterName} (${txResult.topup.requesterEmail})`,
+      note: txResult.topup.decisionNote,
+      expiresAt: txResult.topup.expiresAt,
+      requestId: txResult.topup.requestId,
+    });
+
     return {
       topup: txResult.topup,
       policy: txResult.policy,
@@ -607,6 +786,20 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         expiresAt,
         reason: input.reason,
       },
+    });
+
+    // Non-blocking Slack/Teams emergency top-up notification
+    void dispatchTopUpWebhookNotification({
+      services,
+      log: req.log,
+      event: 'emergency',
+      scopeLabel: `${input.scopeType}:${auditRecord?.scopeName || input.scopeId}`,
+      amountUsd: input.amountUsd,
+      durationDays: input.durationDays,
+      actorLabel: operatorEmail,
+      note: input.reason,
+      expiresAt,
+      requestId: auditRecord?.requestId ?? null,
     });
 
     return reply.code(201).send({

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type {
+  DisplayCurrency,
   FinOpsEfficiencyResponse,
   FinOpsRecommendation,
   ScopeType,
@@ -18,7 +19,6 @@ import {
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import {
-  formatCurrency,
   formatDateTime,
   formatDisplayCurrency,
   formatPercent,
@@ -36,6 +36,8 @@ import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
 interface FinOpsEfficiencyTabProps {
   data: FinOpsEfficiencyResponse;
   canEditPolicy: boolean;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
   onJumpToSimulator: () => void;
   onOpenScopePolicy: (scopeType: ScopeType, scopeId: string) => void;
   onNavigate: (
@@ -58,12 +60,20 @@ const REASON_LABELS: Record<string, string> = {
 export function FinOpsEfficiencyTab({
   data,
   canEditPolicy,
+  displayCurrency,
+  exchangeRateToUsd,
   onJumpToSimulator,
   onOpenScopePolicy,
   onNavigate,
 }: FinOpsEfficiencyTabProps) {
   const [inspectTraceId, setInspectTraceId] = useState<string | null>(null);
   const { kpis, varianceAttribution, runawayBursts, recommendations, thresholds } = data;
+  const fmtMoney = (usd: number, decimals?: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+      decimals,
+    });
 
   const rateDeltaPct =
     kpis.previousBlendedUsdPer1mTokens && kpis.previousBlendedUsdPer1mTokens > 0
@@ -97,8 +107,11 @@ export function FinOpsEfficiencyTab({
             <Gauge className="size-3.5 text-muted" strokeWidth={1.75} />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-              {formatCurrency(kpis.blendedUsdPer1mTokens, 2)}
+            <span
+              title={formatUsdSubtitle(kpis.blendedUsdPer1mTokens, 2) ?? undefined}
+              className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
+            >
+              {fmtMoney(kpis.blendedUsdPer1mTokens)}
             </span>
             <span className="text-[12px] text-muted">/ 1M tok</span>
             {rateDeltaPct !== null ? (
@@ -119,7 +132,7 @@ export function FinOpsEfficiencyTab({
           </div>
           <p className="mt-3 text-[11.5px] text-mid tabular-nums">
             {kpis.previousBlendedUsdPer1mTokens !== null
-              ? `Prior period ${formatCurrency(kpis.previousBlendedUsdPer1mTokens, 2)} / 1M tok`
+              ? `Prior period ${fmtMoney(kpis.previousBlendedUsdPer1mTokens)} / 1M tok`
               : 'Effective rate across all models & cache reads'}
           </p>
         </article>
@@ -141,7 +154,7 @@ export function FinOpsEfficiencyTab({
               title={formatUsdSubtitle(kpis.thinkingTaxUsd, 2) ?? undefined}
               className="text-ink"
             >
-              {formatDisplayCurrency(kpis.thinkingTaxUsd)}
+              {fmtMoney(kpis.thinkingTaxUsd)}
             </strong>{' '}
             hidden reasoning · {kpis.thinkingToOutputRatio.toFixed(1)}× think:output ratio
           </p>
@@ -161,7 +174,7 @@ export function FinOpsEfficiencyTab({
                 kpis.missedCacheOpportunityUsd > 0 ? 'text-plot' : 'text-positive',
               )}
             >
-              {formatDisplayCurrency(kpis.missedCacheOpportunityUsd)}
+              {fmtMoney(kpis.missedCacheOpportunityUsd)}
             </span>
             <span className="text-[12px] text-muted">recoverable</span>
           </div>
@@ -197,14 +210,24 @@ export function FinOpsEfficiencyTab({
 
       {/* Band 2: Model Cost-vs-Volume Matrix & Pareto Spend Concentration */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ModelEfficiencyMatrixChart models={data.modelEfficiency} />
-        <ParetoConcentrationCard concentration={data.concentration} />
+        <ModelEfficiencyMatrixChart
+          models={data.modelEfficiency}
+          displayCurrency={displayCurrency}
+          exchangeRateToUsd={exchangeRateToUsd}
+        />
+        <ParetoConcentrationCard
+          concentration={data.concentration}
+          displayCurrency={displayCurrency}
+          exchangeRateToUsd={exchangeRateToUsd}
+        />
       </section>
 
       {/* Band 3: Daily Unit Economics Trend */}
       <UnitEconomicsTrendPanel
         daily={data.unitEconomicsDaily}
         cacheTargetPct={thresholds.cacheTargetPct}
+        displayCurrency={displayCurrency}
+        exchangeRateToUsd={exchangeRateToUsd}
       />
 
       {/* Band 4: Period Variance Drivers + Runaway Agent Burst Watchlist */}
@@ -221,6 +244,7 @@ export function FinOpsEfficiencyTab({
               </p>
             </div>
             <span
+              title={formatUsdSubtitle(varianceAttribution.totalDeltaUsd, 2) ?? undefined}
               className={cn(
                 'rounded-md px-2 py-0.5 font-mono-tabular text-[12px] font-semibold',
                 varianceAttribution.totalDeltaUsd <= 0
@@ -229,7 +253,7 @@ export function FinOpsEfficiencyTab({
               )}
             >
               {varianceAttribution.totalDeltaUsd >= 0 ? '+' : '-'}
-              {formatCurrency(Math.abs(varianceAttribution.totalDeltaUsd), 2)}
+              {fmtMoney(Math.abs(varianceAttribution.totalDeltaUsd))}
               {varianceAttribution.totalDeltaPct !== null
                 ? ` (${varianceAttribution.totalDeltaPct >= 0 ? '+' : ''}${varianceAttribution.totalDeltaPct.toFixed(0)}%)`
                 : ''}
@@ -251,7 +275,7 @@ export function FinOpsEfficiencyTab({
                       <span className="shrink-0 font-mono-tabular text-[12px]">
                         <span className={d.deltaUsd > 0 ? 'text-ink' : 'text-positive'}>
                           {d.deltaUsd >= 0 ? '+' : '-'}
-                          {formatCurrency(Math.abs(d.deltaUsd), 2)}
+                          {fmtMoney(Math.abs(d.deltaUsd))}
                         </span>
                       </span>
                     </li>
@@ -274,7 +298,7 @@ export function FinOpsEfficiencyTab({
                       <span className="shrink-0 font-mono-tabular text-[12px]">
                         <span className={d.deltaUsd > 0 ? 'text-ink' : 'text-positive'}>
                           {d.deltaUsd >= 0 ? '+' : '-'}
-                          {formatCurrency(Math.abs(d.deltaUsd), 2)}
+                          {fmtMoney(Math.abs(d.deltaUsd))}
                         </span>
                       </span>
                     </li>
@@ -296,7 +320,7 @@ export function FinOpsEfficiencyTab({
                     className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-paper px-2.5 py-1 font-mono-tabular text-[11.5px] text-ink"
                   >
                     <span className="font-sans font-medium text-mid">{ef.label}</span>
-                    <strong>{formatCurrency(ef.totalUsd, 2)}</strong>
+                    <strong>{fmtMoney(ef.totalUsd)}</strong>
                     <span className="text-muted">({ef.sharePct.toFixed(0)}%)</span>
                   </span>
                 ))}
@@ -314,7 +338,7 @@ export function FinOpsEfficiencyTab({
                 Runaway agent burst watch
               </h2>
               <p className="mt-0.5 text-[12px] text-muted">
-                Flags single-user hourly bursts (≥{formatCurrency(thresholds.runawayHourlyUsdThreshold, 0)}/hr,
+                Flags single-user hourly bursts (≥{fmtMoney(thresholds.runawayHourlyUsdThreshold, 0)}/hr,
                 ≥{thresholds.runawayHourlyReqThreshold} req/hr, &gt;120k input bloat, or retry storms).
               </p>
             </div>
@@ -363,8 +387,11 @@ export function FinOpsEfficiencyTab({
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="font-mono-tabular font-semibold text-ink">
-                      {formatCurrency(b.spendUsd, 2)}/hr
+                    <span
+                      title={formatUsdSubtitle(b.spendUsd, 2) ?? undefined}
+                      className="font-mono-tabular font-semibold text-ink"
+                    >
+                      {fmtMoney(b.spendUsd)}/hr
                     </span>
                     {b.sampleTraceId ? (
                       <button
@@ -428,8 +455,11 @@ export function FinOpsEfficiencyTab({
                     ) : null}
                     <span className="text-[13.5px] font-semibold text-ink">{rec.title}</span>
                     {rec.estimatedMonthlySavingsUsd !== null && rec.estimatedMonthlySavingsUsd > 0 ? (
-                      <span className="rounded-md bg-positive-soft px-2 py-0.5 font-mono-tabular text-[11.5px] font-semibold text-positive">
-                        Est. +{formatCurrency(rec.estimatedMonthlySavingsUsd, 0)}/mo
+                      <span
+                        title={formatUsdSubtitle(rec.estimatedMonthlySavingsUsd, 0) ?? undefined}
+                        className="rounded-md bg-positive-soft px-2 py-0.5 font-mono-tabular text-[11.5px] font-semibold text-positive"
+                      >
+                        Est. +{fmtMoney(rec.estimatedMonthlySavingsUsd, 0)}/mo
                       </span>
                     ) : null}
                   </div>

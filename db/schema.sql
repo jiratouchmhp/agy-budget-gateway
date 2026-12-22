@@ -39,25 +39,29 @@ CREATE TABLE IF NOT EXISTS teams (
 );
 
 CREATE TABLE IF NOT EXISTS users (
-    user_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
-    idp_subject       TEXT NOT NULL, -- Immutable Entra oid, Google sub, OIDC sub, or local subject
-    email             TEXT NOT NULL UNIQUE,
-    display_name      TEXT,
-    password_hash     TEXT,          -- Optional scrypt password hash for Day-0 bootstrap or local_pilot (never returned in DTOs)
-    citizen_id_hash   TEXT,          -- Optional HMAC-SHA256 hashed national/citizen ID for government cohort dedup
-    org_id            TEXT NOT NULL REFERENCES organizations(org_id),
-    bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
-    team_id           TEXT NOT NULL REFERENCES teams(team_id),
-    role              TEXT NOT NULL DEFAULT 'developer'
-                      CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer')),
-    status            TEXT NOT NULL DEFAULT 'active'
-                      CHECK (status IN ('active', 'suspended', 'offboarded')),
-    status_source     TEXT NOT NULL DEFAULT 'idp'
-                      CHECK (status_source IN ('idp', 'admin')),
-    last_idp_sync_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    user_id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    idp_subject              TEXT NOT NULL, -- Immutable Entra oid, Google sub, OIDC sub, or local subject
+    email                    TEXT NOT NULL UNIQUE,
+    display_name             TEXT,
+    password_hash            TEXT,          -- Optional scrypt password hash for Day-0 bootstrap or local_pilot (never returned in DTOs)
+    citizen_id_hash          TEXT,          -- Optional HMAC-SHA256 hashed national/citizen ID for government cohort dedup
+    authoritative_source_id  TEXT,
+    identity_conflict        BOOLEAN NOT NULL DEFAULT FALSE,
+    identity_conflict_detail TEXT,
+    session_version          INTEGER NOT NULL DEFAULT 1,
+    org_id                   TEXT NOT NULL REFERENCES organizations(org_id),
+    bu_id                    TEXT NOT NULL REFERENCES business_units(bu_id),
+    team_id                  TEXT NOT NULL REFERENCES teams(team_id),
+    role                     TEXT NOT NULL DEFAULT 'developer'
+                             CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer')),
+    status                   TEXT NOT NULL DEFAULT 'active'
+                             CHECK (status IN ('active', 'suspended', 'offboarded')),
+    status_source            TEXT NOT NULL DEFAULT 'idp'
+                             CHECK (status_source IN ('idp', 'admin')),
+    last_idp_sync_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (idp_provider, idp_subject)
 );
 
@@ -138,6 +142,7 @@ CREATE TABLE IF NOT EXISTS idp_sources (
 
 CREATE TABLE IF NOT EXISTS idp_group_mappings (
     mapping_id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id         TEXT,
     idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
     idp_group_id      TEXT NOT NULL, -- Entra Group GUID, Google Group email, or OIDC group claim
     idp_group_name    TEXT,
@@ -148,6 +153,23 @@ CREATE TABLE IF NOT EXISTS idp_group_mappings (
     priority          INT NOT NULL DEFAULT 100, -- Lower number wins if user is in multiple mapped groups
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (idp_provider, idp_group_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_identities (
+    identity_id      TEXT PRIMARY KEY,
+    user_id          UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    source_id        TEXT,
+    idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    idp_subject      TEXT NOT NULL,
+    external_email   TEXT NOT NULL,
+    email_verified   BOOLEAN NOT NULL DEFAULT TRUE,
+    is_authoritative BOOLEAN NOT NULL DEFAULT FALSE,
+    status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unlinked', 'disabled_in_idp')),
+    last_groups_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    last_seen_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (idp_provider, idp_subject)
 );
 
 -- 3. Hierarchical Budget Policies (Org / BU / Team / User)
@@ -186,7 +208,30 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     UNIQUE (scope_type, scope_id)
 );
 
--- 4. Model Garden Catalog & Pricing Table
+-- 4. External Provider Credential Vault (Metadata Only — Never Stores Plaintext API Keys)
+CREATE TABLE IF NOT EXISTS provider_credentials (
+    credential_id           TEXT PRIMARY KEY,
+    name                    TEXT NOT NULL,
+    provider                TEXT NOT NULL,
+    storage_mode            TEXT NOT NULL CHECK (storage_mode IN ('gcp_adc_keyless', 'gcp_secret_manager', 'litellm_encrypted_vault')),
+    secret_manager_ref      TEXT,
+    masked_key_preview      TEXT,
+    key_fingerprint_sha256  TEXT,
+    litellm_credential_name TEXT,
+    api_base                TEXT,
+    api_version             TEXT,
+    status                  TEXT NOT NULL DEFAULT 'unverified' CHECK (status IN ('verified', 'unverified', 'error', 'disabled')),
+    last_tested_at          TIMESTAMPTZ,
+    last_test_status        TEXT CHECK (last_test_status IS NULL OR last_test_status IN ('passed', 'failed')),
+    last_test_message       TEXT,
+    rotated_at              TIMESTAMPTZ,
+    expires_at              TIMESTAMPTZ,
+    created_by              TEXT,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 4b. Model Garden Catalog & Pricing Table
 CREATE TABLE IF NOT EXISTS model_catalog (
     model_id                   TEXT PRIMARY KEY,
     display_name               TEXT NOT NULL,
@@ -200,6 +245,26 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     long_context_threshold     INT NOT NULL DEFAULT 200000,
     long_context_multiplier    NUMERIC(6, 3) NOT NULL DEFAULT 1.0,
     downgrade_target_model_id  TEXT,
+    deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
+    wire_protocol              TEXT NOT NULL DEFAULT 'genai',
+    upstream_model_id          TEXT,
+    vertex_project             TEXT,
+    vertex_location            TEXT,
+    vertex_endpoint_id         TEXT,
+    api_base                   TEXT,
+    credential_id              TEXT,
+    litellm_model_id           TEXT,
+    lifecycle_status           TEXT NOT NULL DEFAULT 'active',
+    egress_boundary            TEXT NOT NULL DEFAULT 'in_perimeter_gcp',
+    billing_reconciliation     TEXT NOT NULL DEFAULT 'gcp_billing_export',
+    pilot_team_ids_json        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    deprecation_notice         TEXT,
+    replacement_model_id       TEXT,
+    compliance_approved_by     TEXT,
+    compliance_approved_at     TIMESTAMPTZ,
+    last_live_test_at          TIMESTAMPTZ,
+    last_live_test_status      TEXT,
+    last_live_test_latency_ms  INT,
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -218,6 +283,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     prompt_audit_retention_days     INT NOT NULL DEFAULT 90,
     auto_downgrade_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
     allow_phase1_static_keys        BOOLEAN NOT NULL DEFAULT TRUE,
+    allow_managed_vault_api_keys    BOOLEAN NOT NULL DEFAULT TRUE,
     default_user_monthly_usd_limit  NUMERIC(12, 4) NOT NULL DEFAULT 100,
     default_user_daily_usd_limit    NUMERIC(12, 4) DEFAULT 25,
     seat_benchmark_usd_per_user     NUMERIC(12, 4) NOT NULL DEFAULT 30,
@@ -538,3 +604,11 @@ CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollmen
 CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
 CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_expires ON partner_sso_codes (expires_at);
 CREATE INDEX IF NOT EXISTS idx_pg_idp_sources_order ON idp_sources (is_primary DESC, priority ASC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_pg_idp_group_mappings_source ON idp_group_mappings (source_id);
+CREATE INDEX IF NOT EXISTS idx_pg_user_identities_user ON user_identities (user_id);
+CREATE INDEX IF NOT EXISTS idx_pg_user_identities_source ON user_identities (source_id);
+CREATE INDEX IF NOT EXISTS idx_pg_user_identities_email ON user_identities (LOWER(external_email));
+CREATE INDEX IF NOT EXISTS idx_pg_provider_credentials_provider ON provider_credentials (provider);
+CREATE INDEX IF NOT EXISTS idx_pg_provider_credentials_status ON provider_credentials (status);
+CREATE INDEX IF NOT EXISTS idx_pg_model_catalog_credential ON model_catalog (credential_id);
+CREATE INDEX IF NOT EXISTS idx_pg_model_catalog_lifecycle ON model_catalog (lifecycle_status);

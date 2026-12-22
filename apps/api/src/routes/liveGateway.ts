@@ -246,11 +246,13 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       }
 
       try {
-        const liveRes = await services.litellmClient.invokeNativeGenAi({
+        const requestedCatalog = await services.repo.getModel(requestedModel);
+        const liveRes = await services.litellmClient.invokeModelProbe({
           modelId: requestedModel,
           apiKey: apiKeyToUse,
           prompt: input.prompt,
           clientSurface: input.clientSurface || 'ops-live-tester',
+          wireProtocol: requestedCatalog?.wireProtocol ?? 'genai',
         });
 
         const [postScopes, recentRedisAlerts] = await Promise.all([

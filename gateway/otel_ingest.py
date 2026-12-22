@@ -1244,11 +1244,15 @@ class BrokerRelayProxy:
             upstream_headers["Accept"] = req_headers["accept"]
         if req_headers.get("user-agent"):
             upstream_headers["User-Agent"] = req_headers["user-agent"]
+        if req_headers.get("x-agy-client-version"):
+            upstream_headers["X-AGY-Client-Version"] = req_headers["x-agy-client-version"][:64]
 
         if forward_broker_token:
             broker_token = _extract_broker_access_token(req_headers)
             if broker_token:
                 upstream_headers["X-AGY-Broker-Access-Token"] = broker_token
+        else:
+            broker_token = None
 
         if use_iap_signed_jwt:
             signed_jwt = await self.get_signed_iap_jwt(base_url)
@@ -1256,6 +1260,9 @@ class BrokerRelayProxy:
         elif iam_audience:
             id_token = await self.get_id_token(iam_audience)
             upstream_headers["Authorization"] = f"Bearer {id_token}"
+        elif forward_broker_token and broker_token:
+            inbound_auth = req_headers.get("authorization", "")
+            upstream_headers["Authorization"] = inbound_auth if inbound_auth else f"Bearer {broker_token}"
 
         qs = _extract_query_string(request)
         target_url = f"{base_url}{upstream_path}" + (f"?{qs}" if qs else "")
@@ -1549,6 +1556,15 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             request,
             method="GET",
             upstream_path="/api/v1/broker/me/usage",
+            forward_broker_token=True,
+        )
+
+    @router.post("/me/topups")
+    async def relay_broker_me_topups(request: Request) -> Any:
+        return await active_proxy.forward(
+            request,
+            method="POST",
+            upstream_path="/api/v1/broker/me/topups",
             forward_broker_token=True,
         )
 

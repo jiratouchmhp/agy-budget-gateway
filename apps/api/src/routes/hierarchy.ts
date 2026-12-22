@@ -1011,26 +1011,60 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
     await syncTeamToLiteLlm(services, updated.teamId);
     const refreshed = (await services.repo.getTeam(updated.teamId)) ?? updated;
+    let keysRevokedOnDeactivate = 0;
     if (
       before.buId !== refreshed.buId ||
       (before.expiresAt ?? null) !== (refreshed.expiresAt ?? null) ||
       before.active !== refreshed.active
     ) {
-      const activeTeamUsers = await services.repo.listUsers({
+      const teamUsers = await services.repo.listUsers({
         teamId: refreshed.teamId,
-        status: 'active',
       });
+      const activeTeamUsers = teamUsers.filter((u) => u.status === 'active');
       await Promise.all(
         activeTeamUsers.map((u) => services.budgetEngine.syncUserIdentityToRedis(u)),
       );
+
+      if (before.active && !refreshed.active) {
+        const revokedAt = new Date().toISOString();
+        for (const member of teamUsers) {
+          const revokedKeys = await services.repo.revokeAllUserKeys(
+            member.userId,
+            'team_deactivated',
+            revokedAt,
+          );
+          keysRevokedOnDeactivate += revokedKeys.length;
+          for (const k of revokedKeys) {
+            try {
+              await services.litellmClient.deleteKey(k.litellmKeyHash);
+            } catch (err) {
+              req.log.warn(
+                {
+                  teamId: refreshed.teamId,
+                  userId: member.userId,
+                  keyId: k.keyId,
+                  err: err instanceof Error ? err.message : String(err),
+                },
+                'Non-fatal LiteLLM /key/delete failure during team deactivation (DB key and Redis identity already suspended)',
+              );
+            }
+          }
+        }
+      }
     }
     await recordAdminAudit(services, req, {
       action: 'team.update',
       targetType: 'team',
       targetId: updated.teamId,
-      summary: `Updated team '${refreshed.name}'`,
+      summary:
+        keysRevokedOnDeactivate > 0
+          ? `Updated team '${refreshed.name}' (deactivated; revoked ${keysRevokedOnDeactivate} virtual ${keysRevokedOnDeactivate === 1 ? 'key' : 'keys'})`
+          : `Updated team '${refreshed.name}'`,
       before,
-      after: refreshed,
+      after: {
+        ...refreshed,
+        ...(keysRevokedOnDeactivate > 0 ? { keysRevoked: keysRevokedOnDeactivate } : {}),
+      },
     });
     return refreshed;
   });
@@ -1339,6 +1373,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       await services.repo.setUserPasswordHash(target.userId, hashPassword(input.password));
+      await services.repo.bumpUserSessionVersion(target.userId);
 
       await recordAdminAudit(services, req, {
         action: 'user.password_reset',
@@ -1448,6 +1483,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
     }
     await services.budgetEngine.syncUserIdentityToRedis(updated);
+
+    // Propagate updated team_id onto existing LiteLLM virtual keys when reassigning an active user
+    if (updated.teamId !== existing.teamId && updated.status === 'active') {
+      const userPolicy =
+        (await services.repo.getBudgetPolicy('user', updated.userId)) ??
+        makeFallbackPolicy('user', updated.userId);
+      await syncUserKeyLimitsToLiteLlm(services, updated.userId, userPolicy);
+    }
 
     // Immediately revoke all active virtual keys and DPoP enrolled devices on offboarding OR suspension
     if (patch.status === 'offboarded' || patch.status === 'suspended') {
@@ -1762,6 +1805,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
       updatedCount += 1;
       await services.budgetEngine.syncUserIdentityToRedis(updated);
+
+      if (targetTeam && updated.teamId !== user.teamId && updated.status === 'active') {
+        const userPolicy =
+          (await services.repo.getBudgetPolicy('user', updated.userId)) ??
+          makeFallbackPolicy('user', updated.userId);
+        await syncUserKeyLimitsToLiteLlm(services, updated.userId, userPolicy);
+      }
 
       if (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded') {
         const reason =

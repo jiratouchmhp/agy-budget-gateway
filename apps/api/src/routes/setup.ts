@@ -23,6 +23,7 @@ import {
 const BOOTSTRAP_CODE_REGEX = /^[A-Za-z0-9_-]{12,128}$/;
 
 const VSIX_FILENAME = 'agy-connect.vsix';
+const CLIENT_LATEST_VERSION = process.env.AGY_CONNECT_VERSION?.trim() || '1.1.0';
 
 interface PackageArtifactSpec {
   filename: string;
@@ -658,45 +659,7 @@ function renderMacosMdmBundle(params: {
   const adminJsonSingleLineB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
   const targetPath = MTLS_DEFAULT_PATHS.macos.adminSettingsPath;
 
-  const installScriptContent = `#!/usr/bin/env bash
-# Jamf Pro .pkg postinstall script — Antigravity MDM (${params.mode} mode, macOS)
-# Bash 3.2 portable. Writes root-owned 0644 admin_settings.json via install(1).
-set -euo pipefail
-
-TARGET_DIR="/Library/Application Support/Antigravity"
-TARGET_FILE="${targetPath}"
-TMP_FILE="$(mktemp)"
-trap 'rm -f "\${TMP_FILE}"' EXIT
-
-mkdir -p "\${TARGET_DIR}"
-printf '%s' '${adminJsonSingleLineB64}' | base64 -D > "\${TMP_FILE}"
-install -o root -g wheel -m 0644 "\${TMP_FILE}" "\${TARGET_FILE}"
-${
-  params.mode === 'mtls'
-    ? `
-mkdir -p "\${TARGET_DIR}/certs"
-chmod 0755 "\${TARGET_DIR}/certs"
-echo "[INFO] Deploy SCEP/Jamf client cert/key (0600) to \${TARGET_DIR}/certs/client.pem and client.key."
-`
-    : params.mode === 'broker'
-      ? `
-UNAME_M="$(uname -m)"
-case "\${UNAME_M}" in
-  arm64|aarch64) ARCH_NAME="arm64" ;;
-  *)             ARCH_NAME="amd64" ;;
-esac
-mkdir -p /usr/local/bin
-curl -fsSL "${params.setupBaseUrl}/binary/darwin/\${ARCH_NAME}" -o /usr/local/bin/agy-connect
-chmod 0755 /usr/local/bin/agy-connect
-echo "[OK] Installed /usr/local/bin/agy-connect for zero-key-exposure DPoP broker mode."
-`
-      : ''
-}
-echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
-`;
-
-  if (params.mode === 'broker') {
-    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -716,6 +679,62 @@ echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
 </dict>
 </plist>
 `;
+  const plistB64 = Buffer.from(plist, 'utf8').toString('base64');
+
+  const installScriptContent = `#!/usr/bin/env bash
+# Jamf Pro .pkg postinstall script — Antigravity MDM (${params.mode} mode, macOS)
+# Bash 3.2 portable. Writes root-owned 0644 admin_settings.json via install(1).
+set -euo pipefail
+
+TARGET_DIR="/Library/Application Support/Antigravity"
+TARGET_FILE="${targetPath}"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "\${TMP_DIR}"' EXIT
+
+mkdir -p "\${TARGET_DIR}"
+printf '%s' '${adminJsonSingleLineB64}' | base64 -D > "\${TMP_DIR}/admin_settings.json"
+install -o root -g wheel -m 0644 "\${TMP_DIR}/admin_settings.json" "\${TARGET_FILE}"
+${
+  params.mode === 'mtls'
+    ? `
+mkdir -p "\${TARGET_DIR}/certs"
+chmod 0755 "\${TARGET_DIR}/certs"
+echo "[INFO] Deploy SCEP/Jamf client cert/key (0600) to \${TARGET_DIR}/certs/client.pem and client.key."
+`
+    : params.mode === 'broker'
+      ? `
+UNAME_M="$(uname -m)"
+case "\${UNAME_M}" in
+  arm64|aarch64) ARCH_NAME="arm64" ;;
+  *)             ARCH_NAME="amd64" ;;
+esac
+BIN_FILENAME="agy-connect-darwin-\${ARCH_NAME}"
+curl -fsSL "${params.setupBaseUrl}/binary/darwin/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
+curl -fsSL "${params.setupBaseUrl}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+
+EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+if [ -z "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 entry for \${BIN_FILENAME} not found in checksums.txt (failing closed)" >&2
+  exit 1
+fi
+ACTUAL_SHA="$(shasum -a 256 "\${TMP_DIR}/\${BIN_FILENAME}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 verification failed for \${BIN_FILENAME} (expected \${EXPECTED_SHA}, got \${ACTUAL_SHA})" >&2
+  exit 1
+fi
+
+mkdir -p /usr/local/bin /Library/LaunchAgents
+install -o root -g wheel -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" /usr/local/bin/agy-connect
+printf '%s' '${plistB64}' | base64 -D > "\${TMP_DIR}/com.antigravity.connect.plist"
+install -o root -g wheel -m 0644 "\${TMP_DIR}/com.antigravity.connect.plist" /Library/LaunchAgents/com.antigravity.connect.plist
+echo "[OK] Verified SHA-256, installed /usr/local/bin/agy-connect, and deployed /Library/LaunchAgents/com.antigravity.connect.plist."
+`
+      : ''
+}
+echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
+`;
+
+  if (params.mode === 'broker') {
     return {
       os: 'macos',
       mode: params.mode,
@@ -725,8 +744,8 @@ echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
       detectOrServiceFilename: 'com.antigravity.connect.plist',
       detectOrServiceContent: plist,
       notes: [
-        'Deploy admin_settings.json to /Library/Application Support/Antigravity/admin_settings.json (root:wheel 0644).',
-        'Deploy com.antigravity.connect.plist to /Library/LaunchAgents/com.antigravity.connect.plist so agy-connect starts on user sign-in.',
+        'Deploy admin_settings.json to /Library/Application Support/Antigravity/admin_settings.json (root:wheel 0644). Broker mode intentionally omits gateway.customHeaders so user-level X-AGY-Local-Secret is preserved.',
+        'The postinstall script verifies agy-connect against /api/v1/setup/checksums.txt via `shasum -a 256` (failing closed on mismatch) and installs /Library/LaunchAgents/com.antigravity.connect.plist so agy-connect starts automatically at user login.',
         `Users enroll once with \`agy-connect login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\` to bind their macOS Keychain P-256 key; zero static API keys touch disk.`,
       ],
     };
@@ -795,12 +814,65 @@ New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
 `
     : params.mode === 'broker'
       ? `
-$ArchName = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
-$BinDir   = Join-Path $TargetDir 'bin'
-$BinPath  = Join-Path $BinDir 'agy-connect.exe'
-New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-Invoke-WebRequest -UseBasicParsing -Uri ('${params.setupBaseUrl}/binary/windows/' + $ArchName) -OutFile $BinPath
-& icacls $BinPath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+$ArchName    = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+$BinFilename = "agy-connect-windows-$ArchName.exe"
+$BinDir      = Join-Path $TargetDir 'bin'
+$BinPath     = Join-Path $BinDir 'agy-connect.exe'
+$TempDir     = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-mdm-" + [System.Guid]::NewGuid().ToString('N'))
+
+New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+try {
+    $TempBin  = Join-Path $TempDir $BinFilename
+    $TempSums = Join-Path $TempDir 'checksums.txt'
+
+    Invoke-WebRequest -UseBasicParsing -Uri ('${params.setupBaseUrl}/binary/windows/' + $ArchName) -OutFile $TempBin
+    Invoke-WebRequest -UseBasicParsing -Uri '${params.setupBaseUrl}/checksums.txt' -OutFile $TempSums
+
+    $ExpectedHash = $null
+    foreach ($line in (Get-Content -LiteralPath $TempSums)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^([0-9a-fA-F]{64})\\s+\\*?(.+)$') {
+            if ($Matches[2].Trim() -eq $BinFilename) {
+                $ExpectedHash = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if (-not $ExpectedHash) {
+        throw "SHA-256 entry for $BinFilename not found in checksums.txt (failing closed)"
+    }
+
+    $ActualHash = (Get-FileHash -LiteralPath $TempBin -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -ne $ExpectedHash) {
+        throw "SHA-256 verification failed for $BinFilename (expected $ExpectedHash, got $ActualHash)"
+    }
+
+    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+    Copy-Item -LiteralPath $TempBin -Destination $BinPath -Force
+    & icacls $BinPath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+
+    # Add C:\\ProgramData\\Antigravity\\bin to Machine PATH so all interactive users can run agy-connect.exe
+    $MachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $PathParts = if ([string]::IsNullOrWhiteSpace($MachinePath)) { @() } else { $MachinePath.Split(';') }
+    if ($PathParts -notcontains $BinDir) {
+        $UpdatedPath = if ([string]::IsNullOrWhiteSpace($MachinePath)) { $BinDir } else { "$MachinePath;$BinDir" }
+        [Environment]::SetEnvironmentVariable('Path', $UpdatedPath, 'Machine')
+    }
+
+    # Register AtLogon Scheduled Task running under each logged-in user (Users group) so DPAPI credentials stay per-user
+    try {
+        $Action    = New-ScheduledTaskAction -Execute $BinPath -Argument 'serve --port 8787'
+        $Trigger   = New-ScheduledTaskTrigger -AtLogOn
+        $Principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\\Users' -RunLevel Limited
+        $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName 'AntigravityConnect' -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
+    } catch {
+        Write-Warning "Could not register AntigravityConnect Scheduled Task automatically ($($_.Exception.Message)); agy-connect.exe login will register a per-user Scheduled Task."
+    }
+}
+finally {
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 `
       : ''
 }
@@ -833,8 +905,9 @@ exit 1
           ]
         : params.mode === 'broker'
           ? [
-              'Deploys C:\\ProgramData\\Antigravity\\admin_settings.json pointing Antigravity to the local agy-connect DPoP broker at 127.0.0.1:8787.',
-              `Installs agy-connect.exe to C:\\ProgramData\\Antigravity\\bin\\agy-connect.exe; users enroll once via \`agy-connect.exe login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\`.`,
+              'Deploys C:\\ProgramData\\Antigravity\\admin_settings.json pointing Antigravity to the local agy-connect DPoP broker at 127.0.0.1:8787 (omitting gateway.customHeaders so user-level X-AGY-Local-Secret is preserved).',
+              'Verifies agy-connect.exe against /api/v1/setup/checksums.txt via `Get-FileHash -Algorithm SHA256` (failing closed on mismatch), installs it to C:\\ProgramData\\Antigravity\\bin\\agy-connect.exe, appends that directory to Machine PATH, and registers the AtLogon `AntigravityConnect` Scheduled Task.',
+              `Users enroll once (opening a new terminal so Machine PATH applies) via \`agy-connect.exe login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\` to bind their Windows DPAPI P-256 key.`,
             ]
           : [
               'Deploys Direct Vertex AI PAYG admin_settings.json with strict NTFS ACLs and consumer login disabled.',
@@ -852,6 +925,21 @@ function renderLinuxMdmBundle(params: {
   const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
   const targetPath = MTLS_DEFAULT_PATHS.linux.adminSettingsPath;
 
+  const systemdUnit = `[Unit]
+Description=Antigravity Zero-Key-Exposure Local DPoP Broker (agy-connect)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/agy-connect serve --port 8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`;
+  const systemdUnitB64 = Buffer.from(systemdUnit, 'utf8').toString('base64');
+
   const installScriptContent = `#!/usr/bin/env bash
 # Linux Enterprise MDM / Ansible Install Script — Antigravity (${params.mode} mode)
 # Bash 3.2 portable. Writes root-owned 0644 /etc/antigravity/admin_settings.json via install(1).
@@ -859,12 +947,12 @@ set -euo pipefail
 
 TARGET_DIR="/etc/antigravity"
 TARGET_FILE="${targetPath}"
-TMP_FILE="$(mktemp)"
-trap 'rm -f "\${TMP_FILE}"' EXIT
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "\${TMP_DIR}"' EXIT
 
 mkdir -p "\${TARGET_DIR}"
-printf '%s' '${adminJsonB64}' | base64 -d > "\${TMP_FILE}"
-install -o root -g root -m 0644 "\${TMP_FILE}" "\${TARGET_FILE}"
+printf '%s' '${adminJsonB64}' | base64 -d > "\${TMP_DIR}/admin_settings.json"
+install -o root -g root -m 0644 "\${TMP_DIR}/admin_settings.json" "\${TARGET_FILE}"
 ${
   params.mode === 'mtls'
     ? `
@@ -879,9 +967,26 @@ case "\${UNAME_M}" in
   arm64|aarch64) ARCH_NAME="arm64" ;;
   *)             ARCH_NAME="amd64" ;;
 esac
-curl -fsSL "${params.setupBaseUrl}/binary/linux/\${ARCH_NAME}" -o /usr/local/bin/agy-connect
-chmod 0755 /usr/local/bin/agy-connect
-echo "[OK] Installed /usr/local/bin/agy-connect"
+BIN_FILENAME="agy-connect-linux-\${ARCH_NAME}"
+curl -fsSL "${params.setupBaseUrl}/binary/linux/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
+curl -fsSL "${params.setupBaseUrl}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+
+EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+if [ -z "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 entry for \${BIN_FILENAME} not found in checksums.txt (failing closed)" >&2
+  exit 1
+fi
+ACTUAL_SHA="$(sha256sum "\${TMP_DIR}/\${BIN_FILENAME}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 verification failed for \${BIN_FILENAME} (expected \${EXPECTED_SHA}, got \${ACTUAL_SHA})" >&2
+  exit 1
+fi
+
+mkdir -p /usr/local/bin /etc/systemd/user
+install -o root -g root -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" /usr/local/bin/agy-connect
+printf '%s' '${systemdUnitB64}' | base64 -d > "\${TMP_DIR}/agy-connect.service"
+install -o root -g root -m 0644 "\${TMP_DIR}/agy-connect.service" /etc/systemd/user/agy-connect.service
+echo "[OK] Verified SHA-256, installed /usr/local/bin/agy-connect, and deployed /etc/systemd/user/agy-connect.service"
 `
       : ''
 }
@@ -889,19 +994,6 @@ echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
 `;
 
   if (params.mode === 'broker') {
-    const systemdUnit = `[Unit]
-Description=Antigravity Zero-Key-Exposure Local DPoP Broker (agy-connect)
-After=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/agy-connect serve --port 8787
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-`;
     return {
       os: 'linux',
       mode: params.mode,
@@ -911,8 +1003,8 @@ WantedBy=default.target
       detectOrServiceFilename: 'agy-connect.service',
       detectOrServiceContent: systemdUnit,
       notes: [
-        'Run install_antigravity_broker_linux.sh as root (or via Ansible/Puppet/Chef) to install /etc/antigravity/admin_settings.json and /usr/local/bin/agy-connect.',
-        `Install agy-connect.service to /etc/systemd/user/agy-connect.service; users enroll once via \`agy-connect login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\`.`,
+        'Run install_antigravity_broker_linux.sh as root (or via Ansible/Puppet/Chef) to install /etc/antigravity/admin_settings.json (omitting gateway.customHeaders so user-level X-AGY-Local-Secret is preserved), verify /usr/local/bin/agy-connect via `sha256sum` against checksums.txt (failing closed on mismatch), and install /etc/systemd/user/agy-connect.service.',
+        `Users enroll once via \`agy-connect login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\` to bind their workstation P-256 key and enable the user service.`,
       ],
     };
   }
@@ -1098,8 +1190,9 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    const response: SetupManifestResponse = {
+    const response: SetupManifestResponse & { latestVersion: string } = {
       generatedAt: new Date().toISOString(),
+      latestVersion: CLIENT_LATEST_VERSION,
       deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
       primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
       channels: {
@@ -1501,16 +1594,17 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         };
       } else {
         resolvedCaCertPath = '';
+        // IMPORTANT: Intentionally omit `gateway.customHeaders` in broker mode!
+        // Antigravity merges system admin_settings.json over user-level ~/.gemini/config/config.json
+        // at the `gateway.customHeaders` map level; defining `customHeaders` here would clobber the
+        // per-user `X-AGY-Local-Secret` written by `agy-connect` / the VS Code extension and break
+        // local loopback DPoP proxy authentication (HTTP 401/403).
         gatewayConfig = {
           enabled: true,
           url: 'http://127.0.0.1:8787',
           wireProtocol: 'genai',
           apiKey: 'agy-connect-local-broker',
           routeWebFetch: explicitRouteWebFetch ?? false,
-          customHeaders: {
-            'X-Enterprise-Deployment': 'zero-exposure-dpop-broker',
-            ...(scopeHeader ? { 'X-Enterprise-Scope': scopeHeader } : {}),
-          },
         };
       }
 

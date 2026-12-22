@@ -76,9 +76,30 @@ function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEnt
   if (fromCatalog) return fromCatalog.provider;
   const lower = resolved.toLowerCase();
   if (lower.includes('claude')) return 'anthropic';
+  if (lower.includes('azure')) return 'azure_openai';
   if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
   if (lower.includes('grok')) return 'xai';
   return 'google';
+}
+
+function isGcpBillingReconciledModel(
+  modelId: string,
+  catalogById: Map<string, ModelCatalogEntry>,
+): boolean {
+  const resolved = resolveModelAlias(modelId);
+  const entry = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+  if (!entry) return true;
+  if (entry.billingReconciliation === 'gateway_estimated_only') return false;
+  if (
+    entry.deploymentBackend === 'external_provider_key' ||
+    entry.deploymentBackend === 'openai_compatible_custom'
+  ) {
+    return false;
+  }
+  if (entry.provider === 'azure_openai' || entry.provider === 'custom_openai') {
+    return false;
+  }
+  return true;
 }
 
 function computeRangeStart(
@@ -340,7 +361,18 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 7),
     ).toISOString();
 
-    const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso, sevenDaysAgoIso].sort()[0];
+    // Exact UTC 7-day window for GCP Cloud Billing export reconciliation (independent of org local timezone)
+    const utcTodayKey = getUtcDateKey(now);
+    const [uy, um, ud] = utcTodayKey.split('-').map(Number);
+    const utcYesterdayKey = getUtcDateKey(new Date(Date.UTC(uy, um - 1, ud - 1)));
+    const utc7DayKeys: string[] = [];
+    for (let offset = 6; offset >= 0; offset -= 1) {
+      utc7DayKeys.push(getUtcDateKey(new Date(Date.UTC(uy, um - 1, ud - offset))));
+    }
+    const utc7StartDate = utc7DayKeys[0];
+    const utc7SinceIso = `${utc7StartDate}T00:00:00.000Z`;
+
+    const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso, sevenDaysAgoIso, utc7SinceIso].sort()[0];
 
     const needsUsersInTree =
       query.scopeType === 'team' ||
@@ -553,8 +585,6 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
     const todayDate = getDateKeyInTz(now, timeZone);
     const [ty, tm, td] = todayDate.split('-').map(Number);
-    const sevenDaysAgoDate = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 6)));
-    const yesterdayKey = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 1)));
     const monthStartDate = `${billingMonth}-01`;
 
     const scopedActiveUsers = allActiveOrgUsers.filter((u) => {
@@ -571,6 +601,39 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     ).trim();
     let billingQueryError: string | null = null;
 
+    const isHistoricalOutsideUtc7d = rangeEndDate < utc7StartDate;
+    const isFilteredNonGcpProvider = (() => {
+      if (query.modelId) {
+        return !isGcpBillingReconciledModel(query.modelId, catalogById);
+      }
+      if (query.provider !== 'all') {
+        if (query.provider === 'azure_openai' || query.provider === 'custom_openai') {
+          return true;
+        }
+        const matchingModels = catalog.filter(
+          (m) => inferProvider(m.modelId, catalogById) === query.provider,
+        );
+        if (
+          matchingModels.length > 0 &&
+          !matchingModels.some((m) => isGcpBillingReconciledModel(m.modelId, catalogById))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    })();
+    const shouldQueryGcpBilling =
+      Boolean(billingExportTable) &&
+      scopeType === 'org' &&
+      !isFilteredNonGcpProvider &&
+      !isHistoricalOutsideUtc7d;
+    const canReuseUnifiedForRecon =
+      timeZone === 'UTC' &&
+      !query.modelId &&
+      !query.clientSurface &&
+      query.provider === 'all' &&
+      (query.source === 'all' || query.source === 'custom_logs');
+
     const allowOrgWideLitellm =
       scopeType === 'org' &&
       (!authUser || (authUser.role !== 'developer' && authUser.role !== 'team_manager'));
@@ -583,6 +646,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       bqRollup,
       userPolicies,
       billingMap,
+      reconUnfilteredUtcBuckets,
     ] = await Promise.all([
       fetchUnifiedTelemetry({
         services,
@@ -622,14 +686,24 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       services.repo
         .listBudgetPolicies()
         .then((all) => all.filter((p) => p.scopeType === 'user')),
-      billingExportTable && scopeType === 'org'
+      shouldQueryGcpBilling
         ? services.bqTelemetry
-            .getBillingReconciliation(sevenDaysAgoDate, billingExportTable)
+            .getBillingReconciliation(utc7StartDate, billingExportTable)
             .catch((err) => {
               billingQueryError =
                 err instanceof Error ? err.message : 'BigQuery Cloud Billing reconciliation failed';
               return null;
             })
+        : Promise.resolve(null),
+      shouldQueryGcpBilling && !canReuseUnifiedForRecon
+        ? (useBigQuery
+            ? services.bqTelemetry
+                .getUsageAnalyticsBuckets({ orgId: scopeId, sinceIso: utc7SinceIso }, 'UTC')
+                .catch(() => [])
+            : services.repo.getUsageAnalyticsBuckets({
+                orgId: scopeId,
+                sinceIso: utc7SinceIso,
+              }))
         : Promise.resolve(null),
     ]);
 
@@ -1401,25 +1475,57 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       return scopedUserIdSet.has(a.scopeId);
     });
 
-    // Org-wide Cloud Billing reconciliation (honest NOT_CONFIGURED / QUERY_FAILED / RECONCILED / RATE_DRIFT_REVIEW)
-    let reconciliation: TokenUsageAnalyticsResponse['reconciliation'];
+    // Org-wide Cloud Billing reconciliation (exact UTC 7-day window, unfiltered org-wide GCP-reconciled models only,
+    // excluding gateway_estimated_only external models so they never trigger false RATE_DRIFT_REVIEW)
+    type ExtendedReconciliation = NonNullable<TokenUsageAnalyticsResponse['reconciliation']> & {
+      note?: string | null;
+      excludedExternalUsd?: number;
+    };
+    let reconciliation: ExtendedReconciliation | undefined;
     if (scopeType === 'org') {
       let reconStatus: ReconciliationStatus = 'NOT_CONFIGURED';
       let avgAbsDriftPct = 0;
       let avgSignedDriftPct: number | null = null;
       let reconRows: BillingReconciliationRow[] = [];
+      let reconNote: string | null = null;
+      let excludedExternalUsd = 0;
 
-      if (billingQueryError) {
+      if (!billingExportTable) {
+        reconStatus = 'NOT_CONFIGURED';
+      } else if (isFilteredNonGcpProvider) {
+        reconStatus = 'NOT_CONFIGURED';
+        reconNote =
+          'GCP Cloud Billing reconciliation applies only to GCP/Vertex AI models (current filter selects non-GCP gateway_estimated_only models).';
+      } else if (isHistoricalOutsideUtc7d) {
+        reconStatus = 'PENDING_BILLING_EXPORT';
+        reconNote = `GCP Cloud Billing reconciliation compares the rolling UTC 7-day window (${utc7StartDate} to ${utcTodayKey}); the selected period (${rangeStartDate} to ${rangeEndDate}) falls outside this window.`;
+      } else if (billingQueryError) {
         reconStatus = 'QUERY_FAILED';
       } else if (billingMap) {
-        const recent7 = dailySeries.slice(-7);
-        reconRows = recent7.map((pt) => {
-          const estimated = pt.totalUsd;
-          const billedRaw = billingMap.get(pt.date);
+        const sourceReconBuckets = (
+          reconUnfilteredUtcBuckets ?? filteredBuckets
+        ).filter((b) => !isInternalPreFlightProbe(b));
+        const gcpDailyEstMap = new Map<string, number>();
+        for (const dk of utc7DayKeys) {
+          gcpDailyEstMap.set(dk, 0);
+        }
+        for (const b of sourceReconBuckets) {
+          if (b.usageDate < utc7StartDate || b.usageDate > utcTodayKey) continue;
+          const calc = computeBucketTokenCosts(b, catalogById);
+          if (isGcpBillingReconciledModel(b.servedModel, catalogById)) {
+            gcpDailyEstMap.set(b.usageDate, (gcpDailyEstMap.get(b.usageDate) ?? 0) + calc.totalUsd);
+          } else {
+            excludedExternalUsd += calc.totalUsd;
+          }
+        }
+
+        reconRows = utc7DayKeys.map((dk) => {
+          const estimated = gcpDailyEstMap.get(dk) ?? 0;
+          const billedRaw = billingMap.get(dk);
           if (billedRaw === undefined) {
-            const isRecentLag = pt.date === todayDate || pt.date === yesterdayKey;
+            const isRecentLag = dk === utcTodayKey || dk === utcYesterdayKey;
             return {
-              usageDate: pt.date,
+              usageDate: dk,
               gatewayEstimatedUsd: Number(estimated.toFixed(2)),
               gcpBilledNetUsd: null,
               varianceUsd: null,
@@ -1442,7 +1548,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
           const rowStatus: ReconciliationStatus =
             Math.abs(variancePct) > 2.0 ? 'RATE_DRIFT_REVIEW' : 'RECONCILED';
           return {
-            usageDate: pt.date,
+            usageDate: dk,
             gatewayEstimatedUsd: estRounded,
             gcpBilledNetUsd: billed,
             varianceUsd,
@@ -1474,6 +1580,19 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
             : settled.some((r) => r.status === 'RATE_DRIFT_REVIEW') || avgAbsDriftPct > 2.0
               ? 'RATE_DRIFT_REVIEW'
               : 'RECONCILED';
+
+        const notes: string[] = [];
+        if (excludedExternalUsd > 0) {
+          notes.push(
+            `Excluded $${excludedExternalUsd.toFixed(2)} from gateway_estimated_only external models.`,
+          );
+        }
+        if (!canReuseUnifiedForRecon) {
+          notes.push(
+            `Compared unfiltered org-wide GCP-billed models over the UTC 7-day window (${utc7StartDate} to ${utcTodayKey}).`,
+          );
+        }
+        reconNote = notes.length > 0 ? notes.join(' ') : null;
       }
 
       reconciliation = {
@@ -1481,6 +1600,10 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         driftPct: avgAbsDriftPct,
         driftPctSigned: avgSignedDriftPct,
         error: billingQueryError,
+        note: reconNote,
+        ...(excludedExternalUsd > 0
+          ? { excludedExternalUsd: Number(excludedExternalUsd.toFixed(4)) }
+          : {}),
         rows: reconRows,
       };
     }
@@ -1544,6 +1667,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const response: TokenUsageAnalyticsResponse & {
       scope: TokenUsageAnalyticsResponse['scope'] & { uncapped: boolean };
       summary: TokenUsageAnalyticsResponse['summary'] & { uncapped: boolean };
+      reconciliation?: ExtendedReconciliation;
     } = {
       generatedAt: now.toISOString(),
       timezone: timeZone,

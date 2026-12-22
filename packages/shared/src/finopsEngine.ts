@@ -15,6 +15,7 @@ import {
 import type {
   DeveloperCoachingSummary,
   DeveloperCoachingTip,
+  DisplayCurrency,
   EffortTier,
   FinOpsRecommendation,
   Focus12Record,
@@ -236,6 +237,46 @@ export interface RecommendationContext {
     avgRequestedUsd: number;
   }>;
   idlePhase1KeysCount: number;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
+}
+
+const REC_CURRENCY_SYMBOLS: Record<DisplayCurrency, string> = {
+  USD: '$',
+  THB: '฿',
+  SGD: 'S$',
+  IDR: 'Rp',
+  JPY: '¥',
+  AUD: 'A$',
+};
+
+function formatRecommendationMoney(
+  usd: number,
+  currency: DisplayCurrency = 'USD',
+  exchangeRateToUsd = 1,
+  decimals = 0,
+): string {
+  const safeUsd = Number.isFinite(usd) ? usd : 0;
+  if (!currency || currency === 'USD') {
+    return `$${safeUsd.toFixed(decimals)}`;
+  }
+  const rate =
+    Number.isFinite(exchangeRateToUsd) && exchangeRateToUsd > 0 ? exchangeRateToUsd : 1;
+  const converted = safeUsd * rate;
+  const sym = REC_CURRENCY_SYMBOLS[currency] ?? `${currency} `;
+  const resolvedDecimals =
+    currency === 'JPY' || currency === 'IDR'
+      ? 0
+      : currency === 'THB'
+        ? Math.abs(converted) >= 100 || Math.abs(converted) === 0
+          ? 0
+          : decimals
+        : decimals;
+  const formatted = new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: resolvedDecimals,
+    maximumFractionDigits: resolvedDecimals,
+  }).format(Math.abs(converted));
+  return `${converted < 0 ? '-' : ''}${sym}${formatted}`;
 }
 
 /**
@@ -247,6 +288,10 @@ export function generateFinOpsRecommendations(
 ): FinOpsRecommendation[] {
   const recs: FinOpsRecommendation[] = [];
   const mult = Math.max(1, ctx.monthlyMultiplier);
+  const displayCurrency: DisplayCurrency = ctx.displayCurrency ?? 'USD';
+  const exchangeRateToUsd = ctx.exchangeRateToUsd ?? 1;
+  const fmtMoney = (usd: number, decimals = 0) =>
+    formatRecommendationMoney(usd, displayCurrency, exchangeRateToUsd, decimals);
 
   // Rule 1: Frontier model over-provisioning (high spend share vs low request share)
   const heavyFrontier = ctx.modelEfficiency.find(
@@ -271,7 +316,7 @@ export function generateFinOpsRecommendations(
         category: 'model_routing',
         severity: estMonthly >= 50 || heavyFrontier.spendSharePct >= 60 ? 'high' : 'medium',
         title: `Right-size ${heavyFrontier.displayName} routing (${heavyFrontier.spendSharePct.toFixed(0)}% of spend)`,
-        detail: `${heavyFrontier.displayName} drives ${heavyFrontier.spendSharePct.toFixed(0)}% of spend from ${heavyFrontier.requestSharePct.toFixed(0)}% of requests (${heavyFrontier.spendToVolumeRatio.toFixed(1)}× spend-to-volume ratio). Steering 40% of routine tasks to Gemini 4 Hydrogen via per-scope allowlists or MDM defaults saves ~\$${estMonthly.toFixed(0)}/mo.`,
+        detail: `${heavyFrontier.displayName} drives ${heavyFrontier.spendSharePct.toFixed(0)}% of spend from ${heavyFrontier.requestSharePct.toFixed(0)}% of requests (${heavyFrontier.spendToVolumeRatio.toFixed(1)}× spend-to-volume ratio). Steering 40% of routine tasks to Gemini 4 Hydrogen via per-scope allowlists or MDM defaults saves ~${fmtMoney(estMonthly, 0)}/mo.`,
         estimatedMonthlySavingsUsd: estMonthly,
         scopeType: ctx.scopeType,
         scopeId: ctx.scopeId,
@@ -294,7 +339,7 @@ export function generateFinOpsRecommendations(
       category: 'prompt_cache',
       severity: monthlyCacheOpp >= 40 || ctx.cacheHitRatePct < 30 ? 'high' : 'medium',
       title: `Prompt cache hit is ${ctx.cacheHitRatePct.toFixed(0)}% vs ${ctx.cacheTargetPct}% target`,
-      detail: `Raising cache hit rate toward ${ctx.cacheTargetPct}% (keeping stable system prompts and avoiding unnecessary context resets across agent loops) recovers an estimated \$${monthlyCacheOpp.toFixed(0)}/mo in uncached input spend.`,
+      detail: `Raising cache hit rate toward ${ctx.cacheTargetPct}% (keeping stable system prompts and avoiding unnecessary context resets across agent loops) recovers an estimated ${fmtMoney(monthlyCacheOpp, 0)}/mo in uncached input spend.`,
       estimatedMonthlySavingsUsd: monthlyCacheOpp,
       scopeType: ctx.scopeType,
       scopeId: ctx.scopeId,
@@ -313,7 +358,7 @@ export function generateFinOpsRecommendations(
       category: 'thinking_tax',
       severity: ctx.thinkingCostSharePct >= 55 ? 'high' : 'medium',
       title: `Hidden reasoning tokens account for ${ctx.thinkingCostSharePct.toFixed(0)}% of output spend`,
-      detail: `Standardizing routine edits on medium effort instead of high/xhigh reasoning trims ~35% of hidden thinking tokens (estimated \$${estSave.toFixed(0)}/mo savings) without reducing final code quality.`,
+      detail: `Standardizing routine edits on medium effort instead of high/xhigh reasoning trims ~35% of hidden thinking tokens (estimated ${fmtMoney(estSave, 0)}/mo savings) without reducing final code quality.`,
       estimatedMonthlySavingsUsd: estSave,
       scopeType: ctx.scopeType,
       scopeId: ctx.scopeId,
@@ -331,7 +376,7 @@ export function generateFinOpsRecommendations(
       category: 'long_context',
       severity: monthlyCliff >= 25 ? 'high' : 'medium',
       title: `${ctx.longContextCliffRequests} request${ctx.longContextCliffRequests === 1 ? '' : 's'} crossed long-context pricing cliffs`,
-      detail: `Prompts exceeding model long-context thresholds incur 2×–5× token multipliers (\$${ctx.longContextCliffUsd.toFixed(2)} in window). Encourage compacting workspace threads or switching long-context tasks to Gemini 4 (1M flat tier).`,
+      detail: `Prompts exceeding model long-context thresholds incur 2×–5× token multipliers (${fmtMoney(ctx.longContextCliffUsd, 2)} in window). Encourage compacting workspace threads or switching long-context tasks to Gemini 4 (1M flat tier).`,
       estimatedMonthlySavingsUsd: Number((monthlyCliff * 0.5).toFixed(2)),
       scopeType: ctx.scopeType,
       scopeId: ctx.scopeId,
@@ -348,7 +393,7 @@ export function generateFinOpsRecommendations(
       id: `rec-runaway-${topBurst.userId}-${topBurst.hourIso}`,
       category: 'model_routing',
       severity: 'high',
-      title: `Runaway burst detected for ${topBurst.displayName} (\$${topBurst.spendUsd.toFixed(2)} in 1 hr)`,
+      title: `Runaway burst detected for ${topBurst.displayName} (${fmtMoney(topBurst.spendUsd, 2)} in 1 hr)`,
       detail: `${topBurst.requestCount} requests in a single hour on ${topBurst.topModel} (avg ${Math.round(topBurst.avgInputTokens / 1000)}k input tok). Set a daily cap or TPM/RPM ceiling to stop unattended agent loops.`,
       estimatedMonthlySavingsUsd: null,
       scopeType: 'team',
@@ -366,7 +411,7 @@ export function generateFinOpsRecommendations(
       category: 'chronic_topups',
       severity: 'medium',
       title: `${chronic.scopeName} needed ${chronic.approvedCount} approved top-ups in 30 days`,
-      detail: `Average approved top-up is +\$${chronic.avgRequestedUsd.toFixed(0)}. Consider raising the base monthly cap instead of handling recurring manual emergency approvals.`,
+      detail: `Average approved top-up is +${fmtMoney(chronic.avgRequestedUsd, 0)}. Consider raising the base monthly cap instead of handling recurring manual emergency approvals.`,
       estimatedMonthlySavingsUsd: null,
       scopeType: chronic.scopeType,
       scopeId: chronic.scopeId,
@@ -382,7 +427,7 @@ export function generateFinOpsRecommendations(
       id: `rec-rightsize-${under.scopeId}`,
       category: 'budget_rightsize',
       severity: 'info',
-      title: `${under.scopeName} utilized only ${under.utilizationPct.toFixed(0)}% of \$${under.allocatedUsd.toFixed(0)} cap`,
+      title: `${under.scopeName} utilized only ${under.utilizationPct.toFixed(0)}% of ${fmtMoney(under.allocatedUsd, 0)} cap`,
       detail: `Rebalancing stranded allocation toward high-growth teams improves capital efficiency without restricting developer productivity.`,
       estimatedMonthlySavingsUsd: null,
       scopeType: under.scopeType,
@@ -399,7 +444,7 @@ export function generateFinOpsRecommendations(
       id: `rec-idle-keys-${ctx.scopeId}`,
       category: 'idle_keys',
       severity: 'info',
-      title: `${ctx.idlePhase1KeysCount} active Phase 1 key${ctx.idlePhase1KeysCount === 1 ? '' : 's'} with \$0 spend in period`,
+      title: `${ctx.idlePhase1KeysCount} active Phase 1 key${ctx.idlePhase1KeysCount === 1 ? '' : 's'} with ${fmtMoney(0, 0)} spend in period`,
       detail: `Review and revoke unused testing keys or migrate workstations to corporate mTLS certificates to tighten access hygiene.`,
       estimatedMonthlySavingsUsd: null,
       scopeType: ctx.scopeType,

@@ -349,7 +349,12 @@ async function completeBootstrapEnrollment({ brokerUrl, code, privateJwk, public
       url: endpoint,
     });
 
-    const resp = await postJsonBuiltin(endpoint, payload, { DPoP: dpopProof }, 30 * 1000);
+    const resp = await postJsonBuiltin(
+      endpoint,
+      payload,
+      { DPoP: dpopProof, 'X-AGY-Client-Version': EXTENSION_VERSION },
+      30 * 1000,
+    );
     if (resp.statusCode === 404 && i < candidatePaths.length - 1) {
       const domainCode =
         resp.json && typeof resp.json.code === 'string' ? resp.json.code : '';
@@ -985,6 +990,7 @@ async function ensureLoopbackProxyRunning(
       userEmail: creds.userEmail,
       teamName: creds.teamName,
       cohortExpiresAt: creds.cohortExpiresAt,
+      clientVersion: EXTENSION_VERSION,
       secretStore: {
         saveCredentials: async (updated) => {
           await saveStoredCredentials(context, {
@@ -1471,57 +1477,471 @@ async function handleRefreshUsage(context, { force = true } = {}) {
   return latestUsageSnapshot;
 }
 
-async function handleRequestTopUp(context) {
+const VALID_TOPUP_SCOPES = new Set(['user', 'team', 'bu']);
+
+/**
+ * Normalizes any scope hint (e.g. `user_monthly`, `team_monthly`, `bu_monthly`, `user`)
+ * into a Control Plane top-up `scopeType` (`user` | `team` | `bu`).
+ * @param {string | null | undefined} rawScope
+ * @returns {'user' | 'team' | 'bu'}
+ */
+function normalizeTopUpScopeType(rawScope) {
+  const s = String(rawScope || '').trim().toLowerCase();
+  if (s === 'team' || s.startsWith('team_')) return 'team';
+  if (s === 'bu' || s.startsWith('bu_')) return 'bu';
+  return 'user';
+}
+
+/**
+ * Resolves the broker API base URL for DPoP `/token` and `/me/topups` calls.
+ * Prefers `creds.brokerUrl`, falling back to `<creds.gatewayUrl>/agy-broker`.
+ * @param {any} creds
+ * @returns {string}
+ */
+function resolveBrokerBaseUrl(creds) {
+  if (creds && typeof creds.brokerUrl === 'string' && creds.brokerUrl.trim()) {
+    return creds.brokerUrl.trim().replace(/\/+$/, '');
+  }
+  if (creds && typeof creds.gatewayUrl === 'string' && creds.gatewayUrl.trim()) {
+    return `${creds.gatewayUrl.trim().replace(/\/+$/, '')}/agy-broker`;
+  }
+  return '';
+}
+
+/**
+ * Builds and validates the Developer Portal top-up deep link URL using query params
+ * (`?mode=portal&action=topup`, plus optional `&scope=...`) instead of legacy `#topup` hashes.
+ *
+ * @param {{
+ *   cloudLinks?: { topUpUrl?: string, portalUrl?: string } | null,
+ *   creds?: { controlPlaneUrl?: string | null, brokerUrl?: string | null } | null,
+ *   defaultBrokerUrl?: string,
+ *   scope?: string | null,
+ *   allowInsecureLocalhost?: boolean
+ * }} params
+ * @returns {string}
+ */
+function buildTopUpPortalUrl({
+  cloudLinks = null,
+  creds = null,
+  defaultBrokerUrl = '',
+  scope = null,
+  allowInsecureLocalhost = false,
+} = {}) {
+  let rawBase = '';
+  if (cloudLinks && typeof cloudLinks.topUpUrl === 'string' && cloudLinks.topUpUrl.trim()) {
+    rawBase = cloudLinks.topUpUrl.trim();
+  } else if (cloudLinks && typeof cloudLinks.portalUrl === 'string' && cloudLinks.portalUrl.trim()) {
+    rawBase = `${cloudLinks.portalUrl.trim().replace(/\/+$/, '')}/`;
+  } else if (creds && typeof creds.controlPlaneUrl === 'string' && creds.controlPlaneUrl.trim()) {
+    rawBase = `${creds.controlPlaneUrl.trim().replace(/\/+$/, '')}/`;
+  } else if (creds && typeof creds.brokerUrl === 'string' && creds.brokerUrl.trim()) {
+    try {
+      rawBase = `${new URL(creds.brokerUrl.trim()).origin}/`;
+    } catch {
+      rawBase = '';
+    }
+  } else if (typeof defaultBrokerUrl === 'string' && defaultBrokerUrl.trim()) {
+    try {
+      rawBase = `${new URL(defaultBrokerUrl.trim()).origin}/`;
+    } catch {
+      rawBase = '';
+    }
+  }
+
+  if (!rawBase) {
+    return '';
+  }
+
+  if (/[\x00-\x1f\x7f]/.test(rawBase)) {
+    throw new Error('Top-up portal URL contains forbidden control characters');
+  }
+
+  const parsed = new URL(rawBase);
+  // Migrate legacy `#topup` fragment URLs from older servers to `?mode=portal&action=topup`.
+  if (parsed.hash && parsed.hash.toLowerCase() === '#topup') {
+    parsed.hash = '';
+  } else if (parsed.hash) {
+    throw new Error('Top-up portal URL must not contain a fragment');
+  }
+  if (!parsed.pathname) {
+    parsed.pathname = '/';
+  }
+  parsed.searchParams.set('mode', 'portal');
+  parsed.searchParams.set('action', 'topup');
+
+  const cleanedScope = typeof scope === 'string' ? scope.trim() : '';
+  if (cleanedScope) {
+    parsed.searchParams.set('scope', cleanedScope);
+  }
+
+  const validated = validateEndpointUrl(parsed.toString(), 'topUpUrl', {
+    allowInsecureLocalhost,
+  });
+  return validated.url;
+}
+
+/**
+ * Refreshes a short-lived `agy_bt_<jwt>` access token directly against `<brokerBase>/token`
+ * using ES256 DPoP (`X-AGY-Client-Version` attached) when no in-process `activeProxy` is active.
+ */
+async function refreshBrokerTokenDirect({
+  creds,
+  context = null,
+  postJson = postJsonBuiltin,
+  nowFn = () => Date.now(),
+  timeoutMs = 15 * 1000,
+}) {
+  const brokerBase = resolveBrokerBaseUrl(creds);
+  if (!brokerBase) {
+    throw new Error('Missing brokerUrl or gatewayUrl in stored credentials');
+  }
+  if (!creds || !creds.deviceId || !creds.refreshToken || !creds.privateJwk || !creds.publicJwk) {
+    throw new Error('Stored DPoP credentials are incomplete; re-enroll this workstation');
+  }
+
+  const candidatePaths = ['/token', '/token/refresh'];
+  let lastError = null;
+  for (let i = 0; i < candidatePaths.length; i += 1) {
+    const endpoint = `${brokerBase}${candidatePaths[i]}`;
+    const dpopProof = createDpopProof({
+      privateJwk: creds.privateJwk,
+      publicJwk: creds.publicJwk,
+      method: 'POST',
+      url: endpoint,
+      nowSec: Math.floor(nowFn() / 1000),
+    });
+
+    const resp = await postJson(
+      endpoint,
+      {
+        deviceId: creds.deviceId,
+        refreshToken: creds.refreshToken,
+      },
+      {
+        DPoP: dpopProof,
+        'X-AGY-Client-Version': EXTENSION_VERSION,
+      },
+      timeoutMs,
+    );
+
+    if (resp.statusCode === 404 && i < candidatePaths.length - 1) {
+      const domainCode =
+        resp.json && typeof resp.json.code === 'string' ? resp.json.code : '';
+      if (!BROKER_DOMAIN_404_CODES.has(domainCode)) {
+        continue;
+      }
+    }
+
+    if (resp.statusCode !== 200 || !resp.json || typeof resp.json !== 'object' || !resp.json.accessToken) {
+      const errMsg =
+        (resp.json && typeof resp.json.error === 'string' && resp.json.error) ||
+        (resp.bodyText && resp.bodyText.trim().slice(0, 300)) ||
+        `HTTP ${resp.statusCode}`;
+      lastError = new Error(`Broker token refresh failed (${resp.statusCode}): ${errMsg}`);
+      break;
+    }
+
+    if (
+      typeof resp.json.refreshToken === 'string' &&
+      resp.json.refreshToken.trim() &&
+      resp.json.refreshToken !== creds.refreshToken
+    ) {
+      creds.refreshToken = resp.json.refreshToken.trim();
+      if (context && context.secrets) {
+        try {
+          await saveStoredCredentials(context, creds);
+        } catch {
+          // Best-effort persistence
+        }
+      }
+    }
+    return String(resp.json.accessToken);
+  }
+
+  throw lastError || new Error('Broker token refresh failed');
+}
+
+/**
+ * Submits a native DPoP-authenticated top-up request to `POST <brokerBase>/me/topups`
+ * (which relays through `<gateway>/agy-broker/me/topups` under IAP).
+ * Retries once on HTTP 401 after invalidating/refreshing the short-lived `agy_bt_` token.
+ *
+ * @param {{
+ *   creds: Record<string, any>,
+ *   requestedUsd: number,
+ *   justification: string,
+ *   scopeType?: 'user' | 'team' | 'bu',
+ *   durationDays?: number,
+ *   proxy?: { isRunning?: boolean, getValidAccessToken?: () => Promise<string>, invalidateAccessToken?: (tok: string) => void } | null,
+ *   getAccessToken?: () => Promise<string>,
+ *   invalidateAccessToken?: (tok: string) => void,
+ *   context?: any,
+ *   postJson?: typeof postJsonBuiltin,
+ *   nowFn?: () => number,
+ *   timeoutMs?: number
+ * }} params
+ */
+async function submitBrokerTopUp({
+  creds,
+  requestedUsd,
+  justification,
+  scopeType = 'user',
+  durationDays = 7,
+  proxy = null,
+  getAccessToken = null,
+  invalidateAccessToken = null,
+  context = null,
+  postJson = postJsonBuiltin,
+  nowFn = () => Date.now(),
+  timeoutMs = 15 * 1000,
+}) {
+  const amount = Number(requestedUsd);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) {
+    throw new Error('Top-up amount must be a positive USD number up to $100,000');
+  }
+
+  const cleanedReason = String(justification || '').trim();
+  if (cleanedReason.length < 5 || cleanedReason.length > 500) {
+    throw new Error('Justification must be between 5 and 500 characters');
+  }
+
+  const normalizedScope = String(scopeType || 'user').trim().toLowerCase();
+  if (!VALID_TOPUP_SCOPES.has(normalizedScope)) {
+    throw new Error(`Invalid top-up scope "${scopeType}" (expected user, team, or bu)`);
+  }
+
+  const parsedDays = Math.floor(Number(durationDays) || 7);
+  if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 31) {
+    throw new Error('Top-up durationDays must be an integer between 1 and 31');
+  }
+
+  if (!creds || !creds.privateJwk || !creds.publicJwk) {
+    throw new Error('No enrolled DPoP device credentials available');
+  }
+
+  const brokerBase = resolveBrokerBaseUrl(creds);
+  if (!brokerBase) {
+    throw new Error('Missing brokerUrl or gatewayUrl in stored credentials');
+  }
+
+  const endpoint = `${brokerBase}/me/topups`;
+  const payload = {
+    scopeType: normalizedScope,
+    requestedUsd: Math.round(amount * 100) / 100,
+    durationDays: parsedDays,
+    justification: cleanedReason,
+  };
+
+  const acquireToken = async () => {
+    if (typeof getAccessToken === 'function') {
+      return getAccessToken();
+    }
+    if (proxy && proxy.isRunning && typeof proxy.getValidAccessToken === 'function') {
+      return proxy.getValidAccessToken();
+    }
+    return refreshBrokerTokenDirect({ creds, context, postJson, nowFn, timeoutMs });
+  };
+
+  const clearToken = (failedToken) => {
+    if (typeof invalidateAccessToken === 'function') {
+      invalidateAccessToken(failedToken);
+    } else if (proxy && typeof proxy.invalidateAccessToken === 'function') {
+      proxy.invalidateAccessToken(failedToken);
+    }
+  };
+
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const accessToken = await acquireToken();
+    const dpopProof = createDpopProof({
+      privateJwk: creds.privateJwk,
+      publicJwk: creds.publicJwk,
+      method: 'POST',
+      url: endpoint,
+      accessToken,
+      nowSec: Math.floor(nowFn() / 1000),
+    });
+
+    const resp = await postJson(
+      endpoint,
+      payload,
+      {
+        Authorization: `Bearer ${accessToken}`,
+        DPoP: dpopProof,
+        'X-AGY-Client-Version': EXTENSION_VERSION,
+      },
+      timeoutMs,
+    );
+
+    if (resp.statusCode === 401 && attempt === 0) {
+      clearToken(accessToken);
+      lastError = new Error(
+        (resp.json && typeof resp.json.error === 'string' && resp.json.error) ||
+          'Unauthorized (HTTP 401)',
+      );
+      continue;
+    }
+
+    if (resp.statusCode < 200 || resp.statusCode >= 300 || !resp.json || typeof resp.json !== 'object') {
+      const errMsg =
+        (resp.json && typeof resp.json.error === 'string' && resp.json.error) ||
+        (resp.bodyText && resp.bodyText.trim().slice(0, 300)) ||
+        `HTTP ${resp.statusCode}`;
+      throw new Error(`Top-up request failed (${resp.statusCode}): ${errMsg}`);
+    }
+
+    const topup =
+      resp.json.topup && typeof resp.json.topup === 'object' ? resp.json.topup : resp.json;
+    const requestId = String(topup.requestId || topup.id || '').trim();
+    return {
+      ...topup,
+      requestId,
+    };
+  }
+
+  throw lastError || new Error('Top-up request failed');
+}
+
+async function handleRequestTopUp(context, options = {}) {
   const cfg = getExtensionConfig();
   const creds = activeCreds || (await loadStoredCredentials(context));
+  const requestedScope =
+    options && typeof options.scope === 'string' && options.scope.trim()
+      ? options.scope.trim()
+      : null;
 
-  let targetUrl = '';
   const cloudLinks =
     latestUsageSnapshot && latestUsageSnapshot.cloud && latestUsageSnapshot.cloud.links
       ? latestUsageSnapshot.cloud.links
       : null;
 
-  if (cloudLinks && cloudLinks.topUpUrl) {
-    targetUrl = cloudLinks.topUpUrl;
-  } else if (cloudLinks && cloudLinks.portalUrl) {
-    targetUrl = `${String(cloudLinks.portalUrl).replace(/\/+$/, '')}/?mode=portal#topup`;
-  } else if (creds && creds.controlPlaneUrl) {
-    targetUrl = `${String(creds.controlPlaneUrl).replace(/\/+$/, '')}/?mode=portal#topup`;
-  } else if (creds && creds.brokerUrl) {
+  const openInBrowser = async () => {
+    let targetUrl = '';
     try {
-      targetUrl = `${new URL(creds.brokerUrl).origin}/?mode=portal#topup`;
-    } catch {
-      targetUrl = '';
+      targetUrl = buildTopUpPortalUrl({
+        cloudLinks,
+        creds,
+        defaultBrokerUrl: cfg.defaultBrokerUrl,
+        scope: requestedScope,
+      });
+    } catch (err) {
+      vscode.window.showErrorMessage(
+        `Invalid top-up portal URL: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
     }
-  } else if (cfg.defaultBrokerUrl) {
-    try {
-      targetUrl = `${new URL(cfg.defaultBrokerUrl).origin}/?mode=portal#topup`;
-    } catch {
-      targetUrl = '';
+
+    if (!targetUrl) {
+      vscode.window.showInformationMessage(
+        'Antigravity Connect: Sign in first to open your Developer Portal top-up page.',
+      );
+      return false;
     }
+
+    await vscode.env.openExternal(vscode.Uri.parse(targetUrl));
+    return true;
+  };
+
+  const hasActiveDpopSession = Boolean(
+    creds &&
+      creds.deviceId &&
+      creds.privateJwk &&
+      creds.publicJwk &&
+      creds.refreshToken &&
+      resolveBrokerBaseUrl(creds) &&
+      ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy || options.forceNativePrompt),
+  );
+
+  if (!hasActiveDpopSession) {
+    return openInBrowser();
   }
 
-  if (!targetUrl) {
-    vscode.window.showInformationMessage(
-      'Antigravity Connect: Sign in first to open your Developer Portal top-up page.',
-    );
+  const picked = await vscode.window.showQuickPick(
+    [
+      {
+        label: '$(add) Submit Top-Up Request Now (In-IDE)',
+        description: 'Send a DPoP-authenticated top-up request without leaving your IDE',
+        action: 'in_ide',
+      },
+      {
+        label: '$(globe) Open Developer Portal in Browser',
+        description: 'Open the Developer Portal top-up page in your web browser',
+        action: 'browser',
+      },
+    ],
+    {
+      title: 'Antigravity Connect: Request Budget Top-Up',
+      placeHolder: 'Choose how to submit your temporary budget top-up request',
+    },
+  );
+  if (!picked) {
     return false;
   }
 
+  if (picked.action === 'browser') {
+    return openInBrowser();
+  }
+
+  const rawAmount = await vscode.window.showInputBox({
+    title: 'Request Budget Top-Up (1/2): Amount (USD)',
+    prompt: 'Enter the additional budget amount in USD (e.g. 25)',
+    placeHolder: '25',
+    ignoreFocusOut: true,
+    validateInput: (val) => {
+      const trimmed = String(val || '').trim().replace(/^\$/, '');
+      if (!trimmed) return 'Enter a USD amount (for example, 25)';
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 100000) {
+        return 'Enter a valid amount greater than $0 and at most $100,000';
+      }
+      return null;
+    },
+  });
+  if (!rawAmount) {
+    return false;
+  }
+  const requestedUsd = Number(String(rawAmount).trim().replace(/^\$/, ''));
+
+  const rawReason = await vscode.window.showInputBox({
+    title: 'Request Budget Top-Up (2/2): Justification',
+    prompt: 'Explain why this temporary budget increase is needed (5-500 characters)',
+    placeHolder: 'Sprint release regression testing and large refactoring pass',
+    ignoreFocusOut: true,
+    validateInput: (val) => {
+      const trimmed = String(val || '').trim();
+      if (trimmed.length < 5) {
+        return 'Justification must be at least 5 characters';
+      }
+      if (trimmed.length > 500) {
+        return 'Justification must be 500 characters or fewer';
+      }
+      return null;
+    },
+  });
+  if (!rawReason) {
+    return false;
+  }
+
+  const scopeType = normalizeTopUpScopeType(requestedScope);
   try {
-    // Strip fragment before validateEndpointUrl (which forbids #), then re-attach safely
-    const hashIdx = targetUrl.indexOf('#');
-    const basePart = hashIdx >= 0 ? targetUrl.slice(0, hashIdx) : targetUrl;
-    const fragPart = hashIdx >= 0 ? targetUrl.slice(hashIdx) : '';
-    if (/[\x00-\x1f\x7f]/.test(fragPart)) {
-      throw new Error('Top-up URL fragment contains forbidden control characters');
-    }
-    const validated = validateEndpointUrl(basePart, 'topUpUrl');
-    await vscode.env.openExternal(vscode.Uri.parse(`${validated.url}${fragPart}`));
-    return true;
+    const created = await submitBrokerTopUp({
+      creds,
+      requestedUsd,
+      justification: String(rawReason).trim(),
+      scopeType,
+      proxy: activeProxy,
+      context,
+    });
+    const reqId = created.requestId || 'submitted';
+    const statusLabel = created.status ? ` (${created.status})` : '';
+    vscode.window.showInformationMessage(
+      `Antigravity Connect: Top-up request submitted for +$${requestedUsd.toFixed(2)} — Request ID: ${reqId}${statusLabel}.`,
+    );
+    return { ok: true, mode: 'in_ide', topup: created };
   } catch (err) {
     vscode.window.showErrorMessage(
-      `Invalid top-up portal URL: ${err instanceof Error ? err.message : String(err)}`,
+      `Antigravity Connect: Top-up request failed: ${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
   }
@@ -1820,8 +2240,8 @@ async function activate(context) {
     vscode.commands.registerCommand('agyConnect.refreshUsage', () =>
       handleRefreshUsage(context, { force: true }),
     ),
-    vscode.commands.registerCommand('agyConnect.requestTopUp', () =>
-      handleRequestTopUp(context),
+    vscode.commands.registerCommand('agyConnect.requestTopUp', (opts) =>
+      handleRequestTopUp(context, opts),
     ),
   );
 
@@ -1885,4 +2305,7 @@ module.exports = {
   handleOpenUsageMonitor,
   handleRefreshUsage,
   handleRequestTopUp,
+  buildTopUpPortalUrl,
+  submitBrokerTopUp,
+  normalizeTopUpScopeType,
 };

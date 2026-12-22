@@ -188,15 +188,112 @@ function parseRedisMicroUsd(raw: string | null | undefined): number {
 }
 
 const FALLBACK_LUA_SCRIPT = `
+local MAX_PRUNE_PER_CALL = 100
+
+local function sync_inflight_mirror(inflight_key, sum_key, total_micro, key_ttl)
+  if total_micro > 0 then
+    redis.call("SET", sum_key, total_micro, "EX", key_ttl)
+    redis.call("SET", inflight_key, total_micro, "EX", key_ttl)
+  else
+    redis.call("DEL", sum_key)
+    redis.call("DEL", inflight_key)
+  end
+end
+
+local function prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+  local sum_key = inflight_key .. ":inflight_sum"
+  local req_key = inflight_key .. ":inflight_req"
+  local exp_key = inflight_key .. ":inflight_exp"
+
+  local current_sum = tonumber(redis.call("GET", sum_key)) or 0
+  if current_sum < 0 then
+    current_sum = 0
+  end
+
+  local had_expired = false
+  if now_sec and now_sec > 0 then
+    local expired = redis.call(
+      "ZRANGEBYSCORE",
+      exp_key,
+      "-inf",
+      now_sec,
+      "LIMIT",
+      0,
+      MAX_PRUNE_PER_CALL
+    )
+    if #expired > 0 then
+      had_expired = true
+      local expired_total = 0
+      for _, req_id in ipairs(expired) do
+        local amt = tonumber(redis.call("HGET", req_key, req_id)) or 0
+        redis.call("HDEL", req_key, req_id)
+        redis.call("ZREM", exp_key, req_id)
+        expired_total = expired_total + amt
+      end
+      if expired_total > 0 then
+        current_sum = current_sum - expired_total
+        if current_sum < 0 then
+          current_sum = 0
+        end
+      end
+      if redis.call("ZCARD", exp_key) == 0 then
+        current_sum = 0
+        redis.call("DEL", req_key, exp_key)
+      end
+    end
+  end
+
+  if current_sum > 0 or had_expired then
+    sync_inflight_mirror(inflight_key, sum_key, current_sum, key_ttl)
+  end
+  return current_sum
+end
+
+local function sum_active_topups(policy_key, now_sec)
+  local grants_json = redis.call("HGET", policy_key, "active_topups_json")
+  if grants_json and grants_json ~= "" and grants_json ~= "[]" then
+    local ok, grants = pcall(cjson.decode, grants_json)
+    if ok and type(grants) == "table" then
+      local total = 0
+      for _, g in ipairs(grants) do
+        if type(g) == "table" then
+          local amt = tonumber(g["amount_micro_usd"]) or 0
+          local exp = tonumber(g["expires_epoch"]) or 0
+          if amt > 0 and (exp == 0 or now_sec == 0 or now_sec < exp) then
+            total = total + amt
+          end
+        end
+      end
+      return total
+    end
+  end
+  local topup_val = tonumber(redis.call("HGET", policy_key, "topup_micro_usd")) or 0
+  local topup_exp = tonumber(redis.call("HGET", policy_key, "topup_expires_epoch")) or 0
+  if topup_exp > 0 and now_sec > topup_exp then
+    return 0
+  end
+  return topup_val
+end
+
 local mode = ARGV[1]
+
 if mode == "CHECK_AND_RESERVE" then
   local est_micro = tonumber(ARGV[2]) or 0
   local now_sec = tonumber(ARGV[3]) or 0
   local alert_prefix = ARGV[4]
+  local request_id = ARGV[15] or ""
+  local reservation_ttl = tonumber(ARGV[16]) or 3600
+  if reservation_ttl < 60 then
+    reservation_ttl = 60
+  end
+  local key_ttl = reservation_ttl + 300
+
   local action = "ALLOW"
   local triggered_scope = ""
   local highest_pct = 0
   local new_alerts = {}
+  local pruned_scopes = {}
+
   for i = 0, 4 do
     local base = i * 3
     local spend_key = KEYS[base + 1]
@@ -204,66 +301,168 @@ if mode == "CHECK_AND_RESERVE" then
     local policy_key = KEYS[base + 3]
     local scope_label = ARGV[5 + i]
     local scope_tag = ARGV[10 + i]
-    local limit_val = tonumber(redis.call("HGET", policy_key, "limit_micro_usd"))
-    if limit_val and limit_val > 0 then
-      local topup_val = tonumber(redis.call("HGET", policy_key, "topup_micro_usd")) or 0
-      local topup_exp = tonumber(redis.call("HGET", policy_key, "topup_expires_epoch")) or 0
-      if topup_exp > 0 and now_sec > topup_exp then topup_val = 0 end
+
+    local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
+    local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
+    local limit_val = tonumber(raw_limit)
+    if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
+      local topup_val = sum_active_topups(policy_key, now_sec)
       local effective_limit = limit_val + topup_val
+
       local alert1_pct = tonumber(redis.call("HGET", policy_key, "alert1_pct")) or 70
       local alert2_pct = tonumber(redis.call("HGET", policy_key, "alert2_pct")) or 85
       local downgrade_pct = tonumber(redis.call("HGET", policy_key, "downgrade_pct")) or 90
       local hard_stop_pct = tonumber(redis.call("HGET", policy_key, "hard_stop_pct")) or 100
+
       local spend = tonumber(redis.call("GET", spend_key)) or 0
-      local inflight = tonumber(redis.call("GET", inflight_key)) or 0
+      local inflight = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+      pruned_scopes[i] = true
       local projected = spend + inflight + est_micro
-      local pct = math.floor((projected * 100) / effective_limit)
-      if pct > highest_pct then highest_pct = pct end
+      local pct = 100
+      if effective_limit > 0 then
+        pct = math.floor((projected * 100) / effective_limit)
+      end
+
+      if pct > highest_pct then
+        highest_pct = pct
+      end
+
       local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
       for _, th in ipairs(thresholds) do
         if pct >= th then
           local dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th)
           if redis.call("SET", dedup_key, "1", "NX", "EX", 3888000) then
-            table.insert(new_alerts, scope_label .. ":" .. tostring(th))
+            table.insert(new_alerts, scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct))
           end
         end
       end
-      if pct >= hard_stop_pct then
+
+      if effective_limit <= 0 or pct >= hard_stop_pct then
         action = "BLOCK"
         triggered_scope = scope_label
         break
       elseif pct >= downgrade_pct and action ~= "BLOCK" then
         action = "DOWNGRADE"
-        if triggered_scope == "" then triggered_scope = scope_label end
+        if triggered_scope == "" then
+          triggered_scope = scope_label
+        end
       end
     end
   end
+
   if action ~= "BLOCK" and est_micro > 0 then
+    local expires_at = now_sec + reservation_ttl
     for i = 0, 4 do
       local inflight_key = KEYS[(i * 3) + 2]
-      redis.call("INCRBY", inflight_key, est_micro)
-      redis.call("EXPIRE", inflight_key, 600)
+      local sum_key = inflight_key .. ":inflight_sum"
+      local req_key = inflight_key .. ":inflight_req"
+      local exp_key = inflight_key .. ":inflight_exp"
+
+      local base_sum = 0
+      if not pruned_scopes[i] then
+        base_sum = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+      else
+        base_sum = tonumber(redis.call("GET", sum_key)) or 0
+      end
+
+      local req_member = request_id
+      if req_member == "" then
+        local seq_key = inflight_key .. ":anon_seq"
+        local seq = redis.call("INCR", seq_key)
+        redis.call("EXPIRE", seq_key, key_ttl)
+        req_member = "anon:" .. tostring(now_sec) .. ":" .. tostring(seq)
+      end
+
+      local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
+      local delta = est_micro - prev_amt
+
+      redis.call("HSET", req_key, req_member, est_micro)
+      redis.call("ZADD", exp_key, expires_at, req_member)
+
+      local req_ttl = redis.call("TTL", req_key)
+      if req_ttl < key_ttl then
+        redis.call("EXPIRE", req_key, key_ttl)
+      end
+      local exp_ttl = redis.call("TTL", exp_key)
+      if exp_ttl < key_ttl then
+        redis.call("EXPIRE", exp_key, key_ttl)
+      end
+
+      local new_sum = base_sum + delta
+      if new_sum < 0 then
+        new_sum = 0
+      end
+      sync_inflight_mirror(inflight_key, sum_key, new_sum, key_ttl)
     end
   end
+
   return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }
+
 elseif mode == "SETTLE" then
   local reserved = tonumber(ARGV[2]) or 0
   local actual = tonumber(ARGV[3]) or 0
+  local request_id = ARGV[9] or ""
+
   for i = 0, 4 do
     local spend_key = KEYS[(i * 2) + 1]
     local inflight_key = KEYS[(i * 2) + 2]
+    local sum_key = inflight_key .. ":inflight_sum"
+    local req_key = inflight_key .. ":inflight_req"
+    local exp_key = inflight_key .. ":inflight_exp"
     local ttl = tonumber(ARGV[4 + i]) or 3888000
+
     if actual > 0 then
       redis.call("INCRBY", spend_key, actual)
       redis.call("EXPIRE", spend_key, ttl)
     end
-    if reserved > 0 then
-      local remaining = redis.call("DECRBY", inflight_key, reserved)
-      if remaining < 0 then redis.call("SET", inflight_key, 0, "EX", 600) end
+    if reserved > 0 or request_id ~= "" then
+      local current_sum = tonumber(redis.call("GET", sum_key)) or 0
+      local released = 0
+
+      if request_id ~= "" then
+        local stored = tonumber(redis.call("HGET", req_key, request_id))
+        if stored then
+          released = stored
+          redis.call("HDEL", req_key, request_id)
+          redis.call("ZREM", exp_key, request_id)
+        end
+      else
+        local candidates = redis.call("ZRANGEBYSCORE", exp_key, "-inf", "+inf", "LIMIT", 0, 10)
+        local matched_anon = false
+        for _, member in ipairs(candidates) do
+          if string.sub(member, 1, 5) == "anon:" then
+            local amt = tonumber(redis.call("HGET", req_key, member)) or 0
+            if amt == reserved then
+              redis.call("HDEL", req_key, member)
+              redis.call("ZREM", exp_key, member)
+              released = amt
+              matched_anon = true
+              break
+            end
+          end
+        end
+        if not matched_anon then
+          released = reserved
+        end
+      end
+
+      local remaining_inflight = current_sum - released
+      if remaining_inflight < 0 then
+        remaining_inflight = 0
+      end
+
+      if redis.call("HLEN", req_key) == 0 and redis.call("ZCARD", exp_key) == 0 then
+        remaining_inflight = 0
+        redis.call("DEL", req_key, exp_key)
+      end
+
+      sync_inflight_mirror(inflight_key, sum_key, remaining_inflight, 3900)
     end
   end
+
   return { "OK" }
 end
+
 return { "ERR_UNKNOWN_MODE" }
 `;
 
@@ -355,6 +554,7 @@ export class BudgetEngine {
       await this.syncAllModelsToRedis().catch(() => {});
       await this.syncOpsSettingsToRedis().catch(() => {});
       await this.syncAllUserIdentitiesToRedis().catch(() => {});
+      await this.syncRecentlyRevokedDevicesToRedisInternal().catch(() => {});
       return;
     }
 
@@ -414,6 +614,7 @@ export class BudgetEngine {
         await this.syncAllModelsToRedisInternal();
         await this.syncOpsSettingsToRedisInternal();
         await this.syncAllUserIdentitiesToRedisInternal();
+        await this.syncRecentlyRevokedDevicesToRedisInternal();
         if (this.cachedBrokerJwks) {
           await this.redis.set('agy:broker:jwks', JSON.stringify(this.cachedBrokerJwks));
         }
@@ -697,6 +898,9 @@ export class BudgetEngine {
       wire_protocol: wireProtocol,
       egress_boundary: egressBoundary,
       lifecycle_status: lifecycleStatus,
+      pilot_team_ids: JSON.stringify(model.pilotTeamIds ?? []),
+      deprecation_notice: model.deprecationNotice ?? '',
+      replacement_model_id: model.replacementModelId ?? '',
     };
   }
 
@@ -773,6 +977,7 @@ export class BudgetEngine {
       fail_closed_on_redis_error: settings.failClosedOnRedisError ? 'true' : 'false',
       slack_webhook_url: settings.slackWebhookUrl ?? '',
       teams_webhook_url: settings.teamsWebhookUrl ?? '',
+      alert_email_recipients: JSON.stringify(settings.alertEmailRecipients ?? []),
       deployment_profile: settings.deploymentProfile ?? 'enterprise',
       zero_exposure_broker_enabled:
         (settings.zeroExposureBrokerEnabled ?? true) ? 'true' : 'false',
@@ -837,6 +1042,85 @@ export class BudgetEngine {
         '[BudgetEngine] ensureBrokerJwksInRedis failed:',
         err instanceof Error ? err.message : String(err),
       );
+    }
+  }
+
+  /**
+   * Re-populates `agy:revoked:device:<deviceId>` keys in Redis from durable SQL records
+   * after a Redis restart or flush so recently revoked DPoP devices can never silently
+   * resurrect with unexpired short-lived ES256 broker tokens.
+   */
+  private async syncRecentlyRevokedDevicesToRedisInternal(): Promise<void> {
+    if (!this.redis) return;
+    let windowSeconds = 3600;
+    try {
+      const ops = await this.repo.getOpsSettings();
+      const tokenTtl = Math.max(300, Math.round(ops.brokerAccessTokenTtlSeconds ?? 900));
+      windowSeconds = Math.max(3600, tokenTtl * 2);
+    } catch {
+      windowSeconds = 3600;
+    }
+
+    const nowMs = Date.now();
+    const pendingRevocations = new Map<string, number>();
+
+    // Include any unexpired local revocation entries first
+    for (const [deviceId, expMs] of this.localRevokedDevices.entries()) {
+      const remSec = Math.ceil((expMs - nowMs) / 1000);
+      if (remSec > 0) {
+        pendingRevocations.set(deviceId, Math.max(60, remSec));
+      } else {
+        this.localRevokedDevices.delete(deviceId);
+      }
+    }
+
+    // Scan recently revoked devices from SQL (up to 500 devices)
+    const maxPages = 5;
+    for (let page = 1; page <= maxPages; page += 1) {
+      const pageRes = await this.repo.listEnrolledDevices({
+        status: 'revoked',
+        page,
+        pageSize: 100,
+      });
+      for (const dev of pageRes.items) {
+        if (!dev.deviceId) continue;
+        const revokedMs = dev.revokedAt ? Date.parse(dev.revokedAt) : Number.NaN;
+        if (Number.isFinite(revokedMs)) {
+          const ageSeconds = Math.floor((nowMs - revokedMs) / 1000);
+          if (ageSeconds > windowSeconds) continue;
+          const remainingTtl = Math.max(60, windowSeconds - Math.max(0, ageSeconds));
+          const existing = pendingRevocations.get(dev.deviceId) ?? 0;
+          if (remainingTtl > existing) {
+            pendingRevocations.set(dev.deviceId, remainingTtl);
+          }
+        } else {
+          // Conservative fallback if revoked_at was null on a revoked device row
+          if (!pendingRevocations.has(dev.deviceId)) {
+            pendingRevocations.set(dev.deviceId, windowSeconds);
+          }
+        }
+      }
+      if (page >= pageRes.totalPages) break;
+    }
+
+    if (pendingRevocations.size === 0) return;
+
+    if (typeof this.redis.pipeline === 'function') {
+      const pipe = this.redis.pipeline();
+      for (const [deviceId, ttl] of pendingRevocations.entries()) {
+        pipe.set(`agy:revoked:device:${deviceId}`, '1', 'EX', ttl);
+      }
+      const results = await pipe.exec();
+      if (!results) {
+        throw new Error('Redis pipeline returned null while re-populating revoked devices');
+      }
+      for (const [cmdErr] of results) {
+        if (cmdErr) throw cmdErr;
+      }
+    } else {
+      for (const [deviceId, ttl] of pendingRevocations.entries()) {
+        await this.redis.set(`agy:revoked:device:${deviceId}`, '1', 'EX', ttl);
+      }
     }
   }
 

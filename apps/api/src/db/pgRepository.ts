@@ -227,6 +227,7 @@ function mapUserRow(r: PgRow): User {
     identityConflict: toBool(r.identity_conflict),
     identityConflictDetail: toNullStr(r.identity_conflict_detail),
     hasLocalPassword: Boolean(r.password_hash),
+    sessionVersion: Math.max(1, Math.round(toNum(r.session_version, 1))),
     lastIdpSyncAt: toIso(r.last_idp_sync_at),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
@@ -1249,6 +1250,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         authoritative_source_id  TEXT,
         identity_conflict        BOOLEAN NOT NULL DEFAULT FALSE,
         identity_conflict_detail TEXT,
+        session_version          INTEGER NOT NULL DEFAULT 1,
         org_id                   TEXT NOT NULL REFERENCES organizations(org_id),
         bu_id                    TEXT NOT NULL REFERENCES business_units(bu_id),
         team_id                  TEXT NOT NULL REFERENCES teams(team_id),
@@ -1266,6 +1268,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS authoritative_source_id TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_conflict BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_conflict_detail TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash
         ON users (citizen_id_hash)
         WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';
@@ -2631,6 +2634,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     );
   }
 
+  public async bumpUserSessionVersion(userId: string): Promise<number> {
+    const res = await this.query(
+      `UPDATE users
+       SET session_version = COALESCE(session_version, 1) + 1, updated_at = NOW()
+       WHERE user_id::text = $1
+       RETURNING session_version`,
+      [userId],
+    );
+    return Math.max(1, Math.round(toNum(res.rows[0]?.session_version, 1)));
+  }
+
   // Budget Policies
   public async listBudgetPolicies(): Promise<BudgetPolicy[]> {
     const res = await this.query('SELECT * FROM budget_policies');
@@ -3474,7 +3488,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       requestedUsd: toNum(r.requested_usd),
       durationDays: toNum(r.duration_days, 7),
       justification: String(r.justification),
-      status: String(r.status) as TopUpStatus,
+      status: (() => {
+        const rawStatus = String(r.status) as TopUpStatus;
+        const exp = toNullIso(r.expires_at);
+        if (rawStatus === 'approved' && exp) {
+          const expMs = Date.parse(exp);
+          if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+            return 'expired' as TopUpStatus;
+          }
+        }
+        return rawStatus;
+      })(),
       approverEmail: toNullStr(r.approver_email),
       decisionNote: toNullStr(r.decision_note),
       decidedAt: toNullIso(r.decided_at),
@@ -5867,12 +5891,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     input: RotateDeviceRefreshTokenInput,
   ): Promise<EnrolledDeviceRecord | null> {
     const nowIso = input.lastSeenAt ?? new Date().toISOString();
+    const trimmedClientVersion = input.clientVersion?.trim() || '';
     const params: unknown[] = [
       input.newRefreshTokenHash,
       input.newRefreshExpiresAt,
       nowIso,
       deviceId,
     ];
+    let clientVersionSet = '';
+    if (trimmedClientVersion) {
+      params.push(trimmedClientVersion);
+      clientVersionSet = `,\n           client_version = $${params.length}`;
+    }
     let extraClause = '';
     if (input.expectedRefreshTokenHash !== undefined) {
       params.push(input.expectedRefreshTokenHash);
@@ -5884,7 +5914,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            prev_refresh_rotated_at = $3::timestamptz,
            refresh_token_hash = $1,
            refresh_expires_at = $2::timestamptz,
-           last_seen_at = $3::timestamptz
+           last_seen_at = $3::timestamptz${clientVersionSet}
        WHERE device_id = $4 AND status = 'active'${extraClause}
        RETURNING device_id`,
       params,

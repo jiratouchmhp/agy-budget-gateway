@@ -170,7 +170,7 @@ func sampleBrokerPersonalUsage() *BrokerPersonalUsageResponse {
 		},
 		Links: BrokerUsageLinks{
 			PortalURL: "https://portal.example.com",
-			TopUpURL:  "https://portal.example.com/?mode=portal#topup",
+			TopUpURL:  "https://portal.example.com/?mode=portal&action=topup",
 		},
 		SyncedAt: "2026-12-18T05:00:00.000Z",
 	}
@@ -776,5 +776,205 @@ func TestTUIKeyReader(t *testing.T) {
 		if got != w {
 			t.Fatalf("key[%d]: got %v, want %v", idx, got, w)
 		}
+	}
+}
+
+func TestTopUpCommandPayloadDPoPAndFormatting(t *testing.T) {
+	priv, err := GenerateP256KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateP256KeyPair: %v", err)
+	}
+	pkcs8, _ := EncodePrivateKeyPKCS8Base64(priv)
+	pubJWK, _ := PublicJWKFromKey(&priv.PublicKey)
+	deviceJKT, _ := ComputeJWKThumbprint(pubJWK)
+	clock := &testClock{now: time.Unix(1760000000, 0).UTC()}
+
+	var tokenCalls atomic.Int32
+	var topupCalls atomic.Int32
+	var failFirstTopup401 atomic.Bool
+	failFirstTopup401.Store(true)
+
+	var lastReqPayload BrokerTopUpCreateRequest
+	var lastTokenClientVersion string
+	var lastTopUpClientVersion string
+	var returnServerError atomic.Bool
+
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/agy-broker/token" && r.Method == http.MethodPost:
+			n := int(tokenCalls.Add(1))
+			lastTokenClientVersion = r.Header.Get("X-AGY-Client-Version")
+			expectedHTU := "http://" + r.Host + "/agy-broker/token"
+			if _, vErr := VerifyDPoPProof(r.Header.Get("DPoP"), http.MethodPost, expectedHTU, deviceJKT, "", clock.Now()); vErr != nil {
+				http.Error(w, "invalid token dpop: "+vErr.Error(), http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
+				DeviceID:     "dev-topup-01",
+				AccessToken:  makeFakeBrokerJWT(clock.Now().Add(15*time.Minute), n),
+				RefreshToken: fmt.Sprintf("rt-topup-%d", n),
+				ExpiresIn:    900,
+				GatewayURL:   "http://" + r.Host,
+			})
+		case r.URL.Path == "/agy-broker/me/topups" && r.Method == http.MethodPost:
+			topupCalls.Add(1)
+			lastTopUpClientVersion = r.Header.Get("X-AGY-Client-Version")
+			auth := r.Header.Get("Authorization")
+			if !strings.HasPrefix(auth, "Bearer "+BrokerTokenPrefix) {
+				http.Error(w, "missing bearer token", http.StatusUnauthorized)
+				return
+			}
+			tok := strings.TrimPrefix(auth, "Bearer ")
+			expectedHTU := "http://" + r.Host + "/agy-broker/me/topups"
+			if _, vErr := VerifyDPoPProof(r.Header.Get("DPoP"), http.MethodPost, expectedHTU, deviceJKT, tok, clock.Now()); vErr != nil {
+				http.Error(w, "invalid topup dpop: "+vErr.Error(), http.StatusUnauthorized)
+				return
+			}
+			if failFirstTopup401.Swap(false) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"stale access token","code":"TOKEN_EXPIRED"}`))
+				return
+			}
+			if returnServerError.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"Cohort budget is frozen","code":"COHORT_FROZEN"}`))
+				return
+			}
+			if err := json.NewDecoder(r.Body).Decode(&lastReqPayload); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(BrokerTopUpResponse{
+				RequestID:     "topup-cli-4242",
+				ScopeType:     lastReqPayload.ScopeType,
+				ScopeID:       "usr-alice-1",
+				ScopeName:     "Alice Engineer",
+				RequestedUsd:  lastReqPayload.RequestedUsd,
+				DurationDays:  lastReqPayload.DurationDays,
+				Justification: lastReqPayload.Justification,
+				Status:        "pending",
+				CreatedAt:     "2026-12-22T02:00:00Z",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer brokerSrv.Close()
+
+	baseCreds := &StoredCredentials{
+		DevicePrivateKeyPKCS8: pkcs8,
+		DeviceID:              "dev-topup-01",
+		RefreshToken:          "rt-topup-0",
+		BrokerURL:             brokerSrv.URL + "/agy-broker",
+		GatewayURL:            brokerSrv.URL,
+		UserEmail:             "alice@example.com",
+		LocalSecret:           "local-sec-topup",
+		Port:                  8787,
+	}
+
+	boolPtr := func(v bool) *bool { return &v }
+
+	// 1. Flag-driven submission with 401 retry + human-readable formatting + X-AGY-Client-Version
+	var stdout, stderr bytes.Buffer
+	err = runTopUpCommand(
+		[]string{"--amount", "25.5", "--reason", "Release regression testing burst", "--scope", "team", "--days", "10"},
+		TopUpCLIOptions{
+			Store:      NewMemorySecretStore(baseCreds.Clone()),
+			HTTPClient: brokerSrv.Client(),
+			NowFn:      clock.Now,
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			IsTTY:      boolPtr(false),
+		},
+	)
+	if err != nil {
+		t.Fatalf("runTopUpCommand human mode failed: %v", err)
+	}
+	if tokenCalls.Load() != 2 || topupCalls.Load() != 2 {
+		t.Fatalf("expected 1 retry after 401 (tokenCalls=2, topupCalls=2), got token=%d topup=%d", tokenCalls.Load(), topupCalls.Load())
+	}
+	if lastTokenClientVersion != Version || lastTopUpClientVersion != Version {
+		t.Fatalf("expected X-AGY-Client-Version=%q on /token and /me/topups, got token=%q topup=%q", Version, lastTokenClientVersion, lastTopUpClientVersion)
+	}
+	if lastReqPayload.ScopeType != "team" || lastReqPayload.RequestedUsd != 25.5 ||
+		lastReqPayload.DurationDays != 10 || lastReqPayload.Justification != "Release regression testing burst" {
+		t.Fatalf("unexpected top-up payload: %+v", lastReqPayload)
+	}
+	outText := stdout.String()
+	for _, want := range []string{"topup-cli-4242", "pending", "$25.50", "10 days", "team (Alice Engineer)"} {
+		if !strings.Contains(outText, want) {
+			t.Errorf("human output missing %q:\n%s", want, outText)
+		}
+	}
+
+	// 2. Interactive TTY fallback + --json output
+	stdout.Reset()
+	stderr.Reset()
+	err = runTopUpCommand(
+		[]string{"--json"},
+		TopUpCLIOptions{
+			Store:      NewMemorySecretStore(baseCreds.Clone()),
+			HTTPClient: brokerSrv.Client(),
+			NowFn:      clock.Now,
+			Stdin:      strings.NewReader("$40\nInteractive prompt justification\n"),
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			IsTTY:      boolPtr(true),
+		},
+	)
+	if err != nil {
+		t.Fatalf("runTopUpCommand TTY+--json failed: %v", err)
+	}
+	var jsonOut BrokerTopUpResponse
+	if err := json.Unmarshal(stdout.Bytes(), &jsonOut); err != nil {
+		t.Fatalf("unmarshal --json output: %v (raw=%s)", err, stdout.String())
+	}
+	if jsonOut.RequestID != "topup-cli-4242" || jsonOut.RequestedUsd != 40 || jsonOut.ScopeType != "user" {
+		t.Fatalf("unexpected --json response: %+v", jsonOut)
+	}
+
+	// 3. Validation failures: negative/zero amount, invalid scope, short reason, non-TTY missing flags
+	validationCases := [][]string{
+		{"--amount", "-10", "--reason", "Valid justification text"},
+		{"--amount", "0", "--reason", "Valid justification text"},
+		{"--amount", "100001", "--reason", "Valid justification text"},
+		{"--amount", "25", "--reason", "tiny"},
+		{"--amount", "25", "--reason", "Valid justification text", "--scope", "org"},
+		{"--amount", "25"},
+		{"--reason", "Valid justification text"},
+	}
+	for _, args := range validationCases {
+		stdout.Reset()
+		stderr.Reset()
+		if vErr := runTopUpCommand(args, TopUpCLIOptions{
+			Store:      NewMemorySecretStore(baseCreds.Clone()),
+			HTTPClient: brokerSrv.Client(),
+			NowFn:      clock.Now,
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			IsTTY:      boolPtr(false),
+		}); vErr == nil {
+			t.Errorf("expected validation error for args %v, got nil", args)
+		}
+	}
+
+	// 4. Structured server error formatting (403 COHORT_FROZEN)
+	returnServerError.Store(true)
+	err = runTopUpCommand(
+		[]string{"--amount", "20", "--reason", "Testing server error handling"},
+		TopUpCLIOptions{
+			Store:      NewMemorySecretStore(baseCreds.Clone()),
+			HTTPClient: brokerSrv.Client(),
+			NowFn:      clock.Now,
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			IsTTY:      boolPtr(false),
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "COHORT_FROZEN") || !strings.Contains(err.Error(), "Cohort budget is frozen") {
+		t.Fatalf("expected structured 403 COHORT_FROZEN error, got: %v", err)
 	}
 }

@@ -246,6 +246,63 @@ describe('FinOps for AI Coding Tools Engine (@agy/shared)', () => {
     expect(recs.some((r) => r.category === 'long_context')).toBe(true);
     expect(recs.some((r) => r.category === 'chronic_topups')).toBe(true);
     expect(recs.some((r) => r.category === 'idle_keys')).toBe(true);
+
+    // Non-USD displayCurrency formats all recommendation strings in local currency with zero $ leaks
+    const thbRecs = generateFinOpsRecommendations({
+      scopeType: 'org',
+      scopeId: 'org-1',
+      scopeName: 'Acme',
+      monthlyMultiplier: 2,
+      cacheTargetPct: 70,
+      totalUsd: 500,
+      totalRequests: 200,
+      cacheHitRatePct: 22,
+      missedCacheOpportunityUsd: 60,
+      thinkingTaxUsd: 120,
+      thinkingCostSharePct: 58,
+      longContextCliffRequests: 12,
+      longContextCliffUsd: 40,
+      modelEfficiency: [
+        {
+          modelId: 'gemini-4-argon',
+          displayName: 'Gemini 4 Argon',
+          provider: 'google',
+          tier: 'frontier',
+          requestCount: 40,
+          requestSharePct: 20,
+          totalUsd: 350,
+          spendSharePct: 70,
+          spendToVolumeRatio: 3.5,
+          totalTokens: 10_000_000,
+          effectiveUsdPer1mTokens: 35,
+          cacheHitRatePct: 15,
+          missedCacheSavingsUsd: 40,
+          thinkingTokens: 5_000_000,
+          thinkingCostUsd: 100,
+          thinkingCostSharePct: 58,
+          thinkingToOutputRatio: 1.4,
+          avgInputTokens: 60_000,
+          longContextRequests: 0,
+          longContextCostUsd: 0,
+        },
+      ],
+      runawayBursts: [],
+      underUtilizedScopes: [
+        { scopeType: 'bu', scopeId: 'bu-x', scopeName: 'Labs', allocatedUsd: 1000, utilizationPct: 8 },
+      ],
+      chronicTopUpScopes: [
+        { scopeType: 'team', scopeId: 'team-y', scopeName: 'Core', approvedCount: 3, avgRequestedUsd: 75 },
+      ],
+      idlePhase1KeysCount: 4,
+      displayCurrency: 'THB',
+      exchangeRateToUsd: 35.5,
+    });
+    expect(thbRecs.length).toBeGreaterThanOrEqual(5);
+    for (const r of thbRecs) {
+      expect(r.title).not.toContain('$');
+      expect(r.detail).not.toContain('$');
+    }
+    expect(thbRecs.some((r) => r.title.includes('฿') || r.detail.includes('฿'))).toBe(true);
   });
 
   it('serializes FinOps Foundation FOCUS 1.2 CSV with formula-injection protection', () => {

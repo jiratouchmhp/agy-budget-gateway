@@ -19,9 +19,10 @@ import {
   type PaginatedKeysResponse,
   type RevokeUserResponse,
   type RolesMatrixResponse,
+  type User,
   type UserRole,
 } from '@agy/shared';
-import { isStandaloneIdpProvider } from '../config.js';
+import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
 import {
   buildIdpStatusSummary,
   runIdpLiveConnectionTest,
@@ -32,6 +33,7 @@ import {
 } from '../services/multiIdpUserResolver.js';
 import {
   getAuthenticatedUser,
+  getIapIdentity,
   parseOrReply,
   recordAdminAudit,
   wouldLeaveZeroActiveOrgAdmins,
@@ -369,6 +371,58 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     const input = parseOrReply(UpdateIdpConfigInputSchema, req.body, reply);
     if (!input) return;
     const before = await services.repo.getIdpConfig();
+
+    // ONB-01 Server-Side Lockout Guard: refuse switching bootstrapAdminRetired false -> true
+    // until an org_admin has completed a verified SSO login (with org_admin mapping when using
+    // idp_group_mapped) OR an active non-local / IAP org_admin exists.
+    if (input.bootstrapAdminRetired === true && !before.bootstrapAdminRetired) {
+      const effectiveProvider = input.activeProvider ?? before.activeProvider;
+      const effectiveRoleMode =
+        input.roleManagementMode ?? before.roleManagementMode ?? 'platform_managed';
+      const [mappings, activeUsers] = await Promise.all([
+        services.repo.listIdpGroupMappings(),
+        services.repo.listUsers({ status: 'active' }),
+      ]);
+
+      const hasOrgAdminMapping = mappings.some(
+        (m) => m.idpProvider === effectiveProvider && m.assignedRole === 'org_admin',
+      );
+      const hasVerifiedAdminSso =
+        Boolean(before.lastVerifiedAdminSsoAt && before.lastVerifiedAdminSsoAt.trim()) &&
+        (effectiveRoleMode === 'platform_managed' || hasOrgAdminMapping);
+
+      const iapIdentity = getIapIdentity(req);
+      const hasActiveIapOrgAdmin =
+        services.config.authMode === 'gcp_identity' &&
+        activeUsers.some(
+          (u: User) =>
+            u.role === 'org_admin' &&
+            u.status === 'active' &&
+            (u.idpProvider === 'gcp_cloud_identity' ||
+              u.idpSubject.startsWith('iap:') ||
+              (iapIdentity !== undefined &&
+                u.email.toLowerCase() === iapIdentity.email.toLowerCase())),
+        );
+
+      const hasNonLocalActiveOrgAdmin = activeUsers.some(
+        (u: User) =>
+          u.role === 'org_admin' &&
+          u.status === 'active' &&
+          isExternalIdpProvider(u.idpProvider) &&
+          !u.idpSubject.includes(':bootstrap:') &&
+          !u.idpSubject.includes(':onboarding:') &&
+          !u.idpSubject.startsWith('self-enroll:'),
+      );
+
+      if (!hasVerifiedAdminSso && !hasActiveIapOrgAdmin && !hasNonLocalActiveOrgAdmin) {
+        return reply.code(409).send({
+          error:
+            'Cannot retire bootstrap admin password until an org_admin completes a verified SSO login (and an org_admin group mapping exists in idp_group_mapped mode) or a non-local active org_admin exists.',
+          code: 'SSO_ADMIN_UNVERIFIED',
+        });
+      }
+    }
+
     const updated = await services.repo.upsertIdpConfig(input);
     if (input.roleManagementMode !== undefined) {
       markExplicitRoleManagementMode(services.repo, input.roleManagementMode);

@@ -1,5 +1,5 @@
 import type React from 'react';
-import type { DailyUsagePoint } from '@agy/shared';
+import type { DailyUsagePoint, DisplayCurrency } from '@agy/shared';
 import {
   Bar as RechartsBar,
   BarChart,
@@ -9,7 +9,13 @@ import {
   XAxis as RechartsXAxis,
   YAxis as RechartsYAxis,
 } from 'recharts';
-import { formatCurrency, formatShortDate, formatTokens } from '../utils/format';
+import {
+  formatDisplayCurrency,
+  formatShortDate,
+  formatTokens,
+  formatUsdSubtitle,
+  isLocalDisplayCurrencyActive,
+} from '../utils/format';
 
 // Recharts v2 class components extend an older @types/react PureComponent signature;
 // casting bridges React 19 JSX typing cleanly with zero runtime overhead.
@@ -63,12 +69,32 @@ interface TooltipProps {
   label?: string | number;
   payload?: Array<{ payload?: DailyUsagePoint }>;
   metricMode: ChartMetricMode;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
 }
 
-function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
+function UsageTooltip({
+  active,
+  payload,
+  label,
+  metricMode,
+  displayCurrency,
+  exchangeRateToUsd,
+}: TooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   const pt = payload[0]?.payload;
   if (!pt) return null;
+
+  const isLocal =
+    displayCurrency !== undefined
+      ? displayCurrency !== 'USD'
+      : isLocalDisplayCurrencyActive();
+  const fmtMoney = (usd: number, usdDecimals = 4) =>
+    formatDisplayCurrency(usd, {
+      decimals: isLocal ? undefined : usdDecimals,
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+    });
 
   const totalInput = pt.uncachedInputTokens + pt.cachedInputTokens;
   const cacheHitPct = totalInput > 0 ? (pt.cachedInputTokens / totalInput) * 100 : 0;
@@ -92,8 +118,8 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
           </span>
           <span className="text-ink">
             {metricMode === 'cost'
-              ? `${formatCurrency(pt.inputCostUsd, 4)} (${formatTokens(pt.uncachedInputTokens)})`
-              : `${formatTokens(pt.uncachedInputTokens)} (${formatCurrency(pt.inputCostUsd, 4)})`}
+              ? `${fmtMoney(pt.inputCostUsd, 4)} (${formatTokens(pt.uncachedInputTokens)})`
+              : `${formatTokens(pt.uncachedInputTokens)} (${fmtMoney(pt.inputCostUsd, 4)})`}
           </span>
         </div>
 
@@ -104,8 +130,8 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
           </span>
           <span className="text-ink">
             {metricMode === 'cost'
-              ? `${formatCurrency(pt.outputCostUsd, 4)} (${formatTokens(pt.outputTokens)})`
-              : `${formatTokens(pt.outputTokens)} (${formatCurrency(pt.outputCostUsd, 4)})`}
+              ? `${fmtMoney(pt.outputCostUsd, 4)} (${formatTokens(pt.outputTokens)})`
+              : `${formatTokens(pt.outputTokens)} (${fmtMoney(pt.outputCostUsd, 4)})`}
           </span>
         </div>
 
@@ -116,8 +142,8 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
           </span>
           <span className="text-ink">
             {metricMode === 'cost'
-              ? `${formatCurrency(pt.thinkingCostUsd, 4)} (${formatTokens(pt.thinkingTokens)})`
-              : `${formatTokens(pt.thinkingTokens)} (${formatCurrency(pt.thinkingCostUsd, 4)})`}
+              ? `${fmtMoney(pt.thinkingCostUsd, 4)} (${formatTokens(pt.thinkingTokens)})`
+              : `${formatTokens(pt.thinkingTokens)} (${fmtMoney(pt.thinkingCostUsd, 4)})`}
           </span>
         </div>
 
@@ -128,15 +154,15 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
           </span>
           <span className="text-teal">
             {metricMode === 'cost'
-              ? `${formatCurrency(pt.cachedInputCostUsd, 4)} (${formatTokens(pt.cachedInputTokens)})`
-              : `${formatTokens(pt.cachedInputTokens)} (${formatCurrency(pt.cachedInputCostUsd, 4)})`}
+              ? `${fmtMoney(pt.cachedInputCostUsd, 4)} (${formatTokens(pt.cachedInputTokens)})`
+              : `${formatTokens(pt.cachedInputTokens)} (${fmtMoney(pt.cachedInputCostUsd, 4)})`}
           </span>
         </div>
 
         <div className="flex items-center justify-between gap-4 border-t border-line pt-1.5 font-semibold text-ink">
           <span>Total Settled</span>
           <span>
-            {formatCurrency(pt.totalUsd, 4)} · {formatTokens(pt.totalTokens)} tok
+            {fmtMoney(pt.totalUsd, 4)} · {formatTokens(pt.totalTokens)} tok
           </span>
         </div>
 
@@ -145,13 +171,13 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
             {pt.cacheSavingsUsd > 0 ? (
               <div className="flex items-center justify-between gap-4">
                 <span>Cache Savings ({cacheHitPct.toFixed(0)}% hit)</span>
-                <span>+{formatCurrency(pt.cacheSavingsUsd, 4)}</span>
+                <span>+{fmtMoney(pt.cacheSavingsUsd, 4)}</span>
               </div>
             ) : null}
             {pt.downgradeSavingsUsd > 0 ? (
               <div className="flex items-center justify-between gap-4">
                 <span>90% Downgrade Saved</span>
-                <span>+{formatCurrency(pt.downgradeSavingsUsd, 4)}</span>
+                <span>+{fmtMoney(pt.downgradeSavingsUsd, 4)}</span>
               </div>
             ) : null}
           </div>
@@ -165,13 +191,21 @@ interface TokenBreakdownChartProps {
   data: DailyUsagePoint[];
   metricMode: ChartMetricMode;
   height?: number;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
 }
 
 export function TokenBreakdownChart({
   data,
   metricMode,
   height = 240,
+  displayCurrency,
+  exchangeRateToUsd,
 }: TokenBreakdownChartProps) {
+  const isLocal =
+    displayCurrency !== undefined
+      ? displayCurrency !== 'USD'
+      : isLocalDisplayCurrencyActive();
   return (
     <div
       className="w-full"
@@ -191,9 +225,12 @@ export function TokenBreakdownChart({
           <YAxis
             tickFormatter={(v: number) =>
               metricMode === 'cost'
-                ? v >= 1
-                  ? `$${v.toFixed(0)}`
-                  : `$${v.toFixed(2)}`
+                ? formatDisplayCurrency(v, {
+                    compact: true,
+                    decimals: isLocal ? undefined : v >= 1 ? 0 : 2,
+                    currency: displayCurrency,
+                    rate: exchangeRateToUsd,
+                  })
                 : formatTokens(v)
             }
             tick={{ fontSize: 11, fill: 'var(--muted)', fontFamily: 'JetBrains Mono' }}
@@ -202,7 +239,13 @@ export function TokenBreakdownChart({
             width={58}
           />
           <Tooltip
-            content={<UsageTooltip metricMode={metricMode} />}
+            content={
+              <UsageTooltip
+                metricMode={metricMode}
+                displayCurrency={displayCurrency}
+                exchangeRateToUsd={exchangeRateToUsd}
+              />
+            }
             cursor={{ fill: 'var(--well)', opacity: 0.55 }}
           />
           <Bar
@@ -246,6 +289,8 @@ export interface TokenMixSegmentBarProps {
   thinkingCostUsd: number;
   cachedInputCostUsd: number;
   totalUsd: number;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
   className?: string;
 }
 
@@ -259,8 +304,20 @@ export function TokenMixSegmentBar({
   thinkingCostUsd,
   cachedInputCostUsd,
   totalUsd,
+  displayCurrency,
+  exchangeRateToUsd,
   className = '',
 }: TokenMixSegmentBarProps) {
+  const isLocal =
+    displayCurrency !== undefined
+      ? displayCurrency !== 'USD'
+      : isLocalDisplayCurrencyActive();
+  const fmtMoney = (usd: number, usdDecimals = 2) =>
+    formatDisplayCurrency(usd, {
+      decimals: isLocal ? undefined : usdDecimals,
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+    });
   const denom = Math.max(totalUsd, 0.000001);
   const segments = [
     {
@@ -310,7 +367,7 @@ export function TokenMixSegmentBar({
           activeSegments.map((seg) => (
             <span
               key={seg.key}
-              title={`${seg.label}: ${formatCurrency(seg.usd, 4)} (${seg.share.toFixed(1)}%)`}
+              title={`${seg.label}: ${fmtMoney(seg.usd, 4)} (${seg.share.toFixed(1)}%)`}
               className={`h-full min-w-[6px] rounded-full transition-[flex-grow] duration-300 ${seg.barClass}`}
               style={{ flexGrow: Math.max(seg.share, 3) }}
             />
@@ -332,8 +389,11 @@ export function TokenMixSegmentBar({
                 {seg.label}
               </span>
             </span>
-            <span className="shrink-0 font-mono-tabular text-[11.5px] font-medium text-ink">
-              {formatCurrency(seg.usd, 2)}
+            <span
+              title={formatUsdSubtitle(seg.usd, 2) ?? undefined}
+              className="shrink-0 font-mono-tabular text-[11.5px] font-medium text-ink"
+            >
+              {fmtMoney(seg.usd, 2)}
               <span className="ml-1 text-[10.5px] font-normal text-muted">
                 {seg.share.toFixed(0)}%
               </span>

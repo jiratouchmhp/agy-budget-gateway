@@ -703,6 +703,7 @@ export const UserSchema = z.object({
   identityConflict: z.boolean().optional(),
   identityConflictDetail: z.string().nullable().optional(),
   hasLocalPassword: z.boolean().optional(),
+  sessionVersion: z.number().int().min(1).optional(),
   lastIdpSyncAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -1346,6 +1347,15 @@ export const ModelOnboardingReadinessCheckSchema = z.object({
   remediation: z.string().nullable().optional(),
 });
 
+export const ExpiringCredentialAlertSchema = z.object({
+  credentialId: z.string().min(1),
+  displayName: z.string().min(1),
+  provider: z.string().min(1),
+  expiresAt: z.string().min(1),
+  expired: z.boolean(),
+  daysRemaining: z.number().int().min(0),
+});
+
 export const ModelOnboardingReadinessResponseSchema = z.object({
   overallStatus: z.enum(['completed', 'degraded', 'blocked']),
   readyToOnboard: z.boolean(),
@@ -1356,6 +1366,7 @@ export const ModelOnboardingReadinessResponseSchema = z.object({
   defaultGcpProjectId: z.string().nullable(),
   defaultGcpRegion: z.string(),
   activeModelArmorMode: ModelArmorModeSchema,
+  expiringCredentials: z.array(ExpiringCredentialAlertSchema).optional(),
 });
 
 export const ModelCandidateTestCheckSchema = z.object({
@@ -3173,6 +3184,15 @@ export const BrokerBootstrapCompleteInputSchema = z.object({
 export const BrokerTokenRefreshInputSchema = z.object({
   deviceId: z.string().trim().min(1).max(128),
   refreshToken: z.string().trim().min(8).max(512),
+  clientVersion: z.string().trim().min(1).max(64).optional(),
+});
+
+export const BrokerTopUpRequestSchema = z.object({
+  scopeType: TopUpScopeTypeSchema.default('user'),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+  requestedUsd: z.number().positive().max(100_000),
+  durationDays: z.number().int().min(1).max(31).default(7),
+  justification: z.string().trim().min(5).max(500),
 });
 
 export const BrokerRevokeInputSchema = z.object({

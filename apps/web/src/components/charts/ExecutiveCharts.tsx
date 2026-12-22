@@ -9,8 +9,20 @@ import type {
   TokenCostBreakdown,
 } from '@agy/shared';
 import { cn } from '../../utils/cn';
-import { formatCurrency, formatPercent, formatShortDate, formatTokens } from '../../utils/format';
+import {
+  formatDisplayCurrency,
+  formatPercent,
+  formatShortDate,
+  formatTokens,
+  isLocalDisplayCurrencyActive,
+} from '../../utils/format';
 import { ModelVendorIcon } from '../icons/BrandIcons';
+
+function formatCurrency(usd: number | null | undefined, decimals?: number): string {
+  return formatDisplayCurrency(usd, {
+    decimals: isLocalDisplayCurrencyActive() ? undefined : decimals,
+  });
+}
 
 function InfoDot({ tip }: { tip: string }) {
   return (

@@ -3,6 +3,7 @@ import type {
   BudgetStatus,
   ChargebackReportResponse,
   DailyUsagePoint,
+  DisplayCurrency,
   FinOpsDigestPayload,
   FinOpsEfficiencyResponse,
   HierarchyTreeResponse,
@@ -93,13 +94,11 @@ import {
 } from '../components/TokenBreakdownChart';
 import { cn } from '../utils/cn';
 import {
-  formatCurrency,
   formatDateTime,
   formatDisplayCurrency,
   formatPercent,
   formatScopeLabel,
   formatShortDate,
-  formatSpendPrecise,
   formatTokens,
   formatUsdSubtitle,
   pluralize,
@@ -291,6 +290,8 @@ interface PrelineHeroTelemetryChartProps {
   showSeatBenchmark: boolean;
   seatBenchmarkUsd?: number;
   isOrgAdmin: boolean;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
   onNavigateGuardrail: (status: BudgetStatus | 'approvals') => void;
   onOpenBenchmarkSettings: () => void;
 }
@@ -314,12 +315,23 @@ function PrelineHeroTelemetryChart({
   showSeatBenchmark,
   seatBenchmarkUsd,
   isOrgAdmin,
+  displayCurrency,
+  exchangeRateToUsd,
   onNavigateGuardrail,
   onOpenBenchmarkSettings,
 }: PrelineHeroTelemetryChartProps) {
   const gradientId = useId();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [anatomyMode, setAnatomyMode] = useState<ChartMetricMode>('cost');
+  const fmtMoney = useCallback(
+    (usd: number, decimals?: number) =>
+      formatDisplayCurrency(usd, {
+        currency: displayCurrency,
+        rate: exchangeRateToUsd,
+        decimals,
+      }),
+    [displayCurrency, exchangeRateToUsd],
+  );
 
   const chartW = 1200;
   const chartH = 192;
@@ -396,7 +408,7 @@ function PrelineHeroTelemetryChart({
         ? Math.round(v).toLocaleString('en-US')
         : metric === 'tokens'
           ? formatTokens(v)
-          : formatSpendPrecise(v);
+          : fmtMoney(v);
 
     const pctDiff = sumPrev > 0 ? ((sumCur - sumPrev) / sumPrev) * 100 : null;
     const invertGood = metric === 'spend' || metric === 'anatomy';
@@ -409,7 +421,7 @@ function PrelineHeroTelemetryChart({
       headline: fmtVal(sumCur),
       previousLabel:
         metric === 'burnup' && hasBudgetRunway
-          ? `${formatDisplayCurrency(effectiveBudgetUsd ?? 0, { decimals: 0 })} scope cap`
+          ? `${fmtMoney(effectiveBudgetUsd ?? 0, 0)} scope cap`
           : metric === 'tokens'
             ? `${dailySeries.length}-day token volume`
             : `${fmtVal(sumPrev)} prior period`,
@@ -425,6 +437,7 @@ function PrelineHeroTelemetryChart({
     previousCacheSavingsUsd,
     effectiveBudgetUsd,
     hasBudgetRunway,
+    fmtMoney,
   ]);
 
   const budgetCeilingRef =
@@ -483,9 +496,25 @@ function PrelineHeroTelemetryChart({
   const formatYAxis = (v: number) => {
     if (metric === 'requests') return Math.round(v).toLocaleString('en-US');
     if (metric === 'tokens') return formatTokens(v);
-    if (v >= 100) return `$${Math.round(v)}`;
-    if (v >= 1) return `$${v.toFixed(1)}`;
-    return `$${v.toFixed(2)}`;
+    const rate =
+      displayCurrency && displayCurrency !== 'USD' && exchangeRateToUsd && exchangeRateToUsd > 0
+        ? exchangeRateToUsd
+        : 1;
+    const converted = Math.abs(v * rate);
+    return formatDisplayCurrency(v, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+      compact: true,
+      decimals:
+        converted === 0 ||
+        converted >= 100 ||
+        displayCurrency === 'JPY' ||
+        displayCurrency === 'IDR'
+          ? 0
+          : converted >= 1
+            ? 1
+            : 2,
+    });
   };
 
   const tabOptions: Array<readonly [HeroChartMetric, string]> = [
@@ -732,7 +761,9 @@ function PrelineHeroTelemetryChart({
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-mid">
           <span>
             PAYG ROI compares live consumption spend against your{' '}
-            <strong className="font-mono-tabular text-ink">${seatBenchmarkUsd}/user/mo</strong>{' '}
+            <strong className="font-mono-tabular text-ink">
+              {fmtMoney(seatBenchmarkUsd, 0)}/user/mo
+            </strong>{' '}
             fixed-seat benchmark.
           </span>
           <button
@@ -935,12 +966,12 @@ function PrelineHeroTelemetryChart({
                               Cumulative
                             </span>
                             <strong className="text-ink">
-                              {formatCurrency(currentValues[hoverIdx] ?? 0, 2)}
+                              {fmtMoney(currentValues[hoverIdx] ?? 0)}
                             </strong>
                           </div>
                           <div className="flex items-center justify-between gap-4">
                             <span>Day spend</span>
-                            <span>{formatCurrency(activePoint.totalUsd, 2)}</span>
+                            <span>{fmtMoney(activePoint.totalUsd)}</span>
                           </div>
                           {budgetRunwayValues[hoverIdx] !== undefined ? (
                             <div className="flex items-center justify-between gap-4 text-muted">
@@ -948,7 +979,7 @@ function PrelineHeroTelemetryChart({
                                 <span className="size-2 rounded-full bg-previous" />
                                 Linear pace
                               </span>
-                              <span>{formatCurrency(budgetRunwayValues[hoverIdx], 2)}</span>
+                              <span>{fmtMoney(budgetRunwayValues[hoverIdx])}</span>
                             </div>
                           ) : null}
                         </>
@@ -971,11 +1002,10 @@ function PrelineHeroTelemetryChart({
                                 : metric === 'tokens'
                                   ? formatTokens(activePoint.totalTokens)
                                   : metric === 'savings'
-                                    ? formatCurrency(
+                                    ? fmtMoney(
                                         activePoint.cacheSavingsUsd + activePoint.downgradeSavingsUsd,
-                                        2,
                                       )
-                                    : formatCurrency(activePoint.totalUsd, 2)}
+                                    : fmtMoney(activePoint.totalUsd)}
                             </strong>
                           </div>
                           {activePrev && (metric === 'spend' || metric === 'requests') ? (
@@ -987,7 +1017,7 @@ function PrelineHeroTelemetryChart({
                               <span>
                                 {metric === 'requests'
                                   ? activePrev.requestCount.toLocaleString('en-US')
-                                  : formatCurrency(activePrev.totalUsd, 2)}
+                                  : fmtMoney(activePrev.totalUsd)}
                               </span>
                             </div>
                           ) : null}
@@ -1001,7 +1031,7 @@ function PrelineHeroTelemetryChart({
                           {activePoint.cacheSavingsUsd > 0 ? (
                             <div className="flex items-center justify-between gap-4 text-[11px] text-teal">
                               <span>Cache saved</span>
-                              <span>+{formatCurrency(activePoint.cacheSavingsUsd, 2)}</span>
+                              <span>+{fmtMoney(activePoint.cacheSavingsUsd)}</span>
                             </div>
                           ) : null}
                         </>
@@ -1798,11 +1828,24 @@ export function DashboardPage({
   );
   const isHistoricalWindow = Boolean(month || range === 'last_month');
   const isRollingWindow = !isHistoricalWindow && range !== 'mtd';
-  const activeCurrencyCode = capabilities?.displayCurrency ?? 'USD';
+  const activeCurrencyCode: DisplayCurrency = capabilities?.displayCurrency ?? 'USD';
+  const activeExchangeRate =
+    typeof capabilities?.exchangeRateToUsd === 'number' &&
+    Number.isFinite(capabilities.exchangeRateToUsd) &&
+    capabilities.exchangeRateToUsd > 0
+      ? capabilities.exchangeRateToUsd
+      : 1;
+  const fmtMoney = (usd: number | null | undefined, decimals?: number) =>
+    formatDisplayCurrency(usd, {
+      currency: activeCurrencyCode,
+      rate: activeExchangeRate,
+      decimals,
+    });
   const kpiPrimarySpendUsd = isHistoricalWindow ? summary.totalUsd : forecast.mtdSpendUsd;
-  const formattedPrimarySpend = formatDisplayCurrency(kpiPrimarySpendUsd, {
-    decimals: activeCurrencyCode === 'USD' ? (kpiPrimarySpendUsd < 10 ? 2 : 0) : undefined,
-  });
+  const formattedPrimarySpend = fmtMoney(
+    kpiPrimarySpendUsd,
+    activeCurrencyCode === 'USD' ? (kpiPrimarySpendUsd < 10 ? 2 : 0) : undefined,
+  );
 
   // 4-Up Attached KPI Tab Strip Items (Preline Analytics Hero)
   const spendPriorDeltaPct =
@@ -1848,7 +1891,7 @@ export function DashboardPage({
           ? `Hard stop projected ${forecast.projectedHardStopDate}`
           : !isScopeUncapped && forecast.projectedDowngradeDate
             ? `90% downgrade projected ${forecast.projectedDowngradeDate}`
-            : `Est. EOM ${formatDisplayCurrency(forecast.projectedEomUsd, { decimals: 0 })} · ${formatDisplayCurrency(forecast.avgDailyBurnUsd)}/day`,
+            : `Est. EOM ${fmtMoney(forecast.projectedEomUsd, 0)} · ${fmtMoney(forecast.avgDailyBurnUsd)}/day`,
     },
     {
       id: 'savings',
@@ -1856,10 +1899,11 @@ export function DashboardPage({
       icon: <Sparkles className="size-4" strokeWidth={1.75} aria-hidden="true" />,
       value:
         showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
-          ? `${roi.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}${formatDisplayCurrency(Math.abs(roi.paygVsSeatsSavingsUsd), { decimals: 0 })}`
-          : formatDisplayCurrency(totalOptSaved, {
-              decimals: activeCurrencyCode === 'USD' ? (totalOptSaved < 10 ? 2 : 0) : undefined,
-            }),
+          ? `${roi.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}${fmtMoney(Math.abs(roi.paygVsSeatsSavingsUsd), 0)}`
+          : fmtMoney(
+              totalOptSaved,
+              activeCurrencyCode === 'USD' ? (totalOptSaved < 10 ? 2 : 0) : undefined,
+            ),
       badge:
         showSeatBenchmark && roi.paygVsSeatsSavingsPct !== null
           ? `${Math.abs(roi.paygVsSeatsSavingsPct).toFixed(0)}% ${(roi.paygVsSeatsSavingsUsd ?? 0) >= 0 ? 'vs seats' : 'over seats'}`
@@ -1880,14 +1924,14 @@ export function DashboardPage({
         showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
           ? roi.paygVsSeatsSavingsUsd >= 0
           : totalOptSaved > 0,
-      subtext: `Cache ${formatDisplayCurrency(summary.cacheSavingsUsd)} · Downgrade ${formatDisplayCurrency(summary.downgradeSavingsUsd)}`,
+      subtext: `Cache ${fmtMoney(summary.cacheSavingsUsd)} · Downgrade ${fmtMoney(summary.downgradeSavingsUsd)}`,
     },
     {
       id: 'adoption',
       label: isUserScope ? 'Cost / Request' : 'Adoption & Cost / Dev',
       icon: <Users className="size-4" strokeWidth={1.75} aria-hidden="true" />,
       value: isUserScope
-        ? formatCurrency(summary.avgCostPerRequestUsd, 4)
+        ? fmtMoney(summary.avgCostPerRequestUsd, activeCurrencyCode === 'USD' ? 4 : undefined)
         : formatPercent(adoption?.adoptionRatePct ?? 0, 0),
       badge: isUserScope
         ? `${data.engagement?.activeDays ?? 0}d active`
@@ -1905,7 +1949,7 @@ export function DashboardPage({
       deltaPositive: adoptionPriorDeltaPct !== null ? adoptionPriorDeltaPct >= 0 : true,
       subtext: isUserScope
         ? `${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
-        : `Avg ${formatCurrency(adoption?.avgSpendPerActiveUserUsd ?? summary.avgCostPerActiveUserUsd, 2)} / dev · ${formatTokens(summary.totalTokens)} tok`,
+        : `Avg ${fmtMoney(adoption?.avgSpendPerActiveUserUsd ?? summary.avgCostPerActiveUserUsd)} / dev · ${formatTokens(summary.totalTokens)} tok`,
     },
     {
       id: 'guardrails',
@@ -1931,9 +1975,10 @@ export function DashboardPage({
     label: m.displayName,
     icon: <ModelVendorIcon provider={m.provider} modelId={m.modelId} size={15} />,
     sharePct: (m.sharePct / maxModelShare) * 100,
-    primaryValue: formatDisplayCurrency(m.totalUsd, {
-      decimals: activeCurrencyCode === 'USD' ? (m.totalUsd < 10 ? 2 : 0) : undefined,
-    }),
+    primaryValue: fmtMoney(
+      m.totalUsd,
+      activeCurrencyCode === 'USD' ? (m.totalUsd < 10 ? 2 : 0) : undefined,
+    ),
     secondaryValue: `${m.sharePct.toFixed(0)}%`,
     onClick: () => scrollToBreakdown('model'),
   }));
@@ -1951,9 +1996,10 @@ export function DashboardPage({
       label: row.scopeName,
       sublabel: row.costCenter ? row.costCenter : undefined,
       sharePct: (row.totalUsd / maxChildSpend) * 100,
-      primaryValue: formatDisplayCurrency(row.totalUsd, {
-        decimals: activeCurrencyCode === 'USD' ? (row.totalUsd < 10 ? 2 : 0) : undefined,
-      }),
+      primaryValue: fmtMoney(
+        row.totalUsd,
+        activeCurrencyCode === 'USD' ? (row.totalUsd < 10 ? 2 : 0) : undefined,
+      ),
       secondaryValue:
         row.utilizationPct !== null && !row.monthlyUncapped
           ? `${Math.round(row.utilizationPct)}% cap`
@@ -1971,7 +2017,7 @@ export function DashboardPage({
     id: s.clientSurface,
     label: s.clientSurface,
     sharePct: (s.sharePct / maxSurfaceShare) * 100,
-    primaryValue: formatCurrency(s.totalUsd, 2),
+    primaryValue: fmtMoney(s.totalUsd),
     secondaryValue: `${s.sharePct.toFixed(0)}%`,
   }));
 
@@ -1993,13 +2039,13 @@ export function DashboardPage({
     },
     {
       label: 'Cache savings',
-      value: formatDisplayCurrency(summary.cacheSavingsUsd),
+      value: fmtMoney(summary.cacheSavingsUsd),
       sharePct: 0,
       color: 'var(--chart-cyan)',
     },
     {
       label: 'Downgrade saved',
-      value: formatDisplayCurrency(summary.downgradeSavingsUsd),
+      value: fmtMoney(summary.downgradeSavingsUsd),
       sharePct: 0,
       color: 'var(--blue-3)',
     },
@@ -2267,9 +2313,9 @@ export function DashboardPage({
           <span className="flex items-center gap-2">
             <AlertTriangle className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             <span>
-              <strong>Spend spike detected:</strong> Today ({formatCurrency(forecast.todaySpendUsd, 2)})
+              <strong>Spend spike detected:</strong> Today ({fmtMoney(forecast.todaySpendUsd)})
               is <strong className="font-mono-tabular">{forecast.anomalyRatio.toFixed(1)}×</strong>{' '}
-              the 7-day rolling average ({formatCurrency(forecast.rolling7dAvgUsd, 2)}/day).
+              the 7-day rolling average ({fmtMoney(forecast.rolling7dAvgUsd)}/day).
             </span>
           </span>
           <div className="flex items-center gap-3">
@@ -2321,6 +2367,8 @@ export function DashboardPage({
           <FinOpsEfficiencyTab
             data={efficiencyData}
             canEditPolicy={canEditPolicy}
+            displayCurrency={activeCurrencyCode}
+            exchangeRateToUsd={activeExchangeRate}
             onJumpToSimulator={() => setDashTab('simulator')}
             onOpenScopePolicy={openPolicyByScope}
             onNavigate={onNavigate}
@@ -2334,6 +2382,8 @@ export function DashboardPage({
         ) : toolsData ? (
           <ToolsUsageTab
             data={toolsData}
+            displayCurrency={activeCurrencyCode}
+            exchangeRateToUsd={activeExchangeRate}
             categoryFilter={toolCategoryFilter}
             onCategoryFilterChange={(cat) => {
               setToolCategoryFilter(cat);
@@ -2390,6 +2440,8 @@ export function DashboardPage({
           <WhatIfSimulatorTab
             baseline={efficiencyData.whatIfBaseline}
             scopeName={scope.scopeName}
+            displayCurrency={activeCurrencyCode}
+            exchangeRateToUsd={activeExchangeRate}
             onApplyInBudgets={() => onNavigate('budgets', { budgetsTab: 'structure' })}
           />
         ) : null
@@ -2406,6 +2458,8 @@ export function DashboardPage({
             month={month}
             source={source}
             provider={provider}
+            displayCurrency={activeCurrencyCode}
+            exchangeRateToUsd={activeExchangeRate}
             canSendDigest={isOrgAdmin || isBuAdmin}
             canEditPolicy={canEditPolicy}
             onOpenScopePolicy={openPolicyByScope}
@@ -2437,8 +2491,8 @@ export function DashboardPage({
               effectiveBudgetUsd={isScopeUncapped || isRollingWindow ? null : scope.effectiveLimitUsd}
               subtitle={
                 isScopeUncapped
-                  ? `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} (Uncapped) · ${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
-                  : `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} / ${formatDisplayCurrency(scope.effectiveLimitUsd ?? 0, { decimals: 0 })} cap · ${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
+                  ? `${scope.scopeName} · MTD ${fmtMoney(forecast.mtdSpendUsd)} (Uncapped) · ${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
+                  : `${scope.scopeName} · MTD ${fmtMoney(forecast.mtdSpendUsd)} / ${fmtMoney(scope.effectiveLimitUsd ?? 0, 0)} cap · ${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
               }
               isScopeUncapped={isScopeUncapped}
               isRollingWindow={isRollingWindow}
@@ -2447,6 +2501,8 @@ export function DashboardPage({
               showSeatBenchmark={showSeatBenchmark}
               seatBenchmarkUsd={roi?.seatBenchmarkUsdPerUser}
               isOrgAdmin={isOrgAdmin}
+              displayCurrency={activeCurrencyCode}
+              exchangeRateToUsd={activeExchangeRate}
               onNavigateGuardrail={(target) => {
                 if (target === 'approvals') {
                   onNavigate('budgets', { budgetsTab: 'approvals' });
@@ -2471,12 +2527,12 @@ export function DashboardPage({
                       title={formatUsdSubtitle(forecast.mtdSpendUsd) ?? undefined}
                       className="font-mono-tabular text-ink"
                     >
-                      {formatDisplayCurrency(forecast.mtdSpendUsd)}
+                      {fmtMoney(forecast.mtdSpendUsd)}
                     </strong>
                     {isScopeUncapped
                       ? ' (Uncapped)'
                       : scope.effectiveLimitUsd !== null
-                        ? ` / ${formatDisplayCurrency(scope.effectiveLimitUsd, { decimals: 0 })} cap (${formatPercent(scope.utilizationPct ?? 0)})`
+                        ? ` / ${fmtMoney(scope.effectiveLimitUsd, 0)} cap (${formatPercent(scope.utilizationPct ?? 0)})`
                         : ''}
                   </span>
                   <span className="text-muted">·</span>
@@ -2486,7 +2542,7 @@ export function DashboardPage({
                     title={formatUsdSubtitle(summary.totalUsd) ?? undefined}
                   >
                     Day {forecast.daysElapsed}/{forecast.daysInMonth} ({forecast.billingMonth}) ·
-                    Rolling {range.toUpperCase()} ({formatDisplayCurrency(summary.totalUsd)})
+                    Rolling {range.toUpperCase()} ({fmtMoney(summary.totalUsd)})
                   </span>
                 </div>
                 <button
@@ -2528,6 +2584,8 @@ export function DashboardPage({
                   thinkingCostUsd={summary.thinkingCostUsd}
                   cachedInputCostUsd={summary.cachedInputCostUsd}
                   totalUsd={summary.totalUsd}
+                  displayCurrency={activeCurrencyCode}
+                  exchangeRateToUsd={activeExchangeRate}
                 />
               </div>
 
@@ -2574,7 +2632,7 @@ export function DashboardPage({
                           segments={10}
                           tone={tone}
                           label={row.scopeName}
-                          valueText={`${formatPercent(pct, 1)} of ${formatDisplayCurrency(row.effectiveLimitUsd ?? 0, { decimals: 0 })}`}
+                          valueText={`${formatPercent(pct, 1)} of ${fmtMoney(row.effectiveLimitUsd ?? 0, 0)}`}
                         />
                       );
                     })}
@@ -2788,8 +2846,11 @@ export function DashboardPage({
                                   {req.requesterName} · {formatScopeLabel(req.scopeType)}
                                 </p>
                               </div>
-                              <span className="shrink-0 font-mono-tabular text-xs font-semibold text-plot">
-                                +{formatCurrency(req.requestedUsd, 0)} · {req.durationDays}d
+                              <span
+                                title={formatUsdSubtitle(req.requestedUsd, 0) ?? undefined}
+                                className="shrink-0 font-mono-tabular text-xs font-semibold text-plot"
+                              >
+                                +{fmtMoney(req.requestedUsd, 0)} · {req.durationDays}d
                               </span>
                             </div>
                             {req.canDecide ? (
@@ -3084,7 +3145,11 @@ export function DashboardPage({
                                 <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular text-mid">
                                   <div>{row.requestCount.toLocaleString('en-US')}</div>
                                   <div className="text-[11px] text-muted">
-                                    {formatCurrency(row.avgCostPerRequestUsd, 4)}/req
+                                    {fmtMoney(
+                                      row.avgCostPerRequestUsd,
+                                      activeCurrencyCode === 'USD' ? 4 : undefined,
+                                    )}
+                                    /req
                                   </div>
                                 </td>
                               )}
@@ -3094,19 +3159,19 @@ export function DashboardPage({
                                   title={formatUsdSubtitle(row.totalUsd) ?? undefined}
                                   className="font-semibold text-ink"
                                 >
-                                  {formatDisplayCurrency(row.totalUsd, {
-                                    decimals:
-                                      activeCurrencyCode === 'USD'
-                                        ? row.totalUsd < 10
-                                          ? 3
-                                          : 2
-                                        : undefined,
-                                  })}
+                                  {fmtMoney(
+                                    row.totalUsd,
+                                    activeCurrencyCode === 'USD'
+                                      ? row.totalUsd < 10
+                                        ? 3
+                                        : 2
+                                      : undefined,
+                                  )}
                                 </div>
                                 {showAdoptionColumns &&
                                 row.avgSpendPerActiveUserUsd !== undefined ? (
                                   <div className="text-[11px] text-muted">
-                                    {formatDisplayCurrency(row.avgSpendPerActiveUserUsd)} / active
+                                    {fmtMoney(row.avgSpendPerActiveUserUsd)} / active
                                   </div>
                                 ) : (
                                   <div className="text-[11px] text-muted">
@@ -3137,10 +3202,7 @@ export function DashboardPage({
                                         }
                                         className="text-muted"
                                       >
-                                        Cap{' '}
-                                        {formatDisplayCurrency(row.effectiveLimitUsd, {
-                                          decimals: 0,
-                                        })}
+                                        Cap {fmtMoney(row.effectiveLimitUsd, 0)}
                                       </span>
                                       <span className="font-medium text-ink">
                                         {formatPercent(row.utilizationPct)}
@@ -3154,8 +3216,19 @@ export function DashboardPage({
                               </td>
 
                               <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
-                                <div className="text-positive">
-                                  +{formatCurrency(rowOptSaved, rowOptSaved < 1 ? 3 : 2)}
+                                <div
+                                  title={formatUsdSubtitle(rowOptSaved) ?? undefined}
+                                  className="text-positive"
+                                >
+                                  +
+                                  {fmtMoney(
+                                    rowOptSaved,
+                                    activeCurrencyCode === 'USD'
+                                      ? rowOptSaved < 1
+                                        ? 3
+                                        : 2
+                                      : undefined,
+                                  )}
                                 </div>
                                 <div className="text-[11px] text-muted">
                                   {row.cacheHitRatePct.toFixed(0)}% cache
@@ -3167,6 +3240,9 @@ export function DashboardPage({
                                   {row.paygVsSeatsSavingsUsd !== null &&
                                   row.paygVsSeatsSavingsUsd !== undefined ? (
                                     <span
+                                      title={
+                                        formatUsdSubtitle(row.paygVsSeatsSavingsUsd, 0) ?? undefined
+                                      }
                                       className={cn(
                                         'font-semibold',
                                         row.paygVsSeatsSavingsUsd >= 0
@@ -3175,7 +3251,7 @@ export function DashboardPage({
                                       )}
                                     >
                                       {row.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
-                                      {formatCurrency(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
+                                      {fmtMoney(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
                                     </span>
                                   ) : (
                                     <span className="text-muted">—</span>
@@ -3276,8 +3352,11 @@ export function DashboardPage({
                           <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-positive">
                             {row.cacheHitRatePct.toFixed(0)}%
                           </td>
-                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular font-semibold text-ink">
-                            {formatCurrency(row.costUsd, 3)}
+                          <td
+                            title={formatUsdSubtitle(row.costUsd, 3) ?? undefined}
+                            className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular font-semibold text-ink"
+                          >
+                            {fmtMoney(row.costUsd, activeCurrencyCode === 'USD' ? 3 : undefined)}
                           </td>
                           <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-[11.5px]">
                             {row.deltaPct === null ? (
@@ -3468,15 +3547,11 @@ export function DashboardPage({
                               title={formatUsdSubtitle(row.spendUsd) ?? undefined}
                               className="font-semibold text-ink"
                             >
-                              {formatDisplayCurrency(row.spendUsd)}
+                              {fmtMoney(row.spendUsd)}
                             </div>
                             {isRollingWindow ? (
                               <div className="text-[11px] text-muted">
-                                MTD {formatDisplayCurrency(row.mtdSpendUsd)}
-                              </div>
-                            ) : formatUsdSubtitle(row.spendUsd) ? (
-                              <div className="text-[11px] text-muted">
-                                {formatUsdSubtitle(row.spendUsd)}
+                                MTD {fmtMoney(row.mtdSpendUsd)}
                               </div>
                             ) : null}
                           </td>
@@ -3499,8 +3574,7 @@ export function DashboardPage({
                                     title={formatUsdSubtitle(row.effectiveLimitUsd, 0) ?? undefined}
                                     className="text-muted"
                                   >
-                                    Cap{' '}
-                                    {formatDisplayCurrency(row.effectiveLimitUsd, { decimals: 0 })}
+                                    Cap {fmtMoney(row.effectiveLimitUsd, 0)}
                                   </span>
                                   <span className="font-medium text-ink">
                                     {formatPercent(row.utilizationPct)}
@@ -3625,13 +3699,21 @@ export function DashboardPage({
                               <td className="whitespace-nowrap px-4 py-2.5 font-mono-tabular text-ink">
                                 {formatShortDate(r.usageDate)}
                               </td>
-                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-mid">
-                                {formatCurrency(r.gatewayEstimatedUsd, 2)}
+                              <td
+                                title={formatUsdSubtitle(r.gatewayEstimatedUsd, 2) ?? undefined}
+                                className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-mid"
+                              >
+                                {fmtMoney(r.gatewayEstimatedUsd)}
                               </td>
-                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-ink">
-                                {r.gcpBilledNetUsd === null
-                                  ? '—'
-                                  : formatCurrency(r.gcpBilledNetUsd, 2)}
+                              <td
+                                title={
+                                  r.gcpBilledNetUsd !== null
+                                    ? (formatUsdSubtitle(r.gcpBilledNetUsd, 2) ?? undefined)
+                                    : undefined
+                                }
+                                className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-ink"
+                              >
+                                {r.gcpBilledNetUsd === null ? '—' : fmtMoney(r.gcpBilledNetUsd)}
                               </td>
                               <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-mid">
                                 {r.variancePct === null

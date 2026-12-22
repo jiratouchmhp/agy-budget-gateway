@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type {
   ChargebackReportResponse,
+  DisplayCurrency,
   FinOpsDigestPayload,
   ScopeType,
   UsageTimeRange,
@@ -20,7 +21,6 @@ import {
 } from '../../api/client';
 import { cn } from '../../utils/cn';
 import {
-  formatCurrency,
   formatDisplayCurrency,
   formatPercent,
   formatUsdSubtitle,
@@ -40,6 +40,8 @@ interface ChargebackFocusTabProps {
   month: string | null;
   source: 'all' | 'custom_logs' | 'litellm' | 'antigravity_direct';
   provider: string;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
   canSendDigest: boolean;
   canEditPolicy: boolean;
   onOpenScopePolicy: (scopeType: ScopeType, scopeId: string) => void;
@@ -53,6 +55,8 @@ export function ChargebackFocusTab({
   month,
   source,
   provider,
+  displayCurrency,
+  exchangeRateToUsd,
   canSendDigest,
   canEditPolicy,
   onOpenScopePolicy,
@@ -62,6 +66,14 @@ export function ChargebackFocusTab({
   const [exportingFocus, setExportingFocus] = useState(false);
   const [digestTarget, setDigestTarget] = useState<'all' | 'slack' | 'teams'>('all');
   const [sendingDigest, setSendingDigest] = useState(false);
+
+  const fmtMoney = (usd: number, decimals?: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+      decimals,
+    });
+  const isUsd = !displayCurrency || displayCurrency === 'USD';
 
   const { summary, costCenterRows, focusPreview } = report;
   const effectiveCalendarRange: UsageTimeRange =
@@ -161,11 +173,11 @@ export function ChargebackFocusTab({
             title={formatUsdSubtitle(summary.totalEffectiveBudgetUsd, 0) ?? undefined}
             className="mt-2.5 text-[24px] leading-tight font-semibold tracking-tight text-ink tabular-nums-strict"
           >
-            {formatDisplayCurrency(summary.totalEffectiveBudgetUsd, { decimals: 0 })}
+            {fmtMoney(summary.totalEffectiveBudgetUsd, 0)}
           </p>
           <p className="mt-2 text-xs text-muted tabular-nums-strict">
-            Base {formatDisplayCurrency(summary.totalAllocatedBudgetUsd, { decimals: 0 })} +{' '}
-            {formatDisplayCurrency(summary.totalTopUpsGrantedUsd, { decimals: 0 })} top-ups
+            Base {fmtMoney(summary.totalAllocatedBudgetUsd, 0)} +{' '}
+            {fmtMoney(summary.totalTopUpsGrantedUsd, 0)} top-ups
           </p>
         </article>
 
@@ -182,11 +194,11 @@ export function ChargebackFocusTab({
             title={formatUsdSubtitle(summary.totalActualSpendUsd, 2) ?? undefined}
             className="mt-2.5 text-[24px] leading-tight font-semibold tracking-tight text-ink tabular-nums-strict"
           >
-            {formatDisplayCurrency(summary.totalActualSpendUsd)}
+            {fmtMoney(summary.totalActualSpendUsd)}
           </p>
           <p className="mt-2 text-xs text-muted tabular-nums-strict">
             {summary.unallocatedDirectVertexUsd > 0
-              ? `Includes ${formatDisplayCurrency(summary.unallocatedDirectVertexUsd)} unallocated direct Vertex`
+              ? `Includes ${fmtMoney(summary.unallocatedDirectVertexUsd)} unallocated direct Vertex`
               : '100% attributed to enterprise cost centers'}
           </p>
         </article>
@@ -208,7 +220,7 @@ export function ChargebackFocusTab({
             )}
           >
             {summary.netVarianceUsd <= 0 ? '-' : '+'}
-            {formatDisplayCurrency(Math.abs(summary.netVarianceUsd), { decimals: 0 })}
+            {fmtMoney(Math.abs(summary.netVarianceUsd), 0)}
           </p>
           <p className="mt-2 text-xs text-muted">
             {summary.netVarianceUsd <= 0 ? 'Under allocated budget' : 'Over base allocation'}
@@ -228,7 +240,7 @@ export function ChargebackFocusTab({
             title={formatUsdSubtitle(summary.strandedBudgetUsd, 0) ?? undefined}
             className="mt-2.5 text-[24px] leading-tight font-semibold tracking-tight text-ink tabular-nums-strict"
           >
-            {formatDisplayCurrency(summary.strandedBudgetUsd, { decimals: 0 })}
+            {fmtMoney(summary.strandedBudgetUsd, 0)}
           </p>
           <p className="mt-2 text-xs text-muted tabular-nums-strict">
             {summary.underUtilizedCount} under-utilized (&lt;25%) · {summary.constrainedCount}{' '}
@@ -314,11 +326,11 @@ export function ChargebackFocusTab({
                       ) : (
                         <>
                           <div title={formatUsdSubtitle(row.effectiveBudgetUsd, 0) ?? undefined}>
-                            {formatDisplayCurrency(row.effectiveBudgetUsd, { decimals: 0 })}
+                            {fmtMoney(row.effectiveBudgetUsd, 0)}
                           </div>
                           {row.topUpsGrantedUsd > 0 ? (
                             <div className="text-[11px] text-muted">
-                              +{formatDisplayCurrency(row.topUpsGrantedUsd, { decimals: 0 })} top-up
+                              +{fmtMoney(row.topUpsGrantedUsd, 0)} top-up
                             </div>
                           ) : null}
                         </>
@@ -326,7 +338,7 @@ export function ChargebackFocusTab({
                     </td>
                     <td className="px-3.5 py-3 text-right font-mono-tabular font-semibold text-ink">
                       <div title={formatUsdSubtitle(row.actualSpendUsd, 2) ?? undefined}>
-                        {formatDisplayCurrency(row.actualSpendUsd)}
+                        {fmtMoney(row.actualSpendUsd)}
                       </div>
                       {row.utilizationPct !== null ? (
                         <div className="mt-1 ml-auto flex max-w-[96px] flex-col items-end gap-1">
@@ -360,20 +372,21 @@ export function ChargebackFocusTab({
                           )}
                         >
                           {row.varianceUsd <= 0 ? '-' : '+'}
-                          {formatDisplayCurrency(Math.abs(row.varianceUsd), { decimals: 0 })}
+                          {fmtMoney(Math.abs(row.varianceUsd), 0)}
                         </span>
                       )}
                     </td>
                     <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
                       {row.paygVsSeatsSavingsUsd !== null ? (
                         <span
+                          title={formatUsdSubtitle(row.paygVsSeatsSavingsUsd, 0) ?? undefined}
                           className={cn(
                             'font-semibold',
                             row.paygVsSeatsSavingsUsd >= 0 ? 'text-positive' : 'text-status-alert',
                           )}
                         >
                           {row.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
-                          {formatCurrency(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
+                          {fmtMoney(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
                         </span>
                       ) : (
                         <span className="text-muted">—</span>
@@ -510,11 +523,17 @@ export function ChargebackFocusTab({
                       <td className="truncate whitespace-nowrap px-2.5 py-2.5 text-right tabular-nums text-mid">
                         {r.PricingQuantity.toFixed(4)}
                       </td>
-                      <td className="truncate whitespace-nowrap px-2.5 py-2.5 text-right tabular-nums text-muted">
-                        {formatCurrency(r.ListCost, 4)}
+                      <td
+                        title={formatUsdSubtitle(r.ListCost, 4) ?? undefined}
+                        className="truncate whitespace-nowrap px-2.5 py-2.5 text-right tabular-nums text-muted"
+                      >
+                        {fmtMoney(r.ListCost, isUsd ? 4 : undefined)}
                       </td>
-                      <td className="truncate whitespace-nowrap px-2.5 py-2.5 text-right font-semibold tabular-nums text-ink">
-                        {formatCurrency(r.EffectiveCost, 4)}
+                      <td
+                        title={formatUsdSubtitle(r.EffectiveCost, 4) ?? undefined}
+                        className="truncate whitespace-nowrap px-2.5 py-2.5 text-right font-semibold tabular-nums text-ink"
+                      >
+                        {fmtMoney(r.EffectiveCost, isUsd ? 4 : undefined)}
                       </td>
                     </tr>
                   ))}
@@ -550,12 +569,12 @@ export function ChargebackFocusTab({
                     <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-plot" aria-hidden="true" />
                     <span>
                       MTD Spend:{' '}
-                      <strong className="text-ink">{formatCurrency(digest.mtdSpendUsd, 2)}</strong>
+                      <strong className="text-ink">{fmtMoney(digest.mtdSpendUsd)}</strong>
                       {digest.effectiveBudgetUsd
-                        ? ` / ${formatCurrency(digest.effectiveBudgetUsd, 0)} (${digest.utilizationPct?.toFixed(0)}%)`
+                        ? ` / ${fmtMoney(digest.effectiveBudgetUsd, 0)} (${digest.utilizationPct?.toFixed(0)}%)`
                         : ''}{' '}
                       · EOM{' '}
-                      <strong className="text-ink">{formatCurrency(digest.projectedEomUsd, 0)}</strong>
+                      <strong className="text-ink">{fmtMoney(digest.projectedEomUsd, 0)}</strong>
                     </span>
                   </li>
                   <li className="flex items-start gap-2">
@@ -563,11 +582,11 @@ export function ChargebackFocusTab({
                     <span>
                       Savings: Cache{' '}
                       <strong className="text-positive">
-                        {formatCurrency(digest.cacheSavingsUsd, 2)}
+                        {fmtMoney(digest.cacheSavingsUsd)}
                       </strong>{' '}
                       + Downgrade{' '}
                       <strong className="text-positive">
-                        {formatCurrency(digest.downgradeSavingsUsd, 2)}
+                        {fmtMoney(digest.downgradeSavingsUsd)}
                       </strong>
                     </span>
                   </li>
@@ -589,7 +608,7 @@ export function ChargebackFocusTab({
                       <span>
                         Top drivers:{' '}
                         {digest.topMovers
-                          .map((m) => `${m.label} (${formatCurrency(m.spendUsd, 2)})`)
+                          .map((m) => `${m.label} (${fmtMoney(m.spendUsd)})`)
                           .join(', ')}
                       </span>
                     </li>

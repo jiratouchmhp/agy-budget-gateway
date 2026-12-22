@@ -30,6 +30,7 @@ import {
   formatAuthMethodLabel,
   formatDateTime,
   formatLatency,
+  formatProviderLabel,
   pluralize,
 } from '../utils/format';
 
@@ -49,6 +50,7 @@ interface SystemHealthPageProps {
   onJumpToAuditErrors?: () => void;
   onJumpToActiveKeys?: () => void;
   onJumpToSettings?: () => void;
+  onJumpToProviderCredentials?: () => void;
 }
 
 function componentTone(
@@ -118,6 +120,7 @@ export function SystemHealthPage({
   onJumpToAuditErrors,
   onJumpToActiveKeys,
   onJumpToSettings,
+  onJumpToProviderCredentials,
 }: SystemHealthPageProps) {
   const [summary, setSummary] = useState<ExtendedOpsHealthSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -193,6 +196,26 @@ export function SystemHealthPage({
       : summary.overallStatus === 'degraded'
         ? 'medium'
         : 'high';
+
+  const expiringCredentials = summary.expiringCredentials ?? [];
+  const expiredCredentialsCount = expiringCredentials.filter((c) => c.expired).length;
+
+  function handleJumpToProviderVault(e: React.MouseEvent<HTMLAnchorElement>) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    if (onJumpToProviderCredentials) {
+      onJumpToProviderCredentials();
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mode');
+    url.searchParams.set('tab', 'gateway');
+    url.searchParams.set('sub', 'models');
+    url.searchParams.set('view', 'vault');
+    url.hash = '';
+    window.history.pushState({}, '', url.toString());
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }
 
   return (
     <div className="space-y-5" data-testid="system-health-page">
@@ -378,6 +401,106 @@ export function SystemHealthPage({
           ) : null}
         </article>
       </section>
+
+      {/* Expiring / Expired External Provider Credentials Notice */}
+      {expiringCredentials.length > 0 ? (
+        <section
+          aria-label="Expiring external provider credentials"
+          data-testid="health-expiring-credentials"
+          className="preline-card overflow-hidden bg-card"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+            <div className="flex items-start gap-3">
+              <span
+                className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                  expiredCredentialsCount > 0
+                    ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
+                    : 'border-status-alert-border bg-status-alert-bg text-status-alert'
+                }`}
+              >
+                <KeyRound className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-[14px] font-semibold text-ink">
+                    External Provider Credentials Expiring
+                  </h3>
+                  <StatusTag
+                    label={
+                      expiredCredentialsCount > 0
+                        ? `${expiredCredentialsCount} EXPIRED · ${expiringCredentials.length} TOTAL`
+                        : `${expiringCredentials.length} EXPIRING ≤ 30D`
+                    }
+                    tone={expiredCredentialsCount > 0 ? 'blocked' : 'alert'}
+                    mono
+                  />
+                </div>
+                <p className="mt-0.5 text-xs text-mid">
+                  Rotate external model API keys or Secret Manager bindings before expiry to avoid
+                  upstream 401 interruptions.
+                </p>
+              </div>
+            </div>
+
+            <a
+              href="?tab=gateway&sub=models&view=vault"
+              id="health-open-provider-vault-btn"
+              data-testid="health-open-provider-vault-btn"
+              onClick={handleJumpToProviderVault}
+              className="ledger-btn-secondary h-8 shrink-0 text-xs"
+            >
+              Models &amp; Vault (Provider Credentials)
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </a>
+          </div>
+
+          <div className="divide-y divide-line">
+            {expiringCredentials.map((cred) => {
+              const daysLabel = cred.expired
+                ? cred.daysRemaining < 0
+                  ? `EXPIRED ${Math.abs(cred.daysRemaining)}D AGO`
+                  : 'EXPIRED'
+                : cred.daysRemaining === 0
+                  ? 'EXPIRES TODAY'
+                  : `EXPIRES IN ${cred.daysRemaining}D`;
+
+              return (
+                <div
+                  key={cred.credentialId}
+                  data-testid={`health-expiring-cred-${cred.credentialId}`}
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs transition-colors hover:bg-surface-hover"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-ink">{cred.displayName}</span>
+                      <StatusTag
+                        label={daysLabel}
+                        tone={cred.expired ? 'blocked' : 'alert'}
+                        mono
+                      />
+                      <span className="text-[11.5px] text-mid">
+                        {formatProviderLabel(cred.provider)}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 font-mono-tabular text-[11px] text-muted">
+                      ID: {cred.credentialId} · Expires {formatDateTime(cred.expiresAt)}
+                    </p>
+                  </div>
+
+                  <a
+                    href="?tab=gateway&sub=models&view=vault"
+                    onClick={handleJumpToProviderVault}
+                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-plot hover:underline"
+                  >
+                    Rotate in Vault
+                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       {/* Dependency Probe Cards with SignalStrengthBars */}
       <section className="preline-card overflow-hidden bg-card">

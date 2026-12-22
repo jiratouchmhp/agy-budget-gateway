@@ -306,7 +306,7 @@ variable "oidc_enforce" {
 }
 
 variable "oidc_service_account_roles" {
-  description = "Optional comma-separated per-service-account role mapping passed as OIDC_SERVICE_ACCOUNT_ROLES (e.g., 'agy-idp-sync-sa-prod@proj.iam.gserviceaccount.com=directory_sync'). Supported roles: 'directory_sync' or 'org_admin'."
+  description = "Optional comma-separated per-service-account role mapping passed as OIDC_SERVICE_ACCOUNT_ROLES (e.g., 'agy-idp-sync-sa-prod@proj.iam.gserviceaccount.com=directory_sync' or 'agy-digest-sa-prod@proj.iam.gserviceaccount.com=finops_digest'). Supported roles: 'directory_sync' (POST /api/v1/identity/sync), 'finops_digest' (POST /api/v1/analytics/digest/send), or 'org_admin'. When enable_weekly_finops_digest = true in internal_vpc HTTP mode, assign 'finops_digest' (or 'org_admin') rather than 'directory_sync' alone so hardened OIDC_SERVICE_ACCOUNT_ROLES never returns HTTP 403; in multi_device/IAP mode, Cloud Scheduler triggers the dedicated weekly_finops_digest Cloud Run v2 Job via oauth_token."
   type        = string
   default     = ""
 }
@@ -402,7 +402,7 @@ variable "gateway_otel_traces_sampler" {
 }
 
 variable "enable_weekly_finops_digest" {
-  description = "When true, provisions a Cloud Scheduler job that posts the weekly Executive FinOps Digest via POST /api/v1/analytics/digest/send to configured Slack/Teams webhooks."
+  description = "When true, provisions a Cloud Scheduler job delivering the weekly Executive FinOps Digest to configured Slack/Teams webhooks. In multi_device or Cloud Run IAP mode, triggers a dedicated Cloud Run v2 Job (agy-weekly-finops-digest-job-<env>) via oauth_token; in internal_vpc non-IAP mode, posts POST /api/v1/analytics/digest/send via OIDC (requires 'finops_digest' or 'org_admin' SA role when oidc_service_account_roles is hardened)."
   type        = bool
   default     = false
 }

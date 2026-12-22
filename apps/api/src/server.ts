@@ -272,6 +272,7 @@ const PUBLIC_API_PATHS = new Set([
   '/api/v1/broker/token/refresh',
   '/api/v1/broker/revoke',
   '/api/v1/broker/me/usage',
+  '/api/v1/broker/me/topups',
   '/api/v1/portal/whoami',
 ]);
 
@@ -296,6 +297,7 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/api/v1/broker/token/refresh',
   '/api/v1/broker/revoke',
   '/api/v1/broker/me/usage',
+  '/api/v1/broker/me/topups',
   '/api/v1/portal/whoami',
 ]);
 
@@ -310,6 +312,7 @@ const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
   '/api/v1/broker/token',
   '/api/v1/broker/token/refresh',
   '/api/v1/broker/revoke',
+  '/api/v1/broker/me/topups',
 ]);
 
 function hasBrowserSessionOrIapAuth(req: FastifyRequest): boolean {
@@ -339,6 +342,9 @@ function getServiceAccountRole(
   if ((authUser.role as string) === 'directory_sync') {
     return 'directory_sync';
   }
+  if ((authUser.role as string) === 'finops_digest') {
+    return 'finops_digest';
+  }
   const configured = config.oidcServiceAccountRoles[authUser.email.trim().toLowerCase()];
   return configured ?? 'org_admin';
 }
@@ -360,6 +366,19 @@ function checkRouteRbac(
     if (!allowedForDirectorySync) {
       return reply.code(403).send({
         error: `Service account role 'directory_sync' is strictly limited to POST /api/v1/identity/sync and GET /api/v1/health`,
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    return null;
+  }
+  if (saRole === 'finops_digest') {
+    const allowedForFinopsDigest =
+      (m === 'POST' && pathname === '/api/v1/analytics/digest/send') ||
+      (m === 'GET' &&
+        (pathname === '/api/v1/health' || pathname === '/health' || pathname === '/healthz'));
+    if (!allowedForFinopsDigest) {
+      return reply.code(403).send({
+        error: `Service account role 'finops_digest' is strictly limited to POST /api/v1/analytics/digest/send and GET /api/v1/health`,
         code: 'FORBIDDEN_ROLE',
       });
     }
@@ -1009,16 +1028,30 @@ export async function buildApp(
           'Too many device enrollment start requests from this IP address. Please retry later.',
         );
       }
+    } else if (pathname === '/api/v1/broker/me/topups') {
+      const rawRelay = req.headers['x-agy-broker-relay'];
+      const relayVal = (Array.isArray(rawRelay) ? rawRelay[0] : rawRelay)?.trim().toLowerCase();
+      const isRelay = relayVal === 'true' || relayVal === '1';
+      const limit = isRelay ? 300 : 30;
+      const res = await rateLimiter.consume(`broker-me-topups-ip:${clientIp}`, limit, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many broker top-up requests from this IP address. Please retry later.',
+        );
+      }
     }
   });
 
   // Identity Extraction Hook:
   // 1) Google Cloud IAP headers when TRUST_IAP_HEADERS=true
   // 2) Signed HTTP-only `agy_session` cookie (attached in ALL modes including OIDC_ENFORCE=true)
-  // Inactive (suspended/offboarded) session cookies are tracked separately so protected routes
-  // immediately return 403 USER_INACTIVE while public endpoints (e.g. /portal/whoami) never treat
-  // an offboarded account as authenticated.
+  // Inactive (suspended/offboarded) and revoked (sessionVersion mismatch) session cookies are
+  // tracked separately so protected routes immediately reject with 403 USER_INACTIVE or
+  // 401 SESSION_REVOKED while public endpoints (e.g. /portal/whoami) never treat them as active.
   const inactiveSessionUsers = new WeakMap<FastifyRequest, User>();
+  const revokedSessionRequests = new WeakMap<FastifyRequest, boolean>();
   app.addHook('onRequest', async (req) => {
     if (config.trustIapHeaders) {
       const iapIdentity = extractIapIdentity(req);
@@ -1034,7 +1067,10 @@ export async function buildApp(
       if (claims) {
         const user = await services.repo.getUser(claims.userId);
         if (user) {
-          if (user.status === 'active') {
+          const currentSessionVersion = user.sessionVersion ?? 1;
+          if (claims.sv !== currentSessionVersion) {
+            revokedSessionRequests.set(req, true);
+          } else if (user.status === 'active') {
             setAuthenticatedUser(req, user, 'session');
           } else {
             inactiveSessionUsers.set(req, user);
@@ -1210,6 +1246,11 @@ export async function buildApp(
               });
             }
             authUser = sessionUser;
+          } else if (revokedSessionRequests.has(req)) {
+            return reply.code(401).send({
+              error: 'Session has been revoked. Please sign in again.',
+              code: 'SESSION_REVOKED',
+            });
           } else if (inactiveSessionUsers.has(req)) {
             const inactiveUser = inactiveSessionUsers.get(req)!;
             return reply.code(403).send({
@@ -1268,6 +1309,12 @@ export async function buildApp(
         }
 
         if (!authUser) {
+          if (revokedSessionRequests.has(req)) {
+            return reply.code(401).send({
+              error: 'Session has been revoked. Please sign in again.',
+              code: 'SESSION_REVOKED',
+            });
+          }
           const inactiveUser = inactiveSessionUsers.get(req);
           if (inactiveUser) {
             return reply.code(403).send({
@@ -1343,6 +1390,12 @@ export async function buildApp(
         return reply.code(403).send({
           error: `Access denied: enterprise account is '${inactiveUser.status}'`,
           code: 'USER_INACTIVE',
+        });
+      }
+      if (revokedSessionRequests.has(req) && !getAuthenticatedUser(req)) {
+        return reply.code(401).send({
+          error: 'Session has been revoked. Please sign in again.',
+          code: 'SESSION_REVOKED',
         });
       }
     });

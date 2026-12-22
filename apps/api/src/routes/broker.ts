@@ -6,6 +6,7 @@ import {
   BrokerDeviceStartInputSchema,
   BrokerRevokeInputSchema,
   BrokerTokenRefreshInputSchema,
+  BrokerTopUpRequestSchema,
   DevicesQuerySchema,
   resolveModelAlias,
   type ModelCatalogEntry,
@@ -34,8 +35,10 @@ import {
   recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
   resolvePublicEndpoints,
+  setAuthenticatedUser,
   type AppServices,
 } from './context.js';
+import { dispatchTopUpWebhookNotification } from './topups.js';
 
 const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SELF_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -1057,10 +1060,17 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
     const newRefreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
 
+    const rawHeaderVersion = req.headers['x-agy-client-version'];
+    const headerClientVersion =
+      (Array.isArray(rawHeaderVersion) ? rawHeaderVersion[0] : rawHeaderVersion)?.trim() ?? '';
+    const nextClientVersion =
+      (input.clientVersion?.trim() || headerClientVersion).slice(0, 64) || undefined;
+
     let rotated = await services.repo.rotateDeviceRefreshToken(device.deviceId, {
       expectedRefreshTokenHash: expectedHashForRotation,
       newRefreshTokenHash,
       newRefreshExpiresAt,
+      ...(nextClientVersion ? { clientVersion: nextClientVersion } : {}),
     });
     if (!rotated) {
       // Handle concurrent same-device refresh race cleanly within 60s grace window
@@ -1076,6 +1086,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
             expectedRefreshTokenHash: latest.refreshTokenHash,
             newRefreshTokenHash,
             newRefreshExpiresAt,
+            ...(nextClientVersion ? { clientVersion: nextClientVersion } : {}),
           });
         } else {
           return revokeFamilyAndReplyReuse(latest, 'refresh_token_reuse_detected', reply);
@@ -1136,6 +1147,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     const dpopHeader = extractDpopHeader(req);
+    let actorUser: User | null = null;
     if (dpopHeader) {
       try {
         await services.brokerCrypto.verifyDpopProof({
@@ -1165,6 +1177,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           });
         }
       }
+      actorUser = await services.repo.getUser(device.userId);
     } else {
       const authUser = await resolveRequestAuthenticatedUser(req, services);
       if (!authUser) {
@@ -1180,11 +1193,35 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           code: authz.code,
         });
       }
+      actorUser = authUser;
     }
 
     const reason = input.reason?.trim() || (dpopHeader ? 'client_revoked' : 'user_revoked');
-    await services.repo.revokeEnrolledDevice(device.deviceId, reason);
+    const revokedAt = new Date().toISOString();
+    await services.repo.revokeEnrolledDevice(device.deviceId, reason, revokedAt);
     await services.budgetEngine.revokeDeviceInRedis(device.deviceId);
+
+    if (!getAuthenticatedUser(req) && actorUser) {
+      setAuthenticatedUser(req, actorUser, 'oidc');
+    }
+    await recordAdminAudit(services, req, {
+      action: 'device.revoked',
+      targetType: 'enrolled_device',
+      targetId: device.deviceId,
+      summary: `Revoked enrolled device '${device.deviceName}' (${device.os}/${device.arch}) for '${device.userEmail}' via ${dpopHeader ? 'DPoP client' : 'authenticated session'} (${reason})`,
+      before: {
+        status: device.status,
+        userId: device.userId,
+        userEmail: device.userEmail,
+        deviceName: device.deviceName,
+      },
+      after: {
+        status: 'revoked',
+        revokedAt,
+        revokeReason: reason,
+        authMethod: dpopHeader ? 'dpop' : 'session',
+      },
+    });
 
     return {
       revoked: true,
@@ -1192,49 +1229,63 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     };
   });
 
-  // 8b. Strict Self-Only Personal Usage Summary (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)
-  // Always scoped strictly to verifiedToken.sub; ignores any userId/email query params or IAP SA identity.
-  app.get('/api/v1/broker/me/usage', async (req, reply) => {
+  // Shared ES256 `agy_bt_` + RFC 9449 DPoP (`ath`/`jkt`/`jti`) authenticator for `/broker/me/*`
+  const authenticateBrokerDpopMeRequest = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    opts: {
+      expectedMethod: 'GET' | 'POST';
+      expectedUrl: string;
+      rateLimitPrefix: string;
+      rateLimitMax: number;
+      rateLimitMessage: string;
+    },
+  ): Promise<{ user: User; team: Team; device: EnrolledDeviceRecord; opsSettings: OpsSettings } | null> => {
     const opsSettings = await services.repo.getOpsSettings();
     if (opsSettings.zeroExposureBrokerEnabled === false) {
-      return reply.code(403).send({
+      reply.code(403).send({
         error: 'Zero-key-exposure token broker is disabled by organization policy',
         code: 'BROKER_DISABLED',
       });
+      return null;
     }
 
     const brokerToken = extractBrokerAccessToken(req);
     if (!brokerToken) {
-      return reply.code(401).send({
+      reply.code(401).send({
         error: 'Broker access token (agy_bt_...) is required',
         code: 'MISSING_BROKER_TOKEN',
       });
+      return null;
     }
 
     const dpopHeader = extractDpopHeader(req);
     if (!dpopHeader) {
-      return reply.code(401).send({
+      reply.code(401).send({
         error: 'DPoP proof header is required',
         code: 'MISSING_DPOP_HEADER',
       });
+      return null;
     }
 
     let verifiedToken: BrokerAccessTokenClaims;
     try {
       verifiedToken = await services.brokerCrypto.verifyBrokerAccessToken(brokerToken);
     } catch (err) {
-      return replyBrokerCryptoError(reply, err);
+      replyBrokerCryptoError(reply, err);
+      return null;
     }
 
     const rateLimiter = getAppRateLimiter(app);
     if (rateLimiter) {
-      const rl = await rateLimiter.consume(`broker-me-usage-dev:${verifiedToken.did}`, 60, 60);
+      const rl = await rateLimiter.consume(
+        `${opts.rateLimitPrefix}:${verifiedToken.did}`,
+        opts.rateLimitMax,
+        60,
+      );
       if (!rl.allowed) {
-        return sendRateLimitedReply(
-          reply,
-          rl,
-          'Too many personal usage polling requests from this device. Please slow down.',
-        );
+        sendRateLimitedReply(reply, rl, opts.rateLimitMessage);
+        return null;
       }
     }
 
@@ -1242,21 +1293,23 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     try {
       verifiedDpop = await services.brokerCrypto.verifyDpopProof({
         dpopHeader,
-        expectedMethod: 'GET',
-        expectedUrl: '/api/v1/broker/me/usage',
+        expectedMethod: opts.expectedMethod,
+        expectedUrl: opts.expectedUrl,
         expectedJwkThumbprint: verifiedToken.cnf.jkt,
         expectedAccessToken: brokerToken,
         replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
       });
     } catch (err) {
-      return replyBrokerCryptoError(reply, err);
+      replyBrokerCryptoError(reply, err);
+      return null;
     }
 
     if (!services.brokerCrypto.timingSafeEqual(verifiedDpop.jwkThumbprint, verifiedToken.cnf.jkt)) {
-      return reply.code(401).send({
+      reply.code(401).send({
         error: 'DPoP proof JWK thumbprint does not match bound access token cnf.jkt',
         code: 'DPOP_THUMBPRINT_MISMATCH',
       });
+      return null;
     }
 
     const device = await services.repo.getEnrolledDevice(verifiedToken.did);
@@ -1267,22 +1320,191 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       Date.parse(device.refreshExpiresAt) <= Date.now() ||
       !services.brokerCrypto.timingSafeEqual(device.jwkThumbprint, verifiedToken.cnf.jkt)
     ) {
-      return reply.code(401).send({
+      reply.code(401).send({
         error: 'Device enrollment has been revoked or expired. Re-authenticate with agy-connect login.',
         code: 'DEVICE_REVOKED',
       });
+      return null;
     }
 
     const user = await services.repo.getUser(verifiedToken.sub);
     const validated = await validateActiveUserAndCohort(user, services, reply);
-    if (!validated) return;
+    if (!validated) return null;
 
-    const usage = await buildBrokerPersonalUsage(services, validated.user, device.deviceId, {
+    return {
+      user: validated.user,
+      team: validated.team,
+      device,
+      opsSettings,
+    };
+  };
+
+  // 8b. Strict Self-Only Personal Usage Summary (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)
+  // Always scoped strictly to verifiedToken.sub; ignores any userId/email query params or IAP SA identity.
+  app.get('/api/v1/broker/me/usage', async (req, reply) => {
+    const authCtx = await authenticateBrokerDpopMeRequest(req, reply, {
+      expectedMethod: 'GET',
+      expectedUrl: '/api/v1/broker/me/usage',
+      rateLimitPrefix: 'broker-me-usage-dev',
+      rateLimitMax: 60,
+      rateLimitMessage:
+        'Too many personal usage polling requests from this device. Please slow down.',
+    });
+    if (!authCtx) return;
+
+    const usage = await buildBrokerPersonalUsage(services, authCtx.user, authCtx.device.deviceId, {
       isRelay: isRelayRequest(req),
     });
 
     reply.header('Cache-Control', 'no-store');
     return usage;
+  });
+
+  // 8c. Native Broker Top-Up Request (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)
+  app.post('/api/v1/broker/me/topups', async (req, reply) => {
+    const authCtx = await authenticateBrokerDpopMeRequest(req, reply, {
+      expectedMethod: 'POST',
+      expectedUrl: '/api/v1/broker/me/topups',
+      rateLimitPrefix: 'broker-me-topups-dev',
+      rateLimitMax: 15,
+      rateLimitMessage:
+        'Too many top-up requests from this device. Please wait before submitting another.',
+    });
+    if (!authCtx) return;
+
+    const { user, device } = authCtx;
+    if (user.role === 'finops_viewer') {
+      return reply.code(403).send({
+        error: 'FinOps viewers have read-only access and cannot submit budget top-up requests',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const input = parseOrReply(BrokerTopUpRequestSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const scopeType = input.scopeType;
+    const scopeId =
+      input.scopeId?.trim() ||
+      (scopeType === 'user' ? user.userId : scopeType === 'team' ? user.teamId : user.buId);
+
+    if (user.role === 'developer') {
+      if (scopeType === 'user' && scopeId !== user.userId) {
+        return reply.code(403).send({
+          error: 'Developers can only request personal top-ups for their own account',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
+      if (scopeType === 'team' && scopeId !== user.teamId) {
+        return reply.code(403).send({
+          error: 'Developers can only request team top-ups for their own team',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
+      if (scopeType === 'bu' && scopeId !== user.buId) {
+        return reply.code(403).send({
+          error: 'Developers can only request BU top-ups for their own business unit',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
+    } else if (user.role === 'team_manager') {
+      if (scopeType === 'bu') {
+        return reply.code(403).send({
+          error: 'Team managers can only request top-ups for their own team or team members',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (scopeType === 'team' && scopeId !== user.teamId) {
+        return reply.code(403).send({
+          error: 'Team managers can only request team top-ups for their own team',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (scopeType === 'user') {
+        const targetUser = await services.repo.getUser(scopeId);
+        if (!targetUser || targetUser.teamId !== user.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only request personal top-ups for members of their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+      }
+    } else if (user.role === 'bu_admin') {
+      if (scopeType === 'bu' && scopeId !== user.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only request business unit top-ups for their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (scopeType === 'team') {
+        const targetTeam = await services.repo.getTeam(scopeId);
+        if (!targetTeam || targetTeam.buId !== user.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only request team top-ups for teams within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
+      if (scopeType === 'user') {
+        const targetUser = await services.repo.getUser(scopeId);
+        if (!targetUser || targetUser.buId !== user.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only request personal top-ups for users within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
+    }
+
+    const policy = await services.repo.getBudgetPolicy(scopeType, scopeId);
+    if (!policy) {
+      return reply.code(404).send({
+        error: `Budget policy for ${scopeType}:${scopeId} not found`,
+        code: 'SCOPE_NOT_FOUND',
+      });
+    }
+
+    const created = await services.repo.createTopUpRequest({
+      requesterUserId: user.userId,
+      scopeType,
+      scopeId,
+      requestedUsd: input.requestedUsd,
+      durationDays: input.durationDays,
+      justification: input.justification,
+      status: 'pending',
+    });
+
+    setAuthenticatedUser(req, user, 'oidc');
+    await recordAdminAudit(services, req, {
+      action: 'topup.broker_request',
+      targetType: created.scopeType,
+      targetId: created.scopeId,
+      summary: `Submitted +$${created.requestedUsd.toFixed(2)} (${created.durationDays}d) top-up request via broker device '${device.deviceName}' for ${created.scopeType}:${created.scopeName || created.scopeId}`,
+      after: {
+        requestId: created.requestId,
+        deviceId: device.deviceId,
+        scopeType: created.scopeType,
+        scopeId: created.scopeId,
+        requestedUsd: created.requestedUsd,
+        durationDays: created.durationDays,
+        justification: created.justification,
+      },
+    });
+
+    void dispatchTopUpWebhookNotification({
+      services,
+      log: req.log,
+      event: 'created',
+      scopeLabel: `${created.scopeType}:${created.scopeName || created.scopeId}`,
+      amountUsd: created.requestedUsd,
+      durationDays: created.durationDays,
+      actorLabel: `${user.displayName} (${user.email})`,
+      note: created.justification,
+      requestId: created.requestId,
+    });
+
+    reply.header('Cache-Control', 'no-store');
+    return reply.code(201).send(created);
   });
 
   // 9. Server-Paginated Enrolled Device Inventory (strictly RBAC-scoped)

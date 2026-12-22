@@ -283,7 +283,7 @@ export function PolicyDrawer({
               ? 'Frozen ($0 hard stop)'
               : `Monthly ceiling ${formatCurrency(mLimit, 2)}`
         }${dLimit !== null ? ` · Daily cap ${formatCurrency(dLimit, 2)}` : ''}${
-          parsedTpm || parsedRpm ? ' · LiteLLM TPM/RPM synced' : ''
+          parsedTpm || parsedRpm || parsedParallel ? ' · LiteLLM velocity synced' : ''
         }.`,
       });
       onSaved();
@@ -579,7 +579,7 @@ export function PolicyDrawer({
                       if (target.scopeType === 'team') {
                         setTpmLimit('4000000');
                         setRpmLimit('300');
-                        setMaxParallelRequests('');
+                        setMaxParallelRequests('25');
                       } else {
                         setTpmLimit('500000');
                         setRpmLimit('60');
@@ -612,9 +612,7 @@ export function PolicyDrawer({
                 </code>{' '}
                 (Redis-backed). Leave blank for unlimited burst throughput.
               </p>
-              <div
-                className={`grid grid-cols-1 gap-3 ${target.scopeType === 'user' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}
-              >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
                   <label htmlFor="policy-tpm-limit" className="ledger-label">
                     Tokens / Min (TPM)
@@ -624,7 +622,7 @@ export function PolicyDrawer({
                     data-testid="policy-tpm-limit"
                     type="number"
                     min="1000"
-                    step="10000"
+                    step="1"
                     placeholder="Unlimited"
                     value={tpmLimit}
                     onChange={(e) => setTpmLimit(e.target.value)}
@@ -640,31 +638,29 @@ export function PolicyDrawer({
                     data-testid="policy-rpm-limit"
                     type="number"
                     min="1"
-                    step="5"
+                    step="1"
                     placeholder="Unlimited"
                     value={rpmLimit}
                     onChange={(e) => setRpmLimit(e.target.value)}
                     className="ledger-input font-mono-tabular"
                   />
                 </div>
-                {target.scopeType === 'user' ? (
-                  <div>
-                    <label htmlFor="policy-parallel-limit" className="ledger-label">
-                      Max Parallel
-                    </label>
-                    <input
-                      id="policy-parallel-limit"
-                      data-testid="policy-parallel-limit"
-                      type="number"
-                      min="1"
-                      step="1"
-                      placeholder="Unlimited"
-                      value={maxParallelRequests}
-                      onChange={(e) => setMaxParallelRequests(e.target.value)}
-                      className="ledger-input font-mono-tabular"
-                    />
-                  </div>
-                ) : null}
+                <div>
+                  <label htmlFor="policy-parallel-limit" className="ledger-label">
+                    Max Parallel
+                  </label>
+                  <input
+                    id="policy-parallel-limit"
+                    data-testid="policy-parallel-limit"
+                    type="number"
+                    min="1"
+                    step="1"
+                    placeholder="Unlimited"
+                    value={maxParallelRequests}
+                    onChange={(e) => setMaxParallelRequests(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                </div>
               </div>
             </section>
           ) : null}

@@ -19,6 +19,7 @@ export interface SessionTokenClaims {
   userId: string;
   email: string;
   role: UserRole;
+  sv: number;
   iat?: number;
   exp?: number;
 }
@@ -114,15 +115,22 @@ export function verifyPassword(password: string, storedHash: string): boolean {
  * Signs an HS256 JWT session token for the `agy_session` cookie.
  */
 export async function createSessionToken(
-  user: Pick<User, 'userId' | 'email' | 'role'>,
+  user: Pick<User, 'userId' | 'email' | 'role' | 'sessionVersion'>,
   secret: string,
   ttlSeconds: number = DEFAULT_SESSION_TTL_SECONDS,
 ): Promise<string> {
   const key = new TextEncoder().encode(secret);
   const nowSec = Math.floor(Date.now() / 1000);
+  const sv =
+    typeof user.sessionVersion === 'number' &&
+    Number.isInteger(user.sessionVersion) &&
+    user.sessionVersion >= 1
+      ? user.sessionVersion
+      : 1;
   return new SignJWT({
     email: user.email,
     role: user.role,
+    sv,
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(user.userId)
@@ -152,6 +160,11 @@ export async function verifySessionToken(
     const userId = typeof payload.sub === 'string' ? payload.sub : '';
     const email = typeof payload.email === 'string' ? payload.email : '';
     const role = typeof payload.role === 'string' ? (payload.role as UserRole) : null;
+    const rawSv = payload.sv;
+    const sv =
+      typeof rawSv === 'number' && Number.isInteger(rawSv) && rawSv >= 1
+        ? rawSv
+        : 1;
     if (!userId || !email || !role) {
       return null;
     }
@@ -159,6 +172,7 @@ export async function verifySessionToken(
       userId,
       email,
       role,
+      sv,
       iat: payload.iat,
       exp: payload.exp,
     };

@@ -1,10 +1,11 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
-# Winget package manifest template for ThailandGov.AgyConnect
-# Release CI replaces __VERSION__, __DOWNLOAD_BASE_URL__, and __SHA256_*__ placeholders.
-PackageIdentifier: ThailandGov.AgyConnect
+# Generic Winget package manifest template for Antigravity Connect.
+# Release CI replaces __WINGET_PACKAGE_ID__, __WINGET_PUBLISHER__, __VERSION__,
+# __DOWNLOAD_BASE_URL__, and __SHA256_*__ placeholders (defaulting to Antigravity.AgyConnect).
+PackageIdentifier: __WINGET_PACKAGE_ID__
 PackageVersion: __VERSION__
 PackageLocale: en-US
-Publisher: Antigravity Enterprise Platform
+Publisher: __WINGET_PUBLISHER__
 PublisherUrl: __DOWNLOAD_BASE_URL__
 PackageName: Antigravity Connect
 PackageUrl: __DOWNLOAD_BASE_URL__
@@ -20,7 +21,7 @@ Tags:
   - dpop
   - developer-tools
   - security
-  - thailand-gov
+  - zero-trust
 Installers:
   - Architecture: x64
     InstallerType: wix

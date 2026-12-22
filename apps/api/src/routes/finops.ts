@@ -20,6 +20,7 @@ import {
   type AllocationHealth,
   type ChargebackReportResponse,
   type CostCenterBvaRow,
+  type DisplayCurrency,
   type EffortTier,
   type EffortTierRow,
   type FinOpsDigestPayload,
@@ -110,6 +111,104 @@ function publisherNameForProvider(provider: ModelProvider): string {
     case 'custom_openai':
       return 'Custom OpenAI-Compatible';
   }
+}
+
+function resolveFocusProviderAndService(
+  entry: ModelCatalogEntry | undefined,
+  provider: ModelProvider,
+): { providerName: string; serviceName: string } {
+  const backend = entry?.deploymentBackend;
+  if (backend === 'vertex_dedicated_endpoint') {
+    return {
+      providerName: 'Google Cloud',
+      serviceName: 'Vertex AI Dedicated Endpoint',
+    };
+  }
+  const isExternal =
+    backend === 'external_provider_key' ||
+    backend === 'openai_compatible_custom' ||
+    entry?.billingReconciliation === 'gateway_estimated_only' ||
+    provider === 'azure_openai' ||
+    provider === 'custom_openai';
+
+  if (!isExternal) {
+    return {
+      providerName: 'Google Cloud',
+      serviceName: 'Vertex AI / Antigravity PAYG',
+    };
+  }
+
+  switch (provider) {
+    case 'openai':
+      return {
+        providerName: 'OpenAI',
+        serviceName:
+          backend === 'openai_compatible_custom' ? 'Custom OpenAI-Compatible Endpoint' : 'OpenAI API',
+      };
+    case 'anthropic':
+      return { providerName: 'Anthropic', serviceName: 'Anthropic API' };
+    case 'azure_openai':
+      return { providerName: 'Azure OpenAI', serviceName: 'Azure OpenAI Service' };
+    case 'xai':
+      return { providerName: 'xAI', serviceName: 'xAI API' };
+    case 'mistral':
+      return { providerName: 'Mistral AI', serviceName: 'Mistral AI API' };
+    case 'deepseek':
+      return { providerName: 'DeepSeek', serviceName: 'DeepSeek API' };
+    case 'meta':
+      return {
+        providerName: 'Meta',
+        serviceName:
+          backend === 'openai_compatible_custom' ? 'Custom OpenAI-Compatible Endpoint' : 'Meta Llama API',
+      };
+    case 'custom_openai':
+      return {
+        providerName: 'Custom OpenAI-Compatible',
+        serviceName: 'Custom OpenAI-Compatible Endpoint',
+      };
+    case 'google':
+      return {
+        providerName: 'Google',
+        serviceName:
+          backend === 'openai_compatible_custom' ? 'Custom OpenAI-Compatible Endpoint' : 'Google AI API',
+      };
+  }
+}
+
+const DIGEST_CURRENCY_SYMBOLS: Record<DisplayCurrency, string> = {
+  USD: '$',
+  THB: '฿',
+  SGD: 'S$',
+  IDR: 'Rp',
+  JPY: '¥',
+  AUD: 'A$',
+};
+
+const ZERO_DECIMAL_CURRENCIES = new Set<DisplayCurrency>(['JPY', 'IDR']);
+
+function formatDigestMoney(
+  usd: number,
+  currency: DisplayCurrency | undefined,
+  exchangeRateToUsd: number | undefined,
+  decimals = 2,
+): string {
+  const safeCur: DisplayCurrency =
+    currency && currency in DIGEST_CURRENCY_SYMBOLS ? currency : 'USD';
+  const safeRate =
+    safeCur !== 'USD' &&
+    typeof exchangeRateToUsd === 'number' &&
+    Number.isFinite(exchangeRateToUsd) &&
+    exchangeRateToUsd > 0
+      ? exchangeRateToUsd
+      : 1;
+  const converted = (Number.isFinite(usd) ? usd : 0) * safeRate;
+  const sym = DIGEST_CURRENCY_SYMBOLS[safeCur];
+  const resolvedDecimals = ZERO_DECIMAL_CURRENCIES.has(safeCur) ? 0 : decimals;
+  const formatted = Math.abs(converted).toLocaleString('en-US', {
+    minimumFractionDigits: resolvedDecimals,
+    maximumFractionDigits: resolvedDecimals,
+  });
+  return converted < 0 ? `-${sym}${formatted}` : `${sym}${formatted}`;
 }
 
 function computeRangeWindow(
@@ -280,8 +379,9 @@ function buildFocus12RecordsFromBuckets(params: {
     if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
     if (isEphemeralProbeBucket(b)) continue;
     const calc = computeBucketUsdBreakdown(b, catalogById);
+    const catalogEntry = catalogById.get(calc.resolvedServed);
     const pricing =
-      catalogById.get(calc.resolvedServed) ??
+      catalogEntry ??
       getDefaultModelPricing(calc.resolvedServed) ?? {
         inputUsdPer1m: 2.0,
         cachedInputUsdPer1m: 0.2,
@@ -289,6 +389,7 @@ function buildFocus12RecordsFromBuckets(params: {
         thinkingOutputUsdPer1m: 10.0,
       };
     const provider = inferProvider(calc.resolvedServed, catalogById);
+    const focusProvider = resolveFocusProviderAndService(catalogEntry, provider);
     const buMeta = buById.get(b.buId);
     const teamMeta = teamById.get(b.teamId);
     const chargeStart = `${b.usageDate}T00:00:00Z`;
@@ -364,10 +465,10 @@ function buildFocus12RecordsFromBuckets(params: {
         BillingAccountName: orgName,
         SubAccountId: b.buId,
         SubAccountName: buMeta?.name ?? b.buId,
-        ProviderName: 'Google Cloud',
+        ProviderName: focusProvider.providerName,
         PublisherName: publisherNameForProvider(provider),
         ServiceCategory: 'AI and Machine Learning',
-        ServiceName: 'Vertex AI / Antigravity PAYG',
+        ServiceName: focusProvider.serviceName as Focus12Record['ServiceName'],
         SkuId: calc.resolvedServed,
         SkuPriceId: comp.skuPriceId,
         PricingCategory: 'Standard',
@@ -1124,6 +1225,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       underUtilizedScopes,
       chronicTopUpScopes,
       idlePhase1KeysCount,
+      displayCurrency: opsSettings.displayCurrency ?? 'USD',
+      exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
     });
 
     // What-If Simulator Real Baseline
@@ -1857,6 +1960,10 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const recentDays = new Map<string, number>();
     const curMoverMap = new Map<string, { label: string; usd: number }>();
     const prevMoverMap = new Map<string, number>();
+    const modelCacheAgg = new Map<
+      string,
+      { uncachedInputTokens: number; cachedInputTokens: number }
+    >();
 
     for (const b of scopedDigestBuckets) {
       const calc = computeBucketUsdBreakdown(b, catalogById);
@@ -1877,6 +1984,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       downgradeSavingsUsd += calc.downgradeSavingsUsd;
       totalInput += calc.totalInputTokens;
       totalCached += calc.cachedInputTokens;
+      const mCache = modelCacheAgg.get(calc.resolvedServed) ?? {
+        uncachedInputTokens: 0,
+        cachedInputTokens: 0,
+      };
+      mCache.uncachedInputTokens += calc.uncachedInputTokens;
+      mCache.cachedInputTokens += calc.cachedInputTokens;
+      modelCacheAgg.set(calc.resolvedServed, mCache);
       if (b.userId && scopedUserIds.has(b.userId)) activeUserIds.add(b.userId);
       if (moverKey && (scopeType !== 'team' || scopedUserIds.has(moverKey))) {
         const label =
@@ -1932,20 +2046,30 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     const cachePct = totalInput > 0 ? (totalCached / totalInput) * 100 : 0;
     const cacheTarget = opsSettings.cacheTargetPct ?? 70;
-    const missedCacheEst =
-      totalInput > 0 && cachePct < cacheTarget
-        ? Number(
-            (
-              ((totalInput * ((cacheTarget - cachePct) / 100) * 1.8) / 1_000_000) *
-              (30 / Math.max(1, dayKeys.length))
-            ).toFixed(2),
-          )
-        : 0;
+    let missedCacheWindowUsd = 0;
+    for (const [modelId, mCache] of modelCacheAgg.entries()) {
+      const pricingEntry = catalogById.get(modelId) ?? getDefaultModelPricing(modelId);
+      missedCacheWindowUsd += computeMissedCacheOpportunityUsd({
+        modelId,
+        uncachedInputTokens: mCache.uncachedInputTokens,
+        cachedInputTokens: mCache.cachedInputTokens,
+        cacheTargetPct: cacheTarget,
+        pricingEntry,
+      });
+    }
+    const periodDays = Math.max(1, dayKeys.length);
+    const monthlyMultiplier =
+      params.month || params.range === 'last_month' || params.range === '30d'
+        ? 1
+        : 30 / periodDays;
+    const missedCacheEst = Number((missedCacheWindowUsd * monthlyMultiplier).toFixed(2));
+    const displayCurrency = opsSettings.displayCurrency ?? 'USD';
+    const exchangeRateToUsd = opsSettings.exchangeRateToUsd ?? 1;
 
     const topRecommendation =
       bursts.length > 0
         ? {
-            title: `Investigate ${bursts.length} runaway agent burst${bursts.length === 1 ? '' : 's'} (peak $${bursts[0].spendUsd.toFixed(2)}/hr)`,
+            title: `Investigate ${bursts.length} runaway agent burst${bursts.length === 1 ? '' : 's'} (peak ${formatDigestMoney(bursts[0].spendUsd, displayCurrency, exchangeRateToUsd, 2)}/hr)`,
             estimatedMonthlySavingsUsd: null,
           }
         : missedCacheEst >= 5
@@ -2035,19 +2159,28 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     }
 
+    const fmtMoney = (usd: number, decimals = 2) =>
+      formatDigestMoney(usd, opsSettings.displayCurrency, opsSettings.exchangeRateToUsd, decimals);
+
     const summaryLines = [
       `*Antigravity FinOps Digest — ${digest.scopeName}* (${digest.periodLabel})`,
-      `• MTD Spend: *$${digest.mtdSpendUsd.toFixed(2)}*${digest.effectiveBudgetUsd ? ` / $${digest.effectiveBudgetUsd.toFixed(0)} (${digest.utilizationPct?.toFixed(0)}%)` : ''} · Projected EOM: *$${digest.projectedEomUsd.toFixed(0)}*`,
-      `• Savings: Cache *$${digest.cacheSavingsUsd.toFixed(2)}* + Auto-Downgrade *$${digest.downgradeSavingsUsd.toFixed(2)}*${digest.paygVsSeatsSavingsUsd !== null ? ` · PAYG vs Seats: *${digest.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}$${Math.abs(digest.paygVsSeatsSavingsUsd).toFixed(0)}*` : ''}`,
+      `• MTD Spend: *${fmtMoney(digest.mtdSpendUsd, 2)}*${digest.effectiveBudgetUsd ? ` / ${fmtMoney(digest.effectiveBudgetUsd, 0)} (${digest.utilizationPct?.toFixed(0)}%)` : ''} · Projected EOM: *${fmtMoney(digest.projectedEomUsd, 0)}*`,
+      `• Savings: Cache *${fmtMoney(digest.cacheSavingsUsd, 2)}* + Auto-Downgrade *${fmtMoney(digest.downgradeSavingsUsd, 2)}*${digest.paygVsSeatsSavingsUsd !== null ? ` · PAYG vs Seats: *${digest.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}${fmtMoney(Math.abs(digest.paygVsSeatsSavingsUsd), 0)}*` : ''}`,
       `• Adoption: *${digest.activeUsersCount}/${digest.provisionedUsersCount}* active devs · Pending top-ups: *${digest.pendingTopupsCount}* · Runaway bursts: *${digest.runawayBurstsCount}*`,
     ];
     if (digest.topMovers.length > 0) {
       summaryLines.push(
-        `• Top spend drivers: ${digest.topMovers.map((m) => `${m.label} ($${m.spendUsd.toFixed(2)})`).join(', ')}`,
+        `• Top spend drivers: ${digest.topMovers.map((m) => `${m.label} (${fmtMoney(m.spendUsd, 2)})`).join(', ')}`,
       );
     }
     if (digest.topRecommendation) {
-      summaryLines.push(`• Recommended action: ${digest.topRecommendation.title}`);
+      const estSavingsSuffix =
+        digest.topRecommendation.estimatedMonthlySavingsUsd !== null
+          ? ` (est. ${fmtMoney(digest.topRecommendation.estimatedMonthlySavingsUsd, 0)}/mo savings)`
+          : '';
+      summaryLines.push(
+        `• Recommended action: ${digest.topRecommendation.title}${estSavingsSuffix}`,
+      );
     }
 
     const deliveries: SendDigestResponse['deliveries'] = [];

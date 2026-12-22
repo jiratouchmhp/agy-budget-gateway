@@ -14,6 +14,7 @@ import {
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelProvider,
+  type ScopeType,
   type SocAuditEvent,
   type ToolCategory,
   type ToolEventKind,
@@ -51,6 +52,104 @@ export type ExtendedGatewaySloSummary = GatewaySloSummary & {
   governanceBlocksCount: number;
   success2xxSharePct: number;
 };
+
+export interface BigQueryToolAnalyticsRollup {
+  coverage: {
+    gatewayWireEvents: number;
+    clientOtlpEvents: number;
+    clientOtlpUsers: number;
+    rawTotalEvents: number;
+    unifiedTotalEvents: number;
+    deduplicatedCount: number;
+  };
+  summary: {
+    totalInvocations: number;
+    previousPeriodInvocations: number;
+    mcpInvocations: number;
+    errorCount: number;
+    deniedCount: number;
+    canceledCount: number;
+    toolResultEstTokens: number;
+    dedupWireSchemaTokens: number;
+    p50DurationMs: number | null;
+    p95DurationMs: number | null;
+    avgLlmCallsPerAgentTurn: number | null;
+    totalAgentTurns: number;
+    totalHookEvaluations: number;
+    hookDeniedCount: number;
+  };
+  dailyTrend: Array<{
+    date: string;
+    totalInvocations: number;
+    errorCount: number;
+    filesystem: number;
+    terminal: number;
+    codeSearch: number;
+    mcp: number;
+    webBrowser: number;
+    subagent: number;
+    planning: number;
+    other: number;
+  }>;
+  categoryMix: Array<{
+    category: ToolCategory;
+    invocations: number;
+    errorCount: number;
+    attributedUsd: number;
+  }>;
+  tools: Array<{
+    toolName: string;
+    category: ToolCategory;
+    mcpServer: string | null;
+    invocations: number;
+    errorCount: number;
+    deniedCount: number;
+    canceledCount: number;
+    p50DurationMs: number | null;
+    p95DurationMs: number | null;
+    avgResultEstTokens: number;
+    attributedUsd: number;
+    uniqueUsers: number;
+    primarySource: ToolTelemetrySource;
+  }>;
+  mcpServers: Array<{
+    mcpServer: string;
+    toolCount: number;
+    topTools: string[];
+    invocations: number;
+    errorCount: number;
+    p95DurationMs: number | null;
+    attributedUsd: number;
+    resultEstTokens: number;
+    uniqueUsers: number;
+  }>;
+  hookOutcomes: Array<{
+    hookName: string;
+    invocations: number;
+    allowedCount: number;
+    deniedCount: number;
+    errorCount: number;
+    avgDurationMs: number | null;
+  }>;
+  clientFleet: Array<{
+    clientSurface: string;
+    clientVersion: string;
+    events: number;
+    uniqueUsers: number;
+    otlpEnabled: boolean;
+  }>;
+  byScope: Array<{
+    scopeId: string;
+    fallbackName: string;
+    invocations: number;
+    mcpInvocations: number;
+    errorCount: number;
+    attributedUsd: number;
+    resultEstTokens: number;
+    topTool: string | null;
+    uniqueUsers: number;
+  }>;
+}
 
 export function normalizeIanaTimeZone(raw?: string | null): string {
   const candidate = (raw ?? '').trim();
@@ -135,6 +234,12 @@ function toOptNum(raw: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function toBool(raw: unknown): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  return String(raw ?? '').trim().toLowerCase() === 'true';
+}
+
 function parseStoredSocFindings(raw: unknown): string[] | null {
   if (raw === null || raw === undefined) return null;
   if (Array.isArray(raw)) {
@@ -215,6 +320,7 @@ export class BigQueryTelemetryService {
   private readonly now: () => number;
   private readonly finopsTable: string;
   private readonly toolUsageTable: string;
+  private readonly toolUsageUnifiedView: string;
   private readonly socTable: string;
   private readonly defaultBillingTable: string;
   private readonly defaultVertexDirectTable: string;
@@ -243,6 +349,10 @@ export class BigQueryTelemetryService {
     string,
     { expiresAtMs: number; value: ToolUsageEvent[] }
   >();
+  private readonly toolRollupCache = new Map<
+    string,
+    { expiresAtMs: number; value: BigQueryToolAnalyticsRollup }
+  >();
 
   constructor(
     private readonly config: Pick<
@@ -269,6 +379,14 @@ export class BigQueryTelemetryService {
         return parts.length === 3 ? `${parts[0]}.${parts[1]}.tool_usage_events` : '';
       })();
     this.toolUsageTable = this.validateOptionalTable(derivedTools, 'BQ_TOOL_USAGE_TABLE');
+    const derivedUnifiedView = (() => {
+      const parts = this.toolUsageTable.split('.');
+      return parts.length === 3 ? `${parts[0]}.${parts[1]}.v_tool_usage_unified` : '';
+    })();
+    this.toolUsageUnifiedView = this.validateOptionalTable(
+      derivedUnifiedView,
+      'BQ_TOOL_USAGE_UNIFIED_VIEW',
+    );
     this.socTable = this.validateOptionalTable(config.bqSocAuditTable, 'BQ_SOC_AUDIT_TABLE');
     this.defaultBillingTable = this.validateOptionalTable(
       config.bqBillingExportTable,
@@ -306,6 +424,10 @@ export class BigQueryTelemetryService {
 
   public get toolUsageTableFqn(): string {
     return this.toolUsageTable;
+  }
+
+  public get toolUsageUnifiedViewFqn(): string {
+    return this.toolUsageUnifiedView;
   }
 
   public get isSocEnabled(): boolean {
@@ -354,6 +476,7 @@ export class BigQueryTelemetryService {
     this.efficiencySignalCache.clear();
     this.runawayBurstCache.clear();
     this.toolUsageCache.clear();
+    this.toolRollupCache.clear();
   }
 
   private async getAccessToken(): Promise<string> {
@@ -2485,6 +2608,435 @@ export class BigQueryTelemetryService {
       where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
       params,
     };
+  }
+
+  private buildUnifiedToolFilterClauses(
+    filter?: ToolUsageQueryFilter,
+    extraClauses: string[] = [],
+  ): {
+    where: string;
+    params: BqQueryParameter[];
+  } {
+    const clauses: string[] = [...extraClauses];
+    const params: BqQueryParameter[] = [];
+    if (filter?.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter?.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+    if (filter?.sinceIso) {
+      clauses.push('event_ts >= @sinceTs');
+      params.push({ name: 'sinceTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.sinceIso } });
+    }
+    if (filter?.untilIso) {
+      clauses.push('event_ts < @untilTs');
+      params.push({ name: 'untilTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.untilIso } });
+    }
+    if (filter?.fromIso) {
+      clauses.push('event_ts >= @fromTs');
+      params.push({ name: 'fromTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.fromIso } });
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= @toTs');
+      params.push({ name: 'toTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.toIso } });
+    }
+    if (filter?.toolCategory) {
+      clauses.push('tool_category = @toolCategory');
+      params.push({ name: 'toolCategory', parameterType: { type: 'STRING' }, parameterValue: { value: filter.toolCategory } });
+    }
+    if (filter?.mcpServer) {
+      clauses.push('LOWER(COALESCE(mcp_server, "")) = LOWER(@mcpServer)');
+      params.push({ name: 'mcpServer', parameterType: { type: 'STRING' }, parameterValue: { value: filter.mcpServer } });
+    }
+    if (filter?.status) {
+      clauses.push('status = @status');
+      params.push({ name: 'status', parameterType: { type: 'STRING' }, parameterValue: { value: filter.status } });
+    }
+    if (filter?.telemetrySource) {
+      clauses.push('primary_source = @telemetrySource');
+      params.push({ name: 'telemetrySource', parameterType: { type: 'STRING' }, parameterValue: { value: filter.telemetrySource } });
+    }
+    if (filter?.eventKind) {
+      clauses.push('event_kind = @eventKind');
+      params.push({ name: 'eventKind', parameterType: { type: 'STRING' }, parameterValue: { value: filter.eventKind } });
+    }
+    return {
+      where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+      params,
+    };
+  }
+
+  /**
+   * SQL push-down rollup over `v_tool_usage_unified` + raw coverage counts from `tool_usage_events`.
+   * Eliminates the 20,000-row Node memory truncation ceiling on `GET /api/v1/analytics/tools`.
+   * Throws when the `v_tool_usage_unified` view is not yet deployed so callers can fall back cleanly.
+   */
+  public async getToolAnalyticsRollup(params: {
+    currentFilter: ToolUsageQueryFilter;
+    previousFilter: ToolUsageQueryFilter;
+    timeZone?: string;
+    childScopeType: ScopeType;
+  }): Promise<BigQueryToolAnalyticsRollup | null> {
+    if (!this.toolUsageTable || !this.toolUsageUnifiedView) {
+      return null;
+    }
+
+    const tz = normalizeIanaTimeZone(params.timeZone);
+    const cacheKey = JSON.stringify({
+      currentFilter: params.currentFilter,
+      previousFilter: params.previousFilter,
+      tz,
+      childScopeType: params.childScopeType,
+    });
+    const cached = this.toolRollupCache.get(cacheKey);
+    if (cached && this.now() < cached.expiresAtMs) {
+      return cached.value;
+    }
+
+    const projectId = this.toolUsageTable.split('.')[0];
+    const viewFqn = this.toolUsageUnifiedView;
+    const rawFqn = this.toolUsageTable;
+
+    const rawCoverageFilter = this.buildToolFilterClauses(params.currentFilter);
+    const unifiedAllFilter = this.buildUnifiedToolFilterClauses(params.currentFilter);
+    const unifiedToolExecFilter = this.buildUnifiedToolFilterClauses(params.currentFilter, [
+      "event_kind = 'tool_execution'",
+    ]);
+    const unifiedMcpFilter = this.buildUnifiedToolFilterClauses(params.currentFilter, [
+      "event_kind = 'tool_execution'",
+      "NULLIF(mcp_server, '') IS NOT NULL",
+    ]);
+    const unifiedHookFilter = this.buildUnifiedToolFilterClauses(params.currentFilter, [
+      "event_kind = 'hook_execution'",
+    ]);
+    const unifiedPrevFilter = this.buildUnifiedToolFilterClauses(params.previousFilter, [
+      "event_kind = 'tool_execution'",
+    ]);
+
+    const scopeCol =
+      params.childScopeType === 'bu'
+        ? 'bu_id'
+        : params.childScopeType === 'team'
+          ? 'team_id'
+          : 'user_id';
+    const fallbackCol = params.childScopeType === 'user' ? 'ANY_VALUE(user_email)' : scopeCol;
+
+    const coverageSql = `
+      SELECT
+        COUNT(*) AS raw_total_events,
+        COUNTIF(telemetry_source = 'gateway_wire') AS gateway_wire_events,
+        COUNTIF(telemetry_source = 'client_otlp') AS client_otlp_events,
+        COUNT(DISTINCT IF(telemetry_source = 'client_otlp', user_email, NULL)) AS client_otlp_users
+      FROM \`${rawFqn}\`
+      ${rawCoverageFilter.where}
+    `;
+
+    const summarySql = `
+      SELECT
+        COUNT(*) AS unified_total_events,
+        COUNTIF(event_kind = 'tool_execution') AS total_invocations,
+        COUNTIF(event_kind = 'tool_execution' AND (tool_category = 'mcp' OR NULLIF(mcp_server, '') IS NOT NULL)) AS mcp_invocations,
+        COUNTIF(event_kind = 'tool_execution' AND status = 'ERROR') AS error_count,
+        COUNTIF(event_kind = 'tool_execution' AND status = 'DENIED') AS denied_count,
+        COUNTIF(event_kind = 'tool_execution' AND status = 'CANCELED') AS canceled_count,
+        COALESCE(SUM(IF(event_kind = 'tool_execution', GREATEST(COALESCE(result_est_tokens, 0), 0), 0)), 0) AS tool_result_est_tokens,
+        COALESCE(SUM(IF(event_kind = 'tool_execution', GREATEST(COALESCE(tool_schema_est_tokens, 0), 0), 0)), 0) AS dedup_wire_schema_tokens,
+        APPROX_QUANTILES(IF(event_kind = 'tool_execution' AND duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(50)] AS p50_duration_ms,
+        APPROX_QUANTILES(IF(event_kind = 'tool_execution' AND duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_duration_ms,
+        COUNTIF(event_kind = 'agent_turn') AS total_agent_turns,
+        AVG(IF(event_kind = 'agent_turn' AND generator_invocations IS NOT NULL AND generator_invocations > 0, generator_invocations, NULL)) AS avg_llm_calls_per_turn,
+        COUNTIF(event_kind = 'hook_execution') AS total_hook_evaluations,
+        COUNTIF(event_kind = 'hook_execution' AND status = 'DENIED') AS hook_denied_count
+      FROM \`${viewFqn}\`
+      ${unifiedAllFilter.where}
+    `;
+
+    const prevSql = `
+      SELECT COUNT(*) AS prev_invocations
+      FROM \`${viewFqn}\`
+      ${unifiedPrevFilter.where}
+    `;
+
+    const dailySql = `
+      SELECT
+        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+        COUNT(*) AS total_invocations,
+        COUNTIF(status IN ('ERROR', 'DENIED')) AS error_count,
+        COUNTIF(tool_category = 'filesystem') AS filesystem_cnt,
+        COUNTIF(tool_category = 'terminal') AS terminal_cnt,
+        COUNTIF(tool_category = 'code_search') AS code_search_cnt,
+        COUNTIF(tool_category = 'mcp') AS mcp_cnt,
+        COUNTIF(tool_category = 'web_browser') AS web_browser_cnt,
+        COUNTIF(tool_category = 'subagent') AS subagent_cnt,
+        COUNTIF(tool_category = 'planning') AS planning_cnt,
+        COUNTIF(tool_category NOT IN ('filesystem', 'terminal', 'code_search', 'mcp', 'web_browser', 'subagent', 'planning')) AS other_cnt
+      FROM \`${viewFqn}\`
+      ${unifiedToolExecFilter.where}
+      GROUP BY 1
+      ORDER BY 1 ASC
+    `;
+
+    const categorySql = `
+      SELECT
+        COALESCE(tool_category, 'other') AS tool_category,
+        COUNT(*) AS invocations,
+        COUNTIF(status IN ('ERROR', 'DENIED')) AS error_count,
+        COALESCE(SUM(GREATEST(COALESCE(attributed_usd, 0), 0)), 0) AS attributed_usd
+      FROM \`${viewFqn}\`
+      ${unifiedToolExecFilter.where}
+      GROUP BY 1
+      ORDER BY invocations DESC
+    `;
+
+    const toolsSql = `
+      SELECT
+        COALESCE(tool_name, 'unknown_tool') AS tool_name,
+        COALESCE(ANY_VALUE(tool_category), 'other') AS tool_category,
+        ANY_VALUE(mcp_server) AS mcp_server,
+        COUNT(*) AS invocations,
+        COUNTIF(status = 'ERROR') AS error_count,
+        COUNTIF(status = 'DENIED') AS denied_count,
+        COUNTIF(status = 'CANCELED') AS canceled_count,
+        APPROX_QUANTILES(IF(duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(50)] AS p50_duration_ms,
+        APPROX_QUANTILES(IF(duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_duration_ms,
+        ROUND(AVG(IF(result_est_tokens IS NOT NULL AND result_est_tokens > 0, result_est_tokens, NULL))) AS avg_result_est_tokens,
+        COALESCE(SUM(GREATEST(COALESCE(attributed_usd, 0), 0)), 0) AS attributed_usd,
+        COUNT(DISTINCT user_email) AS unique_users,
+        LOGICAL_OR(primary_source = 'client_otlp') AS has_otlp
+      FROM \`${viewFqn}\`
+      ${unifiedToolExecFilter.where}
+      GROUP BY 1
+      ORDER BY invocations DESC
+    `;
+
+    const mcpSql = `
+      SELECT
+        mcp_server,
+        COUNT(DISTINCT COALESCE(tool_name, 'unknown_tool')) AS tool_count,
+        ARRAY_TO_STRING(ARRAY(SELECT x.value FROM UNNEST(APPROX_TOP_COUNT(COALESCE(tool_name, 'unknown_tool'), 3)) AS x), ',') AS top_tools_csv,
+        COUNT(*) AS invocations,
+        COUNTIF(status IN ('ERROR', 'DENIED')) AS error_count,
+        APPROX_QUANTILES(IF(duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_duration_ms,
+        COALESCE(SUM(GREATEST(COALESCE(attributed_usd, 0), 0)), 0) AS attributed_usd,
+        COALESCE(SUM(GREATEST(COALESCE(result_est_tokens, 0), 0)), 0) AS result_est_tokens,
+        COUNT(DISTINCT user_email) AS unique_users
+      FROM \`${viewFqn}\`
+      ${unifiedMcpFilter.where}
+      GROUP BY 1
+      ORDER BY invocations DESC
+    `;
+
+    const hooksSql = `
+      SELECT
+        COALESCE(tool_name, 'unknown_hook') AS hook_name,
+        COUNT(*) AS invocations,
+        COUNTIF(status = 'DENIED') AS denied_count,
+        COUNTIF(status = 'ERROR') AS error_count,
+        ROUND(AVG(IF(duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL))) AS avg_duration_ms
+      FROM \`${viewFqn}\`
+      ${unifiedHookFilter.where}
+      GROUP BY 1
+      ORDER BY invocations DESC
+    `;
+
+    const fleetSql = `
+      SELECT
+        COALESCE(NULLIF(client_surface, ''), 'antigravity') AS client_surface,
+        COALESCE(NULLIF(client_version, ''), 'gateway-wire-only') AS client_version,
+        COUNT(*) AS events,
+        COUNT(DISTINCT user_email) AS unique_users,
+        LOGICAL_OR(primary_source = 'client_otlp') AS otlp_enabled
+      FROM \`${viewFqn}\`
+      ${unifiedAllFilter.where}
+      GROUP BY 1, 2
+      ORDER BY events DESC
+      LIMIT 12
+    `;
+
+    const scopeSql = `
+      SELECT
+        ${scopeCol} AS scope_id,
+        ${fallbackCol} AS fallback_name,
+        COUNT(*) AS invocations,
+        COUNTIF(tool_category = 'mcp' OR NULLIF(mcp_server, '') IS NOT NULL) AS mcp_invocations,
+        COUNTIF(status IN ('ERROR', 'DENIED')) AS error_count,
+        COALESCE(SUM(GREATEST(COALESCE(attributed_usd, 0), 0)), 0) AS attributed_usd,
+        COALESCE(SUM(GREATEST(COALESCE(result_est_tokens, 0), 0)), 0) AS result_est_tokens,
+        APPROX_TOP_COUNT(COALESCE(tool_name, 'unknown_tool'), 1)[SAFE_OFFSET(0)].value AS top_tool,
+        COUNT(DISTINCT user_email) AS unique_users
+      FROM \`${viewFqn}\`
+      ${unifiedToolExecFilter.where}
+      GROUP BY ${scopeCol}
+      ORDER BY invocations DESC
+    `;
+
+    const dailyParams: BqQueryParameter[] = [
+      ...unifiedToolExecFilter.params,
+      { name: 'tz', parameterType: { type: 'STRING' }, parameterValue: { value: tz } },
+    ];
+
+    const [
+      coverageRows,
+      summaryRows,
+      prevRows,
+      dailyRows,
+      categoryRows,
+      toolRows,
+      mcpRows,
+      hookRows,
+      fleetRows,
+      scopeRows,
+    ] = await Promise.all([
+      this.runQuery(projectId, coverageSql, rawCoverageFilter.params),
+      this.runQuery(projectId, summarySql, unifiedAllFilter.params),
+      this.runQuery(projectId, prevSql, unifiedPrevFilter.params),
+      this.runQuery(projectId, dailySql, dailyParams),
+      this.runQuery(projectId, categorySql, unifiedToolExecFilter.params),
+      this.runQuery(projectId, toolsSql, unifiedToolExecFilter.params),
+      this.runQuery(projectId, mcpSql, unifiedMcpFilter.params),
+      this.runQuery(projectId, hooksSql, unifiedHookFilter.params),
+      this.runQuery(projectId, fleetSql, unifiedAllFilter.params),
+      this.runQuery(projectId, scopeSql, unifiedToolExecFilter.params),
+    ]);
+
+    const cov = coverageRows[0] ?? {};
+    const sum = summaryRows[0] ?? {};
+    const prev = prevRows[0] ?? {};
+
+    const rawTotalEvents = Math.round(toNum(cov.raw_total_events));
+    const unifiedTotalEvents = Math.round(toNum(sum.unified_total_events));
+    const avgLlmRaw = toOptNum(sum.avg_llm_calls_per_turn);
+
+    const result: BigQueryToolAnalyticsRollup = {
+      coverage: {
+        gatewayWireEvents: Math.round(toNum(cov.gateway_wire_events)),
+        clientOtlpEvents: Math.round(toNum(cov.client_otlp_events)),
+        clientOtlpUsers: Math.round(toNum(cov.client_otlp_users)),
+        rawTotalEvents,
+        unifiedTotalEvents,
+        deduplicatedCount: Math.max(0, rawTotalEvents - unifiedTotalEvents),
+      },
+      summary: {
+        totalInvocations: Math.round(toNum(sum.total_invocations)),
+        previousPeriodInvocations: Math.round(toNum(prev.prev_invocations)),
+        mcpInvocations: Math.round(toNum(sum.mcp_invocations)),
+        errorCount: Math.round(toNum(sum.error_count)),
+        deniedCount: Math.round(toNum(sum.denied_count)),
+        canceledCount: Math.round(toNum(sum.canceled_count)),
+        toolResultEstTokens: Math.round(toNum(sum.tool_result_est_tokens)),
+        dedupWireSchemaTokens: Math.round(toNum(sum.dedup_wire_schema_tokens)),
+        p50DurationMs: toOptNum(sum.p50_duration_ms) !== null ? Math.round(toNum(sum.p50_duration_ms)) : null,
+        p95DurationMs: toOptNum(sum.p95_duration_ms) !== null ? Math.round(toNum(sum.p95_duration_ms)) : null,
+        avgLlmCallsPerAgentTurn: avgLlmRaw !== null ? Math.round(avgLlmRaw * 100) / 100 : null,
+        totalAgentTurns: Math.round(toNum(sum.total_agent_turns)),
+        totalHookEvaluations: Math.round(toNum(sum.total_hook_evaluations)),
+        hookDeniedCount: Math.round(toNum(sum.hook_denied_count)),
+      },
+      dailyTrend: dailyRows
+        .filter((r) => Boolean(toStr(r.usage_date)))
+        .map((r) => ({
+          date: toStr(r.usage_date),
+          totalInvocations: Math.round(toNum(r.total_invocations)),
+          errorCount: Math.round(toNum(r.error_count)),
+          filesystem: Math.round(toNum(r.filesystem_cnt)),
+          terminal: Math.round(toNum(r.terminal_cnt)),
+          codeSearch: Math.round(toNum(r.code_search_cnt)),
+          mcp: Math.round(toNum(r.mcp_cnt)),
+          webBrowser: Math.round(toNum(r.web_browser_cnt)),
+          subagent: Math.round(toNum(r.subagent_cnt)),
+          planning: Math.round(toNum(r.planning_cnt)),
+          other: Math.round(toNum(r.other_cnt)),
+        })),
+      categoryMix: categoryRows.map((r) => ({
+        category: toStr(r.tool_category, 'other') as ToolCategory,
+        invocations: Math.round(toNum(r.invocations)),
+        errorCount: Math.round(toNum(r.error_count)),
+        attributedUsd: toNum(r.attributed_usd),
+      })),
+      tools: toolRows.map((r) => ({
+        toolName: toStr(r.tool_name, 'unknown_tool'),
+        category: toStr(r.tool_category, 'other') as ToolCategory,
+        mcpServer: toNullStr(r.mcp_server),
+        invocations: Math.round(toNum(r.invocations)),
+        errorCount: Math.round(toNum(r.error_count)),
+        deniedCount: Math.round(toNum(r.denied_count)),
+        canceledCount: Math.round(toNum(r.canceled_count)),
+        p50DurationMs: toOptNum(r.p50_duration_ms) !== null ? Math.round(toNum(r.p50_duration_ms)) : null,
+        p95DurationMs: toOptNum(r.p95_duration_ms) !== null ? Math.round(toNum(r.p95_duration_ms)) : null,
+        avgResultEstTokens: Math.round(toNum(r.avg_result_est_tokens)),
+        attributedUsd: toNum(r.attributed_usd),
+        uniqueUsers: Math.round(toNum(r.unique_users)),
+        primarySource: toBool(r.has_otlp) ? 'client_otlp' : 'gateway_wire',
+      })),
+      mcpServers: mcpRows
+        .filter((r) => Boolean(toNullStr(r.mcp_server)))
+        .map((r) => ({
+          mcpServer: toStr(r.mcp_server),
+          toolCount: Math.round(toNum(r.tool_count)),
+          topTools: toStr(r.top_tools_csv)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 3),
+          invocations: Math.round(toNum(r.invocations)),
+          errorCount: Math.round(toNum(r.error_count)),
+          p95DurationMs: toOptNum(r.p95_duration_ms) !== null ? Math.round(toNum(r.p95_duration_ms)) : null,
+          attributedUsd: toNum(r.attributed_usd),
+          resultEstTokens: Math.round(toNum(r.result_est_tokens)),
+          uniqueUsers: Math.round(toNum(r.unique_users)),
+        })),
+      hookOutcomes: hookRows.map((r) => {
+        const invocations = Math.round(toNum(r.invocations));
+        const deniedCount = Math.round(toNum(r.denied_count));
+        const errorCount = Math.round(toNum(r.error_count));
+        return {
+          hookName: toStr(r.hook_name, 'unknown_hook'),
+          invocations,
+          allowedCount: Math.max(0, invocations - deniedCount - errorCount),
+          deniedCount,
+          errorCount,
+          avgDurationMs:
+            toOptNum(r.avg_duration_ms) !== null ? Math.round(toNum(r.avg_duration_ms)) : null,
+        };
+      }),
+      clientFleet: fleetRows.map((r) => ({
+        clientSurface: toStr(r.client_surface, 'antigravity'),
+        clientVersion: toStr(r.client_version, 'gateway-wire-only'),
+        events: Math.round(toNum(r.events)),
+        uniqueUsers: Math.round(toNum(r.unique_users)),
+        otlpEnabled: toBool(r.otlp_enabled),
+      })),
+      byScope: scopeRows
+        .filter((r) => Boolean(toStr(r.scope_id)))
+        .map((r) => ({
+          scopeId: toStr(r.scope_id),
+          fallbackName: toStr(r.fallback_name) || toStr(r.scope_id),
+          invocations: Math.round(toNum(r.invocations)),
+          mcpInvocations: Math.round(toNum(r.mcp_invocations)),
+          errorCount: Math.round(toNum(r.error_count)),
+          attributedUsd: toNum(r.attributed_usd),
+          resultEstTokens: Math.round(toNum(r.result_est_tokens)),
+          topTool: toNullStr(r.top_tool),
+          uniqueUsers: Math.round(toNum(r.unique_users)),
+        })),
+    };
+
+    this.toolRollupCache.set(cacheKey, {
+      expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
+      value: result,
+    });
+    return result;
   }
 
   /**

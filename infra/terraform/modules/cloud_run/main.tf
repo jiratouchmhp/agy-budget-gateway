@@ -20,7 +20,49 @@ locals {
   # Route 15-minute IdP sync through a Cloud Run v2 Job (invoked via Cloud Scheduler
   # oauth_token against run.googleapis.com) in multi_device mode (gcp_identity IAP,
   # oidc_sso, and local_pilot/self_serve cookie auth) or whenever Control Plane IAP is enabled.
-  use_idp_sync_job = var.access_mode == "multi_device" || var.enable_control_plane_iap
+  use_idp_sync_job      = var.access_mode == "multi_device" || var.enable_control_plane_iap
+  use_finops_digest_job = var.enable_weekly_finops_digest && local.use_idp_sync_job
+
+  # Inline ESM runner used by the weekly FinOps Digest Cloud Run v2 Job under IAP/multi_device
+  # mode so digest delivery works without IAP 401s or hardened OIDC_SERVICE_ACCOUNT_ROLES 403s.
+  finops_digest_job_script = <<-EOT
+    import fs from 'node:fs';
+    import { buildApp } from './apps/api/dist/server.js';
+    if (fs.existsSync('./apps/api/dist/finopsDigestJob.js')) {
+      const mod = await import('./apps/api/dist/finopsDigestJob.js');
+      if (typeof mod.runFinopsDigestJob === 'function') {
+        const result = await mod.runFinopsDigestJob({ target: 'all', range: '7d' });
+        console.log(JSON.stringify({ severity: 'INFO', event: 'weekly_finops_digest_completed', source: 'cloud_run_job', ...result }));
+        process.exit(0);
+      }
+    }
+    const { app } = await buildApp({
+      authMode: 'dev_open',
+      oidcEnforce: false,
+      trustIapHeaders: false,
+      seedMode: 'none',
+      syncPublicHostsFromEnv: false,
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/analytics/digest/send',
+        payload: { target: 'all', range: '7d' },
+      });
+      console.log(JSON.stringify({
+        severity: res.statusCode >= 200 && res.statusCode < 300 ? 'INFO' : 'ERROR',
+        event: 'weekly_finops_digest_completed',
+        source: 'cloud_run_job',
+        statusCode: res.statusCode,
+        body: res.body,
+      }));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        process.exitCode = 1;
+      }
+    } finally {
+      await app.close();
+    }
+  EOT
 
   # Deterministic Cloud Run v2 HTTPS URL for Control Plane so Gateway's `/agy-broker/*`
   # IAP relay can call Control Plane without introducing a Terraform resource cycle
@@ -1487,30 +1529,253 @@ resource "google_cloud_run_v2_job_iam_member" "bootstrap_reset_admin_invoker" {
   member   = "user:${var.admin_user_email}"
 }
 
-# Optional Weekly Executive FinOps Digest (Slack / Teams webhook delivery via Control Plane)
+# ------------------------------------------------------------------------------
+# 5. Optional Weekly Executive FinOps Digest (Cloud Run Job under IAP / Multi-Device)
+# ------------------------------------------------------------------------------
+# Mirrors `idp_directory_sync`: when Control Plane IAP or `multi_device` mode is active,
+# Cloud Scheduler triggers this dedicated Cloud Run v2 Job via `oauth_token` against
+# `run.googleapis.com`, avoiding IAP HTTP 401 and hardened `OIDC_SERVICE_ACCOUNT_ROLES`
+# HTTP 403 (`directory_sync`-only SA). In `internal_vpc` non-IAP mode, Cloud Scheduler
+# invokes `POST /api/v1/analytics/digest/send` directly via `oidc_token` (assign the
+# scheduler SA role `finops_digest` or `org_admin` in `oidc_service_account_roles`).
+resource "google_cloud_run_v2_job" "weekly_finops_digest" {
+  count               = local.use_finops_digest_job ? 1 : 0
+  project             = var.project_id
+  name                = "agy-weekly-finops-digest-job-${var.environment}"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    task_count = 1
+
+    template {
+      service_account = var.control_plane_sa_email
+      timeout         = "180s"
+      max_retries     = 1
+
+      vpc_access {
+        network_interfaces {
+          network    = var.vpc_name
+          subnetwork = var.subnet_name
+        }
+        egress = "ALL_TRAFFIC"
+      }
+
+      containers {
+        image   = var.control_plane_image
+        command = ["node", "--input-type=module", "-e"]
+        args    = [local.finops_digest_job_script]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "1Gi"
+          }
+        }
+
+        env {
+          name  = "NODE_ENV"
+          value = "production"
+        }
+        env {
+          name  = "GCP_PROJECT_ID"
+          value = var.project_id
+        }
+        env {
+          name  = "GCP_REGION"
+          value = var.region
+        }
+        env {
+          name  = "DISABLE_IN_PROCESS_IDP_SYNC"
+          value = "true"
+        }
+        env {
+          name  = "SEED_MODE"
+          value = "none"
+        }
+        env {
+          name  = "SYNC_PUBLIC_HOSTS_FROM_ENV"
+          value = "false"
+        }
+        env {
+          name  = "GATEWAY_PUBLIC_HOST"
+          value = var.gateway_public_url
+        }
+        env {
+          name  = "CONTROL_PLANE_HOST"
+          value = var.control_plane_public_url
+        }
+        env {
+          name  = "PGHOST"
+          value = var.cloud_sql_private_ip
+        }
+        env {
+          name  = "PGPORT"
+          value = "5432"
+        }
+        env {
+          name  = "PGDATABASE"
+          value = var.control_plane_db_name
+        }
+        env {
+          name  = "PGUSER"
+          value = var.pg_user
+        }
+        env {
+          name  = "PGSSLMODE"
+          value = "require"
+        }
+        env {
+          name = "PGPASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-pg-password"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_HOST"
+          value = var.redis_host
+        }
+        env {
+          name  = "REDIS_PORT"
+          value = tostring(var.redis_port)
+        }
+        env {
+          name = "REDIS_PASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.redis_auth.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_SSL"
+          value = "true"
+        }
+        env {
+          name  = "REDIS_CA_CERT"
+          value = var.redis_server_ca_cert
+        }
+        env {
+          name  = "BQ_FINOPS_TABLE"
+          value = var.finops_table_fqn
+        }
+        env {
+          name  = "BQ_TOOL_USAGE_TABLE"
+          value = var.tool_usage_table_fqn
+        }
+        env {
+          name  = "BQ_BILLING_EXPORT_TABLE"
+          value = var.bq_billing_export_table
+        }
+        env {
+          name  = "BQ_AGY_VERTEX_DIRECT_TABLE"
+          value = var.bq_agy_vertex_direct_table
+        }
+        env {
+          name  = "BQ_AGY_VERTEX_AUDIT_TABLE"
+          value = var.bq_agy_vertex_audit_table
+        }
+        env {
+          name = "SESSION_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-session-secret"]
+              version = "latest"
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.effective_broker_signing_key_secret_id != "" ? [1] : []
+          content {
+            name = "BROKER_SIGNING_PRIVATE_KEY_PEM"
+            value_source {
+              secret_key_ref {
+                secret  = local.effective_broker_signing_key_secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.effective_citizen_id_pepper_secret_id != "" ? [1] : []
+          content {
+            name = "CITIZEN_ID_PEPPER"
+            value_source {
+              secret_key_ref {
+                secret  = local.effective_citizen_id_pepper_secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+  ]
+}
+
+resource "google_cloud_run_v2_job_iam_member" "weekly_finops_digest_job_invoker" {
+  count    = local.use_finops_digest_job ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.weekly_finops_digest[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.idp_sync_sa_email}"
+}
+
 resource "google_cloud_scheduler_job" "weekly_finops_digest" {
-  count       = var.enable_weekly_finops_digest ? 1 : 0
-  project     = var.project_id
-  region      = var.region
-  name        = "agy-weekly-finops-digest-${var.environment}"
-  description = "Delivers weekly Executive FinOps Digest to configured Slack/Teams webhooks"
-  schedule    = var.weekly_finops_digest_schedule
-  time_zone   = "UTC"
+  count            = var.enable_weekly_finops_digest ? 1 : 0
+  project          = var.project_id
+  region           = var.region
+  name             = "agy-weekly-finops-digest-${var.environment}"
+  description      = "Delivers weekly Executive FinOps Digest to configured Slack/Teams webhooks"
+  schedule         = var.weekly_finops_digest_schedule
+  time_zone        = "Etc/UTC"
+  attempt_deadline = "180s"
+
+  retry_config {
+    retry_count = 3
+  }
 
   http_target {
     http_method = "POST"
-    uri         = "${google_cloud_run_v2_service.control_plane.uri}/api/v1/analytics/digest/send"
+    uri         = local.use_finops_digest_job ? "https://run.googleapis.com/v2/projects/${var.project_id}/locations/${var.region}/jobs/${google_cloud_run_v2_job.weekly_finops_digest[0].name}:run" : "${google_cloud_run_v2_service.control_plane.uri}/api/v1/analytics/digest/send"
     headers = {
       "Content-Type" = "application/json"
     }
-    body = base64encode(jsonencode({
+    body = local.use_finops_digest_job ? base64encode("{}") : base64encode(jsonencode({
       target = "all"
       range  = "7d"
     }))
 
-    oidc_token {
-      service_account_email = var.idp_sync_sa_email
-      audience              = google_cloud_run_v2_service.control_plane.uri
+    dynamic "oauth_token" {
+      for_each = local.use_finops_digest_job ? [1] : []
+      content {
+        service_account_email = var.idp_sync_sa_email
+        scope                 = "https://www.googleapis.com/auth/cloud-platform"
+      }
+    }
+
+    dynamic "oidc_token" {
+      for_each = local.use_finops_digest_job ? [] : [1]
+      content {
+        service_account_email = var.idp_sync_sa_email
+        audience              = google_cloud_run_v2_service.control_plane.uri
+      }
     }
   }
+
+  depends_on = [
+    google_cloud_run_v2_service_iam_member.control_plane_idp_sync_invoker,
+    google_iap_web_cloud_run_service_iam_member.control_plane_iap_idp_sync_accessor,
+    google_cloud_run_v2_job_iam_member.weekly_finops_digest_job_invoker,
+  ]
 }

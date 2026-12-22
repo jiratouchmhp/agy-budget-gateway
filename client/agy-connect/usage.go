@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -1587,4 +1589,405 @@ func readLocalProxyConfigFromGeminiConfig(homeDir string) (port int, localSecret
 		}
 	}
 	return port, localSecret
+}
+
+// BrokerTopUpCreateRequest matches POST <brokerUrl>/me/topups (or <gateway>/agy-broker/me/topups).
+type BrokerTopUpCreateRequest struct {
+	ScopeType     string  `json:"scopeType"`
+	RequestedUsd  float64 `json:"requestedUsd"`
+	DurationDays  int     `json:"durationDays"`
+	Justification string  `json:"justification"`
+}
+
+// BrokerTopUpResponse matches the created TopUpRequest DTO returned by POST /me/topups.
+type BrokerTopUpResponse struct {
+	RequestID       string  `json:"requestId"`
+	RequesterUserID string  `json:"requesterUserId,omitempty"`
+	RequesterEmail  string  `json:"requesterEmail,omitempty"`
+	ScopeType       string  `json:"scopeType"`
+	ScopeID         string  `json:"scopeId,omitempty"`
+	ScopeName       string  `json:"scopeName,omitempty"`
+	RequestedUsd    float64 `json:"requestedUsd"`
+	DurationDays    int     `json:"durationDays"`
+	Justification   string  `json:"justification"`
+	Status          string  `json:"status"`
+	CreatedAt       string  `json:"createdAt,omitempty"`
+	ExpiresAt       *string `json:"expiresAt,omitempty"`
+}
+
+// TopUpCLIOptions provides optional dependency injection for deterministic testing of `agy-connect topup`.
+type TopUpCLIOptions struct {
+	Store       SecretStore
+	Credentials *StoredCredentials
+	HTTPClient  *http.Client
+	NowFn       func() time.Time
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
+	IsTTY       *bool
+}
+
+func validateTopUpAmount(amount float64) error {
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
+		return errors.New("--amount must be a positive USD amount (e.g. --amount 25)")
+	}
+	if amount > 100000 {
+		return errors.New("--amount must be <= 100000 USD")
+	}
+	return nil
+}
+
+func validateTopUpScope(raw string) (string, error) {
+	scope := strings.ToLower(strings.TrimSpace(raw))
+	if scope == "" {
+		return "user", nil
+	}
+	switch scope {
+	case "user", "team", "bu":
+		return scope, nil
+	default:
+		return "", fmt.Errorf("invalid --scope %q (expected user, team, or bu)", raw)
+	}
+}
+
+func validateTopUpReason(raw string) (string, error) {
+	reason := strings.TrimSpace(raw)
+	if len(reason) < 5 {
+		return "", errors.New("--reason must be at least 5 characters")
+	}
+	if len(reason) > 500 {
+		return "", errors.New("--reason must be 500 characters or fewer")
+	}
+	return reason, nil
+}
+
+func resolveBrokerTopUpEndpoint(tokens *TokenManager) (string, error) {
+	brokerURL := strings.TrimRight(strings.TrimSpace(tokens.BrokerURL()), "/")
+	if brokerURL != "" {
+		return brokerURL + "/me/topups", nil
+	}
+	_, _, gatewayURL, _, _ := tokens.SnapshotMetadata()
+	gw := strings.TrimRight(strings.TrimSpace(gatewayURL), "/")
+	if gw != "" {
+		return gw + "/agy-broker/me/topups", nil
+	}
+	return "", errors.New("neither brokerUrl nor gatewayUrl is configured in stored credentials")
+}
+
+// SubmitBrokerTopUp submits a DPoP-authenticated POST <brokerUrl>/me/topups request
+// (relayed through <gateway>/agy-broker/me/topups under IAP). On HTTP 401, it
+// invalidates the cached RAM token once and retries with a freshly refreshed token.
+func SubmitBrokerTopUp(
+	ctx context.Context,
+	tokens *TokenManager,
+	httpClient *http.Client,
+	payload BrokerTopUpCreateRequest,
+	nowFn func() time.Time,
+) (*BrokerTopUpResponse, error) {
+	if tokens == nil {
+		return nil, errors.New("token manager required")
+	}
+	if err := validateTopUpAmount(payload.RequestedUsd); err != nil {
+		return nil, err
+	}
+	scope, err := validateTopUpScope(payload.ScopeType)
+	if err != nil {
+		return nil, err
+	}
+	reason, err := validateTopUpReason(payload.Justification)
+	if err != nil {
+		return nil, err
+	}
+	days := payload.DurationDays
+	if days == 0 {
+		days = 7
+	}
+	if days < 1 || days > 31 {
+		return nil, fmt.Errorf("--days must be between 1 and 31 (got %d)", days)
+	}
+
+	if httpClient == nil {
+		httpClient = newUpstreamHTTPClient()
+	}
+	if nowFn == nil {
+		nowFn = tokens.now
+	}
+
+	endpoint, err := resolveBrokerTopUpEndpoint(tokens)
+	if err != nil {
+		return nil, err
+	}
+
+	wirePayload := BrokerTopUpCreateRequest{
+		ScopeType:     scope,
+		RequestedUsd:  math.Round(payload.RequestedUsd*100) / 100,
+		DurationDays:  days,
+		Justification: reason,
+	}
+	encodedBody, err := json.Marshal(wirePayload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal top-up payload: %w", err)
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		accessToken, err := tokens.GetToken(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("acquire broker token: %w", err)
+		}
+
+		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodPost, endpoint, accessToken, nowFn())
+		if err != nil {
+			return nil, fmt.Errorf("sign DPoP proof for /me/topups: %w", err)
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encodedBody))
+		if err != nil {
+			return nil, fmt.Errorf("create /me/topups request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("DPoP", dpopProof)
+		req.Header.Set("X-AGY-Client-Version", Version)
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("POST %s failed: %w", endpoint, err)
+		}
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read /me/topups response: %w", readErr)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			tokens.Invalidate(accessToken)
+			lastErr = formatBrokerHTTPError(resp.StatusCode, endpoint, bodyBytes)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, formatBrokerHTTPError(resp.StatusCode, endpoint, bodyBytes)
+		}
+
+		var wrapped struct {
+			TopUp *BrokerTopUpResponse `json:"topup"`
+		}
+		if err := json.Unmarshal(bodyBytes, &wrapped); err == nil && wrapped.TopUp != nil && wrapped.TopUp.RequestID != "" {
+			return wrapped.TopUp, nil
+		}
+
+		var parsed BrokerTopUpResponse
+		if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+			return nil, fmt.Errorf("parse /me/topups response: %w", err)
+		}
+		if parsed.RequestID == "" {
+			return nil, errors.New("broker /me/topups response missing requestId")
+		}
+		return &parsed, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("failed to submit top-up request")
+}
+
+func formatBrokerHTTPError(statusCode int, endpoint string, body []byte) error {
+	code, msg := extractBrokerErrorCodeAndMsg(body)
+	if msg != "" && code != "" {
+		return fmt.Errorf("HTTP %d from %s [%s]: %s", statusCode, endpoint, code, msg)
+	}
+	if msg != "" {
+		return fmt.Errorf("HTTP %d from %s: %s", statusCode, endpoint, msg)
+	}
+	return fmt.Errorf("HTTP %d from %s: %s", statusCode, endpoint, strings.TrimSpace(string(body)))
+}
+
+func cmdTopUp(args []string) error {
+	return runTopUpCommand(args, TopUpCLIOptions{})
+}
+
+func runTopUpCommand(args []string, opts TopUpCLIOptions) error {
+	stdout := opts.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	stdin := opts.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+
+	fs := flag.NewFlagSet("topup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	amountFlag := fs.Float64("amount", 0, "Requested temporary top-up amount in USD (e.g. 25)")
+	reasonFlag := fs.String("reason", "", "Justification reason for the top-up request (5-500 chars)")
+	scopeFlag := fs.String("scope", "user", "Target budget scope: user, team, or bu")
+	daysFlag := fs.Int("days", 7, "Temporary top-up duration in days (1-31)")
+	asJSON := fs.Bool("json", false, "Output created top-up request as JSON")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	amountProvided := false
+	reasonProvided := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "amount":
+			amountProvided = true
+		case "reason":
+			reasonProvided = true
+		}
+	})
+
+	scope, err := validateTopUpScope(*scopeFlag)
+	if err != nil {
+		return err
+	}
+	if *daysFlag < 1 || *daysFlag > 31 {
+		return fmt.Errorf("--days must be between 1 and 31 (got %d)", *daysFlag)
+	}
+
+	isTTY := false
+	if opts.IsTTY != nil {
+		isTTY = *opts.IsTTY
+	} else {
+		isTTY = isTerminalFile(os.Stdin)
+	}
+
+	var reader *bufio.Reader
+	readPromptLine := func(prompt string) (string, error) {
+		if reader == nil {
+			reader = bufio.NewReader(stdin)
+		}
+		fmt.Fprint(stderr, prompt)
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return "", readErr
+		}
+		if errors.Is(readErr, io.EOF) && strings.TrimSpace(line) == "" {
+			return "", errors.New("aborted (empty input)")
+		}
+		return strings.TrimSpace(line), nil
+	}
+
+	amount := *amountFlag
+	if amountProvided {
+		if err := validateTopUpAmount(amount); err != nil {
+			return err
+		}
+	} else {
+		if !isTTY {
+			return errors.New("--amount <usd> is required when running non-interactively (e.g. --amount 25)")
+		}
+		rawAmt, promptErr := readPromptLine("Top-up amount in USD (e.g. 25): ")
+		if promptErr != nil {
+			return promptErr
+		}
+		rawAmt = strings.TrimPrefix(strings.TrimSpace(rawAmt), "$")
+		parsedAmt, parseErr := strconv.ParseFloat(rawAmt, 64)
+		if parseErr != nil {
+			return fmt.Errorf("invalid USD amount %q (expected a positive number like 25)", rawAmt)
+		}
+		if err := validateTopUpAmount(parsedAmt); err != nil {
+			return err
+		}
+		amount = parsedAmt
+	}
+
+	reason := strings.TrimSpace(*reasonFlag)
+	if reasonProvided {
+		reason, err = validateTopUpReason(reason)
+		if err != nil {
+			return err
+		}
+	} else if reason == "" {
+		if !isTTY {
+			return errors.New("--reason \"<text>\" is required when running non-interactively (5-500 characters)")
+		}
+		rawReason, promptErr := readPromptLine("Justification reason (5-500 chars): ")
+		if promptErr != nil {
+			return promptErr
+		}
+		reason, err = validateTopUpReason(rawReason)
+		if err != nil {
+			return err
+		}
+	}
+
+	store := opts.Store
+	creds := opts.Credentials
+	if creds == nil {
+		if store == nil {
+			store, err = DefaultSecretStore()
+			if err != nil {
+				return err
+			}
+		}
+		creds, err = store.Load()
+		if err != nil {
+			if errors.Is(err, ErrCredentialsNotFound) {
+				return errors.New("not logged in; run `agy-connect login --control-plane <URL>` first")
+			}
+			return fmt.Errorf("load credentials: %w", err)
+		}
+	}
+
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = newUpstreamHTTPClient()
+		httpClient.Timeout = 20 * time.Second
+	}
+
+	tm, err := NewTokenManager(store, creds, httpClient)
+	if err != nil {
+		return err
+	}
+	if opts.NowFn != nil {
+		tm.nowFn = opts.NowFn
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	created, err := SubmitBrokerTopUp(ctx, tm, httpClient, BrokerTopUpCreateRequest{
+		ScopeType:     scope,
+		RequestedUsd:  amount,
+		DurationDays:  *daysFlag,
+		Justification: reason,
+	}, opts.NowFn)
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(created)
+	}
+
+	scopeLabel := created.ScopeType
+	if created.ScopeName != "" {
+		scopeLabel = fmt.Sprintf("%s (%s)", created.ScopeType, created.ScopeName)
+	} else if created.ScopeID != "" {
+		scopeLabel = fmt.Sprintf("%s:%s", created.ScopeType, created.ScopeID)
+	}
+	status := created.Status
+	if status == "" {
+		status = "pending"
+	}
+	fmt.Fprintf(stdout, "[OK] Top-up request submitted!\n")
+	fmt.Fprintf(stdout, "  Request ID:    %s\n", created.RequestID)
+	fmt.Fprintf(stdout, "  Status:        %s\n", status)
+	fmt.Fprintf(stdout, "  Scope:         %s\n", scopeLabel)
+	fmt.Fprintf(stdout, "  Amount:        $%.2f (%d days)\n", created.RequestedUsd, created.DurationDays)
+	fmt.Fprintf(stdout, "  Justification: %s\n", created.Justification)
+	return nil
 }

@@ -15,6 +15,7 @@ const {
 } = require('./usageTracker');
 
 const DEFAULT_PORT = 8787;
+const DEFAULT_CLIENT_VERSION = '1.1.0';
 const DEFAULT_REFRESH_LEAD_MS = 2 * 60 * 1000; // 2 minutes
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
@@ -543,6 +544,10 @@ class LoopbackProxy {
     this._userEmail = String(options.userEmail || '');
     this._teamName = String(options.teamName || '');
     this._cohortExpiresAt = options.cohortExpiresAt || null;
+    this._clientVersion =
+      typeof options.clientVersion === 'string' && options.clientVersion.trim()
+        ? options.clientVersion.trim()
+        : DEFAULT_CLIENT_VERSION;
     this._secretStore = options.secretStore || null;
     this._onAuthFailure = typeof options.onAuthFailure === 'function' ? options.onAuthFailure : null;
     this._onAuthRecovered =
@@ -753,7 +758,10 @@ class LoopbackProxy {
           deviceId: this._deviceId,
           refreshToken: this._refreshToken,
         },
-        { DPoP: dpopProof },
+        {
+          DPoP: dpopProof,
+          ...(this._clientVersion ? { 'X-AGY-Client-Version': this._clientVersion } : {}),
+        },
         this._brokerTimeoutMs,
       );
 

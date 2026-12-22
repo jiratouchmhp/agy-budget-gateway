@@ -9,7 +9,20 @@ import type {
   ToolLeaderboardRow,
 } from '@agy/shared';
 import { cn } from '../../utils/cn';
-import { formatCurrency, formatLatency, formatPercent, formatShortDate, formatTokens } from '../../utils/format';
+import {
+  formatDisplayCurrency,
+  formatLatency,
+  formatPercent,
+  formatShortDate,
+  formatTokens,
+  isLocalDisplayCurrencyActive,
+} from '../../utils/format';
+
+function formatCurrency(usd: number | null | undefined, decimals?: number): string {
+  return formatDisplayCurrency(usd, {
+    decimals: isLocalDisplayCurrencyActive() ? undefined : decimals,
+  });
+}
 
 /** Single-hue Pocket Studio blue ramp mapped deterministically to tool categories. */
 const CATEGORY_BAR_FILL: Record<ToolCategory, string> = {

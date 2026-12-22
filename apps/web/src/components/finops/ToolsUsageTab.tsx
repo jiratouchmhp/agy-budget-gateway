@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type {
+  DisplayCurrency,
   ToolCategory,
   ToolTelemetrySource,
 } from '@agy/shared';
@@ -15,7 +16,13 @@ import {
 } from 'lucide-react';
 import type { ExtendedToolUsageAnalyticsResponse } from '../../api/client';
 import { cn } from '../../utils/cn';
-import { formatCurrency, formatLatency, formatPercent, formatTokens } from '../../utils/format';
+import {
+  formatDisplayCurrency,
+  formatLatency,
+  formatPercent,
+  formatTokens,
+  formatUsdSubtitle,
+} from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import {
   McpAndWorkflowHealthCard,
@@ -28,6 +35,8 @@ type BreakdownView = 'tools' | 'mcp' | 'scope';
 
 interface ToolsUsageTabProps {
   data: ExtendedToolUsageAnalyticsResponse;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
   categoryFilter: 'all' | ToolCategory;
   onCategoryFilterChange: (cat: 'all' | ToolCategory) => void;
   sourceFilter: 'all' | ToolTelemetrySource;
@@ -48,6 +57,8 @@ interface ToolsUsageTabProps {
 
 export function ToolsUsageTab({
   data,
+  displayCurrency,
+  exchangeRateToUsd,
   categoryFilter,
   onCategoryFilterChange,
   sourceFilter,
@@ -66,6 +77,15 @@ export function ToolsUsageTab({
   const [tableView, setTableView] = useState<BreakdownView>('tools');
   const [otelHelpOpen, setOtelHelpOpen] = useState(!data.coverage.clientOtlpActive);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const isUsd = !displayCurrency || displayCurrency === 'USD';
+  const currencyCode = displayCurrency ?? 'USD';
+  const fmtMoney = (usd: number, usdDecimals?: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+      decimals: isUsd ? usdDecimals : undefined,
+    });
 
   const { summary, coverage } = data;
   const otlpSnippet = [
@@ -220,8 +240,11 @@ export function ToolsUsageTab({
 
         <div className="rounded-xl border border-line bg-card p-5 shadow-[0_2px_8px_rgb(2_6_23/0.04)]">
           <p className="text-[12px] font-medium text-mid">Tool schema &amp; result tax</p>
-          <p className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-            {formatCurrency(summary.estimatedToolTokenTaxUsd, 3)}
+          <p
+            title={formatUsdSubtitle(summary.estimatedToolTokenTaxUsd, 3) ?? undefined}
+            className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
+          >
+            {fmtMoney(summary.estimatedToolTokenTaxUsd, 3)}
           </p>
           <p className="mt-1.5 text-[11.5px] text-muted">
             {formatTokens(summary.toolSchemaEstTokens + summary.toolResultEstTokens)} tok
@@ -378,7 +401,7 @@ export function ToolsUsageTab({
                   <th className="px-3 py-2.5 text-right">Success</th>
                   <th className="px-3 py-2.5 text-right">p50 / p95</th>
                   <th className="px-3 py-2.5 text-right">Avg result tok</th>
-                  <th className="px-3 py-2.5 text-right">Attributed USD</th>
+                  <th className="px-3 py-2.5 text-right">Attributed {currencyCode}</th>
                   <th className="px-3 py-2.5 text-right">Users</th>
                   <th className="px-5 py-2.5 text-right">Layer</th>
                 </tr>
@@ -430,8 +453,11 @@ export function ToolsUsageTab({
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
                         {row.avgResultEstTokens > 0 ? formatTokens(row.avgResultEstTokens) : '—'}
                       </td>
-                      <td className="px-3 py-2.5 text-right font-mono-tabular text-ink">
-                        {formatCurrency(row.attributedUsd, 4)}
+                      <td
+                        title={formatUsdSubtitle(row.attributedUsd, 4) ?? undefined}
+                        className="px-3 py-2.5 text-right font-mono-tabular text-ink"
+                      >
+                        {fmtMoney(row.attributedUsd, 4)}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
                         {row.uniqueUsers}
@@ -463,7 +489,7 @@ export function ToolsUsageTab({
                   <th className="px-3 py-2.5 text-right">Error rate</th>
                   <th className="px-3 py-2.5 text-right">p95 runtime</th>
                   <th className="px-3 py-2.5 text-right">Result tokens</th>
-                  <th className="px-3 py-2.5 text-right">Attributed USD</th>
+                  <th className="px-3 py-2.5 text-right">Attributed {currencyCode}</th>
                   <th className="px-5 py-2.5 text-right">Users</th>
                 </tr>
               </thead>
@@ -498,8 +524,11 @@ export function ToolsUsageTab({
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
                         {formatTokens(srv.resultEstTokens)}
                       </td>
-                      <td className="px-3 py-2.5 text-right font-mono-tabular text-ink">
-                        {formatCurrency(srv.attributedUsd, 4)}
+                      <td
+                        title={formatUsdSubtitle(srv.attributedUsd, 4) ?? undefined}
+                        className="px-3 py-2.5 text-right font-mono-tabular text-ink"
+                      >
+                        {fmtMoney(srv.attributedUsd, 4)}
                       </td>
                       <td className="px-5 py-2.5 text-right font-mono-tabular text-mid">
                         {srv.uniqueUsers}
@@ -519,7 +548,7 @@ export function ToolsUsageTab({
                   <th className="px-3 py-2.5 text-right">MCP calls</th>
                   <th className="px-3 py-2.5 text-right">Error rate</th>
                   <th className="px-3 py-2.5 text-right">Result tokens</th>
-                  <th className="px-3 py-2.5 text-right">Attributed USD</th>
+                  <th className="px-3 py-2.5 text-right">Attributed {currencyCode}</th>
                   <th className="px-5 py-2.5 text-right">Users</th>
                 </tr>
               </thead>
@@ -554,8 +583,11 @@ export function ToolsUsageTab({
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
                         {formatTokens(sc.resultEstTokens)}
                       </td>
-                      <td className="px-3 py-2.5 text-right font-mono-tabular text-ink">
-                        {formatCurrency(sc.attributedUsd, 4)}
+                      <td
+                        title={formatUsdSubtitle(sc.attributedUsd, 4) ?? undefined}
+                        className="px-3 py-2.5 text-right font-mono-tabular text-ink"
+                      >
+                        {fmtMoney(sc.attributedUsd, 4)}
                       </td>
                       <td className="px-5 py-2.5 text-right font-mono-tabular text-mid">
                         {sc.uniqueUsers}

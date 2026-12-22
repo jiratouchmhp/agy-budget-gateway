@@ -225,6 +225,7 @@ export interface User {
   identityConflict?: boolean;
   identityConflictDetail?: string | null;
   hasLocalPassword?: boolean;
+  sessionVersion?: number;
   lastIdpSyncAt: string;
   createdAt: string;
   updatedAt: string;
@@ -712,6 +713,15 @@ export interface ModelOnboardingReadinessCheck {
   remediation?: string | null;
 }
 
+export interface ExpiringCredentialAlert {
+  credentialId: string;
+  displayName: string;
+  provider: string;
+  expiresAt: string;
+  expired: boolean;
+  daysRemaining: number;
+}
+
 export interface ModelOnboardingReadinessResponse {
   overallStatus: 'completed' | 'degraded' | 'blocked';
   readyToOnboard: boolean;
@@ -722,6 +732,7 @@ export interface ModelOnboardingReadinessResponse {
   defaultGcpProjectId: string | null;
   defaultGcpRegion: string;
   activeModelArmorMode: ModelArmorMode;
+  expiringCredentials?: ExpiringCredentialAlert[];
 }
 
 export interface ModelCandidateTestCheck {
@@ -1743,7 +1754,15 @@ export interface PaginatedKeysResponse {
 }
 
 export interface ComponentHealthCheck {
-  id: 'postgres' | 'redis' | 'gateway' | 'bigquery_finops' | 'bigquery_soc' | 'cloud_trace' | 'idp_sync';
+  id:
+    | 'postgres'
+    | 'redis'
+    | 'gateway'
+    | 'bigquery_finops'
+    | 'bigquery_soc'
+    | 'cloud_trace'
+    | 'idp_sync'
+    | 'provider_credentials';
   label: string;
   status: 'healthy' | 'degraded' | 'unconfigured' | 'down';
   latencyMs: number | null;
@@ -1782,7 +1801,10 @@ export interface OpsHealthSummaryResponse {
     activeLoopbackKeys: number;
   };
   lastIdpSyncAt: string | null;
+  expiringCredentials?: ExpiringCredentialAlert[];
 }
+
+export type SystemHealthSummary = OpsHealthSummaryResponse;
 
 export interface BudgetAlertEvent {
   alertId: string;
@@ -3627,6 +3649,16 @@ export interface BrokerRecentRequestItem {
   traceId: string;
 }
 
+export type PersonalRecentRequestItem = BrokerRecentRequestItem;
+
+export interface BrokerTopUpRequestInput {
+  scopeType?: TopUpScopeType;
+  scopeId?: string;
+  requestedUsd: number;
+  durationDays?: number;
+  justification: string;
+}
+
 export interface BrokerUsageDeviceItem {
   deviceId: string;
   deviceName: string;
@@ -3759,6 +3791,7 @@ export interface PortalMeResponse {
     tier: ModelCatalogEntry['tier'];
   }>;
   coaching?: DeveloperCoachingSummary;
+  recentRequests?: PersonalRecentRequestItem[];
   keys: IssuedKey[];
   recentTopups: TopUpRequest[];
   setupSnippets?: {

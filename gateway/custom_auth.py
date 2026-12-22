@@ -662,6 +662,67 @@ async def _is_strict_antigravity_client_enforced(r: Any) -> bool:
     return enforced
 
 
+async def _check_user_revoked_in_redis(
+    r: Any,
+    user_id: str,
+    *,
+    param: str,
+    email: Optional[str] = None,
+) -> None:
+    """Check `agy:revoked:user:<userId>` directly in Redis, bypassing the 5s `_identity_cache`."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return
+    try:
+        revoked_val = await r.get(f"agy:revoked:user:{uid}")
+    except Exception as exc:
+        logger.exception("Redis user revocation lookup failed for user '%s': %s", uid, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+    if isinstance(revoked_val, bytes):
+        revoked_val = revoked_val.decode("utf-8", errors="replace")
+    if revoked_val is not None and str(revoked_val).strip().lower() not in ("", "0", "false"):
+        _identity_cache.pop(f"agy:user_id:{uid}", None)
+        if email:
+            _identity_cache.pop(f"agy:user_email:{email.strip().lower()}", None)
+        raise ProxyException(
+            message="USER_REVOKED: This user account has been revoked.",
+            type="auth_error",
+            param=param,
+            code=401,
+        )
+
+
+async def _enforce_antigravity_client_policy(
+    r: Any,
+    headers: Dict[str, str],
+    effective_path: Optional[str],
+) -> None:
+    """Enforce `agy:ops:settings.enforce_antigravity_client_only` consistently across DPoP & mTLS."""
+    if not await _is_strict_antigravity_client_enforced(r):
+        return
+    path_allowed = (
+        True
+        if effective_path is None
+        else any(effective_path.startswith(prefix) for prefix in ANTIGRAVITY_ALLOWED_PATH_PREFIXES)
+    )
+    client_signal = (
+        f"{headers.get('user-agent', '')} {headers.get('x-goog-api-client', '')}"
+    ).lower()
+    client_allowed = any(ind in client_signal for ind in ANTIGRAVITY_CLIENT_INDICATORS)
+    if not path_allowed or not client_allowed:
+        raise ProxyException(
+            message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Direct API access is restricted to Antigravity clients.",
+            type="auth_error",
+            param="user-agent",
+            code=403,
+        )
+
+
 async def _authenticate_dpop_broker_token(
     request: Any,
     headers: Dict[str, str],
@@ -969,6 +1030,9 @@ async def _authenticate_dpop_broker_token(
             code=401,
         )
 
+    # 1b. Instant user-level revocation check (bypasses 5s _identity_cache window)
+    await _check_user_revoked_in_redis(r, sub, param="authorization", email=email)
+
     # 2. Anti-replay via atomic Redis SET NX EX 180
     jti_sha256 = hashlib.sha256(dpop_jti.encode("utf-8")).hexdigest()
     replay_key = f"agy:dpop:jti:{jti_sha256}"
@@ -1041,22 +1105,8 @@ async def _authenticate_dpop_broker_token(
             effective_email = str(record["user_email"]).strip().lower()
 
     # 4. Optional strict Antigravity client enforcement
-    if await _is_strict_antigravity_client_enforced(r):
-        effective_path = req_path if req_path is not None else htu_path
-        path_allowed = any(
-            effective_path.startswith(prefix) for prefix in ANTIGRAVITY_ALLOWED_PATH_PREFIXES
-        )
-        client_signal = (
-            f"{headers.get('user-agent', '')} {headers.get('x-goog-api-client', '')}"
-        ).lower()
-        client_allowed = any(ind in client_signal for ind in ANTIGRAVITY_CLIENT_INDICATORS)
-        if not path_allowed or not client_allowed:
-            raise ProxyException(
-                message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Direct API access is restricted to Antigravity clients.",
-                type="auth_error",
-                param="user-agent",
-                code=403,
-            )
+    effective_path = req_path if req_path is not None else htu_path
+    await _enforce_antigravity_client_policy(r, headers, effective_path)
 
     return UserAPIKeyAuth(
         api_key=f"dpop:{did[:16]}",
@@ -1077,47 +1127,19 @@ async def _authenticate_dpop_broker_token(
     )
 
 
-async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> UserAPIKeyAuth:
+async def _authenticate_mtls_workstation(
+    request: Any,
+    headers: Dict[str, str],
+) -> UserAPIKeyAuth:
     """
-    LiteLLM `general_settings.custom_auth` handler (with `custom_auth_settings.mode = "auto"`).
-    - Authenticates Zero-Exposure Broker ES256 + RFC 9449 DPoP tokens (`agy_bt_...`).
-    - Authenticates verified GCP ALB mTLS workstation certificates via Redis `agy:user_email:<email>`.
-    - Hard-rejects (`ProxyException`) spoofed/untrusted mTLS sentinel calls or revoked users/devices.
-    - Delegates standard LiteLLM virtual keys (`sk-...`) by raising `ValueError`.
+    Authenticate a verified corporate MDM workstation mTLS certificate injected by GCP ALB.
+    Enforces edge secret, verified leaf email, instant Redis user revocation (bypassing the
+    5s `_identity_cache` window), user active status, `cohort_expires_at`, and optional
+    strict `enforce_antigravity_client_only` parity with DPoP auth.
     """
-    headers = _normalize_headers(request)
-    token = (api_key or "").strip()
-    if not token:
-        auth_hdr = headers.get("authorization", "")
-        if auth_hdr.lower().startswith("bearer "):
-            candidate = auth_hdr[7:].strip()
-            if candidate.startswith(BROKER_TOKEN_PREFIX):
-                token = candidate
-        if not token:
-            for alt_hdr in ("x-goog-api-key", "x-api-key", "api-key"):
-                candidate = headers.get(alt_hdr, "").strip()
-                if candidate.startswith(BROKER_TOKEN_PREFIX):
-                    token = candidate
-                    break
-
-    # Zero-Exposure DPoP Citizen/Broker authentication path (`agy_bt_<es256-jwt>`)
-    if token.startswith(BROKER_TOKEN_PREFIX):
-        return await _authenticate_dpop_broker_token(request, headers, token)
-
-    is_mtls_sentinel = token == MTLS_SENTINEL_API_KEY
     cert_present = headers.get(CERT_PRESENT_HEADER, "").lower() == "true"
     cert_verified = headers.get(CERT_VERIFIED_HEADER, "").lower() == "true"
-    has_edge_header = bool(headers.get(EDGE_SECRET_HEADER))
     mtls_trust_enabled = os.getenv("MTLS_TRUST_PROXY_HEADERS", "false").strip().lower() == "true"
-
-    # If caller presented a real LiteLLM virtual key / master key (not our mTLS sentinel),
-    # let LiteLLM built-in virtual key auth validate it cleanly in `mode: auto`.
-    if token and not is_mtls_sentinel:
-        raise ValueError("delegate_to_litellm_virtual_key")
-
-    # If neither sentinel nor mTLS proxy headers are present, defer to LiteLLM standard 401 handling
-    if not is_mtls_sentinel and not cert_present and not has_edge_header:
-        raise ValueError("no_mtls_credentials_present")
 
     # From this point forward, caller is invoking the mTLS workstation auth path -> fail closed!
     if not mtls_trust_enabled:
@@ -1163,6 +1185,17 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         )
 
     try:
+        r = await _get_redis()
+    except Exception as exc:
+        logger.exception("Redis connection unavailable during mTLS auth for '%s': %s", email, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+
+    try:
         record = await _lookup_user_by_email(email)
     except Exception as exc:
         logger.exception("Redis identity lookup failed for mTLS user '%s': %s", email, exc)
@@ -1181,6 +1214,11 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
             code=403,
         )
 
+    user_id = str(record.get("user_id") or "")
+    # Instant user-level revocation check BEFORE trusting cached active status
+    if user_id:
+        await _check_user_revoked_in_redis(r, user_id, param="client_certificate", email=email)
+
     user_status = str(record.get("status") or "active").strip().lower()
     if user_status != "active":
         raise ProxyException(
@@ -1190,12 +1228,22 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
             code=403,
         )
 
+    rec_cohort_exp = record.get("cohort_expires_at")
+    if rec_cohort_exp is not None and str(rec_cohort_exp).strip() != "":
+        parsed_rec_exp = _parse_cohort_expiry_epoch(rec_cohort_exp)
+        if parsed_rec_exp is None or time.time() > parsed_rec_exp:
+            raise ProxyException(
+                message="COHORT_EXPIRED: Your cohort access period has expired.",
+                type="auth_error",
+                param="client_certificate",
+                code=403,
+            )
+
     fingerprint = (
         headers.get(CERT_FINGERPRINT_HEADER, "")
         or leaf_fingerprint
         or hashlib.sha256(email.encode("utf-8")).hexdigest()
     )
-    user_id = str(record.get("user_id") or "")
     team_id = str(record.get("team_id") or "")
     bu_id = str(record.get("bu_id") or "bu-unassigned")
     org_id = str(record.get("org_id") or "org-default")
@@ -1206,6 +1254,9 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
             param="client_certificate",
             code=403,
         )
+
+    # Enforce strict Antigravity client-only policy on mTLS workstations (parity with DPoP)
+    await _enforce_antigravity_client_policy(r, headers, _extract_request_path(request))
 
     tpm_limit = _opt_positive_int(record.get("tpm_limit"))
     rpm_limit = _opt_positive_int(record.get("rpm_limit"))
@@ -1228,3 +1279,46 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
             "cert_fingerprint": fingerprint,
         },
     )
+
+
+async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> UserAPIKeyAuth:
+    """
+    LiteLLM `general_settings.custom_auth` handler (with `custom_auth_settings.mode = "auto"`).
+    - Authenticates Zero-Exposure Broker ES256 + RFC 9449 DPoP tokens (`agy_bt_...`).
+    - Authenticates verified GCP ALB mTLS workstation certificates via Redis `agy:user_email:<email>`.
+    - Hard-rejects (`ProxyException`) spoofed/untrusted mTLS sentinel calls or revoked users/devices.
+    - Delegates standard LiteLLM virtual keys (`sk-...`) by raising `ValueError`.
+    """
+    headers = _normalize_headers(request)
+    token = (api_key or "").strip()
+    if not token:
+        auth_hdr = headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            candidate = auth_hdr[7:].strip()
+            if candidate.startswith(BROKER_TOKEN_PREFIX):
+                token = candidate
+        if not token:
+            for alt_hdr in ("x-goog-api-key", "x-api-key", "api-key"):
+                candidate = headers.get(alt_hdr, "").strip()
+                if candidate.startswith(BROKER_TOKEN_PREFIX):
+                    token = candidate
+                    break
+
+    # Zero-Exposure DPoP Citizen/Broker authentication path (`agy_bt_<es256-jwt>`)
+    if token.startswith(BROKER_TOKEN_PREFIX):
+        return await _authenticate_dpop_broker_token(request, headers, token)
+
+    is_mtls_sentinel = token == MTLS_SENTINEL_API_KEY
+    cert_present = headers.get(CERT_PRESENT_HEADER, "").lower() == "true"
+    has_edge_header = bool(headers.get(EDGE_SECRET_HEADER))
+
+    # If caller presented a real LiteLLM virtual key / master key (not our mTLS sentinel),
+    # let LiteLLM built-in virtual key auth validate it cleanly in `mode: auto`.
+    if token and not is_mtls_sentinel:
+        raise ValueError("delegate_to_litellm_virtual_key")
+
+    # If neither sentinel nor mTLS proxy headers are present, defer to LiteLLM standard 401 handling
+    if not is_mtls_sentinel and not cert_present and not has_edge_header:
+        raise ValueError("no_mtls_credentials_present")
+
+    return await _authenticate_mtls_workstation(request, headers)

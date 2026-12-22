@@ -68,6 +68,7 @@ SIZING="${SIZING:-pilot}"
 IAP_MEMBERS="${IAP_MEMBERS:-}"
 GATEWAY_URL="${GATEWAY_URL:-}"
 PORTAL_URL="${PORTAL_URL:-}"
+PINNED_BROKER_HOSTS="${PINNED_BROKER_HOSTS:-}"
 OIDC_ENFORCE="${OIDC_ENFORCE:-}"
 ENABLE_TEST_VM="${ENABLE_TEST_VM:-false}"
 ENABLE_BOOTSTRAP_RESET_JOB="${ENABLE_BOOTSTRAP_RESET_JOB:-false}"
@@ -146,6 +147,8 @@ Deployment Options:
                                   Terraform derives deterministic *.run.app URL).
   --portal-url <URL>              Optional custom HTTPS Admin Console URL (default: empty in multi_device
                                   so Terraform derives deterministic *.run.app URL).
+  --pinned-broker-hosts "<csv>"   Optional comma-separated compile-time PinnedBrokerHosts allowlist baked into
+                                  downloaded agy-connect binaries (auto-derived from gateway/portal hosts when omitted).
   --oidc-enforce <true|false>     Enforce cryptographic OIDC verification on Control Plane
                                   (default: true for gcp_identity & oidc_sso; false for local_pilot).
   --litellm-base-image <IMAGE>    LiteLLM Gateway base image (pin to @sha256:<digest> for ha_prod).
@@ -159,6 +162,7 @@ Deployment Options:
 Environment Overrides:
   LITELLM_BASE_IMAGE (default: ghcr.io/berriai/litellm:main-stable; pin @sha256:<digest> for ha_prod)
   REQUIRE_PINNED_LITELLM_DIGEST (default: false; set true to fail builds without @sha256: digest)
+  PINNED_BROKER_HOSTS (optional comma-separated broker/gateway host allowlist baked into agy-connect binaries),
   ENABLE_BOOTSTRAP_RESET_JOB (default: false), OIDC_SERVICE_ACCOUNT_ROLES, OIDC_CLIENT_SECRET_INITIAL,
   TF_BACKEND_PREFIX (default: agy/<PROJECT_ID>/<ENV> when backend "gcs" is configured),
   AR_REPO, MODEL_ARMOR_TEMPLATE_ID, IDP_PROVIDER, GCP_DIRECTORY_CUSTOMER_ID,
@@ -277,6 +281,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --portal-url)
       PORTAL_URL="${2:?Missing value for --portal-url}"
+      shift 2
+      ;;
+    --pinned-broker-hosts)
+      PINNED_BROKER_HOSTS="${2:?Missing value for --pinned-broker-hosts}"
       shift 2
       ;;
     --oidc-enforce)
@@ -892,14 +900,84 @@ EOF
   fi
   echo "  [OK] Resolved immutable Gateway image: ${GW_IMAGE}"
 
+  # Derive PINNED_BROKER_HOSTS from configured gateway/control-plane URLs (and overrides.tfvars
+  # or deterministic Cloud Run v2 hostnames when custom URLs are not explicitly provided) so
+  # downloaded agy-connect binaries pin the customer's official broker hosts at compile time.
+  RESOLVED_PINNED_BROKER_HOSTS="$(python3 - \
+    "${PINNED_BROKER_HOSTS}" \
+    "${GATEWAY_PUBLIC_URL}" \
+    "${CONTROL_PLANE_PUBLIC_URL}" \
+    "${MODE}" \
+    "${ENV_NAME}" \
+    "${PROJECT_NUMBER}" \
+    "${REGION}" \
+    "${REPO_ROOT}/environments/${ENV_NAME}/overrides.tfvars" <<'PYEOF'
+import os
+import re
+import sys
+from urllib.parse import urlparse
+
+explicit_csv, gw_url, cp_url, mode, env_name, proj_num, region, overrides_path = sys.argv[1:9]
+host_re = re.compile(r"^[A-Za-z0-9.*_-]+$")
+
+hosts = []
+seen = set()
+
+def add_host(raw):
+    h = (raw or "").strip().lower()
+    if not h:
+        return
+    if "://" in h:
+        parsed = urlparse(h)
+        h = (parsed.hostname or "").strip().lower()
+    else:
+        h = h.split("/", 1)[0].split(":", 1)[0].strip().lower()
+    if h and host_re.match(h) and h not in seen:
+        seen.add(h)
+        hosts.append(h)
+
+if explicit_csv.strip():
+    for entry in explicit_csv.split(","):
+        add_host(entry)
+else:
+    add_host(gw_url)
+    add_host(cp_url)
+    if os.path.isfile(overrides_path):
+        try:
+            content = open(overrides_path, "r", encoding="utf-8").read()
+            for var_name in ("gateway_public_url", "control_plane_public_url", "mtls_gateway_domain"):
+                m = re.search(rf'^\s*{var_name}\s*=\s*"([^"]+)"', content, re.MULTILINE)
+                if m:
+                    add_host(m.group(1))
+        except Exception:
+            pass
+    if mode == "multi_device" and proj_num:
+        if not gw_url.strip():
+            add_host(f"agy-litellm-gateway-{env_name}-{proj_num}.{region}.run.app")
+        if not cp_url.strip():
+            add_host(f"agy-control-plane-{env_name}-{proj_num}.{region}.run.app")
+
+print(",".join(hosts))
+PYEOF
+  )"
+
   CP_CLOUDBUILD_YAML="${TMP_DIR}/cloudbuild.cp.yaml"
-  cat <<EOF >"${CP_CLOUDBUILD_YAML}"
+  {
+    cat <<EOF
 steps:
   - name: gcr.io/cloud-builders/docker
     args:
       - "build"
       - "-f"
       - "apps/api/Dockerfile"
+EOF
+    if [[ -n "${RESOLVED_PINNED_BROKER_HOSTS}" ]]; then
+      cat <<EOF
+      - "--build-arg"
+      - "PINNED_BROKER_HOSTS=${RESOLVED_PINNED_BROKER_HOSTS}"
+EOF
+    fi
+    cat <<EOF
       - "-t"
       - "${CP_IMAGE_TAGGED}"
       - "."
@@ -908,6 +986,7 @@ images:
 options:
   logging: CLOUD_LOGGING_ONLY
 EOF
+  } >"${CP_CLOUDBUILD_YAML}"
 
   CB_IGNORE_FILE="${TMP_DIR}/cloudbuild.gcloudignore"
   cat <<'EOF' >"${CB_IGNORE_FILE}"
@@ -927,7 +1006,7 @@ environments/
 *.log
 EOF
 
-  echo "  Building Control Plane image (${CP_IMAGE_TAGGED})..."
+  echo "  Building Control Plane image (${CP_IMAGE_TAGGED}, PinnedBrokerHosts=${RESOLVED_PINNED_BROKER_HOSTS:-<unpinned>})..."
   submit_cloud_build "${REPO_ROOT}" \
     --region="${REGION}" \
     --service-account="${CB_SA_RESOURCE}" \
@@ -1399,26 +1478,43 @@ if [[ "${MODE}" == "multi_device" ]]; then
       STEP1_LABEL="Open the Admin Console & Developer Portal in any browser (Standalone Local Sign-In):"
       ;;
   esac
+  if [[ "${ENABLE_CONTROL_PLANE_IAP}" == "true" ]]; then
+    SETUP_DOWNLOAD_BASE="${GATEWAY_ENDPOINT_URL}/agy-broker/setup"
+    BROKER_ENDPOINT_URL="${GATEWAY_ENDPOINT_URL}/agy-broker"
+  else
+    SETUP_DOWNLOAD_BASE="${ADMIN_CONSOLE_URL}/api/v1/setup"
+    BROKER_ENDPOINT_URL="${ADMIN_CONSOLE_URL}/api/v1/broker"
+  fi
   cat <<EOF
 
-3-Step Developer Laptop Onboarding (macOS / Linux / Windows — Zero VM):
+Zero-Key-Exposure Developer Onboarding (v1.1.0 — ES256 + RFC 9449 DPoP, Zero Static Keys):
 
   Step 1) ${STEP1_LABEL}
-          ${ADMIN_CONSOLE_URL}
+          ${ADMIN_CONSOLE_URL}/?mode=portal
 
-  Step 2) Navigate to "Developer Portal", self-enroll or select your developer profile,
-          and click "Generate Key" to mint your personal LiteLLM virtual API key (sk-...).
+  Step 2) Option A — Antigravity IDE / VS Code Extension (Recommended, Zero Terminal):
+          - Download the packaged extension:
+              ${SETUP_DOWNLOAD_BASE}/extension.vsix
+          - Install in Antigravity IDE / VS Code:
+              Extensions -> "..." -> Install from VSIX... (or \`code --install-extension agy-connect.vsix\`)
+          - In the Developer Portal, click "Connect Antigravity IDE" (or copy the \`antigravity://\`
+            enrollment link into "Antigravity Connect: Connect with Enrollment Code").
+          - Monitor live spend & request budget top-ups directly from the Activity Bar Usage Monitor.
 
-  Step 3) Configure your laptop in 1 command and run a live smoke test:
-          # macOS / Linux:
-          bash client/setup/setup_laptop_unix.sh \\
-            --gateway-url "${GATEWAY_ENDPOINT_URL}" \\
-            --api-key "<PASTE_YOUR_VIRTUAL_KEY>"
-
-          # Windows PowerShell:
-          .\\client\\setup\\setup_laptop_windows.ps1 \`
-            -GatewayUrl "${GATEWAY_ENDPOINT_URL}" \`
-            -ApiKey "<PASTE_YOUR_VIRTUAL_KEY>"
+  Step 2) Option B — Standalone \`agy-connect\` CLI / Signed OS Installers (macOS / Linux / Windows):
+          - Inspect available verified downloads & SHA-256 checksums:
+              ${SETUP_DOWNLOAD_BASE}/manifest
+              ${SETUP_DOWNLOAD_BASE}/checksums.txt
+          - Enroll your workstation (backs up existing ~/.gemini/config/config.json automatically):
+              agy-connect login \\
+                --control-plane "${ADMIN_CONSOLE_URL}" \\
+                --broker-url "${BROKER_ENDPOINT_URL}" \\
+                --gateway-url "${GATEWAY_ENDPOINT_URL}"
+          - Day-to-day CLI commands:
+              agy-connect status    # Health, live spend & cap summary
+              agy-connect usage     # Live usage TUI (--once, --json, --prompt)
+              agy-connect topup     # Submit a DPoP-authenticated budget top-up request
+              agy-connect revert    # Revoke device & restore original config cleanly
 
 Run End-to-End Verification directly from this machine:
   # Full 8-gate pilot verification:

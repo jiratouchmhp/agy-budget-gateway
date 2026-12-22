@@ -1,23 +1,38 @@
 import { useMemo, useState } from 'react';
 import {
   simulateWhatIfScenario,
+  type DisplayCurrency,
   type WhatIfBaseline,
 } from '@agy/shared';
 import { ArrowRight, RotateCcw, SlidersHorizontal, Users } from 'lucide-react';
-import { formatCurrency, formatPercent } from '../../utils/format';
+import {
+  formatDisplayCurrency,
+  formatPercent,
+  formatUsdSubtitle,
+} from '../../utils/format';
 import { WhatIfImpactChart } from '../charts/FinOpsCharts';
 
 interface WhatIfSimulatorTabProps {
   baseline: WhatIfBaseline;
   scopeName: string;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
   onApplyInBudgets: () => void;
 }
 
 export function WhatIfSimulatorTab({
   baseline,
   scopeName,
+  displayCurrency,
+  exchangeRateToUsd,
   onApplyInBudgets,
 }: WhatIfSimulatorTabProps) {
+  const fmtMoney = (usd: number, decimals?: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+      decimals,
+    });
   const defaultTarget =
     baseline.targetEconomyModels.find((m) => m.modelId === 'gemini-4-hydrogen')?.modelId ??
     baseline.targetEconomyModels[0]?.modelId ??
@@ -165,7 +180,7 @@ export function WhatIfSimulatorTab({
               >
                 {baseline.targetEconomyModels.map((m) => (
                   <option key={m.modelId} value={m.modelId}>
-                    {m.displayName} (${m.inputUsdPer1m}/${m.outputUsdPer1m})
+                    {m.displayName} ({fmtMoney(m.inputUsdPer1m)}/{fmtMoney(m.outputUsdPer1m)})
                   </option>
                 ))}
               </select>
@@ -219,7 +234,7 @@ export function WhatIfSimulatorTab({
               className="w-full accent-[var(--plot)]"
             />
             <p className="text-[11.5px] text-muted tabular-nums">
-              Baseline reasoning run-rate: {formatCurrency(baseline.currentThinkingCostUsd, 2)}/mo
+              Baseline reasoning run-rate: {fmtMoney(baseline.currentThinkingCostUsd)}/mo
               (via medium default effort).
             </p>
           </div>
@@ -236,8 +251,15 @@ export function WhatIfSimulatorTab({
                 />
                 <span>4. Test per-user monthly cap</span>
               </label>
-              <span className="font-mono-tabular font-semibold text-plot">
-                {enableUserCap ? formatCurrency(simulatedUserMonthlyCapUsd, 0) : 'Off'}
+              <span
+                title={
+                  enableUserCap
+                    ? (formatUsdSubtitle(simulatedUserMonthlyCapUsd, 0) ?? undefined)
+                    : undefined
+                }
+                className="font-mono-tabular font-semibold text-plot"
+              >
+                {enableUserCap ? fmtMoney(simulatedUserMonthlyCapUsd, 0) : 'Off'}
               </span>
             </div>
             {enableUserCap ? (
@@ -271,9 +293,10 @@ export function WhatIfSimulatorTab({
               <span className="text-[12px] font-medium text-mid">Monthly savings</span>
               <p
                 data-testid="sim-monthly-savings"
+                title={formatUsdSubtitle(result.monthlySavingsUsd, 0) ?? undefined}
                 className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-positive"
               >
-                {formatCurrency(result.monthlySavingsUsd, 0)}
+                {fmtMoney(result.monthlySavingsUsd, 0)}
               </p>
               <span className="text-[11.5px] text-muted tabular-nums">
                 -{result.savingsPct.toFixed(1)}% vs current pace
@@ -282,8 +305,11 @@ export function WhatIfSimulatorTab({
 
             <article className="ledger-surface p-5">
               <span className="text-[12px] font-medium text-mid">Annualized impact</span>
-              <p className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink">
-                {formatCurrency(result.annualizedSavingsUsd, 0)}
+              <p
+                title={formatUsdSubtitle(result.annualizedSavingsUsd, 0) ?? undefined}
+                className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink"
+              >
+                {fmtMoney(result.annualizedSavingsUsd, 0)}
               </p>
               <span className="text-[11.5px] text-muted">12-month projected savings</span>
             </article>
@@ -308,7 +334,11 @@ export function WhatIfSimulatorTab({
           </div>
 
           <article className="ledger-surface p-6">
-            <WhatIfImpactChart result={result} />
+            <WhatIfImpactChart
+              result={result}
+              displayCurrency={displayCurrency}
+              exchangeRateToUsd={exchangeRateToUsd}
+            />
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
               <p className="text-[12px] text-muted">

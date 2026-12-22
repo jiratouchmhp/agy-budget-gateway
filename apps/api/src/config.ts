@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AuthMode, IdpProvider, SeedMode } from '@agy/shared';
 
-export type ServiceAccountRole = 'directory_sync' | 'org_admin';
+export type ServiceAccountRole = 'directory_sync' | 'finops_digest' | 'org_admin';
 
 export interface AppConfig {
   nodeEnv: string;
@@ -168,7 +168,7 @@ export function parseServiceAccountRoles(
     const email = entry.slice(0, eqIdx).trim().toLowerCase();
     const role = entry.slice(eqIdx + 1).trim().toLowerCase();
     if (!email) continue;
-    if (role === 'directory_sync' || role === 'org_admin') {
+    if (role === 'directory_sync' || role === 'finops_digest' || role === 'org_admin') {
       result[email] = role;
     }
   }
@@ -332,7 +332,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   }
   for (const [sa, role] of Object.entries(explicitSaRoles)) {
     const norm = sa.trim().toLowerCase();
-    if (norm && (role === 'directory_sync' || role === 'org_admin')) {
+    if (norm && (role === 'directory_sync' || role === 'finops_digest' || role === 'org_admin')) {
       oidcServiceAccountRoles[norm] = role;
     }
   }

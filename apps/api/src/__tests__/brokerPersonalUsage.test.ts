@@ -567,7 +567,7 @@ describe('GET /api/v1/broker/me/usage (DPoP Personal Usage API)', () => {
 
     // Links & syncedAt
     expect(usage.links.portalUrl).toBe('https://portal.example.test');
-    expect(usage.links.topUpUrl).toBe('https://portal.example.test/?mode=portal#topup');
+    expect(usage.links.topUpUrl).toBe('https://portal.example.test/?mode=portal&action=topup');
     expect(Number.isFinite(Date.parse(usage.syncedAt))).toBe(true);
 
     // Also verify RFC 9449 `Authorization: DPoP <token>` prefix works

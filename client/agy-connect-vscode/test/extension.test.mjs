@@ -444,6 +444,11 @@ describe('loopbackProxy end-to-end', () => {
         // Broker token refresh endpoint
         if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
           refreshCallCount += 1;
+          assert.equal(
+            req.headers['x-agy-client-version'],
+            '1.1.0',
+            'Broker token refresh must include X-AGY-Client-Version header',
+          );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
           await new Promise((r) => setTimeout(r, 40));
 
@@ -2147,7 +2152,7 @@ function makeSampleCloudUsage(overrides = {}) {
     ],
     links: {
       portalUrl: 'https://portal.example.go.th',
-      topUpUrl: 'https://portal.example.go.th/?mode=portal#topup',
+      topUpUrl: 'https://portal.example.go.th/?mode=portal&action=topup',
     },
     syncedAt: '2026-12-18T05:00:00.000Z',
     ...overrides,
@@ -3084,7 +3089,8 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         showErrorMessage: async (msg) => {
           throw new Error(`Unexpected error message: ${msg}`);
         },
-        showQuickPick: async () => undefined,
+        showQuickPick: async (items) =>
+          Array.isArray(items) ? items.find((i) => i.action === 'browser') : undefined,
         showInputBox: async () => undefined,
       },
       commands: {
@@ -3166,9 +3172,9 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
       await registeredCommands.get('agyConnect.openUsageMonitor')();
       assert.ok(executedCmds.includes('workbench.view.extension.agyConnect'));
 
-      // Request Top-Up opens validated portal top-up URL
+      // Request Top-Up opens validated portal top-up URL (?mode=portal&action=topup)
       await registeredCommands.get('agyConnect.requestTopUp')();
-      assert.deepEqual(openedUrls, ['https://portal.example.go.th/?mode=portal#topup']);
+      assert.deepEqual(openedUrls, ['https://portal.example.go.th/?mode=portal&action=topup']);
 
       await ext.deactivate();
     } finally {
@@ -3176,6 +3182,273 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
       delete require.cache[require.resolve('../src/extension.js')];
       await new Promise((resolve) => daemonStub.close(resolve));
       fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds ?mode=portal&action=topup deep links (with optional scope and legacy #topup normalization) and submits native DPoP in-IDE top-up requests', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const freshToken = makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'topup-ok');
+    const staleToken = makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'topup-stale');
+
+    let tokenRefreshCalls = 0;
+    let topUpCalls = 0;
+    let receivedTopUpPayload = null;
+    let receivedRefreshClientVersion = null;
+    let receivedTopUpClientVersion = null;
+    let failFirstWith401 = true;
+
+    const brokerStub = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const bodyText = Buffer.concat(chunks).toString('utf8');
+        if (req.method === 'POST' && reqUrl.pathname === '/agy-broker/token') {
+          tokenRefreshCalls += 1;
+          receivedRefreshClientVersion = req.headers['x-agy-client-version'];
+          dpopCrypto.verifyDpopProofForTest(req.headers.dpop, {
+            expectedMethod: 'POST',
+            expectedUrl: `http://127.0.0.1:${brokerPort}/agy-broker/token`,
+            expectedThumbprint: kp.jwkThumbprint,
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deviceId: 'dev-topup-1',
+              accessToken: freshToken,
+              refreshToken: 'rt_topup_rotated_2',
+              expiresIn: 900,
+              gatewayUrl: `http://127.0.0.1:${brokerPort}`,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/agy-broker/me/topups') {
+          topUpCalls += 1;
+          receivedTopUpClientVersion = req.headers['x-agy-client-version'];
+          const authHeader = String(req.headers.authorization || '');
+          assert.ok(authHeader.startsWith('Bearer agy_bt_'), 'Expected Bearer agy_bt_ token');
+          const presentedToken = authHeader.slice('Bearer '.length);
+          const verified = dpopCrypto.verifyDpopProofForTest(req.headers.dpop, {
+            expectedMethod: 'POST',
+            expectedUrl: `http://127.0.0.1:${brokerPort}/agy-broker/me/topups`,
+            expectedThumbprint: kp.jwkThumbprint,
+            expectedAccessToken: presentedToken,
+          });
+          assert.equal(verified.payload.htm, 'POST');
+          if (failFirstWith401 && presentedToken === staleToken) {
+            failFirstWith401 = false;
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Token expired', code: 'TOKEN_EXPIRED' }));
+            return;
+          }
+          receivedTopUpPayload = JSON.parse(bodyText);
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              requestId: 'topup-req-9876',
+              scopeType: receivedTopUpPayload.scopeType,
+              requestedUsd: receivedTopUpPayload.requestedUsd,
+              durationDays: receivedTopUpPayload.durationDays,
+              justification: receivedTopUpPayload.justification,
+              status: 'pending',
+              createdAt: '2026-12-22T02:00:00.000Z',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise((resolve) => brokerStub.listen(0, '127.0.0.1', resolve));
+    const brokerPort = brokerStub.address().port;
+
+    const infoMessages = [];
+    const errorMessages = [];
+    const openedUrls = [];
+    const quickPickCalls = [];
+    const inputBoxResponses = ['25', 'Sprint release integration testing burst'];
+    let inputIdx = 0;
+
+    const secretMap = new Map();
+    const statusBar = {
+      text: '',
+      tooltip: '',
+      command: '',
+      backgroundColor: undefined,
+      show() {},
+      dispose() {},
+    };
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return 0;
+            return def;
+          },
+        }),
+      },
+      window: {
+        createStatusBarItem: () => statusBar,
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async (msg) => {
+          infoMessages.push(msg);
+          return undefined;
+        },
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async (msg) => {
+          errorMessages.push(msg);
+          return undefined;
+        },
+        showQuickPick: async (items) => {
+          quickPickCalls.push(items);
+          return items.find((i) => i.action === 'in_ide');
+        },
+        showInputBox: async (opts) => {
+          const val = inputBoxResponses[inputIdx++];
+          if (opts && typeof opts.validateInput === 'function') {
+            assert.equal(opts.validateInput(val), null);
+          }
+          return val;
+        },
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        executeCommand: async () => {},
+      },
+      env: {
+        openExternal: async (uri) => {
+          openedUrls.push(uri.toString());
+          return true;
+        },
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      // 1. buildTopUpPortalUrl emits ?mode=portal&action=topup (with optional &scope=...) and normalizes legacy #topup
+      assert.equal(
+        ext.buildTopUpPortalUrl({
+          cloudLinks: { portalUrl: 'https://portal.example.go.th' },
+        }),
+        'https://portal.example.go.th/?mode=portal&action=topup',
+      );
+      assert.equal(
+        ext.buildTopUpPortalUrl({
+          cloudLinks: { topUpUrl: 'https://portal.example.go.th/?mode=portal#topup' },
+          scope: 'user_monthly',
+        }),
+        'https://portal.example.go.th/?mode=portal&action=topup&scope=user_monthly',
+      );
+      assert.equal(
+        ext.buildTopUpPortalUrl({
+          creds: { brokerUrl: 'https://gw.example.go.th/agy-broker' },
+          scope: 'team',
+        }),
+        'https://gw.example.go.th/?mode=portal&action=topup&scope=team',
+      );
+      assert.throws(() =>
+        ext.buildTopUpPortalUrl({
+          cloudLinks: { portalUrl: 'http://insecure.example.com' },
+        }),
+      );
+
+      // 2. submitBrokerTopUp helper sends DPoP-authenticated POST /agy-broker/me/topups with 401 retry
+      let currentTok = staleToken;
+      const directRes = await ext.submitBrokerTopUp({
+        creds: {
+          deviceId: 'dev-topup-1',
+          privateJwk: kp.privateJwk,
+          publicJwk: kp.publicJwk,
+          refreshToken: 'rt_topup_init',
+          brokerUrl: `http://127.0.0.1:${brokerPort}/agy-broker`,
+          gatewayUrl: `http://127.0.0.1:${brokerPort}`,
+        },
+        requestedUsd: 50,
+        justification: 'Quarterly model evaluation benchmark',
+        scopeType: 'team',
+        durationDays: 14,
+        getAccessToken: async () => currentTok,
+        invalidateAccessToken: () => {
+          currentTok = freshToken;
+        },
+      });
+      assert.equal(directRes.requestId, 'topup-req-9876');
+      assert.equal(topUpCalls, 2, 'Expected 1 retry after 401');
+      assert.equal(receivedTopUpClientVersion, ext.EXTENSION_VERSION);
+      assert.deepEqual(receivedTopUpPayload, {
+        scopeType: 'team',
+        requestedUsd: 50,
+        durationDays: 14,
+        justification: 'Quarterly model evaluation benchmark',
+      });
+
+      // 3. Full interactive handleRequestTopUp in-IDE QuickPick + InputBox + direct token refresh + confirmation toast
+      const mockContext = {
+        subscriptions: [],
+        secrets: {
+          get: async (k) => secretMap.get(k),
+          store: async (k, v) => secretMap.set(k, v),
+          delete: async (k) => secretMap.delete(k),
+        },
+      };
+      secretMap.set(
+        ext.CREDENTIALS_SECRET_KEY,
+        JSON.stringify({
+          deviceId: 'dev-topup-1',
+          privateJwk: kp.privateJwk,
+          publicJwk: kp.publicJwk,
+          refreshToken: 'rt_topup_init',
+          brokerUrl: `http://127.0.0.1:${brokerPort}/agy-broker`,
+          gatewayUrl: `http://127.0.0.1:${brokerPort}`,
+          userEmail: 'dev@agency.go.th',
+        }),
+      );
+
+      const flowRes = await ext.handleRequestTopUp(mockContext, {
+        forceNativePrompt: true,
+        scope: 'user_monthly',
+      });
+      assert.equal(flowRes.ok, true);
+      assert.equal(flowRes.mode, 'in_ide');
+      assert.equal(flowRes.topup.requestId, 'topup-req-9876');
+      assert.equal(quickPickCalls.length, 1);
+      assert.equal(quickPickCalls[0].length, 2);
+      assert.equal(tokenRefreshCalls, 1);
+      assert.equal(receivedRefreshClientVersion, ext.EXTENSION_VERSION);
+      assert.deepEqual(receivedTopUpPayload, {
+        scopeType: 'user',
+        requestedUsd: 25,
+        durationDays: 7,
+        justification: 'Sprint release integration testing burst',
+      });
+      assert.equal(errorMessages.length, 0);
+      assert.equal(openedUrls.length, 0);
+      assert.ok(
+        infoMessages.some((m) => m.includes('topup-req-9876') && m.includes('$25.00')),
+        `Expected confirmation toast with request ID, got: ${JSON.stringify(infoMessages)}`,
+      );
+      // Rotated refresh token persisted cleanly
+      const updatedCreds = JSON.parse(secretMap.get(ext.CREDENTIALS_SECRET_KEY));
+      assert.equal(updatedCreds.refreshToken, 'rt_topup_rotated_2');
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      await new Promise((resolve) => brokerStub.close(resolve));
     }
   });
 });

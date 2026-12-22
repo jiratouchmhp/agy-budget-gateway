@@ -125,6 +125,8 @@ func runCLI(args []string) error {
 		return cmdStatus(args[1:])
 	case "usage", "monitor", "top":
 		return cmdUsage(args[1:])
+	case "topup":
+		return cmdTopUp(args[1:])
 	case "wrap":
 		return cmdWrap(args[1:])
 	case "shell-init":
@@ -167,6 +169,7 @@ Commands:
   serve       Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
   status      Show local proxy health, live spend/cap summary, device enrollment, and agy CLI path.
   usage       Open the live individual usage monitor TUI (aliases: monitor, top; flags: --once, --json, --prompt).
+  topup       Request a temporary budget top-up via DPoP (--amount, --reason, --scope user|team|bu, --json).
   wrap        Execute the real 'agy' CLI and print a concise dim 1-line usage footer to stderr.
   shell-init  Print opt-in zsh, bash, or powershell hook snippets for 'agy' wrapping and prompt segment.
   doctor      Run end-to-end diagnostics (credentials, local proxy, gateway TLS, config, agy CLI).
@@ -1148,6 +1151,7 @@ func postJSON(ctx context.Context, client *http.Client, endpoint string, body an
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-AGY-Client-Version", Version)
 	if dpopProof != "" {
 		req.Header.Set("DPoP", dpopProof)
 	}

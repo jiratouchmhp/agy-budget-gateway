@@ -8,13 +8,19 @@
 
 import { useMemo, useState } from 'react';
 import type {
+  DisplayCurrency,
   ModelEfficiencyRow,
   SpendConcentrationSummary,
   UnitEconomicsDailyPoint,
   WhatIfScenarioResult,
 } from '@agy/shared';
 import { cn } from '../../utils/cn';
-import { formatCurrency, formatPercent, formatShortDate } from '../../utils/format';
+import {
+  formatDisplayCurrency,
+  formatPercent,
+  formatShortDate,
+  formatUsdSubtitle,
+} from '../../utils/format';
 import { ModelVendorIcon } from '../icons/BrandIcons';
 
 // ---------------------------------------------------------------------------
@@ -23,9 +29,19 @@ import { ModelVendorIcon } from '../icons/BrandIcons';
 
 export function ModelEfficiencyMatrixChart({
   models,
+  displayCurrency,
+  exchangeRateToUsd,
 }: {
   models: ModelEfficiencyRow[];
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
 }) {
+  const fmtMoney = (usd: number, decimals?: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+      decimals,
+    });
   return (
     <article
       className="ledger-surface flex flex-col justify-between p-6"
@@ -74,8 +90,13 @@ export function ModelEfficiencyMatrixChart({
                       ) : null}
                     </span>
                     <span className="font-mono-tabular text-[12px] text-mid">
-                      <strong className="text-ink">{formatCurrency(m.totalUsd, 2)}</strong> ·{' '}
-                      {formatCurrency(m.effectiveUsdPer1mTokens, 2)}/1M tok ·{' '}
+                      <strong
+                        title={formatUsdSubtitle(m.totalUsd, 2) ?? undefined}
+                        className="text-ink"
+                      >
+                        {fmtMoney(m.totalUsd)}
+                      </strong>{' '}
+                      · {fmtMoney(m.effectiveUsdPer1mTokens)}/1M tok ·{' '}
                       {m.cacheHitRatePct.toFixed(0)}% cache
                     </span>
                   </div>
@@ -135,9 +156,19 @@ export function ModelEfficiencyMatrixChart({
 
 export function ParetoConcentrationCard({
   concentration,
+  displayCurrency,
+  exchangeRateToUsd,
 }: {
   concentration: SpendConcentrationSummary;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
 }) {
+  const fmtWhole = (usd: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+      decimals: 0,
+    });
   const w = 420;
   const h = 148;
   const padL = 28;
@@ -205,12 +236,19 @@ export function ParetoConcentrationCard({
           </div>
           <div className="rounded-lg border border-line bg-paper p-3">
             <span className="text-[11px] font-medium text-muted">Median / P90</span>
-            <p className="mt-1 font-mono-tabular text-[15px] font-bold text-ink">
-              {formatCurrency(concentration.medianUserSpendUsd, 0)} /{' '}
-              {formatCurrency(concentration.p90UserSpendUsd, 0)}
+            <p
+              title={
+                formatUsdSubtitle(concentration.medianUserSpendUsd, 0)
+                  ? `Median ${formatUsdSubtitle(concentration.medianUserSpendUsd, 0)} / P90 ${formatUsdSubtitle(concentration.p90UserSpendUsd, 0)}`
+                  : undefined
+              }
+              className="mt-1 font-mono-tabular text-[15px] font-bold text-ink"
+            >
+              {fmtWhole(concentration.medianUserSpendUsd)} /{' '}
+              {fmtWhole(concentration.p90UserSpendUsd)}
             </p>
             <span className="text-[11px] text-muted tabular-nums">
-              {concentration.outlierUsersCount} outlier{concentration.outlierUsersCount === 1 ? '' : 's'} (≥{formatCurrency(concentration.outlierThresholdUsd, 0)})
+              {concentration.outlierUsersCount} outlier{concentration.outlierUsersCount === 1 ? '' : 's'} (≥{fmtWhole(concentration.outlierThresholdUsd)})
             </span>
           </div>
         </div>
@@ -314,12 +352,23 @@ type UnitMetric = 'usd_per_1m' | 'cache_hit' | 'thinking_share' | 'usd_per_dev';
 export function UnitEconomicsTrendPanel({
   daily,
   cacheTargetPct = 70,
+  displayCurrency,
+  exchangeRateToUsd,
 }: {
   daily: UnitEconomicsDailyPoint[];
   cacheTargetPct?: number;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
 }) {
   const [metric, setMetric] = useState<UnitMetric>('usd_per_1m');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const currencyLabel =
+    displayCurrency && displayCurrency !== 'USD' ? displayCurrency : '$';
+  const fmtMoney = (usd: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+    });
 
   const chartW = 1200;
   const chartH = 140;
@@ -383,7 +432,7 @@ export function UnitEconomicsTrendPanel({
   const formatMetricVal = (v: number) =>
     metric === 'cache_hit' || metric === 'thinking_share'
       ? `${v.toFixed(1)}%`
-      : formatCurrency(v, 2);
+      : fmtMoney(v);
 
   return (
     <article className="ledger-surface p-6" data-testid="unit-economics-trend">
@@ -400,10 +449,10 @@ export function UnitEconomicsTrendPanel({
             >
               {(
                 [
-                  ['usd_per_1m', '$/1M Tokens'],
+                  ['usd_per_1m', `${currencyLabel}/1M Tokens`],
                   ['cache_hit', 'Cache Hit %'],
                   ['thinking_share', 'Thinking Share %'],
-                  ['usd_per_dev', '$/Active Dev-Day'],
+                  ['usd_per_dev', `${currencyLabel}/Active Dev-Day`],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -426,11 +475,11 @@ export function UnitEconomicsTrendPanel({
           </div>
           <p className="mt-1 text-[12.5px] text-mid">
             {metric === 'usd_per_1m'
-              ? 'Blended effective USD per 1M tokens — drops as routing & prompt caching improve.'
+              ? `Blended effective ${displayCurrency ?? 'USD'} per 1M tokens — drops as routing & prompt caching improve.`
               : metric === 'cache_hit'
                 ? `Daily prompt cache read share vs. ${cacheTargetPct}% organization target.`
                 : metric === 'thinking_share'
-                  ? 'Share of output USD consumed by hidden reasoning tokens.'
+                  ? 'Share of output spend consumed by hidden reasoning tokens.'
                   : 'Daily PAYG spend divided by active engineers on that day.'}
           </p>
         </div>
@@ -529,8 +578,8 @@ export function UnitEconomicsTrendPanel({
             <p className="font-semibold text-ink">{formatShortDate(activePoint.date)}</p>
             <div className="mt-1 space-y-0.5 font-mono-tabular text-mid">
               <div className="flex justify-between gap-4">
-                <span>$/1M Tokens</span>
-                <strong className="text-ink">{formatCurrency(activePoint.usdPer1mTokens, 2)}</strong>
+                <span>{currencyLabel}/1M Tokens</span>
+                <strong className="text-ink">{fmtMoney(activePoint.usdPer1mTokens)}</strong>
               </div>
               <div className="flex justify-between gap-4">
                 <span>Cache Hit</span>
@@ -541,9 +590,9 @@ export function UnitEconomicsTrendPanel({
                 <span>{activePoint.thinkingCostSharePct.toFixed(1)}%</span>
               </div>
               <div className="flex justify-between gap-4">
-                <span>$/Active Dev</span>
+                <span>{currencyLabel}/Active Dev</span>
                 <span>
-                  {formatCurrency(activePoint.usdPerActiveDev, 2)} ({activePoint.activeUsers} devs)
+                  {fmtMoney(activePoint.usdPerActiveDev)} ({activePoint.activeUsers} devs)
                 </span>
               </div>
             </div>
@@ -564,7 +613,20 @@ export function UnitEconomicsTrendPanel({
 // 4. WhatIfImpactChart — Before/After Monthly Run-Rate & Savings Waterfall
 // ---------------------------------------------------------------------------
 
-export function WhatIfImpactChart({ result }: { result: WhatIfScenarioResult }) {
+export function WhatIfImpactChart({
+  result,
+  displayCurrency,
+  exchangeRateToUsd,
+}: {
+  result: WhatIfScenarioResult;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
+}) {
+  const fmtMoney = (usd: number) =>
+    formatDisplayCurrency(usd, {
+      currency: displayCurrency,
+      rate: exchangeRateToUsd,
+    });
   const maxUsd = Math.max(1, result.baselineMonthlyUsd);
   const simPct = Math.min(100, Math.round((result.simulatedMonthlyUsd / maxUsd) * 100));
 
@@ -582,8 +644,11 @@ export function WhatIfImpactChart({ result }: { result: WhatIfScenarioResult }) 
         <div className="space-y-1.5">
           <div className="flex items-baseline justify-between text-[12.5px]">
             <span className="font-medium text-mid">Current monthly run-rate</span>
-            <span className="font-mono-tabular font-semibold text-ink">
-              {formatCurrency(result.baselineMonthlyUsd, 2)} / mo
+            <span
+              title={formatUsdSubtitle(result.baselineMonthlyUsd, 2) ?? undefined}
+              className="font-mono-tabular font-semibold text-ink"
+            >
+              {fmtMoney(result.baselineMonthlyUsd)} / mo
             </span>
           </div>
           <div className="h-6 w-full overflow-hidden rounded-lg bg-well">
@@ -594,8 +659,11 @@ export function WhatIfImpactChart({ result }: { result: WhatIfScenarioResult }) 
         <div className="space-y-1.5">
           <div className="flex items-baseline justify-between text-[12.5px]">
             <span className="font-medium text-ink">Simulated monthly run-rate</span>
-            <span className="font-mono-tabular font-semibold text-plot">
-              {formatCurrency(result.simulatedMonthlyUsd, 2)} / mo{' '}
+            <span
+              title={formatUsdSubtitle(result.simulatedMonthlyUsd, 2) ?? undefined}
+              className="font-mono-tabular font-semibold text-plot"
+            >
+              {fmtMoney(result.simulatedMonthlyUsd)} / mo{' '}
               {result.savingsPct > 0 ? (
                 <span className="ml-1 rounded bg-positive-soft px-1.5 py-0.5 text-[11px] text-positive">
                   -{result.savingsPct.toFixed(1)}%
@@ -616,8 +684,11 @@ export function WhatIfImpactChart({ result }: { result: WhatIfScenarioResult }) 
       <div className="border-t border-line pt-4">
         <div className="flex items-center justify-between text-[12px] font-medium text-mid">
           <span>Monthly savings by lever</span>
-          <span className="font-mono-tabular font-semibold text-positive">
-            +{formatCurrency(result.monthlySavingsUsd, 2)} / mo
+          <span
+            title={formatUsdSubtitle(result.monthlySavingsUsd, 2) ?? undefined}
+            className="font-mono-tabular font-semibold text-positive"
+          >
+            +{fmtMoney(result.monthlySavingsUsd)} / mo
           </span>
         </div>
 
@@ -628,7 +699,7 @@ export function WhatIfImpactChart({ result }: { result: WhatIfScenarioResult }) 
               .map((l) => (
                 <span
                   key={l.label}
-                  title={`${l.label}: ${formatCurrency(l.usd, 2)}/mo`}
+                  title={`${l.label}: ${fmtMoney(l.usd)}/mo`}
                   style={{ flexGrow: Math.max((l.usd / totalLeverUsd) * 100, 4) }}
                   className={cn('rounded-md hatch', l.fill)}
                 />
@@ -648,8 +719,11 @@ export function WhatIfImpactChart({ result }: { result: WhatIfScenarioResult }) 
                 <span className={cn('size-2 rounded-[2px]', l.fill)} />
                 <span>{l.label}</span>
               </span>
-              <span className="font-mono-tabular font-semibold text-ink">
-                {formatCurrency(l.usd, 2)}
+              <span
+                title={formatUsdSubtitle(l.usd, 2) ?? undefined}
+                className="font-mono-tabular font-semibold text-ink"
+              >
+                {fmtMoney(l.usd)}
               </span>
             </div>
           ))}

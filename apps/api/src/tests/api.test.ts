@@ -657,14 +657,22 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(meRes.statusCode).toBe(200);
     const meBody = meRes.json();
     expect(meBody.user.email).toBe('hannah.brooks@acme-fin.internal');
+    const allowedModelIds = (meBody.effectiveAllowedModels as Array<{ modelId: string }>).map(
+      (m) => m.modelId,
+    );
+    expect(allowedModelIds.length).toBeGreaterThanOrEqual(4);
+    expect(allowedModelIds).toContain('gemini-4-hydrogen');
+    expect(allowedModelIds).toContain('gemini-4-neon');
+    const expectedModelsCsv = allowedModelIds.join(',');
+    expect(meBody.setupSnippets.macosLinux).toContain('agy-connect login --broker');
     expect(meBody.setupSnippets.macosLinux).toContain('AGY_LLM_GATEWAY_URL=');
     expect(meBody.setupSnippets.macosLinux).toContain('AGY_LLM_GATEWAY_API_KEY=');
     expect(meBody.setupSnippets.macosLinux).toContain('AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"');
     expect(meBody.setupSnippets.macosLinux).toContain(
-      'AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"',
+      `AGY_LLM_GATEWAY_MODELS="${expectedModelsCsv}"`,
     );
     expect(meBody.setupSnippets.macosLinux).toContain(
-      'AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"',
+      'AGY_LLM_GATEWAY_TIER_FLASH_LITE="claude-haiku-5-5"',
     );
     expect(meBody.setupSnippets.macosLinux).toContain(
       'AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"',
@@ -676,14 +684,15 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(meBody.setupSnippets.macosLinux).toContain('agy --model gemini-4-hydrogen -p');
     expect(meBody.setupSnippets.macosLinux).not.toContain('AGY_GATEWAY_URL');
     expect(meBody.setupSnippets.macosLinux).not.toContain('antigravity auth configure');
+    expect(meBody.setupSnippets.windowsPowerShell).toContain('agy-connect login --broker');
     expect(meBody.setupSnippets.windowsPowerShell).toContain('$env:AGY_LLM_GATEWAY_URL');
     expect(meBody.setupSnippets.windowsPowerShell).toContain('$env:AGY_LLM_GATEWAY_API_KEY');
     expect(meBody.setupSnippets.windowsPowerShell).toContain('$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"');
     expect(meBody.setupSnippets.windowsPowerShell).toContain(
-      '$env:AGY_LLM_GATEWAY_MODELS = "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"',
+      `$env:AGY_LLM_GATEWAY_MODELS = "${expectedModelsCsv}"`,
     );
     expect(meBody.setupSnippets.windowsPowerShell).toContain(
-      '$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-4-hydrogen"',
+      '$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "claude-haiku-5-5"',
     );
     expect(meBody.setupSnippets.windowsPowerShell).toContain(
       '$env:AGY_LLM_GATEWAY_TIER_FLASH = "gemini-4-hydrogen"',
@@ -693,9 +702,14 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     );
     expect(meBody.setupSnippets.windowsPowerShell).toContain('agy models');
     expect(meBody.setupSnippets.windowsPowerShell).toContain('agy --model gemini-4-hydrogen -p');
-    expect(meBody.setupSnippets.phase2Helper).toContain('AGY_CONTROL_PLANE_URL=');
-    expect(meBody.setupSnippets.phase2Helper).toContain('AGY_REMOTE_GATEWAY_URL=');
+    expect(meBody.setupSnippets.phase2Helper).toContain('agy-connect login --broker');
+    expect(meBody.setupSnippets.phase2Helper).toContain('agy-connect proxy --daemon');
     expect(meBody.setupSnippets.phase2Helper).not.toContain('--control-plane');
+    expect(meBody.setupSnippets.phase2Helper).not.toContain('agy_auth_helper.py');
+    const parsedUserConfig = JSON.parse(meBody.setupSnippets.userConfigJson);
+    expect(parsedUserConfig.models.list.map((m: { modelId: string }) => m.modelId)).toEqual(
+      allowedModelIds,
+    );
     expect(meBody.setupSnippets.curlTest).toContain('/v1beta/models/gemini-4-hydrogen:streamGenerateContent');
 
     // Phase 1: Issue personal 30d virtual key

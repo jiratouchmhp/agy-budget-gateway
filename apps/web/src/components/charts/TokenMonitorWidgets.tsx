@@ -24,10 +24,17 @@ import {
 import { ChevronDown, ChevronRight, Database, Zap } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import {
-  formatCurrency as formatUsd,
+  formatDisplayCurrency,
   formatTokens as formatCompactNumber,
+  isLocalDisplayCurrencyActive,
 } from '../../utils/format';
 import { AntigravityLogo, ModelVendorIcon } from '../icons/BrandIcons';
+
+function formatUsd(usd: number | null | undefined, decimals?: number): string {
+  return formatDisplayCurrency(usd, {
+    decimals: isLocalDisplayCurrencyActive() ? undefined : decimals,
+  });
+}
 
 function formatActiveDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '0s';

@@ -84,7 +84,6 @@ import type {
   OpsHealthSummaryResponse,
   OpsSettings,
   Organization,
-  OverviewStats,
   PaginatedDevicesResponse,
   PaginatedKeysResponse,
   PaginatedToolLogsResponse,
@@ -328,28 +327,6 @@ export async function getHealth(): Promise<HealthResponse> {
 
 export async function getCapabilities(): Promise<OpsCapabilities> {
   return requestJson<OpsCapabilities>('/api/v1/ops/capabilities');
-}
-
-export interface OverviewQueryParams {
-  range?: UsageTimeRange;
-  month?: string;
-  scopeType?: 'org' | 'bu' | 'team';
-  scopeId?: string;
-  source?: TelemetrySourceId;
-}
-
-export async function getOverview(
-  params?: OverviewQueryParams,
-  options?: { signal?: AbortSignal },
-): Promise<OverviewStats> {
-  const qs = toQueryString({
-    range: params?.range,
-    month: params?.month,
-    scopeType: params?.scopeType,
-    scopeId: params?.scopeId,
-    source: params?.source,
-  });
-  return requestJson<OverviewStats>(`/api/v1/overview${qs}`, { signal: options?.signal });
 }
 
 export interface UsageAnalyticsParams {

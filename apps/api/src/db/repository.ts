@@ -300,6 +300,7 @@ export interface RotateDeviceRefreshTokenInput {
   newRefreshTokenHash: string;
   newRefreshExpiresAt: string;
   lastSeenAt?: string;
+  clientVersion?: string;
 }
 
 export type BrokerEnrollmentStatus = 'pending' | 'approved' | 'consumed' | 'expired';
@@ -528,6 +529,7 @@ export interface ControlPlaneRepository {
   deleteUser(userId: string): Promise<boolean>;
   getUserPasswordHashByEmail(email: string): Promise<string | null>;
   setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void>;
+  bumpUserSessionVersion(userId: string): Promise<number>;
 
   // Budget Policies
   listBudgetPolicies(): Promise<BudgetPolicy[]>;
@@ -998,6 +1000,7 @@ function mapUserRow(r: SqlRow): User {
     identityConflict: toBool(r.identity_conflict),
     identityConflictDetail: toNullStr(r.identity_conflict_detail),
     hasLocalPassword: Boolean(r.password_hash),
+    sessionVersion: Math.max(1, Math.round(toNum(r.session_version, 1))),
     lastIdpSyncAt: toStr(r.last_idp_sync_at),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
@@ -1873,6 +1876,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         authoritative_source_id  TEXT,
         identity_conflict        INTEGER NOT NULL DEFAULT 0,
         identity_conflict_detail TEXT,
+        session_version          INTEGER NOT NULL DEFAULT 1,
         org_id                   TEXT NOT NULL REFERENCES organizations(org_id),
         bu_id                    TEXT NOT NULL REFERENCES business_units(bu_id),
         team_id                  TEXT NOT NULL REFERENCES teams(team_id),
@@ -2410,6 +2414,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!userCols.some((c) => toStr(c.name) === 'identity_conflict_detail')) {
       this.db.exec('ALTER TABLE users ADD COLUMN identity_conflict_detail TEXT;');
+    }
+    if (!userCols.some((c) => toStr(c.name) === 'session_version')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;');
     }
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_citizen_id_hash ON users (citizen_id_hash) WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';",
@@ -3484,6 +3491,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?')
       .run(passwordHash, now, userId);
+  }
+
+  public async bumpUserSessionVersion(userId: string): Promise<number> {
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        'UPDATE users SET session_version = COALESCE(session_version, 1) + 1, updated_at = ? WHERE user_id = ?',
+      )
+      .run(now, userId);
+    const row = this.conn()
+      .prepare('SELECT session_version FROM users WHERE user_id = ?')
+      .get(userId) as SqlRow | undefined;
+    return Math.max(1, Math.round(toNum(row?.session_version, 1)));
   }
 
   // -------------------------------------------------------------------------
@@ -6883,27 +6903,35 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     input: RotateDeviceRefreshTokenInput,
   ): Promise<EnrolledDeviceRecord | null> {
     const nowIso = input.lastSeenAt ?? new Date().toISOString();
-    const clauses = ["device_id = ?", "status = 'active'"];
+    const trimmedClientVersion = input.clientVersion?.trim() || '';
+    const setClauses = [
+      'prev_refresh_token_hash = refresh_token_hash',
+      'prev_refresh_rotated_at = ?',
+      'refresh_token_hash = ?',
+      'refresh_expires_at = ?',
+      'last_seen_at = ?',
+    ];
     const params: Array<string> = [
       nowIso,
       input.newRefreshTokenHash,
       input.newRefreshExpiresAt,
       nowIso,
-      deviceId,
     ];
+    if (trimmedClientVersion) {
+      setClauses.push('client_version = ?');
+      params.push(trimmedClientVersion);
+    }
+    const whereClauses = ['device_id = ?', "status = 'active'"];
+    params.push(deviceId);
     if (input.expectedRefreshTokenHash !== undefined) {
-      clauses.push('refresh_token_hash = ?');
+      whereClauses.push('refresh_token_hash = ?');
       params.push(input.expectedRefreshTokenHash);
     }
     const result = this.conn()
       .prepare(
         `UPDATE enrolled_devices
-         SET prev_refresh_token_hash = refresh_token_hash,
-             prev_refresh_rotated_at = ?,
-             refresh_token_hash = ?,
-             refresh_expires_at = ?,
-             last_seen_at = ?
-         WHERE ${clauses.join(' AND ')}`,
+         SET ${setClauses.join(', ')}
+         WHERE ${whereClauses.join(' AND ')}`,
       )
       .run(...params);
     if (Number(result.changes) === 0) return null;
