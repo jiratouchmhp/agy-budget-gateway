@@ -7,23 +7,41 @@ import {
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_OPS_SETTINGS,
   computeActiveTopupUsd,
+  type AccessReviewCampaign,
+  type AccessReviewCampaignStatus,
+  type AccessReviewItem,
+  type AccessReviewItemDecision,
+  type AccessReviewScopeType,
+  type AccessReviewWithItems,
   type AccountLinkingPolicy,
+  type AdminApiToken,
+  type AdminApiTokenStatus,
   type AdminAuditEvent,
   type AuthPhase,
+  type BillingPeriodClosure,
+  type BillingPeriodClosureStatus,
   type BudgetAlertEvent,
   type BudgetDecision,
+  type BudgetEnforcementMode,
   type BudgetPolicy,
   type BusinessUnit,
+  type CommitmentPool,
+  type CommitmentPoolStatus,
+  type CommitmentType,
+  type CreateAccessReviewCampaignInput,
   type CreateBUInput,
+  type CreateCommitmentPoolInput,
   type CreateIdpGroupMappingInput,
   type CreateIdpSourceInput,
   type CreateModelCatalogInput,
+  type CreateModelPricingHistoryInput,
   type CreateOrgInput,
   type CreatePartnerFederationInput,
   type CreateServiceAccountInput,
   type CreateTeamInput,
   type CreateUserInput,
   type CrossSourceOffboardPolicy,
+  type DecideAccessReviewItemInput,
   type DeploymentProfile,
   type DisplayCurrency,
   type EnforcementScope,
@@ -35,6 +53,7 @@ import {
   type FinOpsAnomalyType,
   type FinOpsEvent,
   type FinOpsStatusClass,
+  type FinOpsWorkflowType,
   type HourlyDemandPoint,
   type IdpConfig,
   type IdpGroupMapping,
@@ -50,6 +69,7 @@ import {
   type ModelEgressBoundary,
   type ModelLifecycleStatus,
   type ModelLiveTestStatus,
+  type ModelPricingHistoryEntry,
   type ModelProvider,
   type ModelWireProtocol,
   type MultiIdpConflictPolicy,
@@ -91,6 +111,7 @@ import {
   type UpdateTeamInput,
   type UpdateUserInput,
   type UnmappedUserPolicy,
+  type UpsertBillingPeriodClosureInput,
   type UpsertBudgetPolicyInput,
   type UpsertFinOpsAnomalyInput,
   type UpsertSocCaseTriageInput,
@@ -472,6 +493,36 @@ export interface UpdateProviderCredentialRecordInput {
   expiresAt?: string | null;
 }
 
+export interface CreateAdminApiTokenRecordInput {
+  tokenId?: string;
+  name: string;
+  tokenPrefix: string;
+  tokenHash: string;
+  role: UserRole;
+  buId?: string | null;
+  scopes?: string[];
+  ownerUserId?: string | null;
+  expiresAt?: string | null;
+  createdAt?: string;
+}
+
+export interface CreateAccessReviewItemSeed {
+  itemId?: string;
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  buId: string;
+  teamId: string;
+  currentRole: UserRole;
+  currentStatus: UserStatus;
+  activeKeyCount?: number;
+  activeDeviceCount?: number;
+}
+
+export interface CreateAccessReviewCampaignRecordInput extends CreateAccessReviewCampaignInput {
+  items?: CreateAccessReviewItemSeed[];
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -542,6 +593,9 @@ export interface ControlPlaneRepository {
   getUserPasswordHashByEmail(email: string): Promise<string | null>;
   setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void>;
   bumpUserSessionVersion(userId: string): Promise<number>;
+  getUserMfaSecret(userId: string): Promise<string | null>;
+  updateUserMfa(userId: string, secretEnc: string | null, enabled: boolean): Promise<void>;
+  setUserMustChangePassword(userId: string, flag: boolean): Promise<void>;
 
   // Budget Policies
   listBudgetPolicies(): Promise<BudgetPolicy[]>;
@@ -699,6 +753,10 @@ export interface ControlPlaneRepository {
     modelId?: string;
     budgetAction?: BudgetDecision;
     httpStatusClass?: FinOpsStatusClass;
+    repoSlug?: string;
+    projectTag?: string;
+    workflowType?: FinOpsWorkflowType;
+    conversationId?: string;
     search?: string;
     limit?: number;
     offset?: number;
@@ -904,6 +962,63 @@ export interface ControlPlaneRepository {
     codeHash: string,
     consumedAt?: string,
   ): Promise<PartnerSsoCodeRecord | null>;
+
+  // Wave 3: Enterprise Rate Cards (Model Pricing History)
+  listModelPricingHistory(modelId?: string): Promise<ModelPricingHistoryEntry[]>;
+  insertModelPricingHistory(
+    input: CreateModelPricingHistoryInput & { createdAt?: string },
+  ): Promise<ModelPricingHistoryEntry>;
+
+  // Wave 3: CUD / GSU / Enterprise Commitment Pools
+  listCommitmentPools(filter?: {
+    status?: CommitmentPoolStatus;
+    provider?: string;
+  }): Promise<CommitmentPool[]>;
+  getCommitmentPool(commitmentId: string): Promise<CommitmentPool | null>;
+  createCommitmentPool(input: CreateCommitmentPoolInput): Promise<CommitmentPool>;
+  deleteCommitmentPool(commitmentId: string): Promise<boolean>;
+
+  // Wave 3: Month-End Accounting Locks
+  listBillingPeriodClosures(): Promise<BillingPeriodClosure[]>;
+  getBillingPeriodClosure(billingMonth: string): Promise<BillingPeriodClosure | null>;
+  upsertBillingPeriodClosure(
+    input: UpsertBillingPeriodClosureInput,
+  ): Promise<BillingPeriodClosure>;
+  upsertBillingPeriodClosure(
+    billingMonth: string,
+    input: Omit<UpsertBillingPeriodClosureInput, 'billingMonth'>,
+  ): Promise<BillingPeriodClosure>;
+
+  // Wave 3: Scoped Programmatic Admin API Tokens
+  listAdminApiTokens(filter?: {
+    status?: AdminApiTokenStatus;
+    ownerUserId?: string;
+    buId?: string;
+  }): Promise<AdminApiToken[]>;
+  createAdminApiToken(input: CreateAdminApiTokenRecordInput): Promise<AdminApiToken>;
+  revokeAdminApiToken(tokenId: string): Promise<AdminApiToken | null>;
+  findActiveAdminApiTokenByHash(hash: string): Promise<AdminApiToken | null>;
+  touchAdminApiTokenLastUsed(tokenId: string, atIso?: string): Promise<void>;
+
+  // Wave 3: Quarterly Access Certification Campaigns
+  listAccessReviews(filter?: {
+    status?: AccessReviewCampaignStatus;
+    scopeType?: AccessReviewScopeType;
+    scopeId?: string;
+  }): Promise<AccessReviewCampaign[]>;
+  getAccessReviewWithItems(reviewId: string): Promise<AccessReviewWithItems | null>;
+  createAccessReviewCampaign(
+    input: CreateAccessReviewCampaignRecordInput,
+  ): Promise<AccessReviewWithItems>;
+  decideAccessReviewItem(
+    itemId: string,
+    input: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null>;
+  decideAccessReviewItem(
+    reviewId: string,
+    itemId: string,
+    input: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null>;
 }
 
 export function slugify(prefix: string, name: string): string {
@@ -924,6 +1039,8 @@ export function defaultSourceNameForProvider(provider: IdpProvider): string {
       return 'Microsoft Entra ID';
     case 'generic_oidc':
       return 'Generic OIDC SSO';
+    case 'saml_sso':
+      return 'SAML 2.0 SSO';
     case 'standalone_local':
       return 'Standalone Local';
     case 'self_serve':
@@ -1075,6 +1192,8 @@ function mapUserRow(r: SqlRow): User {
     identityConflict: toBool(r.identity_conflict),
     identityConflictDetail: toNullStr(r.identity_conflict_detail),
     hasLocalPassword: Boolean(r.password_hash),
+    mfaEnabled: toBool(r.mfa_enabled),
+    mustChangePassword: toBool(r.must_change_password),
     sessionVersion: Math.max(1, Math.round(toNum(r.session_version, 1))),
     lastIdpSyncAt: toStr(r.last_idp_sync_at),
     createdAt: toStr(r.created_at),
@@ -1150,6 +1269,9 @@ function mapPolicyRow(r: SqlRow): BudgetPolicy {
       r.max_cost_usd_per_request === null || r.max_cost_usd_per_request === undefined
         ? null
         : toNum(r.max_cost_usd_per_request),
+    enforcementMode: (toStr(r.enforcement_mode) === 'shadow'
+      ? 'shadow'
+      : 'enforce') as BudgetEnforcementMode,
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -1467,6 +1589,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
         ? null
         : toNum(r.topup_org_admin_threshold_usd),
     minClientVersion: toNullStr(r.min_client_version),
+    billingCycleStartDay: Math.min(28, Math.max(1, Math.round(toNum(r.billing_cycle_start_day, 1)))),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -1603,6 +1726,9 @@ function mapIdpSourceRow(r: SqlRow): IdpSourceConfig {
     oidcScopes: toStr(r.oidc_scopes),
     oidcAcrValues: toStr(r.oidc_acr_values),
     oidcCitizenIdClaim: toStr(r.oidc_citizen_id_claim),
+    samlEntityId: toNullStr(r.saml_entity_id),
+    samlSsoUrl: toNullStr(r.saml_sso_url),
+    samlCertificatePem: toNullStr(r.saml_certificate_pem),
     clientSecretRef: toNullStr(r.client_secret_ref),
     scimEnabled: toBool(r.scim_enabled),
     scimTokenConfigured: Boolean(toNullStr(r.scim_token_hash)),
@@ -1684,6 +1810,19 @@ function mapIssuedKeyRow(r: SqlRow): IssuedKey {
   };
 }
 
+function toFinOpsWorkflowType(raw: unknown): FinOpsWorkflowType | null {
+  const s = toStr(raw);
+  if (
+    s === 'interactive_ide' ||
+    s === 'ci_agent' ||
+    s === 'background_subagent' ||
+    s === 'api'
+  ) {
+    return s;
+  }
+  return null;
+}
+
 function mapFinOpsRow(r: SqlRow): FinOpsEvent {
   return {
     eventId: toStr(r.event_id),
@@ -1721,6 +1860,10 @@ function mapFinOpsRow(r: SqlRow): FinOpsEvent {
       r.tool_schema_est_tokens !== undefined && r.tool_schema_est_tokens !== null
         ? toNum(r.tool_schema_est_tokens)
         : null,
+    repoSlug: toNullStr(r.repo_slug),
+    projectTag: toNullStr(r.project_tag),
+    workflowType: toFinOpsWorkflowType(r.workflow_type),
+    conversationId: toNullStr(r.conversation_id),
   };
 }
 
@@ -2013,6 +2156,156 @@ function mapPartnerSsoCodeRow(r: SqlRow): PartnerSsoCodeRecord {
   };
 }
 
+function mapModelPricingHistoryRow(r: SqlRow): ModelPricingHistoryEntry {
+  return {
+    pricingId: toStr(r.pricing_id),
+    modelId: toStr(r.model_id),
+    effectiveFrom: toStr(r.effective_from),
+    inputUsdPer1m: toNum(r.input_usd_per_1m),
+    outputUsdPer1m: toNum(r.output_usd_per_1m),
+    cachedInputUsdPer1m: toNum(r.cached_input_usd_per_1m),
+    thinkingOutputUsdPer1m: toNum(r.thinking_output_usd_per_1m),
+    contractedDiscountPct: toNum(r.contracted_discount_pct, 0),
+    pricingCategory: toStr(r.pricing_category, 'Standard') || 'Standard',
+    note: toNullStr(r.note),
+    createdBy: toNullStr(r.created_by),
+    createdAt: toStr(r.created_at),
+  };
+}
+
+function toCommitmentType(raw: unknown): CommitmentType {
+  const s = toStr(raw);
+  if (s === 'provisioned_throughput_gsu' || s === 'enterprise_commit') return s;
+  return 'gcp_cud';
+}
+
+function mapCommitmentPoolRow(r: SqlRow): CommitmentPool {
+  return {
+    commitmentId: toStr(r.commitment_id),
+    name: toStr(r.name),
+    provider: toStr(r.provider),
+    modelFamily: toNullStr(r.model_family),
+    commitmentType: toCommitmentType(r.commitment_type),
+    monthlyCommitmentUsd: toNum(r.monthly_commitment_usd),
+    discountPct: toNum(r.discount_pct, 0),
+    effectiveFrom: toStr(r.effective_from),
+    effectiveTo: toNullStr(r.effective_to),
+    status: (toStr(r.status) === 'expired' ? 'expired' : 'active') as CommitmentPoolStatus,
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapBillingPeriodClosureRow(r: SqlRow): BillingPeriodClosure {
+  const fx = toNum(r.frozen_fx_rate, 1);
+  return {
+    billingMonth: toStr(r.billing_month),
+    status: (toStr(r.status) === 'locked' ? 'locked' : 'open') as BillingPeriodClosureStatus,
+    frozenCurrency: toDisplayCurrency(r.frozen_currency),
+    frozenFxRate: fx > 0 ? fx : 1,
+    totalSpendUsd: toNum(r.total_spend_usd),
+    totalBudgetUsd: toNum(r.total_budget_usd),
+    disputeNotes: toNullStr(r.dispute_notes),
+    exportSha256: toNullStr(r.export_sha256),
+    lockedBy: toNullStr(r.locked_by),
+    lockedAt: toNullStr(r.locked_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapAdminApiTokenRow(r: SqlRow): AdminApiToken {
+  const rawScopes = parseJson<unknown>(r.scopes_json, []);
+  const scopes = Array.isArray(rawScopes)
+    ? Array.from(new Set(rawScopes.map((s) => toStr(s).trim()).filter(Boolean)))
+    : [];
+  return {
+    tokenId: toStr(r.token_id),
+    name: toStr(r.name),
+    tokenPrefix: toStr(r.token_prefix),
+    role: toStr(r.role) as UserRole,
+    buId: toNullStr(r.bu_id),
+    scopes,
+    ownerUserId: toNullStr(r.owner_user_id),
+    expiresAt: toNullStr(r.expires_at),
+    lastUsedAt: toNullStr(r.last_used_at),
+    status: (toStr(r.status) === 'revoked' ? 'revoked' : 'active') as AdminApiTokenStatus,
+    createdAt: toStr(r.created_at),
+  };
+}
+
+function toAccessReviewStatus(raw: unknown): AccessReviewCampaignStatus {
+  const s = toStr(raw);
+  if (s === 'in_progress' || s === 'completed' || s === 'canceled') return s;
+  return 'open';
+}
+
+function toAccessReviewScopeType(raw: unknown): AccessReviewScopeType {
+  const s = toStr(raw);
+  if (s === 'bu' || s === 'team') return s;
+  return 'org';
+}
+
+function toAccessReviewDecision(raw: unknown): AccessReviewItemDecision {
+  const s = toStr(raw);
+  if (s === 'certify' || s === 'revoke' || s === 'downgrade') return s;
+  return 'pending';
+}
+
+function mapAccessReviewCampaignRow(r: SqlRow): AccessReviewCampaign {
+  return {
+    reviewId: toStr(r.review_id),
+    name: toStr(r.name),
+    quarterLabel: toStr(r.quarter_label),
+    scopeType: toAccessReviewScopeType(r.scope_type),
+    scopeId: toStr(r.scope_id),
+    status: toAccessReviewStatus(r.status),
+    dueDate: toNullStr(r.due_date),
+    createdBy: toStr(r.created_by),
+    createdAt: toStr(r.created_at),
+    completedAt: toNullStr(r.completed_at),
+    updatedAt: toStr(r.updated_at),
+    ...(r.total_items !== undefined ? { totalItems: Math.round(toNum(r.total_items, 0)) } : {}),
+    ...(r.pending_items !== undefined ? { pendingItems: Math.round(toNum(r.pending_items, 0)) } : {}),
+    ...(r.certified_items !== undefined
+      ? { certifiedItems: Math.round(toNum(r.certified_items, 0)) }
+      : {}),
+    ...(r.revoked_items !== undefined ? { revokedItems: Math.round(toNum(r.revoked_items, 0)) } : {}),
+    ...(r.downgraded_items !== undefined
+      ? { downgradedItems: Math.round(toNum(r.downgraded_items, 0)) }
+      : {}),
+  };
+}
+
+function mapAccessReviewItemRow(r: SqlRow): AccessReviewItem {
+  return {
+    itemId: toStr(r.item_id),
+    reviewId: toStr(r.review_id),
+    userId: toStr(r.user_id),
+    userEmail: toStr(r.user_email),
+    displayName: toStr(r.display_name),
+    buId: toStr(r.bu_id),
+    teamId: toStr(r.team_id),
+    currentRole: toStr(r.user_role) as UserRole,
+    currentStatus: toStr(r.current_status) as UserStatus,
+    activeKeyCount: Math.round(toNum(r.active_key_count, 0)),
+    activeDeviceCount: Math.round(toNum(r.active_device_count, 0)),
+    decision: toAccessReviewDecision(r.decision),
+    newRole: toNullStr(r.new_role) as UserRole | null,
+    reviewerEmail: toNullStr(r.reviewer_email),
+    decisionNote: toNullStr(r.decision_note),
+    decidedAt: toNullStr(r.decided_at),
+    createdAt: toStr(r.created_at),
+  };
+}
+
+function deriveQuarterLabel(iso: string): string {
+  const dt = new Date(iso);
+  const year = Number.isNaN(dt.getTime()) ? new Date().getUTCFullYear() : dt.getUTCFullYear();
+  const month = Number.isNaN(dt.getTime()) ? new Date().getUTCMonth() : dt.getUTCMonth();
+  const q = Math.floor(month / 3) + 1;
+  return `${year}-Q${q}`;
+}
+
 /**
  * Local persistent repository backed by Node 24's built-in `node:sqlite` (`DatabaseSync`).
  * Zero native compilation required; provides 100% real SQL persistence across restarts.
@@ -2078,11 +2371,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
       CREATE TABLE IF NOT EXISTS users (
         user_id                  TEXT PRIMARY KEY,
-        idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         idp_subject              TEXT NOT NULL,
         email                    TEXT NOT NULL UNIQUE,
         display_name             TEXT NOT NULL,
         password_hash            TEXT,
+        mfa_secret_enc           TEXT,
+        mfa_enabled              INTEGER NOT NULL DEFAULT 0,
+        must_change_password     INTEGER NOT NULL DEFAULT 0,
         citizen_id_hash          TEXT,
         authoritative_source_id  TEXT,
         identity_conflict        INTEGER NOT NULL DEFAULT 0,
@@ -2102,7 +2398,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
       CREATE TABLE IF NOT EXISTS idp_config (
         id                             TEXT PRIMARY KEY,
-        active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         entra_tenant_id                TEXT NOT NULL,
         entra_client_id                TEXT NOT NULL,
         entra_issuer_url               TEXT NOT NULL,
@@ -2140,7 +2436,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE TABLE IF NOT EXISTS idp_sources (
         source_id                     TEXT PRIMARY KEY,
         name                          TEXT NOT NULL,
-        provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         enabled                       INTEGER NOT NULL DEFAULT 1,
         is_primary                    INTEGER NOT NULL DEFAULT 0,
         priority                      INTEGER NOT NULL DEFAULT 100,
@@ -2157,6 +2453,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         oidc_scopes                   TEXT NOT NULL DEFAULT '',
         oidc_acr_values               TEXT NOT NULL DEFAULT '',
         oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
+        saml_entity_id                TEXT,
+        saml_sso_url                  TEXT,
+        saml_certificate_pem          TEXT,
         client_secret_ref             TEXT,
         scim_enabled                  INTEGER NOT NULL DEFAULT 0,
         scim_token_hash               TEXT,
@@ -2180,7 +2479,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE TABLE IF NOT EXISTS idp_group_mappings (
         mapping_id      TEXT PRIMARY KEY,
         source_id       TEXT,
-        idp_provider    TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_provider    TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         idp_group_id    TEXT NOT NULL,
         idp_group_name  TEXT NOT NULL,
         org_id          TEXT NOT NULL REFERENCES organizations(org_id),
@@ -2196,7 +2495,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         identity_id      TEXT PRIMARY KEY,
         user_id          TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
         source_id        TEXT,
-        idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         idp_subject      TEXT NOT NULL,
         external_email   TEXT NOT NULL,
         email_verified   INTEGER NOT NULL DEFAULT 1,
@@ -2233,6 +2532,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         max_tool_schema_est_tokens    INTEGER,
         max_input_tokens_per_request  INTEGER,
         max_cost_usd_per_request      REAL,
+        enforcement_mode              TEXT NOT NULL DEFAULT 'enforce',
         updated_by                    TEXT,
         updated_at             TEXT NOT NULL,
         UNIQUE (scope_type, scope_id)
@@ -2338,6 +2638,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         topup_bu_admin_threshold_usd    REAL,
         topup_org_admin_threshold_usd   REAL,
         min_client_version              TEXT,
+        billing_cycle_start_day         INTEGER NOT NULL DEFAULT 1,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -2487,7 +2788,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         estimated_usd        REAL NOT NULL DEFAULT 0,
         cache_savings_usd    REAL NOT NULL DEFAULT 0,
         latency_ms           INTEGER NOT NULL DEFAULT 0,
-        http_status          INTEGER NOT NULL DEFAULT 200
+        http_status          INTEGER NOT NULL DEFAULT 200,
+        tool_call_count      INTEGER NOT NULL DEFAULT 0,
+        tool_names_json      TEXT,
+        declared_tool_count  INTEGER,
+        tool_schema_est_tokens INTEGER,
+        repo_slug            TEXT,
+        project_tag          TEXT,
+        workflow_type        TEXT,
+        conversation_id      TEXT
       );
 
       CREATE TABLE IF NOT EXISTS soc_audit_events (
@@ -2641,6 +2950,99 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         termination_reason      TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS model_pricing_history (
+        pricing_id                 TEXT PRIMARY KEY,
+        model_id                   TEXT NOT NULL,
+        effective_from             TEXT NOT NULL,
+        input_usd_per_1m           REAL NOT NULL,
+        output_usd_per_1m          REAL NOT NULL,
+        cached_input_usd_per_1m    REAL NOT NULL DEFAULT 0,
+        thinking_output_usd_per_1m REAL NOT NULL DEFAULT 0,
+        contracted_discount_pct    REAL NOT NULL DEFAULT 0,
+        pricing_category           TEXT NOT NULL DEFAULT 'Standard',
+        note                       TEXT,
+        created_by                 TEXT,
+        created_at                 TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS commitment_pools (
+        commitment_id           TEXT PRIMARY KEY,
+        name                    TEXT NOT NULL,
+        provider                TEXT NOT NULL,
+        model_family            TEXT,
+        commitment_type         TEXT NOT NULL CHECK (commitment_type IN ('gcp_cud', 'provisioned_throughput_gsu', 'enterprise_commit')),
+        monthly_commitment_usd  REAL NOT NULL,
+        discount_pct            REAL NOT NULL DEFAULT 0,
+        effective_from          TEXT NOT NULL,
+        effective_to            TEXT,
+        status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired')),
+        created_at              TEXT NOT NULL,
+        updated_at              TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS billing_period_closures (
+        billing_month     TEXT PRIMARY KEY,
+        status            TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'locked')),
+        frozen_currency   TEXT NOT NULL DEFAULT 'USD',
+        frozen_fx_rate    REAL NOT NULL DEFAULT 1,
+        total_spend_usd   REAL NOT NULL DEFAULT 0,
+        total_budget_usd  REAL NOT NULL DEFAULT 0,
+        dispute_notes     TEXT,
+        export_sha256     TEXT,
+        locked_by         TEXT,
+        locked_at         TEXT,
+        updated_at        TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_api_tokens (
+        token_id       TEXT PRIMARY KEY,
+        name           TEXT NOT NULL,
+        token_prefix   TEXT NOT NULL,
+        token_hash     TEXT NOT NULL UNIQUE,
+        role           TEXT NOT NULL,
+        bu_id          TEXT,
+        scopes_json    TEXT NOT NULL DEFAULT '[]',
+        owner_user_id  TEXT,
+        expires_at     TEXT,
+        last_used_at   TEXT,
+        status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+        created_at     TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS access_reviews (
+        review_id      TEXT PRIMARY KEY,
+        name           TEXT NOT NULL,
+        quarter_label  TEXT NOT NULL,
+        scope_type     TEXT NOT NULL DEFAULT 'org' CHECK (scope_type IN ('org', 'bu', 'team')),
+        scope_id       TEXT NOT NULL,
+        status         TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'completed', 'canceled')),
+        due_date       TEXT,
+        created_by     TEXT NOT NULL,
+        created_at     TEXT NOT NULL,
+        completed_at   TEXT,
+        updated_at     TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS access_review_items (
+        item_id              TEXT PRIMARY KEY,
+        review_id            TEXT NOT NULL REFERENCES access_reviews(review_id) ON DELETE CASCADE,
+        user_id              TEXT NOT NULL,
+        user_email           TEXT NOT NULL,
+        display_name         TEXT NOT NULL,
+        bu_id                TEXT NOT NULL,
+        team_id              TEXT NOT NULL,
+        user_role            TEXT NOT NULL,
+        current_status       TEXT NOT NULL,
+        active_key_count     INTEGER NOT NULL DEFAULT 0,
+        active_device_count  INTEGER NOT NULL DEFAULT 0,
+        decision             TEXT NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending', 'certify', 'revoke', 'downgrade')),
+        new_role             TEXT,
+        reviewer_email       TEXT,
+        decision_note        TEXT,
+        decided_at           TEXT,
+        created_at           TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_finops_ts ON finops_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_user_ts ON finops_events (user_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -2674,6 +3076,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_finops_anomalies_scope ON finops_anomalies (scope_type, scope_id, detected_at DESC);
       CREATE INDEX IF NOT EXISTS idx_service_accounts_scope ON service_accounts (org_id, bu_id, team_id, status);
       CREATE INDEX IF NOT EXISTS idx_service_accounts_issuer ON service_accounts (wif_issuer, status);
+      CREATE INDEX IF NOT EXISTS idx_model_pricing_history_model_eff ON model_pricing_history (model_id, effective_from DESC);
+      CREATE INDEX IF NOT EXISTS idx_commitment_pools_status ON commitment_pools (status, provider);
+      CREATE INDEX IF NOT EXISTS idx_admin_api_tokens_hash ON admin_api_tokens (token_hash);
+      CREATE INDEX IF NOT EXISTS idx_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_access_reviews_status ON access_reviews (status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_access_review_items_review ON access_review_items (review_id, decision);
     `);
 
     // Idempotent column migrations for existing local SQLite databases
@@ -2702,6 +3110,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!userCols.some((c) => toStr(c.name) === 'session_version')) {
       this.db.exec('ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;');
+    }
+    if (!userCols.some((c) => toStr(c.name) === 'mfa_secret_enc')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN mfa_secret_enc TEXT;');
+    }
+    if (!userCols.some((c) => toStr(c.name) === 'mfa_enabled')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!userCols.some((c) => toStr(c.name) === 'must_change_password')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;');
     }
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_citizen_id_hash ON users (citizen_id_hash) WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';",
@@ -2857,6 +3274,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'min_client_version')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN min_client_version TEXT;');
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'billing_cycle_start_day')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN billing_cycle_start_day INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
     const idpMigrations: Array<[string, string]> = [
@@ -2917,6 +3339,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!idpSourceColNames.has('scim_token_hash')) {
       this.db.exec('ALTER TABLE idp_sources ADD COLUMN scim_token_hash TEXT;');
     }
+    if (!idpSourceColNames.has('saml_entity_id')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN saml_entity_id TEXT;');
+    }
+    if (!idpSourceColNames.has('saml_sso_url')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN saml_sso_url TEXT;');
+    }
+    if (!idpSourceColNames.has('saml_certificate_pem')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN saml_certificate_pem TEXT;');
+    }
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_idp_sources_scim_hash ON idp_sources (scim_token_hash);',
     );
@@ -2942,6 +3373,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['max_tool_schema_est_tokens', 'ALTER TABLE budget_policies ADD COLUMN max_tool_schema_est_tokens INTEGER;'],
       ['max_input_tokens_per_request', 'ALTER TABLE budget_policies ADD COLUMN max_input_tokens_per_request INTEGER;'],
       ['max_cost_usd_per_request', 'ALTER TABLE budget_policies ADD COLUMN max_cost_usd_per_request REAL;'],
+      ['enforcement_mode', "ALTER TABLE budget_policies ADD COLUMN enforcement_mode TEXT NOT NULL DEFAULT 'enforce';"],
     ];
     for (const [colName, alterSql] of policyMigrations) {
       if (!policyColNames.has(colName)) {
@@ -2955,12 +3387,25 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['tool_names_json', 'ALTER TABLE finops_events ADD COLUMN tool_names_json TEXT;'],
       ['declared_tool_count', 'ALTER TABLE finops_events ADD COLUMN declared_tool_count INTEGER;'],
       ['tool_schema_est_tokens', 'ALTER TABLE finops_events ADD COLUMN tool_schema_est_tokens INTEGER;'],
+      ['repo_slug', 'ALTER TABLE finops_events ADD COLUMN repo_slug TEXT;'],
+      ['project_tag', 'ALTER TABLE finops_events ADD COLUMN project_tag TEXT;'],
+      ['workflow_type', 'ALTER TABLE finops_events ADD COLUMN workflow_type TEXT;'],
+      ['conversation_id', 'ALTER TABLE finops_events ADD COLUMN conversation_id TEXT;'],
     ];
     for (const [colName, alterSql] of finopsMigrations) {
       if (!finopsColNames.has(colName)) {
         this.db.exec(alterSql);
       }
     }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_finops_repo_ts ON finops_events (repo_slug, event_ts DESC);',
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_finops_project_ts ON finops_events (project_tag, event_ts DESC);',
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_finops_conv_ts ON finops_events (conversation_id, event_ts DESC);',
+    );
     const devCols = this.db.prepare('PRAGMA table_info(enrolled_devices)').all() as SqlRow[];
     if (!devCols.some((c) => toStr(c.name) === 'prev_refresh_rotated_at')) {
       this.db.exec('ALTER TABLE enrolled_devices ADD COLUMN prev_refresh_rotated_at TEXT;');
@@ -3171,6 +3616,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const db = this.conn();
       // NOTE: `admin_audit_events` is intentionally preserved (append-only audit trail).
       const tables = [
+        'access_review_items',
+        'access_reviews',
+        'admin_api_tokens',
+        'billing_period_closures',
+        'commitment_pools',
+        'model_pricing_history',
         'budget_alerts',
         'finops_anomalies',
         'trace_spans',
@@ -3676,14 +4127,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const identityConflict = Boolean(input.identityConflict);
     const identityConflictDetail = input.identityConflictDetail?.trim() || null;
     const statusSource: UserStatusSource = input.statusSource ?? 'idp';
+    const mustChangePassword = Boolean(input.mustChangePassword);
     const lastIdpSyncAt = input.lastIdpSyncAt ?? now;
     this.conn()
       .prepare(
         `INSERT INTO users (
            user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
            authoritative_source_id, identity_conflict, identity_conflict_detail,
+           must_change_password,
            org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         userId,
@@ -3695,6 +4148,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         authoritativeSourceId,
         identityConflict ? 1 : 0,
         identityConflictDetail,
+        mustChangePassword ? 1 : 0,
         input.orgId,
         input.buId,
         input.teamId,
@@ -3758,12 +4212,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         : (existing.identityConflictDetail ?? null);
     const nextStatusSource: UserStatusSource =
       input.statusSource ?? existing.statusSource ?? 'idp';
+    const nextMustChangePassword =
+      input.mustChangePassword !== undefined
+        ? Boolean(input.mustChangePassword)
+        : Boolean(existing.mustChangePassword);
     this.conn()
       .prepare(
         `UPDATE users
          SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, status_source = ?,
              citizen_id_hash = ?, authoritative_source_id = ?, identity_conflict = ?,
-             identity_conflict_detail = ?, last_idp_sync_at = ?, updated_at = ?
+             identity_conflict_detail = ?, must_change_password = ?, last_idp_sync_at = ?, updated_at = ?
          WHERE user_id = ?`,
       )
       .run(
@@ -3777,6 +4235,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         nextAuthoritativeSourceId,
         nextIdentityConflict ? 1 : 0,
         nextIdentityConflictDetail,
+        nextMustChangePassword ? 1 : 0,
         input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
         now,
         userId,
@@ -3841,6 +4300,33 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare('SELECT session_version FROM users WHERE user_id = ?')
       .get(userId) as SqlRow | undefined;
     return Math.max(1, Math.round(toNum(row?.session_version, 1)));
+  }
+
+  public async getUserMfaSecret(userId: string): Promise<string | null> {
+    const row = this.conn()
+      .prepare('SELECT mfa_secret_enc FROM users WHERE user_id = ?')
+      .get(userId) as SqlRow | undefined;
+    return row ? toNullStr(row.mfa_secret_enc) : null;
+  }
+
+  public async updateUserMfa(
+    userId: string,
+    secretEnc: string | null,
+    enabled: boolean,
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        'UPDATE users SET mfa_secret_enc = ?, mfa_enabled = ?, updated_at = ? WHERE user_id = ?',
+      )
+      .run(toTrimmedNull(secretEnc), enabled ? 1 : 0, now, userId);
+  }
+
+  public async setUserMustChangePassword(userId: string, flag: boolean): Promise<void> {
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare('UPDATE users SET must_change_password = ?, updated_at = ? WHERE user_id = ?')
+      .run(flag ? 1 : 0, now, userId);
   }
 
   // -------------------------------------------------------------------------
@@ -3929,6 +4415,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.maxCostUsdPerRequest !== undefined
         ? input.maxCostUsdPerRequest
         : (existing?.maxCostUsdPerRequest ?? null);
+    const enforcementMode: BudgetEnforcementMode =
+      input.enforcementMode ?? existing?.enforcementMode ?? 'enforce';
     const updatedBy = input.updatedBy ?? existing?.updatedBy ?? 'ops-admin';
 
     this.conn()
@@ -3940,8 +4428,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json,
            allowed_mcp_servers_json, blocked_mcp_servers_json, blocked_tools_json,
            max_tool_schema_est_tokens, max_input_tokens_per_request, max_cost_usd_per_request,
-           updated_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           enforcement_mode, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_type, scope_id) DO UPDATE SET
            monthly_usd_limit = excluded.monthly_usd_limit,
            monthly_uncapped = excluded.monthly_uncapped,
@@ -3965,6 +4453,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            max_tool_schema_est_tokens = excluded.max_tool_schema_est_tokens,
            max_input_tokens_per_request = excluded.max_input_tokens_per_request,
            max_cost_usd_per_request = excluded.max_cost_usd_per_request,
+           enforcement_mode = excluded.enforcement_mode,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -3994,6 +4483,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         maxToolSchemaEstTokens,
         maxInputTokensPerRequest,
         maxCostUsdPerRequest,
+        enforcementMode,
         updatedBy,
         now,
       );
@@ -4576,6 +5066,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.minClientVersion !== undefined
           ? toTrimmedNull(input.minClientVersion)
           : (current.minClientVersion ?? null),
+      billingCycleStartDay:
+        input.billingCycleStartDay !== undefined
+          ? Math.min(28, Math.max(1, Math.round(input.billingCycleStartDay)))
+          : (current.billingCycleStartDay ?? 1),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -4598,8 +5092,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-           min_client_version, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           min_client_version, billing_cycle_start_day, updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -4646,6 +5140,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            topup_bu_admin_threshold_usd = excluded.topup_bu_admin_threshold_usd,
            topup_org_admin_threshold_usd = excluded.topup_org_admin_threshold_usd,
            min_client_version = excluded.min_client_version,
+           billing_cycle_start_day = excluded.billing_cycle_start_day,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -4695,6 +5190,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.topupBuAdminThresholdUsd ?? null,
         next.topupOrgAdminThresholdUsd ?? null,
         next.minClientVersion ?? null,
+        next.billingCycleStartDay ?? 1,
         next.updatedBy ?? null,
         next.updatedAt,
       );
@@ -5593,6 +6089,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id, gcp_domain, gcp_customer_id,
            oidc_issuer_url, oidc_client_id, oidc_groups_claim,
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           saml_entity_id, saml_sso_url, saml_certificate_pem,
            client_secret_ref, scim_enabled,
            allow_local_self_registration, unmapped_user_policy, role_management_mode, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
@@ -5602,6 +6099,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          ) VALUES (
            ?, ?, ?, ?, ?, ?,
            ?, ?, ?, ?,
+           ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
@@ -5632,6 +6130,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.oidcScopes ?? '',
         input.oidcAcrValues ?? '',
         input.oidcCitizenIdClaim ?? '',
+        toTrimmedNull(input.samlEntityId),
+        toTrimmedNull(input.samlSsoUrl),
+        toTrimmedNull(input.samlCertificatePem),
         toTrimmedNull(input.clientSecretRef),
         (input.scimEnabled ?? false) ? 1 : 0,
         (input.allowLocalSelfRegistration ?? false) ? 1 : 0,
@@ -5720,6 +6221,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              gcp_client_id = ?, gcp_domain = ?, gcp_customer_id = ?,
              oidc_issuer_url = ?, oidc_client_id = ?, oidc_groups_claim = ?,
              oidc_scopes = ?, oidc_acr_values = ?, oidc_citizen_id_claim = ?,
+             saml_entity_id = ?, saml_sso_url = ?, saml_certificate_pem = ?,
              client_secret_ref = ?, scim_enabled = ?,
              allow_local_self_registration = ?, unmapped_user_policy = ?, role_management_mode = ?, default_team_id = ?,
              sync_interval_minutes = ?, auto_offboard_enabled = ?,
@@ -5748,6 +6250,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         patch.oidcScopes ?? existing.oidcScopes,
         patch.oidcAcrValues ?? existing.oidcAcrValues,
         patch.oidcCitizenIdClaim ?? existing.oidcCitizenIdClaim,
+        patch.samlEntityId !== undefined
+          ? toTrimmedNull(patch.samlEntityId)
+          : (existing.samlEntityId ?? null),
+        patch.samlSsoUrl !== undefined
+          ? toTrimmedNull(patch.samlSsoUrl)
+          : (existing.samlSsoUrl ?? null),
+        patch.samlCertificatePem !== undefined
+          ? toTrimmedNull(patch.samlCertificatePem)
+          : (existing.samlCertificatePem ?? null),
         patch.clientSecretRef !== undefined
           ? toTrimmedNull(patch.clientSecretRef)
           : (existing.clientSecretRef ?? null),
@@ -6258,8 +6769,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            user_id, user_email, client_surface, requested_model, served_model,
            provider, budget_action, triggered_scope, was_downgraded,
            input_tokens, cached_input_tokens, output_tokens, thinking_tokens,
-           cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status,
+           tool_call_count, tool_names_json, declared_tool_count, tool_schema_est_tokens,
+           repo_slug, project_tag, workflow_type, conversation_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         event.eventId,
@@ -6287,6 +6800,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         event.cacheSavingsUsd,
         event.latencyMs,
         event.httpStatus,
+        event.toolCallCount ?? 0,
+        event.toolNames ? JSON.stringify(event.toolNames) : null,
+        event.declaredToolCount ?? null,
+        event.toolSchemaEstTokens ?? null,
+        toTrimmedNull(event.repoSlug),
+        toTrimmedNull(event.projectTag),
+        toTrimmedNull(event.workflowType),
+        toTrimmedNull(event.conversationId),
       );
   }
 
@@ -6297,6 +6818,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     modelId?: string;
     budgetAction?: BudgetDecision;
     httpStatusClass?: FinOpsStatusClass;
+    repoSlug?: string;
+    projectTag?: string;
+    workflowType?: FinOpsWorkflowType;
+    conversationId?: string;
     search?: string;
     limit?: number;
     offset?: number;
@@ -6327,6 +6852,22 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('budget_action = ?');
       params.push(filter.budgetAction);
     }
+    if (filter?.repoSlug) {
+      clauses.push('repo_slug = ?');
+      params.push(filter.repoSlug);
+    }
+    if (filter?.projectTag) {
+      clauses.push('project_tag = ?');
+      params.push(filter.projectTag);
+    }
+    if (filter?.workflowType) {
+      clauses.push('workflow_type = ?');
+      params.push(filter.workflowType);
+    }
+    if (filter?.conversationId) {
+      clauses.push('conversation_id = ?');
+      params.push(filter.conversationId);
+    }
     if (filter?.httpStatusClass) {
       if (filter.httpStatusClass === '2xx') clauses.push('http_status >= 200 AND http_status < 300');
       else if (filter.httpStatusClass === '400') clauses.push('http_status = 400');
@@ -6350,9 +6891,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.search) {
       const q = `%${filter.search.toLowerCase()}%`;
       clauses.push(
-        '(LOWER(user_email) LIKE ? OR LOWER(requested_model) LIKE ? OR LOWER(served_model) LIKE ? OR LOWER(trace_id) LIKE ? OR LOWER(request_id) LIKE ?)',
+        `(LOWER(user_email) LIKE ? OR LOWER(requested_model) LIKE ? OR LOWER(served_model) LIKE ? OR LOWER(trace_id) LIKE ? OR LOWER(request_id) LIKE ? OR LOWER(COALESCE(repo_slug, '')) LIKE ? OR LOWER(COALESCE(project_tag, '')) LIKE ? OR LOWER(COALESCE(conversation_id, '')) LIKE ?)`,
       );
-      params.push(q, q, q, q, q);
+      params.push(q, q, q, q, q, q, q, q);
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -7648,7 +8189,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.toolCategory);
     }
     if (filter?.mcpServer) {
-      clauses.push('LOWER(COALESCE(mcp_server, "")) = LOWER(?)');
+      clauses.push(`LOWER(COALESCE(mcp_server, '')) = LOWER(?)`);
       params.push(filter.mcpServer);
     }
     if (filter?.status) {
@@ -7665,7 +8206,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (filter?.search) {
       clauses.push(
-        '(LOWER(tool_name) LIKE ? OR LOWER(COALESCE(mcp_server, "")) LIKE ? OR LOWER(user_email) LIKE ? OR LOWER(COALESCE(trace_id, "")) LIKE ? OR LOWER(COALESCE(error_code, "")) LIKE ?)',
+        `(LOWER(tool_name) LIKE ? OR LOWER(COALESCE(mcp_server, '')) LIKE ? OR LOWER(user_email) LIKE ? OR LOWER(COALESCE(trace_id, '')) LIKE ? OR LOWER(COALESCE(error_code, '')) LIKE ?)`,
       );
       const like = `%${filter.search.toLowerCase()}%`;
       params.push(like, like, like, like, like);
@@ -7819,7 +8360,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.search) {
       const q = `%${filter.search.trim().toLowerCase()}%`;
       clauses.push(
-        '(LOWER(d.device_name) LIKE ? OR LOWER(d.device_id) LIKE ? OR LOWER(d.os) LIKE ? OR LOWER(d.arch) LIKE ? OR LOWER(d.jwk_thumbprint) LIKE ? OR LOWER(COALESCE(u.email, "")) LIKE ? OR LOWER(COALESCE(u.display_name, "")) LIKE ?)',
+        `(LOWER(d.device_name) LIKE ? OR LOWER(d.device_id) LIKE ? OR LOWER(d.os) LIKE ? OR LOWER(d.arch) LIKE ? OR LOWER(d.jwk_thumbprint) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ? OR LOWER(COALESCE(u.display_name, '')) LIKE ?)`,
       );
       params.push(q, q, q, q, q, q, q);
     }
@@ -8267,5 +8808,607 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare('SELECT * FROM partner_sso_codes WHERE code_hash = ?')
       .get(trimmed) as SqlRow | undefined;
     return row ? mapPartnerSsoCodeRow(row) : null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Wave 3: Enterprise Rate Cards (Model Pricing History)
+  // -------------------------------------------------------------------------
+
+  public async listModelPricingHistory(modelId?: string): Promise<ModelPricingHistoryEntry[]> {
+    const trimmed = modelId?.trim();
+    const rows = trimmed
+      ? (this.conn()
+          .prepare(
+            `SELECT * FROM model_pricing_history
+             WHERE model_id = ?
+             ORDER BY effective_from DESC, created_at DESC`,
+          )
+          .all(trimmed) as SqlRow[])
+      : (this.conn()
+          .prepare(
+            `SELECT * FROM model_pricing_history
+             ORDER BY effective_from DESC, created_at DESC`,
+          )
+          .all() as SqlRow[]);
+    return rows.map(mapModelPricingHistoryRow);
+  }
+
+  public async insertModelPricingHistory(
+    input: CreateModelPricingHistoryInput & { createdAt?: string },
+  ): Promise<ModelPricingHistoryEntry> {
+    const now = input.createdAt ?? new Date().toISOString();
+    const pricingId = input.pricingId?.trim() || `prc-${crypto.randomUUID()}`;
+    const effectiveFrom = input.effectiveFrom?.trim() || now;
+    this.conn()
+      .prepare(
+        `INSERT INTO model_pricing_history (
+           pricing_id, model_id, effective_from,
+           input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m, thinking_output_usd_per_1m,
+           contracted_discount_pct, pricing_category, note, created_by, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        pricingId,
+        input.modelId.trim(),
+        effectiveFrom,
+        input.inputUsdPer1m,
+        input.outputUsdPer1m,
+        input.cachedInputUsdPer1m ?? 0,
+        input.thinkingOutputUsdPer1m ?? 0,
+        input.contractedDiscountPct ?? 0,
+        input.pricingCategory?.trim() || 'Standard',
+        toTrimmedNull(input.note),
+        toTrimmedNull(input.createdBy),
+        now,
+      );
+    const row = this.conn()
+      .prepare('SELECT * FROM model_pricing_history WHERE pricing_id = ?')
+      .get(pricingId) as SqlRow;
+    return mapModelPricingHistoryRow(row);
+  }
+
+  // -------------------------------------------------------------------------
+  // Wave 3: CUD / GSU / Enterprise Commitment Pools
+  // -------------------------------------------------------------------------
+
+  public async listCommitmentPools(filter?: {
+    status?: CommitmentPoolStatus;
+    provider?: string;
+  }): Promise<CommitmentPool[]> {
+    const clauses: string[] = [];
+    const params: Array<string> = [];
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.provider) {
+      clauses.push('LOWER(provider) = LOWER(?)');
+      params.push(filter.provider.trim());
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(`SELECT * FROM commitment_pools ${where} ORDER BY effective_from DESC, created_at DESC`)
+      .all(...params) as SqlRow[];
+    return rows.map(mapCommitmentPoolRow);
+  }
+
+  public async getCommitmentPool(commitmentId: string): Promise<CommitmentPool | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM commitment_pools WHERE commitment_id = ?')
+      .get(commitmentId) as SqlRow | undefined;
+    return row ? mapCommitmentPoolRow(row) : null;
+  }
+
+  public async createCommitmentPool(input: CreateCommitmentPoolInput): Promise<CommitmentPool> {
+    const now = new Date().toISOString();
+    const commitmentId = input.commitmentId?.trim() || slugify('cmt', input.name);
+    this.conn()
+      .prepare(
+        `INSERT INTO commitment_pools (
+           commitment_id, name, provider, model_family, commitment_type,
+           monthly_commitment_usd, discount_pct, effective_from, effective_to,
+           status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        commitmentId,
+        input.name.trim(),
+        input.provider.trim(),
+        toTrimmedNull(input.modelFamily),
+        input.commitmentType,
+        input.monthlyCommitmentUsd,
+        input.discountPct ?? 0,
+        input.effectiveFrom.trim(),
+        toTrimmedNull(input.effectiveTo),
+        input.status ?? 'active',
+        now,
+        now,
+      );
+    return (await this.getCommitmentPool(commitmentId))!;
+  }
+
+  public async deleteCommitmentPool(commitmentId: string): Promise<boolean> {
+    const result = this.conn()
+      .prepare('DELETE FROM commitment_pools WHERE commitment_id = ?')
+      .run(commitmentId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Wave 3: Month-End Accounting Locks (billing_period_closures)
+  // -------------------------------------------------------------------------
+
+  public async listBillingPeriodClosures(): Promise<BillingPeriodClosure[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM billing_period_closures ORDER BY billing_month DESC')
+      .all() as SqlRow[];
+    return rows.map(mapBillingPeriodClosureRow);
+  }
+
+  public async getBillingPeriodClosure(
+    billingMonth: string,
+  ): Promise<BillingPeriodClosure | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM billing_period_closures WHERE billing_month = ?')
+      .get(billingMonth.trim()) as SqlRow | undefined;
+    return row ? mapBillingPeriodClosureRow(row) : null;
+  }
+
+  public async upsertBillingPeriodClosure(
+    input: UpsertBillingPeriodClosureInput,
+  ): Promise<BillingPeriodClosure>;
+  public async upsertBillingPeriodClosure(
+    billingMonth: string,
+    input: Omit<UpsertBillingPeriodClosureInput, 'billingMonth'>,
+  ): Promise<BillingPeriodClosure>;
+  public async upsertBillingPeriodClosure(
+    monthOrInput: string | UpsertBillingPeriodClosureInput,
+    maybeInput?: Omit<UpsertBillingPeriodClosureInput, 'billingMonth'>,
+  ): Promise<BillingPeriodClosure> {
+    const input: UpsertBillingPeriodClosureInput =
+      typeof monthOrInput === 'string'
+        ? { ...maybeInput!, billingMonth: monthOrInput }
+        : monthOrInput;
+    const billingMonth = input.billingMonth.trim();
+    const existing = await this.getBillingPeriodClosure(billingMonth);
+    const now = new Date().toISOString();
+    const status: BillingPeriodClosureStatus = input.status;
+    const frozenCurrency: DisplayCurrency =
+      input.frozenCurrency ?? existing?.frozenCurrency ?? 'USD';
+    const frozenFxRate =
+      input.frozenFxRate !== undefined && input.frozenFxRate > 0
+        ? input.frozenFxRate
+        : (existing?.frozenFxRate ?? 1);
+    const totalSpendUsd =
+      input.totalSpendUsd !== undefined ? input.totalSpendUsd : (existing?.totalSpendUsd ?? 0);
+    const totalBudgetUsd =
+      input.totalBudgetUsd !== undefined ? input.totalBudgetUsd : (existing?.totalBudgetUsd ?? 0);
+    const disputeNotes =
+      input.disputeNotes !== undefined
+        ? toTrimmedNull(input.disputeNotes)
+        : (existing?.disputeNotes ?? null);
+    const exportSha256 =
+      input.exportSha256 !== undefined
+        ? toTrimmedNull(input.exportSha256)
+        : (existing?.exportSha256 ?? null);
+    const lockedBy =
+      input.lockedBy !== undefined
+        ? toTrimmedNull(input.lockedBy)
+        : status === 'locked'
+          ? (existing?.lockedBy ?? null)
+          : null;
+    const lockedAt =
+      input.lockedAt !== undefined
+        ? toTrimmedNull(input.lockedAt)
+        : status === 'locked'
+          ? (existing?.lockedAt ?? now)
+          : null;
+
+    this.conn()
+      .prepare(
+        `INSERT INTO billing_period_closures (
+           billing_month, status, frozen_currency, frozen_fx_rate,
+           total_spend_usd, total_budget_usd, dispute_notes, export_sha256,
+           locked_by, locked_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(billing_month) DO UPDATE SET
+           status = excluded.status,
+           frozen_currency = excluded.frozen_currency,
+           frozen_fx_rate = excluded.frozen_fx_rate,
+           total_spend_usd = excluded.total_spend_usd,
+           total_budget_usd = excluded.total_budget_usd,
+           dispute_notes = excluded.dispute_notes,
+           export_sha256 = excluded.export_sha256,
+           locked_by = excluded.locked_by,
+           locked_at = excluded.locked_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        billingMonth,
+        status,
+        frozenCurrency,
+        frozenFxRate,
+        totalSpendUsd,
+        totalBudgetUsd,
+        disputeNotes,
+        exportSha256,
+        lockedBy,
+        lockedAt,
+        now,
+      );
+    return (await this.getBillingPeriodClosure(billingMonth))!;
+  }
+
+  // -------------------------------------------------------------------------
+  // Wave 3: Scoped Programmatic Admin API Tokens
+  // -------------------------------------------------------------------------
+
+  public async listAdminApiTokens(filter?: {
+    status?: AdminApiTokenStatus;
+    ownerUserId?: string;
+    buId?: string;
+  }): Promise<AdminApiToken[]> {
+    const clauses: string[] = [];
+    const params: Array<string> = [];
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.ownerUserId) {
+      clauses.push('owner_user_id = ?');
+      params.push(filter.ownerUserId);
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(`SELECT * FROM admin_api_tokens ${where} ORDER BY created_at DESC`)
+      .all(...params) as SqlRow[];
+    return rows.map(mapAdminApiTokenRow);
+  }
+
+  public async createAdminApiToken(
+    input: CreateAdminApiTokenRecordInput,
+  ): Promise<AdminApiToken> {
+    const now = input.createdAt ?? new Date().toISOString();
+    const tokenId = input.tokenId?.trim() || `tok-${crypto.randomUUID()}`;
+    const scopes = Array.from(
+      new Set((input.scopes ?? []).map((s) => s.trim()).filter(Boolean)),
+    );
+    this.conn()
+      .prepare(
+        `INSERT INTO admin_api_tokens (
+           token_id, name, token_prefix, token_hash, role, bu_id,
+           scopes_json, owner_user_id, expires_at, last_used_at, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
+      )
+      .run(
+        tokenId,
+        input.name.trim(),
+        input.tokenPrefix.trim(),
+        input.tokenHash.trim(),
+        input.role,
+        toTrimmedNull(input.buId),
+        JSON.stringify(scopes),
+        toTrimmedNull(input.ownerUserId),
+        toTrimmedNull(input.expiresAt),
+        now,
+      );
+    const row = this.conn()
+      .prepare('SELECT * FROM admin_api_tokens WHERE token_id = ?')
+      .get(tokenId) as SqlRow;
+    return mapAdminApiTokenRow(row);
+  }
+
+  public async revokeAdminApiToken(tokenId: string): Promise<AdminApiToken | null> {
+    const result = this.conn()
+      .prepare("UPDATE admin_api_tokens SET status = 'revoked' WHERE token_id = ?")
+      .run(tokenId);
+    if (Number(result.changes) === 0) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM admin_api_tokens WHERE token_id = ?')
+      .get(tokenId) as SqlRow | undefined;
+    return row ? mapAdminApiTokenRow(row) : null;
+  }
+
+  public async findActiveAdminApiTokenByHash(hash: string): Promise<AdminApiToken | null> {
+    const trimmed = hash.trim();
+    if (!trimmed) return null;
+    const row = this.conn()
+      .prepare(
+        "SELECT * FROM admin_api_tokens WHERE status = 'active' AND token_hash = ? LIMIT 1",
+      )
+      .get(trimmed) as SqlRow | undefined;
+    if (!row) return null;
+    const stored = toStr(row.token_hash);
+    const bufA = Buffer.from(trimmed, 'utf8');
+    const bufB = Buffer.from(stored, 'utf8');
+    if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+      return null;
+    }
+    const expiresAt = toNullStr(row.expires_at);
+    if (expiresAt) {
+      const expMs = Date.parse(expiresAt);
+      if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+        return null;
+      }
+    }
+    return mapAdminApiTokenRow(row);
+  }
+
+  public async touchAdminApiTokenLastUsed(
+    tokenId: string,
+    atIso = new Date().toISOString(),
+  ): Promise<void> {
+    this.conn()
+      .prepare('UPDATE admin_api_tokens SET last_used_at = ? WHERE token_id = ?')
+      .run(atIso, tokenId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Wave 3: Quarterly Access Certification Campaigns
+  // -------------------------------------------------------------------------
+
+  public async listAccessReviews(filter?: {
+    status?: AccessReviewCampaignStatus;
+    scopeType?: AccessReviewScopeType;
+    scopeId?: string;
+  }): Promise<AccessReviewCampaign[]> {
+    const clauses: string[] = [];
+    const params: Array<string> = [];
+    if (filter?.status) {
+      clauses.push('r.status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.scopeType) {
+      clauses.push('r.scope_type = ?');
+      params.push(filter.scopeType);
+    }
+    if (filter?.scopeId) {
+      clauses.push('r.scope_id = ?');
+      params.push(filter.scopeId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(
+        `SELECT r.*,
+                COUNT(i.item_id) AS total_items,
+                SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END) AS pending_items,
+                SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END) AS certified_items,
+                SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END) AS revoked_items,
+                SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END) AS downgraded_items
+         FROM access_reviews r
+         LEFT JOIN access_review_items i ON i.review_id = r.review_id
+         ${where}
+         GROUP BY r.review_id
+         ORDER BY r.created_at DESC`,
+      )
+      .all(...params) as SqlRow[];
+    return rows.map(mapAccessReviewCampaignRow);
+  }
+
+  public async getAccessReviewWithItems(
+    reviewId: string,
+  ): Promise<AccessReviewWithItems | null> {
+    const campaignRow = this.conn()
+      .prepare(
+        `SELECT r.*,
+                COUNT(i.item_id) AS total_items,
+                SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END) AS pending_items,
+                SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END) AS certified_items,
+                SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END) AS revoked_items,
+                SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END) AS downgraded_items
+         FROM access_reviews r
+         LEFT JOIN access_review_items i ON i.review_id = r.review_id
+         WHERE r.review_id = ?
+         GROUP BY r.review_id`,
+      )
+      .get(reviewId) as SqlRow | undefined;
+    if (!campaignRow) return null;
+    const itemRows = this.conn()
+      .prepare(
+        `SELECT * FROM access_review_items
+         WHERE review_id = ?
+         ORDER BY CASE WHEN decision = 'pending' THEN 0 ELSE 1 END ASC, user_email ASC`,
+      )
+      .all(reviewId) as SqlRow[];
+    return {
+      ...mapAccessReviewCampaignRow(campaignRow),
+      items: itemRows.map(mapAccessReviewItemRow),
+    };
+  }
+
+  public async createAccessReviewCampaign(
+    input: CreateAccessReviewCampaignRecordInput,
+  ): Promise<AccessReviewWithItems> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const now = new Date().toISOString();
+      const reviewId = input.reviewId?.trim() || slugify('ar', input.name);
+      const scopeType: AccessReviewScopeType = input.scopeType ?? 'org';
+      let scopeId = input.scopeId?.trim() || '';
+      if (!scopeId && scopeType === 'org') {
+        const orgRow = db
+          .prepare('SELECT org_id FROM organizations ORDER BY created_at ASC LIMIT 1')
+          .get() as SqlRow | undefined;
+        scopeId = orgRow ? toStr(orgRow.org_id) : 'org-default';
+      }
+      if (!scopeId) {
+        scopeId = 'org-default';
+      }
+      const quarterLabel = input.quarterLabel?.trim() || deriveQuarterLabel(now);
+      const createdBy = input.createdBy?.trim() || 'ops-admin';
+
+      db.prepare(
+        `INSERT INTO access_reviews (
+           review_id, name, quarter_label, scope_type, scope_id,
+           status, due_date, created_by, created_at, completed_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, NULL, ?)`,
+      ).run(
+        reviewId,
+        input.name.trim(),
+        quarterLabel,
+        scopeType,
+        scopeId,
+        toTrimmedNull(input.dueDate),
+        createdBy,
+        now,
+        now,
+      );
+
+      let seeds: CreateAccessReviewItemSeed[];
+      if (input.items) {
+        seeds = input.items;
+      } else {
+        const userWhere =
+          scopeType === 'team'
+            ? "team_id = ? AND status <> 'offboarded'"
+            : scopeType === 'bu'
+              ? "bu_id = ? AND status <> 'offboarded'"
+              : "org_id = ? AND status <> 'offboarded'";
+        const userRows = db
+          .prepare(`SELECT * FROM users WHERE ${userWhere} ORDER BY email ASC`)
+          .all(scopeId) as SqlRow[];
+
+        const keyRows = db
+          .prepare(
+            `SELECT user_id, COUNT(*) AS cnt
+             FROM issued_keys
+             WHERE revoked_at IS NULL AND expires_at > ?
+             GROUP BY user_id`,
+          )
+          .all(now) as SqlRow[];
+        const keyCounts = new Map<string, number>();
+        for (const kr of keyRows) {
+          keyCounts.set(toStr(kr.user_id), Math.round(toNum(kr.cnt, 0)));
+        }
+
+        const devRows = db
+          .prepare(
+            `SELECT user_id, COUNT(*) AS cnt
+             FROM enrolled_devices
+             WHERE status = 'active'
+             GROUP BY user_id`,
+          )
+          .all() as SqlRow[];
+        const devCounts = new Map<string, number>();
+        for (const dr of devRows) {
+          devCounts.set(toStr(dr.user_id), Math.round(toNum(dr.cnt, 0)));
+        }
+
+        seeds = userRows.map((u) => {
+          const uid = toStr(u.user_id);
+          return {
+            userId: uid,
+            userEmail: toStr(u.email),
+            displayName: toStr(u.display_name),
+            buId: toStr(u.bu_id),
+            teamId: toStr(u.team_id),
+            currentRole: toStr(u.role) as UserRole,
+            currentStatus: toStr(u.status) as UserStatus,
+            activeKeyCount: keyCounts.get(uid) ?? 0,
+            activeDeviceCount: devCounts.get(uid) ?? 0,
+          };
+        });
+      }
+
+      const insertItemStmt = db.prepare(
+        `INSERT INTO access_review_items (
+           item_id, review_id, user_id, user_email, display_name,
+           bu_id, team_id, user_role, current_status,
+           active_key_count, active_device_count, decision,
+           new_role, reviewer_email, decision_note, decided_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, ?)`,
+      );
+      for (const s of seeds) {
+        insertItemStmt.run(
+          s.itemId?.trim() || `ari-${crypto.randomUUID()}`,
+          reviewId,
+          s.userId,
+          s.userEmail,
+          s.displayName,
+          s.buId,
+          s.teamId,
+          s.currentRole,
+          s.currentStatus,
+          s.activeKeyCount ?? 0,
+          s.activeDeviceCount ?? 0,
+          now,
+        );
+      }
+
+      return (await this.getAccessReviewWithItems(reviewId))!;
+    });
+  }
+
+  public async decideAccessReviewItem(
+    itemId: string,
+    input: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null>;
+  public async decideAccessReviewItem(
+    reviewId: string,
+    itemId: string,
+    input: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null>;
+  public async decideAccessReviewItem(
+    first: string,
+    second: string | DecideAccessReviewItemInput,
+    third?: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null> {
+    const reviewIdFilter = typeof second === 'string' ? first : null;
+    const itemId = typeof second === 'string' ? second : first;
+    const input: DecideAccessReviewItemInput = typeof second === 'string' ? third! : second;
+
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const existing = (
+        reviewIdFilter
+          ? db
+              .prepare('SELECT * FROM access_review_items WHERE review_id = ? AND item_id = ?')
+              .get(reviewIdFilter, itemId)
+          : db.prepare('SELECT * FROM access_review_items WHERE item_id = ?').get(itemId)
+      ) as SqlRow | undefined;
+      if (!existing) return null;
+
+      const now = new Date().toISOString();
+      const reviewId = toStr(existing.review_id);
+      const newRole = input.decision === 'downgrade' ? (input.newRole ?? null) : null;
+
+      db.prepare(
+        `UPDATE access_review_items
+         SET decision = ?, new_role = ?, reviewer_email = ?, decision_note = ?, decided_at = ?
+         WHERE item_id = ?`,
+      ).run(
+        input.decision,
+        newRole,
+        toTrimmedNull(input.reviewerEmail),
+        toTrimmedNull(input.decisionNote),
+        now,
+        itemId,
+      );
+
+      const pendingRow = db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM access_review_items WHERE review_id = ? AND decision = 'pending'",
+        )
+        .get(reviewId) as SqlRow | undefined;
+      const pendingCount = Math.round(toNum(pendingRow?.cnt, 0));
+      if (pendingCount === 0) {
+        db.prepare(
+          "UPDATE access_reviews SET status = 'completed', completed_at = ?, updated_at = ? WHERE review_id = ? AND status <> 'canceled'",
+        ).run(now, now, reviewId);
+      } else {
+        db.prepare(
+          "UPDATE access_reviews SET status = 'in_progress', updated_at = ? WHERE review_id = ? AND status = 'open'",
+        ).run(now, reviewId);
+      }
+
+      const updated = db
+        .prepare('SELECT * FROM access_review_items WHERE item_id = ?')
+        .get(itemId) as SqlRow;
+      return mapAccessReviewItemRow(updated);
+    });
   }
 }

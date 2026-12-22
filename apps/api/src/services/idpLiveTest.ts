@@ -1482,6 +1482,7 @@ function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig 
     gcp_cloud_identity: 'Google Cloud Identity',
     entra_id: 'Microsoft Entra ID',
     generic_oidc: 'Generic OIDC SSO',
+    saml_sso: 'SAML 2.0 SSO',
     standalone_local: 'Standalone Local',
     self_serve: 'Self-Serve Auth',
   };
@@ -1536,6 +1537,8 @@ function computeSourceTenantOrDomain(source: IdpSourceConfig, services: AppServi
       return source.entraTenantId.trim() || source.entraIssuerUrl.trim() || 'Not configured';
     case 'generic_oidc':
       return source.oidcIssuerUrl.trim() || 'Not configured';
+    case 'saml_sso':
+      return source.samlEntityId?.trim() || source.samlSsoUrl?.trim() || 'Not configured';
     case 'standalone_local':
     case 'self_serve':
       return 'Local Control Plane DB';
@@ -1595,6 +1598,13 @@ function evaluateSourceStatus(params: {
     const clientId = source.entraClientId.trim() || (source.isPrimary ? explicitClientId : '');
     hasMinimumConfig = Boolean(issuer && isSafeHttpsIssuerUrl(issuer) && clientId);
     ssoReady = hasMinimumConfig;
+  } else if (source.provider === 'saml_sso') {
+    hasMinimumConfig = Boolean(
+      source.samlEntityId?.trim() &&
+        source.samlSsoUrl?.trim() &&
+        source.samlCertificatePem?.trim(),
+    );
+    ssoReady = hasMinimumConfig;
   } else {
     const issuer =
       source.oidcIssuerUrl.trim() || (source.isPrimary ? (oidcCfg?.issuer ?? '') : '');
@@ -1609,7 +1619,9 @@ function evaluateSourceStatus(params: {
         ? 'Configure Google Workspace domain and Customer ID (e.g. C0xxxxxxx), then run Live Test.'
         : source.provider === 'entra_id'
           ? 'Configure Microsoft Entra Tenant ID and Application Client ID, then run Live Test.'
-          : 'Configure a public HTTPS OIDC Issuer URL and Client ID, then run Live Test.';
+          : source.provider === 'saml_sso'
+            ? 'Configure SAML 2.0 IdP Entity ID, SSO URL, and X.509 signing certificate.'
+            : 'Configure a public HTTPS OIDC Issuer URL and Client ID, then run Live Test.';
     return {
       overallStatus: 'not_configured',
       statusHeadline: 'Not configured — enter provider credentials and run Live Test',

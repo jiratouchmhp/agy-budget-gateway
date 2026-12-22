@@ -103,17 +103,26 @@ module "security" {
 module "data" {
   source = "./modules/data"
 
-  project_id            = var.project_id
-  region                = var.region
-  environment           = var.environment
-  psa_network_id        = module.networking.psa_network_id
-  pg_tier               = var.pg_tier
-  pg_availability_type  = var.pg_availability_type
-  pg_user               = var.pg_user
-  pg_password_secret_id = lookup(module.security.secret_ids, "agy-pg-password", "agy-pg-password-${var.environment}")
-  deletion_protection   = var.pg_deletion_protection
-  redis_tier            = var.redis_tier
-  redis_memory_size_gb  = var.redis_memory_size_gb
+  project_id                         = var.project_id
+  region                             = var.region
+  environment                        = var.environment
+  psa_network_id                     = module.networking.psa_network_id
+  pg_tier                            = var.pg_tier
+  pg_availability_type               = var.pg_availability_type
+  pg_user                            = var.pg_user
+  pg_password_secret_id              = lookup(module.security.secret_ids, "agy-pg-password", "agy-pg-password-${var.environment}")
+  deletion_protection                = var.pg_deletion_protection
+  redis_tier                         = var.redis_tier
+  redis_memory_size_gb               = var.redis_memory_size_gb
+  sql_backup_retained_count          = var.sql_backup_retained_count
+  sql_transaction_log_retention_days = var.sql_transaction_log_retention_days
+  sql_enable_query_insights          = var.sql_enable_query_insights
+  sql_disk_autoresize_limit_gb       = var.sql_disk_autoresize_limit_gb
+  sql_encryption_key_name            = var.sql_encryption_key_name
+  enable_sql_dr_replica              = var.enable_sql_dr_replica
+  sql_dr_replica_region              = var.sql_dr_replica_region
+  redis_enable_rdb_persistence       = var.redis_enable_rdb_persistence
+  redis_customer_managed_key         = var.redis_customer_managed_key
 }
 
 # 4. Split-Plane BigQuery Datasets & Tables (FinOps Metadata vs. CMEK SOC Audit) & Pub/Sub Alerts

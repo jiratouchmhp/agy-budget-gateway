@@ -128,6 +128,8 @@ func runCLI(args []string) error {
 	switch cleanArgs[0] {
 	case "login":
 		return cmdLogin(cleanArgs[1:])
+	case "admin":
+		return cmdAdmin(cleanArgs[1:])
 	case "profile":
 		return cmdProfile(cleanArgs[1:])
 	case "update":
@@ -239,6 +241,7 @@ Global Flags:
 Commands:
   login       Enroll this workstation via browser SSO, partner bootstrap code, or
               headless CI/CD OIDC workload exchange (--oidc-token / --oidc-token-env).
+  admin       Declarative GitOps tenant config management (export | apply --file <config.json>).
   profile     Manage named gateway profiles (list | use <name> | delete <name>).
   update      Check for CLI updates or perform a SHA-256 verified self-update (--check, --gateway).
   enroll-uri  Handle an agy-connect://enroll?... deep link with strict HTTPS &

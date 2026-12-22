@@ -14,6 +14,7 @@ export type IdpProvider =
   | 'gcp_cloud_identity'
   | 'entra_id'
   | 'generic_oidc'
+  | 'saml_sso'
   | 'standalone_local'
   | 'self_serve';
 
@@ -88,6 +89,8 @@ export type TopUpScopeType = 'user' | 'team' | 'bu';
 export type BudgetStatus = 'healthy' | 'alert' | 'downgraded' | 'blocked';
 
 export type BudgetDecision = 'ALLOW' | 'DOWNGRADE' | 'BLOCK';
+
+export type BudgetEnforcementMode = 'enforce' | 'shadow';
 
 export type ModelProvider =
   | 'google'
@@ -226,6 +229,8 @@ export interface User {
   identityConflict?: boolean;
   identityConflictDetail?: string | null;
   hasLocalPassword?: boolean;
+  mfaEnabled?: boolean;
+  mustChangePassword?: boolean;
   sessionVersion?: number;
   lastIdpSyncAt: string;
   createdAt: string;
@@ -299,6 +304,7 @@ export interface CreateUserInput {
   monthlyUsdLimit?: number;
   dailyUsdLimit?: number | null;
   password?: string;
+  mustChangePassword?: boolean;
 }
 
 export interface UpdateUserInput {
@@ -312,6 +318,7 @@ export interface UpdateUserInput {
   authoritativeSourceId?: string | null;
   identityConflict?: boolean;
   identityConflictDetail?: string | null;
+  mustChangePassword?: boolean;
 }
 
 export type { DeleteBuInput, DeleteTeamInput, BulkAssignUsersInput } from './schemas.js';
@@ -389,6 +396,8 @@ export interface BudgetPolicy {
   maxInputTokensPerRequest?: number | null;
   /** Optional maximum estimated USD cost permitted per single request. */
   maxCostUsdPerRequest?: number | null;
+  /** Enforcement mode: `'enforce'` blocks/downgrades live; `'shadow'` observes and logs without blocking. */
+  enforcementMode?: BudgetEnforcementMode;
   updatedBy: string | null;
   updatedAt: string;
 }
@@ -416,6 +425,7 @@ export interface UpsertBudgetPolicyInput {
   maxToolSchemaEstTokens?: number | null;
   maxInputTokensPerRequest?: number | null;
   maxCostUsdPerRequest?: number | null;
+  enforcementMode?: BudgetEnforcementMode;
   updatedBy?: string;
 }
 
@@ -992,6 +1002,8 @@ export interface OpsSettings {
   topupOrgAdminThresholdUsd?: number | null;
   /** Optional minimum required Antigravity / agy-connect client semver (null = disabled). */
   minClientVersion?: string | null;
+  /** Custom fiscal billing cycle start day of month (1..28, default 1). */
+  billingCycleStartDay?: number;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1042,6 +1054,7 @@ export interface UpdateOpsSettingsInput {
   topupBuAdminThresholdUsd?: number | null;
   topupOrgAdminThresholdUsd?: number | null;
   minClientVersion?: string | null;
+  billingCycleStartDay?: number;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -1126,6 +1139,9 @@ export interface IdpConfig {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  samlEntityId?: string | null;
+  samlSsoUrl?: string | null;
+  samlCertificatePem?: string | null;
   unmappedUserPolicy: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId: string | null;
@@ -1162,6 +1178,9 @@ export interface UpdateIdpConfigInput {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  samlEntityId?: string | null;
+  samlSsoUrl?: string | null;
+  samlCertificatePem?: string | null;
   unmappedUserPolicy?: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
@@ -1204,6 +1223,12 @@ export interface IdpSourceConfig {
   oidcScopes: string;
   oidcAcrValues: string;
   oidcCitizenIdClaim: string;
+  /** Optional SAML 2.0 IdP Entity ID (used when provider === 'saml_sso'). */
+  samlEntityId?: string | null;
+  /** Optional SAML 2.0 IdP Single Sign-On URL (used when provider === 'saml_sso'). */
+  samlSsoUrl?: string | null;
+  /** Optional SAML 2.0 IdP X.509 signing certificate in PEM format (used when provider === 'saml_sso'). */
+  samlCertificatePem?: string | null;
   /** Optional Secret Manager or env-var reference for this IdP source's OIDC client secret. */
   clientSecretRef?: string | null;
   /** Whether SCIM 2.0 push provisioning is enabled for this IdP source. */
@@ -1247,6 +1272,9 @@ export interface CreateIdpSourceInput {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  samlEntityId?: string | null;
+  samlSsoUrl?: string | null;
+  samlCertificatePem?: string | null;
   clientSecretRef?: string | null;
   scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
@@ -1276,6 +1304,9 @@ export interface UpdateIdpSourceInput {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  samlEntityId?: string | null;
+  samlSsoUrl?: string | null;
+  samlCertificatePem?: string | null;
   clientSecretRef?: string | null;
   scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
@@ -1641,6 +1672,9 @@ export interface IdpTestConnectionInput {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  samlEntityId?: string | null;
+  samlSsoUrl?: string | null;
+  samlCertificatePem?: string | null;
   clientSecretRef?: string | null;
   scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
@@ -1697,6 +1731,9 @@ export interface AdminAuditEvent {
 
 export type FinOpsStatusClass = '2xx' | '400' | '403' | '429' | '5xx' | 'errors';
 
+export type FinOpsWorkflowType = 'interactive_ide' | 'ci_agent' | 'background_subagent' | 'api';
+export type WorkflowType = FinOpsWorkflowType;
+
 /** Plane A: Metadata-only FinOps & chargeback event (strictly zero prompt/response bodies). */
 export interface FinOpsEvent {
   eventId: string;
@@ -1733,6 +1770,10 @@ export interface FinOpsEvent {
   toolNames?: string[];
   declaredToolCount?: number | null;
   toolSchemaEstTokens?: number | null;
+  repoSlug?: string | null;
+  projectTag?: string | null;
+  workflowType?: FinOpsWorkflowType | null;
+  conversationId?: string | null;
 }
 
 export type SocTriageStatus = 'open' | 'investigating' | 'resolved' | 'false_positive';
@@ -2330,6 +2371,9 @@ export interface BootstrapIdpConfig {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  samlEntityId?: string | null;
+  samlSsoUrl?: string | null;
+  samlCertificatePem?: string | null;
   unmappedUserPolicy?: UnmappedUserPolicy;
   defaultTeamId?: string | null;
   allowLocalSelfRegistration?: boolean;
@@ -2426,6 +2470,7 @@ export interface OpsCapabilities {
   hostedCloudIdeUrl?: string | null;
   displayCurrency?: DisplayCurrency;
   exchangeRateToUsd?: number;
+  billingCycleStartDay?: number;
   deployedPromptAuditRetentionDays?: number;
   enabledOidcSources?: EnabledOidcSourceSummary[];
 }
@@ -2584,7 +2629,18 @@ export interface OnboardingTestBillingResponse {
 // (i) Scope-Filtered FinOps Token & Cost Analytics
 // ---------------------------------------------------------------------------
 
-export type UsageTimeRange = '1d' | '7d' | '14d' | '30d' | 'mtd' | 'last_month';
+export type UsageTimeRange =
+  | '1d'
+  | '7d'
+  | '14d'
+  | '30d'
+  | '90d'
+  | 'mtd'
+  | 'last_month'
+  | 'qtd'
+  | 'ytd'
+  | '12m'
+  | 'custom';
 
 export interface TokenCostBreakdown {
   uncachedInputTokens: number;
@@ -2662,6 +2718,15 @@ export interface SurfaceUsageRow {
   sharePct: number;
 }
 
+export interface StatisticalForecast {
+  p10EomUsd: number;
+  p50EomUsd: number;
+  p90EomUsd: number;
+  exhaustionProbabilityPct: number;
+  weekdayAvgUsd: number;
+  weekendAvgUsd: number;
+}
+
 export interface SpendForecast {
   billingMonth: string;
   daysElapsed: number;
@@ -2678,6 +2743,12 @@ export interface SpendForecast {
   rolling7dAvgUsd: number;
   anomalyRatio: number;
   anomalyDetected: boolean;
+  p10EomUsd?: number;
+  p50EomUsd?: number;
+  p90EomUsd?: number;
+  exhaustionProbabilityPct?: number;
+  weekdayAvgUsd?: number;
+  weekendAvgUsd?: number;
 }
 
 export interface LiteLlmNativeSyncSummary {
@@ -4101,6 +4172,7 @@ export interface TenantConfigExport {
     maxToolSchemaEstTokens?: number | null;
     maxInputTokensPerRequest?: number | null;
     maxCostUsdPerRequest?: number | null;
+    enforcementMode?: BudgetEnforcementMode;
   }>;
   models: CreateModelCatalogInput[];
   opsSettings?: UpdateOpsSettingsInput;
@@ -4130,4 +4202,191 @@ export interface TenantConfigImportResult {
     partnerConfigsUpserted: number;
   };
   warnings: string[];
+}
+
+// ---------------------------------------------------------------------------
+// (n) Wave 3: Enterprise Rate Cards, Commitments, Accounting Locks,
+//     Programmatic Admin API Tokens & Quarterly Access Certification
+// ---------------------------------------------------------------------------
+
+export interface ModelPricingHistoryEntry {
+  pricingId: string;
+  modelId: string;
+  effectiveFrom: string;
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m: number;
+  thinkingOutputUsdPer1m: number;
+  contractedDiscountPct: number;
+  pricingCategory: string;
+  note: string | null;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+export interface CreateModelPricingHistoryInput {
+  pricingId?: string;
+  modelId: string;
+  effectiveFrom?: string;
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m?: number;
+  thinkingOutputUsdPer1m?: number;
+  contractedDiscountPct?: number;
+  pricingCategory?: string;
+  note?: string | null;
+  createdBy?: string | null;
+}
+
+export type CommitmentType = 'gcp_cud' | 'provisioned_throughput_gsu' | 'enterprise_commit';
+
+export type CommitmentPoolStatus = 'active' | 'expired';
+
+export interface CommitmentPool {
+  commitmentId: string;
+  name: string;
+  provider: string;
+  modelFamily: string | null;
+  commitmentType: CommitmentType;
+  monthlyCommitmentUsd: number;
+  discountPct: number;
+  effectiveFrom: string;
+  effectiveTo: string | null;
+  status: CommitmentPoolStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateCommitmentPoolInput {
+  commitmentId?: string;
+  name: string;
+  provider: string;
+  modelFamily?: string | null;
+  commitmentType: CommitmentType;
+  monthlyCommitmentUsd: number;
+  discountPct?: number;
+  effectiveFrom: string;
+  effectiveTo?: string | null;
+  status?: CommitmentPoolStatus;
+}
+
+export type BillingPeriodClosureStatus = 'open' | 'locked';
+
+export interface BillingPeriodClosure {
+  billingMonth: string;
+  status: BillingPeriodClosureStatus;
+  frozenCurrency: DisplayCurrency;
+  frozenFxRate: number;
+  totalSpendUsd: number;
+  totalBudgetUsd: number;
+  disputeNotes: string | null;
+  exportSha256: string | null;
+  lockedBy: string | null;
+  lockedAt: string | null;
+  updatedAt: string;
+}
+
+export interface UpsertBillingPeriodClosureInput {
+  billingMonth: string;
+  status: BillingPeriodClosureStatus;
+  frozenCurrency?: DisplayCurrency;
+  frozenFxRate?: number;
+  totalSpendUsd?: number;
+  totalBudgetUsd?: number;
+  disputeNotes?: string | null;
+  exportSha256?: string | null;
+  lockedBy?: string | null;
+  lockedAt?: string | null;
+}
+
+export type AdminApiTokenStatus = 'active' | 'revoked';
+
+/** Scoped programmatic admin API token metadata (NEVER exposes `token_hash`). */
+export interface AdminApiToken {
+  tokenId: string;
+  name: string;
+  tokenPrefix: string;
+  role: UserRole;
+  buId: string | null;
+  scopes: string[];
+  ownerUserId: string | null;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  status: AdminApiTokenStatus;
+  createdAt: string;
+}
+
+export interface CreateAdminApiTokenInput {
+  name: string;
+  role: UserRole;
+  buId?: string | null;
+  scopes?: string[];
+  expiresInDays?: number | null;
+  expiresAt?: string | null;
+}
+
+export type AccessReviewCampaignStatus = 'open' | 'in_progress' | 'completed' | 'canceled';
+
+export type AccessReviewScopeType = 'org' | 'bu' | 'team';
+
+export type AccessReviewItemDecision = 'pending' | 'certify' | 'revoke' | 'downgrade';
+
+export interface AccessReviewCampaign {
+  reviewId: string;
+  name: string;
+  quarterLabel: string;
+  scopeType: AccessReviewScopeType;
+  scopeId: string;
+  status: AccessReviewCampaignStatus;
+  dueDate: string | null;
+  createdBy: string;
+  createdAt: string;
+  completedAt: string | null;
+  updatedAt: string;
+  totalItems?: number;
+  pendingItems?: number;
+  certifiedItems?: number;
+  revokedItems?: number;
+  downgradedItems?: number;
+}
+
+export interface AccessReviewItem {
+  itemId: string;
+  reviewId: string;
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  buId: string;
+  teamId: string;
+  currentRole: UserRole;
+  currentStatus: UserStatus;
+  activeKeyCount: number;
+  activeDeviceCount: number;
+  decision: AccessReviewItemDecision;
+  newRole: UserRole | null;
+  reviewerEmail: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+}
+
+export interface AccessReviewWithItems extends AccessReviewCampaign {
+  items: AccessReviewItem[];
+}
+
+export interface CreateAccessReviewCampaignInput {
+  reviewId?: string;
+  name: string;
+  quarterLabel?: string;
+  scopeType?: AccessReviewScopeType;
+  scopeId?: string;
+  dueDate?: string | null;
+  createdBy?: string;
+}
+
+export interface DecideAccessReviewItemInput {
+  decision: Exclude<AccessReviewItemDecision, 'pending'>;
+  newRole?: UserRole | null;
+  reviewerEmail?: string;
+  decisionNote?: string | null;
 }

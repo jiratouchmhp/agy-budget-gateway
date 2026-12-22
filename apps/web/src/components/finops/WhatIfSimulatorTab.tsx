@@ -1,32 +1,58 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   simulateWhatIfScenario,
   type DisplayCurrency,
+  type HierarchyTreeResponse,
+  type ScopeType,
   type WhatIfBaseline,
 } from '@agy/shared';
-import { ArrowRight, RotateCcw, SlidersHorizontal, Users } from 'lucide-react';
 import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Eye,
+  RotateCcw,
+  SlidersHorizontal,
+  Users,
+  X,
+} from 'lucide-react';
+import { bulkApplyBudget, type BulkApplyCapResponse } from '../../api/client';
+import {
+  formatCurrency,
   formatDisplayCurrency,
   formatPercent,
   formatUsdSubtitle,
+  pluralize,
 } from '../../utils/format';
 import { WhatIfImpactChart } from '../charts/FinOpsCharts';
+import { useToast } from '../ToastProvider';
 
 interface WhatIfSimulatorTabProps {
   baseline: WhatIfBaseline;
   scopeName: string;
+  scopeType?: ScopeType;
+  scopeId?: string;
+  tree?: HierarchyTreeResponse | null;
+  canEditPolicy?: boolean;
   displayCurrency?: DisplayCurrency;
   exchangeRateToUsd?: number;
   onApplyInBudgets: () => void;
+  onPolicyApplied?: () => void;
 }
 
 export function WhatIfSimulatorTab({
   baseline,
   scopeName,
+  scopeType = 'org',
+  scopeId = '',
+  tree = null,
+  canEditPolicy = true,
   displayCurrency,
   exchangeRateToUsd,
   onApplyInBudgets,
+  onPolicyApplied,
 }: WhatIfSimulatorTabProps) {
+  const { pushToast } = useToast();
   const fmtMoney = (usd: number, decimals?: number) =>
     formatDisplayCurrency(usd, {
       currency: displayCurrency,
@@ -46,6 +72,141 @@ export function WhatIfSimulatorTab({
   const [thinkingReductionPct, setThinkingReductionPct] = useState(20);
   const [enableUserCap, setEnableUserCap] = useState(false);
   const [simulatedUserMonthlyCapUsd, setSimulatedUserMonthlyCapUsd] = useState(150);
+
+  // Preview & Apply Simulated Policy modal state
+  const [applyOpen, setApplyOpen] = useState(false);
+  const [applyTargetKind, setApplyTargetKind] = useState<'bu' | 'team' | 'user'>('bu');
+  const [applyTargetId, setApplyTargetId] = useState('');
+  const [applyMonthlyCapUsd, setApplyMonthlyCapUsd] = useState('150');
+  const [applyDowngradePct, setApplyDowngradePct] = useState('90');
+  const [applyPreview, setApplyPreview] = useState<BulkApplyCapResponse | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [applySubmitting, setApplySubmitting] = useState(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
+
+  const buOptions = useMemo(() => {
+    const org = tree?.organizations?.[0];
+    return (org?.businessUnits ?? []).filter((b) => b.active);
+  }, [tree]);
+
+  const teamOptions = useMemo(
+    () =>
+      buOptions.flatMap((bu) =>
+        bu.teams
+          .filter((t) => t.active)
+          .map((t) => ({ teamId: t.teamId, name: t.name, buName: bu.name })),
+      ),
+    [buOptions],
+  );
+
+  useEffect(() => {
+    if (!applyOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !applySubmitting && !previewLoading) {
+        setApplyOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [applyOpen, applySubmitting, previewLoading]);
+
+  function openApplyModal() {
+    setApplyError(null);
+    setApplyPreview(null);
+    const suggestedCap = enableUserCap
+      ? simulatedUserMonthlyCapUsd
+      : Math.max(
+          25,
+          Math.round(
+            (baseline.activeUsersCount > 0
+              ? result.simulatedMonthlyUsd / baseline.activeUsersCount
+              : simulatedUserMonthlyCapUsd) / 5,
+          ) * 5 || 150,
+        );
+    setApplyMonthlyCapUsd(String(suggestedCap));
+    setApplyDowngradePct(frontierShiftPct >= 40 ? '80' : '90');
+
+    if (scopeType === 'user' && scopeId) {
+      setApplyTargetKind('user');
+      setApplyTargetId(scopeId);
+    } else if (scopeType === 'team' && scopeId) {
+      setApplyTargetKind('team');
+      setApplyTargetId(scopeId);
+    } else if (scopeType === 'bu' && scopeId) {
+      setApplyTargetKind('bu');
+      setApplyTargetId(scopeId);
+    } else if (buOptions.length > 0) {
+      setApplyTargetKind('bu');
+      setApplyTargetId(buOptions[0].buId);
+    } else if (teamOptions.length > 0) {
+      setApplyTargetKind('team');
+      setApplyTargetId(teamOptions[0].teamId);
+    } else {
+      setApplyTargetKind('bu');
+      setApplyTargetId('');
+    }
+    setApplyOpen(true);
+  }
+
+  function buildBulkPayload(dryRun: boolean) {
+    const monthlyUsdLimit = Number(applyMonthlyCapUsd);
+    const downgradePct = Math.max(50, Math.min(100, Math.round(Number(applyDowngradePct) || 90)));
+    if (!Number.isFinite(monthlyUsdLimit) || monthlyUsdLimit < 0) {
+      throw new Error('Monthly per-user USD cap must be a non-negative number.');
+    }
+    if (!applyTargetId.trim()) {
+      throw new Error('Select a target Business Unit or Team to apply this policy.');
+    }
+    return {
+      ...(applyTargetKind === 'bu'
+        ? { buId: applyTargetId }
+        : applyTargetKind === 'team'
+          ? { teamId: applyTargetId }
+          : { userIds: [applyTargetId] }),
+      monthlyUsdLimit,
+      dailyCapMode: 'keep' as const,
+      downgradePct,
+      hardStopPct: 100,
+      dryRun,
+    };
+  }
+
+  async function handleRunApplyPreview() {
+    setApplyError(null);
+    setPreviewLoading(true);
+    try {
+      const payload = buildBulkPayload(true);
+      const preview = await bulkApplyBudget(payload);
+      setApplyPreview(preview);
+    } catch (err) {
+      setApplyError(err instanceof Error ? err.message : 'Unable to preview policy impact');
+      setApplyPreview(null);
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
+
+  async function handleConfirmApplyPolicy() {
+    setApplyError(null);
+    setApplySubmitting(true);
+    try {
+      const payload = buildBulkPayload(false);
+      const res = await bulkApplyBudget(payload);
+      const count = res.updatedCount ?? res.affectedCount ?? res.affectedUserCount ?? 0;
+      pushToast({
+        variant: 'success',
+        title: `Simulated policy applied to ${pluralize(count, 'engineer')}`,
+        description: `Monthly cap ${formatCurrency(payload.monthlyUsdLimit, 0)} (auto-downgrade at ${payload.downgradePct}%) synced live to Redis.`,
+      });
+      setApplyOpen(false);
+      setApplyPreview(null);
+      onPolicyApplied?.();
+    } catch (err) {
+      setApplyError(err instanceof Error ? err.message : 'Failed to apply simulated policy');
+    } finally {
+      setApplySubmitting(false);
+    }
+  }
 
   const result = useMemo(
     () =>
@@ -342,20 +503,319 @@ export function WhatIfSimulatorTab({
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
               <p className="text-[12px] text-muted">
-                Ready to enforce model allowlists or updated team/user caps?
+                Ready to enforce simulated caps and auto-downgrade thresholds across engineers?
               </p>
-              <button
-                type="button"
-                onClick={onApplyInBudgets}
-                className="ledger-btn-primary text-[12.5px]"
-              >
-                Apply policy in Budgets
-                <ArrowRight className="size-3.5" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onApplyInBudgets}
+                  className="ledger-btn-secondary text-[12px]"
+                >
+                  Open Budgets
+                </button>
+                {canEditPolicy ? (
+                  <button
+                    type="button"
+                    id="btn-whatif-apply-policy"
+                    data-testid="btn-whatif-apply-policy"
+                    onClick={openApplyModal}
+                    className="ledger-btn-primary text-[12.5px]"
+                  >
+                    Preview &amp; Apply Simulated Policy
+                    <ArrowRight className="size-3.5" />
+                  </button>
+                ) : null}
+              </div>
             </div>
           </article>
         </section>
       </div>
+
+      {/* Preview & Apply Simulated Policy Modal */}
+      {applyOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="whatif-apply-modal-title"
+          data-testid="whatif-apply-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px] dark:bg-black/70"
+          onClick={() => !applySubmitting && !previewLoading && setApplyOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-floating)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <div>
+                <h2
+                  id="whatif-apply-modal-title"
+                  className="text-[15px] font-semibold text-ink"
+                >
+                  Preview &amp; Apply Simulated Policy
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  Run a dry-run preview via{' '}
+                  <code className="font-mono-tabular text-mid">/api/v1/budgets/bulk-apply</code>{' '}
+                  before updating engineer caps.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close simulated policy modal"
+                disabled={applySubmitting || previewLoading}
+                onClick={() => setApplyOpen(false)}
+                className="rounded-md p-1 text-muted transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+              >
+                <X className="size-4" strokeWidth={1.8} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5">
+              {applyError ? (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3 py-2.5 text-xs text-status-blocked"
+                >
+                  <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                  <span>{applyError}</span>
+                </div>
+              ) : null}
+
+              {/* Target Scope Selector */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="whatif-target-kind" className="ledger-label">
+                    Apply To Scope
+                  </label>
+                  <select
+                    id="whatif-target-kind"
+                    value={applyTargetKind}
+                    onChange={(e) => {
+                      const nextKind = e.target.value as 'bu' | 'team' | 'user';
+                      setApplyTargetKind(nextKind);
+                      setApplyPreview(null);
+                      if (nextKind === 'bu') setApplyTargetId(buOptions[0]?.buId ?? '');
+                      else if (nextKind === 'team') setApplyTargetId(teamOptions[0]?.teamId ?? '');
+                      else setApplyTargetId(scopeType === 'user' ? scopeId : '');
+                    }}
+                    className="ledger-input text-xs"
+                  >
+                    <option value="bu">Business Unit</option>
+                    <option value="team">Team</option>
+                    {scopeType === 'user' && scopeId ? (
+                      <option value="user">Current Engineer ({scopeName})</option>
+                    ) : null}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="whatif-target-id" className="ledger-label">
+                    {applyTargetKind === 'bu'
+                      ? 'Business Unit'
+                      : applyTargetKind === 'team'
+                        ? 'Team'
+                        : 'Engineer'}
+                  </label>
+                  {applyTargetKind === 'bu' ? (
+                    <select
+                      id="whatif-target-id"
+                      data-testid="whatif-target-id"
+                      value={applyTargetId}
+                      onChange={(e) => {
+                        setApplyTargetId(e.target.value);
+                        setApplyPreview(null);
+                      }}
+                      className="ledger-input text-xs"
+                    >
+                      <option value="">Select Business Unit…</option>
+                      {buOptions.map((b) => (
+                        <option key={b.buId} value={b.buId}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : applyTargetKind === 'team' ? (
+                    <select
+                      id="whatif-target-id"
+                      data-testid="whatif-target-id"
+                      value={applyTargetId}
+                      onChange={(e) => {
+                        setApplyTargetId(e.target.value);
+                        setApplyPreview(null);
+                      }}
+                      className="ledger-input text-xs"
+                    >
+                      <option value="">Select Team…</option>
+                      {teamOptions.map((t) => (
+                        <option key={t.teamId} value={t.teamId}>
+                          {t.buName} / {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="whatif-target-id"
+                      type="text"
+                      readOnly
+                      value={scopeName}
+                      className="ledger-input bg-well text-xs text-mid"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Policy Parameters */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="whatif-apply-monthly-cap" className="ledger-label">
+                    Per-User Monthly Cap (USD)
+                  </label>
+                  <input
+                    id="whatif-apply-monthly-cap"
+                    data-testid="whatif-apply-monthly-cap"
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={applyMonthlyCapUsd}
+                    onChange={(e) => {
+                      setApplyMonthlyCapUsd(e.target.value);
+                      setApplyPreview(null);
+                    }}
+                    className="ledger-input font-mono-tabular text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="whatif-apply-downgrade-pct" className="ledger-label">
+                    Auto-Downgrade Threshold (%)
+                  </label>
+                  <input
+                    id="whatif-apply-downgrade-pct"
+                    data-testid="whatif-apply-downgrade-pct"
+                    type="number"
+                    min="50"
+                    max="100"
+                    step="5"
+                    value={applyDowngradePct}
+                    onChange={(e) => {
+                      setApplyDowngradePct(e.target.value);
+                      setApplyPreview(null);
+                    }}
+                    className="ledger-input font-mono-tabular text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-line bg-paper px-3.5 py-2.5 text-[11.5px] text-mid">
+                Simulated run-rate savings:{' '}
+                <strong className="font-mono-tabular text-positive">
+                  {fmtMoney(result.monthlySavingsUsd, 0)}/mo
+                </strong>{' '}
+                (target economy model:{' '}
+                <code className="font-mono-tabular text-ink">{targetEconomyModelId}</code>). Existing
+                daily loop caps are preserved (<code className="font-mono-tabular">keep</code>).
+              </div>
+
+              {/* Dry-Run Preview Results */}
+              {applyPreview ? (
+                <div
+                  data-testid="whatif-dryrun-preview"
+                  className="space-y-2.5 rounded-xl border border-accent-border bg-accent-subtle/40 p-4 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-semibold text-ink">
+                      <CheckCircle2 className="size-3.5 text-plot" aria-hidden="true" />
+                      Dry-Run Impact Preview
+                    </span>
+                    <span
+                      data-testid="whatif-affected-count"
+                      className="rounded-full border border-accent-border bg-card px-2.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-plot"
+                    >
+                      {pluralize(
+                        applyPreview.affectedCount ?? applyPreview.affectedUserCount ?? 0,
+                        'affected user',
+                      )}
+                    </span>
+                  </div>
+
+                  {(applyPreview.customCapsOverriddenCount ?? 0) > 0 ? (
+                    <p className="rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-2.5 py-1.5 text-[11px] text-status-alert">
+                      {pluralize(applyPreview.customCapsOverriddenCount ?? 0, 'user')} currently
+                      have custom caps that will be updated.
+                    </p>
+                  ) : null}
+
+                  {applyPreview.sampleUsers && applyPreview.sampleUsers.length > 0 ? (
+                    <ul className="divide-y divide-line rounded-lg border border-line bg-card">
+                      {applyPreview.sampleUsers.slice(0, 5).map((u) => (
+                        <li
+                          key={u.userId}
+                          className="flex items-center justify-between gap-2 px-3 py-1.5 font-mono-tabular text-[11px]"
+                        >
+                          <span className="truncate font-sans font-medium text-ink">
+                            {u.displayName}
+                          </span>
+                          <span className="shrink-0 text-mid">
+                            {u.currentMonthlyUncapped
+                              ? 'Uncapped'
+                              : formatCurrency(u.currentMonthlyUsdLimit, 0)}{' '}
+                            →{' '}
+                            <strong className="text-ink">
+                              {formatCurrency(u.nextMonthlyUsdLimit, 0)}
+                            </strong>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-[11.5px] text-mid">
+                      No active engineers found in the selected scope.
+                    </p>
+                  )}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/60 px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => setApplyOpen(false)}
+                disabled={applySubmitting || previewLoading}
+                className="ledger-btn-secondary text-xs"
+              >
+                Cancel
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  id="btn-whatif-dryrun-preview"
+                  data-testid="btn-whatif-dryrun-preview"
+                  disabled={previewLoading || applySubmitting || !applyTargetId}
+                  onClick={() => void handleRunApplyPreview()}
+                  className="ledger-btn-secondary text-xs"
+                >
+                  <Eye className="size-3.5" aria-hidden="true" />
+                  {previewLoading ? 'Previewing…' : 'Dry-Run Preview'}
+                </button>
+                <button
+                  type="button"
+                  id="btn-whatif-confirm-apply"
+                  data-testid="btn-whatif-confirm-apply"
+                  disabled={
+                    applySubmitting ||
+                    previewLoading ||
+                    !applyPreview ||
+                    (applyPreview.affectedCount ?? applyPreview.affectedUserCount ?? 0) === 0
+                  }
+                  onClick={() => void handleConfirmApplyPolicy()}
+                  className="ledger-btn-primary text-xs"
+                >
+                  {applySubmitting ? 'Applying…' : 'Confirm Apply Policy'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

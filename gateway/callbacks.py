@@ -137,10 +137,24 @@ RESERVATION_CEILING_MICRO_USD = 500_000  # $0.50 ceiling
 MODEL_ARMOR_SYS_CACHE_TTL_SEC = 300  # 5-minute Redis verdict cache for systemInstruction
 MODEL_ARMOR_MAX_CONCURRENCY = 4
 MODEL_ARMOR_SSE_WINDOW_CHARS = int(os.getenv("MODEL_ARMOR_SSE_WINDOW_CHARS", "1024"))
+MODEL_ARMOR_SSE_OVERLAP_CHARS = int(os.getenv("MODEL_ARMOR_SSE_OVERLAP_CHARS", "128"))
+_SSE_MODEL_ARMOR_BLOCKED_FRAME = (
+    'data: {"error":{"code":"MODEL_ARMOR_RESPONSE_BLOCKED",'
+    '"message":"Response blocked by Model Armor policy"}}'
+)
 REDIS_CIRCUIT_BREAKER_SEC = float(os.getenv("REDIS_CIRCUIT_BREAKER_SEC", "5.0"))
 TELEMETRY_QUEUE_MAXSIZE = int(os.getenv("TELEMETRY_QUEUE_MAXSIZE", "1000"))
 _DEFAULT_CLIENT_IP_HASH_SALT = "agy-soc-v1"
 _SENTENCE_BOUNDARY_RE = re.compile(r'(?:[.!?]["\')\]]*\s*$|\n\s*$)')
+
+ALLOWED_WORKFLOW_TYPES = frozenset({
+    "interactive_ide",
+    "ci_agent",
+    "background_subagent",
+    "api",
+})
+_ATTRIBUTION_REPO_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._/-]+\Z")
+_ATTRIBUTION_TAG_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
 
 SCOPE_DISPLAY_LABELS: Dict[str, str] = {
     "user_daily": "Personal daily budget",
@@ -1144,6 +1158,10 @@ def _extract_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
             if auth_surface:
                 return re.sub(r"[^a-z0-9._-]", "-", auth_surface)[:48]
 
+    md_surface = str(_lookup_metadata_key(data, "client_surface") or "").strip().lower()
+    if md_surface:
+        return re.sub(r"[^a-z0-9._-]", "-", md_surface)[:48]
+
     ua = lower_headers.get("user-agent", "").strip().lower()
     if not ua:
         return "antigravity"
@@ -1158,6 +1176,168 @@ def _extract_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
     if "curl" in ua or "python" in ua or "httpx" in ua or "node" in ua:
         return "api"
     return "antigravity"
+
+
+def _sanitize_attribution_token(
+    raw: Any,
+    charset_re: re.Pattern[str],
+    max_len: int,
+    *,
+    strip_slashes: bool = False,
+    reject_traversal: bool = False,
+) -> Optional[str]:
+    """Validate and bound a FinOps attribution header token, rejecting injection/control chars."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if not isinstance(raw, (str, int, float)):
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if any(ch in val for ch in ("\r", "\n", "\0", "\t")):
+        return None
+    if reject_traversal and (".." in val or "\\" in val):
+        return None
+    if strip_slashes:
+        val = val.strip("/")
+        if not val or val in (".", ".."):
+            return None
+    if not charset_re.match(val):
+        return None
+    bounded = val[:max_len]
+    if strip_slashes:
+        bounded = bounded.rstrip("/")
+    if not bounded or (reject_traversal and bounded in (".", "..")):
+        return None
+    return bounded
+
+
+def _extract_attribution_headers(
+    data: Any,
+    client_surface: Optional[str] = None,
+    user_api_key_dict: Any = None,
+) -> Dict[str, Optional[str]]:
+    """Extract sanitized repo, project, workflow, and session attribution headers from request data.
+
+    Reads optional headers case-insensitively from `proxy_server_request.headers` or `metadata.headers`:
+      - `X-AGY-Repo` -> `repo_slug` (`[a-zA-Z0-9._/-]{1,128}`)
+      - `X-AGY-Project` -> `project_tag` (`[a-zA-Z0-9._:-]{1,64}`)
+      - `X-AGY-Workflow` -> `workflow_type` (`interactive_ide|ci_agent|background_subagent|api`)
+      - `X-AGY-Conversation-Id` / `X-AGY-Session-Id` -> `conversation_id` (`[a-zA-Z0-9._:-]{1,128}`)
+    """
+    lower_headers = _collect_request_headers(data)
+    repo_slug = _sanitize_attribution_token(
+        lower_headers.get("x-agy-repo"),
+        _ATTRIBUTION_REPO_CHARSET_RE,
+        128,
+        strip_slashes=True,
+        reject_traversal=True,
+    )
+    project_tag = _sanitize_attribution_token(
+        lower_headers.get("x-agy-project"),
+        _ATTRIBUTION_TAG_CHARSET_RE,
+        64,
+    )
+
+    raw_conv = lower_headers.get("x-agy-conversation-id")
+    if raw_conv is None or not str(raw_conv).strip():
+        raw_conv = lower_headers.get("x-agy-session-id")
+    conversation_id = _sanitize_attribution_token(
+        raw_conv,
+        _ATTRIBUTION_TAG_CHARSET_RE,
+        128,
+    )
+
+    eff_surface = (
+        str(client_surface).strip().lower()
+        if client_surface is not None and str(client_surface).strip()
+        else _extract_client_surface(data, user_api_key_dict)
+    )
+    default_workflow = "ci_agent" if eff_surface == "ci_workload" else "interactive_ide"
+    raw_workflow = str(lower_headers.get("x-agy-workflow") or "").strip().lower()
+    workflow_type = (
+        raw_workflow if raw_workflow in ALLOWED_WORKFLOW_TYPES else default_workflow
+    )
+
+    return {
+        "repo_slug": repo_slug,
+        "project_tag": project_tag,
+        "workflow_type": workflow_type,
+        "conversation_id": conversation_id,
+    }
+
+
+def _parse_billing_cycle_start_day(raw: Any) -> int:
+    """Parse `billing_cycle_start_day` from `agy:ops:settings` (integer 1..28, default 1)."""
+    if raw is None or isinstance(raw, bool):
+        return 1
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    s = str(raw).strip()
+    if not s:
+        return 1
+    try:
+        val = int(float(s))
+    except (TypeError, ValueError):
+        return 1
+    return val if 1 <= val <= 28 else 1
+
+
+def _current_period_keys(
+    now_utc: dt.datetime,
+    org_tz: Optional[dt.tzinfo] = None,
+    billing_cycle_start_day: int = 1,
+) -> Tuple[str, str]:
+    """Compute `(day_key, billing_month_key)` in `org_tz` honoring custom `billing_cycle_start_day` (1..28).
+
+    When `billing_cycle_start_day == 1`, `billing_month_key` is 100% identical to calendar `YYYY-MM`.
+    When `billing_cycle_start_day > 1`, days `< billing_cycle_start_day` belong to the previous
+    billing cycle's `YYYY-MM` key (rolling back from January to December of the prior year).
+    """
+    local_dt = now_utc.astimezone(org_tz) if org_tz is not None else now_utc
+    day_key = local_dt.strftime("%Y-%m-%d")
+    start_day = _parse_billing_cycle_start_day(billing_cycle_start_day)
+    cycle_year = local_dt.year
+    cycle_month = local_dt.month
+    if start_day > 1 and local_dt.day < start_day:
+        if cycle_month == 1:
+            cycle_year -= 1
+            cycle_month = 12
+        else:
+            cycle_month -= 1
+    month_key = f"{cycle_year:04d}-{cycle_month:02d}"
+    return day_key, month_key
+
+
+def _seconds_until_month_reset(
+    now_utc: dt.datetime,
+    org_tz: Optional[dt.tzinfo] = None,
+    billing_cycle_start_day: int = 1,
+) -> int:
+    """Compute seconds until the next billing cycle start day at 00:00:00 in `org_tz` (min 60s)."""
+    tz = org_tz if org_tz is not None else dt.timezone.utc
+    local_dt = now_utc.astimezone(tz)
+    start_day = _parse_billing_cycle_start_day(billing_cycle_start_day)
+    if start_day > 1 and local_dt.day < start_day:
+        next_year = local_dt.year
+        next_month = local_dt.month
+    else:
+        if local_dt.month == 12:
+            next_year = local_dt.year + 1
+            next_month = 1
+        else:
+            next_year = local_dt.year
+            next_month = local_dt.month + 1
+    next_reset = dt.datetime(next_year, next_month, start_day, 0, 0, 0, tzinfo=tz)
+    delta_sec = int(
+        (
+            next_reset.astimezone(dt.timezone.utc)
+            - now_utc.astimezone(dt.timezone.utc)
+        ).total_seconds()
+    )
+    return max(60, delta_sec)
 
 
 def _safe_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -1775,6 +1955,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         )
         self._timeout_sec = float(os.getenv("MODEL_ARMOR_TIMEOUT_SEC", "15.0"))
         self._sse_scan_window_chars = max(64, MODEL_ARMOR_SSE_WINDOW_CHARS)
+        self._sse_overlap_chars = max(0, MODEL_ARMOR_SSE_OVERLAP_CHARS)
         self._max_concurrency = max(1, MODEL_ARMOR_MAX_CONCURRENCY)
         self._sys_cache_ttl_sec = MODEL_ARMOR_SYS_CACHE_TTL_SEC
         self._creds: Any = None
@@ -2222,6 +2403,27 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if already_emitted:
             return
 
+        if isinstance(ctx, dict) and ctx:
+            fallback_attr = _extract_attribution_headers(
+                data, client_surface=client_surface, user_api_key_dict=user_api_key_dict
+            )
+            repo_slug = ctx.get("repo_slug") if "repo_slug" in ctx else fallback_attr["repo_slug"]
+            project_tag = ctx.get("project_tag") if "project_tag" in ctx else fallback_attr["project_tag"]
+            workflow_type = ctx.get("workflow_type") or fallback_attr["workflow_type"]
+            conversation_id = (
+                ctx.get("conversation_id")
+                if "conversation_id" in ctx
+                else fallback_attr["conversation_id"]
+            )
+        else:
+            fallback_attr = _extract_attribution_headers(
+                data, client_surface=client_surface, user_api_key_dict=user_api_key_dict
+            )
+            repo_slug = fallback_attr["repo_slug"]
+            project_tag = fallback_attr["project_tag"]
+            workflow_type = fallback_attr["workflow_type"]
+            conversation_id = fallback_attr["conversation_id"]
+
         _log_structured(
             "ERROR",
             f"Model Armor unavailable during {stage} scan (fail-closed 503)",
@@ -2232,6 +2434,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             bu_id=hierarchy["bu_id"],
             team_id=hierarchy["team_id"],
             auth_method=auth_method,
+            repo_slug=repo_slug,
+            project_tag=project_tag,
+            workflow_type=workflow_type,
+            conversation_id=conversation_id,
             requested_model=requested_model,
             served_model=served_model,
             budget_action="BLOCK",
@@ -2270,6 +2476,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 ttft_ms=ttft_ms,
                 budget_check_ms=budget_check_ms,
                 model_armor_ms=model_armor_ms,
+                repo_slug=repo_slug,
+                project_tag=project_tag,
+                workflow_type=workflow_type,
+                conversation_id=conversation_id,
             ),
             label="BigQuery FinOps insert on Model Armor 503",
             client=budget_cb._bq_client,
@@ -2373,6 +2583,23 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if isinstance(ctx, dict) and ctx
             else _extract_client_surface(data)
         ) or "antigravity"
+        fallback_attr = _extract_attribution_headers(
+            data, client_surface=client_surface, user_api_key_dict=user_api_key_dict
+        )
+        if isinstance(ctx, dict) and ctx:
+            repo_slug = ctx.get("repo_slug") if "repo_slug" in ctx else fallback_attr["repo_slug"]
+            project_tag = ctx.get("project_tag") if "project_tag" in ctx else fallback_attr["project_tag"]
+            workflow_type = ctx.get("workflow_type") or fallback_attr["workflow_type"]
+            conversation_id = (
+                ctx.get("conversation_id")
+                if "conversation_id" in ctx
+                else fallback_attr["conversation_id"]
+            )
+        else:
+            repo_slug = fallback_attr["repo_slug"]
+            project_tag = fallback_attr["project_tag"]
+            workflow_type = fallback_attr["workflow_type"]
+            conversation_id = fallback_attr["conversation_id"]
 
         _log_structured(
             "WARNING",
@@ -2384,6 +2611,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             bu_id=hierarchy["bu_id"],
             team_id=hierarchy["team_id"],
             auth_method=auth_method,
+            repo_slug=repo_slug,
+            project_tag=project_tag,
+            workflow_type=workflow_type,
+            conversation_id=conversation_id,
             requested_model=requested_model,
             served_model=served_model,
             budget_action="BLOCK",
@@ -2419,6 +2650,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 ttft_ms=ttft_ms,
                 budget_check_ms=budget_check_ms,
                 model_armor_ms=model_armor_ms,
+                repo_slug=repo_slug,
+                project_tag=project_tag,
+                workflow_type=workflow_type,
+                conversation_id=conversation_id,
             ),
             label="BigQuery FinOps insert on Model Armor BLOCK",
             client=budget_cb._bq_client,
@@ -3532,6 +3767,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             bool(ch["is_terminal"]),
         )
 
+    @staticmethod
+    def _strip_overlap_prefix(overlap_prefix: str, sanitized_text: str) -> str:
+        """Strip already-emitted clean prefix from a sliding-overlap sanitized window."""
+        if not overlap_prefix:
+            return sanitized_text
+        if sanitized_text.startswith(overlap_prefix):
+            return sanitized_text[len(overlap_prefix):]
+        max_len = min(len(overlap_prefix), len(sanitized_text))
+        idx = 0
+        while idx < max_len and overlap_prefix[idx] == sanitized_text[idx]:
+            idx += 1
+        return sanitized_text[idx:]
+
     async def _flush_buffered_sse_window(
         self,
         pending_events: List[Dict[str, Any]],
@@ -3540,17 +3788,25 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        overlap_state: Optional[Dict[str, str]] = None,
     ) -> List[str]:
-        """Scan accumulated SSE text window in ONE Model Armor call and return formatted events."""
+        """Scan accumulated SSE text window (+ 128-char sliding tail overlap) in ONE Model Armor call."""
         if not pending_events:
             return []
 
         combined_text = "".join(ev["text"] for ev in pending_events)
+        overlap_prefix = (
+            str(overlap_state.get("tail") or "")
+            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0
+            else ""
+        )
+        scan_text = f"{overlap_prefix}{combined_text}" if overlap_prefix else combined_text
+
         t0 = time.monotonic()
         try:
             verdict, sanitized_text, filters = await self._sanitize_text(
                 "sanitizeModelResponse",
-                combined_text,
+                scan_text,
                 direction="response",
                 request_data=request_data,
                 user_api_key_dict=user_api_key_dict,
@@ -3575,6 +3831,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     status_code=400,
                     detail="MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
                 )
+            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
+                overlap_state["tail"] = scan_text[-self._sse_overlap_chars:]
             ma_state["sanitized_response_chunks"].append("[OBSERVED_POLICY_VIOLATION]")
             ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
             return [ev["raw"] for ev in pending_events]
@@ -3584,7 +3842,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 ma_state["response_verdict"], "MASKED"
             )
             ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
-            ma_state["sanitized_response_chunks"].append(sanitized_text)
+            window_sanitized = self._strip_overlap_prefix(overlap_prefix, sanitized_text)
+            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
+                overlap_state["tail"] = (
+                    scan_text[-self._sse_overlap_chars:]
+                    if observe_only
+                    else sanitized_text[-self._sse_overlap_chars:]
+                )
+            ma_state["sanitized_response_chunks"].append(window_sanitized)
             ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
             if observe_only:
                 return [ev["raw"] for ev in pending_events]
@@ -3595,7 +3860,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 setters = ev["setters"]
                 for setter in setters:
                     if not placed:
-                        setter(sanitized_text)
+                        setter(window_sanitized)
                         placed = True
                     else:
                         setter("")
@@ -3604,6 +3869,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 out_events.append("\n".join(rebuilt))
             return out_events
 
+        if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
+            overlap_state["tail"] = scan_text[-self._sse_overlap_chars:]
         ma_state["response_verdict"] = self._merge_verdict(
             ma_state["response_verdict"], "PASS"
         )
@@ -3854,6 +4121,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         pending_tool_events: List[Dict[str, Any]] = []
         pending_tool_chars = 0
         pending_tool_index: Optional[int] = None
+        overlap_state: Dict[str, str] = {"tail": ""}
+        streamed_content_started = False
 
         def _encode_out(event_text: str) -> Any:
             out_frame = f"{event_text}\n\n"
@@ -3869,6 +4138,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 observe_only=observe_only,
                 request_data=req_data,
                 user_api_key_dict=user_api_key_dict,
+                overlap_state=overlap_state,
             )
             pending_events.clear()
             pending_chars = 0
@@ -3890,9 +4160,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             pending_tool_index = None
             return [_encode_out(ev_str) for ev_str in flushed]
 
-        async def _handle_sse_event(event_body: str) -> List[Any]:
+        async def _handle_sse_event(event_body: str) -> List[Tuple[bool, Any]]:
             nonlocal pending_chars, pending_tool_chars, pending_tool_index
-            out_chunks: List[Any] = []
+            out_chunks: List[Tuple[bool, Any]] = []
             ch = self._parse_sse_frame_channels(event_body, req_data)
             frame = ch["frame"]
             other_lines = ch["other_lines"]
@@ -3908,8 +4178,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             effective_raw = event_body
             if frame is not None and has_structured_tools:
                 # Flush any prior buffered text/tool deltas before emitting this structured tool frame
-                out_chunks.extend(await _flush_text_pending())
-                out_chunks.extend(await _flush_tool_pending())
+                out_chunks.extend((True, item) for item in await _flush_text_pending())
+                out_chunks.extend((True, item) for item in await _flush_tool_pending())
                 tool_mutated = await self._sanitize_sse_structured_tools(
                     frame,
                     ma_state,
@@ -3923,14 +4193,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     effective_raw = "\n".join(rebuilt)
 
             if frame is not None and tool_delta_text:
-                out_chunks.extend(await _flush_text_pending())
+                out_chunks.extend((True, item) for item in await _flush_text_pending())
                 if (
                     pending_tool_events
                     and pending_tool_index is not None
                     and tool_delta_idx is not None
                     and tool_delta_idx != pending_tool_index
                 ):
-                    out_chunks.extend(await _flush_tool_pending())
+                    out_chunks.extend((True, item) for item in await _flush_tool_pending())
                 pending_tool_events.append({
                     "raw": effective_raw,
                     "frame": frame,
@@ -3942,9 +4212,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if tool_delta_idx is not None:
                     pending_tool_index = tool_delta_idx
                 if pending_tool_chars >= self._sse_scan_window_chars or is_terminal:
-                    out_chunks.extend(await _flush_tool_pending())
+                    out_chunks.extend((True, item) for item in await _flush_tool_pending())
             elif frame is not None and text:
-                out_chunks.extend(await _flush_tool_pending())
+                out_chunks.extend((True, item) for item in await _flush_tool_pending())
                 pending_events.append({
                     "raw": effective_raw,
                     "frame": frame,
@@ -3959,11 +4229,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     or bool(_SENTENCE_BOUNDARY_RE.search(text))
                 )
                 if should_flush:
-                    out_chunks.extend(await _flush_text_pending())
+                    out_chunks.extend((True, item) for item in await _flush_text_pending())
             else:
-                out_chunks.extend(await _flush_text_pending())
-                out_chunks.extend(await _flush_tool_pending())
-                out_chunks.append(_encode_out(effective_raw))
+                out_chunks.extend((True, item) for item in await _flush_text_pending())
+                out_chunks.extend((True, item) for item in await _flush_tool_pending())
+                out_chunks.append((bool(has_structured_tools), _encode_out(effective_raw)))
                 if is_block_stop:
                     pending_tool_index = None
             return out_chunks
@@ -4026,8 +4296,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 for event_body in parts:
                     if not event_body.strip():
                         continue
-                    for out_chunk in await _handle_sse_event(event_body):
+                    for is_content, out_chunk in await _handle_sse_event(event_body):
                         yield out_chunk
+                        if is_content:
+                            streamed_content_started = True
 
             # Flush incremental UTF-8 decoder at EOF (zero split-byte corruption)
             if emit_bytes:
@@ -4037,14 +4309,18 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
             # Flush trailing partial event at EOF if present
             if buffer.strip():
-                for out_chunk in await _handle_sse_event(buffer):
+                for is_content, out_chunk in await _handle_sse_event(buffer):
                     yield out_chunk
+                    if is_content:
+                        streamed_content_started = True
 
             # Flush any remaining buffered SSE text or tool-argument windows at stream EOF
             for out_chunk in await _flush_text_pending():
                 yield out_chunk
+                streamed_content_started = True
             for out_chunk in await _flush_tool_pending():
                 yield out_chunk
+                streamed_content_started = True
         except HTTPException as exc:
             if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
                 await self._emit_blocked_audit(
@@ -4054,6 +4330,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     matched_filters=list(ma_state.get("matched_filters") or []),
                     sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
                 )
+                if emit_bytes is not None and streamed_content_started:
+                    yield _encode_out(_SSE_MODEL_ARMOR_BLOCKED_FRAME)
+                    return
             elif exc.status_code == 503:
                 await self._handle_model_armor_unavailable(
                     user_api_key_dict=user_api_key_dict,
@@ -5049,10 +5328,17 @@ class HierarchicalBudgetCallback(CustomLogger):
         budget_check_ms: int,
         now_utc: dt.datetime,
         org_tz_name: str = "UTC",
+        billing_cycle_start_day: int = 1,
         model_cfg: Optional[Dict[str, str]] = None,
+        attribution: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Any]:
         """Build a lightweight fail-open `_agy_ctx` so FinOps & SOC telemetry still emit cleanly."""
         req_tool_meta = _extract_request_tool_metadata(data)
+        attr = (
+            attribution
+            if isinstance(attribution, dict)
+            else _extract_attribution_headers(data, client_surface=client_surface)
+        )
         egress_boundary, wire_protocol = self._extract_model_routing_metadata(model_cfg)
         is_deprecated = bool(
             isinstance(model_cfg, dict)
@@ -5084,6 +5370,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
             "budget_action": "ALLOW",
+            "shadow_decision": None,
             "downgraded": False,
             "triggered_scope": "redis_fail_open",
             "model_deprecated": is_deprecated,
@@ -5092,6 +5379,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             "client_surface": client_surface,
             "client_ip_hash": client_ip_hash,
             "auth_method": auth_method,
+            "repo_slug": attr.get("repo_slug"),
+            "project_tag": attr.get("project_tag"),
+            "workflow_type": attr.get("workflow_type"),
+            "conversation_id": attr.get("conversation_id"),
             "budget_check_ms": budget_check_ms,
             "ttft_ms": None,
             "declared_tool_count": req_tool_meta["declared_tool_count"],
@@ -5105,6 +5396,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "started_at_ms": now_ms,
             "now_iso": now_utc.isoformat(),
             "org_tz": org_tz_name,
+            "billing_cycle_start_day": _parse_billing_cycle_start_day(billing_cycle_start_day),
             "_settled": False,
             "_finops_emitted": False,
         }
@@ -5158,13 +5450,17 @@ class HierarchicalBudgetCallback(CustomLogger):
         action: str = "ALLOW",
         org_tz: Optional[dt.tzinfo] = None,
         reserved_micro_usd: Optional[int] = None,
+        billing_cycle_start_day: Optional[int] = None,
     ) -> None:
         if not alerts_csv:
             return
 
-        local_dt = now_utc.astimezone(org_tz) if org_tz is not None else now_utc
-        day = local_dt.strftime("%Y-%m-%d")
-        month = local_dt.strftime("%Y-%m")
+        cycle_day = (
+            _parse_billing_cycle_start_day(billing_cycle_start_day)
+            if billing_cycle_start_day is not None
+            else _parse_billing_cycle_start_day(ops_cfg.get("billing_cycle_start_day"))
+        )
+        day, month = _current_period_keys(now_utc, org_tz, cycle_day)
         scope_meta = {
             "user_daily": (
                 hierarchy["user_id"],
@@ -5690,14 +5986,29 @@ class HierarchicalBudgetCallback(CustomLogger):
         return str(meta.get("auth_phase", "") or "").strip().lower()
 
     @staticmethod
+    def _current_period_keys(
+        now_utc: dt.datetime,
+        org_tz: Optional[dt.tzinfo] = None,
+        billing_cycle_start_day: int = 1,
+    ) -> Tuple[str, str]:
+        return _current_period_keys(now_utc, org_tz, billing_cycle_start_day)
+
+    @staticmethod
+    def _seconds_until_month_reset(
+        now_utc: dt.datetime,
+        org_tz: Optional[dt.tzinfo] = None,
+        billing_cycle_start_day: int = 1,
+    ) -> int:
+        return _seconds_until_month_reset(now_utc, org_tz, billing_cycle_start_day)
+
+    @staticmethod
     def _build_scope_keys(
         h: Dict[str, str],
         now_utc: dt.datetime,
         org_tz: Optional[dt.tzinfo] = None,
+        billing_cycle_start_day: int = 1,
     ) -> Tuple[List[str], List[str], List[str]]:
-        local_dt = now_utc.astimezone(org_tz) if org_tz is not None else now_utc
-        day = local_dt.strftime("%Y-%m-%d")
-        month = local_dt.strftime("%Y-%m")
+        day, month = _current_period_keys(now_utc, org_tz, billing_cycle_start_day)
         scopes = [
             ("user_daily", f"{h['user_id']}:{day}", f"user_daily:{h['user_id']}"),
             ("user_monthly", f"{h['user_id']}:{month}", f"user:{h['user_id']}"),
@@ -5730,35 +6041,64 @@ class HierarchicalBudgetCallback(CustomLogger):
         triggered_scope: str,
         now_utc: dt.datetime,
         org_tz: dt.tzinfo,
+        billing_cycle_start_day: int = 1,
     ) -> int:
         """Compute Retry-After seconds until next budget period reset in the org timezone."""
-        local_dt = now_utc.astimezone(org_tz)
         if triggered_scope == "user_daily":
-            next_reset = (local_dt + dt.timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
+            local_dt = now_utc.astimezone(org_tz)
+            next_day = local_dt.date() + dt.timedelta(days=1)
+            next_reset = dt.datetime(
+                next_day.year, next_day.month, next_day.day, 0, 0, 0, tzinfo=org_tz
             )
+            delta_sec = int(
+                (
+                    next_reset.astimezone(dt.timezone.utc)
+                    - now_utc.astimezone(dt.timezone.utc)
+                ).total_seconds()
+            )
+            return max(60, delta_sec)
+        return _seconds_until_month_reset(now_utc, org_tz, billing_cycle_start_day)
+
+    async def _get_scope_enforcement_mode(
+        self,
+        triggered_scope: str,
+        hierarchy: Dict[str, str],
+    ) -> str:
+        """Read `enforcement_mode` ('enforce' | 'shadow', default 'enforce') from triggering scope's policy hash."""
+        scope = str(triggered_scope or "").strip()
+        if scope == "user_daily":
+            candidate_keys = [
+                f"agy:policy:user_daily:{hierarchy['user_id']}",
+                f"agy:policy:user:{hierarchy['user_id']}",
+            ]
+        elif scope == "user_monthly":
+            candidate_keys = [f"agy:policy:user:{hierarchy['user_id']}"]
+        elif scope == "team_monthly":
+            candidate_keys = [f"agy:policy:team:{hierarchy['team_id']}"]
+        elif scope == "bu_monthly":
+            candidate_keys = [f"agy:policy:bu:{hierarchy['bu_id']}"]
+        elif scope == "org_monthly":
+            candidate_keys = [f"agy:policy:org:{hierarchy['org_id']}"]
         else:
-            if local_dt.month == 12:
-                next_reset = local_dt.replace(
-                    year=local_dt.year + 1,
-                    month=1,
-                    day=1,
-                    hour=0,
-                    minute=0,
-                    second=0,
-                    microsecond=0,
-                )
-            else:
-                next_reset = local_dt.replace(
-                    month=local_dt.month + 1,
-                    day=1,
-                    hour=0,
-                    minute=0,
-                    second=0,
-                    microsecond=0,
-                )
-        delta_sec = int((next_reset - local_dt).total_seconds())
-        return max(60, delta_sec)
+            return "enforce"
+
+        for pkey in candidate_keys:
+            pol = await self._get_scope_policy_hash(pkey)
+            raw_mode: Any = pol.get("enforcement_mode") if isinstance(pol, dict) else None
+            if raw_mode is None and not self._is_redis_circuit_open():
+                try:
+                    r = await self._get_redis()
+                    hget_fn = getattr(r, "hget", None)
+                    if callable(hget_fn):
+                        val = await hget_fn(pkey, "enforcement_mode")
+                        if isinstance(val, bytes):
+                            val = val.decode("utf-8", errors="replace")
+                        raw_mode = val
+                except Exception:
+                    raw_mode = None
+            if raw_mode is not None and str(raw_mode).strip():
+                return "shadow" if str(raw_mode).strip().lower() == "shadow" else "enforce"
+        return "enforce"
 
     async def _fetch_scope_spend_and_limit(
         self,
@@ -5768,13 +6108,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         now_utc: dt.datetime,
         org_tz: dt.tzinfo,
         est_reservation_micro: int,
+        billing_cycle_start_day: int = 1,
     ) -> Tuple[Optional[float], Optional[float]]:
         """Best-effort fetch of (projected_spend_usd, effective_limit_usd) for actionable 429 copy."""
         if self._is_redis_circuit_open():
             return None, None
-        local_dt = now_utc.astimezone(org_tz)
-        day = local_dt.strftime("%Y-%m-%d")
-        month = local_dt.strftime("%Y-%m")
+        day, month = _current_period_keys(now_utc, org_tz, billing_cycle_start_day)
         key_map = {
             "user_daily": (
                 f"agy:spend:user_daily:{hierarchy['user_id']}:{day}",
@@ -5883,6 +6222,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         tokens: Tuple[int, int, int, int] = (0, 0, 0, 0),
         cost_usd: float = 0.0,
         served_model: Optional[str] = None,
+        repo_slug: Optional[str] = None,
+        project_tag: Optional[str] = None,
+        workflow_type: Optional[str] = None,
+        conversation_id: Optional[str] = None,
     ) -> None:
         """Emit structured log + non-blocking BigQuery FinOps row on 403/429/499/503 rejections."""
         eff_served = served_model or requested_model
@@ -5896,6 +6239,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             bu_id=hierarchy["bu_id"],
             team_id=hierarchy["team_id"],
             auth_method=auth_method,
+            repo_slug=repo_slug,
+            project_tag=project_tag,
+            workflow_type=workflow_type,
+            conversation_id=conversation_id,
             requested_model=requested_model,
             served_model=eff_served,
             budget_action=budget_action,
@@ -5927,6 +6274,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                 error_code=error_code,
                 budget_check_ms=budget_check_ms,
                 model_armor_ms=model_armor_ms,
+                repo_slug=repo_slug,
+                project_tag=project_tag,
+                workflow_type=workflow_type,
+                conversation_id=conversation_id,
             ),
             label=f"BigQuery FinOps insert on {error_code} path",
             client=self._bq_client,
@@ -6072,6 +6423,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         request_id = str(uuid.uuid4())
         trace_id, span_id = _extract_trace_context(data)
         client_surface = _extract_client_surface(data, user_api_key_dict)
+        attribution = _extract_attribution_headers(
+            data, client_surface=client_surface, user_api_key_dict=user_api_key_dict
+        )
+        repo_slug = attribution["repo_slug"]
+        project_tag = attribution["project_tag"]
+        workflow_type = attribution["workflow_type"]
+        conversation_id = attribution["conversation_id"]
         client_ip_hash = _extract_client_ip_hash(data)
         auth_method = _extract_auth_method(user_api_key_dict)
         ma_prompt_ms = self._extract_model_armor_ms(data)
@@ -6088,6 +6446,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "agy.auth_method": auth_method,
                 "agy.requested_model": requested_model,
                 "agy.client_surface": client_surface,
+                "agy.repo_slug": repo_slug,
+                "agy.project_tag": project_tag,
+                "agy.workflow_type": workflow_type,
+                "agy.conversation_id": conversation_id,
             },
         ) as span:
             # 0. Fast-fail immediately if 5-second Redis circuit breaker is open (<1ms)
@@ -6121,6 +6483,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         budget_check_ms=check_ms,
                         model_armor_ms=ma_prompt_ms,
                         message="Redis budget circuit breaker open (fail-closed fast-fail)",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
                     )
                     raise HTTPException(
                         status_code=503,
@@ -6142,7 +6508,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                     budget_check_ms=check_ms,
                     now_utc=now_utc,
                     org_tz_name=str(cached_ops.get("default_reset_timezone", "UTC") or "UTC"),
+                    billing_cycle_start_day=_parse_billing_cycle_start_day(
+                        cached_ops.get("billing_cycle_start_day")
+                    ),
                     model_cfg=cached_model_cfg,
+                    attribution=attribution,
                 )
                 _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
                 return data
@@ -6178,6 +6548,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     budget_check_ms=check_ms,
                     model_armor_ms=ma_prompt_ms,
                     message=f"Blocked disabled model '{requested_model}'",
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -6208,6 +6582,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     budget_check_ms=check_ms,
                     model_armor_ms=ma_prompt_ms,
                     message=f"Model '{requested_model}' restricted to pilot teams",
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -6251,6 +6629,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     budget_check_ms=check_ms,
                     model_armor_ms=ma_prompt_ms,
                     message="Blocked Phase 1 static key (kill-switch active)",
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -6298,6 +6680,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         budget_check_ms=check_ms,
                         model_armor_ms=ma_prompt_ms,
                         message=f"Blocked revoked virtual key user '{hierarchy['user_email']}'",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
                     )
                     raise HTTPException(
                         status_code=403,
@@ -6332,6 +6718,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                             budget_check_ms=check_ms,
                             model_armor_ms=ma_prompt_ms,
                             message=f"Blocked inactive virtual key user '{hierarchy['user_email']}' ({vk_status})",
+                            repo_slug=repo_slug,
+                            project_tag=project_tag,
+                            workflow_type=workflow_type,
+                            conversation_id=conversation_id,
                         )
                         raise HTTPException(
                             status_code=403,
@@ -6363,6 +6753,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 budget_check_ms=check_ms,
                                 model_armor_ms=ma_prompt_ms,
                                 message=f"Blocked expired cohort for virtual key user '{hierarchy['user_email']}'",
+                                repo_slug=repo_slug,
+                                project_tag=project_tag,
+                                workflow_type=workflow_type,
+                                conversation_id=conversation_id,
                             )
                             raise HTTPException(
                                 status_code=403,
@@ -6394,6 +6788,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     budget_check_ms=check_ms,
                     model_armor_ms=ma_prompt_ms,
                     message=f"Model '{requested_model}' denied by scope allowlist",
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -6452,6 +6850,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                             budget_check_ms=check_ms,
                             model_armor_ms=ma_prompt_ms,
                             message=f"Blocked MCP server '{mcp_norm}' ({reason_detail})",
+                            repo_slug=repo_slug,
+                            project_tag=project_tag,
+                            workflow_type=workflow_type,
+                            conversation_id=conversation_id,
                         )
                         raise HTTPException(
                             status_code=403,
@@ -6492,6 +6894,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         budget_check_ms=check_ms,
                         model_armor_ms=ma_prompt_ms,
                         message=f"Blocked declared tool '{decl_name}' (rule '{matched_tool_rule}')",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
                     )
                     raise HTTPException(
                         status_code=403,
@@ -6536,6 +6942,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"Declared tool schemas (~{tool_schema_est_tokens} tokens) exceed "
                         f"limit ({max_tool_schema_est_tokens})"
                     ),
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 raise HTTPException(
                     status_code=400,
@@ -6564,7 +6974,12 @@ class HierarchicalBudgetCallback(CustomLogger):
 
             org_tz_name = str(ops_cfg.get("default_reset_timezone", "UTC") or "UTC").strip()
             org_tz = _resolve_org_tz(org_tz_name)
-            keys, labels, tags = self._build_scope_keys(hierarchy, now_utc, org_tz)
+            billing_cycle_start_day = _parse_billing_cycle_start_day(
+                ops_cfg.get("billing_cycle_start_day")
+            )
+            keys, labels, tags = self._build_scope_keys(
+                hierarchy, now_utc, org_tz, billing_cycle_start_day
+            )
 
             est_reservation_micro, prompt_est_input_tokens = self._estimate_reservation_micro_usd(
                 data, requested_model, model_cfg
@@ -6603,6 +7018,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"Estimated prompt input (~{prompt_est_input_tokens} tokens) exceeds "
                         f"per-request cap ({max_input_tokens_per_request})"
                     ),
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 raise HTTPException(
                     status_code=400,
@@ -6647,6 +7066,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                             f"Estimated request cost (${effective_est_cost_micro / MICRO_USD:.4f}) "
                             f"exceeds per-request cap (${max_cost_usd_per_request:.4f})"
                         ),
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
                     )
                     raise HTTPException(
                         status_code=400,
@@ -6731,6 +7154,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         budget_check_ms=check_ms,
                         model_armor_ms=ma_prompt_ms,
                         message="Redis budget service unavailable (fail-closed)",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
                     )
                     raise HTTPException(
                         status_code=503,
@@ -6750,7 +7177,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     budget_check_ms=check_ms,
                     now_utc=now_utc,
                     org_tz_name=org_tz_name,
+                    billing_cycle_start_day=billing_cycle_start_day,
                     model_cfg=model_cfg,
+                    attribution=attribution,
                 )
                 _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
                 return data
@@ -6770,9 +7199,32 @@ class HierarchicalBudgetCallback(CustomLogger):
                     action=action,
                     org_tz=org_tz,
                     reserved_micro_usd=est_reservation_micro,
+                    billing_cycle_start_day=billing_cycle_start_day,
                 )
 
-            if action == "BLOCK" and rate_limit_reason:
+            # Check triggering scope's enforcement_mode ('enforce' | 'shadow', default 'enforce')
+            scope_enforcement_mode = (
+                await self._get_scope_enforcement_mode(triggered_scope, hierarchy)
+                if action in ("BLOCK", "DOWNGRADE") and triggered_scope
+                else "enforce"
+            )
+            shadow_decision: Optional[str] = None
+            effective_reserved_micro = est_reservation_micro
+
+            if action == "BLOCK" and scope_enforcement_mode == "shadow":
+                shadow_decision = "SHADOW_BLOCK"
+                effective_action = "SHADOW_BLOCK"
+                served_model = requested_model
+                downgraded = False
+                effective_reserved_micro = 0
+                logger.info(
+                    "Shadow mode active on scope '%s'; suppressing BLOCK -> SHADOW_BLOCK for %s on %s (%d%%)",
+                    triggered_scope,
+                    hierarchy["user_email"],
+                    requested_model,
+                    highest_pct,
+                )
+            elif action == "BLOCK" and rate_limit_reason:
                 retry_after_rl = (
                     rate_limit_retry_after
                     if rate_limit_retry_after is not None
@@ -6806,6 +7258,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"Rate limit '{rate_limit_reason}' exceeded at scope "
                         f"'{triggered_scope}' (retry after {retry_after_rl}s)"
                     ),
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 rl_headers: Dict[str, str] = {
                     "Retry-After": str(retry_after_rl),
@@ -6833,8 +7289,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ),
                     headers=rl_headers,
                 )
-
-            if action == "BLOCK":
+            elif action == "BLOCK":
                 if span is not None:
                     try:
                         span.set_attribute("agy.budget.action", "BLOCK")
@@ -6860,6 +7315,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_armor_ms=ma_prompt_ms,
                     budget_action="BLOCK",
                     message=f"Budget exceeded at scope '{triggered_scope}' ({highest_pct}%)",
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
                 scope_label_human = SCOPE_DISPLAY_LABELS.get(
                     triggered_scope, f"AI budget ({triggered_scope})"
@@ -6889,6 +7348,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         now_utc=now_utc,
                         org_tz=org_tz,
                         est_reservation_micro=est_reservation_micro,
+                        billing_cycle_start_day=billing_cycle_start_day,
                     )
                 usage_summary = (
                     f"${spend_usd_opt:.2f} / ${limit_usd_opt:.2f}, {highest_pct}% used"
@@ -6897,7 +7357,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 )
                 reset_cadence = "daily" if triggered_scope == "user_daily" else "monthly"
                 retry_after_sec = self._compute_retry_after_seconds(
-                    triggered_scope, now_utc, org_tz
+                    triggered_scope, now_utc, org_tz, billing_cycle_start_day
                 )
                 topup_url = self._portal_topup_url(triggered_scope)
                 block_headers: Dict[str, str] = {
@@ -6947,45 +7407,57 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ),
                     headers=block_headers,
                 )
-
-            served_model = requested_model
-            effective_action = action
-            downgraded = False
-            if action == "DOWNGRADE":
-                if not auto_downgrade_enabled:
-                    effective_action = "ALLOW"
-                    downgraded = False
-                    logger.info(
-                        "Auto-downgrade disabled via agy:ops:settings; allowing %s for %s (%s=%d%%)",
-                        requested_model,
-                        hierarchy["user_email"],
-                        triggered_scope,
-                        highest_pct,
-                    )
-                else:
-                    downgrade_target = await self._resolve_live_downgrade_target(
-                        requested_model=requested_model,
-                        triggered_scope=triggered_scope,
-                        hierarchy=hierarchy,
-                        model_cfg=model_cfg,
-                        effective_allowed=effective_allowed,
-                    )
-                    if downgrade_target and downgrade_target != requested_model:
-                        served_model = downgrade_target
-                        data["model"] = served_model
-                        downgraded = True
+            else:
+                served_model = requested_model
+                effective_action = action
+                downgraded = False
+                if action == "DOWNGRADE":
+                    if scope_enforcement_mode == "shadow":
+                        shadow_decision = "SHADOW_DOWNGRADE"
+                        effective_action = "SHADOW_DOWNGRADE"
+                        served_model = requested_model
+                        downgraded = False
                         logger.info(
-                            "Downgraded request %s for %s (%s=%d%%): %s -> %s",
-                            request_id,
+                            "Shadow mode active on scope '%s'; suppressing DOWNGRADE -> SHADOW_DOWNGRADE for %s on %s (%d%%)",
+                            triggered_scope,
+                            hierarchy["user_email"],
+                            requested_model,
+                            highest_pct,
+                        )
+                    elif not auto_downgrade_enabled:
+                        effective_action = "ALLOW"
+                        downgraded = False
+                        logger.info(
+                            "Auto-downgrade disabled via agy:ops:settings; allowing %s for %s (%s=%d%%)",
+                            requested_model,
                             hierarchy["user_email"],
                             triggered_scope,
                             highest_pct,
-                            requested_model,
-                            served_model,
                         )
                     else:
-                        effective_action = "ALLOW"
-                        downgraded = False
+                        downgrade_target = await self._resolve_live_downgrade_target(
+                            requested_model=requested_model,
+                            triggered_scope=triggered_scope,
+                            hierarchy=hierarchy,
+                            model_cfg=model_cfg,
+                            effective_allowed=effective_allowed,
+                        )
+                        if downgrade_target and downgrade_target != requested_model:
+                            served_model = downgrade_target
+                            data["model"] = served_model
+                            downgraded = True
+                            logger.info(
+                                "Downgraded request %s for %s (%s=%d%%): %s -> %s",
+                                request_id,
+                                hierarchy["user_email"],
+                                triggered_scope,
+                                highest_pct,
+                                requested_model,
+                                served_model,
+                            )
+                        else:
+                            effective_action = "ALLOW"
+                            downgraded = False
 
             served_model_cfg = (
                 model_cfg
@@ -7024,6 +7496,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                     span.set_attribute("agy.budget.highest_pct", highest_pct)
                     span.set_attribute("agy.budget.check_ms", budget_check_ms)
                     span.set_attribute("agy.served_model", served_model)
+                    if shadow_decision:
+                        span.set_attribute("agy.budget.shadow_decision", shadow_decision)
                     if egress_boundary:
                         span.set_attribute("agy.egress_boundary", egress_boundary)
                     if wire_protocol:
@@ -7046,6 +7520,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
             "budget_action": effective_action,
+            "shadow_decision": shadow_decision,
             "downgraded": downgraded,
             "triggered_scope": triggered_scope,
             "model_deprecated": model_deprecated,
@@ -7060,19 +7535,24 @@ class HierarchicalBudgetCallback(CustomLogger):
             "client_surface": client_surface,
             "client_ip_hash": client_ip_hash,
             "auth_method": auth_method,
+            "repo_slug": repo_slug,
+            "project_tag": project_tag,
+            "workflow_type": workflow_type,
+            "conversation_id": conversation_id,
             "budget_check_ms": budget_check_ms,
             "ttft_ms": None,
             "declared_tool_count": req_tool_meta["declared_tool_count"],
             "declared_mcp_tool_count": req_tool_meta["declared_mcp_tool_count"],
             "tool_schema_est_tokens": req_tool_meta["tool_schema_est_tokens"],
             "request_tool_results": req_tool_meta["tool_results"],
-            "reserved_micro_usd": est_reservation_micro,
-            "reservation_micro_usd": est_reservation_micro,
+            "reserved_micro_usd": effective_reserved_micro,
+            "reservation_micro_usd": effective_reserved_micro,
             "prompt_est_input_tokens": prompt_est_input_tokens,
             "start_ts": now_utc.timestamp(),
             "started_at_ms": int(time.time() * 1000),
             "now_iso": now_utc.isoformat(),
             "org_tz": org_tz_name,
+            "billing_cycle_start_day": billing_cycle_start_day,
             "fail_open": False,
             "_settled": False,
             "_finops_emitted": False,
@@ -7108,6 +7588,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_armor_ms=ma_prompt_ms,
                     budget_action="BLOCK",
                     message=str(exc.detail or "External provider secret resolution rejected"),
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 )
             raise
         return data
@@ -7295,6 +7779,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                                     message="Client disconnected mid-stream",
                                     tokens=partial_tokens,
                                     cost_usd=partial_cost_micro / MICRO_USD,
+                                    repo_slug=ctx_now.get("repo_slug"),
+                                    project_tag=ctx_now.get("project_tag"),
+                                    workflow_type=ctx_now.get("workflow_type"),
+                                    conversation_id=ctx_now.get("conversation_id"),
                                 )
                             )
                         except Exception:
@@ -7332,6 +7820,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             headers["X-AGY-Triggered-Scope"] = str(ctx.get("triggered_scope", ""))
         else:
             headers["X-AGY-Budget-Action"] = "allowed"
+        shadow_decision = ctx.get("shadow_decision")
+        if shadow_decision:
+            headers["X-AGY-Shadow-Decision"] = str(shadow_decision)
+            if ctx.get("triggered_scope"):
+                headers["X-AGY-Triggered-Scope"] = str(ctx.get("triggered_scope", ""))
         if ctx.get("model_deprecated"):
             headers["Deprecation"] = "true"
             if ctx.get("replacement_model_id"):
@@ -7416,9 +7909,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         h = ctx["hierarchy"]
         now_utc = dt.datetime.fromisoformat(ctx["now_iso"])
         org_tz = _resolve_org_tz(ctx.get("org_tz"))
-        local_dt = now_utc.astimezone(org_tz)
-        day = local_dt.strftime("%Y-%m-%d")
-        month = local_dt.strftime("%Y-%m")
+        billing_cycle_start_day = _parse_billing_cycle_start_day(
+            ctx.get("billing_cycle_start_day")
+        )
+        day, month = _current_period_keys(now_utc, org_tz, billing_cycle_start_day)
         pairs = [
             (
                 f"agy:spend:user_daily:{h['user_id']}:{day}",
@@ -7517,6 +8011,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         tool_names: Optional[List[str]] = None,
         declared_tool_count: Optional[int] = None,
         tool_schema_est_tokens: Optional[int] = None,
+        repo_slug: Optional[str] = None,
+        project_tag: Optional[str] = None,
+        workflow_type: Optional[str] = None,
+        conversation_id: Optional[str] = None,
     ) -> None:
         if not self._bq_client or not self._bq_finops_table:
             return
@@ -7533,6 +8031,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             "user_email": hierarchy["user_email"],
             "client_surface": client_surface or "antigravity",
             "auth_method": auth_method,
+            "repo_slug": repo_slug,
+            "project_tag": project_tag,
+            "workflow_type": workflow_type,
+            "conversation_id": conversation_id,
             "requested_model": requested_model,
             "served_model": served_model,
             "budget_action": budget_action,
@@ -7571,6 +8073,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         tool_schema_est_tokens: int,
         proposed_tools: List[Dict[str, Any]],
         tool_results: List[Dict[str, Any]],
+        repo_slug: Optional[str] = None,
+        project_tag: Optional[str] = None,
+        workflow_type: Optional[str] = None,
+        conversation_id: Optional[str] = None,
     ) -> None:
         """Stream metadata-only Layer 1 (`gateway_wire`) tool rows into Plane A BigQuery."""
         table = self._bq_tool_usage_table
@@ -7591,7 +8097,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "event_kind": "tool_execution",
                 "request_id": request_id,
                 "trace_id": trace_id,
-                "conversation_id": None,
+                "conversation_id": conversation_id,
+                "repo_slug": repo_slug,
+                "project_tag": project_tag,
+                "workflow_type": workflow_type,
                 "trajectory_id": None,
                 "execution_id": None,
                 "tool_call_id": tc.get("tool_call_id"),
@@ -7630,7 +8139,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "event_kind": "tool_execution",
                 "request_id": request_id,
                 "trace_id": trace_id,
-                "conversation_id": None,
+                "conversation_id": conversation_id,
+                "repo_slug": repo_slug,
+                "project_tag": project_tag,
+                "workflow_type": workflow_type,
                 "trajectory_id": None,
                 "execution_id": None,
                 "tool_call_id": tr.get("tool_call_id"),
@@ -7844,6 +8356,8 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)
         await self._settle_once(ctx, cost_micro)
+        if ctx.get("_finops_emitted"):
+            return
         ctx["_finops_emitted"] = True
 
         # Sink 1b: Real-time hourly runaway burst detection & deduplicated alert dispatch
@@ -7865,6 +8379,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         )
         span_id = str(ctx.get("span_id") or "")
         auth_method = str(ctx.get("auth_method") or "virtual_key")
+        repo_slug = ctx.get("repo_slug")
+        project_tag = ctx.get("project_tag")
+        workflow_type = ctx.get("workflow_type")
+        conversation_id = ctx.get("conversation_id")
+        shadow_decision = ctx.get("shadow_decision")
         budget_check_ms = ctx.get("budget_check_ms")
         ttft_ms = ctx.get("ttft_ms")
         model_armor_ms = self._extract_model_armor_ms(kwargs)
@@ -7896,6 +8415,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     tool_names=proposed_tool_names,
                     declared_tool_count=declared_tool_count or None,
                     tool_schema_est_tokens=tool_schema_est_tokens or None,
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
                 ),
             )
         except Exception as exc:
@@ -7918,6 +8441,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         tool_schema_est_tokens=tool_schema_est_tokens,
                         proposed_tools=proposed_tools,
                         tool_results=request_tool_results,
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
                     ),
                 )
             except Exception as exc:
@@ -7959,11 +8486,16 @@ class HierarchicalBudgetCallback(CustomLogger):
             bu_id=ctx["hierarchy"]["bu_id"],
             team_id=ctx["hierarchy"]["team_id"],
             auth_method=auth_method,
+            repo_slug=repo_slug,
+            project_tag=project_tag,
+            workflow_type=workflow_type,
+            conversation_id=conversation_id,
             requested_model=ctx["requested_model"],
             served_model=served_model,
             egress_boundary=egress_boundary,
             wire_protocol=wire_protocol,
             budget_action=ctx["budget_action"],
+            shadow_decision=shadow_decision,
             triggered_scope=ctx["triggered_scope"],
             input_tokens=in_tok,
             cached_input_tokens=cache_tok,
@@ -8037,11 +8569,16 @@ class HierarchicalBudgetCallback(CustomLogger):
             bu_id=ctx["hierarchy"]["bu_id"],
             team_id=ctx["hierarchy"]["team_id"],
             auth_method=auth_method,
+            repo_slug=ctx.get("repo_slug"),
+            project_tag=ctx.get("project_tag"),
+            workflow_type=ctx.get("workflow_type"),
+            conversation_id=ctx.get("conversation_id"),
             requested_model=ctx["requested_model"],
             served_model=ctx["served_model"],
             egress_boundary=ctx.get("egress_boundary"),
             wire_protocol=ctx.get("wire_protocol"),
             budget_action=ctx["budget_action"],
+            shadow_decision=ctx.get("shadow_decision"),
             triggered_scope=ctx["triggered_scope"],
             latency_ms=latency_ms,
             ttft_ms=ttft_ms,
@@ -8075,6 +8612,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ttft_ms=ttft_ms,
                     budget_check_ms=budget_check_ms,
                     model_armor_ms=model_armor_ms,
+                    repo_slug=ctx.get("repo_slug"),
+                    project_tag=ctx.get("project_tag"),
+                    workflow_type=ctx.get("workflow_type"),
+                    conversation_id=ctx.get("conversation_id"),
                 ),
             )
         except Exception as bq_exc:

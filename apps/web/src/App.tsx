@@ -183,7 +183,10 @@ function readInitialRoute(): {
     rawRange === '7d' ||
     rawRange === '14d' ||
     rawRange === '30d' ||
+    rawRange === '90d' ||
     rawRange === 'mtd' ||
+    rawRange === 'qtd' ||
+    rawRange === 'ytd' ||
     rawRange === 'last_month'
       ? rawRange
       : '14d';

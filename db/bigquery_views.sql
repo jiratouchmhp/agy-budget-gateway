@@ -33,7 +33,11 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.inference_usage_events` (
   tool_call_count      INT64,  -- number of tool calls proposed by model on this turn
   tool_names_json      STRING, -- JSON array of proposed tool names (metadata only)
   declared_tool_count  INT64,  -- total tools advertised in request
-  tool_schema_est_tokens INT64 -- estimated prompt tokens consumed by tool/MCP schemas
+  tool_schema_est_tokens INT64, -- estimated prompt tokens consumed by tool/MCP schemas
+  repo_slug            STRING, -- optional git repository slug (e.g. org/repo) for cost attribution
+  project_tag          STRING, -- optional cost-center / project tag for attribution
+  workflow_type        STRING, -- interactive_ide, ci_agent, background_subagent, api
+  conversation_id      STRING  -- optional agent conversation / session ID for session-level cost rollup
 )
 PARTITION BY DATE(event_ts)
 CLUSTER BY org_id, bu_id, team_id, served_model;
@@ -184,6 +188,9 @@ SELECT
   user_email,
   COALESCE(client_surface, 'antigravity') AS client_surface,
   COALESCE(NULLIF(auth_method, ''), 'virtual_key') AS auth_method,
+  repo_slug,
+  project_tag,
+  workflow_type,
   COUNT(*) AS request_count,
   SUM(GREATEST(COALESCE(input_tokens, 0) - COALESCE(cached_input_tokens, 0), 0)) AS uncached_input_tokens,
   SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
@@ -192,7 +199,31 @@ SELECT
   ROUND(SUM(COALESCE(estimated_usd, 0)), 6) AS EffectiveCost,
   'USD' AS BillingCurrency
 FROM `<PROJECT_ID>.ag_finops.inference_usage_events`
-GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14;
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17;
+
+-- ==============================================================================
+-- Repo / Project / Workflow / Session Attribution Rollup View
+-- ==============================================================================
+CREATE OR REPLACE VIEW `<PROJECT_ID>.ag_finops.v_finops_attribution_daily` AS
+SELECT
+  DATE(event_ts, 'UTC') AS usage_date,
+  org_id,
+  bu_id,
+  team_id,
+  user_email,
+  served_model,
+  COALESCE(NULLIF(repo_slug, ''), 'unattributed') AS repo_slug,
+  COALESCE(NULLIF(project_tag, ''), 'unattributed') AS project_tag,
+  COALESCE(NULLIF(workflow_type, ''), 'interactive_ide') AS workflow_type,
+  COUNT(*) AS request_count,
+  COUNT(DISTINCT NULLIF(conversation_id, '')) AS conversation_count,
+  SUM(COALESCE(input_tokens, 0)) AS sum_input_tokens,
+  SUM(COALESCE(cached_input_tokens, 0)) AS sum_cached_input_tokens,
+  SUM(COALESCE(output_tokens, 0)) AS sum_output_tokens,
+  SUM(COALESCE(thinking_tokens, 0)) AS sum_thinking_tokens,
+  ROUND(SUM(COALESCE(estimated_usd, 0)), 6) AS estimated_usd
+FROM `<PROJECT_ID>.ag_finops.inference_usage_events`
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9;
 
 -- ==============================================================================
 -- Unified Tool Usage View (Coalesces Layer 1 gateway_wire + Layer 2 client_otlp)

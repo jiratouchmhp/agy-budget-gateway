@@ -55,11 +55,18 @@ import {
   type AppServices,
   type IapIdentity,
 } from './routes/context.js';
+import { registerAccessReviewRoutes } from './routes/accessReviews.js';
+import {
+  ADMIN_API_TOKEN_PREFIX,
+  hashAdminApiToken,
+  registerAdminTokenRoutes,
+} from './routes/adminTokens.js';
 import { registerAlertRoutes } from './routes/alerts.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerBrokerRoutes } from './routes/broker.js';
 import { registerFinOpsRoutes } from './routes/finops.js';
+import { registerFinOpsAdvancedRoutes } from './routes/finopsAdvanced.js';
 import { registerHierarchyRoutes } from './routes/hierarchy.js';
 import { registerIdentityRoutes } from './routes/identity.js';
 import { registerLiveGatewayRoutes } from './routes/liveGateway.js';
@@ -70,11 +77,20 @@ import { registerOnboardingRoutes } from './routes/onboarding.js';
 import { registerOverviewRoutes } from './routes/overview.js';
 import { registerPartnerAuthRoutes } from './routes/partnerAuth.js';
 import { registerPortalRoutes } from './routes/portal.js';
+import { registerSamlSsoRoutes } from './routes/samlSso.js';
 import { registerScimRoutes } from './routes/scim.js';
 import { registerServiceAccountRoutes } from './routes/serviceAccounts.js';
 import { registerSetupRoutes } from './routes/setup.js';
 import { registerToolRoutes } from './routes/tools.js';
 import { registerTopUpRoutes } from './routes/topups.js';
+
+export interface RequestAuthContext {
+  authType: 'api_token';
+  tokenId: string;
+  role: UserRole;
+  buId: string | null;
+  scopes: string[];
+}
 
 export interface BuiltApp {
   app: FastifyInstance;
@@ -408,8 +424,16 @@ function isPublicSetupPath(pathname: string): boolean {
   return pathname.startsWith('/api/v1/setup/');
 }
 
+function isPublicSamlPath(pathname: string): boolean {
+  return pathname.startsWith('/api/v1/auth/saml/');
+}
+
 function isPublicApiPath(pathname: string): boolean {
-  return PUBLIC_API_PATHS.has(pathname) || isPublicSetupPath(pathname);
+  return (
+    PUBLIC_API_PATHS.has(pathname) ||
+    isPublicSetupPath(pathname) ||
+    isPublicSamlPath(pathname)
+  );
 }
 
 function normalizeOrigin(raw: string): string | null {
@@ -553,6 +577,37 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'PATCH' && /^\/api\/v1\/analytics\/anomalies\/[^/]+$/.test(pathname)) {
     return ['org_admin', 'bu_admin', 'security_auditor'];
   }
+  // Wave 3: Scoped Programmatic Admin API Tokens (org_admin / BU-scoped bu_admin)
+  if (
+    pathname === '/api/v1/auth/api-tokens' ||
+    pathname.startsWith('/api/v1/auth/api-tokens/')
+  ) {
+    return ['org_admin', 'bu_admin'];
+  }
+  // Wave 3: Quarterly Access Certification Campaigns
+  if (
+    pathname === '/api/v1/access-reviews' ||
+    pathname.startsWith('/api/v1/access-reviews/')
+  ) {
+    if (m === 'GET' || m === 'HEAD') {
+      return ['org_admin', 'bu_admin', 'security_auditor'];
+    }
+    return ['org_admin', 'bu_admin'];
+  }
+  // Wave 3: Advanced FinOps (Rate Cards, CUD Commitment Pools, Period Locks, Executive Report, Rebalance)
+  if (pathname === '/api/v1/finops' || pathname.startsWith('/api/v1/finops/')) {
+    if (m === 'GET' || m === 'HEAD') {
+      if (pathname === '/api/v1/finops/period-locks' || pathname.startsWith('/api/v1/finops/period-locks/')) {
+        return ['org_admin', 'bu_admin', 'finops_viewer', 'security_auditor'];
+      }
+      return ['org_admin', 'bu_admin', 'finops_viewer'];
+    }
+    return ['org_admin'];
+  }
+  // Wave 3: Bulk CSV User & Budget Importer (org_admin / BU-scoped bu_admin)
+  if (m === 'POST' && pathname === '/api/v1/users/import.csv') {
+    return ['org_admin', 'bu_admin'];
+  }
   // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces, Usage Export, Roles Matrix & Org Alerts require Ops/Manager/FinOps/Auditor roles
   if (
     (m === 'GET' || m === 'HEAD') &&
@@ -580,8 +635,14 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }
-  // Authenticated user self-service local password change (any active role, never unauthenticated)
-  if (m === 'POST' && pathname === '/api/v1/auth/change-password') {
+  // Authenticated user self-service local password change & TOTP MFA management (any active role, never unauthenticated)
+  if (
+    m === 'POST' &&
+    (pathname === '/api/v1/auth/change-password' ||
+      pathname === '/api/v1/auth/mfa/enroll' ||
+      pathname === '/api/v1/auth/mfa/verify' ||
+      pathname === '/api/v1/auth/mfa/disable')
+  ) {
     return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor', 'developer'];
   }
   // Platform-wide Identity provider config/sources/policies/live-tests/mappings/sync,
@@ -655,6 +716,92 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
   }
   return null;
+}
+
+async function authenticateAdminApiToken(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  bearerToken: string,
+  pathname: string,
+  services: AppServices,
+  config: AppConfig,
+): Promise<{ replied?: FastifyReply; user?: User }> {
+  const tokenHash = hashAdminApiToken(bearerToken);
+  const apiToken = await services.repo.findActiveAdminApiTokenByHash(tokenHash);
+  if (
+    !apiToken ||
+    apiToken.status !== 'active' ||
+    (apiToken.expiresAt && Number.isFinite(Date.parse(apiToken.expiresAt)) && Date.parse(apiToken.expiresAt) <= Date.now())
+  ) {
+    return {
+      replied: reply.code(401).send({
+        error: 'Invalid, expired, or revoked admin API token',
+        code: 'INVALID_API_TOKEN',
+      }),
+    };
+  }
+
+  let resolvedOrgId = 'org-enterprise';
+  if (apiToken.buId) {
+    const bu = await services.repo.getBusinessUnit(apiToken.buId);
+    if (bu?.orgId) {
+      resolvedOrgId = bu.orgId;
+    }
+  } else {
+    const orgs = await services.repo.listOrganizations();
+    if (orgs[0]?.orgId) {
+      resolvedOrgId = orgs[0].orgId;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const syntheticUser: User = {
+    userId: `pat:${apiToken.tokenId}`,
+    idpProvider: 'standalone_local',
+    idpSubject: `pat:${apiToken.tokenId}`,
+    email: `pat-${apiToken.tokenId}@api-token.local`,
+    displayName: apiToken.name,
+    orgId: resolvedOrgId,
+    buId: apiToken.buId ?? 'system',
+    teamId: 'system',
+    role: apiToken.role,
+    status: 'active',
+    lastIdpSyncAt: nowIso,
+    createdAt: apiToken.createdAt,
+    updatedAt: nowIso,
+  };
+
+  (req as FastifyRequest & { authContext?: RequestAuthContext }).authContext = {
+    authType: 'api_token',
+    tokenId: apiToken.tokenId,
+    role: apiToken.role,
+    buId: apiToken.buId,
+    scopes: apiToken.scopes,
+  };
+  setAuthenticatedUser(req, syntheticUser, 'oidc');
+
+  await services.repo.touchAdminApiTokenLastUsed(apiToken.tokenId).catch(() => {});
+
+  const m = req.method.toUpperCase();
+  if (
+    m !== 'GET' &&
+    m !== 'HEAD' &&
+    apiToken.scopes.length > 0 &&
+    apiToken.scopes.every((s) => /^(read[:_-]|.+:read$)/i.test(s))
+  ) {
+    return {
+      replied: reply.code(403).send({
+        error: `Admin API token scopes [${apiToken.scopes.join(', ')}] do not permit ${m} ${pathname}`,
+        code: 'INSUFFICIENT_TOKEN_SCOPE',
+      }),
+    };
+  }
+
+  const denied = checkRouteRbac(req, reply, pathname, syntheticUser, config);
+  if (denied) {
+    return { replied: denied };
+  }
+  return { user: syntheticUser };
 }
 
 async function resolveOidcUser(
@@ -1137,6 +1284,9 @@ export async function buildApp(
     if (extractBearerToken(req)) {
       return;
     }
+    if (isPublicSamlPath(pathname)) {
+      return;
+    }
     const hasBrowserAuth = hasBrowserSessionOrIapAuth(req);
     if (!hasBrowserAuth && CSRF_EXEMPT_NON_BROWSER_PATHS.has(pathname)) {
       return;
@@ -1258,14 +1408,30 @@ export async function buildApp(
       }
 
       // 1. OIDC_ENFORCE=true mode (SEC-02):
-      // Accepts OIDC Bearer tokens, verified signed `agy_session` cookies, AND verified Cloud Run
-      // IAP identities (when TRUST_IAP_HEADERS=true) so browser users are never locked out.
+      // Accepts Scoped Admin API Tokens (`pat_agy_*`), OIDC Bearer tokens, verified signed
+      // `agy_session` cookies, AND verified Cloud Run IAP identities (when TRUST_IAP_HEADERS=true).
       if (config.oidcEnforce) {
-        if (PUBLIC_OIDC_ENFORCE_PATHS.has(pathname) || isPublicSetupPath(pathname)) {
+        if (
+          PUBLIC_OIDC_ENFORCE_PATHS.has(pathname) ||
+          isPublicSetupPath(pathname) ||
+          isPublicSamlPath(pathname)
+        ) {
           return;
         }
         let authUser: User | undefined;
         const bearerToken = extractBearerToken(req);
+        if (bearerToken && bearerToken.startsWith(ADMIN_API_TOKEN_PREFIX)) {
+          const patResult = await authenticateAdminApiToken(
+            req,
+            reply,
+            bearerToken,
+            pathname,
+            services,
+            config,
+          );
+          if (patResult.replied) return patResult.replied;
+          return;
+        }
         if (bearerToken) {
           const resolved = await resolveOidcUser(bearerToken, services);
           if (!resolved.user) {
@@ -1332,9 +1498,22 @@ export async function buildApp(
 
       // 2. Signed Session / OIDC SSO Mode (`AUTH_MODE=oidc_sso | local_pilot | self_serve`)
       if (isSessionOrOidcMode) {
+        const bearerToken = extractBearerToken(req);
+        if (bearerToken && bearerToken.startsWith(ADMIN_API_TOKEN_PREFIX)) {
+          const patResult = await authenticateAdminApiToken(
+            req,
+            reply,
+            bearerToken,
+            pathname,
+            services,
+            config,
+          );
+          if (patResult.replied) return patResult.replied;
+          return;
+        }
+
         let authUser = getAuthenticatedUser(req);
         if (!authUser) {
-          const bearerToken = extractBearerToken(req);
           if (bearerToken) {
             const resolved = await resolveOidcUser(bearerToken, services);
             if (!resolved.user) {
@@ -1383,6 +1562,18 @@ export async function buildApp(
       if (config.authMode === 'gcp_identity') {
         let authUser: User | undefined;
         const bearerToken = extractBearerToken(req);
+        if (bearerToken && bearerToken.startsWith(ADMIN_API_TOKEN_PREFIX)) {
+          const patResult = await authenticateAdminApiToken(
+            req,
+            reply,
+            bearerToken,
+            pathname,
+            services,
+            config,
+          );
+          if (patResult.replied) return patResult.replied;
+          return;
+        }
         if (bearerToken) {
           const resolved = await resolveOidcUser(bearerToken, services);
           if (!resolved.user) {
@@ -1417,12 +1608,25 @@ export async function buildApp(
       }
     });
   } else {
-    // Even in dev_open mode, explicitly reject a presented session cookie belonging to a
-    // suspended/offboarded account on protected API routes with 403 USER_INACTIVE.
+    // Even in dev_open mode, explicitly authenticate `Bearer pat_agy_*` tokens (enforcing
+    // expiration, revocation, and RBAC) and reject session cookies for inactive/revoked users.
     app.addHook('onRequest', async (req, reply) => {
       if (req.method === 'OPTIONS') return;
       const pathname = (req.url || '').split('?')[0];
       if (!pathname.startsWith('/api/v1/') || isPublicApiPath(pathname)) {
+        return;
+      }
+      const bearerToken = extractBearerToken(req);
+      if (bearerToken && bearerToken.startsWith(ADMIN_API_TOKEN_PREFIX)) {
+        const patResult = await authenticateAdminApiToken(
+          req,
+          reply,
+          bearerToken,
+          pathname,
+          services,
+          config,
+        );
+        if (patResult.replied) return patResult.replied;
         return;
       }
       const inactiveUser = inactiveSessionUsers.get(req);
@@ -1554,7 +1758,10 @@ export async function buildApp(
 
   // Register Control Plane REST API + SCIM 2.0 + Service Accounts + Alerts + Live Gateway Routes
   registerAuthRoutes(app, services);
+  registerAdminTokenRoutes(app, services);
   registerOidcSsoRoutes(app, services);
+  registerSamlSsoRoutes(app, services);
+  registerAccessReviewRoutes(app, services);
   registerBrokerRoutes(app, services);
   registerPartnerAuthRoutes(app, services);
   registerSetupRoutes(app, services);
@@ -1562,6 +1769,7 @@ export async function buildApp(
   registerOverviewRoutes(app, services);
   registerAnalyticsRoutes(app, services);
   registerFinOpsRoutes(app, services);
+  registerFinOpsAdvancedRoutes(app, services);
   registerToolRoutes(app, services);
   registerHierarchyRoutes(app, services);
   registerModelAndOpsRoutes(app, services);

@@ -26,6 +26,7 @@ import type {
   ScopeType,
   SpendConcentrationSummary,
   SpendDriverItem,
+  StatisticalForecast,
   WhatIfBaseline,
   WhatIfScenarioInput,
   WhatIfScenarioResult,
@@ -750,5 +751,144 @@ export function buildDeveloperCoachingSummary(params: {
     dailyBurn14d: params.dailyBurn14d,
     topModels: params.topModels,
     tips: tips.slice(0, 4),
+  };
+}
+
+const Z_SCORE_90 = 1.2815515655446004; // Standard normal 90th percentile (symmetric P10/P90)
+const EWMA_VARIANCE_ALPHA = 0.25;
+
+/** Standard normal CDF via Abramowitz & Stegun 7.1.26 erf approximation (error < 1.5e-7). */
+function standardNormalCdf(z: number): number {
+  if (!Number.isFinite(z)) return z > 0 ? 1 : 0;
+  const sign = z < 0 ? -1 : 1;
+  const x = Math.abs(z) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * x);
+  const poly =
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
+      0.254829592) *
+      t);
+  const erf = 1 - poly * Math.exp(-x * x);
+  return 0.5 * (1 + sign * erf);
+}
+
+/**
+ * Weekday vs weekend weighted statistical EOM forecast with EWMA variance bands (P10 / P50 / P90)
+ * and analytical probability of exhausting `monthlyCapUsd` before month-end.
+ */
+export function computeStatisticalForecast(
+  dailyPoints: Array<{ date: string; spendUsd: number }>,
+  remainingDays: number,
+  monthlyCapUsd: number | null,
+): StatisticalForecast {
+  const safeRemainingDays = Number.isFinite(remainingDays)
+    ? Math.max(0, Math.floor(remainingDays))
+    : 0;
+
+  const parsed = dailyPoints
+    .map((p) => {
+      const dateStr = String(p.date ?? '').slice(0, 10);
+      const ms = Date.parse(`${dateStr}T00:00:00Z`);
+      const spend = Number.isFinite(p.spendUsd) ? Math.max(0, p.spendUsd) : 0;
+      const dow = Number.isNaN(ms) ? 1 : new Date(ms).getUTCDay();
+      return {
+        date: dateStr,
+        ms,
+        spendUsd: spend,
+        isWeekend: dow === 0 || dow === 6,
+      };
+    })
+    .filter((p) => p.date.length === 10 && !Number.isNaN(p.ms))
+    .sort((a, b) => a.ms - b.ms);
+
+  if (parsed.length === 0) {
+    return {
+      p10EomUsd: 0,
+      p50EomUsd: 0,
+      p90EomUsd: 0,
+      exhaustionProbabilityPct: 0,
+      weekdayAvgUsd: 0,
+      weekendAvgUsd: 0,
+    };
+  }
+
+  let currentSpendUsd = 0;
+  let weekdaySum = 0;
+  let weekdayCount = 0;
+  let weekendSum = 0;
+  let weekendCount = 0;
+
+  for (const p of parsed) {
+    currentSpendUsd += p.spendUsd;
+    if (p.isWeekend) {
+      weekendSum += p.spendUsd;
+      weekendCount += 1;
+    } else {
+      weekdaySum += p.spendUsd;
+      weekdayCount += 1;
+    }
+  }
+
+  const overallAvg = currentSpendUsd / parsed.length;
+  const weekdayAvgUsd = weekdayCount > 0 ? weekdaySum / weekdayCount : 0;
+  const weekendAvgUsd = weekendCount > 0 ? weekendSum / weekendCount : 0;
+
+  // For projection, fall back to overallAvg only if one day-class has 0 observations so far
+  const projWeekdayRate = weekdayCount > 0 ? weekdayAvgUsd : overallAvg;
+  const projWeekendRate = weekendCount > 0 ? weekendAvgUsd : overallAvg;
+
+  // Count how many of the remaining calendar days are weekdays vs weekends
+  const lastMs = parsed[parsed.length - 1].ms;
+  let remainingWeekdays = 0;
+  let remainingWeekends = 0;
+  for (let d = 1; d <= safeRemainingDays; d += 1) {
+    const dow = new Date(lastMs + d * 86_400_000).getUTCDay();
+    if (dow === 0 || dow === 6) {
+      remainingWeekends += 1;
+    } else {
+      remainingWeekdays += 1;
+    }
+  }
+
+  const expectedRemainingUsd =
+    remainingWeekdays * projWeekdayRate + remainingWeekends * projWeekendRate;
+  const rawP50 = currentSpendUsd + expectedRemainingUsd;
+
+  // EWMA variance of day-type-adjusted residuals so weekday/weekend cadence does not inflate bands
+  let ewmaVar = 0;
+  for (let i = 0; i < parsed.length; i += 1) {
+    const p = parsed[i];
+    const expected = p.isWeekend ? projWeekendRate : projWeekdayRate;
+    const sqErr = (p.spendUsd - expected) ** 2;
+    ewmaVar = i === 0 ? sqErr : EWMA_VARIANCE_ALPHA * sqErr + (1 - EWMA_VARIANCE_ALPHA) * ewmaVar;
+  }
+
+  const dailyStd = Math.sqrt(Math.max(0, ewmaVar));
+  const remainingStd = dailyStd * Math.sqrt(safeRemainingDays);
+
+  const rawP10 = Math.max(currentSpendUsd, rawP50 - Z_SCORE_90 * remainingStd);
+  const rawP90 = Math.max(rawP50, rawP50 + Z_SCORE_90 * remainingStd);
+
+  let exhaustionProbabilityPct = 0;
+  if (monthlyCapUsd !== null && Number.isFinite(monthlyCapUsd)) {
+    if (monthlyCapUsd <= 0) {
+      exhaustionProbabilityPct = rawP50 > 0 || currentSpendUsd > 0 ? 100 : 0;
+    } else if (currentSpendUsd >= monthlyCapUsd) {
+      exhaustionProbabilityPct = 100;
+    } else if (remainingStd <= 1e-9) {
+      exhaustionProbabilityPct = rawP50 >= monthlyCapUsd ? 100 : 0;
+    } else {
+      const z = (monthlyCapUsd - rawP50) / remainingStd;
+      const prob = 1 - standardNormalCdf(z);
+      exhaustionProbabilityPct = Number((Math.max(0, Math.min(1, prob)) * 100).toFixed(1));
+    }
+  }
+
+  return {
+    p10EomUsd: Number(rawP10.toFixed(2)),
+    p50EomUsd: Number(rawP50.toFixed(2)),
+    p90EomUsd: Number(rawP90.toFixed(2)),
+    exhaustionProbabilityPct,
+    weekdayAvgUsd: Number(weekdayAvgUsd.toFixed(2)),
+    weekendAvgUsd: Number(weekendAvgUsd.toFixed(2)),
   };
 }

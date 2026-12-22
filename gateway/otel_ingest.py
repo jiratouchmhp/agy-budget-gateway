@@ -181,6 +181,112 @@ _MCP_COLON_RE = re.compile(r"^mcp:([^:]+):(.+)$", re.IGNORECASE)
 _MCP_SINGLE_UNDERSCORE_RE = re.compile(r"^mcp_([a-z0-9][a-z0-9-]*)_(.+)$", re.IGNORECASE)
 _SERVER_COLON_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{1,40}):([a-z0-9][a-z0-9_.-]+)$", re.IGNORECASE)
 
+ALLOWED_WORKFLOW_TYPES = frozenset({
+    "interactive_ide",
+    "ci_agent",
+    "background_subagent",
+    "api",
+})
+_ATTRIBUTION_REPO_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._/-]+\Z")
+_ATTRIBUTION_TAG_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
+
+
+def _sanitize_attribution_token(
+    raw: Any,
+    charset_re: re.Pattern[str],
+    max_len: int,
+    *,
+    strip_slashes: bool = False,
+    reject_traversal: bool = False,
+) -> Optional[str]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if not isinstance(raw, (str, int, float)):
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if any(ch in val for ch in ("\r", "\n", "\0", "\t")):
+        return None
+    if reject_traversal and (".." in val or "\\" in val):
+        return None
+    if strip_slashes:
+        val = val.strip("/")
+        if not val or val in (".", ".."):
+            return None
+    if not charset_re.match(val):
+        return None
+    bounded = val[:max_len]
+    if strip_slashes:
+        bounded = bounded.rstrip("/")
+    if not bounded or (reject_traversal and bounded in (".", "..")):
+        return None
+    return bounded
+
+
+def sanitize_repo_slug(raw: Any) -> Optional[str]:
+    """Sanitize X-AGY-Repo / OTLP repository slug (`[a-zA-Z0-9._/-]{1,128}`)."""
+    return _sanitize_attribution_token(
+        raw,
+        _ATTRIBUTION_REPO_CHARSET_RE,
+        128,
+        strip_slashes=True,
+        reject_traversal=True,
+    )
+
+
+def sanitize_project_tag(raw: Any) -> Optional[str]:
+    """Sanitize X-AGY-Project / OTLP project tag (`[a-zA-Z0-9._:-]{1,64}`)."""
+    return _sanitize_attribution_token(raw, _ATTRIBUTION_TAG_CHARSET_RE, 64)
+
+
+def sanitize_conversation_id(raw: Any) -> Optional[str]:
+    """Sanitize X-AGY-Conversation-Id / X-AGY-Session-Id (`[a-zA-Z0-9._:-]{1,128}`)."""
+    return _sanitize_attribution_token(raw, _ATTRIBUTION_TAG_CHARSET_RE, 128)
+
+
+def normalize_workflow_type(raw: Any, *, client_surface: Optional[str] = None) -> str:
+    """Validate workflow_type against the allowlist with ci_workload default fallback."""
+    cleaned = str(raw or "").strip().lower()
+    if cleaned in ALLOWED_WORKFLOW_TYPES:
+        return cleaned
+    surf = str(client_surface or "").strip().lower()
+    return "ci_agent" if surf == "ci_workload" else "interactive_ide"
+
+
+def extract_attribution_from_headers(
+    headers: Optional[Mapping[str, Any]],
+    *,
+    client_surface: Optional[str] = None,
+) -> Dict[str, Optional[str]]:
+    """Extract sanitized attribution metadata from HTTP request headers (case-insensitive)."""
+    lower_headers = (
+        {str(k).lower(): str(v) for k, v in headers.items() if v is not None}
+        if isinstance(headers, Mapping)
+        else {}
+    )
+    raw_conv = lower_headers.get("x-agy-conversation-id")
+    if raw_conv is None or not str(raw_conv).strip():
+        raw_conv = lower_headers.get("x-agy-session-id")
+    eff_surface = (
+        str(client_surface).strip().lower()
+        if client_surface is not None and str(client_surface).strip()
+        else str(lower_headers.get("x-agy-client-surface") or "").strip().lower()
+    )
+    raw_wf = str(lower_headers.get("x-agy-workflow") or "").strip().lower()
+    return {
+        "repo_slug": sanitize_repo_slug(lower_headers.get("x-agy-repo")),
+        "project_tag": sanitize_project_tag(lower_headers.get("x-agy-project")),
+        "workflow_type": (
+            raw_wf
+            if raw_wf in ALLOWED_WORKFLOW_TYPES
+            else ("ci_agent" if eff_surface == "ci_workload" else None)
+        ),
+        "conversation_id": sanitize_conversation_id(raw_conv),
+    }
+
 
 def sanitize_tool_name(raw: Any) -> str:
     """Return a clean, bounded tool name (never containing whitespace/control chars or args)."""
@@ -492,8 +598,16 @@ def build_tool_rows_from_otlp_records(
     *,
     hierarchy: Dict[str, str],
     auth_method: str,
+    attribution: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Map Antigravity OTLP operational log records to Plane A `tool_usage_events` rows."""
+    header_attr = attribution if isinstance(attribution, Mapping) else {}
+    header_repo = sanitize_repo_slug(header_attr.get("repo_slug"))
+    header_project = sanitize_project_tag(header_attr.get("project_tag"))
+    header_conv = sanitize_conversation_id(header_attr.get("conversation_id"))
+    header_wf_raw = str(header_attr.get("workflow_type") or "").strip().lower()
+    header_wf = header_wf_raw if header_wf_raw in ALLOWED_WORKFLOW_TYPES else None
+
     rows: List[Dict[str, Any]] = []
     for res_attrs, rec in records:
         attrs = rec.get("attributes") or {}
@@ -507,7 +621,31 @@ def build_tool_rows_from_otlp_records(
         )
         client_version = str(res_attrs.get("service.version") or "").strip()[:64] or None
         trace_id = str(rec.get("trace_id") or "").strip().lower()[:64] or None
-        conversation_id = str(attrs.get("gen_ai.conversation.id") or "").strip()[:128] or None
+        raw_conv_attr = attrs.get("gen_ai.conversation.id") or attrs.get("session.id")
+        conversation_id = sanitize_conversation_id(raw_conv_attr) or header_conv
+        repo_slug = (
+            sanitize_repo_slug(attrs.get("antigravity.repo"))
+            or sanitize_repo_slug(attrs.get("git.repository.slug"))
+            or sanitize_repo_slug(res_attrs.get("antigravity.repo"))
+            or sanitize_repo_slug(res_attrs.get("git.repository.slug"))
+            or header_repo
+        )
+        project_tag = (
+            sanitize_project_tag(attrs.get("antigravity.project"))
+            or sanitize_project_tag(attrs.get("project.tag"))
+            or sanitize_project_tag(res_attrs.get("antigravity.project"))
+            or sanitize_project_tag(res_attrs.get("project.tag"))
+            or header_project
+        )
+        raw_rec_wf = (
+            attrs.get("antigravity.workflow")
+            or res_attrs.get("antigravity.workflow")
+            or header_wf
+        )
+        workflow_type = normalize_workflow_type(
+            raw_rec_wf,
+            client_surface="ci_workload" if auth_method == "ci_workload" else client_surface,
+        )
         trajectory_id = str(attrs.get("antigravity.trajectory_id") or "").strip()[:128] or None
         execution_id = str(attrs.get("antigravity.execution_id") or "").strip()[:128] or None
         event_ts = _unix_nano_to_iso(rec.get("time_unix_nano"))
@@ -522,6 +660,9 @@ def build_tool_rows_from_otlp_records(
             "request_id": None,
             "trace_id": trace_id,
             "conversation_id": conversation_id,
+            "repo_slug": repo_slug,
+            "project_tag": project_tag,
+            "workflow_type": workflow_type,
             "trajectory_id": trajectory_id,
             "execution_id": execution_id,
             "tool_call_id": None,
@@ -877,10 +1018,12 @@ def build_otel_router(
             request.headers.get("content-type", ""),
             request.headers.get("content-encoding", ""),
         )
+        header_attribution = extract_attribution_from_headers(request.headers)
         rows = build_tool_rows_from_otlp_records(
             records,
             hierarchy=hierarchy,
             auth_method=auth_method,
+            attribution=header_attribution,
         )
         accepted = 0
         if rows:

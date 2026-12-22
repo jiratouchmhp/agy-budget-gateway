@@ -5,23 +5,40 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   computeActiveTopupUsd,
+  type AccessReviewCampaign,
+  type AccessReviewCampaignStatus,
+  type AccessReviewItem,
+  type AccessReviewItemDecision,
+  type AccessReviewScopeType,
+  type AccessReviewWithItems,
   type AccountLinkingPolicy,
+  type AdminApiToken,
+  type AdminApiTokenStatus,
   type AdminAuditEvent,
   type AuthPhase,
+  type BillingPeriodClosure,
+  type BillingPeriodClosureStatus,
   type BudgetAlertEvent,
   type BudgetDecision,
+  type BudgetEnforcementMode,
   type BudgetPolicy,
   type BusinessUnit,
+  type CommitmentPool,
+  type CommitmentPoolStatus,
+  type CommitmentType,
   type CreateBUInput,
+  type CreateCommitmentPoolInput,
   type CreateIdpGroupMappingInput,
   type CreateIdpSourceInput,
   type CreateModelCatalogInput,
+  type CreateModelPricingHistoryInput,
   type CreateOrgInput,
   type CreatePartnerFederationInput,
   type CreateServiceAccountInput,
   type CreateTeamInput,
   type CreateUserInput,
   type CrossSourceOffboardPolicy,
+  type DecideAccessReviewItemInput,
   type DeploymentProfile,
   type DisplayCurrency,
   type EnforcementScope,
@@ -33,6 +50,7 @@ import {
   type FinOpsAnomalyType,
   type FinOpsEvent,
   type FinOpsStatusClass,
+  type FinOpsWorkflowType,
   type HourlyDemandPoint,
   type IdpConfig,
   type IdpGroupMapping,
@@ -48,6 +66,7 @@ import {
   type ModelEgressBoundary,
   type ModelLifecycleStatus,
   type ModelLiveTestStatus,
+  type ModelPricingHistoryEntry,
   type ModelProvider,
   type ModelWireProtocol,
   type MultiIdpConflictPolicy,
@@ -88,6 +107,7 @@ import {
   type UpdateTeamInput,
   type UpdateUserInput,
   type UnmappedUserPolicy,
+  type UpsertBillingPeriodClosureInput,
   type UpsertBudgetPolicyInput,
   type UpsertFinOpsAnomalyInput,
   type UpsertSocCaseTriageInput,
@@ -107,6 +127,9 @@ import {
   type BrokerEnrollmentRecord,
   type BrokerEnrollmentStatus,
   type ControlPlaneRepository,
+  type CreateAccessReviewCampaignRecordInput,
+  type CreateAccessReviewItemSeed,
+  type CreateAdminApiTokenRecordInput,
   type CreateBrokerEnrollmentInput,
   type CreateEnrolledDeviceInput,
   type CreateIssuedKeyRecordInput,
@@ -239,6 +262,8 @@ function mapUserRow(r: PgRow): User {
     identityConflict: toBool(r.identity_conflict),
     identityConflictDetail: toNullStr(r.identity_conflict_detail),
     hasLocalPassword: Boolean(r.password_hash),
+    mfaEnabled: toBool(r.mfa_enabled),
+    mustChangePassword: toBool(r.must_change_password),
     sessionVersion: Math.max(1, Math.round(toNum(r.session_version, 1))),
     lastIdpSyncAt: toIso(r.last_idp_sync_at),
     createdAt: toIso(r.created_at),
@@ -314,6 +339,9 @@ function mapPolicyRow(r: PgRow): BudgetPolicy {
       r.max_cost_usd_per_request === null || r.max_cost_usd_per_request === undefined
         ? null
         : toNum(r.max_cost_usd_per_request),
+    enforcementMode: (String(r.enforcement_mode ?? 'enforce') === 'shadow'
+      ? 'shadow'
+      : 'enforce') as BudgetEnforcementMode,
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -636,6 +664,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
         ? null
         : toNum(r.topup_org_admin_threshold_usd),
     minClientVersion: toNullStr(r.min_client_version),
+    billingCycleStartDay: Math.min(28, Math.max(1, Math.round(toNum(r.billing_cycle_start_day, 1)))),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -776,6 +805,9 @@ function mapIdpSourceRow(r: PgRow): IdpSourceConfig {
     oidcScopes: String(r.oidc_scopes ?? ''),
     oidcAcrValues: String(r.oidc_acr_values ?? ''),
     oidcCitizenIdClaim: String(r.oidc_citizen_id_claim ?? ''),
+    samlEntityId: toNullStr(r.saml_entity_id),
+    samlSsoUrl: toNullStr(r.saml_sso_url),
+    samlCertificatePem: toNullStr(r.saml_certificate_pem),
     clientSecretRef: toNullStr(r.client_secret_ref),
     scimEnabled: toBool(r.scim_enabled),
     scimTokenConfigured: Boolean(toNullStr(r.scim_token_hash)),
@@ -864,6 +896,20 @@ function mapIssuedKeyRow(r: PgRow): IssuedKey {
   };
 }
 
+function toFinOpsWorkflowType(raw: unknown): FinOpsWorkflowType | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw);
+  if (
+    s === 'interactive_ide' ||
+    s === 'ci_agent' ||
+    s === 'background_subagent' ||
+    s === 'api'
+  ) {
+    return s;
+  }
+  return null;
+}
+
 function mapFinOpsRow(r: PgRow): FinOpsEvent {
   return {
     eventId: String(r.event_id),
@@ -901,6 +947,10 @@ function mapFinOpsRow(r: PgRow): FinOpsEvent {
       r.tool_schema_est_tokens !== undefined && r.tool_schema_est_tokens !== null
         ? toNum(r.tool_schema_est_tokens)
         : null,
+    repoSlug: toNullStr(r.repo_slug),
+    projectTag: toNullStr(r.project_tag),
+    workflowType: toFinOpsWorkflowType(r.workflow_type),
+    conversationId: toNullStr(r.conversation_id),
   };
 }
 
@@ -1208,6 +1258,169 @@ function mapServiceAccountRow(r: PgRow): ServiceAccount {
   };
 }
 
+function mapModelPricingHistoryRow(r: PgRow): ModelPricingHistoryEntry {
+  return {
+    pricingId: String(r.pricing_id),
+    modelId: String(r.model_id),
+    effectiveFrom: toIso(r.effective_from),
+    inputUsdPer1m: toNum(r.input_usd_per_1m),
+    outputUsdPer1m: toNum(r.output_usd_per_1m),
+    cachedInputUsdPer1m: toNum(r.cached_input_usd_per_1m),
+    thinkingOutputUsdPer1m: toNum(r.thinking_output_usd_per_1m),
+    contractedDiscountPct: toNum(r.contracted_discount_pct, 0),
+    pricingCategory: String(r.pricing_category ?? 'Standard') || 'Standard',
+    note: toNullStr(r.note),
+    createdBy: toNullStr(r.created_by),
+    createdAt: toIso(r.created_at),
+  };
+}
+
+function toCommitmentType(raw: unknown): CommitmentType {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'provisioned_throughput_gsu' || s === 'enterprise_commit') return s;
+  return 'gcp_cud';
+}
+
+function mapCommitmentPoolRow(r: PgRow): CommitmentPool {
+  return {
+    commitmentId: String(r.commitment_id),
+    name: String(r.name),
+    provider: String(r.provider),
+    modelFamily: toNullStr(r.model_family),
+    commitmentType: toCommitmentType(r.commitment_type),
+    monthlyCommitmentUsd: toNum(r.monthly_commitment_usd),
+    discountPct: toNum(r.discount_pct, 0),
+    effectiveFrom: toIso(r.effective_from),
+    effectiveTo: toNullIso(r.effective_to),
+    status: (String(r.status ?? 'active') === 'expired'
+      ? 'expired'
+      : 'active') as CommitmentPoolStatus,
+    createdAt: toIso(r.created_at),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
+function mapBillingPeriodClosureRow(r: PgRow): BillingPeriodClosure {
+  const fx = toNum(r.frozen_fx_rate, 1);
+  return {
+    billingMonth: String(r.billing_month),
+    status: (String(r.status ?? 'open') === 'locked'
+      ? 'locked'
+      : 'open') as BillingPeriodClosureStatus,
+    frozenCurrency: toDisplayCurrency(r.frozen_currency),
+    frozenFxRate: fx > 0 ? fx : 1,
+    totalSpendUsd: toNum(r.total_spend_usd),
+    totalBudgetUsd: toNum(r.total_budget_usd),
+    disputeNotes: toNullStr(r.dispute_notes),
+    exportSha256: toNullStr(r.export_sha256),
+    lockedBy: toNullStr(r.locked_by),
+    lockedAt: toNullIso(r.locked_at),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
+function mapAdminApiTokenRow(r: PgRow): AdminApiToken {
+  const rawScopes = parseJson<unknown>(r.scopes_json, []);
+  const scopes = Array.isArray(rawScopes)
+    ? Array.from(
+        new Set(
+          rawScopes
+            .filter((v) => v !== null && v !== undefined)
+            .map((v) => String(v).trim())
+            .filter(Boolean),
+        ),
+      )
+    : [];
+  return {
+    tokenId: String(r.token_id),
+    name: String(r.name),
+    tokenPrefix: String(r.token_prefix),
+    role: String(r.role) as UserRole,
+    buId: toNullStr(r.bu_id),
+    scopes,
+    ownerUserId: toNullStr(r.owner_user_id),
+    expiresAt: toNullIso(r.expires_at),
+    lastUsedAt: toNullIso(r.last_used_at),
+    status: (String(r.status ?? 'active') === 'revoked'
+      ? 'revoked'
+      : 'active') as AdminApiTokenStatus,
+    createdAt: toIso(r.created_at),
+  };
+}
+
+function toAccessReviewStatus(raw: unknown): AccessReviewCampaignStatus {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'in_progress' || s === 'completed' || s === 'canceled') return s;
+  return 'open';
+}
+
+function toAccessReviewScopeType(raw: unknown): AccessReviewScopeType {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'bu' || s === 'team') return s;
+  return 'org';
+}
+
+function toAccessReviewDecision(raw: unknown): AccessReviewItemDecision {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'certify' || s === 'revoke' || s === 'downgrade') return s;
+  return 'pending';
+}
+
+function mapAccessReviewCampaignRow(r: PgRow): AccessReviewCampaign {
+  return {
+    reviewId: String(r.review_id),
+    name: String(r.name),
+    quarterLabel: String(r.quarter_label),
+    scopeType: toAccessReviewScopeType(r.scope_type),
+    scopeId: String(r.scope_id),
+    status: toAccessReviewStatus(r.status),
+    dueDate: toNullIso(r.due_date),
+    createdBy: String(r.created_by),
+    createdAt: toIso(r.created_at),
+    completedAt: toNullIso(r.completed_at),
+    updatedAt: toIso(r.updated_at),
+    ...(r.total_items !== undefined ? { totalItems: Math.round(toNum(r.total_items, 0)) } : {}),
+    ...(r.pending_items !== undefined ? { pendingItems: Math.round(toNum(r.pending_items, 0)) } : {}),
+    ...(r.certified_items !== undefined
+      ? { certifiedItems: Math.round(toNum(r.certified_items, 0)) }
+      : {}),
+    ...(r.revoked_items !== undefined ? { revokedItems: Math.round(toNum(r.revoked_items, 0)) } : {}),
+    ...(r.downgraded_items !== undefined
+      ? { downgradedItems: Math.round(toNum(r.downgraded_items, 0)) }
+      : {}),
+  };
+}
+
+function mapAccessReviewItemRow(r: PgRow): AccessReviewItem {
+  return {
+    itemId: String(r.item_id),
+    reviewId: String(r.review_id),
+    userId: String(r.user_id),
+    userEmail: String(r.user_email),
+    displayName: String(r.display_name),
+    buId: String(r.bu_id),
+    teamId: String(r.team_id),
+    currentRole: String(r.user_role) as UserRole,
+    currentStatus: String(r.current_status) as UserStatus,
+    activeKeyCount: Math.round(toNum(r.active_key_count, 0)),
+    activeDeviceCount: Math.round(toNum(r.active_device_count, 0)),
+    decision: toAccessReviewDecision(r.decision),
+    newRole: toNullStr(r.new_role) as UserRole | null,
+    reviewerEmail: toNullStr(r.reviewer_email),
+    decisionNote: toNullStr(r.decision_note),
+    decidedAt: toNullIso(r.decided_at),
+    createdAt: toIso(r.created_at),
+  };
+}
+
+function deriveQuarterLabel(iso: string): string {
+  const dt = new Date(iso);
+  const year = Number.isNaN(dt.getTime()) ? new Date().getUTCFullYear() : dt.getUTCFullYear();
+  const month = Number.isNaN(dt.getTime()) ? new Date().getUTCMonth() : dt.getUTCMonth();
+  const q = Math.floor(month / 3) + 1;
+  return `${year}-Q${q}`;
+}
+
 export interface PgPoolOptions {
   sslRequire?: boolean;
 }
@@ -1391,11 +1604,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
       CREATE TABLE IF NOT EXISTS users (
         user_id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         idp_subject              TEXT NOT NULL,
         email                    TEXT NOT NULL UNIQUE,
         display_name             TEXT,
         password_hash            TEXT,
+        mfa_secret_enc           TEXT,
+        mfa_enabled              BOOLEAN NOT NULL DEFAULT FALSE,
+        must_change_password     BOOLEAN NOT NULL DEFAULT FALSE,
         citizen_id_hash          TEXT,
         authoritative_source_id  TEXT,
         identity_conflict        BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1413,6 +1629,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         UNIQUE (idp_provider, idp_subject)
       );
       ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret_enc TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS citizen_id_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS status_source TEXT NOT NULL DEFAULT 'idp';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS authoritative_source_id TEXT;
@@ -1438,13 +1657,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE users ADD CONSTRAINT users_idp_provider_check
-        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
       ALTER TABLE users ADD CONSTRAINT users_role_check
         CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer', 'security_auditor'));
 
       CREATE TABLE IF NOT EXISTS idp_config (
         id                             TEXT PRIMARY KEY,
-        active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         entra_tenant_id                TEXT NOT NULL,
         entra_client_id                TEXT NOT NULL,
         entra_issuer_url               TEXT NOT NULL,
@@ -1522,7 +1741,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_active_provider_check
-        CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
+        CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_unmapped_user_policy_check
         CHECK (unmapped_user_policy IN ('deny', 'jit_default_team'));
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_last_live_test_status_check
@@ -1539,7 +1758,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE TABLE IF NOT EXISTS idp_sources (
         source_id                     TEXT PRIMARY KEY,
         name                          TEXT NOT NULL,
-        provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         enabled                       BOOLEAN NOT NULL DEFAULT TRUE,
         is_primary                    BOOLEAN NOT NULL DEFAULT FALSE,
         priority                      INT NOT NULL DEFAULT 100,
@@ -1556,6 +1775,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         oidc_scopes                   TEXT NOT NULL DEFAULT '',
         oidc_acr_values               TEXT NOT NULL DEFAULT '',
         oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
+        saml_entity_id                TEXT,
+        saml_sso_url                  TEXT,
+        saml_certificate_pem          TEXT,
         client_secret_ref             TEXT,
         scim_enabled                  BOOLEAN NOT NULL DEFAULT FALSE,
         scim_token_hash               TEXT,
@@ -1579,6 +1801,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS client_secret_ref TEXT;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS scim_enabled BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS scim_token_hash TEXT;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_entity_id TEXT;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_sso_url TEXT;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_certificate_pem TEXT;
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -1586,18 +1811,23 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           SELECT conname FROM pg_constraint
           WHERE conrelid = 'idp_sources'::regclass
             AND contype = 'c'
-            AND pg_get_constraintdef(oid) LIKE '%role_management_mode%'
+            AND (
+              pg_get_constraintdef(oid) LIKE '%role_management_mode%'
+              OR pg_get_constraintdef(oid) LIKE '%provider%'
+            )
         LOOP
           EXECUTE format('ALTER TABLE idp_sources DROP CONSTRAINT IF EXISTS %I', c_name);
         END LOOP;
       END $$;
+      ALTER TABLE idp_sources ADD CONSTRAINT idp_sources_provider_check
+        CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
       ALTER TABLE idp_sources ADD CONSTRAINT idp_sources_role_management_mode_check
         CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped'));
 
       CREATE TABLE IF NOT EXISTS idp_group_mappings (
         mapping_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         source_id       TEXT,
-        idp_provider    TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_provider    TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         idp_group_id    TEXT NOT NULL,
         idp_group_name  TEXT,
         org_id          TEXT NOT NULL REFERENCES organizations(org_id),
@@ -1623,13 +1853,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE idp_group_mappings ADD CONSTRAINT idp_group_mappings_idp_provider_check
-        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
 
       CREATE TABLE IF NOT EXISTS user_identities (
         identity_id      TEXT PRIMARY KEY,
         user_id          UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
         source_id        TEXT,
-        idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
         idp_subject      TEXT NOT NULL,
         external_email   TEXT NOT NULL,
         email_verified   BOOLEAN NOT NULL DEFAULT TRUE,
@@ -1641,6 +1871,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (idp_provider, idp_subject)
       );
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'user_identities'::regclass
+            AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%idp_provider%'
+        LOOP
+          EXECUTE format('ALTER TABLE user_identities DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+      END $$;
+      ALTER TABLE user_identities ADD CONSTRAINT user_identities_idp_provider_check
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve'));
 
       CREATE TABLE IF NOT EXISTS budget_policies (
         policy_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1675,6 +1919,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_tool_schema_est_tokens INT;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_input_tokens_per_request INT;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_cost_usd_per_request NUMERIC(12, 4);
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS enforcement_mode TEXT NOT NULL DEFAULT 'enforce';
 
       CREATE TABLE IF NOT EXISTS provider_credentials (
         credential_id           TEXT PRIMARY KEY,
@@ -1819,6 +2064,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS topup_bu_admin_threshold_usd NUMERIC(12, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS topup_org_admin_threshold_usd NUMERIC(12, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS min_client_version TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS billing_cycle_start_day INT NOT NULL DEFAULT 1;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -1989,12 +2235,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         tool_call_count      INT NOT NULL DEFAULT 0,
         tool_names_json      TEXT,
         declared_tool_count  INT,
-        tool_schema_est_tokens INT
+        tool_schema_est_tokens INT,
+        repo_slug            TEXT,
+        project_tag          TEXT,
+        workflow_type        TEXT,
+        conversation_id      TEXT
       );
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_call_count INT NOT NULL DEFAULT 0;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_names_json TEXT;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS declared_tool_count INT;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS repo_slug TEXT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS project_tag TEXT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS workflow_type TEXT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS conversation_id TEXT;
 
       CREATE TABLE IF NOT EXISTS tool_usage_events (
         event_id                TEXT PRIMARY KEY,
@@ -2152,6 +2406,99 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE admin_audit_events ADD COLUMN IF NOT EXISTS request_id TEXT;
       ALTER TABLE admin_audit_events ADD COLUMN IF NOT EXISTS bu_id TEXT;
 
+      CREATE TABLE IF NOT EXISTS model_pricing_history (
+        pricing_id                 TEXT PRIMARY KEY,
+        model_id                   TEXT NOT NULL,
+        effective_from             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        input_usd_per_1m           NUMERIC(12, 6) NOT NULL,
+        output_usd_per_1m          NUMERIC(12, 6) NOT NULL,
+        cached_input_usd_per_1m    NUMERIC(12, 6) NOT NULL DEFAULT 0,
+        thinking_output_usd_per_1m NUMERIC(12, 6) NOT NULL DEFAULT 0,
+        contracted_discount_pct    DOUBLE PRECISION NOT NULL DEFAULT 0,
+        pricing_category           TEXT NOT NULL DEFAULT 'Standard',
+        note                       TEXT,
+        created_by                 TEXT,
+        created_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS commitment_pools (
+        commitment_id           TEXT PRIMARY KEY,
+        name                    TEXT NOT NULL,
+        provider                TEXT NOT NULL,
+        model_family            TEXT,
+        commitment_type         TEXT NOT NULL CHECK (commitment_type IN ('gcp_cud', 'provisioned_throughput_gsu', 'enterprise_commit')),
+        monthly_commitment_usd  NUMERIC(14, 4) NOT NULL,
+        discount_pct            DOUBLE PRECISION NOT NULL DEFAULT 0,
+        effective_from          TIMESTAMPTZ NOT NULL,
+        effective_to            TIMESTAMPTZ,
+        status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired')),
+        created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS billing_period_closures (
+        billing_month     TEXT PRIMARY KEY,
+        status            TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'locked')),
+        frozen_currency   TEXT NOT NULL DEFAULT 'USD',
+        frozen_fx_rate    DOUBLE PRECISION NOT NULL DEFAULT 1,
+        total_spend_usd   NUMERIC(14, 4) NOT NULL DEFAULT 0,
+        total_budget_usd  NUMERIC(14, 4) NOT NULL DEFAULT 0,
+        dispute_notes     TEXT,
+        export_sha256     TEXT,
+        locked_by         TEXT,
+        locked_at         TIMESTAMPTZ,
+        updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_api_tokens (
+        token_id       TEXT PRIMARY KEY,
+        name           TEXT NOT NULL,
+        token_prefix   TEXT NOT NULL,
+        token_hash     TEXT NOT NULL UNIQUE,
+        role           TEXT NOT NULL,
+        bu_id          TEXT,
+        scopes_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
+        owner_user_id  TEXT,
+        expires_at     TIMESTAMPTZ,
+        last_used_at   TIMESTAMPTZ,
+        status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+        created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS access_reviews (
+        review_id      TEXT PRIMARY KEY,
+        name           TEXT NOT NULL,
+        quarter_label  TEXT NOT NULL,
+        scope_type     TEXT NOT NULL DEFAULT 'org' CHECK (scope_type IN ('org', 'bu', 'team')),
+        scope_id       TEXT NOT NULL,
+        status         TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'completed', 'canceled')),
+        due_date       TIMESTAMPTZ,
+        created_by     TEXT NOT NULL,
+        created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at   TIMESTAMPTZ,
+        updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS access_review_items (
+        item_id              TEXT PRIMARY KEY,
+        review_id            TEXT NOT NULL REFERENCES access_reviews(review_id) ON DELETE CASCADE,
+        user_id              TEXT NOT NULL,
+        user_email           TEXT NOT NULL,
+        display_name         TEXT NOT NULL,
+        bu_id                TEXT NOT NULL,
+        team_id              TEXT NOT NULL,
+        user_role            TEXT NOT NULL,
+        current_status       TEXT NOT NULL,
+        active_key_count     INT NOT NULL DEFAULT 0,
+        active_device_count  INT NOT NULL DEFAULT 0,
+        decision             TEXT NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending', 'certify', 'revoke', 'downgrade')),
+        new_role             TEXT,
+        reviewer_email       TEXT,
+        decision_note        TEXT,
+        decided_at           TIMESTAMPTZ,
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
       CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -2190,6 +2537,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_scope ON service_accounts (org_id, bu_id, team_id, status);
       CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_issuer ON service_accounts (wif_issuer, status);
       CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_bu_ts ON admin_audit_events (bu_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_repo_ts ON finops_events (repo_slug, event_ts DESC) WHERE repo_slug IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_project_ts ON finops_events (project_tag, event_ts DESC) WHERE project_tag IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_conv_ts ON finops_events (conversation_id, event_ts DESC) WHERE conversation_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_model_pricing_history_model_eff ON model_pricing_history (model_id, effective_from DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_commitment_pools_status ON commitment_pools (status, provider);
+      CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_hash ON admin_api_tokens (token_hash);
+      CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_access_reviews_status ON access_reviews (status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_review ON access_review_items (review_id, decision);
     `;
       const lockClient = this.bootstrapLockClient.getStore();
       if (lockClient) {
@@ -2277,6 +2633,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       // NOTE: `admin_audit_events` is intentionally preserved (append-only audit trail).
       await this.query(`
         TRUNCATE TABLE
+          access_review_items,
+          access_reviews,
+          admin_api_tokens,
+          billing_period_closures,
+          commitment_pools,
+          model_pricing_history,
           budget_alerts,
           finops_anomalies,
           trace_spans,
@@ -2724,16 +3086,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const identityConflict = Boolean(input.identityConflict);
       const identityConflictDetail = input.identityConflictDetail?.trim() || null;
       const statusSource: UserStatusSource = input.statusSource ?? 'idp';
+      const mustChangePassword = Boolean(input.mustChangePassword);
       const lastIdpSyncAt = input.lastIdpSyncAt ?? now;
       const res = await this.query(
         `INSERT INTO users (
            user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
            authoritative_source_id, identity_conflict, identity_conflict_detail,
+           must_change_password,
            org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at
          ) VALUES (
            $1::uuid, $2, $3, $4, $5, $6,
            $7, $8, $9,
-           $10, $11, $12, $13, $14, $15, $16::timestamptz
+           $10,
+           $11, $12, $13, $14, $15, $16, $17::timestamptz
          )
          RETURNING *`,
         [
@@ -2746,6 +3111,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           authoritativeSourceId,
           identityConflict,
           identityConflictDetail,
+          mustChangePassword,
           input.orgId,
           input.buId,
           input.teamId,
@@ -2813,13 +3179,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         : (existing.identityConflictDetail ?? null);
     const nextStatusSource: UserStatusSource =
       input.statusSource ?? existing.statusSource ?? 'idp';
+    const nextMustChangePassword =
+      input.mustChangePassword !== undefined
+        ? Boolean(input.mustChangePassword)
+        : Boolean(existing.mustChangePassword);
     const res = await this.query(
       `UPDATE users
        SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
            status_source = $6, citizen_id_hash = $7, authoritative_source_id = $8,
            identity_conflict = $9, identity_conflict_detail = $10,
-           last_idp_sync_at = $11::timestamptz, updated_at = NOW()
-       WHERE user_id::text = $12 RETURNING *`,
+           must_change_password = $11, last_idp_sync_at = $12::timestamptz, updated_at = NOW()
+       WHERE user_id::text = $13 RETURNING *`,
       [
         input.displayName ?? existing.displayName,
         input.buId ?? existing.buId,
@@ -2831,6 +3201,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         nextAuthoritativeSourceId,
         nextIdentityConflict,
         nextIdentityConflictDetail,
+        nextMustChangePassword,
         input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
         userId,
       ],
@@ -2885,6 +3256,32 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [userId],
     );
     return Math.max(1, Math.round(toNum(res.rows[0]?.session_version, 1)));
+  }
+
+  public async getUserMfaSecret(userId: string): Promise<string | null> {
+    const res = await this.query(
+      'SELECT mfa_secret_enc FROM users WHERE user_id::text = $1',
+      [userId],
+    );
+    return res.rows[0] ? toNullStr(res.rows[0].mfa_secret_enc) : null;
+  }
+
+  public async updateUserMfa(
+    userId: string,
+    secretEnc: string | null,
+    enabled: boolean,
+  ): Promise<void> {
+    await this.query(
+      'UPDATE users SET mfa_secret_enc = $1, mfa_enabled = $2, updated_at = NOW() WHERE user_id::text = $3',
+      [toTrimmedNull(secretEnc), enabled, userId],
+    );
+  }
+
+  public async setUserMustChangePassword(userId: string, flag: boolean): Promise<void> {
+    await this.query(
+      'UPDATE users SET must_change_password = $1, updated_at = NOW() WHERE user_id::text = $2',
+      [flag, userId],
+    );
   }
 
   // Budget Policies
@@ -2947,6 +3344,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.maxCostUsdPerRequest !== undefined
         ? input.maxCostUsdPerRequest
         : (existing?.maxCostUsdPerRequest ?? null);
+    const enforcementMode: BudgetEnforcementMode =
+      input.enforcementMode ?? existing?.enforcementMode ?? 'enforce';
     const res = await this.query(
       `INSERT INTO budget_policies (
          policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
@@ -2955,10 +3354,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json,
          allowed_mcp_servers_json, blocked_mcp_servers_json, blocked_tools_json,
          max_tool_schema_est_tokens, max_input_tokens_per_request, max_cost_usd_per_request,
-         updated_by, updated_at
+         enforcement_mode, updated_by, updated_at
        ) VALUES (
          $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::timestamptz, $14::jsonb, $15,
-         $16, $17, $18, $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23, $24, $25, $26, NOW()
+         $16, $17, $18, $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23, $24, $25, $26, $27, NOW()
        )
        ON CONFLICT (scope_type, scope_id) DO UPDATE SET
          monthly_usd_limit = EXCLUDED.monthly_usd_limit,
@@ -2983,6 +3382,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          max_tool_schema_est_tokens = EXCLUDED.max_tool_schema_est_tokens,
          max_input_tokens_per_request = EXCLUDED.max_input_tokens_per_request,
          max_cost_usd_per_request = EXCLUDED.max_cost_usd_per_request,
+         enforcement_mode = EXCLUDED.enforcement_mode,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -3020,6 +3420,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         maxToolSchemaEstTokens,
         maxInputTokensPerRequest,
         maxCostUsdPerRequest,
+        enforcementMode,
         input.updatedBy ?? existing?.updatedBy ?? 'ops-admin',
       ],
     );
@@ -3573,6 +3974,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.minClientVersion !== undefined
           ? toTrimmedNull(input.minClientVersion)
           : (current.minClientVersion ?? null),
+      billingCycleStartDay:
+        input.billingCycleStartDay !== undefined
+          ? Math.min(28, Math.max(1, Math.round(input.billingCycleStartDay)))
+          : (current.billingCycleStartDay ?? 1),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -3594,8 +3999,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, NOW())
+         min_client_version, billing_cycle_start_day, updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -3642,6 +4047,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          topup_bu_admin_threshold_usd = EXCLUDED.topup_bu_admin_threshold_usd,
          topup_org_admin_threshold_usd = EXCLUDED.topup_org_admin_threshold_usd,
          min_client_version = EXCLUDED.min_client_version,
+         billing_cycle_start_day = EXCLUDED.billing_cycle_start_day,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -3691,6 +4097,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.topupBuAdminThresholdUsd ?? null,
         next.topupOrgAdminThresholdUsd ?? null,
         next.minClientVersion ?? null,
+        next.billingCycleStartDay ?? 1,
         next.updatedBy ?? null,
       ],
     );
@@ -4569,7 +4976,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            sync_interval_minutes, auto_offboard_enabled,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
-           role_management_mode, client_secret_ref, scim_enabled, created_at, updated_at
+           role_management_mode, client_secret_ref, scim_enabled,
+           saml_entity_id, saml_sso_url, saml_certificate_pem,
+           created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6,
            $7::jsonb, $8, $9, $10,
@@ -4580,7 +4989,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            $23, $24,
            $25::timestamptz, $26, $27,
            $28::timestamptz, $29, $30, $31,
-           $32, $33, $34, $35::timestamptz, $36::timestamptz
+           $32, $33, $34,
+           $35, $36, $37,
+           $38::timestamptz, $39::timestamptz
          ) RETURNING *`,
         [
           sourceId,
@@ -4617,6 +5028,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           roleManagementMode,
           toTrimmedNull(input.clientSecretRef),
           input.scimEnabled ?? false,
+          toTrimmedNull(input.samlEntityId),
+          toTrimmedNull(input.samlSsoUrl),
+          toTrimmedNull(input.samlCertificatePem),
           now,
           now,
         ],
@@ -4697,8 +5111,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
              last_live_test_at = $24::timestamptz, last_live_test_status = $25, last_live_test_summary = $26,
              last_sync_at = $27::timestamptz, last_sync_mode = $28, last_sync_groups_discovered = $29,
              last_offboard_skipped_reason = $30, role_management_mode = $31,
-             client_secret_ref = $32, scim_enabled = $33, updated_at = $34::timestamptz
-         WHERE source_id = $35 RETURNING *`,
+             client_secret_ref = $32, scim_enabled = $33,
+             saml_entity_id = $34, saml_sso_url = $35, saml_certificate_pem = $36,
+             updated_at = $37::timestamptz
+         WHERE source_id = $38 RETURNING *`,
         [
           patch.name ?? existing.name,
           patch.provider ?? existing.provider,
@@ -4745,6 +5161,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
             ? toTrimmedNull(patch.clientSecretRef)
             : (existing.clientSecretRef ?? null),
           patch.scimEnabled ?? existing.scimEnabled ?? false,
+          patch.samlEntityId !== undefined
+            ? toTrimmedNull(patch.samlEntityId)
+            : (existing.samlEntityId ?? null),
+          patch.samlSsoUrl !== undefined
+            ? toTrimmedNull(patch.samlSsoUrl)
+            : (existing.samlSsoUrl ?? null),
+          patch.samlCertificatePem !== undefined
+            ? toTrimmedNull(patch.samlCertificatePem)
+            : (existing.samlCertificatePem ?? null),
           now,
           sourceId,
         ],
@@ -5217,10 +5642,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          user_id, user_email, client_surface, requested_model, served_model,
          provider, budget_action, triggered_scope, was_downgraded,
          input_tokens, cached_input_tokens, output_tokens, thinking_tokens,
-         cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status
+         cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status,
+         tool_call_count, tool_names_json, declared_tool_count, tool_schema_est_tokens,
+         repo_slug, project_tag, workflow_type, conversation_id
        ) VALUES (
          $1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10, $11, $12,
-         $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25
+         $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25,
+         $26, $27, $28, $29, $30, $31, $32, $33
        )`,
       [
         event.eventId,
@@ -5248,6 +5676,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         event.cacheSavingsUsd,
         event.latencyMs,
         event.httpStatus,
+        event.toolCallCount ?? 0,
+        event.toolNames ? JSON.stringify(event.toolNames) : null,
+        event.declaredToolCount ?? null,
+        event.toolSchemaEstTokens ?? null,
+        toTrimmedNull(event.repoSlug),
+        toTrimmedNull(event.projectTag),
+        toTrimmedNull(event.workflowType),
+        toTrimmedNull(event.conversationId),
       ],
     );
   }
@@ -5259,6 +5695,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     modelId?: string;
     budgetAction?: BudgetDecision;
     httpStatusClass?: FinOpsStatusClass;
+    repoSlug?: string;
+    projectTag?: string;
+    workflowType?: FinOpsWorkflowType;
+    conversationId?: string;
     search?: string;
     limit?: number;
     offset?: number;
@@ -5290,6 +5730,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.budgetAction);
       clauses.push(`budget_action = $${params.length}`);
     }
+    if (filter?.repoSlug) {
+      params.push(filter.repoSlug);
+      clauses.push(`repo_slug = $${params.length}`);
+    }
+    if (filter?.projectTag) {
+      params.push(filter.projectTag);
+      clauses.push(`project_tag = $${params.length}`);
+    }
+    if (filter?.workflowType) {
+      params.push(filter.workflowType);
+      clauses.push(`workflow_type = $${params.length}`);
+    }
+    if (filter?.conversationId) {
+      params.push(filter.conversationId);
+      clauses.push(`conversation_id = $${params.length}`);
+    }
     if (filter?.httpStatusClass) {
       if (filter.httpStatusClass === '2xx') clauses.push('http_status >= 200 AND http_status < 300');
       else if (filter.httpStatusClass === '400') clauses.push('http_status = 400');
@@ -5314,7 +5770,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(`%${filter.search.toLowerCase()}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(user_email) LIKE $${p} OR LOWER(requested_model) LIKE $${p} OR LOWER(served_model) LIKE $${p} OR LOWER(trace_id) LIKE $${p} OR LOWER(request_id) LIKE $${p})`,
+        `(LOWER(user_email) LIKE $${p} OR LOWER(requested_model) LIKE $${p} OR LOWER(served_model) LIKE $${p} OR LOWER(trace_id) LIKE $${p} OR LOWER(request_id) LIKE $${p} OR LOWER(COALESCE(repo_slug, '')) LIKE $${p} OR LOWER(COALESCE(project_tag, '')) LIKE $${p} OR LOWER(COALESCE(conversation_id, '')) LIKE $${p})`,
       );
     }
 
@@ -7092,5 +7548,589 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [consumedAt, trimmed],
     );
     return res.rows[0] ? mapPartnerSsoCodeRow(res.rows[0]) : null;
+  }
+
+  // Wave 3: Enterprise Rate Cards (Model Pricing History)
+  public async listModelPricingHistory(modelId?: string): Promise<ModelPricingHistoryEntry[]> {
+    const trimmed = modelId?.trim();
+    const res = trimmed
+      ? await this.query(
+          `SELECT * FROM model_pricing_history
+           WHERE model_id = $1
+           ORDER BY effective_from DESC, created_at DESC`,
+          [trimmed],
+        )
+      : await this.query(
+          `SELECT * FROM model_pricing_history
+           ORDER BY effective_from DESC, created_at DESC`,
+        );
+    return res.rows.map(mapModelPricingHistoryRow);
+  }
+
+  public async insertModelPricingHistory(
+    input: CreateModelPricingHistoryInput & { createdAt?: string },
+  ): Promise<ModelPricingHistoryEntry> {
+    const now = input.createdAt ?? new Date().toISOString();
+    const pricingId = input.pricingId?.trim() || `prc-${crypto.randomUUID()}`;
+    const effectiveFrom = input.effectiveFrom?.trim() || now;
+    const res = await this.query(
+      `INSERT INTO model_pricing_history (
+         pricing_id, model_id, effective_from,
+         input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m, thinking_output_usd_per_1m,
+         contracted_discount_pct, pricing_category, note, created_by, created_at
+       ) VALUES (
+         $1, $2, $3::timestamptz,
+         $4, $5, $6, $7,
+         $8, $9, $10, $11, $12::timestamptz
+       ) RETURNING *`,
+      [
+        pricingId,
+        input.modelId.trim(),
+        effectiveFrom,
+        input.inputUsdPer1m,
+        input.outputUsdPer1m,
+        input.cachedInputUsdPer1m ?? 0,
+        input.thinkingOutputUsdPer1m ?? 0,
+        input.contractedDiscountPct ?? 0,
+        input.pricingCategory?.trim() || 'Standard',
+        toTrimmedNull(input.note),
+        toTrimmedNull(input.createdBy),
+        now,
+      ],
+    );
+    return mapModelPricingHistoryRow(res.rows[0]);
+  }
+
+  // Wave 3: CUD / GSU / Enterprise Commitment Pools
+  public async listCommitmentPools(filter?: {
+    status?: CommitmentPoolStatus;
+    provider?: string;
+  }): Promise<CommitmentPool[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status) {
+      params.push(filter.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    if (filter?.provider) {
+      params.push(filter.provider.trim());
+      clauses.push(`LOWER(provider) = LOWER($${params.length})`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await this.query(
+      `SELECT * FROM commitment_pools ${where} ORDER BY effective_from DESC, created_at DESC`,
+      params,
+    );
+    return res.rows.map(mapCommitmentPoolRow);
+  }
+
+  public async getCommitmentPool(commitmentId: string): Promise<CommitmentPool | null> {
+    const res = await this.query(
+      'SELECT * FROM commitment_pools WHERE commitment_id = $1',
+      [commitmentId],
+    );
+    return res.rows[0] ? mapCommitmentPoolRow(res.rows[0]) : null;
+  }
+
+  public async createCommitmentPool(input: CreateCommitmentPoolInput): Promise<CommitmentPool> {
+    const commitmentId = input.commitmentId?.trim() || slugify('cmt', input.name);
+    const res = await this.query(
+      `INSERT INTO commitment_pools (
+         commitment_id, name, provider, model_family, commitment_type,
+         monthly_commitment_usd, discount_pct, effective_from, effective_to,
+         status, created_at, updated_at
+       ) VALUES (
+         $1, $2, $3, $4, $5,
+         $6, $7, $8::timestamptz, $9::timestamptz,
+         $10, NOW(), NOW()
+       ) RETURNING *`,
+      [
+        commitmentId,
+        input.name.trim(),
+        input.provider.trim(),
+        toTrimmedNull(input.modelFamily),
+        input.commitmentType,
+        input.monthlyCommitmentUsd,
+        input.discountPct ?? 0,
+        input.effectiveFrom.trim(),
+        toTrimmedNull(input.effectiveTo),
+        input.status ?? 'active',
+      ],
+    );
+    return mapCommitmentPoolRow(res.rows[0]);
+  }
+
+  public async deleteCommitmentPool(commitmentId: string): Promise<boolean> {
+    const res = await this.query(
+      'DELETE FROM commitment_pools WHERE commitment_id = $1',
+      [commitmentId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  // Wave 3: Month-End Accounting Locks (billing_period_closures)
+  public async listBillingPeriodClosures(): Promise<BillingPeriodClosure[]> {
+    const res = await this.query(
+      'SELECT * FROM billing_period_closures ORDER BY billing_month DESC',
+    );
+    return res.rows.map(mapBillingPeriodClosureRow);
+  }
+
+  public async getBillingPeriodClosure(
+    billingMonth: string,
+  ): Promise<BillingPeriodClosure | null> {
+    const res = await this.query(
+      'SELECT * FROM billing_period_closures WHERE billing_month = $1',
+      [billingMonth.trim()],
+    );
+    return res.rows[0] ? mapBillingPeriodClosureRow(res.rows[0]) : null;
+  }
+
+  public async upsertBillingPeriodClosure(
+    input: UpsertBillingPeriodClosureInput,
+  ): Promise<BillingPeriodClosure>;
+  public async upsertBillingPeriodClosure(
+    billingMonth: string,
+    input: Omit<UpsertBillingPeriodClosureInput, 'billingMonth'>,
+  ): Promise<BillingPeriodClosure>;
+  public async upsertBillingPeriodClosure(
+    monthOrInput: string | UpsertBillingPeriodClosureInput,
+    maybeInput?: Omit<UpsertBillingPeriodClosureInput, 'billingMonth'>,
+  ): Promise<BillingPeriodClosure> {
+    const input: UpsertBillingPeriodClosureInput =
+      typeof monthOrInput === 'string'
+        ? { ...maybeInput!, billingMonth: monthOrInput }
+        : monthOrInput;
+    const billingMonth = input.billingMonth.trim();
+    const existing = await this.getBillingPeriodClosure(billingMonth);
+    const now = new Date().toISOString();
+    const status: BillingPeriodClosureStatus = input.status;
+    const frozenCurrency: DisplayCurrency =
+      input.frozenCurrency ?? existing?.frozenCurrency ?? 'USD';
+    const frozenFxRate =
+      input.frozenFxRate !== undefined && input.frozenFxRate > 0
+        ? input.frozenFxRate
+        : (existing?.frozenFxRate ?? 1);
+    const totalSpendUsd =
+      input.totalSpendUsd !== undefined ? input.totalSpendUsd : (existing?.totalSpendUsd ?? 0);
+    const totalBudgetUsd =
+      input.totalBudgetUsd !== undefined ? input.totalBudgetUsd : (existing?.totalBudgetUsd ?? 0);
+    const disputeNotes =
+      input.disputeNotes !== undefined
+        ? toTrimmedNull(input.disputeNotes)
+        : (existing?.disputeNotes ?? null);
+    const exportSha256 =
+      input.exportSha256 !== undefined
+        ? toTrimmedNull(input.exportSha256)
+        : (existing?.exportSha256 ?? null);
+    const lockedBy =
+      input.lockedBy !== undefined
+        ? toTrimmedNull(input.lockedBy)
+        : status === 'locked'
+          ? (existing?.lockedBy ?? null)
+          : null;
+    const lockedAt =
+      input.lockedAt !== undefined
+        ? toTrimmedNull(input.lockedAt)
+        : status === 'locked'
+          ? (existing?.lockedAt ?? now)
+          : null;
+
+    const res = await this.query(
+      `INSERT INTO billing_period_closures (
+         billing_month, status, frozen_currency, frozen_fx_rate,
+         total_spend_usd, total_budget_usd, dispute_notes, export_sha256,
+         locked_by, locked_at, updated_at
+       ) VALUES (
+         $1, $2, $3, $4,
+         $5, $6, $7, $8,
+         $9, $10::timestamptz, NOW()
+       )
+       ON CONFLICT (billing_month) DO UPDATE SET
+         status = EXCLUDED.status,
+         frozen_currency = EXCLUDED.frozen_currency,
+         frozen_fx_rate = EXCLUDED.frozen_fx_rate,
+         total_spend_usd = EXCLUDED.total_spend_usd,
+         total_budget_usd = EXCLUDED.total_budget_usd,
+         dispute_notes = EXCLUDED.dispute_notes,
+         export_sha256 = EXCLUDED.export_sha256,
+         locked_by = EXCLUDED.locked_by,
+         locked_at = EXCLUDED.locked_at,
+         updated_at = NOW()
+       RETURNING *`,
+      [
+        billingMonth,
+        status,
+        frozenCurrency,
+        frozenFxRate,
+        totalSpendUsd,
+        totalBudgetUsd,
+        disputeNotes,
+        exportSha256,
+        lockedBy,
+        lockedAt,
+      ],
+    );
+    return mapBillingPeriodClosureRow(res.rows[0]);
+  }
+
+  // Wave 3: Scoped Programmatic Admin API Tokens
+  public async listAdminApiTokens(filter?: {
+    status?: AdminApiTokenStatus;
+    ownerUserId?: string;
+    buId?: string;
+  }): Promise<AdminApiToken[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status) {
+      params.push(filter.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    if (filter?.ownerUserId) {
+      params.push(filter.ownerUserId);
+      clauses.push(`owner_user_id = $${params.length}`);
+    }
+    if (filter?.buId) {
+      params.push(filter.buId);
+      clauses.push(`bu_id = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await this.query(
+      `SELECT * FROM admin_api_tokens ${where} ORDER BY created_at DESC`,
+      params,
+    );
+    return res.rows.map(mapAdminApiTokenRow);
+  }
+
+  public async createAdminApiToken(
+    input: CreateAdminApiTokenRecordInput,
+  ): Promise<AdminApiToken> {
+    const tokenId = input.tokenId?.trim() || `tok-${crypto.randomUUID()}`;
+    const scopes = Array.from(
+      new Set((input.scopes ?? []).map((s) => s.trim()).filter(Boolean)),
+    );
+    const res = await this.query(
+      `INSERT INTO admin_api_tokens (
+         token_id, name, token_prefix, token_hash, role, bu_id,
+         scopes_json, owner_user_id, expires_at, last_used_at, status, created_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6,
+         $7::jsonb, $8, $9::timestamptz, NULL, 'active', COALESCE($10::timestamptz, NOW())
+       ) RETURNING *`,
+      [
+        tokenId,
+        input.name.trim(),
+        input.tokenPrefix.trim(),
+        input.tokenHash.trim(),
+        input.role,
+        toTrimmedNull(input.buId),
+        JSON.stringify(scopes),
+        toTrimmedNull(input.ownerUserId),
+        toTrimmedNull(input.expiresAt),
+        input.createdAt ?? null,
+      ],
+    );
+    return mapAdminApiTokenRow(res.rows[0]);
+  }
+
+  public async revokeAdminApiToken(tokenId: string): Promise<AdminApiToken | null> {
+    const res = await this.query(
+      "UPDATE admin_api_tokens SET status = 'revoked' WHERE token_id = $1 RETURNING *",
+      [tokenId],
+    );
+    return res.rows[0] ? mapAdminApiTokenRow(res.rows[0]) : null;
+  }
+
+  public async findActiveAdminApiTokenByHash(hash: string): Promise<AdminApiToken | null> {
+    const trimmed = hash.trim();
+    if (!trimmed) return null;
+    const res = await this.query(
+      "SELECT * FROM admin_api_tokens WHERE status = 'active' AND token_hash = $1 LIMIT 1",
+      [trimmed],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    const stored = String(row.token_hash ?? '');
+    const bufA = Buffer.from(trimmed, 'utf8');
+    const bufB = Buffer.from(stored, 'utf8');
+    if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+      return null;
+    }
+    const expiresAt = toNullIso(row.expires_at);
+    if (expiresAt) {
+      const expMs = Date.parse(expiresAt);
+      if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+        return null;
+      }
+    }
+    return mapAdminApiTokenRow(row);
+  }
+
+  public async touchAdminApiTokenLastUsed(
+    tokenId: string,
+    atIso = new Date().toISOString(),
+  ): Promise<void> {
+    await this.query(
+      'UPDATE admin_api_tokens SET last_used_at = $1::timestamptz WHERE token_id = $2',
+      [atIso, tokenId],
+    );
+  }
+
+  // Wave 3: Quarterly Access Certification Campaigns
+  public async listAccessReviews(filter?: {
+    status?: AccessReviewCampaignStatus;
+    scopeType?: AccessReviewScopeType;
+    scopeId?: string;
+  }): Promise<AccessReviewCampaign[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status) {
+      params.push(filter.status);
+      clauses.push(`r.status = $${params.length}`);
+    }
+    if (filter?.scopeType) {
+      params.push(filter.scopeType);
+      clauses.push(`r.scope_type = $${params.length}`);
+    }
+    if (filter?.scopeId) {
+      params.push(filter.scopeId);
+      clauses.push(`r.scope_id = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await this.query(
+      `SELECT r.*,
+              COUNT(i.item_id)::int AS total_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END), 0)::int AS pending_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END), 0)::int AS certified_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END), 0)::int AS revoked_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END), 0)::int AS downgraded_items
+       FROM access_reviews r
+       LEFT JOIN access_review_items i ON i.review_id = r.review_id
+       ${where}
+       GROUP BY r.review_id
+       ORDER BY r.created_at DESC`,
+      params,
+    );
+    return res.rows.map(mapAccessReviewCampaignRow);
+  }
+
+  public async getAccessReviewWithItems(
+    reviewId: string,
+  ): Promise<AccessReviewWithItems | null> {
+    const campaignRes = await this.query(
+      `SELECT r.*,
+              COUNT(i.item_id)::int AS total_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END), 0)::int AS pending_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END), 0)::int AS certified_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END), 0)::int AS revoked_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END), 0)::int AS downgraded_items
+       FROM access_reviews r
+       LEFT JOIN access_review_items i ON i.review_id = r.review_id
+       WHERE r.review_id = $1
+       GROUP BY r.review_id`,
+      [reviewId],
+    );
+    if (!campaignRes.rows[0]) return null;
+    const itemsRes = await this.query(
+      `SELECT * FROM access_review_items
+       WHERE review_id = $1
+       ORDER BY CASE WHEN decision = 'pending' THEN 0 ELSE 1 END ASC, user_email ASC`,
+      [reviewId],
+    );
+    return {
+      ...mapAccessReviewCampaignRow(campaignRes.rows[0]),
+      items: itemsRes.rows.map(mapAccessReviewItemRow),
+    };
+  }
+
+  public async createAccessReviewCampaign(
+    input: CreateAccessReviewCampaignRecordInput,
+  ): Promise<AccessReviewWithItems> {
+    return this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      const reviewId = input.reviewId?.trim() || slugify('ar', input.name);
+      const scopeType: AccessReviewScopeType = input.scopeType ?? 'org';
+      let scopeId = input.scopeId?.trim() || '';
+      if (!scopeId && scopeType === 'org') {
+        const orgRes = await this.query(
+          'SELECT org_id FROM organizations ORDER BY created_at ASC LIMIT 1',
+        );
+        scopeId = orgRes.rows[0] ? String(orgRes.rows[0].org_id) : 'org-default';
+      }
+      if (!scopeId) {
+        scopeId = 'org-default';
+      }
+      const quarterLabel = input.quarterLabel?.trim() || deriveQuarterLabel(now);
+      const createdBy = input.createdBy?.trim() || 'ops-admin';
+
+      await this.query(
+        `INSERT INTO access_reviews (
+           review_id, name, quarter_label, scope_type, scope_id,
+           status, due_date, created_by, created_at, completed_at, updated_at
+         ) VALUES (
+           $1, $2, $3, $4, $5,
+           'open', $6::timestamptz, $7, NOW(), NULL, NOW()
+         )`,
+        [
+          reviewId,
+          input.name.trim(),
+          quarterLabel,
+          scopeType,
+          scopeId,
+          toTrimmedNull(input.dueDate),
+          createdBy,
+        ],
+      );
+
+      let seeds: CreateAccessReviewItemSeed[];
+      if (input.items) {
+        seeds = input.items;
+      } else {
+        const userWhere =
+          scopeType === 'team'
+            ? "team_id = $1 AND status <> 'offboarded'"
+            : scopeType === 'bu'
+              ? "bu_id = $1 AND status <> 'offboarded'"
+              : "org_id = $1 AND status <> 'offboarded'";
+        const usersRes = await this.query(
+          `SELECT * FROM users WHERE ${userWhere} ORDER BY email ASC`,
+          [scopeId],
+        );
+
+        const keysRes = await this.query(
+          `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
+           FROM issued_keys
+           WHERE revoked_at IS NULL AND expires_at > NOW()
+           GROUP BY user_id`,
+        );
+        const keyCounts = new Map<string, number>();
+        for (const kr of keysRes.rows) {
+          keyCounts.set(String(kr.user_id), Math.round(toNum(kr.cnt, 0)));
+        }
+
+        const devsRes = await this.query(
+          `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
+           FROM enrolled_devices
+           WHERE status = 'active'
+           GROUP BY user_id`,
+        );
+        const devCounts = new Map<string, number>();
+        for (const dr of devsRes.rows) {
+          devCounts.set(String(dr.user_id), Math.round(toNum(dr.cnt, 0)));
+        }
+
+        seeds = usersRes.rows.map((u) => {
+          const uid = String(u.user_id);
+          return {
+            userId: uid,
+            userEmail: String(u.email),
+            displayName: String(u.display_name ?? u.email),
+            buId: String(u.bu_id),
+            teamId: String(u.team_id),
+            currentRole: String(u.role) as UserRole,
+            currentStatus: String(u.status) as UserStatus,
+            activeKeyCount: keyCounts.get(uid) ?? 0,
+            activeDeviceCount: devCounts.get(uid) ?? 0,
+          };
+        });
+      }
+
+      for (const s of seeds) {
+        await this.query(
+          `INSERT INTO access_review_items (
+             item_id, review_id, user_id, user_email, display_name,
+             bu_id, team_id, user_role, current_status,
+             active_key_count, active_device_count, decision,
+             new_role, reviewer_email, decision_note, decided_at, created_at
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6, $7, $8, $9,
+             $10, $11, 'pending',
+             NULL, NULL, NULL, NULL, NOW()
+           )`,
+          [
+            s.itemId?.trim() || `ari-${crypto.randomUUID()}`,
+            reviewId,
+            s.userId,
+            s.userEmail,
+            s.displayName,
+            s.buId,
+            s.teamId,
+            s.currentRole,
+            s.currentStatus,
+            s.activeKeyCount ?? 0,
+            s.activeDeviceCount ?? 0,
+          ],
+        );
+      }
+
+      return (await this.getAccessReviewWithItems(reviewId))!;
+    });
+  }
+
+  public async decideAccessReviewItem(
+    itemId: string,
+    input: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null>;
+  public async decideAccessReviewItem(
+    reviewId: string,
+    itemId: string,
+    input: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null>;
+  public async decideAccessReviewItem(
+    first: string,
+    second: string | DecideAccessReviewItemInput,
+    third?: DecideAccessReviewItemInput,
+  ): Promise<AccessReviewItem | null> {
+    const reviewIdFilter = typeof second === 'string' ? first : null;
+    const itemId = typeof second === 'string' ? second : first;
+    const input: DecideAccessReviewItemInput = typeof second === 'string' ? third! : second;
+
+    return this.withTransaction(async () => {
+      const existingRes = reviewIdFilter
+        ? await this.query(
+            'SELECT * FROM access_review_items WHERE review_id = $1 AND item_id = $2',
+            [reviewIdFilter, itemId],
+          )
+        : await this.query('SELECT * FROM access_review_items WHERE item_id = $1', [itemId]);
+      const existing = existingRes.rows[0];
+      if (!existing) return null;
+
+      const reviewId = String(existing.review_id);
+      const newRole = input.decision === 'downgrade' ? (input.newRole ?? null) : null;
+
+      const updatedRes = await this.query(
+        `UPDATE access_review_items
+         SET decision = $1, new_role = $2, reviewer_email = $3, decision_note = $4, decided_at = NOW()
+         WHERE item_id = $5
+         RETURNING *`,
+        [
+          input.decision,
+          newRole,
+          toTrimmedNull(input.reviewerEmail),
+          toTrimmedNull(input.decisionNote),
+          itemId,
+        ],
+      );
+
+      const pendingRes = await this.query(
+        "SELECT COUNT(*)::int AS cnt FROM access_review_items WHERE review_id = $1 AND decision = 'pending'",
+        [reviewId],
+      );
+      const pendingCount = Math.round(toNum(pendingRes.rows[0]?.cnt, 0));
+      if (pendingCount === 0) {
+        await this.query(
+          "UPDATE access_reviews SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE review_id = $1 AND status <> 'canceled'",
+          [reviewId],
+        );
+      } else {
+        await this.query(
+          "UPDATE access_reviews SET status = 'in_progress', updated_at = NOW() WHERE review_id = $1 AND status = 'open'",
+          [reviewId],
+        );
+      }
+
+      return mapAccessReviewItemRow(updatedRes.rows[0]);
+    });
   }
 }

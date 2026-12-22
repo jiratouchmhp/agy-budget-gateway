@@ -157,6 +157,7 @@ function renderProviderIcon(provider: IdpProvider) {
     case 'entra_id':
       return <Building2 className="h-4 w-4 text-plot" strokeWidth={1.75} />;
     case 'generic_oidc':
+    case 'saml_sso':
       return <Globe className="h-4 w-4 text-plot" strokeWidth={1.75} />;
     case 'standalone_local':
     case 'self_serve':
@@ -176,6 +177,8 @@ function deriveReadOnlyEndpoint(
       return source.entraTenantId.trim() || source.entraIssuerUrl.trim() || 'Not configured';
     case 'generic_oidc':
       return source.oidcIssuerUrl.trim() || 'Not configured';
+    case 'saml_sso':
+      return source.samlEntityId?.trim() || source.samlSsoUrl?.trim() || 'Not configured';
     case 'standalone_local':
     case 'self_serve':
       return 'Local Control Plane DB';

@@ -117,9 +117,16 @@ function isStandaloneProvider(provider: IdpProvider): boolean {
   return provider === 'standalone_local' || provider === 'self_serve';
 }
 
+function formatSourceProviderLabel(provider: IdpProvider): string {
+  if (provider === 'saml_sso') return 'SAML 2.0 Enterprise SSO';
+  return formatIdpProviderLabel(provider);
+}
+
 function providerTagTone(provider: IdpProvider): 'healthy' | 'cobalt' | 'neutral' {
   if (provider === 'gcp_cloud_identity') return 'healthy';
-  if (provider === 'entra_id' || provider === 'generic_oidc') return 'cobalt';
+  if (provider === 'entra_id' || provider === 'generic_oidc' || provider === 'saml_sso') {
+    return 'cobalt';
+  }
   return 'neutral';
 }
 
@@ -131,6 +138,8 @@ function shortProviderBadgeLabel(provider: IdpProvider): string {
       return 'Entra';
     case 'generic_oidc':
       return 'OIDC';
+    case 'saml_sso':
+      return 'SAML 2.0';
     case 'standalone_local':
     case 'self_serve':
       return 'Local';
@@ -255,6 +264,8 @@ function renderProviderIcon(provider: IdpProvider) {
       return <Building2 className="h-4 w-4 text-plot" strokeWidth={1.75} />;
     case 'generic_oidc':
       return <Globe className="h-4 w-4 text-plot" strokeWidth={1.75} />;
+    case 'saml_sso':
+      return <ShieldCheck className="h-4 w-4 text-plot" strokeWidth={1.75} />;
     case 'standalone_local':
     case 'self_serve':
       return <Database className="h-4 w-4 text-mid" strokeWidth={1.75} />;
@@ -273,6 +284,8 @@ function deriveReadOnlyEndpoint(
       return source.entraTenantId.trim() || source.entraIssuerUrl.trim() || 'Not configured';
     case 'generic_oidc':
       return source.oidcIssuerUrl.trim() || 'Not configured';
+    case 'saml_sso':
+      return source.samlEntityId?.trim() || source.samlSsoUrl?.trim() || 'Not configured';
     case 'standalone_local':
     case 'self_serve':
       return 'Local Control Plane DB';
@@ -393,6 +406,9 @@ export function IdentityPage({
   const [srcOidcIssuerUrl, setSrcOidcIssuerUrl] = useState('');
   const [srcOidcClientId, setSrcOidcClientId] = useState('');
   const [srcOidcGroupsClaim, setSrcOidcGroupsClaim] = useState('groups');
+  const [srcSamlEntityId, setSrcSamlEntityId] = useState('');
+  const [srcSamlSsoUrl, setSrcSamlSsoUrl] = useState('');
+  const [srcSamlCertificatePem, setSrcSamlCertificatePem] = useState('');
   const [srcClientSecretRef, setSrcClientSecretRef] = useState('');
   const [srcScimEnabled, setSrcScimEnabled] = useState(false);
   const [srcSyncInterval, setSrcSyncInterval] = useState('15');
@@ -964,6 +980,9 @@ export function IdentityPage({
       setSrcOidcIssuerUrl(source.oidcIssuerUrl ?? '');
       setSrcOidcClientId(source.oidcClientId ?? '');
       setSrcOidcGroupsClaim(source.oidcGroupsClaim || 'groups');
+      setSrcSamlEntityId(source.samlEntityId ?? '');
+      setSrcSamlSsoUrl(source.samlSsoUrl ?? '');
+      setSrcSamlCertificatePem(source.samlCertificatePem ?? '');
       setSrcClientSecretRef(source.clientSecretRef ?? '');
       setSrcScimEnabled(Boolean(source.scimEnabled));
       setSrcSyncInterval(String(source.syncIntervalMinutes ?? 15));
@@ -988,6 +1007,9 @@ export function IdentityPage({
       setSrcOidcIssuerUrl('');
       setSrcOidcClientId('');
       setSrcOidcGroupsClaim('groups');
+      setSrcSamlEntityId('');
+      setSrcSamlSsoUrl('');
+      setSrcSamlCertificatePem('');
       setSrcClientSecretRef('');
       setSrcScimEnabled(false);
       setSrcSyncInterval('15');
@@ -1105,6 +1127,13 @@ export function IdentityPage({
             oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
           }
         : {}),
+      ...(srcProvider === 'saml_sso'
+        ? {
+            samlEntityId: srcSamlEntityId.trim() || null,
+            samlSsoUrl: srcSamlSsoUrl.trim() || null,
+            samlCertificatePem: srcSamlCertificatePem.trim() || null,
+          }
+        : {}),
     };
 
     setSavingSourceDrawer(true);
@@ -1138,12 +1167,19 @@ export function IdentityPage({
                   oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
                 }
               : {}),
+            ...(srcProvider === 'saml_sso'
+              ? {
+                  samlEntityId: srcSamlEntityId.trim() || null,
+                  samlSsoUrl: srcSamlSsoUrl.trim() || null,
+                  samlCertificatePem: srcSamlCertificatePem.trim() || null,
+                }
+              : {}),
           });
         }
         pushToast({
           variant: 'success',
           title: `Updated "${trimmedName}"`,
-          description: `${formatIdpProviderLabel(srcProvider)} saved with ${srcRoleMode === 'platform_managed' ? 'Platform-Managed' : 'IdP Group-Mapped'} roles.`,
+          description: `${formatSourceProviderLabel(srcProvider)} saved with ${srcRoleMode === 'platform_managed' ? 'Platform-Managed' : 'IdP Group-Mapped'} roles.`,
         });
       } else {
         await createIdpSource({
@@ -1177,12 +1213,19 @@ export function IdentityPage({
                   oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
                 }
               : {}),
+            ...(srcProvider === 'saml_sso'
+              ? {
+                  samlEntityId: srcSamlEntityId.trim() || null,
+                  samlSsoUrl: srcSamlSsoUrl.trim() || null,
+                  samlCertificatePem: srcSamlCertificatePem.trim() || null,
+                }
+              : {}),
           });
         }
         pushToast({
           variant: 'success',
           title: `Connected "${trimmedName}"`,
-          description: `${formatIdpProviderLabel(srcProvider)} added without redeployment.`,
+          description: `${formatSourceProviderLabel(srcProvider)} added without redeployment.`,
         });
       }
       setSourceDrawerOpen(false);
@@ -1535,6 +1578,20 @@ export function IdentityPage({
                 ) : null}
                 <button
                   type="button"
+                  id="btn-hero-connect-saml"
+                  data-testid="btn-hero-connect-saml"
+                  onClick={() => {
+                    openSourceConfigDrawer(undefined);
+                    setSrcProvider('saml_sso');
+                    setSrcName('SAML 2.0 Enterprise SSO');
+                  }}
+                  className="ledger-btn-secondary"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
+                  Add SAML 2.0
+                </button>
+                <button
+                  type="button"
                   id="btn-hero-connect-idp"
                   data-testid="btn-hero-connect-idp"
                   onClick={handlePrimaryAddSourceClick}
@@ -1705,7 +1762,13 @@ export function IdentityPage({
                         label: 'Redirect URI',
                         value: status.oidcRedirectUri,
                       }
-                    : null;
+                    : source.provider === 'saml_sso'
+                      ? {
+                          key: `saml-meta-${source.sourceId}`,
+                          label: 'SP Metadata URL',
+                          value: `${window.location.origin}/api/v1/auth/saml/metadata/${encodeURIComponent(source.sourceId)}`,
+                        }
+                      : null;
 
               const testInfo = formatLiveTestStatusShort(source.lastLiveTestStatus);
               const providerLabel = formatIdpProviderLabel(source.provider);
@@ -4263,7 +4326,7 @@ export function IdentityPage({
             ? `Configure Identity Source — ${editingSource.name}`
             : 'Connect Identity Provider Source'
         }
-        subtitle="Connect Microsoft Entra ID, Google Cloud Identity, or Generic OIDC directly without redeploying."
+        subtitle="Connect Microsoft Entra ID, Google Cloud Identity, Generic OIDC, or SAML 2.0 Enterprise SSO directly without redeploying."
         testId="identity-source-config-drawer"
         widthClass="max-w-xl"
         footer={
@@ -4318,7 +4381,7 @@ export function IdentityPage({
                 const next = e.target.value as IdpProvider;
                 setSrcProvider(next);
                 if (!editingSource) {
-                  setSrcName(formatIdpProviderLabel(next));
+                  setSrcName(formatSourceProviderLabel(next));
                 }
               }}
               className="ledger-input"
@@ -4326,6 +4389,7 @@ export function IdentityPage({
               <option value="entra_id">Microsoft Entra ID (OIDC + Graph Sync)</option>
               <option value="gcp_cloud_identity">Google Cloud Identity / Workspace</option>
               <option value="generic_oidc">Generic OIDC (Okta / Ping / ThaID)</option>
+              <option value="saml_sso">SAML 2.0 Enterprise SSO (Okta / Entra / ADFS)</option>
               <option value="standalone_local">Standalone Local (No External IdP)</option>
             </select>
             <p className="ledger-hint">
@@ -4549,9 +4613,145 @@ export function IdentityPage({
                 </div>
               </div>
             </div>
+          ) : srcProvider === 'saml_sso' ? (
+            <div
+              data-testid="src-saml-fields"
+              className="space-y-3 rounded-lg border border-line bg-paper/60 p-3.5"
+            >
+              {/* SP Metadata URL & ACS URL Copy Block */}
+              <div className="space-y-2 rounded-lg border border-line bg-card p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                    Service Provider (SP) Endpoints
+                  </span>
+                  <span className="font-mono-tabular text-[10.5px] text-muted">
+                    SAML 2.0 HTTP-POST
+                  </span>
+                </div>
+
+                {(() => {
+                  const spMetadataUrl = editingSource
+                    ? `${window.location.origin}/api/v1/auth/saml/metadata/${encodeURIComponent(editingSource.sourceId)}`
+                    : `${window.location.origin}/api/v1/auth/saml/metadata/<source-id>`;
+                  const acsUrl = `${window.location.origin}/api/v1/auth/saml/acs`;
+                  return (
+                    <div className="space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-paper px-2.5 py-1.5">
+                        <div className="min-w-0 flex-1">
+                          <span className="block text-[10px] font-medium text-muted">
+                            SP Metadata URL (Entity ID)
+                          </span>
+                          <code
+                            data-testid="saml-sp-metadata-url"
+                            className="block truncate font-mono-tabular text-[11px] text-ink"
+                          >
+                            {spMetadataUrl}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="btn-copy-saml-metadata-url"
+                          onClick={() => handleHeroCopy('drawer-saml-meta', spMetadataUrl)}
+                          className="ledger-btn-secondary h-7 shrink-0 px-2 text-[11px]"
+                        >
+                          {heroCopiedKey === 'drawer-saml-meta' ? (
+                            <Check className="h-3 w-3 text-positive" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          {heroCopiedKey === 'drawer-saml-meta' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-line bg-paper px-2.5 py-1.5">
+                        <div className="min-w-0 flex-1">
+                          <span className="block text-[10px] font-medium text-muted">
+                            Assertion Consumer Service (ACS) URL
+                          </span>
+                          <code className="block truncate font-mono-tabular text-[11px] text-ink">
+                            {acsUrl}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="btn-copy-saml-acs-url"
+                          onClick={() => handleHeroCopy('drawer-saml-acs', acsUrl)}
+                          className="ledger-btn-secondary h-7 shrink-0 px-2 text-[11px]"
+                        >
+                          {heroCopiedKey === 'drawer-saml-acs' ? (
+                            <Check className="h-3 w-3 text-positive" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          {heroCopiedKey === 'drawer-saml-acs' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+
+                      {!editingSource ? (
+                        <p className="text-[11px] text-muted">
+                          Save this source to generate its permanent source-scoped SP Metadata URL.
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div>
+                <label htmlFor="src-saml-entity-id" className="ledger-label">
+                  IdP Entity ID (Issuer)
+                </label>
+                <input
+                  id="src-saml-entity-id"
+                  data-testid="src-saml-entity-id"
+                  type="text"
+                  required
+                  placeholder="https://sts.windows.net/<tenant-id>/ or http://www.okta.com/exk..."
+                  value={srcSamlEntityId}
+                  onChange={(e) => setSrcSamlEntityId(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="src-saml-sso-url" className="ledger-label">
+                  IdP Single Sign-On URL
+                </label>
+                <input
+                  id="src-saml-sso-url"
+                  data-testid="src-saml-sso-url"
+                  type="url"
+                  required
+                  placeholder="https://idp.company.example.com/app/saml/sso"
+                  value={srcSamlSsoUrl}
+                  onChange={(e) => setSrcSamlSsoUrl(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="src-saml-certificate-pem" className="ledger-label">
+                  IdP X.509 Signing Certificate (PEM)
+                </label>
+                <textarea
+                  id="src-saml-certificate-pem"
+                  data-testid="src-saml-certificate-pem"
+                  rows={5}
+                  required
+                  placeholder={'-----BEGIN CERTIFICATE-----\nMIID...\n-----END CERTIFICATE-----'}
+                  value={srcSamlCertificatePem}
+                  onChange={(e) => setSrcSamlCertificatePem(e.target.value)}
+                  className="ledger-input font-mono-tabular text-[11px]"
+                />
+                <p className="ledger-hint">
+                  Public X.509 certificate used to verify XML digital signatures on SAML 2.0
+                  assertions.
+                </p>
+              </div>
+            </div>
           ) : null}
 
-          {!isStandaloneProvider(srcProvider) ? (
+          {!isStandaloneProvider(srcProvider) && srcProvider !== 'saml_sso' ? (
             <div>
               <label htmlFor="src-client-secret-ref" className="ledger-label">
                 Per-Source Client Secret Ref (Optional)

@@ -9,14 +9,24 @@ import { getIdpStatus } from '../api/client';
 import { EnrolledDevicesPanel } from '../components/EnrolledDevicesPanel';
 import { cn } from '../utils/cn';
 import { formatIdpProviderLabel } from '../utils/format';
-import { ActiveKeysPage, WorkloadIdentitiesPanel } from './ActiveKeysPage';
+import {
+  AccessReviewsPanel,
+  ActiveKeysPage,
+  AdminApiTokensPanel,
+  WorkloadIdentitiesPanel,
+} from './ActiveKeysPage';
 import { AuditLogsPage } from './AuditLogsPage';
 import { IdentityPage } from './IdentityPage';
 import { RolesPermissionsPage } from './RolesPermissionsPage';
 
 export type AccessTab = 'identity' | 'roles' | 'keys' | 'audit';
 export type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
-export type KeysSubView = 'devices' | 'keys' | 'workloads';
+export type KeysSubView =
+  | 'devices'
+  | 'keys'
+  | 'workloads'
+  | 'admin_tokens'
+  | 'access_reviews';
 
 const ACCESS_TAB_TITLES: Record<AccessTab, string> = {
   identity: 'Identity & SSO',
@@ -25,7 +35,13 @@ const ACCESS_TAB_TITLES: Record<AccessTab, string> = {
   audit: 'Audit & Traces',
 };
 
-function resolveDefaultKeysSubView(capabilities?: OpsCapabilities | null): KeysSubView {
+function resolveDefaultKeysSubView(
+  capabilities?: OpsCapabilities | null,
+  userRole?: UserRole | null,
+): KeysSubView {
+  if (userRole === 'security_auditor') {
+    return 'access_reviews';
+  }
   if (
     capabilities?.zeroExposureBrokerEnabled !== false ||
     capabilities?.allowPhase1StaticKeys === false ||
@@ -122,8 +138,18 @@ export function AccessWorkspace({
 }: AccessWorkspaceProps) {
   const canViewRoles = userRole !== 'developer';
   const canViewKeys =
-    !userRole || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'team_manager';
+    !userRole ||
+    userRole === 'org_admin' ||
+    userRole === 'bu_admin' ||
+    userRole === 'team_manager' ||
+    userRole === 'security_auditor';
   const canManageWorkloads = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const canManageAdminTokens = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const canViewAccessReviews =
+    !userRole ||
+    userRole === 'org_admin' ||
+    userRole === 'bu_admin' ||
+    userRole === 'security_auditor';
   const canManageIdentity = !userRole || userRole === 'org_admin';
 
   const resolveValidTab = useCallback(
@@ -146,7 +172,7 @@ export function AccessWorkspace({
   const userSelectedKeysSubViewRef = useRef(Boolean(initialKeysView));
   const prevInitialKeysViewRef = useRef<KeysSubView | undefined>(initialKeysView);
   const [keysSubView, setKeysSubView] = useState<KeysSubView>(
-    () => initialKeysView ?? resolveDefaultKeysSubView(capabilities),
+    () => initialKeysView ?? resolveDefaultKeysSubView(capabilities, userRole),
   );
   const [idpStatus, setIdpStatus] = useState<IdpStatusSummary | null>(null);
   const [openWizardNonce, setOpenWizardNonce] = useState(0);
@@ -173,11 +199,11 @@ export function AccessWorkspace({
       setKeysSubView(initialKeysView);
     } else if (prev !== undefined) {
       userSelectedKeysSubViewRef.current = false;
-      setKeysSubView(resolveDefaultKeysSubView(capabilities));
+      setKeysSubView(resolveDefaultKeysSubView(capabilities, userRole));
     } else if (!userSelectedKeysSubViewRef.current) {
-      setKeysSubView(resolveDefaultKeysSubView(capabilities));
+      setKeysSubView(resolveDefaultKeysSubView(capabilities, userRole));
     }
-  }, [initialKeysView, capabilities]);
+  }, [initialKeysView, capabilities, userRole]);
 
   function selectKeysSubView(next: KeysSubView) {
     userSelectedKeysSubViewRef.current = true;
@@ -338,13 +364,53 @@ export function AccessWorkspace({
                   Workload Identities
                 </button>
               ) : null}
+              {canManageAdminTokens ? (
+                <button
+                  type="button"
+                  id="keys-subview-admin-tokens"
+                  data-testid="keys-subview-admin-tokens"
+                  role="tab"
+                  aria-selected={keysSubView === 'admin_tokens'}
+                  onClick={() => selectKeysSubView('admin_tokens')}
+                  className={cn(
+                    'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
+                    keysSubView === 'admin_tokens'
+                      ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                      : 'text-mid hover:text-ink',
+                  )}
+                >
+                  Admin API Tokens
+                </button>
+              ) : null}
+              {canViewAccessReviews ? (
+                <button
+                  type="button"
+                  id="keys-subview-access-reviews"
+                  data-testid="keys-subview-access-reviews"
+                  role="tab"
+                  aria-selected={keysSubView === 'access_reviews'}
+                  onClick={() => selectKeysSubView('access_reviews')}
+                  className={cn(
+                    'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
+                    keysSubView === 'access_reviews'
+                      ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                      : 'text-mid hover:text-ink',
+                  )}
+                >
+                  Access Reviews
+                </button>
+              ) : null}
             </div>
             <p className="text-xs text-muted">
               {keysSubView === 'devices'
                 ? 'Hardware-bound RFC 9449 DPoP devices enrolled via agy-connect or ThaID handoff.'
-                : keysSubView === 'keys' || !canManageWorkloads
-                  ? 'Legacy Phase 1 static virtual keys and Phase 2 loopback ephemeral keys.'
-                  : 'Workload Identities (CI/CD) — keyless OIDC Workload Identity Federation service accounts with CIDR and monthly spend caps.'}
+                : keysSubView === 'workloads' && canManageWorkloads
+                  ? 'Workload Identities (CI/CD) — keyless OIDC Workload Identity Federation service accounts with CIDR and monthly spend caps.'
+                  : keysSubView === 'admin_tokens' && canManageAdminTokens
+                    ? 'Scoped programmatic Admin API tokens (pat_agy_*) for Terraform, CI pipelines, and FinOps automation.'
+                    : keysSubView === 'access_reviews' && canViewAccessReviews
+                      ? 'Quarterly access certification campaigns to certify, demote, or revoke active user access for SOC 2 & ISO 27001 audits.'
+                      : 'Legacy Phase 1 static virtual keys and Phase 2 loopback ephemeral keys.'}
             </p>
           </div>
 
@@ -352,6 +418,10 @@ export function AccessWorkspace({
             <EnrolledDevicesPanel mode="admin" userRole={userRole} />
           ) : keysSubView === 'workloads' && canManageWorkloads ? (
             <WorkloadIdentitiesPanel userRole={userRole} />
+          ) : keysSubView === 'admin_tokens' && canManageAdminTokens ? (
+            <AdminApiTokensPanel userRole={userRole} />
+          ) : keysSubView === 'access_reviews' && canViewAccessReviews ? (
+            <AccessReviewsPanel userRole={userRole} />
           ) : (
             <ActiveKeysPage />
           )}

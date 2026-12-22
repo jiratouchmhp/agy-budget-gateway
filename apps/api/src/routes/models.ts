@@ -79,6 +79,8 @@ function getOidcProviderLabel(provider: IdpProvider): string {
       return 'Microsoft Entra ID';
     case 'generic_oidc':
       return 'Corporate SSO';
+    case 'saml_sso':
+      return 'SAML 2.0 SSO';
     case 'standalone_local':
     case 'self_serve':
       return 'Standalone Local';

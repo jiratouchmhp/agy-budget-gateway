@@ -26,6 +26,7 @@ import {
 import { isExternalIdpProvider } from '../config.js';
 import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
 import { hashPassword } from '../services/sessionAuth.js';
+import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
   getAuthenticatedUser,
   getIapIdentity,
@@ -757,6 +758,13 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     }
 
     if (input.newAdminPassword) {
+      const passwordError = validateLocalPasswordStrength(input.newAdminPassword);
+      if (passwordError) {
+        return reply.code(400).send({
+          error: passwordError,
+          code: 'WEAK_PASSWORD',
+        });
+      }
       const targetUser =
         authUser ??
         (services.config.bootstrapAdminEmail
@@ -1010,103 +1018,211 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     return exported;
   });
 
-  app.post<{ Querystring: { dryRun?: string } }>('/api/v1/ops/import-config', async (req, reply) => {
-    if (!assertOrgAdmin(req, reply)) return;
+  app.post<{ Querystring: { dryRun?: string; prune?: string } }>(
+    '/api/v1/ops/import-config',
+    async (req, reply) => {
+      if (!assertOrgAdmin(req, reply)) return;
 
-    const rawBody =
-      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-        ? (req.body as Record<string, unknown>)
-        : {};
-    const normalizedBody =
-      'config' in rawBody && rawBody.config && typeof rawBody.config === 'object'
-        ? rawBody
-        : { config: rawBody };
+      const rawBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const normalizedBody =
+        'config' in rawBody && rawBody.config && typeof rawBody.config === 'object'
+          ? rawBody
+          : { config: rawBody };
 
-    const input = parseOrReply(TenantConfigImportInputSchema, normalizedBody, reply);
-    if (!input) return;
+      const input = parseOrReply(TenantConfigImportInputSchema, normalizedBody, reply);
+      if (!input) return;
 
-    const queryDryRun = String(req.query?.dryRun ?? '').trim().toLowerCase() === 'true';
-    const dryRun = queryDryRun || input.dryRun === true;
-    const cfg = input.config;
-    const actorEmail = resolveActorEmail(req, 'org-admin');
-    const warnings: string[] = [];
+      const queryDryRun = String(req.query?.dryRun ?? '').trim().toLowerCase() === 'true';
+      const dryRun = queryDryRun || input.dryRun === true;
+      const queryPrune = String(req.query?.prune ?? '').trim().toLowerCase() === 'true';
+      const prune = queryPrune || rawBody.prune === true;
+      const cfg = input.config;
+      const actorEmail = resolveActorEmail(req, 'org-admin');
+      const warnings: string[] = [];
 
-    const [
-      existingOrgs,
-      existingBus,
-      existingTeams,
-      existingPolicies,
-      existingModels,
-      existingMappings,
-      existingPartners,
-    ] = await Promise.all([
-      services.repo.listOrganizations(),
-      services.repo.listBusinessUnits(),
-      services.repo.listTeams(),
-      services.repo.listBudgetPolicies(),
-      services.repo.listModels(),
-      services.repo.listIdpGroupMappings(),
-      services.repo.listPartnerConfigs(),
-    ]);
+      const [
+        existingOrgs,
+        existingBus,
+        existingTeams,
+        existingPolicies,
+        existingModels,
+        existingMappings,
+        existingPartners,
+      ] = await Promise.all([
+        services.repo.listOrganizations(),
+        services.repo.listBusinessUnits(),
+        services.repo.listTeams(),
+        services.repo.listBudgetPolicies(),
+        services.repo.listModels(),
+        services.repo.listIdpGroupMappings(),
+        services.repo.listPartnerConfigs(),
+      ]);
 
-    const existingOrgMap = new Map(existingOrgs.map((o) => [o.orgId, o]));
-    const existingBuMap = new Map(existingBus.map((b) => [b.buId, b]));
-    const existingTeamMap = new Map(existingTeams.map((t) => [t.teamId, t]));
-    const existingPolicyMap = new Map(
-      existingPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]),
-    );
-    const existingModelMap = new Map(existingModels.map((m) => [m.modelId, m]));
-    const existingMappingMap = new Map(
-      existingMappings.map((m) => [`${m.idpProvider}:${m.idpGroupId.toLowerCase()}`, m]),
-    );
-    const existingPartnerById = new Map(existingPartners.map((p) => [p.partnerId, p]));
-    const existingPartnerByIssuer = new Map(existingPartners.map((p) => [p.issuer, p]));
+      const existingOrgMap = new Map(existingOrgs.map((o) => [o.orgId, o]));
+      const existingBuMap = new Map(existingBus.map((b) => [b.buId, b]));
+      const existingTeamMap = new Map(existingTeams.map((t) => [t.teamId, t]));
+      const existingPolicyMap = new Map(
+        existingPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]),
+      );
+      const existingModelMap = new Map(existingModels.map((m) => [m.modelId, m]));
+      const existingMappingMap = new Map(
+        existingMappings.map((m) => [`${m.idpProvider}:${m.idpGroupId.toLowerCase()}`, m]),
+      );
+      const existingPartnerById = new Map(existingPartners.map((p) => [p.partnerId, p]));
+      const existingPartnerByIssuer = new Map(existingPartners.map((p) => [p.issuer, p]));
 
-    const diff: {
-      creates: string[];
-      updates: string[];
-    } = { creates: [], updates: [] };
+      const diff: {
+        creates: string[];
+        updates: string[];
+        pruned: string[];
+      } = { creates: [], updates: [], pruned: [] };
 
-    for (const o of cfg.organizations) {
-      (existingOrgMap.has(o.orgId) ? diff.updates : diff.creates).push(`org:${o.orgId}`);
-    }
-    for (const b of cfg.businessUnits) {
-      (existingBuMap.has(b.buId) ? diff.updates : diff.creates).push(`bu:${b.buId}`);
-    }
-    for (const t of cfg.teams) {
-      (existingTeamMap.has(t.teamId) ? diff.updates : diff.creates).push(`team:${t.teamId}`);
-    }
-    for (const p of cfg.budgetPolicies) {
-      const key = `${p.scopeType}:${p.scopeId}`;
-      (existingPolicyMap.has(key) ? diff.updates : diff.creates).push(`policy:${key}`);
-    }
-    for (const m of cfg.models) {
-      (existingModelMap.has(m.modelId) ? diff.updates : diff.creates).push(`model:${m.modelId}`);
-    }
-    if (cfg.opsSettings) {
-      diff.updates.push('ops_settings:default');
-      if (cfg.opsSettings.slackWebhookUrl || cfg.opsSettings.teamsWebhookUrl) {
-        warnings.push(
-          'Imported opsSettings contains webhook URLs; webhooks are intentionally omitted from standard exports.',
-        );
+      for (const o of cfg.organizations) {
+        (existingOrgMap.has(o.orgId) ? diff.updates : diff.creates).push(`org:${o.orgId}`);
       }
-    }
-    if (cfg.idpConfig) {
-      diff.updates.push(`idp_config:${cfg.idpConfig.activeProvider ?? 'default'}`);
-    }
-    for (const m of cfg.idpGroupMappings ?? []) {
-      const key = `${m.idpProvider}:${m.idpGroupId.toLowerCase()}`;
-      (existingMappingMap.has(key) && !input.replaceIdpGroupMappings
-        ? diff.updates
-        : diff.creates
-      ).push(`idp_mapping:${key}`);
-    }
-    for (const p of cfg.partnerConfigs ?? []) {
-      const exists =
-        (p.partnerId && existingPartnerById.has(p.partnerId)) ||
-        existingPartnerByIssuer.has(p.issuer);
-      (exists ? diff.updates : diff.creates).push(`partner:${p.partnerId ?? p.issuer}`);
-    }
+      for (const b of cfg.businessUnits) {
+        (existingBuMap.has(b.buId) ? diff.updates : diff.creates).push(`bu:${b.buId}`);
+      }
+      for (const t of cfg.teams) {
+        (existingTeamMap.has(t.teamId) ? diff.updates : diff.creates).push(`team:${t.teamId}`);
+      }
+      for (const p of cfg.budgetPolicies) {
+        const key = `${p.scopeType}:${p.scopeId}`;
+        (existingPolicyMap.has(key) ? diff.updates : diff.creates).push(`policy:${key}`);
+      }
+      for (const m of cfg.models) {
+        (existingModelMap.has(m.modelId) ? diff.updates : diff.creates).push(`model:${m.modelId}`);
+      }
+      if (cfg.opsSettings) {
+        diff.updates.push('ops_settings:default');
+        if (cfg.opsSettings.slackWebhookUrl || cfg.opsSettings.teamsWebhookUrl) {
+          warnings.push(
+            'Imported opsSettings contains webhook URLs; webhooks are intentionally omitted from standard exports.',
+          );
+        }
+      }
+      if (cfg.idpConfig) {
+        diff.updates.push(`idp_config:${cfg.idpConfig.activeProvider ?? 'default'}`);
+      }
+      for (const m of cfg.idpGroupMappings ?? []) {
+        const key = `${m.idpProvider}:${m.idpGroupId.toLowerCase()}`;
+        (existingMappingMap.has(key) && !input.replaceIdpGroupMappings
+          ? diff.updates
+          : diff.creates
+        ).push(`idp_mapping:${key}`);
+      }
+      for (const p of cfg.partnerConfigs ?? []) {
+        const exists =
+          (p.partnerId && existingPartnerById.has(p.partnerId)) ||
+          existingPartnerByIssuer.has(p.issuer);
+        (exists ? diff.updates : diff.creates).push(`partner:${p.partnerId ?? p.issuer}`);
+      }
+
+      // Wave 3: GitOps Pruning Mode (`?prune=true` or `body.prune === true`)
+      // Safely deactivates non-last active BUs/Teams and non-downgrade-target Models omitted from manifest.
+      const busToPrune: string[] = [];
+      const teamsToPrune: string[] = [];
+      const modelsToPrune: string[] = [];
+
+      if (prune) {
+        if (cfg.businessUnits.length > 0) {
+          const manifestBuIds = new Set(cfg.businessUnits.map((b) => b.buId));
+          let projectedActiveBus = cfg.businessUnits.filter((b) => b.active !== false).length;
+          const omittedActiveBus = existingBus.filter(
+            (b) => b.active && !manifestBuIds.has(b.buId),
+          );
+          projectedActiveBus += omittedActiveBus.length;
+          for (const b of omittedActiveBus) {
+            if (projectedActiveBus <= 1) {
+              warnings.push(
+                `Skipping prune for business unit '${b.buId}' because at least one active business unit must remain.`,
+              );
+              continue;
+            }
+            busToPrune.push(b.buId);
+            diff.pruned.push(`bu:${b.buId}`);
+            projectedActiveBus -= 1;
+          }
+        }
+
+        if (cfg.teams.length > 0) {
+          const manifestTeamIds = new Set(cfg.teams.map((t) => t.teamId));
+          let projectedActiveTeams = cfg.teams.filter((t) => t.active !== false).length;
+          const omittedActiveTeams = existingTeams.filter(
+            (t) => t.active && !manifestTeamIds.has(t.teamId),
+          );
+          projectedActiveTeams += omittedActiveTeams.length;
+          for (const t of omittedActiveTeams) {
+            if (projectedActiveTeams <= 1) {
+              warnings.push(
+                `Skipping prune for team '${t.teamId}' because at least one active team must remain.`,
+              );
+              continue;
+            }
+            teamsToPrune.push(t.teamId);
+            diff.pruned.push(`team:${t.teamId}`);
+            projectedActiveTeams -= 1;
+          }
+        }
+
+        if (cfg.models.length > 0) {
+          const manifestModelIds = new Set(cfg.models.map((m) => m.modelId));
+          const protectedDowngradeTargets = new Set<string>(Object.values(DEFAULT_DOWNGRADE_MAP));
+          for (const m of cfg.models) {
+            if (m.downgradeTargetModelId) {
+              protectedDowngradeTargets.add(m.downgradeTargetModelId);
+            }
+          }
+          for (const m of existingModels) {
+            if (manifestModelIds.has(m.modelId) && m.downgradeTargetModelId) {
+              protectedDowngradeTargets.add(m.downgradeTargetModelId);
+            }
+          }
+          for (const p of existingPolicies) {
+            for (const targetId of Object.values(p.downgradeMap ?? {})) {
+              if (targetId) protectedDowngradeTargets.add(targetId);
+            }
+          }
+          for (const p of cfg.budgetPolicies) {
+            for (const targetId of Object.values(p.downgradeMap ?? {})) {
+              if (targetId) protectedDowngradeTargets.add(targetId);
+            }
+          }
+
+          let projectedEnabledModels = cfg.models.filter((m) => m.enabled !== false).length;
+          const omittedEnabledModels = existingModels.filter(
+            (m) => m.enabled && !manifestModelIds.has(m.modelId),
+          );
+          projectedEnabledModels += omittedEnabledModels.length;
+
+          for (const m of omittedEnabledModels) {
+            if (protectedDowngradeTargets.has(m.modelId)) {
+              warnings.push(
+                `Skipping prune for model '${m.modelId}' because it is referenced as a budget downgrade target.`,
+              );
+              continue;
+            }
+            if (projectedEnabledModels <= 1) {
+              warnings.push(
+                `Skipping prune for model '${m.modelId}' because at least one enabled model must remain.`,
+              );
+              continue;
+            }
+            modelsToPrune.push(m.modelId);
+            diff.pruned.push(`model:${m.modelId}`);
+            projectedEnabledModels -= 1;
+          }
+        }
+      }
+
+      const prunedCounts = {
+        businessUnits: busToPrune.length,
+        teams: teamsToPrune.length,
+        models: modelsToPrune.length,
+      };
 
     const summary: TenantConfigImportResult['summary'] = {
       organizationsUpserted: cfg.organizations.length,
@@ -1321,13 +1437,25 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
             await services.repo.createPartnerConfig(p);
           }
         }
+
+        if (prune) {
+          for (const teamId of teamsToPrune) {
+            await services.repo.updateTeam(teamId, { active: false });
+          }
+          for (const buId of busToPrune) {
+            await services.repo.updateBusinessUnit(buId, { active: false });
+          }
+          for (const modelId of modelsToPrune) {
+            await services.repo.updateModel(modelId, { enabled: false });
+          }
+        }
         return savedOpsSettings;
       });
 
       for (const pol of policiesToSync) {
         await services.budgetEngine.syncPolicyToRedis(pol);
       }
-      if (cfg.models.length > 0) {
+      if (cfg.models.length > 0 || modelsToPrune.length > 0) {
         await services.budgetEngine.syncAllModelsToRedis();
       }
       if (updatedOpsSettings) {
@@ -1338,20 +1466,27 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         action: 'ops.config_import',
         targetType: 'tenant_config',
         targetId: cfg.schemaVersion,
-        summary: `Imported tenant config v${cfg.schemaVersion}: orgs=${summary.organizationsUpserted}, bus=${summary.businessUnitsUpserted}, teams=${summary.teamsUpserted}, policies=${summary.policiesUpserted}, models=${summary.modelsUpserted}`,
-        after: { summary, warnings },
+        summary: `Imported tenant config v${cfg.schemaVersion}: orgs=${summary.organizationsUpserted}, bus=${summary.businessUnitsUpserted}, teams=${summary.teamsUpserted}, policies=${summary.policiesUpserted}, models=${summary.modelsUpserted}${prune ? `, pruned=${diff.pruned.length}` : ''}`,
+        after: { summary, warnings, prune, pruned: diff.pruned, prunedCounts },
       });
     }
 
     const result: TenantConfigImportResult & {
-      diff: { creates: string[]; updates: string[] };
+      prune: boolean;
+      pruned: string[];
+      prunedCounts: { businessUnits: number; teams: number; models: number };
+      diff: { creates: string[]; updates: string[]; pruned: string[] };
     } = {
       dryRun,
+      prune,
       appliedAt,
       summary,
       warnings,
+      pruned: diff.pruned,
+      prunedCounts,
       diff,
     };
     return result;
-  });
+    },
+  );
 }

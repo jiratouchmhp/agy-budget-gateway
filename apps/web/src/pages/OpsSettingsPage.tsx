@@ -158,6 +158,7 @@ export function OpsSettingsPage({
   const [defaultUserMonthlyUsd, setDefaultUserMonthlyUsd] = useState('200');
   const [defaultUserDailyUsd, setDefaultUserDailyUsd] = useState('25');
   const [defaultResetTimezone, setDefaultResetTimezone] = useState('UTC');
+  const [billingCycleStartDay, setBillingCycleStartDay] = useState('1');
   const [gatewayPublicHost, setGatewayPublicHost] = useState('');
   const [controlPlaneHost, setControlPlaneHost] = useState('');
   const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>('USD');
@@ -262,6 +263,7 @@ export function OpsSettingsPage({
     setGatewayPublicHost(s.gatewayPublicHost);
     setControlPlaneHost(s.controlPlaneHost);
     setDefaultResetTimezone(s.defaultResetTimezone);
+    setBillingCycleStartDay(String(s.billingCycleStartDay ?? 1));
     setDisplayCurrency(s.displayCurrency ?? 'USD');
     setExchangeRateToUsd(String(s.exchangeRateToUsd ?? 1));
     setBqBillingExportTable(s.bqBillingExportTable ?? '');
@@ -486,6 +488,11 @@ export function OpsSettingsPage({
           return;
         }
 
+        const parsedCycleDay = Math.max(
+          1,
+          Math.min(28, Math.round(Number(billingCycleStartDay) || 1)),
+        );
+
         updated = await updateOpsSettings({
           modelArmorMode,
           modelArmorTemplateId: modelArmorTemplateId.trim(),
@@ -505,6 +512,7 @@ export function OpsSettingsPage({
           gatewayPublicHost: gatewayPublicHost.trim(),
           controlPlaneHost: controlPlaneHost.trim(),
           defaultResetTimezone: defaultResetTimezone.trim() || 'UTC',
+          billingCycleStartDay: parsedCycleDay,
           displayCurrency,
           exchangeRateToUsd: parsedExchangeRate,
           expectedUpdatedAt,
@@ -855,6 +863,7 @@ export function OpsSettingsPage({
             gatewayPublicHost.trim() !== settings.gatewayPublicHost ||
             controlPlaneHost.trim() !== settings.controlPlaneHost ||
             defaultResetTimezone !== settings.defaultResetTimezone ||
+            billingCycleStartDay !== String(settings.billingCycleStartDay ?? 1) ||
             displayCurrency !== (settings.displayCurrency ?? 'USD') ||
             exchangeRateToUsd !== String(settings.exchangeRateToUsd ?? 1)),
   );
@@ -1477,7 +1486,7 @@ export function OpsSettingsPage({
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-3">
+              <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
                 <div>
                   <label htmlFor="ops-default-user-monthly" className="ledger-label">
                     Default New-User Monthly Cap (USD)
@@ -1530,6 +1539,29 @@ export function OpsSettingsPage({
                   />
                   <p className="ledger-hint">
                     IANA timezone (e.g. Asia/Bangkok, UTC) synced live to Redis &amp; BigQuery.
+                  </p>
+                </div>
+                <div>
+                  <label htmlFor="ops-billing-cycle-start-day" className="ledger-label">
+                    Fiscal Billing Cycle Start Day (1–28)
+                  </label>
+                  <select
+                    id="ops-billing-cycle-start-day"
+                    data-testid="ops-billing-cycle-start-day"
+                    disabled={readOnly}
+                    value={billingCycleStartDay}
+                    onChange={(e) => setBillingCycleStartDay(e.target.value)}
+                    className="ledger-input font-mono-tabular text-xs"
+                  >
+                    {Array.from({ length: 28 }, (_, idx) => idx + 1).map((day) => (
+                      <option key={day} value={String(day)}>
+                        {day === 1 ? 'Day 1 (Calendar month)' : `Day ${day} of each month`}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="ledger-hint">
+                    Custom fiscal billing cycle start day for monthly quota resets and FinOps BvA
+                    rollups.
                   </p>
                 </div>
               </div>

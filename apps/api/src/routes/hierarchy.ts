@@ -47,6 +47,7 @@ import {
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
 import { hashPassword } from '../services/sessionAuth.js';
+import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
   buildHierarchyTree,
   buildMetrics,
@@ -531,6 +532,72 @@ function hasConfiguredExternalIdp(idpConfig: IdpConfig): boolean {
   return false;
 }
 
+/**
+ * Strips leading spreadsheet formula trigger prefixes (`=`, `+`, `-`, `@`, tab, CR)
+ * and optional single-quote formula escape prefixes to neutralize CSV formula injection.
+ */
+function stripCsvFormulaPrefix(raw: string): string {
+  let val = raw.trim();
+  if (val.startsWith("'") && val.length > 1 && /^[=+\-@\t\r]/.test(val.slice(1))) {
+    val = val.slice(1);
+  }
+  while (val.length > 0 && /^[=+\-@\t\r]/.test(val)) {
+    val = val.slice(1).trimStart();
+  }
+  return val.trim();
+}
+
+/**
+ * RFC 4180 CSV parser supporting quoted fields, escaped quotes (`""`), embedded commas,
+ * CRLF/LF newlines, and UTF-8 BOM stripping.
+ */
+function parseCsvMatrix(csvText: string): string[][] {
+  const text = csvText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i += 1;
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
 export function registerHierarchyRoutes(app: FastifyInstance, services: AppServices): void {
   // Live Org -> BU -> Team (-> optional User) hierarchy.
   // Pass ?includeUsers=false for O(1)-size structure loads on 1,000+ user deployments.
@@ -653,6 +720,466 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     reply.header('Content-Disposition', `attachment; filename="agy-people-budgets-${today}.csv"`);
     return reply.send(lines.join('\n') + '\n');
   });
+
+  // Wave 3: Bulk CSV User & Budget Importer (org_admin / BU-scoped bu_admin)
+  if (!app.hasContentTypeParser('text/csv')) {
+    app.addContentTypeParser('text/csv', { parseAs: 'string' }, (_req, body, done) => {
+      done(null, typeof body === 'string' ? body : body.toString('utf8'));
+    });
+  }
+
+  app.post<{ Querystring: { dryRun?: string } }>(
+    '/api/v1/users/import.csv',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can bulk import users via CSV',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      let csvText = '';
+      let bodyDryRun = false;
+      if (typeof req.body === 'string') {
+        csvText = req.body;
+      } else if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+        const obj = req.body as Record<string, unknown>;
+        if (typeof obj.csv === 'string') {
+          csvText = obj.csv;
+        }
+        if (obj.dryRun === true) {
+          bodyDryRun = true;
+        }
+      }
+
+      const queryDryRun = String(req.query?.dryRun ?? '').trim().toLowerCase() === 'true';
+      const dryRun = queryDryRun || bodyDryRun;
+
+      if (!csvText.trim()) {
+        return reply.code(400).send({
+          error: 'CSV payload is required (provide text/csv body or JSON { csv })',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const parsedRows = parseCsvMatrix(csvText);
+      if (parsedRows.length === 0) {
+        return reply.code(400).send({
+          error: 'CSV payload is empty',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const rawHeaders = parsedRows[0].map((h) => h.trim().toLowerCase().replace(/[^a-z0-9]/g, ''));
+      const headerIdx = (aliases: string[]): number => {
+        for (const a of aliases) {
+          const i = rawHeaders.indexOf(a);
+          if (i >= 0) return i;
+        }
+        return -1;
+      };
+
+      const emailIdx = headerIdx(['email', 'useremail']);
+      const displayNameIdx = headerIdx(['displayname', 'name', 'fullname']);
+      const teamIdIdx = headerIdx(['teamid', 'team']);
+      const roleIdx = headerIdx(['role', 'userrole']);
+      const monthlyIdx = headerIdx(['monthlyusdlimit', 'monthlylimit', 'monthlycap']);
+      const dailyIdx = headerIdx(['dailyusdlimit', 'dailylimit', 'dailycap']);
+
+      if (emailIdx < 0) {
+        return reply.code(400).send({
+          error: 'CSV header must include an "email" column',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const dataRows = parsedRows
+        .slice(1)
+        .filter((cols) => cols.some((c) => c.trim().length > 0));
+      const MAX_CSV_IMPORT_ROWS = 5_000;
+      if (dataRows.length > MAX_CSV_IMPORT_ROWS) {
+        return reply.code(400).send({
+          error: `CSV import exceeds maximum of ${MAX_CSV_IMPORT_ROWS} rows per request`,
+          code: 'TOO_MANY_ROWS',
+        });
+      }
+
+      const VALID_ROLES = new Set<UserRole>([
+        'developer',
+        'team_manager',
+        'bu_admin',
+        'org_admin',
+        'finops_viewer',
+        'security_auditor',
+      ]);
+      const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+      const [allTeams, opsSettings, idpConfig] = await Promise.all([
+        services.repo.listTeams(),
+        services.repo.getOpsSettings(),
+        services.repo.getIdpConfig(),
+      ]);
+      const teamById = new Map<string, Team>(allTeams.map((t) => [t.teamId, t]));
+      const resolvedIdpProvider: IdpProvider =
+        isStandaloneIdpProvider(idpConfig.activeProvider) ||
+        (services.config.authMode === 'local_pilot' && !hasConfiguredExternalIdp(idpConfig))
+          ? 'standalone_local'
+          : idpConfig.activeProvider;
+      const actorEmail = resolveActorEmail(req, 'ops-admin');
+
+      interface ValidatedCsvAction {
+        kind: 'create' | 'update';
+        rowNumber: number;
+        email: string;
+        displayName?: string;
+        team?: Team;
+        role?: UserRole;
+        monthlyUsdLimit?: number;
+        dailyUsdLimit?: number | null;
+        existingUser?: User;
+      }
+
+      const errors: Array<{ row: number; email?: string; code: string; message: string }> = [];
+      const actions: ValidatedCsvAction[] = [];
+      const seenEmails = new Set<string>();
+      let createdCount = 0;
+      let updatedCount = 0;
+      let skippedCount = 0;
+
+      for (let i = 0; i < dataRows.length; i += 1) {
+        const cols = dataRows[i];
+        const rowNumber = i + 2; // 1-indexed line number including header
+        const cell = (idx: number): string => (idx >= 0 && idx < cols.length ? cols[idx].trim() : '');
+
+        const email = stripCsvFormulaPrefix(cell(emailIdx)).toLowerCase();
+        const rawDisplayName = stripCsvFormulaPrefix(cell(displayNameIdx));
+        const rawTeamId = stripCsvFormulaPrefix(cell(teamIdIdx));
+        const rawRole = stripCsvFormulaPrefix(cell(roleIdx)).toLowerCase();
+        const rawMonthly = cell(monthlyIdx);
+        const rawDaily = cell(dailyIdx);
+
+        if (!email || !EMAIL_RE.test(email)) {
+          errors.push({
+            row: rowNumber,
+            email: email || undefined,
+            code: 'INVALID_EMAIL',
+            message: `Invalid email address '${email}'`,
+          });
+          skippedCount += 1;
+          continue;
+        }
+        if (seenEmails.has(email)) {
+          errors.push({
+            row: rowNumber,
+            email,
+            code: 'DUPLICATE_EMAIL',
+            message: `Duplicate email '${email}' in CSV batch`,
+          });
+          skippedCount += 1;
+          continue;
+        }
+        seenEmails.add(email);
+
+        let parsedRole: UserRole | undefined;
+        if (rawRole) {
+          if (!VALID_ROLES.has(rawRole as UserRole)) {
+            errors.push({
+              row: rowNumber,
+              email,
+              code: 'INVALID_ROLE',
+              message: `Unknown role '${rawRole}'`,
+            });
+            skippedCount += 1;
+            continue;
+          }
+          parsedRole = rawRole as UserRole;
+        }
+
+        let parsedMonthly: number | undefined;
+        if (rawMonthly !== '') {
+          const val = Number(rawMonthly);
+          if (!Number.isFinite(val) || val < 0 || val > 10_000_000) {
+            errors.push({
+              row: rowNumber,
+              email,
+              code: 'INVALID_MONTHLY_LIMIT',
+              message: `monthlyUsdLimit must be a non-negative number (got '${rawMonthly}')`,
+            });
+            skippedCount += 1;
+            continue;
+          }
+          parsedMonthly = val;
+        }
+
+        let parsedDaily: number | null | undefined;
+        if (rawDaily !== '') {
+          if (rawDaily.toLowerCase() === 'null' || rawDaily.toLowerCase() === 'none') {
+            parsedDaily = null;
+          } else {
+            const val = Number(rawDaily);
+            if (!Number.isFinite(val) || val < 0 || val > 1_000_000) {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'INVALID_DAILY_LIMIT',
+                message: `dailyUsdLimit must be a non-negative number (got '${rawDaily}')`,
+              });
+              skippedCount += 1;
+              continue;
+            }
+            parsedDaily = val;
+          }
+        }
+
+        const existingUser = await services.repo.getUserByEmail(email);
+
+        if (existingUser) {
+          if (authUser?.role === 'bu_admin') {
+            if (existingUser.buId !== authUser.buId) {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'FORBIDDEN_BU_SCOPE',
+                message: `BU admin cannot modify user '${email}' belonging to BU '${existingUser.buId}'`,
+              });
+              skippedCount += 1;
+              continue;
+            }
+            if (existingUser.role === 'org_admin' || parsedRole === 'org_admin') {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'FORBIDDEN_ROLE_ESCALATION',
+                message: 'BU admin cannot modify or assign the org_admin role',
+              });
+              skippedCount += 1;
+              continue;
+            }
+          }
+
+          let targetTeam: Team | undefined;
+          if (rawTeamId) {
+            targetTeam = teamById.get(rawTeamId);
+            if (!targetTeam || !targetTeam.active) {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'TEAM_NOT_FOUND',
+                message: `Active team '${rawTeamId}' not found`,
+              });
+              skippedCount += 1;
+              continue;
+            }
+            if (authUser?.role === 'bu_admin' && targetTeam.buId !== authUser.buId) {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'FORBIDDEN_BU_SCOPE',
+                message: `BU admin cannot reassign user '${email}' to team '${rawTeamId}' in BU '${targetTeam.buId}'`,
+              });
+              skippedCount += 1;
+              continue;
+            }
+          }
+
+          if (
+            parsedRole &&
+            parsedRole !== existingUser.role &&
+            (await wouldLeaveZeroActiveOrgAdmins(
+              services,
+              existingUser.userId,
+              parsedRole,
+              existingUser.status,
+            ))
+          ) {
+            errors.push({
+              row: rowNumber,
+              email,
+              code: 'LAST_ORG_ADMIN_PROTECTED',
+              message: 'Cannot demote the last active organization administrator',
+            });
+            skippedCount += 1;
+            continue;
+          }
+
+          actions.push({
+            kind: 'update',
+            rowNumber,
+            email,
+            displayName: rawDisplayName.length >= 2 ? rawDisplayName.slice(0, 120) : undefined,
+            team: targetTeam,
+            role: parsedRole,
+            monthlyUsdLimit: parsedMonthly,
+            dailyUsdLimit: parsedDaily,
+            existingUser,
+          });
+          updatedCount += 1;
+        } else {
+          if (!rawTeamId) {
+            errors.push({
+              row: rowNumber,
+              email,
+              code: 'MISSING_TEAM_ID',
+              message: `teamId is required when creating new user '${email}'`,
+            });
+            skippedCount += 1;
+            continue;
+          }
+          const targetTeam = teamById.get(rawTeamId);
+          if (!targetTeam || !targetTeam.active) {
+            errors.push({
+              row: rowNumber,
+              email,
+              code: 'TEAM_NOT_FOUND',
+              message: `Active team '${rawTeamId}' not found`,
+            });
+            skippedCount += 1;
+            continue;
+          }
+
+          const effectiveRole: UserRole = parsedRole ?? 'developer';
+          if (authUser?.role === 'bu_admin') {
+            if (targetTeam.buId !== authUser.buId) {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'FORBIDDEN_BU_SCOPE',
+                message: `BU admin cannot create user '${email}' in team '${rawTeamId}' (BU '${targetTeam.buId}')`,
+              });
+              skippedCount += 1;
+              continue;
+            }
+            if (effectiveRole === 'org_admin') {
+              errors.push({
+                row: rowNumber,
+                email,
+                code: 'FORBIDDEN_ROLE_ESCALATION',
+                message: 'BU admin cannot assign the org_admin role',
+              });
+              skippedCount += 1;
+              continue;
+            }
+          }
+
+          const fallbackName = email.split('@')[0]?.replace(/[._+-]+/g, ' ').trim() || email;
+          const safeDisplayName = (
+            rawDisplayName.length >= 2 ? rawDisplayName : fallbackName
+          ).slice(0, 120);
+
+          actions.push({
+            kind: 'create',
+            rowNumber,
+            email,
+            displayName: safeDisplayName,
+            team: targetTeam,
+            role: effectiveRole,
+            monthlyUsdLimit: parsedMonthly,
+            dailyUsdLimit: parsedDaily,
+          });
+          createdCount += 1;
+        }
+      }
+
+      if (!dryRun && actions.length > 0) {
+        const policiesToSync: BudgetPolicy[] = [];
+        const usersToSync: User[] = [];
+
+        for (const act of actions) {
+          if (act.kind === 'create' && act.team) {
+            const createdUser = await services.repo.createUser({
+              email: act.email,
+              displayName: act.displayName ?? act.email,
+              orgId: act.team.orgId,
+              buId: act.team.buId,
+              teamId: act.team.teamId,
+              role: act.role ?? 'developer',
+              status: 'active',
+              idpProvider: resolvedIdpProvider,
+              idpSubject: `${resolvedIdpProvider}:${act.email}`,
+            });
+            const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
+              monthlyUsdLimit:
+                act.monthlyUsdLimit ?? opsSettings.defaultUserMonthlyUsdLimit ?? 100,
+              dailyUsdLimit:
+                act.dailyUsdLimit !== undefined
+                  ? act.dailyUsdLimit
+                  : opsSettings.defaultUserDailyUsdLimit !== undefined
+                    ? opsSettings.defaultUserDailyUsdLimit
+                    : 25,
+              downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+              updatedBy: actorEmail,
+            });
+            policiesToSync.push(policy);
+            usersToSync.push(createdUser);
+          } else if (act.kind === 'update' && act.existingUser) {
+            const patch: UpdateUserInput = {};
+            if (act.displayName !== undefined) patch.displayName = act.displayName;
+            if (act.role !== undefined) patch.role = act.role;
+            if (act.team !== undefined) {
+              patch.teamId = act.team.teamId;
+              patch.buId = act.team.buId;
+            }
+            const updatedUser =
+              Object.keys(patch).length > 0
+                ? ((await services.repo.updateUser(act.existingUser.userId, patch)) ??
+                  act.existingUser)
+                : act.existingUser;
+            usersToSync.push(updatedUser);
+
+            if (act.monthlyUsdLimit !== undefined || act.dailyUsdLimit !== undefined) {
+              const existingPol = await services.repo.getBudgetPolicy('user', updatedUser.userId);
+              const policy = await services.repo.upsertBudgetPolicy('user', updatedUser.userId, {
+                monthlyUsdLimit:
+                  act.monthlyUsdLimit ??
+                  existingPol?.monthlyUsdLimit ??
+                  opsSettings.defaultUserMonthlyUsdLimit ??
+                  100,
+                dailyUsdLimit:
+                  act.dailyUsdLimit !== undefined
+                    ? act.dailyUsdLimit
+                    : (existingPol?.dailyUsdLimit ?? opsSettings.defaultUserDailyUsdLimit ?? 25),
+                downgradeMap: existingPol?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+                updatedBy: actorEmail,
+              });
+              policiesToSync.push(policy);
+            }
+          }
+        }
+
+        for (const pol of policiesToSync) {
+          await services.budgetEngine.syncPolicyToRedis(pol);
+        }
+        for (const u of usersToSync) {
+          await services.budgetEngine.syncUserIdentityToRedis(u);
+        }
+
+        await recordAdminAudit(services, req, {
+          action: 'users.bulk_csv_import',
+          targetType: 'users_csv',
+          targetId: authUser?.role === 'bu_admin' ? authUser.buId : 'org',
+          buId: authUser?.role === 'bu_admin' ? authUser.buId : null,
+          summary: `Bulk CSV user import applied: created=${createdCount}, updated=${updatedCount}, skipped=${skippedCount} (totalRows=${dataRows.length})`,
+          after: {
+            totalRows: dataRows.length,
+            created: createdCount,
+            updated: updatedCount,
+            skipped: skippedCount,
+            errorCount: errors.length,
+          },
+        });
+      }
+
+      return reply.code(200).send({
+        dryRun,
+        totalRows: dataRows.length,
+        created: createdCount,
+        updated: updatedCount,
+        skipped: skippedCount,
+        errors,
+      });
+    },
+  );
 
   // Organization CRUD
   app.post('/api/v1/hierarchy/orgs', async (req, reply) => {
@@ -1275,6 +1802,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         code: 'PASSWORD_NOT_ALLOWED_FOR_IDP_USER',
       });
     }
+    if (password !== undefined) {
+      const passwordError = validateLocalPasswordStrength(password);
+      if (passwordError) {
+        return reply.code(400).send({
+          error: passwordError,
+          code: 'WEAK_PASSWORD',
+        });
+      }
+    }
 
     const actorEmail = resolveActorEmail(req, 'ops-admin');
     const created = await services.repo.createUser({
@@ -1328,6 +1864,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       const input = parseOrReply(AdminSetUserPasswordInputSchema, req.body, reply);
       if (!input) return;
 
+      const passwordError = validateLocalPasswordStrength(input.password);
+      if (passwordError) {
+        return reply.code(400).send({
+          error: passwordError,
+          code: 'WEAK_PASSWORD',
+        });
+      }
+
       const target = await services.repo.getUser(req.params.userId);
       if (!target) {
         return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
@@ -1373,6 +1917,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       await services.repo.setUserPasswordHash(target.userId, hashPassword(input.password));
+      if (input.mustChangePassword !== undefined) {
+        await services.repo.setUserMustChangePassword(target.userId, input.mustChangePassword);
+      }
       await services.repo.bumpUserSessionVersion(target.userId);
 
       await recordAdminAudit(services, req, {

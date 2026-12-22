@@ -68,3 +68,72 @@ variable "redis_memory_size_gb" {
   type        = number
   default     = 4
 }
+
+variable "sql_backup_retained_count" {
+  description = "Number of automated Cloud SQL PostgreSQL backups to retain."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = var.sql_backup_retained_count >= 1 && var.sql_backup_retained_count <= 365
+    error_message = "sql_backup_retained_count must be between 1 and 365."
+  }
+}
+
+variable "sql_transaction_log_retention_days" {
+  description = "Number of days of Cloud SQL PostgreSQL transaction logs retained for Point-in-Time Recovery (1-7 days on Enterprise edition)."
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.sql_transaction_log_retention_days >= 1 && var.sql_transaction_log_retention_days <= 7
+    error_message = "sql_transaction_log_retention_days must be between 1 and 7 for Cloud SQL Enterprise edition."
+  }
+}
+
+variable "sql_enable_query_insights" {
+  description = "Enable Cloud SQL Query Insights for SQL latency diagnostics and observability."
+  type        = bool
+  default     = true
+}
+
+variable "sql_disk_autoresize_limit_gb" {
+  description = "Maximum Cloud SQL storage auto-resize cap in GiB (0 disables the cap; default 250 GiB prevents runaway disk costs)."
+  type        = number
+  default     = 250
+
+  validation {
+    condition     = var.sql_disk_autoresize_limit_gb >= 0
+    error_message = "sql_disk_autoresize_limit_gb must be greater than or equal to 0."
+  }
+}
+
+variable "sql_encryption_key_name" {
+  description = "Optional Cloud KMS CryptoKey resource ID for Cloud SQL CMEK encryption at rest (leave empty for Google-managed encryption)."
+  type        = string
+  default     = ""
+}
+
+variable "enable_sql_dr_replica" {
+  description = "When true and sql_dr_replica_region is non-empty, provisions a cross-region Cloud SQL PostgreSQL DR read/failover replica."
+  type        = bool
+  default     = false
+}
+
+variable "sql_dr_replica_region" {
+  description = "Optional secondary GCP region for the cross-region Cloud SQL PostgreSQL DR replica (e.g., us-east1)."
+  type        = string
+  default     = ""
+}
+
+variable "redis_enable_rdb_persistence" {
+  description = "When true, enables Memorystore for Redis RDB snapshots every 12 hours (defaults to false for zero disruption on existing BASIC instances; recommended true for STANDARD_HA production)."
+  type        = bool
+  default     = false
+}
+
+variable "redis_customer_managed_key" {
+  description = "Optional Cloud KMS CryptoKey resource ID for Memorystore for Redis CMEK encryption at rest (leave empty for Google-managed encryption)."
+  type        = string
+  default     = ""
+}

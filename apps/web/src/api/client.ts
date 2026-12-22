@@ -5,13 +5,22 @@
  */
 
 import type {
+  AccessReviewCampaign,
+  AccessReviewCampaignStatus,
+  AccessReviewItem,
+  AccessReviewScopeType,
+  AccessReviewWithItems,
   AccountLinkingPolicy,
+  AdminApiToken,
+  AdminApiTokenStatus,
   AdminAuditEvent,
   AuthLoginInput,
   AuthMode,
   AuthPosture,
   AuthRegisterInput,
   AuthSessionResponse,
+  BillingPeriodClosure,
+  BillingPeriodClosureStatus,
   BudgetAlertEvent,
   BudgetDecision,
   BudgetPolicy,
@@ -23,10 +32,16 @@ import type {
   BulkAssignUsersResponse,
   BusinessUnit,
   ChargebackReportResponse,
+  CommitmentPool,
+  CommitmentPoolStatus,
+  CreateAccessReviewCampaignInput,
+  CreateAdminApiTokenInput,
   CreateBUInput,
+  CreateCommitmentPoolInput,
   CreateIdpGroupMappingInput,
   CreateIdpSourceInput,
   CreateModelCatalogInput,
+  CreateModelPricingHistoryInput,
   CreateOrgInput,
   CreatePartnerFederationInput,
   CreateProviderCredentialInput,
@@ -35,6 +50,7 @@ import type {
   CreateTopUpInput,
   CreateUserInput,
   CrossSourceOffboardPolicy,
+  DecideAccessReviewItemInput,
   DecideTopUpInput,
   DeleteScopeResponse,
   DiscoveredIdpGroup,
@@ -78,6 +94,7 @@ import type {
   ModelLiveTestInput,
   ModelLiveTestResponse,
   ModelOnboardingReadinessResponse,
+  ModelPricingHistoryEntry,
   MultiIdpConflictPolicy,
   OnboardingCompleteInput,
   OnboardingHierarchySummary,
@@ -127,6 +144,7 @@ import type {
   SocCaseTriage,
   SocTriageStatus,
   StagedIdpGroupMappingInput,
+  StatisticalForecast,
   Team,
   TelemetrySourceId,
   TenantConfigExport,
@@ -164,6 +182,7 @@ import type {
   UpdatePartnerFederationInput,
   UpdateTeamInput,
   UpdateUserInput,
+  UpsertBillingPeriodClosureInput,
   UpsertBudgetPolicyInput,
   UpsertSocCaseTriageInput,
   UsageTimeRange,
@@ -354,10 +373,43 @@ export interface UsageAnalyticsParams {
   childPageSize?: number;
 }
 
+export interface AttributionDimensionRow {
+  key: string;
+  label: string;
+  requestCount: number;
+  totalTokens: number;
+  totalUsd: number;
+  sharePct: number;
+  activeUsersCount: number;
+  conversationCount: number;
+}
+
+export interface UsageAttributionSummary {
+  byRepo: AttributionDimensionRow[];
+  byProject: AttributionDimensionRow[];
+  byWorkflow: AttributionDimensionRow[];
+}
+
+export interface AiCoeOutcomesSummary {
+  completedRequests: number;
+  erroredRequests: number;
+  errorLoopWasteUsd: number;
+  costPerCompletedRequestUsd: number;
+  successRatePct: number;
+}
+
+export type ExtendedTokenUsageAnalyticsResponse = Omit<TokenUsageAnalyticsResponse, 'forecast'> & {
+  forecast: TokenUsageAnalyticsResponse['forecast'] & {
+    statisticalForecast?: StatisticalForecast;
+  };
+  attribution?: UsageAttributionSummary;
+  aiCoeOutcomes?: AiCoeOutcomesSummary;
+};
+
 export async function getUsageAnalytics(
   params?: UsageAnalyticsParams,
   options?: { signal?: AbortSignal },
-): Promise<TokenUsageAnalyticsResponse> {
+): Promise<ExtendedTokenUsageAnalyticsResponse> {
   const qs = toQueryString({
     scopeType: params?.scopeType,
     scopeId: params?.scopeId,
@@ -372,7 +424,7 @@ export async function getUsageAnalytics(
     childPage: params?.childPage,
     childPageSize: params?.childPageSize,
   });
-  return requestJson<TokenUsageAnalyticsResponse>(`/api/v1/analytics/usage${qs}`, {
+  return requestJson<ExtendedTokenUsageAnalyticsResponse>(`/api/v1/analytics/usage${qs}`, {
     signal: options?.signal,
   });
 }
@@ -2912,5 +2964,380 @@ export async function testPartnerConnection(
   return requestJson<PartnerLiveTestResponse>('/api/v1/identity/partners/test', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Scoped Admin API Tokens (`pat_agy_*`)
+// ---------------------------------------------------------------------------
+
+export interface ListAdminApiTokensParams {
+  status?: AdminApiTokenStatus | 'all';
+  buId?: string;
+}
+
+export interface CreateAdminApiTokenResponse {
+  token: AdminApiToken;
+  rawToken: string;
+}
+
+export async function listAdminApiTokens(
+  params?: ListAdminApiTokensParams,
+): Promise<AdminApiToken[]> {
+  const qs = toQueryString({
+    status: params?.status && params.status !== 'all' ? params.status : undefined,
+    buId: params?.buId,
+  });
+  const data = await requestJson<{ tokens?: AdminApiToken[] } | AdminApiToken[]>(
+    `/api/v1/auth/api-tokens${qs}`,
+  );
+  return unwrapArray<AdminApiToken>(data, ['tokens', 'items', 'data']);
+}
+
+export async function createAdminApiToken(
+  input: CreateAdminApiTokenInput,
+): Promise<CreateAdminApiTokenResponse> {
+  const res = await requestJson<{
+    token?: AdminApiToken;
+    rawToken?: string;
+    apiToken?: string;
+  }>('/api/v1/auth/api-tokens', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return {
+    token: res.token as AdminApiToken,
+    rawToken: res.rawToken ?? res.apiToken ?? '',
+  };
+}
+
+export async function revokeAdminApiToken(
+  tokenId: string,
+): Promise<{ revoked: boolean; token?: AdminApiToken }> {
+  return requestJson<{ revoked: boolean; token?: AdminApiToken }>(
+    `/api/v1/auth/api-tokens/${encodeURIComponent(tokenId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Quarterly Access Certification Campaigns (`/api/v1/access-reviews`)
+// ---------------------------------------------------------------------------
+
+export interface EnrichedAccessReviewItem extends AccessReviewItem {
+  monthlyUsdLimit?: number | null;
+  monthlyUncapped?: boolean;
+}
+
+export interface EnrichedAccessReviewWithItems extends Omit<AccessReviewWithItems, 'items'> {
+  items: EnrichedAccessReviewItem[];
+}
+
+export interface ListAccessReviewsParams {
+  status?: AccessReviewCampaignStatus | 'all';
+  scopeType?: AccessReviewScopeType;
+  scopeId?: string;
+}
+
+export async function listAccessReviews(
+  params?: ListAccessReviewsParams,
+): Promise<AccessReviewCampaign[]> {
+  const qs = toQueryString({
+    status: params?.status && params.status !== 'all' ? params.status : undefined,
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+  });
+  const data = await requestJson<{ reviews?: AccessReviewCampaign[] } | AccessReviewCampaign[]>(
+    `/api/v1/access-reviews${qs}`,
+  );
+  return unwrapArray<AccessReviewCampaign>(data, ['reviews', 'campaigns', 'items', 'data']);
+}
+
+export async function createAccessReviewCampaign(
+  input: CreateAccessReviewCampaignInput,
+): Promise<EnrichedAccessReviewWithItems> {
+  return requestJson<EnrichedAccessReviewWithItems>('/api/v1/access-reviews', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function getAccessReviewCampaign(
+  reviewId: string,
+): Promise<EnrichedAccessReviewWithItems> {
+  return requestJson<EnrichedAccessReviewWithItems>(
+    `/api/v1/access-reviews/${encodeURIComponent(reviewId)}`,
+  );
+}
+
+export interface DecideAccessReviewItemResponse {
+  item: AccessReviewItem;
+  review: EnrichedAccessReviewWithItems | null;
+  revokedKeysCount?: number;
+  revokedDevicesCount?: number;
+}
+
+export async function decideAccessReviewItem(
+  reviewId: string,
+  itemId: string,
+  input: DecideAccessReviewItemInput,
+): Promise<DecideAccessReviewItemResponse> {
+  return requestJson<DecideAccessReviewItemResponse>(
+    `/api/v1/access-reviews/${encodeURIComponent(reviewId)}/items/${encodeURIComponent(itemId)}/decide`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Local TOTP MFA (RFC 6238)
+// ---------------------------------------------------------------------------
+
+export interface MfaEnrollResponse {
+  secretBase32: string;
+  otpauthUri: string;
+  mfaEnabled: boolean;
+}
+
+export async function enrollMfa(): Promise<MfaEnrollResponse> {
+  return requestJson<MfaEnrollResponse>('/api/v1/auth/mfa/enroll', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function verifyMfa(totpCode: string): Promise<{ mfaEnabled: boolean }> {
+  return requestJson<{ mfaEnabled: boolean }>('/api/v1/auth/mfa/verify', {
+    method: 'POST',
+    body: JSON.stringify({ totpCode, code: totpCode }),
+  });
+}
+
+export async function disableMfa(input: {
+  currentPassword: string;
+  totpCode: string;
+}): Promise<{ mfaEnabled: boolean }> {
+  return requestJson<{ mfaEnabled: boolean }>('/api/v1/auth/mfa/disable', {
+    method: 'POST',
+    body: JSON.stringify({
+      currentPassword: input.currentPassword,
+      password: input.currentPassword,
+      totpCode: input.totpCode,
+      code: input.totpCode,
+    }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Bulk CSV User Import (`POST /api/v1/users/import.csv`)
+// ---------------------------------------------------------------------------
+
+export interface BulkCsvUserImportError {
+  row: number;
+  email?: string;
+  code: string;
+  message: string;
+}
+
+export interface BulkCsvUserImportResponse {
+  dryRun: boolean;
+  totalRows: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: BulkCsvUserImportError[];
+}
+
+export async function importUsersCsv(
+  csv: string,
+  dryRun = false,
+): Promise<BulkCsvUserImportResponse> {
+  const qs = dryRun ? '?dryRun=true' : '';
+  return requestJson<BulkCsvUserImportResponse>(`/api/v1/users/import.csv${qs}`, {
+    method: 'POST',
+    body: JSON.stringify({ csv, dryRun }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Executive Report URL Builder
+// ---------------------------------------------------------------------------
+
+export interface ExecutiveReportParams {
+  scopeType?: ScopeType;
+  scopeId?: string;
+  range?: UsageTimeRange;
+  month?: string;
+  format?: 'html' | 'json';
+}
+
+export function buildExecutiveReportUrl(params?: ExecutiveReportParams): string {
+  const qs = toQueryString({
+    format: params?.format ?? 'html',
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+    range: params?.range,
+    month: params?.month,
+  });
+  return `/api/v1/finops/executive-report${qs}`;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Enterprise Rate Cards, Commitments, Period Locks & Budget Rebalance
+// ---------------------------------------------------------------------------
+
+export interface EnrichedRateCardEntry extends ModelPricingHistoryEntry {
+  displayName?: string;
+  provider?: string;
+}
+
+export async function listRateCards(modelId?: string): Promise<EnrichedRateCardEntry[]> {
+  const qs = toQueryString({ modelId: modelId?.trim() || undefined });
+  const data = await requestJson<{
+    rateCards?: EnrichedRateCardEntry[];
+    items?: EnrichedRateCardEntry[];
+  }>(`/api/v1/finops/rate-cards${qs}`);
+  return unwrapArray<EnrichedRateCardEntry>(data, ['rateCards', 'items', 'data']);
+}
+
+export async function createRateCard(
+  input: CreateModelPricingHistoryInput,
+): Promise<ModelPricingHistoryEntry> {
+  return requestJson<ModelPricingHistoryEntry>('/api/v1/finops/rate-cards', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export interface EnrichedCommitmentPool extends CommitmentPool {
+  realizedSpendUsd: number;
+  utilizationPct: number;
+  burnRatioPct: number;
+  idleWasteUsd: number;
+  overageUsd: number;
+  estimatedDiscountSavingsUsd: number;
+  matchedModelIds: string[];
+}
+
+export interface ListCommitmentsResponse {
+  generatedAt: string;
+  billingMonth: string;
+  summary: {
+    activePoolsCount: number;
+    totalMonthlyCommitmentUsd: number;
+    totalRealizedSpendUsd: number;
+    totalIdleWasteUsd: number;
+    totalEstimatedDiscountSavingsUsd: number;
+    overallUtilizationPct: number;
+  };
+  commitments: EnrichedCommitmentPool[];
+  total: number;
+}
+
+export async function listCommitments(params?: {
+  status?: CommitmentPoolStatus;
+  provider?: string;
+}): Promise<ListCommitmentsResponse> {
+  const qs = toQueryString({
+    status: params?.status,
+    provider: params?.provider?.trim() || undefined,
+  });
+  const data = await requestJson<Partial<ListCommitmentsResponse> & { items?: EnrichedCommitmentPool[] }>(
+    `/api/v1/finops/commitments${qs}`,
+  );
+  const commitments = unwrapArray<EnrichedCommitmentPool>(data, ['commitments', 'items', 'data']);
+  return {
+    generatedAt: data.generatedAt ?? new Date().toISOString(),
+    billingMonth: data.billingMonth ?? new Date().toISOString().slice(0, 7),
+    summary: data.summary ?? {
+      activePoolsCount: commitments.filter((c) => c.status === 'active').length,
+      totalMonthlyCommitmentUsd: commitments.reduce((s, c) => s + c.monthlyCommitmentUsd, 0),
+      totalRealizedSpendUsd: commitments.reduce((s, c) => s + (c.realizedSpendUsd ?? 0), 0),
+      totalIdleWasteUsd: commitments.reduce((s, c) => s + (c.idleWasteUsd ?? 0), 0),
+      totalEstimatedDiscountSavingsUsd: commitments.reduce(
+        (s, c) => s + (c.estimatedDiscountSavingsUsd ?? 0),
+        0,
+      ),
+      overallUtilizationPct: 0,
+    },
+    commitments,
+    total: typeof data.total === 'number' ? data.total : commitments.length,
+  };
+}
+
+export async function createCommitment(
+  input: CreateCommitmentPoolInput,
+): Promise<CommitmentPool> {
+  return requestJson<CommitmentPool>('/api/v1/finops/commitments', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteCommitment(
+  commitmentId: string,
+): Promise<{ deleted: boolean; commitmentId: string }> {
+  return requestJson<{ deleted: boolean; commitmentId: string }>(
+    `/api/v1/finops/commitments/${encodeURIComponent(commitmentId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function listPeriodLocks(): Promise<BillingPeriodClosure[]> {
+  const data = await requestJson<{
+    periodLocks?: BillingPeriodClosure[];
+    closures?: BillingPeriodClosure[];
+    items?: BillingPeriodClosure[];
+  }>('/api/v1/finops/period-locks');
+  return unwrapArray<BillingPeriodClosure>(data, ['periodLocks', 'closures', 'items', 'data']);
+}
+
+export async function upsertPeriodLock(
+  input: UpsertBillingPeriodClosureInput & { status: BillingPeriodClosureStatus },
+): Promise<BillingPeriodClosure> {
+  return requestJson<BillingPeriodClosure>('/api/v1/finops/period-locks', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export interface RebalanceBudgetInput {
+  fromScopeType: ScopeType;
+  fromScopeId: string;
+  toScopeType: ScopeType;
+  toScopeId: string;
+  amountUsd: number;
+  dryRun?: boolean;
+  reason: string;
+}
+
+export interface RebalanceBudgetScopeSnapshot {
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  currentSpendUsd: number;
+  availableHeadroomUsd?: number;
+  previousMonthlyUsdLimit: number;
+  newMonthlyUsdLimit: number;
+}
+
+export interface RebalanceBudgetResponse {
+  dryRun: boolean;
+  applied: boolean;
+  rebalancedAt?: string;
+  amountUsd: number;
+  reason: string;
+  from: RebalanceBudgetScopeSnapshot;
+  to: RebalanceBudgetScopeSnapshot;
+}
+
+export async function rebalanceBudget(
+  input: RebalanceBudgetInput,
+): Promise<RebalanceBudgetResponse> {
+  return requestJson<RebalanceBudgetResponse>('/api/v1/finops/rebalance', {
+    method: 'POST',
+    body: JSON.stringify(input),
   });
 }

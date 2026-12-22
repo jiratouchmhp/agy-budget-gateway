@@ -40,11 +40,14 @@ CREATE TABLE IF NOT EXISTS teams (
 
 CREATE TABLE IF NOT EXISTS users (
     user_id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
     idp_subject              TEXT NOT NULL, -- Immutable Entra oid, Google sub, OIDC sub, or local subject
     email                    TEXT NOT NULL UNIQUE,
     display_name             TEXT,
     password_hash            TEXT,          -- Optional scrypt password hash for Day-0 bootstrap or local_pilot (never returned in DTOs)
+    mfa_secret_enc           TEXT,          -- Optional AES-GCM encrypted TOTP secret for standalone_local MFA (never returned in DTOs)
+    mfa_enabled              BOOLEAN NOT NULL DEFAULT FALSE,
+    must_change_password     BOOLEAN NOT NULL DEFAULT FALSE,
     citizen_id_hash          TEXT,          -- Optional HMAC-SHA256 hashed national/citizen ID for government cohort dedup
     authoritative_source_id  TEXT,
     identity_conflict        BOOLEAN NOT NULL DEFAULT FALSE,
@@ -68,7 +71,7 @@ CREATE TABLE IF NOT EXISTS users (
 -- 2. Enterprise IdP Configuration & Group -> Hierarchy Auto-Mapping Rules
 CREATE TABLE IF NOT EXISTS idp_config (
     id                             TEXT PRIMARY KEY,
-    active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
     entra_tenant_id                TEXT NOT NULL,
     entra_client_id                TEXT NOT NULL,
     entra_issuer_url               TEXT NOT NULL,
@@ -106,7 +109,7 @@ CREATE TABLE IF NOT EXISTS idp_config (
 CREATE TABLE IF NOT EXISTS idp_sources (
     source_id                     TEXT PRIMARY KEY,
     name                          TEXT NOT NULL,
-    provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
     enabled                       BOOLEAN NOT NULL DEFAULT TRUE,
     is_primary                    BOOLEAN NOT NULL DEFAULT FALSE,
     priority                      INT NOT NULL DEFAULT 100,
@@ -123,6 +126,9 @@ CREATE TABLE IF NOT EXISTS idp_sources (
     oidc_scopes                   TEXT NOT NULL DEFAULT '',
     oidc_acr_values               TEXT NOT NULL DEFAULT '',
     oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
+    saml_entity_id                TEXT,
+    saml_sso_url                  TEXT,
+    saml_certificate_pem          TEXT,
     client_secret_ref             TEXT,
     scim_enabled                  BOOLEAN NOT NULL DEFAULT FALSE,
     scim_token_hash               TEXT,
@@ -146,7 +152,7 @@ CREATE TABLE IF NOT EXISTS idp_sources (
 CREATE TABLE IF NOT EXISTS idp_group_mappings (
     mapping_id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     source_id         TEXT,
-    idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
     idp_group_id      TEXT NOT NULL, -- Entra Group GUID, Google Group email, or OIDC group claim
     idp_group_name    TEXT,
     org_id            TEXT NOT NULL REFERENCES organizations(org_id),
@@ -162,7 +168,7 @@ CREATE TABLE IF NOT EXISTS user_identities (
     identity_id      TEXT PRIMARY KEY,
     user_id          UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
     source_id        TEXT,
-    idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', 'self_serve')),
     idp_subject      TEXT NOT NULL,
     external_email   TEXT NOT NULL,
     email_verified   BOOLEAN NOT NULL DEFAULT TRUE,
@@ -212,6 +218,7 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     max_tool_schema_est_tokens    INT,          -- Optional max estimated tool-schema tokens per request
     max_input_tokens_per_request  INT,          -- Optional max input tokens per single request
     max_cost_usd_per_request      NUMERIC(12, 4), -- Optional max estimated USD cost per single request
+    enforcement_mode              TEXT NOT NULL DEFAULT 'enforce' CHECK (enforcement_mode IN ('enforce', 'shadow')),
     updated_by                    TEXT,
     updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (scope_type, scope_id)
@@ -326,6 +333,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     topup_bu_admin_threshold_usd    NUMERIC(12, 4),
     topup_org_admin_threshold_usd   NUMERIC(12, 4),
     min_client_version              TEXT,
+    billing_cycle_start_day         INT NOT NULL DEFAULT 1 CHECK (billing_cycle_start_day BETWEEN 1 AND 28),
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -489,7 +497,11 @@ CREATE TABLE IF NOT EXISTS finops_events (
     tool_call_count         INT NOT NULL DEFAULT 0,
     tool_names_json         TEXT,
     declared_tool_count     INT,
-    tool_schema_est_tokens  INT
+    tool_schema_est_tokens  INT,
+    repo_slug               TEXT,
+    project_tag             TEXT,
+    workflow_type           TEXT,
+    conversation_id         TEXT
 );
 
 -- 8b. Plane A (Tools): Metadata-only Antigravity Tool & Agent Usage Events
@@ -651,6 +663,103 @@ CREATE TABLE IF NOT EXISTS admin_audit_events (
     bu_id         TEXT
 );
 
+-- 13. Wave 3: Enterprise Rate Cards (Model Pricing History) & CUD / GSU Commitment Pools
+CREATE TABLE IF NOT EXISTS model_pricing_history (
+    pricing_id                 TEXT PRIMARY KEY,
+    model_id                   TEXT NOT NULL,
+    effective_from             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    input_usd_per_1m           NUMERIC(12, 6) NOT NULL,
+    output_usd_per_1m          NUMERIC(12, 6) NOT NULL,
+    cached_input_usd_per_1m    NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    thinking_output_usd_per_1m NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    contracted_discount_pct    DOUBLE PRECISION NOT NULL DEFAULT 0,
+    pricing_category           TEXT NOT NULL DEFAULT 'Standard',
+    note                       TEXT,
+    created_by                 TEXT,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS commitment_pools (
+    commitment_id           TEXT PRIMARY KEY,
+    name                    TEXT NOT NULL,
+    provider                TEXT NOT NULL,
+    model_family            TEXT,
+    commitment_type         TEXT NOT NULL CHECK (commitment_type IN ('gcp_cud', 'provisioned_throughput_gsu', 'enterprise_commit')),
+    monthly_commitment_usd  NUMERIC(14, 4) NOT NULL,
+    discount_pct            DOUBLE PRECISION NOT NULL DEFAULT 0,
+    effective_from          TIMESTAMPTZ NOT NULL,
+    effective_to            TIMESTAMPTZ,
+    status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired')),
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 14. Wave 3: Month-End Accounting Locks & FX Freeze
+CREATE TABLE IF NOT EXISTS billing_period_closures (
+    billing_month     TEXT PRIMARY KEY, -- YYYY-MM
+    status            TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'locked')),
+    frozen_currency   TEXT NOT NULL DEFAULT 'USD',
+    frozen_fx_rate    DOUBLE PRECISION NOT NULL DEFAULT 1,
+    total_spend_usd   NUMERIC(14, 4) NOT NULL DEFAULT 0,
+    total_budget_usd  NUMERIC(14, 4) NOT NULL DEFAULT 0,
+    dispute_notes     TEXT,
+    export_sha256     TEXT,
+    locked_by         TEXT,
+    locked_at         TIMESTAMPTZ,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 15. Wave 3: Scoped Programmatic Admin API Tokens
+CREATE TABLE IF NOT EXISTS admin_api_tokens (
+    token_id       TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    token_prefix   TEXT NOT NULL,
+    token_hash     TEXT NOT NULL UNIQUE,
+    role           TEXT NOT NULL,
+    bu_id          TEXT,
+    scopes_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    owner_user_id  TEXT,
+    expires_at     TIMESTAMPTZ,
+    last_used_at   TIMESTAMPTZ,
+    status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 16. Wave 3: Quarterly Access Certification Campaigns
+CREATE TABLE IF NOT EXISTS access_reviews (
+    review_id      TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    quarter_label  TEXT NOT NULL,
+    scope_type     TEXT NOT NULL DEFAULT 'org' CHECK (scope_type IN ('org', 'bu', 'team')),
+    scope_id       TEXT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'completed', 'canceled')),
+    due_date       TIMESTAMPTZ,
+    created_by     TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at   TIMESTAMPTZ,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS access_review_items (
+    item_id              TEXT PRIMARY KEY,
+    review_id            TEXT NOT NULL REFERENCES access_reviews(review_id) ON DELETE CASCADE,
+    user_id              TEXT NOT NULL,
+    user_email           TEXT NOT NULL,
+    display_name         TEXT NOT NULL,
+    bu_id                TEXT NOT NULL,
+    team_id              TEXT NOT NULL,
+    user_role            TEXT NOT NULL,
+    current_status       TEXT NOT NULL,
+    active_key_count     INT NOT NULL DEFAULT 0,
+    active_device_count  INT NOT NULL DEFAULT 0,
+    decision             TEXT NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending', 'certify', 'revoke', 'downgrade')),
+    new_role             TEXT,
+    reviewer_email       TEXT,
+    decision_note        TEXT,
+    decided_at           TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -690,3 +799,12 @@ CREATE INDEX IF NOT EXISTS idx_pg_finops_anomalies_scope ON finops_anomalies (sc
 CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_scope ON service_accounts (org_id, bu_id, team_id, status);
 CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_issuer ON service_accounts (wif_issuer, status);
 CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_bu_ts ON admin_audit_events (bu_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_repo_ts ON finops_events (repo_slug, event_ts DESC) WHERE repo_slug IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_finops_project_ts ON finops_events (project_tag, event_ts DESC) WHERE project_tag IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_finops_conv_ts ON finops_events (conversation_id, event_ts DESC) WHERE conversation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_model_pricing_history_model_eff ON model_pricing_history (model_id, effective_from DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_commitment_pools_status ON commitment_pools (status, provider);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_hash ON admin_api_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_access_reviews_status ON access_reviews (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_review ON access_review_items (review_id, decision);

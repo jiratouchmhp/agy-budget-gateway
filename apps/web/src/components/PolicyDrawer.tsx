@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { BudgetPolicy, BudgetStatus, ModelCatalogEntry, ScopeType } from '@agy/shared';
+import type {
+  BudgetEnforcementMode,
+  BudgetPolicy,
+  BudgetStatus,
+  ModelCatalogEntry,
+  ScopeType,
+} from '@agy/shared';
 import { DEFAULT_DOWNGRADE_MAP } from '@agy/shared';
 import {
   ArrowRight,
@@ -185,6 +191,7 @@ export function PolicyDrawer({
   const [maxCostUsdPerRequest, setMaxCostUsdPerRequest] = useState('');
   const [showMcpGuardrails, setShowMcpGuardrails] = useState(false);
   const [downgradeMap, setDowngradeMap] = useState<Record<string, string>>({});
+  const [enforcementMode, setEnforcementMode] = useState<BudgetEnforcementMode>('enforce');
   const [showAdvancedMap, setShowAdvancedMap] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -273,6 +280,7 @@ export function PolicyDrawer({
       ...DEFAULT_DOWNGRADE_MAP,
       ...(target.policy.downgradeMap ?? {}),
     });
+    setEnforcementMode(target.policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce');
     setShowAdvancedMap(false);
     setFormError(null);
   }, [target]);
@@ -482,6 +490,7 @@ export function PolicyDrawer({
         maxToolSchemaEstTokens: parsedMaxToolSchema,
         maxInputTokensPerRequest: parsedMaxInputTokens,
         maxCostUsdPerRequest: parsedMaxCostUsd,
+        enforcementMode,
       });
       pushToast({
         variant: 'success',
@@ -493,6 +502,8 @@ export function PolicyDrawer({
               ? 'Frozen ($0 hard stop)'
               : `Monthly ceiling ${formatCurrency(mLimit, 2)}`
         }${dLimit !== null ? ` · Daily cap ${formatCurrency(dLimit, 2)}` : ''}${
+          enforcementMode === 'shadow' ? ' · Shadow Mode (Dry-Run)' : ''
+        }${
           parsedTpm || parsedRpm || parsedParallel ? ' · LiteLLM velocity synced' : ''
         }.`,
       });
@@ -593,6 +604,9 @@ export function PolicyDrawer({
                 ) : (
                   <BudgetStatusTag status={projectedStatus} />
                 )}
+                {enforcementMode === 'shadow' ? (
+                  <StatusTag label="Shadow (Dry-Run)" tone="alert" mono />
+                ) : null}
                 <span className="font-mono-tabular text-[11px] text-muted">
                   {alertPct1 || 70}/{alertPct2 || 85}/{downgradePct || 90}/{hardStopPct || 100}%
                 </span>
@@ -1235,6 +1249,84 @@ export function PolicyDrawer({
                 </div>
               </div>
             ) : null}
+          </section>
+
+          {/* Enforcement Mode (Enforce vs Shadow Dry-Run) */}
+          <section
+            className="space-y-3 border-t border-line pt-5"
+            data-testid="policy-enforcement-mode"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <ShieldCheck className="size-3.5 text-plot" strokeWidth={1.75} />
+                <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
+                  Enforcement Mode
+                </h3>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Budget enforcement mode"
+                className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  id="policy-mode-enforce"
+                  data-testid="policy-mode-enforce"
+                  role="radio"
+                  aria-checked={enforcementMode === 'enforce'}
+                  onClick={() => setEnforcementMode('enforce')}
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                    enforcementMode === 'enforce'
+                      ? 'bg-card text-ink shadow-xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Enforce
+                </button>
+                <button
+                  type="button"
+                  id="policy-mode-shadow"
+                  data-testid="policy-mode-shadow"
+                  role="radio"
+                  aria-checked={enforcementMode === 'shadow'}
+                  onClick={() => setEnforcementMode('shadow')}
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                    enforcementMode === 'shadow'
+                      ? 'bg-card text-status-alert shadow-xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Shadow (Dry-Run)
+                </button>
+              </div>
+            </div>
+            <p
+              className={`rounded-xl border px-3.5 py-2.5 text-[11.5px] leading-relaxed ${
+                enforcementMode === 'shadow'
+                  ? 'border-status-alert-border bg-status-alert-bg/45 text-mid'
+                  : 'border-line bg-paper/60 text-muted'
+              }`}
+            >
+              {enforcementMode === 'shadow' ? (
+                <>
+                  <strong className="font-semibold text-ink">Shadow Mode (Dry-Run):</strong>{' '}
+                  Evaluates thresholds and logs{' '}
+                  <code className="font-mono-tabular text-ink">SHADOW_DOWNGRADE</code> /{' '}
+                  <code className="font-mono-tabular text-ink">SHADOW_BLOCK</code> telemetry without
+                  rewriting models or interrupting developers.
+                </>
+              ) : (
+                <>
+                  <strong className="font-semibold text-ink">Enforce Mode:</strong> Gateway
+                  actively rewrites Frontier/Pro requests at the downgrade threshold and returns
+                  HTTP 429 at the hard-stop limit. Switch to{' '}
+                  <strong className="text-ink">Shadow (Dry-Run)</strong> to log{' '}
+                  <code className="font-mono-tabular text-mid">SHADOW_BLOCK</code> /{' '}
+                  <code className="font-mono-tabular text-mid">SHADOW_DOWNGRADE</code> without
+                  interrupting developers.
+                </>
+              )}
+            </p>
           </section>
 
           {/* Threshold Enforcement Tiers */}

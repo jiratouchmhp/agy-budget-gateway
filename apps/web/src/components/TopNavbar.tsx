@@ -10,7 +10,9 @@ import {
   AlertCircle,
   ArrowRight,
   Bell,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   HelpCircle,
@@ -18,10 +20,19 @@ import {
   LogOut,
   Menu,
   Search,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
-import { changeOwnPassword, getTopUpsPage, type HealthResponse } from '../api/client';
+import {
+  changeOwnPassword,
+  disableMfa,
+  enrollMfa,
+  getTopUpsPage,
+  verifyMfa,
+  type HealthResponse,
+  type MfaEnrollResponse,
+} from '../api/client';
 import { cn } from '../utils/cn';
 import {
   formatAuthModeLabel,
@@ -119,7 +130,36 @@ export function TopNavbar({
   const [changingPw, setChangingPw] = useState(false);
   const [changePwError, setChangePwError] = useState<string | null>(null);
   const [changePwSuccess, setChangePwSuccess] = useState<string | null>(null);
+
+  // Local TOTP MFA modal state
+  const [mfaModalOpen, setMfaModalOpen] = useState(false);
+  const [mfaEnabledOverride, setMfaEnabledOverride] = useState<boolean | null>(null);
+  const [mfaEnrollment, setMfaEnrollment] = useState<MfaEnrollResponse | null>(null);
+  const [mfaEnrolling, setMfaEnrolling] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaDisablePassword, setMfaDisablePassword] = useState('');
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [mfaSuccess, setMfaSuccess] = useState<string | null>(null);
+  const [copiedMfaField, setCopiedMfaField] = useState<'uri' | 'secret' | null>(null);
   const clusterRef = useRef<HTMLDivElement>(null);
+
+  const isMfaEnabled = mfaEnabledOverride ?? Boolean(whoAmI?.user?.mfaEnabled);
+
+  useEffect(() => {
+    setMfaEnabledOverride(null);
+  }, [whoAmI?.user?.userId, whoAmI?.user?.mfaEnabled]);
+
+  useEffect(() => {
+    if (!mfaModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !mfaBusy && !mfaEnrolling) {
+        setMfaModalOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [mfaModalOpen, mfaBusy, mfaEnrolling]);
 
   useEffect(() => {
     if (!changePwOpen) return;
@@ -213,6 +253,96 @@ export function TopNavbar({
     setChangePwError(null);
     setChangePwSuccess(null);
     setChangePwOpen(true);
+  }
+
+  async function startMfaEnrollment() {
+    setMfaEnrolling(true);
+    setMfaError(null);
+    try {
+      const res = await enrollMfa();
+      setMfaEnrollment(res);
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to start TOTP MFA enrollment.');
+    } finally {
+      setMfaEnrolling(false);
+    }
+  }
+
+  function openMfaModal() {
+    setOpenPopover(null);
+    setMfaError(null);
+    setMfaSuccess(null);
+    setMfaCode('');
+    setMfaDisablePassword('');
+    setMfaEnrollment(null);
+    setCopiedMfaField(null);
+    setMfaModalOpen(true);
+    if (!isMfaEnabled) {
+      void startMfaEnrollment();
+    }
+  }
+
+  function handleCopyMfaText(kind: 'uri' | 'secret', value: string) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(value);
+    }
+    setCopiedMfaField(kind);
+    window.setTimeout(() => {
+      setCopiedMfaField((prev) => (prev === kind ? null : prev));
+    }, 1800);
+  }
+
+  async function handleVerifyMfaSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setMfaError(null);
+    setMfaSuccess(null);
+    const cleaned = mfaCode.replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleaned)) {
+      setMfaError('Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+    setMfaBusy(true);
+    try {
+      const res = await verifyMfa(cleaned);
+      setMfaEnabledOverride(res.mfaEnabled);
+      setMfaEnrollment(null);
+      setMfaCode('');
+      setMfaSuccess('Two-factor authentication (TOTP) is now enabled on your account.');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Invalid verification code.');
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleDisableMfaSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setMfaError(null);
+    setMfaSuccess(null);
+    const cleaned = mfaCode.replace(/\s+/g, '');
+    if (!mfaDisablePassword) {
+      setMfaError('Enter your current password to disable TOTP MFA.');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleaned)) {
+      setMfaError('Enter a valid 6-digit authenticator code.');
+      return;
+    }
+    setMfaBusy(true);
+    try {
+      const res = await disableMfa({
+        currentPassword: mfaDisablePassword,
+        totpCode: cleaned,
+      });
+      setMfaEnabledOverride(res.mfaEnabled);
+      setMfaDisablePassword('');
+      setMfaCode('');
+      setMfaSuccess('Two-factor authentication (TOTP) has been disabled.');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to disable TOTP MFA.');
+    } finally {
+      setMfaBusy(false);
+    }
   }
 
   async function handleChangePasswordSubmit(e: React.FormEvent) {
@@ -655,16 +785,46 @@ export function TopNavbar({
               {hasAccountActions ? (
                 <div className="mt-2 space-y-1">
                   {canChangePassword ? (
-                    <button
-                      type="button"
-                      id="btn-account-change-password"
-                      data-testid="btn-account-change-password"
-                      onClick={openChangePasswordModal}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                    >
-                      <KeyRound className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                      <span>Change Password</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        id="btn-account-change-password"
+                        data-testid="btn-account-change-password"
+                        onClick={openChangePasswordModal}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                      >
+                        <KeyRound className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                        <span>Change Password</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        id="btn-account-totp-mfa"
+                        data-testid="btn-account-totp-mfa"
+                        onClick={openMfaModal}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                      >
+                        <span className="flex items-center gap-2">
+                          <ShieldCheck
+                            className="size-3.5 text-muted"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span>Two-Factor Auth (TOTP)</span>
+                        </span>
+                        <span
+                          data-testid="account-mfa-status-pill"
+                          className={cn(
+                            'rounded-full px-1.5 py-0.5 text-[10px] font-semibold',
+                            isMfaEnabled
+                              ? 'bg-positive-soft text-positive'
+                              : 'bg-well text-muted',
+                          )}
+                        >
+                          {isMfaEnabled ? 'On' : 'Off'}
+                        </span>
+                      </button>
+                    </>
                   ) : null}
 
                   {canSignOut ? (
@@ -862,6 +1022,253 @@ export function TopNavbar({
               </button>
             </div>
           </form>
+        </div>
+      </div>
+    ) : null}
+    {/* Compact Two-Factor Auth (TOTP) Enrollment / Disable Modal */}
+    {mfaModalOpen ? (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="totp-mfa-modal-title"
+        data-testid="totp-mfa-modal"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px] dark:bg-black/70"
+        onClick={() => !mfaBusy && !mfaEnrolling && setMfaModalOpen(false)}
+      >
+        <div
+          className="w-full max-w-md overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-floating)]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-line px-5 py-4">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-plot" strokeWidth={1.8} aria-hidden="true" />
+              <h2 id="totp-mfa-modal-title" className="text-[15px] font-semibold text-ink">
+                Two-Factor Auth (TOTP)
+              </h2>
+            </div>
+            <button
+              type="button"
+              aria-label="Close two-factor authentication dialog"
+              disabled={mfaBusy || mfaEnrolling}
+              onClick={() => setMfaModalOpen(false)}
+              className="rounded-md p-1 text-muted transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+            >
+              <X className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="space-y-4 p-5">
+            {mfaError ? (
+              <div
+                role="alert"
+                data-testid="mfa-error"
+                className="flex items-start gap-2 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3 py-2.5 text-xs text-status-blocked"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{mfaError}</span>
+              </div>
+            ) : null}
+
+            {mfaSuccess ? (
+              <div
+                role="status"
+                data-testid="mfa-success"
+                className="flex items-start gap-2 rounded-lg border border-status-healthy-border bg-positive-soft/75 px-3 py-2.5 text-xs text-positive"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="font-medium">{mfaSuccess}</span>
+              </div>
+            ) : null}
+
+            {isMfaEnabled ? (
+              <form onSubmit={handleDisableMfaSubmit} className="space-y-4">
+                <div className="rounded-lg border border-status-healthy-border bg-positive-soft/45 px-3.5 py-2.5 text-xs text-mid">
+                  <span className="font-semibold text-positive">Active:</span> Your local account
+                  requires a 6-digit RFC 6238 authenticator code at sign-in.
+                </div>
+
+                <div>
+                  <label htmlFor="mfa-disable-password" className="ledger-label">
+                    Current Password
+                  </label>
+                  <input
+                    id="mfa-disable-password"
+                    data-testid="mfa-disable-password"
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    value={mfaDisablePassword}
+                    onChange={(e) => setMfaDisablePassword(e.target.value)}
+                    placeholder="Confirm current password"
+                    className="ledger-input"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="mfa-disable-code" className="ledger-label">
+                    6-Digit Authenticator Code
+                  </label>
+                  <input
+                    id="mfa-disable-code"
+                    data-testid="mfa-disable-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                    placeholder="123456"
+                    className="ledger-input font-mono-tabular tracking-[0.2em]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+                  <button
+                    type="button"
+                    disabled={mfaBusy}
+                    onClick={() => setMfaModalOpen(false)}
+                    className="ledger-btn-secondary"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="submit"
+                    id="btn-disable-totp-mfa"
+                    data-testid="btn-disable-totp-mfa"
+                    disabled={mfaBusy}
+                    className="ledger-btn-danger"
+                  >
+                    {mfaBusy ? 'Disabling…' : 'Disable TOTP MFA'}
+                  </button>
+                </div>
+              </form>
+            ) : mfaEnrolling ? (
+              <div className="py-6 text-center text-xs text-muted">
+                Generating encrypted TOTP secret…
+              </div>
+            ) : mfaEnrollment ? (
+              <form onSubmit={handleVerifyMfaSubmit} className="space-y-4">
+                <p className="text-xs leading-relaxed text-mid">
+                  Add this key to Google Authenticator, 1Password, or any RFC 6238 TOTP app, then
+                  enter the 6-digit code below to activate two-factor protection.
+                </p>
+
+                <div className="space-y-2.5 rounded-xl border border-line bg-paper p-3.5">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                        Manual Base32 Key
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="btn-copy-mfa-secret"
+                        onClick={() => handleCopyMfaText('secret', mfaEnrollment.secretBase32)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-plot hover:underline"
+                      >
+                        {copiedMfaField === 'secret' ? (
+                          <Check className="h-3 w-3 text-positive" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedMfaField === 'secret' ? 'Copied' : 'Copy Key'}
+                      </button>
+                    </div>
+                    <code
+                      data-testid="mfa-base32-secret"
+                      className="mt-1 block break-all rounded-md border border-line bg-card px-2.5 py-1.5 font-mono-tabular text-xs font-semibold tracking-wider text-ink select-all"
+                    >
+                      {mfaEnrollment.secretBase32.replace(/(.{4})/g, '$1 ').trim()}
+                    </code>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                        Provisioning URI (otpauth://)
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="btn-copy-mfa-uri"
+                        onClick={() => handleCopyMfaText('uri', mfaEnrollment.otpauthUri)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-plot hover:underline"
+                      >
+                        {copiedMfaField === 'uri' ? (
+                          <Check className="h-3 w-3 text-positive" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedMfaField === 'uri' ? 'Copied' : 'Copy URI'}
+                      </button>
+                    </div>
+                    <code
+                      data-testid="mfa-otpauth-uri"
+                      className="mt-1 block truncate rounded-md border border-line bg-card px-2.5 py-1.5 font-mono-tabular text-[11px] text-mid select-all"
+                      title={mfaEnrollment.otpauthUri}
+                    >
+                      {mfaEnrollment.otpauthUri}
+                    </code>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="mfa-verify-code" className="ledger-label">
+                    6-Digit Verification Code
+                  </label>
+                  <input
+                    id="mfa-verify-code"
+                    data-testid="mfa-verify-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="ledger-input font-mono-tabular tracking-[0.2em]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+                  <button
+                    type="button"
+                    disabled={mfaBusy}
+                    onClick={() => setMfaModalOpen(false)}
+                    className="ledger-btn-secondary"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    id="btn-verify-totp-mfa"
+                    data-testid="btn-verify-totp-mfa"
+                    disabled={mfaBusy || mfaCode.length !== 6}
+                    className="ledger-btn-primary"
+                  >
+                    {mfaBusy ? 'Verifying…' : 'Verify & Enable MFA'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+                <button
+                  type="button"
+                  onClick={() => setMfaModalOpen(false)}
+                  className="ledger-btn-secondary"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void startMfaEnrollment()}
+                  className="ledger-btn-primary"
+                >
+                  Generate Setup Key
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     ) : null}

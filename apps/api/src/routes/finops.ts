@@ -19,6 +19,7 @@ import {
   resolveModelAlias,
   type AllocationHealth,
   type ChargebackReportResponse,
+  type CommitmentPool,
   type CostCenterBvaRow,
   type DisplayCurrency,
   type EffortTier,
@@ -28,6 +29,7 @@ import {
   type Focus12Record,
   type ModelCatalogEntry,
   type ModelEfficiencyRow,
+  type ModelPricingHistoryEntry,
   type ModelProvider,
   type RunawayBurstEvent,
   type RunawayTriggerReason,
@@ -216,6 +218,8 @@ function computeRangeWindow(
   now: Date,
   timeZone: string,
   explicitMonth?: string,
+  customFrom?: string,
+  customTo?: string,
 ): {
   sinceIso: string;
   dayKeys: string[];
@@ -230,11 +234,36 @@ function computeRangeWindow(
   let startUtc: Date;
   let endUtc: Date = todayUtc;
 
+  const parseYmdUtc = (raw?: string): Date | null => {
+    if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+    const [y, m, d] = raw.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  };
+
   if (explicitMonth && /^\d{4}-\d{2}$/.test(explicitMonth)) {
     const [ey, em] = explicitMonth.split('-').map(Number);
     startUtc = new Date(Date.UTC(ey, em - 1, 1));
     const lastOfMonth = new Date(Date.UTC(ey, em, 0));
     endUtc = lastOfMonth.getTime() < todayUtc.getTime() ? lastOfMonth : todayUtc;
+  } else if (range === 'custom') {
+    const parsedEnd = parseYmdUtc(customTo) ?? todayUtc;
+    const parsedStart =
+      parseYmdUtc(customFrom) ??
+      new Date(
+        Date.UTC(parsedEnd.getUTCFullYear(), parsedEnd.getUTCMonth(), parsedEnd.getUTCDate() - 29),
+      );
+    if (parsedStart.getTime() <= parsedEnd.getTime()) {
+      startUtc = parsedStart;
+      endUtc = parsedEnd;
+    } else {
+      startUtc = parsedEnd;
+      endUtc = parsedStart;
+    }
+    const maxStartMs = endUtc.getTime() - 365 * 86_400_000;
+    if (startUtc.getTime() < maxStartMs) {
+      startUtc = new Date(maxStartMs);
+    }
   } else if (range === 'last_month') {
     startUtc = new Date(Date.UTC(ty, tm - 2, 1));
     endUtc = new Date(Date.UTC(ty, tm - 1, 0));
@@ -246,6 +275,15 @@ function computeRangeWindow(
     startUtc = new Date(Date.UTC(ty, tm - 1, td - 13));
   } else if (range === '30d') {
     startUtc = new Date(Date.UTC(ty, tm - 1, td - 29));
+  } else if (range === '90d') {
+    startUtc = new Date(Date.UTC(ty, tm - 1, td - 89));
+  } else if (range === 'qtd') {
+    const qStartMonth0 = Math.floor((tm - 1) / 3) * 3;
+    startUtc = new Date(Date.UTC(ty, qStartMonth0, 1));
+  } else if (range === 'ytd') {
+    startUtc = new Date(Date.UTC(ty, 0, 1));
+  } else if (range === '12m') {
+    startUtc = new Date(Date.UTC(ty, tm - 12, 1));
   } else {
     startUtc = new Date(Date.UTC(ty, tm - 1, 1));
   }
@@ -349,7 +387,144 @@ function computeBucketUsdBreakdown(
   };
 }
 
-function buildFocus12RecordsFromBuckets(params: {
+export type Focus12PricingCategory = 'Committed' | 'Negotiated' | 'Standard';
+
+export type EnterpriseFocus12Record = Omit<Focus12Record, 'PricingCategory'> & {
+  PricingCategory: Focus12PricingCategory;
+  ContractedCost: number;
+};
+
+function normalizeCommitmentProvider(raw: string): string {
+  const s = raw.trim().toLowerCase();
+  if (
+    s === 'google' ||
+    s === 'gcp' ||
+    s === 'google cloud' ||
+    s === 'google_cloud' ||
+    s === 'vertex' ||
+    s === 'vertex_ai' ||
+    s === 'vertex ai'
+  ) {
+    return 'google';
+  }
+  if (s === 'azure' || s === 'azure_openai' || s === 'azure openai') {
+    return 'azure_openai';
+  }
+  return s;
+}
+
+function normalizeFocusPricingCategory(raw?: string | null): Focus12PricingCategory {
+  const lower = (raw ?? '').trim().toLowerCase();
+  if (lower === 'committed' || lower === 'commit' || lower === 'cud' || lower === 'gsu') {
+    return 'Committed';
+  }
+  if (lower === 'negotiated' || lower === 'contracted' || lower === 'enterprise') {
+    return 'Negotiated';
+  }
+  return 'Standard';
+}
+
+function resolveEffectiveRateCardAndCommitment(params: {
+  usageDate: string;
+  resolvedModel: string;
+  displayName: string;
+  provider: ModelProvider;
+  pricingHistoryByModel: Map<string, ModelPricingHistoryEntry[]>;
+  activeCommitments: readonly CommitmentPool[];
+}): {
+  pricingCategory: Focus12PricingCategory;
+  discountPct: number;
+  matchedRateCard: ModelPricingHistoryEntry | null;
+  matchedCommitment: CommitmentPool | null;
+} {
+  const {
+    usageDate,
+    resolvedModel,
+    displayName,
+    provider,
+    pricingHistoryByModel,
+    activeCommitments,
+  } = params;
+
+  const modelHistory = pricingHistoryByModel.get(resolvedModel) ?? [];
+  let matchedRateCard: ModelPricingHistoryEntry | null = null;
+  for (const entry of modelHistory) {
+    const effDate = String(entry.effectiveFrom ?? '').slice(0, 10);
+    if (!effDate || effDate <= usageDate) {
+      matchedRateCard = entry;
+      break;
+    }
+  }
+
+  const normModelProvider = normalizeCommitmentProvider(provider);
+  const modelLower = resolvedModel.toLowerCase();
+  const displayLower = displayName.toLowerCase();
+
+  let matchedCommitment: CommitmentPool | null = null;
+  for (const pool of activeCommitments) {
+    if (pool.status !== 'active') continue;
+    const fromDate = String(pool.effectiveFrom ?? '').slice(0, 10);
+    if (fromDate && fromDate > usageDate) continue;
+    const toDate = pool.effectiveTo ? String(pool.effectiveTo).slice(0, 10) : '';
+    if (toDate && usageDate > toDate) continue;
+
+    const normPoolProvider = normalizeCommitmentProvider(pool.provider);
+    if (normPoolProvider !== 'all' && normPoolProvider !== normModelProvider) {
+      continue;
+    }
+
+    if (pool.modelFamily && pool.modelFamily.trim().length > 0) {
+      const fam = pool.modelFamily.trim().toLowerCase();
+      if (!modelLower.includes(fam) && !displayLower.includes(fam)) {
+        continue;
+      }
+    }
+
+    if (
+      !matchedCommitment ||
+      (pool.discountPct ?? 0) > (matchedCommitment.discountPct ?? 0)
+    ) {
+      matchedCommitment = pool;
+    }
+  }
+
+  const rateCardDiscountPct = matchedRateCard
+    ? Math.max(0, Math.min(100, matchedRateCard.contractedDiscountPct ?? 0))
+    : 0;
+  const cudDiscountPct = matchedCommitment
+    ? Math.max(0, Math.min(100, matchedCommitment.discountPct ?? 0))
+    : 0;
+
+  if (matchedCommitment && (cudDiscountPct > 0 || matchedCommitment.monthlyCommitmentUsd > 0)) {
+    return {
+      pricingCategory: 'Committed',
+      discountPct: Math.max(cudDiscountPct, rateCardDiscountPct),
+      matchedRateCard,
+      matchedCommitment,
+    };
+  }
+
+  if (matchedRateCard) {
+    const cardCat = normalizeFocusPricingCategory(matchedRateCard.pricingCategory);
+    if (rateCardDiscountPct > 0 || cardCat !== 'Standard') {
+      return {
+        pricingCategory: cardCat === 'Committed' ? 'Committed' : 'Negotiated',
+        discountPct: rateCardDiscountPct,
+        matchedRateCard,
+        matchedCommitment: null,
+      };
+    }
+  }
+
+  return {
+    pricingCategory: 'Standard',
+    discountPct: 0,
+    matchedRateCard,
+    matchedCommitment: null,
+  };
+}
+
+export function buildFocus12RecordsFromBuckets(params: {
   buckets: readonly UsageAnalyticsBucketRow[];
   rangeStartDate: string;
   rangeEndDate: string;
@@ -360,7 +535,9 @@ function buildFocus12RecordsFromBuckets(params: {
   buById: Map<string, { name: string; costCenter: string | null }>;
   teamById: Map<string, { name: string }>;
   catalogById: Map<string, ModelCatalogEntry>;
-}): Focus12Record[] {
+  pricingHistory?: readonly ModelPricingHistoryEntry[];
+  commitmentPools?: readonly CommitmentPool[];
+}): EnterpriseFocus12Record[] {
   const {
     buckets,
     rangeStartDate,
@@ -372,9 +549,28 @@ function buildFocus12RecordsFromBuckets(params: {
     buById,
     teamById,
     catalogById,
+    pricingHistory = [],
+    commitmentPools = [],
   } = params;
 
-  const records: Focus12Record[] = [];
+  // Group pricing history by canonical modelId sorted newest effective_from first
+  const pricingHistoryByModel = new Map<string, ModelPricingHistoryEntry[]>();
+  for (const entry of pricingHistory) {
+    const canonical = resolveModelAlias(entry.modelId);
+    const list = pricingHistoryByModel.get(canonical) ?? [];
+    list.push(entry);
+    pricingHistoryByModel.set(canonical, list);
+  }
+  for (const list of pricingHistoryByModel.values()) {
+    list.sort(
+      (a, b) =>
+        b.effectiveFrom.localeCompare(a.effectiveFrom) ||
+        b.createdAt.localeCompare(a.createdAt),
+    );
+  }
+  const activeCommitments = commitmentPools.filter((c) => c.status === 'active');
+
+  const records: EnterpriseFocus12Record[] = [];
   for (const b of buckets) {
     if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
     if (isEphemeralProbeBucket(b)) continue;
@@ -390,6 +586,16 @@ function buildFocus12RecordsFromBuckets(params: {
       };
     const provider = inferProvider(calc.resolvedServed, catalogById);
     const focusProvider = resolveFocusProviderAndService(catalogEntry, provider);
+    const contractResolution = resolveEffectiveRateCardAndCommitment({
+      usageDate: b.usageDate,
+      resolvedModel: calc.resolvedServed,
+      displayName: catalogEntry?.displayName ?? calc.resolvedServed,
+      provider,
+      pricingHistoryByModel,
+      activeCommitments,
+    });
+    const discountMultiplier = Math.max(0, 1 - contractResolution.discountPct / 100);
+    const rateCard = contractResolution.matchedRateCard;
     const buMeta = buById.get(b.buId);
     const teamMeta = teamById.get(b.teamId);
     const chargeStart = `${b.usageDate}T00:00:00Z`;
@@ -403,57 +609,91 @@ function buildFocus12RecordsFromBuckets(params: {
       client_surface: b.clientSurface || 'antigravity',
       auth_method: b.authMethod ?? 'gateway_key',
       budget_action: b.budgetAction,
+      ...(contractResolution.discountPct > 0
+        ? { contracted_discount_pct: contractResolution.discountPct }
+        : {}),
+      ...(contractResolution.matchedCommitment
+        ? { commitment_pool: contractResolution.matchedCommitment.name }
+        : {}),
     });
+
+    const listThinkingRate =
+      pricing.thinkingOutputUsdPer1m > 0
+        ? pricing.thinkingOutputUsdPer1m
+        : pricing.outputUsdPer1m;
 
     const components: Array<{
       skuPriceId: string;
       tokens: number;
       listUnitPrice: number;
       listCost: number;
-      effectiveCost: number;
+      baseEffectiveCost: number;
+      rateCardUnitPrice: number | null;
     }> = [
       {
         skuPriceId: `${calc.resolvedServed}:input_uncached`,
         tokens: calc.uncachedInputTokens,
         listUnitPrice: pricing.inputUsdPer1m,
         listCost: (calc.uncachedInputTokens * pricing.inputUsdPer1m) / 1_000_000,
-        effectiveCost: calc.inputCostUsd,
+        baseEffectiveCost: calc.inputCostUsd,
+        rateCardUnitPrice: rateCard ? rateCard.inputUsdPer1m : null,
       },
       {
         skuPriceId: `${calc.resolvedServed}:input_cached`,
         tokens: calc.cachedInputTokens,
         listUnitPrice: pricing.inputUsdPer1m, // List price before prompt cache discount
         listCost: (calc.cachedInputTokens * pricing.inputUsdPer1m) / 1_000_000,
-        effectiveCost: calc.cachedInputCostUsd,
+        baseEffectiveCost: calc.cachedInputCostUsd,
+        rateCardUnitPrice: rateCard ? rateCard.cachedInputUsdPer1m : null,
       },
       {
         skuPriceId: `${calc.resolvedServed}:output_visible`,
         tokens: calc.outputTokens,
         listUnitPrice: pricing.outputUsdPer1m,
         listCost: (calc.outputTokens * pricing.outputUsdPer1m) / 1_000_000,
-        effectiveCost: calc.outputCostUsd,
+        baseEffectiveCost: calc.outputCostUsd,
+        rateCardUnitPrice: rateCard ? rateCard.outputUsdPer1m : null,
       },
       {
         skuPriceId: `${calc.resolvedServed}:output_thinking`,
         tokens: calc.thinkingTokens,
-        listUnitPrice:
-          pricing.thinkingOutputUsdPer1m > 0
-            ? pricing.thinkingOutputUsdPer1m
-            : pricing.outputUsdPer1m,
-        listCost:
-          (calc.thinkingTokens *
-            (pricing.thinkingOutputUsdPer1m > 0
-              ? pricing.thinkingOutputUsdPer1m
-              : pricing.outputUsdPer1m)) /
-          1_000_000,
-        effectiveCost: calc.thinkingCostUsd,
+        listUnitPrice: listThinkingRate,
+        listCost: (calc.thinkingTokens * listThinkingRate) / 1_000_000,
+        baseEffectiveCost: calc.thinkingCostUsd,
+        rateCardUnitPrice: rateCard
+          ? rateCard.thinkingOutputUsdPer1m > 0
+            ? rateCard.thinkingOutputUsdPer1m
+            : rateCard.outputUsdPer1m
+          : null,
       },
     ];
 
     for (const comp of components) {
-      if (comp.tokens <= 0 && comp.effectiveCost <= 0) continue;
-      const eff = Number(comp.effectiveCost.toFixed(6));
-      const list = Number(Math.max(eff, comp.listCost).toFixed(6));
+      if (comp.tokens <= 0 && comp.baseEffectiveCost <= 0) continue;
+      let pricingCategory: Focus12PricingCategory = contractResolution.pricingCategory;
+      let contractedRaw = comp.baseEffectiveCost * discountMultiplier;
+
+      // If an effective rate card sets explicit unit prices lower than base effective cost
+      // (even when contractedDiscountPct is 0), honor the explicit contracted rate.
+      if (
+        rateCard &&
+        comp.rateCardUnitPrice !== null &&
+        comp.rateCardUnitPrice >= 0 &&
+        comp.tokens > 0
+      ) {
+        const rateCardRaw =
+          ((comp.tokens * comp.rateCardUnitPrice) / 1_000_000) * discountMultiplier;
+        if (rateCardRaw < contractedRaw - 1e-9) {
+          contractedRaw = rateCardRaw;
+          if (pricingCategory === 'Standard') {
+            pricingCategory = 'Negotiated';
+          }
+        }
+      }
+
+      const contracted = Number(Math.max(0, contractedRaw).toFixed(6));
+      const eff = contracted;
+      const list = Number(Math.max(eff, comp.baseEffectiveCost, comp.listCost).toFixed(6));
       records.push({
         BillingPeriodStart: billingPeriodStart,
         BillingPeriodEnd: billingPeriodEnd,
@@ -471,11 +711,12 @@ function buildFocus12RecordsFromBuckets(params: {
         ServiceName: focusProvider.serviceName as Focus12Record['ServiceName'],
         SkuId: calc.resolvedServed,
         SkuPriceId: comp.skuPriceId,
-        PricingCategory: 'Standard',
+        PricingCategory: pricingCategory,
         PricingUnit: '1M Tokens',
         PricingQuantity: Number((comp.tokens / 1_000_000).toFixed(6)),
         ListUnitPrice: Number(comp.listUnitPrice.toFixed(6)),
         ListCost: list,
+        ContractedCost: contracted,
         EffectiveCost: eff,
         BilledCost: eff,
         BillingCurrency: 'USD',
@@ -512,6 +753,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       now,
       timeZone,
       query.month,
+      query.from,
+      query.to,
     );
     const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
     const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
@@ -1324,14 +1567,18 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       now,
       timeZone,
       query.month,
+      query.from,
+      query.to,
     );
     const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
     const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
 
-    const [tree, catalog, allActiveOrgUsers] = await Promise.all([
+    const [tree, catalog, allActiveOrgUsers, pricingHistory, commitmentPools] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser }),
       services.repo.listModels(),
       services.repo.listUsers({ status: 'active' }),
+      services.repo.listModelPricingHistory(),
+      services.repo.listCommitmentPools({ status: 'active' }),
     ]);
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
@@ -1479,7 +1726,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const proration =
       query.month || query.range === 'last_month' || query.range === '30d'
         ? 1
-        : Math.min(1, daysInWindow / 30);
+        : Math.max(1 / 30, daysInWindow / 30);
     const seatBenchmark = opsSettings.seatBenchmarkUsdPerUser ?? 30;
 
     // Group BUs (or single Team when team-clamped) by Cost Center
@@ -1644,6 +1891,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       buById: buLookup,
       teamById: teamLookup,
       catalogById,
+      pricingHistory,
+      commitmentPools,
     });
 
     const response: ChargebackReportResponse = {
@@ -1676,7 +1925,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         totalFocusRows: allFocusRows.length,
       },
       costCenterRows,
-      focusPreview: allFocusRows.slice(0, 20),
+      focusPreview: allFocusRows.slice(0, 20) as unknown as Focus12Record[],
     };
 
     return response;
@@ -1698,14 +1947,18 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       now,
       timeZone,
       query.month,
+      query.from,
+      query.to,
     );
     const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
     const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
 
-    const [tree, catalog, allUsers] = await Promise.all([
+    const [tree, catalog, allUsers, pricingHistory, commitmentPools] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser }),
       services.repo.listModels(),
       services.repo.listUsers({ status: 'active' }),
+      services.repo.listModelPricingHistory(),
+      services.repo.listCommitmentPools({ status: 'active' }),
     ]);
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
@@ -1785,9 +2038,11 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       buById: buLookup,
       teamById: teamLookup,
       catalogById,
+      pricingHistory,
+      commitmentPools,
     });
 
-    const csv = buildFocus12Csv(records);
+    const csv = buildFocus12Csv(records as unknown as Focus12Record[]);
     const periodSlug = query.month || query.range;
     await recordAdminAudit(services, req, {
       action: 'logs.export',
@@ -1814,6 +2069,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     scopeId?: string;
     range: UsageTimeRange;
     month?: string;
+    from?: string;
+    to?: string;
   }): Promise<FinOpsDigestPayload> {
     const now = new Date();
     const opsSettings = await services.repo.getOpsSettings();
@@ -1825,6 +2082,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       now,
       timeZone,
       params.month,
+      params.from,
+      params.to,
     );
     const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso].sort()[0];
     const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
@@ -2113,6 +2372,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       scopeId: query.scopeId,
       range: query.range,
       month: query.month,
+      from: query.from,
+      to: query.to,
     });
   });
 

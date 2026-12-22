@@ -70,8 +70,45 @@ export function getDateKeyInTz(now: Date = new Date(), tz?: string | null): stri
   return `${y}-${m}-${d}`;
 }
 
-export function getBillingMonthInTz(now: Date = new Date(), tz?: string | null): string {
-  return getDateKeyInTz(now, tz).slice(0, 7);
+export function normalizeBillingCycleStartDay(raw?: number | null): number {
+  if (raw === null || raw === undefined || typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return 1;
+  }
+  const intVal = Math.trunc(raw);
+  return intVal >= 1 && intVal <= 28 ? intVal : 1;
+}
+
+export function getMonthKey(
+  now: Date = new Date(),
+  tz?: string | null,
+  billingCycleStartDay = 1,
+): string {
+  const dateKey = getDateKeyInTz(now, tz);
+  const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
+  if (startDay === 1) {
+    return dateKey.slice(0, 7);
+  }
+  const [yStr, mStr, dStr] = dateKey.split('-');
+  let cycleYear = Number(yStr);
+  let cycleMonth = Number(mStr);
+  const localDay = Number(dStr);
+  if (localDay < startDay) {
+    if (cycleMonth === 1) {
+      cycleYear -= 1;
+      cycleMonth = 12;
+    } else {
+      cycleMonth -= 1;
+    }
+  }
+  return `${String(cycleYear).padStart(4, '0')}-${String(cycleMonth).padStart(2, '0')}`;
+}
+
+export function getBillingMonthInTz(
+  now: Date = new Date(),
+  tz?: string | null,
+  billingCycleStartDay = 1,
+): string {
+  return getMonthKey(now, tz, billingCycleStartDay);
 }
 
 /**
@@ -118,17 +155,48 @@ export function getUtcDayStartIso(now: Date = new Date()): string {
   ).toISOString();
 }
 
-export function getMonthStartIsoInTz(now: Date = new Date(), tz?: string | null): string {
+export function getMonthStartIsoInTz(
+  now: Date = new Date(),
+  tz?: string | null,
+  billingCycleStartDay = 1,
+): string {
   const safeTz = normalizeTimeZone(tz);
-  if (safeTz === 'UTC') return getUtcMonthStartIso(now);
-  const monthKey = getBillingMonthInTz(now, safeTz);
-  return getLocalMidnightIsoInTz(`${monthKey}-01`, safeTz);
+  const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
+  if (safeTz === 'UTC' && startDay === 1) return getUtcMonthStartIso(now);
+  const monthKey = getMonthKey(now, safeTz, startDay);
+  return getLocalMidnightIsoInTz(`${monthKey}-${String(startDay).padStart(2, '0')}`, safeTz);
 }
 
 export function getDayStartIsoInTz(now: Date = new Date(), tz?: string | null): string {
   const safeTz = normalizeTimeZone(tz);
   if (safeTz === 'UTC') return getUtcDayStartIso(now);
   return getLocalMidnightIsoInTz(getDateKeyInTz(now, safeTz), safeTz);
+}
+
+export interface BillingPeriodKeys {
+  dayKey: string;
+  monthKey: string;
+  dayStartIso: string;
+  monthStartIso: string;
+}
+
+export function getPeriodKeys(
+  now: Date = new Date(),
+  tz?: string | null,
+  billingCycleStartDay = 1,
+): BillingPeriodKeys {
+  const safeTz = normalizeTimeZone(tz);
+  const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
+  const dayKey = getDateKeyInTz(now, safeTz);
+  const monthKey = getMonthKey(now, safeTz, startDay);
+  const dayStartIso = getDayStartIsoInTz(now, safeTz);
+  const monthStartIso = getMonthStartIsoInTz(now, safeTz, startDay);
+  return {
+    dayKey,
+    monthKey,
+    dayStartIso,
+    monthStartIso,
+  };
 }
 
 export interface BudgetCheckInput {
@@ -702,8 +770,10 @@ export class BudgetEngine {
     scope: EnforcementScope,
     scopeId: string,
     now: Date = new Date(),
+    billingCycleStartDay = 1,
   ): number {
-    const period = scope === 'user_daily' ? getUtcDateKey(now) : getUtcBillingMonth(now);
+    const period =
+      scope === 'user_daily' ? getUtcDateKey(now) : getMonthKey(now, 'UTC', billingCycleStartDay);
     return this.localInflight.get(this.inflightKey(scope, scopeId, period)) ?? 0;
   }
 
@@ -798,6 +868,7 @@ export class BudgetEngine {
         policy.maxCostUsdPerRequest > 0
           ? String(policy.maxCostUsdPerRequest)
           : '',
+      enforcement_mode: policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce',
     });
     if (policy.scopeType === 'user') {
       const dailyKey = `agy:policy:user_daily:${policy.scopeId}`;
@@ -812,6 +883,7 @@ export class BudgetEngine {
           alert2_pct: String(policy.alertPct2),
           downgrade_pct: String(policy.downgradePct),
           hard_stop_pct: String(policy.hardStopPct),
+          enforcement_mode: policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce',
         });
       } else {
         pipe.del(dailyKey);
@@ -1037,6 +1109,9 @@ export class BudgetEngine {
         settings.primaryDistributionChannel ?? 'ide_extension',
       runaway_hourly_usd_threshold: String(settings.runawayHourlyUsdThreshold ?? 15),
       min_client_version: settings.minClientVersion ?? '',
+      billing_cycle_start_day: String(
+        normalizeBillingCycleStartDay(settings.billingCycleStartDay ?? 1),
+      ),
     });
   }
 
@@ -1611,22 +1686,29 @@ export class BudgetEngine {
    * `SET ... EX <ttl> NX` so cold Memorystore starts/flushes reflect durable spend
    * without ever overwriting live counters updated by LiteLLM `callbacks.py`.
    */
-  private async getOrgTimeZone(): Promise<string> {
+  private async getOrgPeriodConfig(): Promise<{
+    timeZone: string;
+    billingCycleStartDay: number;
+  }> {
     try {
       const ops = await this.repo.getOpsSettings();
-      return normalizeTimeZone(ops.defaultResetTimezone);
+      return {
+        timeZone: normalizeTimeZone(ops.defaultResetTimezone),
+        billingCycleStartDay: normalizeBillingCycleStartDay(ops.billingCycleStartDay ?? 1),
+      };
     } catch {
-      return 'UTC';
+      return { timeZone: 'UTC', billingCycleStartDay: 1 };
     }
   }
 
   public async warmRedisSpendFromSql(now: Date = new Date()): Promise<void> {
     if (!this.redis) return;
-    const tz = await this.getOrgTimeZone();
-    const dayKey = getDateKeyInTz(now, tz);
-    const monthKey = getBillingMonthInTz(now, tz);
-    const monthStartIso = getMonthStartIsoInTz(now, tz);
-    const dayStartIso = getDayStartIsoInTz(now, tz);
+    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig();
+    const { dayKey, monthKey, monthStartIso, dayStartIso } = getPeriodKeys(
+      now,
+      timeZone,
+      billingCycleStartDay,
+    );
     const rollup = await this.repo.getScopeSpendSummary({ monthStartIso, dayStartIso });
 
     const pipe = this.redis.pipeline();
@@ -1720,9 +1802,8 @@ export class BudgetEngine {
     const snap = emptyLiveRedisSnapshot();
     if (!this.redis) return snap;
 
-    const tz = await this.getOrgTimeZone();
-    const dayKey = getDateKeyInTz(now, tz);
-    const monthKey = getBillingMonthInTz(now, tz);
+    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig();
+    const { dayKey, monthKey } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
     type EntryTarget = {
       key: string;
@@ -1788,9 +1869,8 @@ export class BudgetEngine {
   ): Promise<Map<EnforcementScope, number>> {
     const map = new Map<EnforcementScope, number>();
     if (!this.redis) return map;
-    const tz = await this.getOrgTimeZone();
-    const dayKey = getDateKeyInTz(now, tz);
-    const monthKey = getBillingMonthInTz(now, tz);
+    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig();
+    const { dayKey, monthKey } = getPeriodKeys(now, timeZone, billingCycleStartDay);
     const tuples: Array<[EnforcementScope, string]> = [
       ['user_daily', `agy:spend:user_daily:${user.userId}:${dayKey}`],
       ['user_monthly', `agy:spend:user_monthly:${user.userId}:${monthKey}`],
@@ -1845,12 +1925,25 @@ export class BudgetEngine {
     return fallback && fallback !== resolved ? fallback : null;
   }
 
-  private async loadScopeDescriptors(user: User, now: Date, tzOverride?: string): Promise<ScopeDescriptor[]> {
-    const tz = tzOverride ? normalizeTimeZone(tzOverride) : await this.getOrgTimeZone();
-    const dayKey = getDateKeyInTz(now, tz);
-    const monthKey = getBillingMonthInTz(now, tz);
-    const dayStartIso = getDayStartIsoInTz(now, tz);
-    const monthStartIso = getMonthStartIsoInTz(now, tz);
+  private async loadScopeDescriptors(
+    user: User,
+    now: Date,
+    tzOverride?: string,
+    billingCycleStartDayOverride?: number,
+  ): Promise<ScopeDescriptor[]> {
+    const periodCfg =
+      tzOverride !== undefined && billingCycleStartDayOverride !== undefined
+        ? {
+            timeZone: normalizeTimeZone(tzOverride),
+            billingCycleStartDay: normalizeBillingCycleStartDay(billingCycleStartDayOverride),
+          }
+        : await this.getOrgPeriodConfig();
+    const tz = tzOverride !== undefined ? normalizeTimeZone(tzOverride) : periodCfg.timeZone;
+    const cycleDay =
+      billingCycleStartDayOverride !== undefined
+        ? normalizeBillingCycleStartDay(billingCycleStartDayOverride)
+        : periodCfg.billingCycleStartDay;
+    const { dayKey, monthKey, dayStartIso, monthStartIso } = getPeriodKeys(now, tz, cycleDay);
 
     const [userPolicy, teamPolicy, buPolicy, orgPolicy, team, bu, org] = await Promise.all([
       this.repo.getBudgetPolicy('user', user.userId),
@@ -1989,9 +2082,9 @@ export class BudgetEngine {
     user: User,
     now: Date,
     tz = 'UTC',
+    billingCycleStartDay = 1,
   ): { keys: string[]; labels: EnforcementScope[]; tags: string[] } {
-    const day = getDateKeyInTz(now, tz);
-    const month = getBillingMonthInTz(now, tz);
+    const { dayKey: day, monthKey: month } = getPeriodKeys(now, tz, billingCycleStartDay);
     const tuples: Array<[EnforcementScope, string, string]> = [
       ['user_daily', `${user.userId}:${day}`, `user_daily:${user.userId}`],
       ['user_monthly', `${user.userId}:${month}`, `user:${user.userId}`],
@@ -2041,7 +2134,15 @@ export class BudgetEngine {
         this.repo.listModels(),
       ]);
       const orgTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
-      const descriptors = await this.loadScopeDescriptors(input.user, now, orgTz);
+      const billingCycleStartDay = normalizeBillingCycleStartDay(
+        opsSettings.billingCycleStartDay ?? 1,
+      );
+      const descriptors = await this.loadScopeDescriptors(
+        input.user,
+        now,
+        orgTz,
+        billingCycleStartDay,
+      );
 
       // Fetch live DB spend for every scope
       const spendByScope = new Map<EnforcementScope, number>();
@@ -2060,7 +2161,12 @@ export class BudgetEngine {
 
       if (this.redis) {
         try {
-          const { keys, labels, tags } = this.buildRedisScopeKeys(input.user, now, orgTz);
+          const { keys, labels, tags } = this.buildRedisScopeKeys(
+            input.user,
+            now,
+            orgTz,
+            billingCycleStartDay,
+          );
           const [luaRes, redisSpendByScope] = await Promise.all([
             this.evalLua(keys, [
               'CHECK_AND_RESERVE',
@@ -2079,6 +2185,9 @@ export class BudgetEngine {
           highestPct = Number(luaRes[2] ?? 0);
           const descMatch = descriptors.find((d) => d.scope === triggeredScope);
           triggeredPolicy = descMatch?.policy ?? null;
+          if (triggeredPolicy?.enforcementMode === 'shadow' && (action === 'BLOCK' || action === 'DOWNGRADE')) {
+            action = 'ALLOW';
+          }
 
           // Build scope snapshots merging live Redis counters with SQL ledger
           for (const d of descriptors) {
@@ -2180,14 +2289,17 @@ export class BudgetEngine {
           });
           alertsEmitted.push(...newlyEmitted);
 
-          if (pctProjected >= hardStopPct && action !== 'BLOCK') {
-            action = 'BLOCK';
-            triggeredScope = d.scope;
-            triggeredPolicy = policy;
-          } else if (pctProjected >= downgradePct && action === 'ALLOW') {
-            action = 'DOWNGRADE';
-            triggeredScope = d.scope;
-            triggeredPolicy = policy;
+          const isShadowMode = policy?.enforcementMode === 'shadow';
+          if (!isShadowMode) {
+            if (pctProjected >= hardStopPct && action !== 'BLOCK') {
+              action = 'BLOCK';
+              triggeredScope = d.scope;
+              triggeredPolicy = policy;
+            } else if (pctProjected >= downgradePct && action === 'ALLOW') {
+              action = 'DOWNGRADE';
+              triggeredScope = d.scope;
+              triggeredPolicy = policy;
+            }
           }
         }
 
@@ -2249,9 +2361,8 @@ export class BudgetEngine {
   ): Promise<{ scopesAfter: ScopeCheckSnapshot[]; additionalAlerts: BudgetAlertEvent[] }> {
     return this.runSerialized(async () => {
       const actualMicro = Math.max(0, Math.round(actualCostMicroUsd));
-      const orgTz = await this.getOrgTimeZone();
-      const dayKey = getDateKeyInTz(ctx.now, orgTz);
-      const monthKey = getBillingMonthInTz(ctx.now, orgTz);
+      const { timeZone: orgTz, billingCycleStartDay } = await this.getOrgPeriodConfig();
+      const { dayKey, monthKey } = getPeriodKeys(ctx.now, orgTz, billingCycleStartDay);
 
       if (ctx.usedRedis && this.redis) {
         const pairs: Array<[string, string]> = [

@@ -27,6 +27,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  FileText,
+  GitBranch,
   Layers,
   Search,
   ShieldAlert,
@@ -40,6 +42,7 @@ import {
 } from 'lucide-react';
 import {
   acknowledgeBudgetAlert,
+  buildExecutiveReportUrl,
   buildToolAnalyticsExportCsvUrl,
   buildTopSpendersCsvUrl,
   buildUsageExportCsvUrl,
@@ -52,6 +55,7 @@ import {
   getToolUsageAnalytics,
   getTopSpenders,
   getUsageAnalytics,
+  type ExtendedTokenUsageAnalyticsResponse,
   type ExtendedToolUsageAnalyticsResponse,
   type TopSpendersLeaderboardResponse,
 } from '../api/client';
@@ -125,7 +129,10 @@ const RANGE_OPTIONS: Array<{ id: UsageTimeRange; label: string }> = [
   { id: '7d', label: '7D' },
   { id: '14d', label: '14D' },
   { id: '30d', label: '30D' },
+  { id: '90d', label: '90D' },
   { id: 'mtd', label: 'MTD' },
+  { id: 'qtd', label: 'QTD' },
+  { id: 'ytd', label: 'YTD' },
   { id: 'last_month', label: 'Last mo' },
 ];
 
@@ -1159,6 +1166,7 @@ export function DashboardPage({
   const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('scope');
   const [adoptionTab, setAdoptionTab] = useState<AdoptionCardTab>('funnel');
   const [governanceTab, setGovernanceTab] = useState<GovernanceCardTab>('approvals');
+  const [attributionTab, setAttributionTab] = useState<'repo' | 'project'>('repo');
   const [efficiencyData, setEfficiencyData] = useState<FinOpsEfficiencyResponse | null>(null);
   const [loadingEfficiency, setLoadingEfficiency] = useState(false);
   const [efficiencyError, setEfficiencyError] = useState<string | null>(null);
@@ -1204,7 +1212,7 @@ export function DashboardPage({
   const [exportingTopSpendersCsv, setExportingTopSpendersCsv] = useState(false);
   const topSpendersAbortRef = useRef<AbortController | null>(null);
 
-  const [data, setData] = useState<TokenUsageAnalyticsResponse | null>(null);
+  const [data, setData] = useState<ExtendedTokenUsageAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
@@ -1828,6 +1836,20 @@ export function DashboardPage({
   );
   const isHistoricalWindow = Boolean(month || range === 'last_month');
   const isRollingWindow = !isHistoricalWindow && range !== 'mtd';
+  const statForecast =
+    forecast.statisticalForecast ??
+    (typeof forecast.p10EomUsd === 'number' &&
+    typeof forecast.p50EomUsd === 'number' &&
+    typeof forecast.p90EomUsd === 'number'
+      ? {
+          p10EomUsd: forecast.p10EomUsd,
+          p50EomUsd: forecast.p50EomUsd,
+          p90EomUsd: forecast.p90EomUsd,
+          exhaustionProbabilityPct: forecast.exhaustionProbabilityPct ?? 0,
+          weekdayAvgUsd: forecast.weekdayAvgUsd ?? 0,
+          weekendAvgUsd: forecast.weekendAvgUsd ?? 0,
+        }
+      : null);
   const activeCurrencyCode: DisplayCurrency = capabilities?.displayCurrency ?? 'USD';
   const activeExchangeRate =
     typeof capabilities?.exchangeRateToUsd === 'number' &&
@@ -1891,7 +1913,9 @@ export function DashboardPage({
           ? `Hard stop projected ${forecast.projectedHardStopDate}`
           : !isScopeUncapped && forecast.projectedDowngradeDate
             ? `90% downgrade projected ${forecast.projectedDowngradeDate}`
-            : `Est. EOM ${fmtMoney(forecast.projectedEomUsd, 0)} · ${fmtMoney(forecast.avgDailyBurnUsd)}/day`,
+            : !isHistoricalWindow && statForecast
+              ? `P10 ${fmtMoney(statForecast.p10EomUsd, 0)} · P50 ${fmtMoney(statForecast.p50EomUsd, 0)} · P90 ${fmtMoney(statForecast.p90EomUsd, 0)}`
+              : `Est. EOM ${fmtMoney(forecast.projectedEomUsd, 0)} · ${fmtMoney(forecast.avgDailyBurnUsd)}/day`,
     },
     {
       id: 'savings',
@@ -2119,7 +2143,7 @@ export function DashboardPage({
                   data-testid={`dashboard-range-${opt.id}`}
                   onClick={() => setRange(opt.id)}
                   className={cn(
-                    'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition-colors',
+                    'shrink-0 whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors',
                     !month && range === opt.id
                       ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
                       : 'text-mid hover:text-ink',
@@ -2180,6 +2204,26 @@ export function DashboardPage({
                   : undefined
               }
             />
+
+            {/* Executive Report (HTML) Export */}
+            <a
+              href={buildExecutiveReportUrl({
+                scopeType: scope.scopeType,
+                scopeId: scope.scopeId,
+                range,
+                month: month || undefined,
+                format: 'html',
+              })}
+              target="_blank"
+              rel="noopener noreferrer"
+              id="dashboard-executive-report"
+              data-testid="dashboard-executive-report"
+              title="Open print-ready Executive FinOps Report (HTML)"
+              className="ledger-btn-secondary h-9 text-xs"
+            >
+              <FileText className="size-3.5 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              Report
+            </a>
 
             {/* Unpaginated Chargeback CSV Export */}
             <button
@@ -2440,9 +2484,18 @@ export function DashboardPage({
           <WhatIfSimulatorTab
             baseline={efficiencyData.whatIfBaseline}
             scopeName={scope.scopeName}
+            scopeType={scope.scopeType}
+            scopeId={scope.scopeId}
+            tree={tree}
+            canEditPolicy={canEditPolicy}
             displayCurrency={activeCurrencyCode}
             exchangeRateToUsd={activeExchangeRate}
             onApplyInBudgets={() => onNavigate('budgets', { budgetsTab: 'structure' })}
+            onPolicyApplied={() => {
+              void loadStructure();
+              void loadDashboard(true);
+              void loadEfficiency();
+            }}
           />
         ) : null
       ) : dashTab === 'chargeback' ? (
@@ -2462,8 +2515,16 @@ export function DashboardPage({
             exchangeRateToUsd={activeExchangeRate}
             canSendDigest={isOrgAdmin || isBuAdmin}
             canEditPolicy={canEditPolicy}
+            isOrgAdmin={isOrgAdmin}
+            tree={tree}
+            models={models}
             onOpenScopePolicy={openPolicyByScope}
             onOpenSettings={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+            onChargebackRefresh={() => {
+              void loadStructure();
+              void loadChargeback();
+              void loadDashboard(true);
+            }}
           />
         ) : null
       ) : (
@@ -2512,6 +2573,48 @@ export function DashboardPage({
               }}
               onOpenBenchmarkSettings={() => onNavigate('gateway', { gatewayTab: 'ops' })}
             />
+
+            {!isHistoricalWindow && statForecast ? (
+              <div
+                data-testid="dashboard-statistical-forecast-strip"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/55 px-5 py-2 text-xs text-mid"
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-tabular">
+                  <span className="font-sans font-semibold text-ink">
+                    P10 / P50 / P90 EOM Forecast
+                  </span>
+                  <span>
+                    P10 <strong className="text-ink">{fmtMoney(statForecast.p10EomUsd, 0)}</strong>
+                  </span>
+                  <span className="text-muted">·</span>
+                  <span>
+                    P50 <strong className="text-plot">{fmtMoney(statForecast.p50EomUsd, 0)}</strong>
+                  </span>
+                  <span className="text-muted">·</span>
+                  <span>
+                    P90 <strong className="text-ink">{fmtMoney(statForecast.p90EomUsd, 0)}</strong>
+                  </span>
+                  {!isScopeUncapped && scope.effectiveLimitUsd ? (
+                    <>
+                      <span className="text-muted">·</span>
+                      <span
+                        className={
+                          statForecast.exhaustionProbabilityPct >= 50
+                            ? 'font-medium text-status-alert'
+                            : 'text-muted'
+                        }
+                      >
+                        {statForecast.exhaustionProbabilityPct.toFixed(0)}% cap-exhaustion risk
+                      </span>
+                    </>
+                  ) : null}
+                </div>
+                <span className="font-mono-tabular text-[11px] text-muted">
+                  Weekday avg {fmtMoney(statForecast.weekdayAvgUsd)}/d · Weekend{' '}
+                  {fmtMoney(statForecast.weekendAvgUsd)}/d
+                </span>
+              </div>
+            ) : null}
 
             {isRollingWindow ? (
               <div
@@ -2953,6 +3056,200 @@ export function DashboardPage({
               ) : null}
             </article>
           </section>
+
+          {/* ROW 3B: Calm Repo & Project Attribution / AI CoE Outcomes Card */}
+          {data.aiCoeOutcomes || data.attribution ? (
+            <section
+              aria-label="Repo and project attribution and AI CoE outcomes"
+              data-testid="dashboard-attribution-outcomes-card"
+              className="preline-card grid grid-cols-1 divide-y divide-line overflow-hidden lg:grid-cols-12 lg:divide-x lg:divide-y-0"
+            >
+              {/* Left: AI CoE Outcomes */}
+              <div className="flex flex-col justify-between p-5 lg:col-span-5">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-ink">AI CoE outcomes</h2>
+                    {data.aiCoeOutcomes ? (
+                      <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                        {formatPercent(data.aiCoeOutcomes.successRatePct, 1)} success
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="mt-0.5 text-xs text-muted">
+                    Unit cost per completed turn and spend lost to errors or policy blocks.
+                  </p>
+
+                  {data.aiCoeOutcomes ? (
+                    <div className="mt-4 grid grid-cols-2 gap-3">
+                      <div className="rounded-xl border border-line bg-paper/70 p-3.5">
+                        <span className="text-[11px] font-medium text-muted">
+                          Cost / completed req
+                        </span>
+                        <p
+                          data-testid="outcomes-cost-per-completed"
+                          title={
+                            formatUsdSubtitle(data.aiCoeOutcomes.costPerCompletedRequestUsd, 4) ??
+                            undefined
+                          }
+                          className="mt-1 font-mono-tabular text-lg font-semibold text-ink"
+                        >
+                          {fmtMoney(
+                            data.aiCoeOutcomes.costPerCompletedRequestUsd,
+                            activeCurrencyCode === 'USD' ? 4 : undefined,
+                          )}
+                        </p>
+                        <span className="font-mono-tabular text-[11px] text-muted">
+                          {data.aiCoeOutcomes.completedRequests.toLocaleString('en-US')} completed
+                        </span>
+                      </div>
+
+                      <div className="rounded-xl border border-line bg-paper/70 p-3.5">
+                        <span className="text-[11px] font-medium text-muted">
+                          Error-loop waste
+                        </span>
+                        <p
+                          data-testid="outcomes-error-loop-waste"
+                          title={
+                            formatUsdSubtitle(data.aiCoeOutcomes.errorLoopWasteUsd, 2) ?? undefined
+                          }
+                          className={cn(
+                            'mt-1 font-mono-tabular text-lg font-semibold',
+                            data.aiCoeOutcomes.errorLoopWasteUsd > 0
+                              ? 'text-status-alert'
+                              : 'text-positive',
+                          )}
+                        >
+                          {fmtMoney(data.aiCoeOutcomes.errorLoopWasteUsd)}
+                        </p>
+                        <span className="font-mono-tabular text-[11px] text-muted">
+                          {data.aiCoeOutcomes.erroredRequests.toLocaleString('en-US')} error/blocked
+                        </span>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+
+                {data.attribution?.byWorkflow && data.attribution.byWorkflow.length > 0 ? (
+                  <div className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-line pt-3">
+                    <span className="text-[11px] font-medium text-muted">Workflows:</span>
+                    {data.attribution.byWorkflow.slice(0, 4).map((wf) => (
+                      <span
+                        key={wf.key}
+                        className="rounded-full border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-mid"
+                      >
+                        {wf.label} · {wf.sharePct.toFixed(0)}%
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Right: Top Repositories / Projects Attribution */}
+              <div className="flex flex-col p-5 lg:col-span-7">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <GitBranch className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                    <h2 className="text-sm font-semibold text-ink">
+                      Repo &amp; project attribution
+                    </h2>
+                  </div>
+
+                  <div
+                    role="tablist"
+                    aria-label="Attribution dimension"
+                    className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={attributionTab === 'repo'}
+                      onClick={() => setAttributionTab('repo')}
+                      className={cn(
+                        'rounded-md px-2.5 py-0.5 font-medium transition-colors',
+                        attributionTab === 'repo'
+                          ? 'bg-card text-ink shadow-2xs'
+                          : 'text-mid hover:text-ink',
+                      )}
+                    >
+                      Repositories
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={attributionTab === 'project'}
+                      onClick={() => setAttributionTab('project')}
+                      className={cn(
+                        'rounded-md px-2.5 py-0.5 font-medium transition-colors',
+                        attributionTab === 'project'
+                          ? 'bg-card text-ink shadow-2xs'
+                          : 'text-mid hover:text-ink',
+                      )}
+                    >
+                      Projects
+                    </button>
+                  </div>
+                </div>
+
+                {(() => {
+                  const rows =
+                    attributionTab === 'repo'
+                      ? (data.attribution?.byRepo ?? [])
+                      : (data.attribution?.byProject ?? []);
+                  const maxUsd = Math.max(0.000001, ...rows.map((r) => r.totalUsd));
+                  if (rows.length === 0) {
+                    return (
+                      <p className="mt-6 text-xs text-muted">
+                        Send <code className="font-mono-tabular">X-AGY-Repo</code> or{' '}
+                        <code className="font-mono-tabular">X-AGY-Project</code> headers from IDE or
+                        CI agents to attribute spend by codebase.
+                      </p>
+                    );
+                  }
+                  return (
+                    <div className="mt-3.5 space-y-2">
+                      {rows.slice(0, 5).map((r) => {
+                        const widthPct = Math.max(4, Math.min(100, (r.totalUsd / maxUsd) * 100));
+                        return (
+                          <div
+                            key={r.key}
+                            className="relative overflow-hidden rounded-lg border border-line bg-card px-3 py-2 text-xs"
+                          >
+                            <div
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-y-0 left-0 bg-blue-1/75 dark:bg-blue-1/40"
+                              style={{ width: `${widthPct}%` }}
+                            />
+                            <div className="relative flex items-center justify-between gap-3">
+                              <div className="min-w-0 flex-1">
+                                <span
+                                  className="block truncate font-mono-tabular font-medium text-ink"
+                                  title={r.label}
+                                >
+                                  {r.label}
+                                </span>
+                                <span className="text-[11px] text-muted">
+                                  {r.requestCount.toLocaleString('en-US')} reqs ·{' '}
+                                  {pluralize(r.activeUsersCount, 'dev')}
+                                </span>
+                              </div>
+                              <div className="shrink-0 text-right font-mono-tabular">
+                                <span className="block font-semibold text-ink">
+                                  {fmtMoney(r.totalUsd)}
+                                </span>
+                                <span className="text-[11px] text-muted">
+                                  {r.sharePct.toFixed(0)}%
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+            </section>
+          ) : null}
 
           {/* ROW 4: Unified Drill-Down Breakdown (Org -> BU -> Team -> User | Models | Daily Ledger) */}
           <section
@@ -3549,7 +3846,49 @@ export function DashboardPage({
                             >
                               {fmtMoney(row.spendUsd)}
                             </div>
-                            {isRollingWindow ? (
+                            {!isHistoricalWindow && statForecast ? (
+              <div
+                data-testid="dashboard-statistical-forecast-strip"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/55 px-5 py-2 text-xs text-mid"
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-tabular">
+                  <span className="font-sans font-semibold text-ink">
+                    P10 / P50 / P90 EOM Forecast
+                  </span>
+                  <span>
+                    P10 <strong className="text-ink">{fmtMoney(statForecast.p10EomUsd, 0)}</strong>
+                  </span>
+                  <span className="text-muted">·</span>
+                  <span>
+                    P50 <strong className="text-plot">{fmtMoney(statForecast.p50EomUsd, 0)}</strong>
+                  </span>
+                  <span className="text-muted">·</span>
+                  <span>
+                    P90 <strong className="text-ink">{fmtMoney(statForecast.p90EomUsd, 0)}</strong>
+                  </span>
+                  {!isScopeUncapped && scope.effectiveLimitUsd ? (
+                    <>
+                      <span className="text-muted">·</span>
+                      <span
+                        className={
+                          statForecast.exhaustionProbabilityPct >= 50
+                            ? 'font-medium text-status-alert'
+                            : 'text-muted'
+                        }
+                      >
+                        {statForecast.exhaustionProbabilityPct.toFixed(0)}% cap-exhaustion risk
+                      </span>
+                    </>
+                  ) : null}
+                </div>
+                <span className="font-mono-tabular text-[11px] text-muted">
+                  Weekday avg {fmtMoney(statForecast.weekdayAvgUsd)}/d · Weekend{' '}
+                  {fmtMoney(statForecast.weekendAvgUsd)}/d
+                </span>
+              </div>
+            ) : null}
+
+            {isRollingWindow ? (
                               <div className="text-[11px] text-muted">
                                 MTD {fmtMoney(row.mtdSpendUsd)}
                               </div>

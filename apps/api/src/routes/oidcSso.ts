@@ -217,6 +217,7 @@ function synthesizeFallbackPrimarySource(
     gcp_cloud_identity: 'Google Cloud Identity',
     entra_id: 'Microsoft Entra ID',
     generic_oidc: 'Generic OIDC SSO',
+    saml_sso: 'SAML 2.0 SSO',
     standalone_local: 'Standalone Local',
     self_serve: 'Self-Serve Auth',
   };

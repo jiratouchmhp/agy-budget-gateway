@@ -30,9 +30,11 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Upload,
   UserMinus,
   UserPlus,
   Users,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -43,9 +45,11 @@ import {
   getModels,
   getOpsSettings,
   getPaginatedUsers,
+  importUsersCsv,
   revokeUser,
   updateUser,
   type BulkApplyCapResponse,
+  type BulkCsvUserImportResponse,
 } from '../api/client';
 import { AssignMembersDrawer, type AssignMembersTarget } from '../components/AssignMembersDrawer';
 import { BudgetBar } from '../components/BudgetBar';
@@ -276,6 +280,15 @@ export function BudgetsWorkspace({
   const [bulkPreviewing, setBulkPreviewing] = useState(false);
   const [bulkSaving, setBulkSaving] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
+
+  // Bulk CSV User Import modal state
+  const [csvImportOpen, setCsvImportOpen] = useState(false);
+  const [csvText, setCsvText] = useState('');
+  const [csvPreview, setCsvPreview] = useState<BulkCsvUserImportResponse | null>(null);
+  const [csvPreviewing, setCsvPreviewing] = useState(false);
+  const [csvImporting, setCsvImporting] = useState(false);
+  const [csvError, setCsvError] = useState<string | null>(null);
+  const csvFileInputRef = useRef<HTMLInputElement>(null);
 
   function selectBudgetsTab(next: BudgetsTab) {
     setActiveTab(next);
@@ -779,6 +792,86 @@ export function BudgetsWorkspace({
       });
     } finally {
       setBulkUserBusy(false);
+    }
+  }
+
+  function openCsvImportModal() {
+    setCsvError(null);
+    setCsvPreview(null);
+    setCsvText('');
+    setCsvImportOpen(true);
+  }
+
+  function handleInsertSampleCsv() {
+    const sampleTeamId = activeTeamsInScope[0]?.teamId ?? manageableTeams[0]?.teamId ?? 'team-core';
+    setCsvText(
+      [
+        'email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit',
+        `alex.chen@company.example.com,Alex Chen,${sampleTeamId},developer,200,25`,
+        `priya.patel@company.example.com,Priya Patel,${sampleTeamId},team_manager,350,40`,
+      ].join('\n'),
+    );
+    setCsvPreview(null);
+    setCsvError(null);
+  }
+
+  async function handleCsvFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setCsvText(content);
+      setCsvPreview(null);
+      setCsvError(null);
+    } catch {
+      setCsvError('Unable to read selected CSV file.');
+    } finally {
+      if (csvFileInputRef.current) {
+        csvFileInputRef.current.value = '';
+      }
+    }
+  }
+
+  async function handleCsvDryRunPreview() {
+    if (!csvText.trim()) {
+      setCsvError('Paste CSV rows or upload a .csv file first.');
+      return;
+    }
+    setCsvError(null);
+    setCsvPreviewing(true);
+    try {
+      const preview = await importUsersCsv(csvText, true);
+      setCsvPreview(preview);
+    } catch (err) {
+      setCsvPreview(null);
+      setCsvError(err instanceof Error ? err.message : 'Unable to validate CSV import.');
+    } finally {
+      setCsvPreviewing(false);
+    }
+  }
+
+  async function handleCsvConfirmImport() {
+    if (!csvText.trim()) return;
+    setCsvError(null);
+    setCsvImporting(true);
+    try {
+      const result = await importUsersCsv(csvText, false);
+      pushToast({
+        variant: result.errors.length > 0 ? 'warning' : 'success',
+        title: `Imported ${result.created + result.updated} users (${result.created} created, ${result.updated} updated)`,
+        description:
+          result.skipped > 0
+            ? `${pluralize(result.skipped, 'row')} skipped due to validation rules.`
+            : 'Directory users and budget policies synced to Redis.',
+      });
+      setCsvImportOpen(false);
+      setCsvPreview(null);
+      setCsvText('');
+      await Promise.all([loadPeople(), loadStructure(true), loadActiveOrgAdminCount()]);
+    } catch (err) {
+      setCsvError(err instanceof Error ? err.message : 'Bulk CSV user import failed.');
+    } finally {
+      setCsvImporting(false);
     }
   }
 
@@ -2206,6 +2299,19 @@ export function BudgetsWorkspace({
                   CSV
                 </a>
 
+                {canManageUsers ? (
+                  <button
+                    type="button"
+                    id="people-import-csv-btn"
+                    data-testid="people-import-csv-btn"
+                    onClick={openCsvImportModal}
+                    className="ledger-btn-secondary h-9 px-3 text-[12.5px]"
+                  >
+                    <Upload className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    Import CSV
+                  </button>
+                ) : null}
+
                 <button
                   type="button"
                   onClick={() => void loadPeople()}
@@ -3362,6 +3468,208 @@ export function BudgetsWorkspace({
           ) : null}
         </form>
       </SlideOverDrawer>
+
+      {/* Bulk CSV User Import Modal */}
+      {csvImportOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="csv-import-modal-title"
+          data-testid="people-csv-import-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-[2px] dark:bg-black/65"
+          onClick={() => !csvImporting && !csvPreviewing && setCsvImportOpen(false)}
+        >
+          <div
+            className="preline-card w-full max-w-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <div>
+                <h2 id="csv-import-modal-title" className="text-[15px] font-semibold text-ink">
+                  Import Users via CSV
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  Columns:{' '}
+                  <code className="font-mono-tabular text-mid">
+                    email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit
+                  </code>
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close CSV import dialog"
+                disabled={csvImporting || csvPreviewing}
+                onClick={() => setCsvImportOpen(false)}
+                className="rounded-md p-1 text-muted hover:bg-well hover:text-ink disabled:opacity-50"
+              >
+                <X className="size-4" strokeWidth={1.8} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5">
+              {csvError ? (
+                <div
+                  role="alert"
+                  data-testid="csv-import-error"
+                  className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
+                >
+                  {csvError}
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={csvFileInputRef}
+                    type="file"
+                    accept=".csv,text/csv"
+                    onChange={(e) => void handleCsvFileChange(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    data-testid="btn-csv-upload-file"
+                    onClick={() => csvFileInputRef.current?.click()}
+                    className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                  >
+                    <Upload className="size-3.5" aria-hidden="true" />
+                    Upload .csv File
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-csv-insert-sample"
+                    onClick={handleInsertSampleCsv}
+                    className="text-xs font-medium text-plot hover:underline"
+                  >
+                    Insert sample rows
+                  </button>
+                </div>
+                <span className="text-[11px] text-muted">Up to 5,000 rows per batch</span>
+              </div>
+
+              <div>
+                <label htmlFor="csv-import-textarea" className="sr-only">
+                  CSV content
+                </label>
+                <textarea
+                  id="csv-import-textarea"
+                  data-testid="csv-import-textarea"
+                  rows={7}
+                  value={csvText}
+                  onChange={(e) => {
+                    setCsvText(e.target.value);
+                    setCsvPreview(null);
+                  }}
+                  placeholder={
+                    'email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit\nalex@company.com,Alex Chen,team-platform,developer,200,25'
+                  }
+                  className="ledger-input font-mono-tabular text-[11.5px] leading-relaxed"
+                />
+              </div>
+
+              {csvPreview ? (
+                <div
+                  data-testid="csv-import-preview"
+                  className="space-y-3 rounded-xl border border-accent-border bg-accent-subtle/35 p-4 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-ink">Dry-Run Validation Summary</span>
+                    <span className="font-mono-tabular text-[11px] text-mid">
+                      {pluralize(csvPreview.totalRows, 'data row')} scanned
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5 text-center">
+                    <div className="rounded-lg border border-line bg-card px-3 py-2">
+                      <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                        Create
+                      </p>
+                      <p className="mt-0.5 font-mono-tabular text-base font-semibold text-positive">
+                        {csvPreview.created}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-line bg-card px-3 py-2">
+                      <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                        Update
+                      </p>
+                      <p className="mt-0.5 font-mono-tabular text-base font-semibold text-plot">
+                        {csvPreview.updated}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-line bg-card px-3 py-2">
+                      <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                        Skipped
+                      </p>
+                      <p
+                        className={cn(
+                          'mt-0.5 font-mono-tabular text-base font-semibold',
+                          csvPreview.skipped > 0 ? 'text-status-alert' : 'text-mid',
+                        )}
+                      >
+                        {csvPreview.skipped}
+                      </p>
+                    </div>
+                  </div>
+
+                  {csvPreview.errors.length > 0 ? (
+                    <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-status-alert-border bg-card p-2.5 font-mono-tabular text-[11px]">
+                      {csvPreview.errors.slice(0, 20).map((errItem, idx) => (
+                        <p key={`${errItem.row}-${idx}`} className="text-status-alert">
+                          Row {errItem.row}
+                          {errItem.email ? ` (${errItem.email})` : ''}: {errItem.message}
+                        </p>
+                      ))}
+                      {csvPreview.errors.length > 20 ? (
+                        <p className="text-muted">
+                          …and {csvPreview.errors.length - 20} more validation warnings
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/60 px-5 py-3.5">
+              <button
+                type="button"
+                disabled={csvPreviewing || csvImporting}
+                onClick={() => setCsvImportOpen(false)}
+                className="ledger-btn-secondary text-xs"
+              >
+                Cancel
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  id="btn-csv-dryrun"
+                  data-testid="btn-csv-dryrun"
+                  disabled={csvPreviewing || csvImporting || !csvText.trim()}
+                  onClick={() => void handleCsvDryRunPreview()}
+                  className="ledger-btn-secondary text-xs"
+                >
+                  {csvPreviewing ? 'Validating…' : 'Dry-Run Preview'}
+                </button>
+                <button
+                  type="button"
+                  id="btn-csv-confirm-import"
+                  data-testid="btn-csv-confirm-import"
+                  disabled={
+                    csvImporting ||
+                    csvPreviewing ||
+                    !csvPreview ||
+                    csvPreview.created + csvPreview.updated === 0
+                  }
+                  onClick={() => void handleCsvConfirmImport()}
+                  className="ledger-btn-primary text-xs"
+                >
+                  {csvImporting ? 'Importing…' : 'Confirm Import'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Explicit Offboard Confirmation Modal */}
       {confirmOffboardUser ? (

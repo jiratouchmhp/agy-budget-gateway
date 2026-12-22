@@ -15,6 +15,7 @@ export const IdpProviderSchema = z.enum([
   'gcp_cloud_identity',
   'entra_id',
   'generic_oidc',
+  'saml_sso',
   'standalone_local',
   'self_serve',
 ]);
@@ -110,6 +111,8 @@ export const TopUpScopeTypeSchema = z.enum(['user', 'team', 'bu']);
 export const BudgetStatusSchema = z.enum(['healthy', 'alert', 'downgraded', 'blocked']);
 
 export const BudgetDecisionSchema = z.enum(['ALLOW', 'DOWNGRADE', 'BLOCK']);
+
+export const BudgetEnforcementModeSchema = z.enum(['enforce', 'shadow']);
 
 export const ModelProviderSchema = z.enum([
   'google',
@@ -278,6 +281,47 @@ const OptionalNullableIsoDatetimeSchema = z
       .trim()
       .datetime({ offset: true, message: 'Must be a valid ISO-8601 datetime with timezone offset' }),
   ])
+  .transform((val) => (val === '' ? null : val));
+
+const IsoDateOrDatetimeSchema = z
+  .string()
+  .trim()
+  .refine(
+    (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) || !Number.isNaN(Date.parse(v)),
+    'Must be a valid YYYY-MM-DD date or ISO-8601 datetime',
+  );
+
+const OptionalNullableIsoDateOrDatetimeSchema = z
+  .union([z.literal(''), z.null(), IsoDateOrDatetimeSchema])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalQueryDateYmdSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD'),
+  ])
+  .transform((val) => (val === '' || val === null ? undefined : val))
+  .optional();
+
+const OptionalNullableSamlEntityIdSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine((v) => !/[\r\n\0]/.test(v), 'SAML Entity ID must not contain control characters'),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableSamlCertSchema = z
+  .union([z.literal(''), z.null(), z.string().trim().min(16).max(16_384)])
   .transform((val) => (val === '' ? null : val));
 
 const OptionalQueryIsoDatetimeSchema = z
@@ -743,6 +787,8 @@ export const UserSchema = z.object({
   identityConflict: z.boolean().optional(),
   identityConflictDetail: z.string().nullable().optional(),
   hasLocalPassword: z.boolean().optional(),
+  mfaEnabled: z.boolean().optional(),
+  mustChangePassword: z.boolean().optional(),
   sessionVersion: z.number().int().min(1).optional(),
   lastIdpSyncAt: z.string(),
   createdAt: z.string(),
@@ -816,6 +862,7 @@ export const CreateUserInputSchema = z.object({
   monthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   dailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   password: z.string().min(10).max(128).optional(),
+  mustChangePassword: z.boolean().optional(),
 });
 
 export const UpdateUserInputSchema = z.object({
@@ -829,10 +876,12 @@ export const UpdateUserInputSchema = z.object({
   authoritativeSourceId: OptionalNullableSourceIdSchema.optional(),
   identityConflict: z.boolean().optional(),
   identityConflictDetail: z.string().trim().max(500).nullable().optional(),
+  mustChangePassword: z.boolean().optional(),
 });
 
 export const AdminSetUserPasswordInputSchema = z.object({
   password: z.string().min(10).max(128),
+  mustChangePassword: z.boolean().optional(),
 });
 
 export type AdminSetUserPasswordInput = z.infer<typeof AdminSetUserPasswordInputSchema>;
@@ -906,6 +955,7 @@ export const BudgetPolicySchema = z.object({
   maxToolSchemaEstTokens: z.number().int().min(0).max(10_000_000).nullable().optional(),
   maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
   maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
+  enforcementMode: BudgetEnforcementModeSchema.optional(),
   updatedBy: z.string().nullable(),
   updatedAt: z.string(),
 });
@@ -934,6 +984,7 @@ export const UpsertBudgetPolicyInputSchema = z
     maxToolSchemaEstTokens: z.number().int().min(0).max(10_000_000).nullable().optional(),
     maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
     maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
+    enforcementMode: BudgetEnforcementModeSchema.optional(),
     updatedBy: z.string().trim().max(120).optional(),
   })
   .refine((val) => val.alertPct1 <= val.alertPct2, {
@@ -973,7 +1024,19 @@ export const BulkApplyBudgetInputSchema = z
 
 export const BulkApplyCapInputSchema = BulkApplyBudgetInputSchema;
 
-export const UsageTimeRangeSchema = z.enum(['1d', '7d', '14d', '30d', 'mtd', 'last_month']);
+export const UsageTimeRangeSchema = z.enum([
+  '1d',
+  '7d',
+  '14d',
+  '30d',
+  '90d',
+  'mtd',
+  'last_month',
+  'qtd',
+  'ytd',
+  '12m',
+  'custom',
+]);
 
 const BillingMonthParamSchema = z
   .string()
@@ -984,6 +1047,8 @@ const BillingMonthParamSchema = z
 export const OverviewQuerySchema = z.object({
   range: UsageTimeRangeSchema.default('14d'),
   month: BillingMonthParamSchema,
+  from: OptionalQueryDateYmdSchema,
+  to: OptionalQueryDateYmdSchema,
   scopeType: z.enum(['org', 'bu', 'team']).optional(),
   scopeId: z.string().trim().min(1).max(128).optional(),
   source: TelemetrySourceIdSchema.default('all'),
@@ -1030,6 +1095,8 @@ export const UsageAnalyticsQuerySchema = z.object({
   scopeId: z.string().trim().min(1).max(128).optional(),
   range: UsageTimeRangeSchema.default('mtd'),
   month: BillingMonthParamSchema,
+  from: OptionalQueryDateYmdSchema,
+  to: OptionalQueryDateYmdSchema,
   source: TelemetrySourceIdSchema.default('all'),
   provider: ModelProviderFilterSchema.default('all'),
   modelId: z.string().trim().max(128).optional(),
@@ -1607,6 +1674,7 @@ export const OpsSettingsSchema = z.object({
   topupBuAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
   topupOrgAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
   minClientVersion: z.string().nullable().optional().default(null),
+  billingCycleStartDay: z.number().int().min(1).max(28).optional().default(1),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -1660,6 +1728,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
     .union([z.literal(''), z.null(), z.string().trim().max(64)])
     .transform((val) => (val === '' ? null : val))
     .optional(),
+  billingCycleStartDay: z.number().int().min(1).max(28).optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
@@ -1779,6 +1848,9 @@ export const IdpConfigSchema = z.object({
   oidcScopes: z.string().optional().default(''),
   oidcAcrValues: z.string().optional().default(''),
   oidcCitizenIdClaim: z.string().optional().default(''),
+  samlEntityId: z.string().nullable().optional().default(null),
+  samlSsoUrl: z.string().nullable().optional().default(null),
+  samlCertificatePem: z.string().nullable().optional().default(null),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
   roleManagementMode: IdpRoleManagementModeSchema.optional().default('platform_managed'),
   defaultTeamId: z.string().nullable().default(null),
@@ -1815,6 +1887,9 @@ export const UpdateIdpConfigInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
@@ -1856,6 +1931,9 @@ export const IdpSourceConfigSchema = z.object({
   oidcScopes: z.string().default(''),
   oidcAcrValues: z.string().default(''),
   oidcCitizenIdClaim: z.string().default(''),
+  samlEntityId: z.string().nullable().optional().default(null),
+  samlSsoUrl: z.string().nullable().optional().default(null),
+  samlCertificatePem: z.string().nullable().optional().default(null),
   clientSecretRef: z.string().nullable().optional().default(null),
   scimEnabled: z.boolean().optional().default(false),
   scimTokenConfigured: z.boolean().optional().default(false),
@@ -1900,6 +1978,9 @@ export const CreateIdpSourceInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).default(''),
   oidcAcrValues: z.string().trim().max(256).default(''),
   oidcCitizenIdClaim: z.string().trim().max(64).default(''),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional().default(null),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional().default(null),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional().default(null),
   scimEnabled: z.boolean().optional().default(false),
   allowLocalSelfRegistration: z.boolean().default(false),
@@ -1933,6 +2014,9 @@ export const UpdateIdpSourceInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
   scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
@@ -2224,6 +2308,9 @@ export const IdpTestConnectionInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
   scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
@@ -2352,6 +2439,15 @@ export const RevokeUserInputSchema = z.object({
 // (g) Observability, Overview Stats & Live Gateway Simulation Schemas
 // ---------------------------------------------------------------------------
 
+export const FinOpsWorkflowTypeSchema = z.enum([
+  'interactive_ide',
+  'ci_agent',
+  'background_subagent',
+  'api',
+]);
+
+export const WorkflowTypeSchema = FinOpsWorkflowTypeSchema;
+
 export const FinOpsEventSchema = z.object({
   eventId: z.string(),
   requestId: z.string(),
@@ -2378,6 +2474,10 @@ export const FinOpsEventSchema = z.object({
   cacheSavingsUsd: z.number().min(0),
   latencyMs: z.number().int().min(0),
   httpStatus: z.number().int(),
+  repoSlug: z.string().nullable().optional(),
+  projectTag: z.string().nullable().optional(),
+  workflowType: FinOpsWorkflowTypeSchema.nullable().optional(),
+  conversationId: z.string().nullable().optional(),
 });
 
 export const SocTriageStatusSchema = z.enum([
@@ -2775,6 +2875,10 @@ export const FinOpsLogsQuerySchema = z.object({
   modelId: z.string().trim().optional(),
   budgetAction: BudgetDecisionSchema.optional(),
   httpStatusClass: FinOpsStatusClassSchema.optional(),
+  repoSlug: z.string().trim().max(256).optional(),
+  projectTag: z.string().trim().max(128).optional(),
+  workflowType: FinOpsWorkflowTypeSchema.optional(),
+  conversationId: z.string().trim().max(128).optional(),
   search: z.string().trim().optional(),
   from: OptionalQueryIsoDatetimeSchema,
   to: OptionalQueryIsoDatetimeSchema,
@@ -2886,6 +2990,9 @@ export const BootstrapIdpConfigSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
@@ -2975,6 +3082,7 @@ export const OpsCapabilitiesSchema = z.object({
   hostedCloudIdeUrl: z.string().nullable().optional(),
   displayCurrency: DisplayCurrencySchema.optional().default('USD'),
   exchangeRateToUsd: z.number().positive().max(100_000).optional().default(1),
+  billingCycleStartDay: z.number().int().min(1).max(28).optional(),
   deployedPromptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   enabledOidcSources: z.array(EnabledOidcSourceSummarySchema).optional(),
 });
@@ -3048,6 +3156,9 @@ export const OnboardingTestIdpInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
   allowedDomains: z
     .array(NormalizedDomainSchema)
     .max(50)
@@ -3090,6 +3201,9 @@ export const OnboardingSaveIdpInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
   scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
@@ -3295,6 +3409,8 @@ export const FinOpsEfficiencyQuerySchema = z.object({
   scopeId: z.string().trim().min(1).max(128).optional(),
   range: UsageTimeRangeSchema.default('14d'),
   month: BillingMonthParamSchema,
+  from: OptionalQueryDateYmdSchema,
+  to: OptionalQueryDateYmdSchema,
   source: TelemetrySourceIdSchema.default('all'),
   provider: ModelProviderFilterSchema.default('all'),
   modelId: z.string().trim().max(128).optional(),
@@ -3306,6 +3422,8 @@ export const ChargebackQuerySchema = z.object({
   scopeId: z.string().trim().min(1).max(128).optional(),
   range: UsageTimeRangeSchema.default('mtd'),
   month: BillingMonthParamSchema,
+  from: OptionalQueryDateYmdSchema,
+  to: OptionalQueryDateYmdSchema,
   source: TelemetrySourceIdSchema.default('all'),
   provider: ModelProviderFilterSchema.default('all'),
 });
@@ -3725,6 +3843,8 @@ export const TopSpendersQuerySchema = z.object({
   scopeId: z.string().trim().min(1).max(128).optional(),
   range: UsageTimeRangeSchema.default('mtd'),
   month: BillingMonthParamSchema,
+  from: OptionalQueryDateYmdSchema,
+  to: OptionalQueryDateYmdSchema,
   source: TelemetrySourceIdSchema.default('all'),
   search: z.string().trim().max(120).optional(),
   sortBy: z
@@ -3852,6 +3972,7 @@ export const TenantConfigExportSchema = z.object({
         maxToolSchemaEstTokens: z.number().int().min(0).max(10_000_000).nullable().optional(),
         maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
         maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
+        enforcementMode: BudgetEnforcementModeSchema.optional(),
       }),
     )
     .max(5000)
@@ -3868,3 +3989,250 @@ export const TenantConfigImportInputSchema = z.object({
   replaceIdpGroupMappings: z.boolean().optional().default(false),
   config: TenantConfigExportSchema,
 });
+
+// ---------------------------------------------------------------------------
+// (n) Wave 3: Enterprise Rate Cards, Commitments, Accounting Locks,
+//     Programmatic Admin API Tokens & Quarterly Access Certification Schemas
+// ---------------------------------------------------------------------------
+
+export const StatisticalForecastSchema = z.object({
+  p10EomUsd: z.number().min(0),
+  p50EomUsd: z.number().min(0),
+  p90EomUsd: z.number().min(0),
+  exhaustionProbabilityPct: z.number().min(0).max(100),
+  weekdayAvgUsd: z.number().min(0),
+  weekendAvgUsd: z.number().min(0),
+});
+
+export const ModelPricingHistoryEntrySchema = z.object({
+  pricingId: z.string().min(1),
+  modelId: z.string().min(1),
+  effectiveFrom: z.string().min(1),
+  inputUsdPer1m: z.number().min(0),
+  outputUsdPer1m: z.number().min(0),
+  cachedInputUsdPer1m: z.number().min(0),
+  thinkingOutputUsdPer1m: z.number().min(0),
+  contractedDiscountPct: z.number().min(0).max(100),
+  pricingCategory: z.string().min(1),
+  note: z.string().nullable(),
+  createdBy: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+export const CreateModelPricingHistoryInputSchema = z.object({
+  pricingId: SlugIdSchema.optional(),
+  modelId: SlugIdSchema,
+  effectiveFrom: IsoDateOrDatetimeSchema.optional(),
+  inputUsdPer1m: z.number().min(0).max(10_000),
+  outputUsdPer1m: z.number().min(0).max(10_000),
+  cachedInputUsdPer1m: z.number().min(0).max(10_000).optional().default(0),
+  thinkingOutputUsdPer1m: z.number().min(0).max(10_000).optional().default(0),
+  contractedDiscountPct: z.number().min(0).max(100).optional().default(0),
+  pricingCategory: z.string().trim().min(1).max(64).optional().default('Standard'),
+  note: z
+    .union([z.literal(''), z.null(), z.string().trim().max(500)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  createdBy: z.string().trim().max(120).nullable().optional(),
+});
+
+export const InsertModelPricingHistoryInputSchema = CreateModelPricingHistoryInputSchema;
+
+export const CommitmentTypeSchema = z.enum([
+  'gcp_cud',
+  'provisioned_throughput_gsu',
+  'enterprise_commit',
+]);
+
+export const CommitmentPoolStatusSchema = z.enum(['active', 'expired']);
+
+export const CommitmentPoolSchema = z.object({
+  commitmentId: z.string().min(1),
+  name: z.string().min(1),
+  provider: z.string().min(1),
+  modelFamily: z.string().nullable(),
+  commitmentType: CommitmentTypeSchema,
+  monthlyCommitmentUsd: z.number().min(0),
+  discountPct: z.number().min(0).max(100),
+  effectiveFrom: z.string().min(1),
+  effectiveTo: z.string().nullable(),
+  status: CommitmentPoolStatusSchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const CreateCommitmentPoolInputSchema = z.object({
+  commitmentId: SlugIdSchema.optional(),
+  name: z.string().trim().min(2).max(120),
+  provider: z.string().trim().min(1).max(64),
+  modelFamily: z
+    .union([z.literal(''), z.null(), z.string().trim().max(128)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  commitmentType: CommitmentTypeSchema,
+  monthlyCommitmentUsd: z.number().min(0).max(100_000_000),
+  discountPct: z.number().min(0).max(100).optional().default(0),
+  effectiveFrom: IsoDateOrDatetimeSchema,
+  effectiveTo: OptionalNullableIsoDateOrDatetimeSchema.optional(),
+  status: CommitmentPoolStatusSchema.optional().default('active'),
+});
+
+export const CreateCommitmentPoolSchema = CreateCommitmentPoolInputSchema;
+
+export const BillingPeriodClosureStatusSchema = z.enum(['open', 'locked']);
+
+export const BillingPeriodClosureSchema = z.object({
+  billingMonth: z.string().regex(/^\d{4}-\d{2}$/, 'Must be YYYY-MM'),
+  status: BillingPeriodClosureStatusSchema,
+  frozenCurrency: DisplayCurrencySchema,
+  frozenFxRate: z.number().positive(),
+  totalSpendUsd: z.number().min(0),
+  totalBudgetUsd: z.number().min(0),
+  disputeNotes: z.string().nullable(),
+  exportSha256: z.string().nullable(),
+  lockedBy: z.string().nullable(),
+  lockedAt: z.string().nullable(),
+  updatedAt: z.string(),
+});
+
+export const UpsertBillingPeriodClosureInputSchema = z.object({
+  billingMonth: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}$/, 'Must be YYYY-MM'),
+  status: BillingPeriodClosureStatusSchema,
+  frozenCurrency: DisplayCurrencySchema.optional(),
+  frozenFxRate: z.number().positive().max(100_000).optional(),
+  totalSpendUsd: z.number().min(0).max(1_000_000_000).optional(),
+  totalBudgetUsd: z.number().min(0).max(1_000_000_000).optional(),
+  disputeNotes: z
+    .union([z.literal(''), z.null(), z.string().trim().max(4000)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  exportSha256: z
+    .union([z.literal(''), z.null(), z.string().trim().max(128)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  lockedBy: z.string().trim().max(120).nullable().optional(),
+  lockedAt: OptionalNullableIsoDatetimeSchema.optional(),
+});
+
+export const UpsertBillingPeriodClosureSchema = UpsertBillingPeriodClosureInputSchema;
+
+export const AdminApiTokenStatusSchema = z.enum(['active', 'revoked']);
+
+export const AdminApiTokenSchema = z.object({
+  tokenId: z.string().min(1),
+  name: z.string().min(1),
+  tokenPrefix: z.string().min(4),
+  role: UserRoleSchema,
+  buId: z.string().nullable(),
+  scopes: z.array(z.string()),
+  ownerUserId: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+  lastUsedAt: z.string().nullable(),
+  status: AdminApiTokenStatusSchema,
+  createdAt: z.string(),
+});
+
+export const CreateAdminApiTokenInputSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  role: UserRoleSchema,
+  buId: z
+    .union([z.literal(''), z.null(), z.string().trim().max(128)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  scopes: z
+    .array(GovernanceIdentifierSchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional()
+    .default([]),
+  expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+  expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
+});
+
+export const CreateAdminApiTokenSchema = CreateAdminApiTokenInputSchema;
+
+export const AccessReviewCampaignStatusSchema = z.enum([
+  'open',
+  'in_progress',
+  'completed',
+  'canceled',
+]);
+
+export const AccessReviewScopeTypeSchema = z.enum(['org', 'bu', 'team']);
+
+export const AccessReviewItemDecisionSchema = z.enum([
+  'pending',
+  'certify',
+  'revoke',
+  'downgrade',
+]);
+
+export const AccessReviewCampaignSchema = z.object({
+  reviewId: z.string().min(1),
+  name: z.string().min(1),
+  quarterLabel: z.string().min(1),
+  scopeType: AccessReviewScopeTypeSchema,
+  scopeId: z.string().min(1),
+  status: AccessReviewCampaignStatusSchema,
+  dueDate: z.string().nullable(),
+  createdBy: z.string().min(1),
+  createdAt: z.string(),
+  completedAt: z.string().nullable(),
+  updatedAt: z.string(),
+  totalItems: z.number().int().min(0).optional(),
+  pendingItems: z.number().int().min(0).optional(),
+  certifiedItems: z.number().int().min(0).optional(),
+  revokedItems: z.number().int().min(0).optional(),
+  downgradedItems: z.number().int().min(0).optional(),
+});
+
+export const AccessReviewItemSchema = z.object({
+  itemId: z.string().min(1),
+  reviewId: z.string().min(1),
+  userId: z.string().min(1),
+  userEmail: z.string(),
+  displayName: z.string(),
+  buId: z.string(),
+  teamId: z.string(),
+  currentRole: UserRoleSchema,
+  currentStatus: UserStatusSchema,
+  activeKeyCount: z.number().int().min(0),
+  activeDeviceCount: z.number().int().min(0),
+  decision: AccessReviewItemDecisionSchema,
+  newRole: UserRoleSchema.nullable(),
+  reviewerEmail: z.string().nullable(),
+  decisionNote: z.string().nullable(),
+  decidedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+export const AccessReviewWithItemsSchema = AccessReviewCampaignSchema.extend({
+  items: z.array(AccessReviewItemSchema),
+});
+
+export const CreateAccessReviewCampaignInputSchema = z.object({
+  reviewId: SlugIdSchema.optional(),
+  name: z.string().trim().min(2).max(160),
+  quarterLabel: z.string().trim().min(2).max(32).optional(),
+  scopeType: AccessReviewScopeTypeSchema.optional().default('org'),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+  dueDate: OptionalNullableIsoDateOrDatetimeSchema.optional(),
+  createdBy: z.string().trim().max(120).optional(),
+});
+
+export const CreateAccessReviewCampaignSchema = CreateAccessReviewCampaignInputSchema;
+
+export const DecideAccessReviewItemInputSchema = z.object({
+  decision: z.enum(['certify', 'revoke', 'downgrade']),
+  newRole: UserRoleSchema.nullable().optional(),
+  reviewerEmail: z.string().trim().email().optional(),
+  decisionNote: z
+    .union([z.literal(''), z.null(), z.string().trim().max(1000)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+});
+
+export const DecideAccessReviewItemSchema = DecideAccessReviewItemInputSchema;

@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
+  AccessReviewCampaign,
+  AccessReviewCampaignStatus,
+  AccessReviewScopeType,
+  AdminApiToken,
+  AdminApiTokenStatus,
   AdminKeyRecord,
   HierarchyTreeResponse,
   PaginatedKeysResponse,
@@ -10,19 +15,36 @@ import type {
 import {
   AlertTriangle,
   Bot,
+  Check,
+  CheckCircle2,
+  ClipboardCheck,
+  Copy,
   KeyRound,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   ShieldOff,
+  UserCheck,
+  UserMinus,
+  X,
 } from 'lucide-react';
 import {
+  createAccessReviewCampaign,
+  createAdminApiToken,
   createServiceAccount,
+  decideAccessReviewItem,
+  getAccessReviewCampaign,
   getAdminKeys,
   getHierarchy,
+  listAccessReviews,
+  listAdminApiTokens,
   listServiceAccounts,
+  revokeAdminApiToken,
   revokeAdminKey,
   revokeServiceAccount,
+  type EnrichedAccessReviewItem,
+  type EnrichedAccessReviewWithItems,
 } from '../api/client';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
@@ -30,7 +52,7 @@ import { PrelineEmptyState } from '../components/preline/PrelinePrimitives';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
-import { formatCurrency, formatDateTime } from '../utils/format';
+import { formatCurrency, formatDateTime, formatRoleLabel, pluralize } from '../utils/format';
 
 type KeyStatusFilter = 'active' | 'expiring_soon' | 'expired' | 'revoked' | 'all';
 type AuthPhaseFilter = 'all' | 'phase1_portal' | 'phase2_broker';
@@ -1087,6 +1109,1318 @@ export function WorkloadIdentitiesPanel({ userRole = null }: WorkloadIdentitiesP
             </p>
           </div>
         </form>
+      </SlideOverDrawer>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Scoped Programmatic Admin API Tokens (`pat_agy_*`)
+// ---------------------------------------------------------------------------
+
+interface AdminApiTokensPanelProps {
+  userRole?: UserRole | null;
+}
+
+const ORG_ADMIN_TOKEN_ROLES: UserRole[] = [
+  'org_admin',
+  'bu_admin',
+  'team_manager',
+  'finops_viewer',
+  'security_auditor',
+  'developer',
+];
+
+const BU_ADMIN_TOKEN_ROLES: UserRole[] = ['bu_admin', 'team_manager', 'developer'];
+
+export function AdminApiTokensPanel({ userRole = null }: AdminApiTokensPanelProps) {
+  const { pushToast } = useToast();
+  const isBuAdmin = userRole === 'bu_admin';
+  const canManage = !userRole || userRole === 'org_admin' || isBuAdmin;
+  const availableRoles = isBuAdmin ? BU_ADMIN_TOKEN_ROLES : ORG_ADMIN_TOKEN_ROLES;
+
+  const [tokens, setTokens] = useState<AdminApiToken[]>([]);
+  const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'all' | AdminApiTokenStatus>('active');
+  const [search, setSearch] = useState('');
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  // One-time revealed raw token after creation
+  const [revealedToken, setRevealedToken] = useState<{
+    name: string;
+    rawToken: string;
+  } | null>(null);
+  const [copiedRawToken, setCopiedRawToken] = useState(false);
+
+  // Mint Token Drawer state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [role, setRole] = useState<UserRole>(isBuAdmin ? 'bu_admin' : 'finops_viewer');
+  const [buId, setBuId] = useState('');
+  const [scopesRaw, setScopesRaw] = useState('');
+  const [expiresInDays, setExpiresInDays] = useState('90');
+  const [creating, setCreating] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const buOptions = useMemo(
+    () => (hierarchy?.organizations?.[0]?.businessUnits ?? []).filter((b) => b.active),
+    [hierarchy],
+  );
+
+  const buNameById = useMemo(
+    () => new Map(buOptions.map((b) => [b.buId, b.name])),
+    [buOptions],
+  );
+
+  const loadTokens = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await listAdminApiTokens({ status: statusFilter });
+      setTokens(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load admin API tokens');
+    } finally {
+      setLoading(false);
+    }
+  }, [statusFilter]);
+
+  useEffect(() => {
+    void loadTokens();
+  }, [loadTokens]);
+
+  useEffect(() => {
+    let active = true;
+    getHierarchy({ includeUsers: false })
+      .then((h) => {
+        if (active && h) setHierarchy(h);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const filteredTokens = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return tokens;
+    return tokens.filter((t) =>
+      [t.name, t.tokenPrefix, t.role, t.buId ?? '', buNameById.get(t.buId ?? '') ?? '', ...t.scopes]
+        .join(' ')
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [tokens, search, buNameById]);
+
+  function openCreateDrawer() {
+    setName('');
+    setRole(isBuAdmin ? 'bu_admin' : 'finops_viewer');
+    setBuId('');
+    setScopesRaw('');
+    setExpiresInDays('90');
+    setFormError(null);
+    setCreateOpen(true);
+  }
+
+  async function handleCopyRawToken(raw: string) {
+    try {
+      await navigator.clipboard.writeText(raw);
+      setCopiedRawToken(true);
+      window.setTimeout(() => setCopiedRawToken(false), 1800);
+    } catch {
+      pushToast({ variant: 'warning', title: 'Select and copy the token manually' });
+    }
+  }
+
+  async function handleCreateSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    const trimmedName = name.trim();
+    if (trimmedName.length < 2) {
+      setFormError('Token name must be at least 2 characters.');
+      return;
+    }
+    const scopes = scopesRaw
+      .split(/[,\n\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const parsedDays = expiresInDays === 'never' ? null : Number(expiresInDays);
+
+    setCreating(true);
+    try {
+      const res = await createAdminApiToken({
+        name: trimmedName,
+        role,
+        buId: buId || null,
+        scopes,
+        expiresInDays: parsedDays && parsedDays > 0 ? parsedDays : null,
+      });
+      setCreateOpen(false);
+      setRevealedToken({ name: trimmedName, rawToken: res.rawToken });
+      setCopiedRawToken(false);
+      pushToast({
+        variant: 'success',
+        title: `Minted API token "${trimmedName}"`,
+        description: 'Copy the one-time pat_agy_* secret now — it will not be shown again.',
+      });
+      await loadTokens();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to mint admin API token');
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function handleRevoke(token: AdminApiToken) {
+    setRevokingId(token.tokenId);
+    try {
+      await revokeAdminApiToken(token.tokenId);
+      setConfirmRevokeId(null);
+      pushToast({
+        variant: 'success',
+        title: `Revoked token "${token.name}"`,
+        description: `Prefix ${token.tokenPrefix}… is immediately rejected on API requests.`,
+      });
+      await loadTokens();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Revocation failed',
+        description: err instanceof Error ? err.message : 'Unable to revoke token',
+      });
+    } finally {
+      setRevokingId(null);
+    }
+  }
+
+  return (
+    <div className="space-y-4" data-testid="admin-api-tokens-panel">
+      {/* One-Time Revealed Token Box */}
+      {revealedToken ? (
+        <div
+          role="status"
+          data-testid="admin-token-one-time-reveal"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-healthy-border bg-positive-soft/65 px-4 py-3.5"
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-positive">
+              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>One-Time Admin API Token for “{revealedToken.name}” — copy now</span>
+            </div>
+            <p className="text-[11px] text-mid">
+              Pass as <code className="font-mono-tabular text-ink">Authorization: Bearer &lt;token&gt;</code>.
+              For security, only the SHA-256 hash is stored and this value cannot be retrieved later.
+            </p>
+            <code
+              data-testid="admin-token-raw-value"
+              className="mt-1 block truncate rounded-lg border border-status-healthy-border/70 bg-card px-3 py-1.5 font-mono-tabular text-xs font-medium text-ink select-all"
+            >
+              {revealedToken.rawToken}
+            </code>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              data-testid="btn-copy-admin-token"
+              onClick={() => void handleCopyRawToken(revealedToken.rawToken)}
+              className="ledger-btn-primary h-8 px-3 text-xs"
+            >
+              {copiedRawToken ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedRawToken ? 'Copied' : 'Copy Token'}
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss one-time API token"
+              onClick={() => setRevealedToken(null)}
+              className="grid size-8 place-items-center rounded-lg border border-line bg-card text-muted hover:bg-well hover:text-ink"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Toolbar */}
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-64">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+              aria-hidden="true"
+            />
+            <input
+              id="admin-tokens-search-input"
+              data-testid="admin-tokens-search-input"
+              aria-label="Search admin API tokens"
+              type="text"
+              placeholder="Search name, prefix, role, scope…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="preline-search-soft h-9 pl-8.5 text-xs"
+            />
+          </div>
+
+          <select
+            id="admin-tokens-status-filter"
+            aria-label="Filter admin API tokens by status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | AdminApiTokenStatus)}
+            className="ledger-input h-9 w-36 py-1 text-xs"
+          >
+            <option value="active">Active</option>
+            <option value="revoked">Revoked</option>
+            <option value="all">All Statuses</option>
+          </select>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadTokens()}
+            className="ledger-btn-secondary h-9"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+          {canManage ? (
+            <button
+              type="button"
+              id="btn-mint-admin-token"
+              data-testid="btn-mint-admin-token"
+              onClick={openCreateDrawer}
+              className="ledger-btn-primary h-9"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+              Mint API Token
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Table */}
+      {error ? (
+        <ErrorBanner message={error} onRetry={() => void loadTokens()} />
+      ) : loading && tokens.length === 0 ? (
+        <LoadingLedger rows={4} />
+      ) : filteredTokens.length === 0 ? (
+        <div className="preline-card">
+          <PrelineEmptyState
+            title={search.trim() ? 'No API tokens match your search' : 'No admin API tokens minted'}
+            description="Create scoped pat_agy_* bearer tokens for Terraform automation, FinOps pipelines, or CI scripts with strict RBAC roles and automatic expiration."
+            actionLabel={search.trim() ? 'Clear Search' : canManage ? 'Mint API Token' : undefined}
+            onAction={search.trim() ? () => setSearch('') : canManage ? openCreateDrawer : undefined}
+          />
+        </div>
+      ) : (
+        <section className="preline-card overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+              <thead>
+                <tr>
+                  <th className="ledger-th">Token Name &amp; Prefix</th>
+                  <th className="ledger-th">Role &amp; BU Scope</th>
+                  <th className="ledger-th">Scopes</th>
+                  <th className="ledger-th">Expires / Last Used</th>
+                  <th className="ledger-th">Status</th>
+                  <th className="ledger-th text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {filteredTokens.map((tk) => {
+                  const isConfirming = confirmRevokeId === tk.tokenId;
+                  return (
+                    <tr
+                      key={tk.tokenId}
+                      data-testid={`admin-token-row-${tk.tokenId}`}
+                      className="transition-colors hover:bg-surface-hover"
+                    >
+                      <td className="max-w-[210px] px-3.5 py-2.5">
+                        <p className="truncate font-semibold text-ink">{tk.name}</p>
+                        <p className="mt-0.5 flex items-center gap-1 font-mono-tabular text-[11px] text-muted">
+                          <KeyRound className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>{tk.tokenPrefix}…</span>
+                        </p>
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap">
+                        <span className="rounded-md bg-blue-1 px-2 py-0.5 text-[11px] font-medium text-blue-5">
+                          {formatRoleLabel(tk.role)}
+                        </span>
+                        <p className="mt-0.5 text-[11px] text-muted">
+                          {tk.buId ? buNameById.get(tk.buId) ?? tk.buId : 'Org-wide'}
+                        </p>
+                      </td>
+                      <td className="max-w-[200px] px-3.5 py-2.5">
+                        {tk.scopes.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {tk.scopes.slice(0, 3).map((s) => (
+                              <span
+                                key={s}
+                                className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] text-mid"
+                              >
+                                {s}
+                              </span>
+                            ))}
+                            {tk.scopes.length > 3 ? (
+                              <span className="text-[10px] text-muted">
+                                +{tk.scopes.length - 3}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-muted">Role default</span>
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
+                        <p className="text-ink">
+                          {tk.expiresAt ? formatDateTime(tk.expiresAt) : 'Never expires'}
+                        </p>
+                        <p className="text-[10.5px] text-muted">
+                          {tk.lastUsedAt ? `Used ${formatDateTime(tk.lastUsedAt)}` : 'Never used'}
+                        </p>
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap">
+                        <StatusTag
+                          label={tk.status === 'active' ? 'ACTIVE' : 'REVOKED'}
+                          tone={tk.status === 'active' ? 'healthy' : 'blocked'}
+                          mono
+                        />
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                        {canManage && tk.status === 'active' ? (
+                          isConfirming ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={revokingId === tk.tokenId}
+                                onClick={() => void handleRevoke(tk)}
+                                className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                              >
+                                {revokingId === tk.tokenId ? 'Revoking…' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRevokeId(null)}
+                                className="rounded-lg border border-line bg-card px-2 py-1 text-[11px] text-mid hover:bg-well"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid={`revoke-admin-token-${tk.tokenId}`}
+                              onClick={() => setConfirmRevokeId(tk.tokenId)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
+                            >
+                              <ShieldOff className="h-3 w-3" aria-hidden="true" />
+                              Revoke
+                            </button>
+                          )
+                        ) : (
+                          <span className="text-[11px] text-muted">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Mint Admin API Token Drawer */}
+      <SlideOverDrawer
+        open={createOpen}
+        onClose={() => !creating && setCreateOpen(false)}
+        title="Mint Admin API Token (pat_agy_*)"
+        subtitle="Programmatic bearer credential authenticated via SHA-256 hash verification with RBAC enforcement."
+        testId="create-admin-token-drawer"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              disabled={creating}
+              className="ledger-btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="create-admin-token-form"
+              data-testid="btn-submit-admin-token"
+              disabled={creating}
+              className="ledger-btn-primary"
+            >
+              {creating ? 'Minting…' : 'Mint API Token'}
+            </button>
+          </>
+        }
+      >
+        <form id="create-admin-token-form" onSubmit={handleCreateSubmit} className="space-y-4">
+          {formError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
+            >
+              {formError}
+            </div>
+          ) : null}
+
+          <div>
+            <label htmlFor="pat-name" className="ledger-label">
+              Token Name
+            </label>
+            <input
+              id="pat-name"
+              data-testid="pat-name"
+              type="text"
+              required
+              minLength={2}
+              maxLength={120}
+              placeholder="e.g. terraform-finops-exporter"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="ledger-input"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="pat-role" className="ledger-label">
+                Assigned RBAC Role
+              </label>
+              <select
+                id="pat-role"
+                data-testid="pat-role"
+                value={role}
+                onChange={(e) => setRole(e.target.value as UserRole)}
+                className="ledger-input"
+              >
+                {availableRoles.map((r) => (
+                  <option key={r} value={r}>
+                    {formatRoleLabel(r)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="pat-expires" className="ledger-label">
+                Expiration
+              </label>
+              <select
+                id="pat-expires"
+                data-testid="pat-expires"
+                value={expiresInDays}
+                onChange={(e) => setExpiresInDays(e.target.value)}
+                className="ledger-input"
+              >
+                <option value="30">30 days</option>
+                <option value="90">90 days (Recommended)</option>
+                <option value="180">180 days</option>
+                <option value="365">365 days</option>
+                <option value="never">No expiration</option>
+              </select>
+            </div>
+          </div>
+
+          {!isBuAdmin && buOptions.length > 0 ? (
+            <div>
+              <label htmlFor="pat-bu" className="ledger-label">
+                Business Unit Scope (Optional)
+              </label>
+              <select
+                id="pat-bu"
+                value={buId}
+                onChange={(e) => setBuId(e.target.value)}
+                className="ledger-input"
+              >
+                <option value="">Organization-wide</option>
+                {buOptions.map((b) => (
+                  <option key={b.buId} value={b.buId}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+
+          <div>
+            <label htmlFor="pat-scopes" className="ledger-label">
+              Optional Scope Tags (Comma-separated)
+            </label>
+            <input
+              id="pat-scopes"
+              data-testid="pat-scopes"
+              type="text"
+              placeholder="e.g. finops:read, budgets:write, users:read"
+              value={scopesRaw}
+              onChange={(e) => setScopesRaw(e.target.value)}
+              className="ledger-input font-mono-tabular"
+            />
+            <p className="ledger-hint">
+              Leave blank to inherit all API endpoints permitted by the selected RBAC role.
+            </p>
+          </div>
+        </form>
+      </SlideOverDrawer>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Quarterly Access Certification Campaigns (`/api/v1/access-reviews`)
+// ---------------------------------------------------------------------------
+
+interface AccessReviewsPanelProps {
+  userRole?: UserRole | null;
+}
+
+function getDefaultQuarterLabel(): string {
+  const now = new Date();
+  const q = Math.floor(now.getUTCMonth() / 3) + 1;
+  return `${now.getUTCFullYear()}-Q${q}`;
+}
+
+function reviewCampaignBadge(status: AccessReviewCampaignStatus): {
+  label: string;
+  tone: 'healthy' | 'alert' | 'cobalt' | 'neutral';
+} {
+  switch (status) {
+    case 'completed':
+      return { label: 'COMPLETED', tone: 'healthy' };
+    case 'in_progress':
+      return { label: 'IN PROGRESS', tone: 'cobalt' };
+    case 'open':
+      return { label: 'OPEN', tone: 'alert' };
+    case 'canceled':
+      return { label: 'CANCELED', tone: 'neutral' };
+  }
+}
+
+function reviewItemBadge(item: EnrichedAccessReviewItem): {
+  label: string;
+  tone: 'healthy' | 'alert' | 'blocked' | 'neutral';
+} {
+  switch (item.decision) {
+    case 'certify':
+      return { label: 'CERTIFIED', tone: 'healthy' };
+    case 'downgrade':
+      return {
+        label: item.newRole ? `DEMOTED → ${formatRoleLabel(item.newRole)}` : 'DEMOTED',
+        tone: 'alert',
+      };
+    case 'revoke':
+      return { label: 'REVOKED', tone: 'blocked' };
+    default:
+      return { label: 'PENDING', tone: 'neutral' };
+  }
+}
+
+export function AccessReviewsPanel({ userRole = null }: AccessReviewsPanelProps) {
+  const { pushToast } = useToast();
+  const isBuAdmin = userRole === 'bu_admin';
+  const canWrite = !userRole || userRole === 'org_admin' || isBuAdmin;
+
+  const [campaigns, setCampaigns] = useState<AccessReviewCampaign[]>([]);
+  const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'all' | AccessReviewCampaignStatus>('all');
+
+  // Launch campaign drawer
+  const [launchOpen, setLaunchOpen] = useState(false);
+  const [campaignName, setCampaignName] = useState('');
+  const [quarterLabel, setQuarterLabel] = useState(getDefaultQuarterLabel);
+  const [scopeType, setScopeType] = useState<AccessReviewScopeType>(isBuAdmin ? 'bu' : 'org');
+  const [scopeId, setScopeId] = useState('');
+  const [dueDate, setDueDate] = useState('');
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+
+  // Active review detail drawer (supports 1,000+ snapshotted items via search + pagination)
+  const [activeReview, setActiveReview] = useState<EnrichedAccessReviewWithItems | null>(null);
+  const [loadingReviewId, setLoadingReviewId] = useState<string | null>(null);
+  const [itemSearch, setItemSearch] = useState('');
+  const [itemFilter, setItemFilter] = useState<'all' | 'pending' | 'certify' | 'downgrade' | 'revoke'>('all');
+  const [itemPage, setItemPage] = useState(1);
+  const [decidingItemId, setDecidingItemId] = useState<string | null>(null);
+  const [confirmRevokeItemId, setConfirmRevokeItemId] = useState<string | null>(null);
+
+  const buOptions = useMemo(
+    () => (hierarchy?.organizations?.[0]?.businessUnits ?? []).filter((b) => b.active),
+    [hierarchy],
+  );
+  const teamOptions = useMemo(
+    () =>
+      buOptions.flatMap((b) =>
+        b.teams.filter((t) => t.active).map((t) => ({ teamId: t.teamId, name: t.name, buName: b.name })),
+      ),
+    [buOptions],
+  );
+
+  const loadCampaigns = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await listAccessReviews({ status: statusFilter });
+      setCampaigns(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load access review campaigns');
+    } finally {
+      setLoading(false);
+    }
+  }, [statusFilter]);
+
+  useEffect(() => {
+    void loadCampaigns();
+  }, [loadCampaigns]);
+
+  useEffect(() => {
+    let active = true;
+    getHierarchy({ includeUsers: false })
+      .then((h) => {
+        if (active && h) setHierarchy(h);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function openLaunchDrawer() {
+    const q = getDefaultQuarterLabel();
+    setQuarterLabel(q);
+    setCampaignName(`${q} Quarterly Access Certification`);
+    setScopeType(isBuAdmin ? 'bu' : 'org');
+    setScopeId(isBuAdmin ? buOptions[0]?.buId ?? '' : '');
+    setDueDate('');
+    setLaunchError(null);
+    setLaunchOpen(true);
+  }
+
+  async function handleOpenReview(reviewId: string) {
+    setLoadingReviewId(reviewId);
+    setItemSearch('');
+    setItemFilter('all');
+    setItemPage(1);
+    setConfirmRevokeItemId(null);
+    try {
+      const full = await getAccessReviewCampaign(reviewId);
+      setActiveReview(full);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Unable to open access review',
+        description: err instanceof Error ? err.message : 'Failed to load review items',
+      });
+    } finally {
+      setLoadingReviewId(null);
+    }
+  }
+
+  async function handleLaunchSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setLaunchError(null);
+    if (campaignName.trim().length < 2) {
+      setLaunchError('Enter a campaign name.');
+      return;
+    }
+    if ((scopeType === 'bu' || scopeType === 'team') && !scopeId) {
+      setLaunchError(`Select a target ${scopeType === 'bu' ? 'Business Unit' : 'Team'}.`);
+      return;
+    }
+    setLaunching(true);
+    try {
+      const created = await createAccessReviewCampaign({
+        name: campaignName.trim(),
+        quarterLabel: quarterLabel.trim() || getDefaultQuarterLabel(),
+        scopeType,
+        ...(scopeId ? { scopeId } : {}),
+        dueDate: dueDate.trim() || null,
+      });
+      setLaunchOpen(false);
+      setActiveReview(created);
+      setItemSearch('');
+      setItemFilter('all');
+      setItemPage(1);
+      pushToast({
+        variant: 'success',
+        title: `Launched "${created.name}"`,
+        description: `Snapshotted ${pluralize(created.items.length, 'active user')} for access certification.`,
+      });
+      await loadCampaigns();
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : 'Unable to launch access review');
+    } finally {
+      setLaunching(false);
+    }
+  }
+
+  async function handleDecideItem(
+    item: EnrichedAccessReviewItem,
+    decision: 'certify' | 'downgrade' | 'revoke',
+  ) {
+    if (!activeReview || !canWrite) return;
+    setDecidingItemId(item.itemId);
+    try {
+      const res = await decideAccessReviewItem(activeReview.reviewId, item.itemId, {
+        decision,
+        ...(decision === 'downgrade' ? { newRole: 'developer' } : {}),
+      });
+      setConfirmRevokeItemId(null);
+      if (res.review) {
+        setActiveReview(res.review);
+      } else {
+        const refreshed = await getAccessReviewCampaign(activeReview.reviewId);
+        setActiveReview(refreshed);
+      }
+      pushToast({
+        variant: decision === 'revoke' ? 'warning' : 'success',
+        title:
+          decision === 'certify'
+            ? `Certified ${item.displayName}`
+            : decision === 'downgrade'
+              ? `Demoted ${item.displayName} to Developer`
+              : `Revoked ${item.displayName}`,
+        description:
+          decision === 'revoke'
+            ? `Suspended user and revoked ${pluralize(res.revokedKeysCount ?? 0, 'key')} / ${pluralize(res.revokedDevicesCount ?? 0, 'device')}.`
+            : 'Decision recorded in immutable Admin Audit trail.',
+      });
+      await loadCampaigns();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Certification decision failed',
+        description: err instanceof Error ? err.message : 'Unable to record decision',
+      });
+    } finally {
+      setDecidingItemId(null);
+    }
+  }
+
+  const filteredItems = useMemo(() => {
+    if (!activeReview) return [];
+    const q = itemSearch.trim().toLowerCase();
+    return activeReview.items.filter((it) => {
+      if (itemFilter !== 'all' && it.decision !== itemFilter) return false;
+      if (!q) return true;
+      return `${it.displayName} ${it.userEmail} ${it.currentRole}`.toLowerCase().includes(q);
+    });
+  }, [activeReview, itemSearch, itemFilter]);
+
+  const ITEMS_PER_PAGE = 25;
+  const totalItemPages = Math.max(1, Math.ceil(filteredItems.length / ITEMS_PER_PAGE));
+  const pagedItems = useMemo(
+    () => filteredItems.slice((itemPage - 1) * ITEMS_PER_PAGE, itemPage * ITEMS_PER_PAGE),
+    [filteredItems, itemPage],
+  );
+
+  return (
+    <div className="space-y-4" data-testid="access-reviews-panel">
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2">
+          <select
+            id="access-reviews-status-filter"
+            aria-label="Filter access reviews by status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | AccessReviewCampaignStatus)}
+            className="ledger-input h-9 w-40 py-1 text-xs"
+          >
+            <option value="all">All Campaigns</option>
+            <option value="open">Open</option>
+            <option value="in_progress">In Progress</option>
+            <option value="completed">Completed</option>
+          </select>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadCampaigns()}
+            className="ledger-btn-secondary h-9"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+          {canWrite ? (
+            <button
+              type="button"
+              id="btn-launch-access-review"
+              data-testid="btn-launch-access-review"
+              onClick={openLaunchDrawer}
+              className="ledger-btn-primary h-9"
+            >
+              <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.8} />
+              Launch Access Review
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Campaigns List */}
+      {error ? (
+        <ErrorBanner message={error} onRetry={() => void loadCampaigns()} />
+      ) : loading && campaigns.length === 0 ? (
+        <LoadingLedger rows={4} />
+      ) : campaigns.length === 0 ? (
+        <div className="preline-card">
+          <PrelineEmptyState
+            title="No access certification campaigns yet"
+            description="Launch a quarterly access review to snapshot active users, roles, keys, and enrolled devices, then Certify, Demote, or Revoke access with full audit trails."
+            actionLabel={canWrite ? 'Launch Access Review' : undefined}
+            onAction={canWrite ? openLaunchDrawer : undefined}
+          />
+        </div>
+      ) : (
+        <section className="preline-card overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+              <thead>
+                <tr>
+                  <th className="ledger-th">Campaign</th>
+                  <th className="ledger-th">Scope</th>
+                  <th className="ledger-th">Progress</th>
+                  <th className="ledger-th">Due / Created</th>
+                  <th className="ledger-th">Status</th>
+                  <th className="ledger-th text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {campaigns.map((c) => {
+                  const badge = reviewCampaignBadge(c.status);
+                  const total = c.totalItems ?? 0;
+                  const pending = c.pendingItems ?? 0;
+                  const decided = Math.max(0, total - pending);
+                  const pct = total > 0 ? Math.round((decided / total) * 100) : 100;
+                  return (
+                    <tr
+                      key={c.reviewId}
+                      data-testid={`access-review-row-${c.reviewId}`}
+                      className="transition-colors hover:bg-surface-hover"
+                    >
+                      <td className="px-3.5 py-3">
+                        <p className="font-semibold text-ink">{c.name}</p>
+                        <p className="mt-0.5 font-mono-tabular text-[11px] text-muted">
+                          {c.quarterLabel} · by {c.createdBy}
+                        </p>
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <span className="rounded-md border border-line bg-well px-2 py-0.5 font-mono-tabular text-[10.5px] uppercase text-mid">
+                          {c.scopeType}
+                        </span>
+                        <span className="ml-1.5 font-mono-tabular text-[11px] text-muted">
+                          {c.scopeId}
+                        </span>
+                      </td>
+                      <td className="w-56 px-3.5 py-3">
+                        <div className="flex items-center justify-between font-mono-tabular text-[11px]">
+                          <span className="font-medium text-ink">
+                            {decided}/{total} decided
+                          </span>
+                          <span className="text-muted">{pct}%</span>
+                        </div>
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-well">
+                          <div
+                            className="h-full rounded-full bg-plot transition-all"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <p className="mt-1 font-mono-tabular text-[10px] text-muted">
+                          {c.certifiedItems ?? 0} certified · {c.downgradedItems ?? 0} demoted ·{' '}
+                          {c.revokedItems ?? 0} revoked
+                        </p>
+                      </td>
+                      <td className="px-3.5 py-3 font-mono-tabular text-[11px] whitespace-nowrap">
+                        <p className="text-ink">{c.dueDate ? `Due ${c.dueDate.slice(0, 10)}` : 'No due date'}</p>
+                        <p className="text-[10.5px] text-muted">{formatDateTime(c.createdAt)}</p>
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <StatusTag label={badge.label} tone={badge.tone} mono />
+                      </td>
+                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          data-testid={`open-access-review-${c.reviewId}`}
+                          disabled={loadingReviewId === c.reviewId}
+                          onClick={() => void handleOpenReview(c.reviewId)}
+                          className="ledger-btn-secondary h-8 px-3 text-xs"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
+                          {loadingReviewId === c.reviewId ? 'Opening…' : 'Review Users'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Launch Access Review Drawer */}
+      <SlideOverDrawer
+        open={launchOpen}
+        onClose={() => !launching && setLaunchOpen(false)}
+        title="Launch Quarterly Access Review"
+        subtitle="Snapshots active users, RBAC roles, monthly caps, keys, and enrolled devices in scope."
+        testId="launch-access-review-drawer"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setLaunchOpen(false)}
+              disabled={launching}
+              className="ledger-btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="launch-access-review-form"
+              data-testid="btn-submit-access-review"
+              disabled={launching}
+              className="ledger-btn-primary"
+            >
+              {launching ? 'Launching…' : 'Launch Campaign'}
+            </button>
+          </>
+        }
+      >
+        <form id="launch-access-review-form" onSubmit={handleLaunchSubmit} className="space-y-4">
+          {launchError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
+            >
+              {launchError}
+            </div>
+          ) : null}
+
+          <div>
+            <label htmlFor="ar-name" className="ledger-label">
+              Campaign Name
+            </label>
+            <input
+              id="ar-name"
+              data-testid="ar-name"
+              type="text"
+              required
+              minLength={2}
+              maxLength={160}
+              value={campaignName}
+              onChange={(e) => setCampaignName(e.target.value)}
+              className="ledger-input"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="ar-quarter" className="ledger-label">
+                Quarter Label
+              </label>
+              <input
+                id="ar-quarter"
+                data-testid="ar-quarter"
+                type="text"
+                placeholder="2026-Q4"
+                value={quarterLabel}
+                onChange={(e) => setQuarterLabel(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="ar-due-date" className="ledger-label">
+                Due Date (Optional)
+              </label>
+              <input
+                id="ar-due-date"
+                type="date"
+                value={dueDate}
+                onChange={(e) => setDueDate(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="ar-scope-type" className="ledger-label">
+                Certification Scope
+              </label>
+              <select
+                id="ar-scope-type"
+                value={scopeType}
+                onChange={(e) => {
+                  const next = e.target.value as AccessReviewScopeType;
+                  setScopeType(next);
+                  if (next === 'bu') setScopeId(buOptions[0]?.buId ?? '');
+                  else if (next === 'team') setScopeId(teamOptions[0]?.teamId ?? '');
+                  else setScopeId('');
+                }}
+                className="ledger-input"
+              >
+                {!isBuAdmin ? <option value="org">Entire Organization</option> : null}
+                <option value="bu">Business Unit</option>
+                <option value="team">Team</option>
+              </select>
+            </div>
+
+            {scopeType === 'bu' ? (
+              <div>
+                <label htmlFor="ar-scope-bu" className="ledger-label">
+                  Business Unit
+                </label>
+                <select
+                  id="ar-scope-bu"
+                  required
+                  value={scopeId}
+                  onChange={(e) => setScopeId(e.target.value)}
+                  className="ledger-input"
+                >
+                  <option value="">Select Business Unit…</option>
+                  {buOptions.map((b) => (
+                    <option key={b.buId} value={b.buId}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : scopeType === 'team' ? (
+              <div>
+                <label htmlFor="ar-scope-team" className="ledger-label">
+                  Team
+                </label>
+                <select
+                  id="ar-scope-team"
+                  required
+                  value={scopeId}
+                  onChange={(e) => setScopeId(e.target.value)}
+                  className="ledger-input"
+                >
+                  <option value="">Select Team…</option>
+                  {teamOptions.map((t) => (
+                    <option key={t.teamId} value={t.teamId}>
+                      {t.buName} / {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+          </div>
+        </form>
+      </SlideOverDrawer>
+
+      {/* Campaign Items Review Drawer */}
+      <SlideOverDrawer
+        open={activeReview !== null}
+        onClose={() => setActiveReview(null)}
+        title={activeReview ? activeReview.name : 'Access Review'}
+        subtitle={
+          activeReview
+            ? `${activeReview.quarterLabel} · ${pluralize(activeReview.items.length, 'snapshotted user')} · Certify, Demote, or Revoke access`
+            : undefined
+        }
+        widthClass="max-w-3xl"
+        testId="access-review-detail-drawer"
+      >
+        {activeReview ? (
+          <div className="space-y-4">
+            {/* Compact Status Counters */}
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-lg border border-line bg-paper px-3 py-2">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                  Pending
+                </p>
+                <p className="mt-0.5 font-mono-tabular text-lg font-semibold text-ink">
+                  {activeReview.items.filter((i) => i.decision === 'pending').length}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line bg-paper px-3 py-2">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                  Certified
+                </p>
+                <p className="mt-0.5 font-mono-tabular text-lg font-semibold text-positive">
+                  {activeReview.items.filter((i) => i.decision === 'certify').length}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line bg-paper px-3 py-2">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                  Demoted
+                </p>
+                <p className="mt-0.5 font-mono-tabular text-lg font-semibold text-status-alert">
+                  {activeReview.items.filter((i) => i.decision === 'downgrade').length}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line bg-paper px-3 py-2">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                  Revoked
+                </p>
+                <p className="mt-0.5 font-mono-tabular text-lg font-semibold text-status-blocked">
+                  {activeReview.items.filter((i) => i.decision === 'revoke').length}
+                </p>
+              </div>
+            </div>
+
+            {/* Search & Decision Filter */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  placeholder="Search user name, email, or role…"
+                  value={itemSearch}
+                  onChange={(e) => {
+                    setItemSearch(e.target.value);
+                    setItemPage(1);
+                  }}
+                  className="preline-search-soft h-8.5 pl-8.5 text-xs"
+                />
+              </div>
+              <select
+                aria-label="Filter items by decision"
+                value={itemFilter}
+                onChange={(e) => {
+                  setItemFilter(e.target.value as typeof itemFilter);
+                  setItemPage(1);
+                }}
+                className="ledger-input h-8.5 w-36 py-1 text-xs"
+              >
+                <option value="all">All ({activeReview.items.length})</option>
+                <option value="pending">Pending</option>
+                <option value="certify">Certified</option>
+                <option value="downgrade">Demoted</option>
+                <option value="revoke">Revoked</option>
+              </select>
+            </div>
+
+            {/* User Decision Ledger */}
+            {pagedItems.length === 0 ? (
+              <PrelineEmptyState
+                title="No users match this filter"
+                description="Clear search or status filters to inspect remaining review items."
+              />
+            ) : (
+              <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-card">
+                {pagedItems.map((it) => {
+                  const badge = reviewItemBadge(it);
+                  const busy = decidingItemId === it.itemId;
+                  const confirmingRevoke = confirmRevokeItemId === it.itemId;
+                  return (
+                    <div
+                      key={it.itemId}
+                      data-testid={`access-review-item-${it.itemId}`}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface-hover"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-xs font-semibold text-ink">
+                            {it.displayName}
+                          </span>
+                          <span className="rounded bg-well px-1.5 py-0.5 text-[10.5px] font-medium text-mid">
+                            {formatRoleLabel(it.currentRole)}
+                          </span>
+                          <StatusTag label={badge.label} tone={badge.tone} mono />
+                        </div>
+                        <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-muted">
+                          {it.userEmail} · {it.activeDeviceCount} dev · {it.activeKeyCount} key
+                          {it.monthlyUncapped
+                            ? ' · Uncapped'
+                            : it.monthlyUsdLimit !== null && it.monthlyUsdLimit !== undefined
+                              ? ` · ${formatCurrency(it.monthlyUsdLimit, 0)}/mo`
+                              : ''}
+                        </p>
+                      </div>
+
+                      {canWrite ? (
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`btn-certify-${it.itemId}`}
+                            disabled={busy}
+                            onClick={() => void handleDecideItem(it, 'certify')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-status-healthy-border bg-positive-soft/60 px-2.5 py-1 text-[11px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-50"
+                          >
+                            <UserCheck className="h-3 w-3" aria-hidden="true" />
+                            Certify
+                          </button>
+
+                          {it.currentRole !== 'developer' ? (
+                            <button
+                              type="button"
+                              data-testid={`btn-demote-${it.itemId}`}
+                              disabled={busy}
+                              onClick={() => void handleDecideItem(it, 'downgrade')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-status-alert-border bg-status-alert-bg/50 px-2.5 py-1 text-[11px] font-medium text-status-alert transition-colors hover:bg-status-alert-bg disabled:opacity-50"
+                            >
+                              <UserMinus className="h-3 w-3" aria-hidden="true" />
+                              Demote
+                            </button>
+                          ) : null}
+
+                          {confirmingRevoke ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                data-testid={`btn-confirm-revoke-${it.itemId}`}
+                                disabled={busy}
+                                onClick={() => void handleDecideItem(it, 'revoke')}
+                                className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                              >
+                                {busy ? 'Revoking…' : 'Confirm Revoke'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRevokeItemId(null)}
+                                className="rounded-lg border border-line bg-card px-2 py-1 text-[11px] text-mid hover:bg-well"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid={`btn-revoke-${it.itemId}`}
+                              disabled={busy}
+                              onClick={() => setConfirmRevokeItemId(it.itemId)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg disabled:opacity-50"
+                            >
+                              <ShieldOff className="h-3 w-3" aria-hidden="true" />
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {filteredItems.length > ITEMS_PER_PAGE ? (
+              <PaginationBar
+                page={itemPage}
+                pageSize={ITEMS_PER_PAGE}
+                total={filteredItems.length}
+                totalPages={totalItemPages}
+                itemLabel="users"
+                onPageChange={setItemPage}
+              />
+            ) : null}
+          </div>
+        ) : null}
       </SlideOverDrawer>
     </div>
   );
