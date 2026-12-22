@@ -13,17 +13,22 @@ import {
   type User,
 } from '@agy/shared';
 import {
-  dispatchAnomalyAlertNotification,
   dispatchBudgetAlertNotification,
+  dispatchRunawayNotification,
 } from '../services/alertDispatcher.js';
 import { evaluateAndPersistSeasonalAnomalies } from '../services/anomalyDetector.js';
 import { timingSafeEqualStrings } from '../services/brokerCrypto.js';
+import {
+  GoogleTokenError,
+  readCallerBearer,
+  verifyGoogleServiceToken,
+  type GoogleTokenFailure,
+} from '../services/googleOidc.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
-  resolveAllowlistedServiceAccountUser,
   type AppServices,
 } from './context.js';
 
@@ -47,12 +52,14 @@ const AnomaliesRouteQuerySchema = FinOpsAnomaliesQuerySchema.extend({
   zThreshold: z.coerce.number().min(0.5).max(100).optional(),
 });
 
-function extractBearer(req: FastifyRequest): string {
-  const auth = req.headers.authorization;
-  return typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')
-    ? auth.slice(7).trim()
-    : '';
-}
+/**
+ * An alert that waited in the queue for longer than this is stored but not sent. Otherwise the first
+ * delivery after a long outage, or after switching collection on, would email days of old news.
+ */
+const MAX_QUEUE_TIME_TO_NOTIFY_MS = 24 * 60 * 60 * 1000;
+
+/** More than a year of rises for a large organization. The list is filtered by role before it is cut into pages. */
+const MAX_ANOMALIES = 10_000;
 
 function extractInternalHeaderToken(req: FastifyRequest): string {
   const rawHeader = req.headers['x-agy-internal-token'] ?? req.headers['x-pubsub-token'];
@@ -62,95 +69,74 @@ function extractInternalHeaderToken(req: FastifyRequest): string {
   return typeof query.token === 'string' ? query.token.trim() : '';
 }
 
+type IngestAuthResult =
+  | { ok: true; principal: string }
+  | { ok: false; statusCode: number; code: string; error: string };
+
+const GOOGLE_TOKEN_REJECTIONS: Record<GoogleTokenFailure, { statusCode: number; code: string }> = {
+  invalid_token: { statusCode: 401, code: 'INVALID_OIDC_TOKEN' },
+  not_configured: { statusCode: 401, code: 'PUBSUB_PUSH_NOT_CONFIGURED' },
+  wrong_account: { statusCode: 403, code: 'FORBIDDEN_PUBSUB_SA' },
+  keys_unavailable: { statusCode: 503, code: 'GOOGLE_KEYS_UNAVAILABLE' },
+};
+
 async function authenticateAlertIngestRequest(
   req: FastifyRequest,
   services: AppServices,
-): Promise<{ ok: true; principal: string } | { ok: false; statusCode: number; code: string; error: string }> {
-  const configuredInternalTokens = [
+): Promise<IngestAuthResult> {
+  const sharedTokens = [
     process.env.ALERT_INGEST_TOKEN?.trim() ?? '',
     process.env.PUBSUB_PUSH_TOKEN?.trim() ?? '',
   ].filter(Boolean);
-  const configuredPushSaEmail = (
-    process.env.PUBSUB_PUSH_SERVICE_ACCOUNT_EMAIL ?? ''
-  )
-    .trim()
-    .toLowerCase();
+  const pushAccount = process.env.PUBSUB_PUSH_SERVICE_ACCOUNT_EMAIL?.trim() ?? '';
+  const pushAudience = process.env.PUBSUB_PUSH_AUDIENCE?.trim() ?? '';
 
-  const bearerToken = extractBearer(req);
+  const bearerToken = readCallerBearer(req.headers);
   const headerOrQueryToken = extractInternalHeaderToken(req);
+  const presented = [headerOrQueryToken, bearerToken].filter(Boolean);
 
-  // 1. Internal shared token verification (constant-time)
-  if (configuredInternalTokens.length > 0) {
-    const candidate = headerOrQueryToken || bearerToken;
-    if (
-      candidate &&
-      configuredInternalTokens.some((expected) => timingSafeEqualStrings(candidate, expected))
-    ) {
-      return { ok: true, principal: 'internal_token' };
-    }
+  // 1. Shared token of this installation (constant-time comparison)
+  if (
+    presented.some((candidate) =>
+      sharedTokens.some((expected) => timingSafeEqualStrings(candidate, expected)),
+    )
+  ) {
+    return { ok: true, principal: 'internal_token' };
   }
 
-  // 2. GCP OIDC push service account JWT verification
-  if (bearerToken && bearerToken.split('.').length === 3) {
+  // 2. Identity token that Google signed for the Pub/Sub push account. It never goes through the
+  //    customer's own sign-in provider, which knows nothing about Google's service accounts.
+  if (bearerToken.split('.').length === 3) {
     try {
-      const idpConfig = await services.repo.getIdpConfig();
-      const claims = await services.idpAdapter.verifyOidcToken(bearerToken, idpConfig);
-      const emailLower = (claims.email ?? '').trim().toLowerCase();
-      const allowlistedSa = resolveAllowlistedServiceAccountUser(services, {
-        email: claims.email,
-        subject: claims.subject,
-        provider: claims.provider,
-        displayName: claims.displayName,
+      const identity = await verifyGoogleServiceToken(bearerToken, {
+        audience: pushAudience,
+        email: pushAccount,
       });
-      const matchesExplicitPushSa =
-        Boolean(configuredPushSaEmail) && emailLower === configuredPushSaEmail;
-
-      if (allowlistedSa || matchesExplicitPushSa) {
-        return { ok: true, principal: emailLower || claims.subject };
-      }
-      return {
-        ok: false,
-        statusCode: 403,
-        code: 'FORBIDDEN_PUBSUB_SA',
-        error: 'OIDC caller is not an allowlisted Pub/Sub push service account',
-      };
+      return { ok: true, principal: identity.email };
     } catch (err) {
-      return {
-        ok: false,
-        statusCode: 401,
-        code: 'INVALID_OIDC_TOKEN',
-        error: err instanceof Error ? err.message : 'Invalid Pub/Sub OIDC bearer token',
-      };
+      if (!(err instanceof GoogleTokenError)) throw err;
+      return { ok: false, ...GOOGLE_TOKEN_REJECTIONS[err.failure], error: err.message };
     }
   }
 
-  // 3. Reject if an explicit invalid credential was presented
-  if (bearerToken || headerOrQueryToken) {
-    return {
-      ok: false,
-      statusCode: 401,
-      code: 'UNAUTHORIZED_ALERT_INGEST',
-      error: 'Invalid alert ingestion authentication token',
-    };
+  // 3. Reject any other credential, and a missing one unless this is an open local set-up
+  const isOpenLocalSetup =
+    sharedTokens.length === 0 &&
+    !pushAccount &&
+    !services.config.oidcEnforce &&
+    services.config.authMode === 'dev_open';
+  if (presented.length === 0 && isOpenLocalSetup) {
+    return { ok: true, principal: 'dev_open' };
   }
-
-  // 4. Require credentials whenever ingest auth is configured or outside local dev_open
-  const requiresAuth =
-    configuredInternalTokens.length > 0 ||
-    Boolean(configuredPushSaEmail) ||
-    services.config.oidcEnforce ||
-    services.config.authMode !== 'dev_open';
-
-  if (requiresAuth) {
-    return {
-      ok: false,
-      statusCode: 401,
-      code: 'UNAUTHORIZED_ALERT_INGEST',
-      error: 'Pub/Sub OIDC bearer token or internal alert ingestion token is required',
-    };
-  }
-
-  return { ok: true, principal: 'dev_open' };
+  return {
+    ok: false,
+    statusCode: 401,
+    code: 'UNAUTHORIZED_ALERT_INGEST',
+    error:
+      presented.length > 0
+        ? 'Invalid alert ingestion authentication token'
+        : 'Pub/Sub OIDC bearer token or internal alert ingestion token is required',
+  };
 }
 
 function asNumber(val: unknown, fallback = 0): number {
@@ -212,6 +198,35 @@ function resolveScopeIdFromHierarchy(
     case 'user_monthly':
       return asString(hierarchy.user_id) || asString(hierarchy.user_email) || 'unknown-user';
   }
+}
+
+/** Names the budget that crossed its limit. The gateway only knows ids, which mean little in an email. */
+async function resolveScopeName(
+  services: AppServices,
+  scope: EnforcementScope,
+  scopeId: string,
+): Promise<string | null> {
+  switch (scope) {
+    case 'org_monthly':
+      return (await services.repo.getOrganization(scopeId))?.name ?? null;
+    case 'bu_monthly':
+      return (await services.repo.getBusinessUnit(scopeId))?.name ?? null;
+    case 'team_monthly':
+      return (await services.repo.getTeam(scopeId))?.name ?? null;
+    case 'user_daily':
+    case 'user_monthly': {
+      const user = await services.repo.getUser(scopeId);
+      return user ? `${user.displayName} (${user.email})` : null;
+    }
+  }
+}
+
+function toIsoTimestamp(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    const ms = Date.parse(asString(candidate));
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  return new Date().toISOString();
 }
 
 async function filterAnomaliesForScope(
@@ -330,6 +345,7 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
   app.post('/api/v1/internal/alerts/ingest', async (req, reply) => {
     const auth = await authenticateAlertIngestRequest(req, services);
     if (!auth.ok) {
+      req.log.warn({ code: auth.code, reason: auth.error }, 'Alert delivery rejected');
       return reply.code(auth.statusCode).send({ error: auth.error, code: auth.code });
     }
 
@@ -364,9 +380,11 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
         ? (payload.hierarchy as Record<string, unknown>)
         : {};
 
-    const eventTs =
-      asString(payload.timestamp || payload.eventTs || envelope.message.publishTime) ||
-      new Date().toISOString();
+    const eventTs = toIsoTimestamp(
+      payload.timestamp,
+      payload.eventTs,
+      envelope.message.publishTime,
+    );
     const enforcementScope = normalizeEnforcementScope(rawScope);
     const scopeId = resolveScopeIdFromHierarchy(
       enforcementScope,
@@ -407,24 +425,35 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       asString(payload.requestedModel || payload.requested_model || payload.servedModel) || 'unknown';
     const actionTaken = normalizeActionTaken(asString(payload.actionTaken || payload.action_taken, 'NOTIFY'));
 
-    const scopeName =
+    const ownerName =
+      (await resolveScopeName(services, enforcementScope, scopeId)) ||
       asString(payload.scopeName || payload.scope_name) ||
-      (isHourlyRunaway
-        ? `${userEmail ?? scopeId} (Hourly Runaway ${hourBucket}Z)`
-        : userEmail ?? scopeId);
+      (enforcementScope.startsWith('user_') && userEmail) ||
+      scopeId;
 
     const periodTag = isHourlyRunaway
       ? `hr:${hourBucket}`
       : enforcementScope === 'user_daily'
         ? eventTs.slice(0, 10)
         : eventTs.slice(0, 7);
-    const explicitDedupKey = asString(payload.dedupKey || payload.dedup_key);
-    const dedupKey =
-      explicitDedupKey ||
-      `pubsub:${isHourlyRunaway ? 'hourly_runaway' : enforcementScope}:${scopeId}:${periodTag}:${thresholdPct}`;
-
+    // Pub/Sub can deliver the same message twice, and the gateway keeps its own copy of the alert.
+    // The gateway's id ties all of them together. An older gateway sent no id, but the time in its
+    // message is exactly the time of its copy.
+    const sentAlertId = asString(payload.alertId || payload.alert_id);
+    const gatewayCopy = (await services.budgetEngine.listRecentRedisAlerts(200)).find((copy) =>
+      sentAlertId
+        ? copy.alertId === sentAlertId
+        : copy.scopeId === scopeId &&
+          copy.thresholdPct === thresholdPct &&
+          Date.parse(copy.eventTs) === Date.parse(eventTs),
+    );
+    const gatewayAlertId = sentAlertId || gatewayCopy?.alertId;
+    const dedupKey = gatewayAlertId
+      ? `alert:${gatewayAlertId}`
+      : asString(payload.dedupKey || payload.dedup_key) ||
+        `pubsub:${isHourlyRunaway ? 'hourly_runaway' : enforcementScope}:${scopeId}:${periodTag}:${thresholdPct}`;
     const alertId =
-      asString(payload.alertId) ||
+      gatewayAlertId ||
       `alt-ps-${crypto.createHash('sha256').update(dedupKey).digest('hex').slice(0, 12)}`;
 
     const alertRecord: BudgetAlertEvent = {
@@ -432,7 +461,7 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       eventTs,
       scopeType: enforcementScope,
       scopeId,
-      scopeName,
+      scopeName: isHourlyRunaway ? `${ownerName}, spend in one hour` : ownerName,
       thresholdPct,
       actualPct,
       spendUsd,
@@ -440,7 +469,8 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       requestedModel,
       actionTaken,
       userEmail,
-      acknowledged: false,
+      // Someone may have acknowledged the gateway's copy before this one arrived.
+      acknowledged: gatewayCopy?.acknowledged ?? false,
     };
 
     const insertedAlert = await services.repo.recordBudgetAlertIfNew(dedupKey, alertRecord);
@@ -481,7 +511,7 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
         anomalyId,
         scopeType: anomalyScopeType,
         scopeId,
-        scopeName,
+        scopeName: ownerName,
         anomalyType: 'hourly_runaway',
         severity,
         observedUsd: spendUsd,
@@ -499,21 +529,23 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    const emailRecipients = Array.isArray(payload.alertEmailRecipients)
-      ? payload.alertEmailRecipients.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
-      : undefined;
+    const queuedMs = Date.now() - Date.parse(envelope.message.publishTime ?? '');
+    const tooOldToSend = queuedMs > MAX_QUEUE_TIME_TO_NOTIFY_MS;
 
     let dispatchResult = null;
-    if (insertedAlert || anomalyIsNew) {
+    if ((insertedAlert || anomalyIsNew) && !tooOldToSend) {
+      // An older gateway posted to Slack and Teams too, but its messages do not mention it.
+      const olderGatewayChannels = gatewayCopy ? ['slack', 'teams'] : [];
+      // Emails go to the recipients saved now, not to the list the gateway held at the time.
+      const options = {
+        log: req.log,
+        skipChannels: Array.isArray(payload.deliveredChannels)
+          ? payload.deliveredChannels.map((channel) => asString(channel))
+          : olderGatewayChannels,
+      };
       dispatchResult = anomaly
-        ? await dispatchAnomalyAlertNotification(services, anomaly, {
-            log: req.log,
-            emailRecipients,
-          })
-        : await dispatchBudgetAlertNotification(services, insertedAlert ?? alertRecord, {
-            log: req.log,
-            emailRecipients,
-          });
+        ? await dispatchRunawayNotification(services, anomaly, options)
+        : await dispatchBudgetAlertNotification(services, insertedAlert ?? alertRecord, options);
     }
 
     return reply.code(200).send({
@@ -537,27 +569,34 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
     let newlyDetectedCount = 0;
 
     if (query.evaluate) {
-      const sweep = await evaluateAndPersistSeasonalAnomalies(services, {
-        minUsd: query.minUsd,
-        zThreshold: query.zThreshold,
-        log: req.log,
-      });
-      newlyDetectedCount = sweep.newlyPersistedCount;
+      try {
+        const sweep = await evaluateAndPersistSeasonalAnomalies(services, {
+          minUsd: query.minUsd,
+          zThreshold: query.zThreshold,
+          log: req.log,
+        });
+        newlyDetectedCount = sweep.newlyPersistedCount;
+      } catch (err) {
+        req.log.error(
+          { err: err instanceof Error ? err.message : String(err) },
+          'The check for unusual spend failed',
+        );
+        return reply.code(502).send({
+          error:
+            'Usage data could not be read, so the check for unusual spend did not run. Try again in a few minutes.',
+          code: 'SPEND_CHECK_FAILED',
+        });
+      }
     }
 
     const hierarchicalScopeFilter = Boolean(query.scopeType && query.scopeId);
-    const needsPostFiltering =
-      hierarchicalScopeFilter ||
-      Boolean(authUser && (authUser.role === 'bu_admin' || authUser.role === 'team_manager'));
-
     const rawList = await services.repo.listFinOpsAnomalies({
       status: query.status,
       severity: query.severity,
       scopeType: hierarchicalScopeFilter ? undefined : query.scopeType,
       scopeId: hierarchicalScopeFilter ? undefined : query.scopeId,
       anomalyType: query.anomalyType,
-      limit: needsPostFiltering ? 500 : query.limit,
-      offset: needsPostFiltering ? 0 : query.offset,
+      limit: MAX_ANOMALIES,
     });
 
     const scopeFiltered =
@@ -565,12 +604,9 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
         ? await filterAnomaliesForScope(services, rawList, query.scopeType, query.scopeId)
         : rawList;
     const scoped = await filterAnomaliesForUser(services, scopeFiltered, authUser);
-    const paged = needsPostFiltering
-      ? scoped.slice(query.offset, query.offset + query.limit)
-      : scoped;
 
     return {
-      anomalies: paged,
+      anomalies: scoped.slice(query.offset, query.offset + query.limit),
       total: scoped.length,
       evaluated: Boolean(query.evaluate),
       newlyDetectedCount,
@@ -599,7 +635,7 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
         });
       }
 
-      const existingList = await services.repo.listFinOpsAnomalies({ limit: 500 });
+      const existingList = await services.repo.listFinOpsAnomalies({ limit: MAX_ANOMALIES });
       const existing = existingList.find((a) => a.anomalyId === req.params.anomalyId);
       if (!existing) {
         return reply.code(404).send({

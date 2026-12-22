@@ -1,10 +1,12 @@
 import {
+  addDaysToDateKey,
   computeActivityHeatmapAndStreaks,
-  computeCostBreakdown,
   computeThroughputRates,
   getDefaultModelPricing,
   isCatalogModelPriced,
   resolveModelAlias,
+  resolveReportingWindow,
+  usageCostUsd,
   type ActivityEngagementSummary,
   type ActivityHeatmapDay,
   type AuthMethodBreakdownRow,
@@ -20,11 +22,51 @@ import {
   type TelemetrySourceId,
   type TokenVelocityModelSpeed,
   type TokenVelocitySummary,
+  type UsageTimeRange,
   type User,
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow, UsageAnalyticsFilter } from '../db/repository.js';
 import type { AppServices } from '../routes/context.js';
-import { getDateKeyInTz, normalizeTimeZone } from './budgetEngine.js';
+import {
+  getDateKeyInTz,
+  getLocalMidnightIsoInTz,
+  getMonthKey,
+  normalizeTimeZone,
+} from './budgetEngine.js';
+
+/**
+ * The selected period as local days and exact times, and the equally long period before it.
+ * Every report uses this, so the same choice covers the same days everywhere.
+ */
+export function resolveUsageWindow(
+  query: { range: UsageTimeRange; month?: string; from?: string; to?: string },
+  now: Date,
+  timeZone: string,
+  billingCycleStartDay: number,
+) {
+  const todayKey = getDateKeyInTz(now, timeZone);
+  const { dayKeys, previousKeys } = resolveReportingWindow({
+    range: query.range,
+    month: query.month,
+    from: query.from,
+    to: query.to,
+    todayKey,
+    billingMonth: getMonthKey(now, timeZone, billingCycleStartDay),
+    billingCycleStartDay,
+  });
+  const rangeStartDate = dayKeys[0] ?? todayKey;
+  const rangeEndDate = dayKeys[dayKeys.length - 1] ?? todayKey;
+  return {
+    todayKey,
+    dayKeys,
+    previousKeys,
+    rangeStartDate,
+    rangeEndDate,
+    sinceIso: getLocalMidnightIsoInTz(rangeStartDate, timeZone),
+    untilIso: getLocalMidnightIsoInTz(addDaysToDateKey(rangeEndDate, 1), timeZone),
+    previousSinceIso: getLocalMidnightIsoInTz(previousKeys[0] ?? todayKey, timeZone),
+  };
+}
 
 export interface UnifiedTelemetryParams {
   services: AppServices;
@@ -83,22 +125,6 @@ function inferProvider(
 
 function bucketTotalTokens(b: UsageAnalyticsBucketRow): number {
   return Math.max(0, b.inputTokens) + Math.max(0, b.outputTokens) + Math.max(0, b.thinkingTokens);
-}
-
-function bucketUsd(
-  b: UsageAnalyticsBucketRow,
-  catalogById: Map<string, ModelCatalogEntry>,
-): number {
-  if (b.estimatedUsd > 0) return b.estimatedUsd;
-  const resolved = resolveModelAlias(b.servedModel);
-  return computeCostBreakdown({
-    modelId: resolved,
-    inputTokens: b.inputTokens,
-    cachedTokens: b.cachedInputTokens,
-    outputTokens: b.outputTokens,
-    thinkingTokens: b.thinkingTokens,
-    pricingEntry: catalogById.get(resolved),
-  }).costUsd;
 }
 
 function emptyHourlySeries(): HourlyDemandPoint[] {
@@ -166,7 +192,7 @@ function summarizeSourceWindow(
     if (!windowKeySet.has(b.usageDate)) continue;
     requests += b.requestCount;
     totalTokens += bucketTotalTokens(b);
-    spendUsd += bucketUsd(b, catalogById);
+    spendUsd += usageCostUsd(b, catalogById);
     if (!lastDate || b.usageDate > lastDate) lastDate = b.usageDate;
   }
   return {
@@ -209,9 +235,7 @@ export async function fetchUnifiedTelemetry(
   const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
   const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
   const todayKey = getDateKeyInTz(now, timeZone);
-  const heatmapStartIso = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 89),
-  ).toISOString();
+  const heatmapStartIso = getLocalMidnightIsoInTz(addDaysToDateKey(todayKey, -89), timeZone);
   const useBigQueryFinOps = services.bqTelemetry.isFinOpsEnabled;
   const useDedicatedBqHeatmap =
     useBigQueryFinOps && (!providerFilter || providerFilter === 'all');
@@ -241,7 +265,10 @@ export async function fetchUnifiedTelemetry(
           { ...filter, sinceIso: effectiveSinceIso },
           timeZone,
         )
-      : services.repo.getUsageAnalyticsBuckets({ ...filter, sinceIso: effectiveSinceIso })
+      : services.repo.getUsageAnalyticsBuckets(
+          { ...filter, sinceIso: effectiveSinceIso },
+          timeZone,
+        )
     ).catch((err) => {
       customError = err instanceof Error ? err.message : 'Custom gateway logs query failed';
       return [] as UsageAnalyticsBucketRow[];
@@ -258,7 +285,7 @@ export async function fetchUnifiedTelemetry(
           { ...filter, sinceIso: hourlySinceIso },
           timeZone,
         )
-      : services.repo.getHourlyDemandSeries({ ...filter, sinceIso: hourlySinceIso })
+      : services.repo.getHourlyDemandSeries({ ...filter, sinceIso: hourlySinceIso }, timeZone)
     ).catch(() => emptyHourlySeries()),
     allowOrgWideLitellm && services.litellmClient.isRemote
       ? services.litellmClient.getNativeDailyActivityBuckets({
@@ -316,7 +343,16 @@ export async function fetchUnifiedTelemetry(
     providerFilter,
     catalogById,
   );
-  const litellmBuckets = applyPostFilters(litellmRes.buckets, filter, providerFilter, catalogById);
+  // LiteLLM reports zero for a model it has no price for, so its zero is not a recorded cost.
+  const litellmBuckets = applyPostFilters(
+    litellmRes.buckets.map((b) => ({
+      ...b,
+      hasSettledCost: b.hasSettledCost ?? b.estimatedUsd > 0,
+    })),
+    filter,
+    providerFilter,
+    catalogById,
+  );
   const directBuckets = applyPostFilters(directRes.buckets, filter, providerFilter, catalogById);
 
   const windowKeySet = new Set(windowKeys);
@@ -511,7 +547,7 @@ export async function fetchUnifiedTelemetry(
     const provider = inferProvider(resolvedModel, catalogById);
     const displayName = catalogEntry?.displayName ?? resolvedModel;
     const toks = bucketTotalTokens(b);
-    const usd = bucketUsd(b, catalogById);
+    const usd = usageCostUsd(b, catalogById);
     const latMs = Math.max(0, Math.round(b.totalLatencyMs ?? 0));
     const bucketSource: ConcreteTelemetrySourceId = b.telemetrySource ?? 'custom_logs';
     const authMethod: DirectAuthMethod = b.authMethod ?? 'gateway_key';

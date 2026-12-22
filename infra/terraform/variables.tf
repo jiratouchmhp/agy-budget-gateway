@@ -411,7 +411,7 @@ variable "test_vm_machine_type" {
 # Enterprise Workstation mTLS Certificate Auth & Phase 1 Testing Policy
 # ------------------------------------------------------------------------------
 variable "enable_gateway_mtls" {
-  description = "When true, fronts the LiteLLM Gateway with a GCP HTTPS Load Balancer enforcing corporate workstation mTLS client certificates (Certificate Manager TrustConfig + ServerTlsPolicy REJECT_INVALID), locks Cloud Run Gateway ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING, and enables MTLS_TRUST_PROXY_HEADERS with a shared Secret Manager edge secret."
+  description = "When true, fronts the LiteLLM Gateway with a GCP HTTPS Load Balancer enforcing corporate workstation mTLS client certificates (Certificate Manager TrustConfig + ServerTlsPolicy REJECT_INVALID), locks Cloud Run Gateway ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER, and enables MTLS_TRUST_PROXY_HEADERS with a shared Secret Manager edge secret."
   type        = bool
   default     = false
 }
@@ -453,7 +453,7 @@ variable "allow_phase1_static_keys" {
 }
 
 variable "enable_monitoring_alerts" {
-  description = "When true (default), creates Cloud Monitoring SRE alert policies for Gateway 5xx, Control Plane 5xx, Pub/Sub DLQ backlog, and IdP Directory Sync Job failures."
+  description = "When true (default), creates Cloud Monitoring SRE alert policies for Gateway 5xx, Control Plane 5xx, Pub/Sub DLQ backlog, and IdP Directory Sync / hourly checks job failures."
   type        = bool
   default     = true
 }
@@ -469,6 +469,68 @@ variable "alert_webhook_channel_url" {
   type        = string
   default     = ""
   sensitive   = true
+}
+
+# ------------------------------------------------------------------------------
+# Alert Emails & SCIM
+# ------------------------------------------------------------------------------
+variable "smtp_host" {
+  description = "Mail server that sends budget and spend alerts by email (e.g., smtp.example.com). Leave empty to use alert_email_webhook_url, or to send no email."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_port" {
+  description = "Port of the mail server: 587 (starts plain and switches to TLS) or 465 (TLS from the start). Port 25 only works for a server in your own network, because Google Cloud blocks it to the internet."
+  type        = number
+  default     = 587
+
+  validation {
+    condition     = var.smtp_port >= 1 && var.smtp_port <= 65535
+    error_message = "smtp_port must be between 1 and 65535."
+  }
+}
+
+variable "smtp_user" {
+  description = "User name for the mail server. Leave empty for a relay that needs no sign-in."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_from" {
+  description = "Address that alert emails come from (e.g., ai-budget@example.com). Required with smtp_host. Most providers only accept an address they have verified."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_password_secret_id" {
+  description = "Name of an existing Secret Manager secret that holds the password for smtp_user. Terraform lets the Control Plane read it. The password itself never enters Terraform."
+  type        = string
+  default     = ""
+}
+
+variable "alert_email_webhook_url" {
+  description = "HTTPS address of an email service that takes alert emails as JSON. Used instead of SMTP when both are set."
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.alert_email_webhook_url == "" || startswith(var.alert_email_webhook_url, "https://")
+    error_message = "alert_email_webhook_url must start with https://."
+  }
+}
+
+variable "alert_email_webhook_token_secret_id" {
+  description = "Name of an existing Secret Manager secret that holds the bearer token for alert_email_webhook_url. Leave empty when the service needs none."
+  type        = string
+  default     = ""
+}
+
+variable "enable_scim_relay" {
+  description = "When true, the Gateway passes /scim/v2 calls on to the Control Plane, so an identity provider such as Entra ID or Okta can create and disable people although Google IAP protects the Control Plane. Every call still needs the SCIM token of an identity source."
+  type        = bool
+  default     = false
 }
 
 variable "enable_cloud_armor_waf" {

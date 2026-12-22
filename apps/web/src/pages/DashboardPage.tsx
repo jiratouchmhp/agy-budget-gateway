@@ -19,6 +19,7 @@ import type {
   UsageTimeRange,
   UserRole,
 } from '@agy/shared';
+import { DEFAULT_BUDGET_THRESHOLDS } from '@agy/shared';
 import {
   AlertTriangle,
   Calendar,
@@ -119,6 +120,51 @@ type HeroKpiTabId = 'spend' | 'savings' | 'adoption' | 'guardrails';
 type HeroChartMetric = 'spend' | 'burnup' | 'anatomy' | 'savings' | 'tokens' | 'requests';
 
 const DEEP_TELEMETRY_STORAGE_KEY = 'agy.dashboard.deepOpen';
+
+/** Shown instead of a rate or average when there was nothing to measure. */
+const NO_DATA = 'No data yet';
+const NO_DATA_HINT = 'Shows once people send requests.';
+
+const FIRST_ALERT_LEVEL = `${DEFAULT_BUDGET_THRESHOLDS.alertPct1}%`;
+
+/** Teams and people past their first alert level, each measured against their own cap. */
+interface NearCapCounts {
+  teams: number;
+  people: number;
+}
+
+/** What the same period would have cost with one paid seat for each active person. */
+interface SeatComparison {
+  seatPriceUsd: number;
+  seatCostUsd: number;
+  /** Positive when seats would have cost more than the actual spend. */
+  differenceUsd: number;
+  activePeople: number;
+}
+
+function countPeople(count: number): string {
+  return `${count.toLocaleString('en-US')} ${count === 1 ? 'person' : 'people'}`;
+}
+
+function countTeams(count: number): string {
+  return `${count.toLocaleString('en-US')} ${count === 1 ? 'team' : 'teams'}`;
+}
+
+/** Whole percent, with one decimal when rounding would claim a full 100% or an empty 0%. */
+function formatShare(pct: number): string {
+  const rounded = Math.round(pct);
+  const misleading = (rounded === 100 && pct < 100) || (rounded === 0 && pct > 0);
+  return formatPercent(pct, misleading ? 1 : 0);
+}
+
+/** "2 teams and 4 people are past 70%" */
+function describeNearCap({ teams, people }: NearCapCounts): string {
+  const groups: string[] = [];
+  if (teams > 0) groups.push(countTeams(teams));
+  if (people > 0) groups.push(countPeople(people));
+  if (groups.length === 0) return `No team or person is past ${FIRST_ALERT_LEVEL}`;
+  return `${groups.join(' and ')} ${teams + people === 1 ? 'is' : 'are'} past ${FIRST_ALERT_LEVEL}`;
+}
 
 export interface DashboardScopeSelection {
   scopeType: ScopeType;
@@ -285,7 +331,6 @@ interface PrelineHeroTelemetryChartProps {
   previousDailySeries?: PreviousPeriodDailyPoint[];
   previousSpendUsd?: number;
   previousRequests?: number;
-  previousCacheSavingsUsd?: number;
   effectiveBudgetUsd?: number | null;
   downgradePct?: number;
   hardStopPct?: number;
@@ -294,13 +339,15 @@ interface PrelineHeroTelemetryChartProps {
   isRollingWindow: boolean;
   kpiPrimarySpendUsd: number;
   guardrails?: TokenUsageAnalyticsResponse['guardrails'];
-  showSeatBenchmark: boolean;
-  seatBenchmarkUsd?: number;
-  isOrgAdmin: boolean;
+  nearCap: NearCapCounts;
+  seatComparison: SeatComparison | null;
+  /** Shows an admin where to enter or change the seat price. */
+  canSetSeatPrice: boolean;
   displayCurrency?: DisplayCurrency;
   exchangeRateToUsd?: number;
-  onNavigateGuardrail: (status: BudgetStatus | 'approvals') => void;
-  onOpenBenchmarkSettings: () => void;
+  /** `teams` and `people` open the scopes past their first alert level, highest use first. */
+  onNavigateGuardrail: (target: BudgetStatus | 'approvals' | 'teams' | 'people') => void;
+  onOpenSeatPriceSettings: () => void;
 }
 
 function PrelineHeroTelemetryChart({
@@ -310,7 +357,6 @@ function PrelineHeroTelemetryChart({
   previousDailySeries = [],
   previousSpendUsd = 0,
   previousRequests = 0,
-  previousCacheSavingsUsd = 0,
   effectiveBudgetUsd = null,
   downgradePct = 90,
   hardStopPct = 100,
@@ -319,13 +365,13 @@ function PrelineHeroTelemetryChart({
   isRollingWindow,
   kpiPrimarySpendUsd,
   guardrails,
-  showSeatBenchmark,
-  seatBenchmarkUsd,
-  isOrgAdmin,
+  nearCap,
+  seatComparison,
+  canSetSeatPrice,
   displayCurrency,
   exchangeRateToUsd,
   onNavigateGuardrail,
-  onOpenBenchmarkSettings,
+  onOpenSeatPriceSettings,
 }: PrelineHeroTelemetryChartProps) {
   const gradientId = useId();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -346,6 +392,10 @@ function PrelineHeroTelemetryChart({
   const padBottom = 10;
 
   const hasBudgetRunway = effectiveBudgetUsd !== null && effectiveBudgetUsd > 0;
+  // Quiet days come back as zeros, so a period without any requests still has a point for each day.
+  const hasActivity =
+    dailySeries.length > 0 &&
+    [...dailySeries, ...previousDailySeries].some((d) => d.requestCount > 0 || d.totalUsd > 0);
   const hasAnatomyBreakdown = dailySeries.some(
     (d) =>
       d.inputCostUsd > 0 ||
@@ -401,14 +451,14 @@ function PrelineHeroTelemetryChart({
       metric === 'burnup'
         ? (cumulative[cumulative.length - 1] ?? 0)
         : curVals.reduce((a, b) => a + b, 0);
+    // The API returns the earlier period's cache savings but not its downgrade savings, so there is
+    // no like-for-like total to compare "savings" with.
     const sumPrev =
       metric === 'spend' || metric === 'anatomy'
         ? previousSpendUsd
         : metric === 'requests'
           ? previousRequests
-          : metric === 'savings'
-            ? previousCacheSavingsUsd
-            : 0;
+          : 0;
 
     const fmtVal = (v: number) =>
       metric === 'requests'
@@ -431,7 +481,9 @@ function PrelineHeroTelemetryChart({
           ? `${fmtMoney(effectiveBudgetUsd ?? 0, 0)} scope cap`
           : metric === 'tokens'
             ? `${dailySeries.length}-day token volume`
-            : `${fmtVal(sumPrev)} prior period`,
+            : metric === 'savings'
+              ? 'From cache use and downgrades'
+              : `${fmtVal(sumPrev)} prior period`,
       periodVariancePct: pctDiff,
       isVariancePositive: good,
     };
@@ -441,7 +493,6 @@ function PrelineHeroTelemetryChart({
     metric,
     previousSpendUsd,
     previousRequests,
-    previousCacheSavingsUsd,
     effectiveBudgetUsd,
     hasBudgetRunway,
     fmtMoney,
@@ -528,7 +579,7 @@ function PrelineHeroTelemetryChart({
     ['spend', 'Spend'],
     ['burnup', 'Burn-Up'],
     ...(hasAnatomyBreakdown ? ([['anatomy', 'Anatomy']] as const) : []),
-    ['savings', 'Savings & ROI'],
+    ['savings', 'Savings'],
     ['tokens', 'Tokens'],
     ['requests', 'Requests'],
   ];
@@ -537,7 +588,7 @@ function PrelineHeroTelemetryChart({
     spend: 'Inference spend trend',
     burnup: 'Cumulative burn-up vs. budget',
     anatomy: 'Daily token cost anatomy',
-    savings: 'Optimization & cache savings',
+    savings: 'Savings realised',
     tokens: 'Token consumption volume',
     requests: 'Gateway request volume',
   };
@@ -743,18 +794,43 @@ function PrelineHeroTelemetryChart({
             >
               <strong>{guardrails.downgradedCount}</strong> Downgraded
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigateGuardrail('alert')}
+            <span
+              data-testid="near-cap-summary"
+              title={`Each team and person is measured against their own first alert level, ${FIRST_ALERT_LEVEL} unless it was changed.`}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium transition-colors tabular-nums-strict',
-                guardrails.nearCapCount > 0
+                'rounded-full border px-2.5 py-0.5 font-medium tabular-nums-strict',
+                nearCap.teams + nearCap.people > 0
                   ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
-                  : 'border-line bg-card text-mid hover:bg-well hover:text-ink',
+                  : 'border-line bg-card text-mid',
               )}
             >
-              <strong>{guardrails.nearCapCount}</strong> Near-cap
-            </button>
+              {nearCap.teams + nearCap.people === 0 ? (
+                describeNearCap(nearCap)
+              ) : (
+                <>
+                  {nearCap.teams > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateGuardrail('teams')}
+                      className="font-semibold underline underline-offset-2 hover:opacity-80"
+                    >
+                      {countTeams(nearCap.teams)}
+                    </button>
+                  ) : null}
+                  {nearCap.teams > 0 && nearCap.people > 0 ? ' and ' : null}
+                  {nearCap.people > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateGuardrail('people')}
+                      className="font-semibold underline underline-offset-2 hover:opacity-80"
+                    >
+                      {countPeople(nearCap.people)}
+                    </button>
+                  ) : null}
+                  {` ${nearCap.teams + nearCap.people === 1 ? 'is' : 'are'} past ${FIRST_ALERT_LEVEL}`}
+                </>
+              )}
+            </span>
           </div>
           <button
             type="button"
@@ -764,22 +840,36 @@ function PrelineHeroTelemetryChart({
             Review {pluralize(guardrails.pendingTopupsCount, 'pending top-up')} →
           </button>
         </div>
-      ) : metric === 'savings' && showSeatBenchmark && seatBenchmarkUsd && isOrgAdmin ? (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-mid">
-          <span>
-            PAYG ROI compares live consumption spend against your{' '}
-            <strong className="font-mono-tabular text-ink">
-              {fmtMoney(seatBenchmarkUsd, 0)}/user/mo
-            </strong>{' '}
-            fixed-seat benchmark.
+      ) : metric === 'savings' && (seatComparison || canSetSeatPrice) ? (
+        <div
+          data-testid="seat-comparison"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-mid"
+        >
+          <span className="tabular-nums-strict">
+            {seatComparison ? (
+              <>
+                Seats at {fmtMoney(seatComparison.seatPriceUsd)} a month for the{' '}
+                {countPeople(seatComparison.activePeople)} active in this period would have cost{' '}
+                {fmtMoney(seatComparison.seatCostUsd, 0)}. That is{' '}
+                <strong className="text-ink">
+                  {fmtMoney(Math.abs(seatComparison.differenceUsd), 0)}{' '}
+                  {seatComparison.differenceUsd >= 0 ? 'more' : 'less'}
+                </strong>{' '}
+                than you spent.
+              </>
+            ) : (
+              'To compare this spend with paying per seat, add your seat price in the settings.'
+            )}
           </span>
-          <button
-            type="button"
-            onClick={onOpenBenchmarkSettings}
-            className="shrink-0 font-medium text-plot hover:underline"
-          >
-            Adjust seat benchmark →
-          </button>
+          {canSetSeatPrice ? (
+            <button
+              type="button"
+              onClick={onOpenSeatPriceSettings}
+              className="shrink-0 font-medium text-plot hover:underline"
+            >
+              {seatComparison ? 'Change the price →' : 'Open settings →'}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -787,11 +877,8 @@ function PrelineHeroTelemetryChart({
       <div className="mt-4" data-testid="spend-area-chart">
         {metric === 'anatomy' ? (
           <TokenBreakdownChart data={dailySeries} metricMode={anatomyMode} height={216} />
-        ) : dailySeries.length === 0 ? (
-          <PrelineEmptyState
-            title="No telemetry recorded for this window"
-            description="Traffic routed through the Antigravity Gateway or Direct Vertex PAYG will appear here automatically."
-          />
+        ) : !hasActivity ? (
+          <PrelineEmptyState title={NO_DATA} description={NO_DATA_HINT} />
         ) : (
           <div className="flex items-stretch gap-3">
             {/* Compact Y-Axis Labels */}
@@ -1086,6 +1173,7 @@ interface DashboardPageProps {
       budgetsTab?: 'structure' | 'people' | 'approvals';
       statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: 'models' | 'console' | 'ops';
+      settingsTab?: 'telemetry';
       accessTab?: 'identity' | 'keys' | 'audit';
       auditPlane?: 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
     },
@@ -1121,12 +1209,12 @@ export function DashboardPage({
 
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
+  const defaultScopeType: ScopeType = isTeamManager ? 'team' : isBuAdmin ? 'bu' : 'org';
+  const defaultScopeId = isTeamManager && userTeamId ? userTeamId : '';
   const [scopeType, setScopeType] = useState<ScopeType>(
-    initialScope?.scopeType ?? (isTeamManager ? 'team' : isBuAdmin ? 'bu' : 'org'),
+    initialScope?.scopeType ?? defaultScopeType,
   );
-  const [scopeId, setScopeId] = useState<string>(
-    initialScope?.scopeId ?? (isTeamManager && userTeamId ? userTeamId : ''),
-  );
+  const [scopeId, setScopeId] = useState<string>(initialScope?.scopeId ?? defaultScopeId);
   const [scopeLabel, setScopeLabel] = useState<string>(
     isTeamManager ? 'My Team' : isBuAdmin ? 'My Business Unit' : 'Organization',
   );
@@ -1249,8 +1337,20 @@ export function DashboardPage({
     return () => window.clearTimeout(t);
   }, [topSpendersSearch]);
 
+  const addressHadScope = useRef(false);
   useEffect(() => {
-    if (!initialScope) return;
+    if (!initialScope) {
+      // After the Back button the address may no longer name a unit, team or person. Follow it.
+      if (addressHadScope.current) {
+        addressHadScope.current = false;
+        setScopeType(defaultScopeType);
+        setScopeId(defaultScopeId);
+        setChildPage(1);
+        setTopSpendersPage(1);
+      }
+      return;
+    }
+    addressHadScope.current = true;
     if (isTeamManager && (initialScope.scopeType === 'org' || initialScope.scopeType === 'bu')) {
       setScopeType('team');
       if (userTeamId) setScopeId(userTeamId);
@@ -1259,7 +1359,7 @@ export function DashboardPage({
     setScopeType(initialScope.scopeType);
     setScopeId(initialScope.scopeId);
     setChildPage(1);
-  }, [initialScope, isTeamManager, userTeamId]);
+  }, [initialScope, isTeamManager, userTeamId, defaultScopeType, defaultScopeId]);
 
   const loadStructure = useCallback(async () => {
     try {
@@ -1307,10 +1407,8 @@ export function DashboardPage({
         if (controller.signal.aborted) return;
         setData(res);
         setScopeLabel(res.scope.scopeName);
-        if (!scopeId && res.scope.scopeId) {
-          setScopeType(res.scope.scopeType);
-          setScopeId(res.scope.scopeId);
-        }
+        // The scope the server picked stays in `data.scope`. Copying it into the request state would
+        // change every loader below and send each request a second time for the same data.
         if (res.guardrails) {
           onPendingTopupsChange?.(res.guardrails.pendingTopupsCount);
         }
@@ -1353,6 +1451,7 @@ export function DashboardPage({
     const params = new URLSearchParams(window.location.search);
     if (dashTab === 'overview') params.delete('dashTab');
     else params.set('dashTab', dashTab);
+    params.delete('sort'); // Belongs to the People Directory, see `onNavigateGuardrail`.
     const qs = params.toString();
     const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
     window.history.replaceState({}, '', nextUrl);
@@ -1770,7 +1869,7 @@ export function DashboardPage({
       pushToast({
         variant: 'success',
         title: 'Chargeback CSV downloaded',
-        description: `Full unpaginated ROI & usage report for ${data.scope.scopeName}.`,
+        description: `Usage and savings for ${data.scope.scopeName}.`,
       });
     } catch (err) {
       pushToast({
@@ -1820,13 +1919,6 @@ export function DashboardPage({
   const pendingTopups = data.pendingTopups ?? [];
   const recentAlerts = data.recentAlerts ?? [];
   const unackedAlertsCount = recentAlerts.filter((a) => !a.acknowledged).length;
-  const showSeatBenchmark =
-    roi !== undefined &&
-    roi.seatBenchmarkUsdPerUser > 0 &&
-    roi.equivalentSeatCostUsd !== null &&
-    roi.paygVsSeatsSavingsUsd !== null;
-  const totalOptSaved =
-    roi?.totalOptimizationSavingsUsd ?? summary.cacheSavingsUsd + summary.downgradeSavingsUsd;
   const isUserScope = scope.scopeType === 'user';
   const showAdoptionColumns = data.childScopeType === 'bu' || data.childScopeType === 'team';
   const isScopeUncapped = Boolean(
@@ -1836,20 +1928,30 @@ export function DashboardPage({
   );
   const isHistoricalWindow = Boolean(month || range === 'last_month');
   const isRollingWindow = !isHistoricalWindow && range !== 'mtd';
-  const statForecast =
-    forecast.statisticalForecast ??
-    (typeof forecast.p10EomUsd === 'number' &&
-    typeof forecast.p50EomUsd === 'number' &&
-    typeof forecast.p90EomUsd === 'number'
+  const hasRequests = summary.requestCount > 0;
+  // The activity heatmap covers 90 days, so it can have data when the chosen period has none.
+  const hasRecentActivity =
+    hasRequests || (data.activityHeatmap ?? []).some((day) => day.requests > 0);
+  const activePeopleCount = adoption?.activeUsersCount ?? summary.activeUsersCount;
+  const nearCap: NearCapCounts = {
+    teams: guardrails?.nearCapTeamsCount ?? 0,
+    people: guardrails?.nearCapPeopleCount ?? guardrails?.nearCapCount ?? 0,
+  };
+  const savingsRealisedUsd = summary.cacheSavingsUsd + summary.downgradeSavingsUsd;
+  // The API leaves these empty until an admin has entered the organization's own seat price.
+  const seatComparison: SeatComparison | null =
+    roi &&
+    hasRequests &&
+    roi.seatBenchmarkUsdPerUser > 0 &&
+    typeof roi.equivalentSeatCostUsd === 'number' &&
+    typeof roi.paygVsSeatsSavingsUsd === 'number'
       ? {
-          p10EomUsd: forecast.p10EomUsd,
-          p50EomUsd: forecast.p50EomUsd,
-          p90EomUsd: forecast.p90EomUsd,
-          exhaustionProbabilityPct: forecast.exhaustionProbabilityPct ?? 0,
-          weekdayAvgUsd: forecast.weekdayAvgUsd ?? 0,
-          weekendAvgUsd: forecast.weekendAvgUsd ?? 0,
+          seatPriceUsd: roi.seatBenchmarkUsdPerUser,
+          seatCostUsd: roi.equivalentSeatCostUsd,
+          differenceUsd: roi.paygVsSeatsSavingsUsd,
+          activePeople: activePeopleCount,
         }
-      : null);
+      : null;
   const activeCurrencyCode: DisplayCurrency = capabilities?.displayCurrency ?? 'USD';
   const activeExchangeRate =
     typeof capabilities?.exchangeRateToUsd === 'number' &&
@@ -1869,11 +1971,53 @@ export function DashboardPage({
     activeCurrencyCode === 'USD' ? (kpiPrimarySpendUsd < 10 ? 2 : 0) : undefined,
   );
 
+  // One forecast for the whole page: the amount, and the range it will probably land in.
+  const fmtForecast = (usd: number) =>
+    fmtMoney(
+      usd,
+      usd * activeExchangeRate < 10 && activeCurrencyCode !== 'JPY' && activeCurrencyCode !== 'IDR'
+        ? 2
+        : 0,
+    );
+  const monthEndForecast =
+    isHistoricalWindow || !(forecast.projectedEomUsd > 0)
+      ? null
+      : {
+          amount: fmtForecast(forecast.projectedEomUsd),
+          likely:
+            typeof forecast.p10EomUsd === 'number' &&
+            typeof forecast.p90EomUsd === 'number' &&
+            fmtForecast(forecast.p10EomUsd) !== fmtForecast(forecast.p90EomUsd)
+              ? `Likely ${fmtForecast(forecast.p10EomUsd)} to ${fmtForecast(forecast.p90EomUsd)}`
+              : null,
+        };
+  const lastChartDate = data.dailySeries[data.dailySeries.length - 1]?.date;
+
+  function describeSpendOutlook(): string {
+    if (isHistoricalWindow) return `${summary.requestCount.toLocaleString('en-US')} requests`;
+    if (!isScopeUncapped) {
+      if (scope.utilizationPct !== null && scope.utilizationPct >= 100) return 'Cap reached';
+      if (forecast.projectedHardStopDate) {
+        return `Reaches the cap around ${formatShortDate(forecast.projectedHardStopDate)}`;
+      }
+      if (forecast.projectedDowngradeDate) {
+        return forecast.projectedDowngradeDate === lastChartDate
+          ? 'Lower-cost models start now'
+          : `Lower-cost models start around ${formatShortDate(forecast.projectedDowngradeDate)}`;
+      }
+    }
+    return monthEndForecast
+      ? `Month-end forecast ${monthEndForecast.amount}`
+      : 'No spend this month yet';
+  }
+
   // 4-Up Attached KPI Tab Strip Items (Preline Analytics Hero)
   const spendPriorDeltaPct =
     previousPeriod && previousPeriod.spendUsd > 0
       ? ((summary.totalUsd - previousPeriod.spendUsd) / previousPeriod.spendUsd) * 100
       : null;
+  // The card shows month to date, so a change over 14 or 90 days does not belong next to it.
+  const cardSpendDeltaPct = isRollingWindow ? null : spendPriorDeltaPct;
 
   const adoptionPriorDeltaPct =
     !isUserScope && previousPeriod && previousPeriod.activeUsers > 0
@@ -1890,90 +2034,72 @@ export function DashboardPage({
       value: formattedPrimarySpend,
       badge: isScopeUncapped
         ? 'Uncapped'
-        : !isHistoricalWindow && forecast.projectedEomPct !== null
-          ? `${Math.round(forecast.projectedEomPct)}% EOM`
-          : scope.utilizationPct !== null
-            ? `${formatPercent(scope.utilizationPct, 1)} cap`
-            : undefined,
+        : !isHistoricalWindow && scope.utilizationPct !== null
+          ? formatPercent(scope.utilizationPct, 1)
+          : undefined,
       delta:
-        spendPriorDeltaPct !== null
-          ? `${Math.abs(spendPriorDeltaPct).toFixed(1)}%`
-          : !isScopeUncapped && scope.utilizationPct !== null
-            ? `${formatPercent(scope.utilizationPct, 1)} cap`
-            : undefined,
+        cardSpendDeltaPct !== null ? `${Math.abs(cardSpendDeltaPct).toFixed(1)}%` : undefined,
       deltaDirection:
-        spendPriorDeltaPct !== null
-          ? spendPriorDeltaPct >= 0
+        cardSpendDeltaPct !== null
+          ? cardSpendDeltaPct >= 0
             ? 'up'
             : 'down'
           : 'flat',
-      deltaPositive: spendPriorDeltaPct !== null ? spendPriorDeltaPct <= 0 : undefined,
-      subtext:
-        !isScopeUncapped && forecast.projectedHardStopDate
-          ? `Hard stop projected ${forecast.projectedHardStopDate}`
-          : !isScopeUncapped && forecast.projectedDowngradeDate
-            ? `90% downgrade projected ${forecast.projectedDowngradeDate}`
-            : !isHistoricalWindow && statForecast
-              ? `P10 ${fmtMoney(statForecast.p10EomUsd, 0)} · P50 ${fmtMoney(statForecast.p50EomUsd, 0)} · P90 ${fmtMoney(statForecast.p90EomUsd, 0)}`
-              : `Est. EOM ${fmtMoney(forecast.projectedEomUsd, 0)} · ${fmtMoney(forecast.avgDailyBurnUsd)}/day`,
+      deltaPositive: cardSpendDeltaPct !== null ? cardSpendDeltaPct <= 0 : undefined,
+      subtext: describeSpendOutlook(),
     },
     {
       id: 'savings',
-      label: 'PAYG ROI & Savings',
+      label: 'Savings realised',
       icon: <Sparkles className="size-4" strokeWidth={1.75} aria-hidden="true" />,
-      value:
-        showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
-          ? `${roi.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}${fmtMoney(Math.abs(roi.paygVsSeatsSavingsUsd), 0)}`
-          : fmtMoney(
-              totalOptSaved,
-              activeCurrencyCode === 'USD' ? (totalOptSaved < 10 ? 2 : 0) : undefined,
-            ),
-      badge:
-        showSeatBenchmark && roi.paygVsSeatsSavingsPct !== null
-          ? `${Math.abs(roi.paygVsSeatsSavingsPct).toFixed(0)}% ${(roi.paygVsSeatsSavingsUsd ?? 0) >= 0 ? 'vs seats' : 'over seats'}`
-          : `${roi?.effectiveDiscountPct.toFixed(0) ?? 0}% eff. disc.`,
-      delta:
-        showSeatBenchmark && roi.paygVsSeatsSavingsPct !== null
-          ? `${Math.abs(roi.paygVsSeatsSavingsPct).toFixed(0)}%`
-          : `${formatPercent(summary.cacheHitRatePct, 0)} cache`,
-      deltaDirection:
-        showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
-          ? roi.paygVsSeatsSavingsUsd >= 0
-            ? 'up'
-            : 'down'
-          : totalOptSaved > 0
-            ? 'up'
-            : 'flat',
-      deltaPositive:
-        showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
-          ? roi.paygVsSeatsSavingsUsd >= 0
-          : totalOptSaved > 0,
-      subtext: `Cache ${fmtMoney(summary.cacheSavingsUsd)} · Downgrade ${fmtMoney(summary.downgradeSavingsUsd)}`,
+      value: hasRequests
+        ? fmtMoney(
+            savingsRealisedUsd,
+            activeCurrencyCode === 'USD' ? (savingsRealisedUsd < 10 ? 2 : 0) : undefined,
+          )
+        : NO_DATA,
+      badge: hasRequests && roi ? `${roi.effectiveDiscountPct.toFixed(0)}% saved` : undefined,
+      delta: hasRequests ? `${formatPercent(summary.cacheHitRatePct, 0)} cached` : undefined,
+      deltaDirection: hasRequests && savingsRealisedUsd > 0 ? 'up' : 'flat',
+      deltaPositive: hasRequests && savingsRealisedUsd > 0 ? true : undefined,
+      subtext: hasRequests
+        ? `Cache ${fmtMoney(summary.cacheSavingsUsd)} · Downgrades ${fmtMoney(summary.downgradeSavingsUsd)}`
+        : NO_DATA_HINT,
     },
     {
       id: 'adoption',
       label: isUserScope ? 'Cost / Request' : 'Adoption & Cost / Dev',
       icon: <Users className="size-4" strokeWidth={1.75} aria-hidden="true" />,
-      value: isUserScope
-        ? fmtMoney(summary.avgCostPerRequestUsd, activeCurrencyCode === 'USD' ? 4 : undefined)
-        : formatPercent(adoption?.adoptionRatePct ?? 0, 0),
-      badge: isUserScope
-        ? `${data.engagement?.activeDays ?? 0}d active`
-        : `${adoption?.activeUsersCount ?? summary.activeUsersCount} / ${adoption?.provisionedUsersCount ?? summary.activeUsersCount} active`,
+      value: !hasRequests
+        ? NO_DATA
+        : isUserScope
+          ? fmtMoney(summary.avgCostPerRequestUsd, activeCurrencyCode === 'USD' ? 4 : undefined)
+          : adoption && adoption.provisionedUsersCount > 0
+            ? formatShare(adoption.adoptionRatePct)
+            : NO_DATA,
+      badge: !hasRequests
+        ? undefined
+        : isUserScope
+          ? `${data.engagement?.activeDays ?? 0}d active`
+          : adoption
+            ? `${adoption.activeUsersCount.toLocaleString('en-US')} / ${adoption.provisionedUsersCount.toLocaleString('en-US')}`
+            : undefined,
       delta:
-        adoptionPriorDeltaPct !== null
+        hasRequests && adoptionPriorDeltaPct !== null
           ? `${Math.abs(adoptionPriorDeltaPct).toFixed(0)}%`
-          : `${formatPercent(summary.cacheHitRatePct, 0)} cache`,
+          : undefined,
       deltaDirection:
         adoptionPriorDeltaPct !== null
           ? adoptionPriorDeltaPct >= 0
             ? 'up'
             : 'down'
           : 'flat',
-      deltaPositive: adoptionPriorDeltaPct !== null ? adoptionPriorDeltaPct >= 0 : true,
-      subtext: isUserScope
-        ? `${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
-        : `Avg ${fmtMoney(adoption?.avgSpendPerActiveUserUsd ?? summary.avgCostPerActiveUserUsd)} / dev · ${formatTokens(summary.totalTokens)} tok`,
+      deltaPositive: adoptionPriorDeltaPct !== null ? adoptionPriorDeltaPct >= 0 : undefined,
+      subtext: !hasRequests
+        ? NO_DATA_HINT
+        : isUserScope
+          ? `${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
+          : `Avg ${fmtMoney(adoption?.avgSpendPerActiveUserUsd ?? summary.avgCostPerActiveUserUsd)} / dev · ${formatTokens(summary.totalTokens)} tok`,
     },
     {
       id: 'guardrails',
@@ -1986,9 +2112,10 @@ export function DashboardPage({
         (guardrails?.blockedCount ?? 0) > 0 || (guardrails?.downgradedCount ?? 0) > 0
           ? 'down'
           : 'flat',
-      deltaPositive:
-        (guardrails?.blockedCount ?? 0) === 0 && (guardrails?.downgradedCount ?? 0) === 0,
-      subtext: `${guardrails?.nearCapCount ?? 0} near-cap · ${pluralize(guardrails?.pendingTopupsCount ?? 0, 'pending top-up')}`,
+      deltaPositive: hasRequests
+        ? (guardrails?.blockedCount ?? 0) === 0 && (guardrails?.downgradedCount ?? 0) === 0
+        : undefined,
+      subtext: describeNearCap(nearCap),
     },
   ];
 
@@ -2047,7 +2174,11 @@ export function DashboardPage({
 
   // Cache Efficiency Gauge segments (Preline CRM SemiCircleArcGauge — arc matches exact cacheHitRatePct)
   const totalInputTokens = summary.uncachedInputTokens + summary.cachedInputTokens;
-  const cacheTargetGap = summary.cacheHitRatePct - 70;
+  const hasInputTokens = totalInputTokens > 0;
+  const hasOutcomes =
+    (data.aiCoeOutcomes?.completedRequests ?? 0) + (data.aiCoeOutcomes?.erroredRequests ?? 0) > 0;
+  const cacheTargetPct = data.cacheTargetPct ?? 70;
+  const cacheTargetGap = summary.cacheHitRatePct - cacheTargetPct;
   const cacheGaugeSegments = [
     {
       label: 'Cached input',
@@ -2200,7 +2331,7 @@ export function DashboardPage({
               reconciliationStatus={reconciliation?.status}
               onOpenTelemetrySettings={
                 isOrgAdmin || isBuAdmin
-                  ? () => onNavigate('gateway', { gatewayTab: 'ops' })
+                  ? () => onNavigate('gateway', { gatewayTab: 'ops', settingsTab: 'telemetry' })
                   : undefined
               }
             />
@@ -2392,7 +2523,7 @@ export function DashboardPage({
           {isOrgAdmin || isBuAdmin ? (
             <button
               type="button"
-              onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+              onClick={() => onNavigate('gateway', { gatewayTab: 'ops', settingsTab: 'telemetry' })}
               className="font-medium underline hover:opacity-80"
             >
               Inspect sources
@@ -2480,6 +2611,14 @@ export function DashboardPage({
           <LoadingLedger rows={4} />
         ) : efficiencyError && !efficiencyData ? (
           <ErrorBanner message={efficiencyError} onRetry={() => void loadEfficiency()} />
+        ) : efficiencyData &&
+          !efficiencyData.whatIfBaseline.models.some((m) => m.requestCount > 0) ? (
+          <div className="preline-card" data-testid="simulator-empty">
+            <PrelineEmptyState
+              title={NO_DATA}
+              description="The simulator works from past requests. It starts once people send some."
+            />
+          </div>
         ) : efficiencyData ? (
           <WhatIfSimulatorTab
             baseline={efficiencyData.whatIfBaseline}
@@ -2519,7 +2658,7 @@ export function DashboardPage({
             tree={tree}
             models={models}
             onOpenScopePolicy={openPolicyByScope}
-            onOpenSettings={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+            onOpenSettings={() => onNavigate('gateway', { gatewayTab: 'ops', settingsTab: 'telemetry' })}
             onChargebackRefresh={() => {
               void loadStructure();
               void loadChargeback();
@@ -2531,7 +2670,7 @@ export function DashboardPage({
         <>
           {/* ROW 1: Preline Analytics Unified Hero Card (Attached 4-Up KPI Tab Strip + Dual-Series Chart) */}
           <section
-            aria-label="Executive ROI and budget telemetry"
+            aria-label="Spend, savings, adoption and budget summary"
             data-testid="kpi-spend-pacing"
             className="preline-card overflow-hidden"
           >
@@ -2548,7 +2687,6 @@ export function DashboardPage({
               previousDailySeries={previousPeriod?.dailySeries}
               previousSpendUsd={previousPeriod?.spendUsd}
               previousRequests={previousPeriod?.requestCount}
-              previousCacheSavingsUsd={previousPeriod?.cacheSavingsUsd}
               effectiveBudgetUsd={isScopeUncapped || isRollingWindow ? null : scope.effectiveLimitUsd}
               subtitle={
                 isScopeUncapped
@@ -2559,60 +2697,54 @@ export function DashboardPage({
               isRollingWindow={isRollingWindow}
               kpiPrimarySpendUsd={kpiPrimarySpendUsd}
               guardrails={guardrails}
-              showSeatBenchmark={showSeatBenchmark}
-              seatBenchmarkUsd={roi?.seatBenchmarkUsdPerUser}
-              isOrgAdmin={isOrgAdmin}
+              nearCap={nearCap}
+              seatComparison={seatComparison}
+              canSetSeatPrice={isOrgAdmin && hasRequests}
               displayCurrency={activeCurrencyCode}
               exchangeRateToUsd={activeExchangeRate}
               onNavigateGuardrail={(target) => {
                 if (target === 'approvals') {
                   onNavigate('budgets', { budgetsTab: 'approvals' });
+                } else if (target === 'teams') {
+                  onNavigate('budgets', { budgetsTab: 'structure' });
+                } else if (target === 'people') {
+                  // The directory reads its sort order from the address. Highest use first puts the
+                  // people counted here at the top, including any who are already stopped.
+                  const url = new URL(window.location.href);
+                  url.searchParams.set('sort', 'utilization_desc');
+                  window.history.replaceState(window.history.state, '', url);
+                  onNavigate('budgets', { budgetsTab: 'people', statusFilter: 'all' });
                 } else {
                   onNavigate('budgets', { budgetsTab: 'people', statusFilter: target });
                 }
               }}
-              onOpenBenchmarkSettings={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+              onOpenSeatPriceSettings={() => onNavigate('gateway', { gatewayTab: 'ops', settingsTab: 'telemetry' })}
             />
 
-            {!isHistoricalWindow && statForecast ? (
+            {monthEndForecast ? (
               <div
                 data-testid="dashboard-statistical-forecast-strip"
-                className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/55 px-5 py-2 text-xs text-mid"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/55 px-5 py-2.5 text-xs text-mid"
               >
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-tabular">
-                  <span className="font-sans font-semibold text-ink">
-                    P10 / P50 / P90 EOM Forecast
+                <p className="tabular-nums-strict">
+                  <span className="font-semibold text-ink">
+                    Month-end forecast{' '}
+                    <span data-testid="dashboard-month-end-forecast">{monthEndForecast.amount}</span>
                   </span>
-                  <span>
-                    P10 <strong className="text-ink">{fmtMoney(statForecast.p10EomUsd, 0)}</strong>
-                  </span>
-                  <span className="text-muted">·</span>
-                  <span>
-                    P50 <strong className="text-plot">{fmtMoney(statForecast.p50EomUsd, 0)}</strong>
-                  </span>
-                  <span className="text-muted">·</span>
-                  <span>
-                    P90 <strong className="text-ink">{fmtMoney(statForecast.p90EomUsd, 0)}</strong>
-                  </span>
-                  {!isScopeUncapped && scope.effectiveLimitUsd ? (
-                    <>
-                      <span className="text-muted">·</span>
-                      <span
-                        className={
-                          statForecast.exhaustionProbabilityPct >= 50
-                            ? 'font-medium text-status-alert'
-                            : 'text-muted'
-                        }
-                      >
-                        {statForecast.exhaustionProbabilityPct.toFixed(0)}% cap-exhaustion risk
-                      </span>
-                    </>
+                  {monthEndForecast.likely ? ` · ${monthEndForecast.likely}` : null}
+                  {!isScopeUncapped && scope.effectiveLimitUsd && forecast.projectedEomPct !== null ? (
+                    <span className={forecast.projectedEomPct >= 100 ? 'text-status-alert' : undefined}>
+                      {` · ${formatPercent(forecast.projectedEomPct, 0)} of the ${fmtMoney(scope.effectiveLimitUsd, 0)} cap`}
+                    </span>
                   ) : null}
-                </div>
-                <span className="font-mono-tabular text-[11px] text-muted">
-                  Weekday avg {fmtMoney(statForecast.weekdayAvgUsd)}/d · Weekend{' '}
-                  {fmtMoney(statForecast.weekendAvgUsd)}/d
-                </span>
+                </p>
+                {typeof forecast.weekdayAvgUsd === 'number' &&
+                typeof forecast.weekendAvgUsd === 'number' ? (
+                  <span className="text-muted tabular-nums-strict">
+                    Average {fmtMoney(forecast.weekdayAvgUsd)} on weekdays,{' '}
+                    {fmtMoney(forecast.weekendAvgUsd)} on weekend days
+                  </span>
+                ) : null}
               </div>
             ) : null}
 
@@ -2670,9 +2802,11 @@ export function DashboardPage({
                 title="Model & token mix"
                 subtitle={`${pluralize(data.byModel.length, 'active model')} · ${formatTokens(summary.totalTokens)} total tokens`}
                 headerRight={
-                  <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
-                    {summary.frontierSharePct.toFixed(0)}% frontier
-                  </span>
+                  hasRequests ? (
+                    <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                      {summary.frontierSharePct.toFixed(0)}% frontier
+                    </span>
+                  ) : null
                 }
                 columns={['Model', 'Spend', 'Share']}
                 rows={modelLeaderboardRows}
@@ -2680,16 +2814,25 @@ export function DashboardPage({
                 className="flex-1 rounded-none border-0 shadow-none"
               />
 
-              <div className="border-t border-line bg-paper/50 px-5 py-3.5">
-                <TokenMixSegmentBar
-                  inputCostUsd={summary.inputCostUsd}
-                  outputCostUsd={summary.outputCostUsd}
-                  thinkingCostUsd={summary.thinkingCostUsd}
-                  cachedInputCostUsd={summary.cachedInputCostUsd}
-                  totalUsd={summary.totalUsd}
-                  displayCurrency={activeCurrencyCode}
-                  exchangeRateToUsd={activeExchangeRate}
-                />
+              <div
+                className="border-t border-line bg-paper/50 px-5 py-3.5"
+                data-testid="dashboard-token-mix"
+              >
+                {hasRequests ? (
+                  <TokenMixSegmentBar
+                    inputCostUsd={summary.inputCostUsd}
+                    outputCostUsd={summary.outputCostUsd}
+                    thinkingCostUsd={summary.thinkingCostUsd}
+                    cachedInputCostUsd={summary.cachedInputCostUsd}
+                    totalUsd={summary.totalUsd}
+                    displayCurrency={activeCurrencyCode}
+                    exchangeRateToUsd={activeExchangeRate}
+                  />
+                ) : (
+                  <p className="text-xs text-muted">
+                    {NO_DATA}. {NO_DATA_HINT}
+                  </p>
+                )}
               </div>
 
               <button
@@ -2740,14 +2883,18 @@ export function DashboardPage({
                       );
                     })}
                   </div>
-                ) : (
+                ) : hasInputTokens ? (
                   <SegmentedMicroMeter
                     valuePct={summary.cacheHitRatePct}
                     segments={10}
-                    tone={summary.cacheHitRatePct >= 70 ? 'healthy' : 'primary'}
+                    tone={summary.cacheHitRatePct >= cacheTargetPct ? 'healthy' : 'primary'}
                     label="Prompt cache hit efficiency"
-                    valueText={`${formatPercent(summary.cacheHitRatePct, 1)} (target 70%)`}
+                    valueText={`${formatPercent(summary.cacheHitRatePct, 1)} (target ${cacheTargetPct}%)`}
                   />
+                ) : (
+                  <p className="text-xs text-muted">
+                    {NO_DATA}. {NO_DATA_HINT}
+                  </p>
                 )}
               </div>
 
@@ -2772,22 +2919,26 @@ export function DashboardPage({
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-ink">Cache &amp; efficiency</h2>
                   <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
-                    70% target
+                    {cacheTargetPct}% target
                   </span>
                 </div>
 
-                <div className="mt-3">
+                <div className="mt-3" data-testid="dashboard-cache-gauge">
                   <SemiCircleArcGauge
-                    valuePct={summary.cacheHitRatePct}
-                    headline={formatPercent(summary.cacheHitRatePct, 1)}
+                    valuePct={hasInputTokens ? summary.cacheHitRatePct : 0}
+                    headline={hasInputTokens ? formatPercent(summary.cacheHitRatePct, 1) : NO_DATA}
                     delta={
-                      totalInputTokens > 0
+                      hasInputTokens
                         ? `${cacheTargetGap >= 0 ? '+' : ''}${cacheTargetGap.toFixed(1)} pts vs target`
                         : undefined
                     }
                     deltaPositive={cacheTargetGap >= 0}
-                    subtitle={`${formatTokens(summary.cachedInputTokens)} cached of ${formatTokens(totalInputTokens)} input tokens`}
-                    segments={cacheGaugeSegments}
+                    subtitle={
+                      hasInputTokens
+                        ? `${formatTokens(summary.cachedInputTokens)} cached of ${formatTokens(totalInputTokens)} input tokens`
+                        : NO_DATA_HINT
+                    }
+                    segments={hasInputTokens ? cacheGaugeSegments : undefined}
                   />
                 </div>
               </div>
@@ -2817,6 +2968,14 @@ export function DashboardPage({
                     {formatTokens(summary.avgTokensPerRequest)} avg tokens / request
                   </div>
                 </div>
+              ) : !hasRequests || !adoption ? (
+                <article
+                  className="preline-card flex h-full flex-col p-5"
+                  data-testid="dashboard-adoption-empty"
+                >
+                  <h2 className="text-sm font-semibold text-ink">Adoption</h2>
+                  <PrelineEmptyState title={NO_DATA} description={NO_DATA_HINT} className="flex-1" />
+                </article>
               ) : (
                 <div className="relative h-full">
                   <div
@@ -2851,21 +3010,14 @@ export function DashboardPage({
                   </div>
                   {adoptionTab === 'funnel' ? (
                     <AdoptionFunnelTile
-                      stages={
-                        adoption?.funnel ?? [
-                          { id: 'provisioned', label: 'Provisioned', count: 0, sharePct: 100 },
-                          { id: 'active', label: 'Active', count: 0, sharePct: 0 },
-                          { id: 'cached', label: 'Cache-Hit', count: 0, sharePct: 0 },
-                          { id: 'guardrailed', label: 'Guardrailed', count: 0, sharePct: 0 },
-                        ]
-                      }
+                      stages={adoption.funnel}
                       previousActiveUsers={previousPeriod?.activeUsers}
                     />
                   ) : (
                     <SpendDistributionTile
-                      buckets={adoption?.spendDistribution ?? []}
-                      medianSpendUsd={adoption?.medianSpendPerActiveUserUsd ?? 0}
-                      activeUsersCount={adoption?.activeUsersCount ?? summary.activeUsersCount}
+                      buckets={adoption.spendDistribution}
+                      medianSpendUsd={adoption.medianSpendPerActiveUserUsd}
+                      activeUsersCount={adoption.activeUsersCount}
                     />
                   )}
                 </div>
@@ -2986,7 +3138,7 @@ export function DashboardPage({
                     <PrelineEmptyState
                       icon={<Layers className="size-4 text-muted" aria-hidden="true" />}
                       title="No recent alerts"
-                      description="All scopes are pacing cleanly within threshold rules."
+                      description="Budget alerts for this scope will appear here."
                       className="py-6"
                     />
                   ) : (
@@ -3036,7 +3188,7 @@ export function DashboardPage({
                   {reconciliation.status === 'NOT_CONFIGURED' ? (
                     <button
                       type="button"
-                      onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+                      onClick={() => onNavigate('gateway', { gatewayTab: 'ops', settingsTab: 'telemetry' })}
                       className="font-medium text-plot hover:underline"
                     >
                       Link export →
@@ -3069,7 +3221,7 @@ export function DashboardPage({
                 <div>
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="text-sm font-semibold text-ink">AI CoE outcomes</h2>
-                    {data.aiCoeOutcomes ? (
+                    {data.aiCoeOutcomes && hasOutcomes ? (
                       <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
                         {formatPercent(data.aiCoeOutcomes.successRatePct, 1)} success
                       </span>
@@ -3079,7 +3231,11 @@ export function DashboardPage({
                     Unit cost per completed turn and spend lost to errors or policy blocks.
                   </p>
 
-                  {data.aiCoeOutcomes ? (
+                  {data.aiCoeOutcomes && !hasOutcomes ? (
+                    <p data-testid="outcomes-no-data" className="mt-4 text-xs text-muted">
+                      {NO_DATA}. {NO_DATA_HINT}
+                    </p>
+                  ) : data.aiCoeOutcomes ? (
                     <div className="mt-4 grid grid-cols-2 gap-3">
                       <div className="rounded-xl border border-line bg-paper/70 p-3.5">
                         <span className="text-[11px] font-medium text-muted">
@@ -3364,8 +3520,13 @@ export function DashboardPage({
                           <th className="ledger-th text-right">Spend</th>
                           <th className="ledger-th w-40">Budget &amp; pacing</th>
                           <th className="ledger-th text-right">Cache &amp; savings</th>
-                          {showAdoptionColumns && showSeatBenchmark ? (
-                            <th className="ledger-th text-right">PAYG vs seats</th>
+                          {showAdoptionColumns && seatComparison ? (
+                            <th
+                              title="What seats for the active people would have cost, minus the actual spend. A plus means seats cost more."
+                              className="ledger-th text-right"
+                            >
+                              Compared with seats
+                            </th>
                           ) : (
                             <th className="ledger-th text-right">Tokens</th>
                           )}
@@ -3432,7 +3593,9 @@ export function DashboardPage({
                               {showAdoptionColumns ? (
                                 <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
                                   <div className="font-medium text-ink">
-                                    {formatPercent(row.adoptionRatePct ?? 0)}
+                                    {hasRequests && (row.provisionedUsersCount ?? 0) > 0
+                                      ? formatPercent(row.adoptionRatePct ?? 0)
+                                      : '—'}
                                   </div>
                                   <div className="text-[11px] text-muted">
                                     {row.activeUsersCount ?? 0} / {row.provisionedUsersCount ?? 0} active
@@ -3441,13 +3604,15 @@ export function DashboardPage({
                               ) : (
                                 <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular text-mid">
                                   <div>{row.requestCount.toLocaleString('en-US')}</div>
-                                  <div className="text-[11px] text-muted">
-                                    {fmtMoney(
-                                      row.avgCostPerRequestUsd,
-                                      activeCurrencyCode === 'USD' ? 4 : undefined,
-                                    )}
-                                    /req
-                                  </div>
+                                  {row.requestCount > 0 ? (
+                                    <div className="text-[11px] text-muted">
+                                      {fmtMoney(
+                                        row.avgCostPerRequestUsd,
+                                        activeCurrencyCode === 'USD' ? 4 : undefined,
+                                      )}
+                                      /req
+                                    </div>
+                                  ) : null}
                                 </td>
                               )}
 
@@ -3513,26 +3678,32 @@ export function DashboardPage({
                               </td>
 
                               <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
-                                <div
-                                  title={formatUsdSubtitle(rowOptSaved) ?? undefined}
-                                  className="text-positive"
-                                >
-                                  +
-                                  {fmtMoney(
-                                    rowOptSaved,
-                                    activeCurrencyCode === 'USD'
-                                      ? rowOptSaved < 1
-                                        ? 3
-                                        : 2
-                                      : undefined,
-                                  )}
-                                </div>
-                                <div className="text-[11px] text-muted">
-                                  {row.cacheHitRatePct.toFixed(0)}% cache
-                                </div>
+                                {row.requestCount > 0 ? (
+                                  <>
+                                    <div
+                                      title={formatUsdSubtitle(rowOptSaved) ?? undefined}
+                                      className="text-positive"
+                                    >
+                                      +
+                                      {fmtMoney(
+                                        rowOptSaved,
+                                        activeCurrencyCode === 'USD'
+                                          ? rowOptSaved < 1
+                                            ? 3
+                                            : 2
+                                          : undefined,
+                                      )}
+                                    </div>
+                                    <div className="text-[11px] text-muted">
+                                      {row.cacheHitRatePct.toFixed(0)}% cache
+                                    </div>
+                                  </>
+                                ) : (
+                                  <span className="text-muted">—</span>
+                                )}
                               </td>
 
-                              {showAdoptionColumns && showSeatBenchmark ? (
+                              {showAdoptionColumns && seatComparison ? (
                                 <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
                                   {row.paygVsSeatsSavingsUsd !== null &&
                                   row.paygVsSeatsSavingsUsd !== undefined ? (
@@ -3646,8 +3817,13 @@ export function DashboardPage({
                           <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-ink">
                             {formatTokens(row.tokens)}
                           </td>
-                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-positive">
-                            {row.cacheHitRatePct.toFixed(0)}%
+                          <td
+                            className={cn(
+                              'whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular',
+                              row.requests > 0 ? 'text-positive' : 'text-muted',
+                            )}
+                          >
+                            {row.requests > 0 ? `${row.cacheHitRatePct.toFixed(0)}%` : '—'}
                           </td>
                           <td
                             title={formatUsdSubtitle(row.costUsd, 3) ?? undefined}
@@ -3846,49 +4022,7 @@ export function DashboardPage({
                             >
                               {fmtMoney(row.spendUsd)}
                             </div>
-                            {!isHistoricalWindow && statForecast ? (
-              <div
-                data-testid="dashboard-statistical-forecast-strip"
-                className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/55 px-5 py-2 text-xs text-mid"
-              >
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-tabular">
-                  <span className="font-sans font-semibold text-ink">
-                    P10 / P50 / P90 EOM Forecast
-                  </span>
-                  <span>
-                    P10 <strong className="text-ink">{fmtMoney(statForecast.p10EomUsd, 0)}</strong>
-                  </span>
-                  <span className="text-muted">·</span>
-                  <span>
-                    P50 <strong className="text-plot">{fmtMoney(statForecast.p50EomUsd, 0)}</strong>
-                  </span>
-                  <span className="text-muted">·</span>
-                  <span>
-                    P90 <strong className="text-ink">{fmtMoney(statForecast.p90EomUsd, 0)}</strong>
-                  </span>
-                  {!isScopeUncapped && scope.effectiveLimitUsd ? (
-                    <>
-                      <span className="text-muted">·</span>
-                      <span
-                        className={
-                          statForecast.exhaustionProbabilityPct >= 50
-                            ? 'font-medium text-status-alert'
-                            : 'text-muted'
-                        }
-                      >
-                        {statForecast.exhaustionProbabilityPct.toFixed(0)}% cap-exhaustion risk
-                      </span>
-                    </>
-                  ) : null}
-                </div>
-                <span className="font-mono-tabular text-[11px] text-muted">
-                  Weekday avg {fmtMoney(statForecast.weekdayAvgUsd)}/d · Weekend{' '}
-                  {fmtMoney(statForecast.weekendAvgUsd)}/d
-                </span>
-              </div>
-            ) : null}
-
-            {isRollingWindow ? (
+                            {isRollingWindow ? (
                               <div className="text-[11px] text-muted">
                                 MTD {fmtMoney(row.mtdSpendUsd)}
                               </div>
@@ -3934,9 +4068,11 @@ export function DashboardPage({
                             >
                               {row.topModelName ?? '—'}
                             </div>
-                            <div className="font-mono-tabular text-[11px] text-positive">
-                              {row.cacheHitRatePct.toFixed(0)}% cache
-                            </div>
+                            {row.requestCount > 0 ? (
+                              <div className="font-mono-tabular text-[11px] text-positive">
+                                {row.cacheHitRatePct.toFixed(0)}% cache
+                              </div>
+                            ) : null}
                           </td>
                           <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular text-mid">
                             <div className="text-ink">{formatTokens(row.totalTokens)}</div>
@@ -3996,22 +4132,28 @@ export function DashboardPage({
 
             {deepOpen ? (
               <div className="space-y-4 border-t border-line bg-paper/50 p-5">
-                <ActivityHeatmapPanel
-                  days={data.activityHeatmap}
-                  engagement={data.engagement}
-                  velocity={data.velocity}
-                  cacheHitRatePct={summary.cacheHitRatePct}
-                  authMethodBreakdown={data.authMethodBreakdown}
-                  timezone={effectiveTimezone}
-                />
-
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                  <HourlyDemandTile
-                    hourlySeries={data.hourlySeries ?? []}
+                {hasRecentActivity ? (
+                  <ActivityHeatmapPanel
+                    days={data.activityHeatmap}
+                    engagement={data.engagement}
+                    velocity={data.velocity}
+                    cacheHitRatePct={summary.cacheHitRatePct}
+                    authMethodBreakdown={data.authMethodBreakdown}
                     timezone={effectiveTimezone}
                   />
-                  <LiveVelocityCard velocity={data.velocity} />
-                </div>
+                ) : (
+                  <PrelineEmptyState title={NO_DATA} description={NO_DATA_HINT} />
+                )}
+
+                {hasRequests ? (
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <HourlyDemandTile
+                      hourlySeries={data.hourlySeries ?? []}
+                      timezone={effectiveTimezone}
+                    />
+                    <LiveVelocityCard velocity={data.velocity} />
+                  </div>
+                ) : null}
 
                 {reconciliation && reconciliation.rows.length > 0 ? (
                   <div className="preline-card overflow-hidden">

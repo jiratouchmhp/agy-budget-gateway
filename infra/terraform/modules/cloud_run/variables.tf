@@ -341,7 +341,7 @@ variable "admin_user_email" {
 }
 
 variable "enable_gateway_mtls" {
-  description = "When true, locks Cloud Run Gateway ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING, mounts MTLS_EDGE_SECRET from Secret Manager, and sets MTLS_TRUST_PROXY_HEADERS=true."
+  description = "When true, locks Cloud Run Gateway ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER, mounts MTLS_EDGE_SECRET from Secret Manager, and sets MTLS_TRUST_PROXY_HEADERS=true."
   type        = bool
   default     = false
 }
@@ -369,4 +369,58 @@ variable "weekly_finops_digest_schedule" {
   description = "Cron schedule for the weekly Executive FinOps Digest."
   type        = string
   default     = "0 8 * * 1"
+}
+
+variable "alert_push_sa_email" {
+  description = "Service account Pub/Sub signs in with when it delivers budget alerts to the Gateway (from modules/security)."
+  type        = string
+}
+
+variable "smtp_host" {
+  description = "Mail server that sends alert emails. Empty turns SMTP off."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_port" {
+  description = "Port of the mail server."
+  type        = number
+  default     = 587
+}
+
+variable "smtp_user" {
+  description = "User name for the mail server. Empty for a server without a sign-in."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_from" {
+  description = "Address that alert emails come from."
+  type        = string
+  default     = ""
+}
+
+variable "smtp_password_secret_id" {
+  description = "Existing Secret Manager secret that holds the mail server password."
+  type        = string
+  default     = ""
+}
+
+variable "alert_email_webhook_url" {
+  description = "HTTPS address of an email service that takes alert emails as JSON. Used instead of SMTP when set."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "alert_email_webhook_token_secret_id" {
+  description = "Existing Secret Manager secret that holds the bearer token for alert_email_webhook_url."
+  type        = string
+  default     = ""
+}
+
+variable "enable_scim_relay" {
+  description = "When true, the Gateway passes /scim/v2 calls from an outside identity provider on to the Control Plane."
+  type        = bool
+  default     = false
 }

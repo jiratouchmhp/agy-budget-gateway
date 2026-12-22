@@ -17,6 +17,7 @@ import {
   UpdateUserInputSchema,
   UpsertBudgetPolicyInputSchema,
   UsersQuerySchema,
+  resolvePersonBudgetStatus,
   type BudgetPolicy,
   type BudgetStatus,
   type BulkApplyBudgetResponse,
@@ -41,9 +42,8 @@ import {
 import { isStandaloneIdpProvider } from '../config.js';
 import type { ScopeAggregate, ScopeSpendRollup } from '../db/repository.js';
 import {
-  getBillingMonthInTz,
-  getDayStartIsoInTz,
-  getMonthStartIsoInTz,
+  getPeriodKeys,
+  normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
 import { hashPassword } from '../services/sessionAuth.js';
@@ -55,7 +55,6 @@ import {
   getAuthenticatedUser,
   makeFallbackPolicy,
   parseOrReply,
-  queryPaginatedUsers,
   recordAdminAudit,
   resolveActorEmail,
   syncTeamToLiteLlm,
@@ -232,33 +231,17 @@ async function queryUsersWithMultiIdp(
   query: ParsedUsersQuery,
   authUser?: User,
 ): Promise<PaginatedUsersResponse> {
-  const hasMultiIdpFilter =
-    query.idpProvider !== undefined ||
-    query.sourceId !== undefined ||
-    query.hasConflict !== undefined;
-
-  if (!hasMultiIdpFilter) {
-    const [base, allIdentities, allSources] = await Promise.all([
-      queryPaginatedUsers(services, query, authUser),
-      services.repo.listUserIdentities(),
-      services.repo.listIdpSources(),
-    ]);
-    const index = buildMultiIdpIndex(allIdentities, allSources);
-    return {
-      ...base,
-      items: base.items.map((item) => ({
-        ...item,
-        ...buildUserMultiIdpFields(item, index),
-      })),
-    };
-  }
-
   const now = new Date();
   const opsSettings = await services.repo.getOpsSettings();
   const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
-  const billingMonth = getBillingMonthInTz(now, timeZone);
-  const monthStartIso = getMonthStartIsoInTz(now, timeZone);
-  const dayStartIso = getDayStartIsoInTz(now, timeZone);
+  const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+  const {
+    monthKey: billingMonth,
+    monthStartIso,
+    dayStartIso,
+  } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+  const localInflightMicroUsd = (scope: EnforcementScope, scopeId: string): number =>
+    services.budgetEngine.getLocalInflightMicroUsd(scope, scopeId, now, billingCycleStartDay);
 
   const effectiveTeamId =
     authUser?.role === 'team_manager' ? authUser.teamId : query.teamId || undefined;
@@ -304,7 +287,7 @@ async function queryUsersWithMultiIdp(
         policy: getPolicy('org', o.orgId),
         agg: mergeScopeAggregate(rollup.monthlyByOrg.get(o.orgId), bqRollup.monthlyByOrg.get(o.orgId), 0),
         dailyMicroUsd: 0,
-        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('org_monthly', o.orgId, now),
+        inflightMicroUsd: localInflightMicroUsd('org_monthly', o.orgId),
         now,
       }),
     );
@@ -317,7 +300,7 @@ async function queryUsersWithMultiIdp(
         policy: getPolicy('bu', b.buId),
         agg: mergeScopeAggregate(rollup.monthlyByBu.get(b.buId), bqRollup.monthlyByBu.get(b.buId), 0),
         dailyMicroUsd: 0,
-        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('bu_monthly', b.buId, now),
+        inflightMicroUsd: localInflightMicroUsd('bu_monthly', b.buId),
         now,
       }),
     );
@@ -330,7 +313,7 @@ async function queryUsersWithMultiIdp(
         policy: getPolicy('team', t.teamId),
         agg: mergeScopeAggregate(rollup.monthlyByTeam.get(t.teamId), bqRollup.monthlyByTeam.get(t.teamId), 0),
         dailyMicroUsd: 0,
-        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('team_monthly', t.teamId, now),
+        inflightMicroUsd: localInflightMicroUsd('team_monthly', t.teamId),
         now,
       }),
     );
@@ -353,8 +336,6 @@ async function queryUsersWithMultiIdp(
     buName: string;
     teamName: string;
     metrics: ScopeBudgetMetrics;
-    effectiveStatus: BudgetStatus;
-    limitingScope: EnforcementScope | null;
   }> = [];
 
   for (const u of users) {
@@ -369,30 +350,23 @@ async function queryUsersWithMultiIdp(
         rollup.dailyByUser.get(u.userId) ?? 0,
         bqRollup.dailyByUser.get(u.userId) ?? 0,
       ),
-      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+      inflightMicroUsd: localInflightMicroUsd('user_monthly', u.userId),
       now,
     });
-    const { effectiveStatus, limitingScope } = computeEffectiveUserStatus({
+    const { effectiveStatus } = computeEffectiveUserStatus({
       userMetrics: metrics,
       teamMetrics: teamMetricsById.get(u.teamId),
       buMetrics: buMetricsById.get(u.buId),
       orgMetrics: orgMetricsById.get(u.orgId),
     });
+    const budgetStatus = resolvePersonBudgetStatus(effectiveStatus, metrics.status);
 
-    if (effectiveStatus === 'healthy') facets.healthy += 1;
-    else if (effectiveStatus === 'alert') facets.alert += 1;
-    else if (effectiveStatus === 'downgraded') facets.downgraded += 1;
-    else facets.blocked += 1;
+    if (query.userStatus && u.status !== query.userStatus) continue;
+    // Counted for the chosen account status, so each count is what its filter returns.
+    facets[budgetStatus] += 1;
 
     if (query.role && u.role !== query.role) continue;
-    if (query.userStatus && u.status !== query.userStatus) continue;
-    if (
-      query.budgetStatus &&
-      effectiveStatus !== query.budgetStatus &&
-      metrics.status !== query.budgetStatus
-    ) {
-      continue;
-    }
+    if (query.budgetStatus && budgetStatus !== query.budgetStatus) continue;
     if (!matchesMultiIdpFilters(u, query, index)) continue;
 
     const buName = buNameById.get(u.buId) ?? u.buId;
@@ -402,7 +376,7 @@ async function queryUsersWithMultiIdp(
       if (!hay.includes(qLower)) continue;
     }
 
-    candidates.push({ user: u, buName, teamName, metrics, effectiveStatus, limitingScope });
+    candidates.push({ user: u, buName, teamName, metrics });
   }
 
   candidates.sort((a, b) => {
@@ -474,7 +448,7 @@ async function queryUsersWithMultiIdp(
         redisSnap.dailyByUser.get(u.userId) ?? 0,
       ),
       inflightMicroUsd: Math.max(
-        services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+        localInflightMicroUsd('user_monthly', u.userId),
         redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
       ),
       now,
@@ -492,6 +466,8 @@ async function queryUsersWithMultiIdp(
       ...buildUserMultiIdpFields(u, index),
       userStatus,
       activeKeyCount: sliceKeyArrays[idx]?.length ?? 0,
+      status: resolvePersonBudgetStatus(hydratedEffective.effectiveStatus, hydratedMetrics.status),
+      // These two include the caps above the person, so a screen can add "Team at 72%".
       limitingScope: hydratedEffective.limitingScope,
       effectiveStatus: hydratedEffective.effectiveStatus,
       buName: entry.buName,
@@ -2030,6 +2006,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
     }
     await services.budgetEngine.syncUserIdentityToRedis(updated);
+    if (existing.status !== 'active' && updated.status === 'active') {
+      await services.budgetEngine.restoreUserInRedis(updated.userId);
+    }
 
     // Propagate updated team_id onto existing LiteLLM virtual keys when reassigning an active user
     if (updated.teamId !== existing.teamId && updated.status === 'active') {
@@ -2352,6 +2331,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
       updatedCount += 1;
       await services.budgetEngine.syncUserIdentityToRedis(updated);
+      if (user.status !== 'active' && updated.status === 'active') {
+        await services.budgetEngine.restoreUserInRedis(updated.userId);
+      }
 
       if (targetTeam && updated.teamId !== user.teamId && updated.status === 'active') {
         const userPolicy =

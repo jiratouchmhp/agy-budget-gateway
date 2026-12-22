@@ -1,16 +1,17 @@
 import type { FastifyInstance } from 'fastify';
 import {
+  FORECAST_HISTORY_DAYS,
   OverviewQuerySchema,
-  computeActiveTopupUsd,
-  computeBudgetStatus,
-  computeCostBreakdown,
-  computeDowngradeSavingsMicroUsd,
-  computeEffectiveLimitUsd,
+  addDaysToDateKey,
+  computeUsageCost,
   computeUtilizationPct,
+  forecastMonthEnd,
+  getBillingMonthBounds,
   getDefaultModelPricing,
   isFirstPartyModel,
   microUsdToUsd,
   resolveModelAlias,
+  resolvePersonBudgetStatus,
   type AdoptionFunnelStage,
   type BillingReconciliationRow,
   type DailySpendPoint,
@@ -24,18 +25,14 @@ import {
   type SpendDistributionBucket,
   type SurfaceUsageRow,
   type TokenCostBreakdown,
-  type UsageTimeRange,
 } from '@agy/shared';
 import {
-  getBillingMonthInTz,
-  getDateKeyInTz,
-  getDayStartIsoInTz,
   getLocalMidnightIsoInTz,
-  getMonthStartIsoInTz,
-  getUtcDateKey,
+  getPeriodKeys,
+  normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
-import { fetchUnifiedTelemetry } from '../services/telemetryAggregator.js';
+import { fetchUnifiedTelemetry, resolveUsageWindow } from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
   buildMetrics,
@@ -61,70 +58,6 @@ function inferModelProvider(
   return 'google';
 }
 
-function buildRangeWindows(
-  range: UsageTimeRange,
-  now: Date,
-  timeZone: string,
-  explicitMonth?: string,
-): {
-  currentKeys: string[];
-  previousKeys: string[];
-  currentStartIso: string;
-  previousStartIso: string;
-} {
-  const todayKey = getDateKeyInTz(now, timeZone);
-  const [ty, tm, td] = todayKey.split('-').map(Number);
-  const todayDate = new Date(Date.UTC(ty, tm - 1, td));
-
-  let currentStart: Date;
-  let currentEnd: Date = todayDate;
-
-  if (explicitMonth && /^\d{4}-\d{2}$/.test(explicitMonth)) {
-    const [ey, em] = explicitMonth.split('-').map(Number);
-    currentStart = new Date(Date.UTC(ey, em - 1, 1));
-    const lastOfMonth = new Date(Date.UTC(ey, em, 0));
-    currentEnd = lastOfMonth.getTime() < todayDate.getTime() ? lastOfMonth : todayDate;
-  } else if (range === 'last_month') {
-    currentStart = new Date(Date.UTC(ty, tm - 2, 1));
-    currentEnd = new Date(Date.UTC(ty, tm - 1, 0));
-  } else if (range === '1d') {
-    currentStart = todayDate;
-  } else if (range === '7d') {
-    currentStart = new Date(Date.UTC(ty, tm - 1, td - 6));
-  } else if (range === '14d') {
-    currentStart = new Date(Date.UTC(ty, tm - 1, td - 13));
-  } else if (range === '30d') {
-    currentStart = new Date(Date.UTC(ty, tm - 1, td - 29));
-  } else {
-    currentStart = new Date(Date.UTC(ty, tm - 1, 1));
-  }
-
-  const currentKeys: string[] = [];
-  const cursor = new Date(currentStart.getTime());
-  while (cursor.getTime() <= currentEnd.getTime()) {
-    currentKeys.push(getUtcDateKey(cursor));
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-
-  const spanDays = Math.max(1, currentKeys.length);
-  const previousStart = new Date(currentStart.getTime());
-  previousStart.setUTCDate(previousStart.getUTCDate() - spanDays);
-
-  const previousKeys: string[] = [];
-  const prevCursor = new Date(previousStart.getTime());
-  for (let i = 0; i < spanDays; i += 1) {
-    previousKeys.push(getUtcDateKey(prevCursor));
-    prevCursor.setUTCDate(prevCursor.getUTCDate() + 1);
-  }
-
-  return {
-    currentKeys,
-    previousKeys,
-    currentStartIso: getLocalMidnightIsoInTz(currentKeys[0] ?? todayKey, timeZone),
-    previousStartIso: getLocalMidnightIsoInTz(previousKeys[0] ?? todayKey, timeZone),
-  };
-}
-
 const SPEND_BUCKET_DEFS: Array<{ id: string; label: string; minUsd: number; maxUsd: number | null }> = [
   { id: 'zero', label: '$0', minUsd: 0, maxUsd: 0 },
   { id: '1_10', label: 'Under $10', minUsd: 0.000001, maxUsd: 10 },
@@ -144,19 +77,25 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const now = new Date();
     const opsSettings = await services.repo.getOpsSettings();
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
-    const billingMonth = getBillingMonthInTz(now, timeZone);
-    const monthStartIso = getMonthStartIsoInTz(now, timeZone);
-    const dayStartIso = getDayStartIsoInTz(now, timeZone);
-    const { currentKeys, previousKeys, currentStartIso, previousStartIso } = buildRangeWindows(
-      query.range,
-      now,
-      timeZone,
-      query.month,
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const {
+      monthKey: billingMonth,
+      monthStartIso,
+      dayStartIso,
+    } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+    const { startDate: monthStartDate, nextStartDate: nextMonthStartDate } = getBillingMonthBounds(
+      billingMonth,
+      billingCycleStartDay,
     );
-    const todayKey = getDateKeyInTz(now, timeZone);
-    const [ty, tm, td] = todayKey.split('-').map(Number);
-    const sevenDaysAgoDate = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 6)));
-    const yesterdayKey = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 1)));
+    const {
+      todayKey,
+      dayKeys: currentKeys,
+      previousKeys,
+      sinceIso: currentStartIso,
+      previousSinceIso: previousStartIso,
+    } = resolveUsageWindow(query, now, timeZone, billingCycleStartDay);
+    const sevenDaysAgoDate = addDaysToDateKey(todayKey, -6);
+    const yesterdayKey = addDaysToDateKey(todayKey, -1);
 
     let effectiveScopeType = query.scopeType ?? 'org';
     let effectiveScopeId = query.scopeId;
@@ -193,7 +132,11 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     ).trim();
 
     const useBigQueryFinOps = services.bqTelemetry.isFinOpsEnabled;
-    const fetchSinceIso = [previousStartIso, monthStartIso].sort()[0];
+    const forecastSinceIso = getLocalMidnightIsoInTz(
+      addDaysToDateKey(todayKey, -FORECAST_HISTORY_DAYS),
+      timeZone,
+    );
+    const fetchSinceIso = [previousStartIso, monthStartIso, forecastSinceIso].sort()[0];
     const scopeFilter = {
       orgId: effectiveScopeType === 'org' && effectiveScopeId ? effectiveScopeId : undefined,
       buId: effectiveScopeType === 'bu' && effectiveScopeId ? effectiveScopeId : undefined,
@@ -307,7 +250,6 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const currentKeySet = new Set(currentKeys);
     const previousKeySet = new Set(previousKeys);
-    const monthStartDate = `${billingMonth}-01`;
 
     const currentDailyMap = new Map<string, DailySpendPoint>();
     for (const dk of currentKeys) {
@@ -349,6 +291,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     let totalRequestsMonth = 0;
     let totalSourceSpendMtd = 0;
     let directSourceSpendMtd = 0;
+    const spendByDay = new Map<string, number>();
 
     // 4-way token mix for current range
     let mixUncachedIn = 0;
@@ -380,52 +323,15 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     let archivedTeamsSpendUsd = 0;
 
     for (const b of usageBuckets) {
-      const resolvedModel = resolveModelAlias(b.servedModel);
-      const pricingEntry = catalogById.get(resolvedModel);
+      const cost = computeUsageCost(b, catalogById);
+      const { resolvedModel, totalUsd } = cost;
       const provider = inferModelProvider(resolvedModel, catalogById);
-      const bd = computeCostBreakdown({
-        modelId: resolvedModel,
-        inputTokens: b.inputTokens,
-        cachedTokens: b.cachedInputTokens,
-        outputTokens: b.outputTokens,
-        thinkingTokens: b.thinkingTokens,
-        pricingEntry,
-      });
-
-      const recordedUsd = Math.max(0, b.estimatedUsd);
-      let inUsd = bd.inputCostUsd;
-      let cacheInUsd = bd.cachedInputCostUsd;
-      let outUsd = bd.outputCostUsd;
-      let thinkUsd = bd.thinkingCostUsd;
-      const totalUsd = recordedUsd > 0 ? recordedUsd : bd.costUsd;
-      if (recordedUsd > 0 && bd.costUsd > 0 && Math.abs(recordedUsd - bd.costUsd) > 0.000001) {
-        const scale = recordedUsd / bd.costUsd;
-        inUsd *= scale;
-        cacheInUsd *= scale;
-        outUsd *= scale;
-        thinkUsd *= scale;
-      }
-
-      const downgradeSaved =
-        b.budgetAction === 'DOWNGRADE'
-          ? microUsdToUsd(
-              computeDowngradeSavingsMicroUsd({
-                requestedModel: b.requestedModel,
-                servedModel: b.servedModel,
-                inputTokens: b.inputTokens,
-                cachedTokens: b.cachedInputTokens,
-                outputTokens: b.outputTokens,
-                thinkingTokens: b.thinkingTokens,
-                catalogById,
-              }),
-            )
-          : 0;
-      const totalTok = bd.billableInputTokens + bd.cachedInputTokens + bd.outputTokens + bd.thinkingTokens;
+      spendByDay.set(b.usageDate, (spendByDay.get(b.usageDate) ?? 0) + totalUsd);
 
       if (b.usageDate >= monthStartDate) {
         totalInputTokensMtd += b.inputTokens;
         totalCachedTokensMtd += b.cachedInputTokens;
-        totalCacheSavingsMtd += bd.cacheSavingsUsd;
+        totalCacheSavingsMtd += cost.cacheSavingsUsd;
         totalRequestsMonth += b.requestCount;
         totalSourceSpendMtd += totalUsd;
         if (b.telemetrySource === 'antigravity_direct') {
@@ -445,21 +351,21 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         } else {
           pt.thirdPartyUsd = Number((pt.thirdPartyUsd + totalUsd).toFixed(4));
         }
-        pt.cacheSavingsUsd = Number((pt.cacheSavingsUsd + bd.cacheSavingsUsd).toFixed(4));
+        pt.cacheSavingsUsd = Number((pt.cacheSavingsUsd + cost.cacheSavingsUsd).toFixed(4));
         pt.totalUsd = Number((pt.firstPartyUsd + pt.thirdPartyUsd).toFixed(4));
         pt.requestCount += b.requestCount;
 
-        mixUncachedIn += bd.billableInputTokens;
-        mixCachedIn += bd.cachedInputTokens;
-        mixOut += bd.outputTokens;
-        mixThink += bd.thinkingTokens;
-        mixInUsd += inUsd;
-        mixCachedInUsd += cacheInUsd;
-        mixOutUsd += outUsd;
-        mixThinkUsd += thinkUsd;
+        mixUncachedIn += cost.uncachedInputTokens;
+        mixCachedIn += cost.cachedInputTokens;
+        mixOut += cost.outputTokens;
+        mixThink += cost.thinkingTokens;
+        mixInUsd += cost.inputCostUsd;
+        mixCachedInUsd += cost.cachedInputCostUsd;
+        mixOutUsd += cost.outputCostUsd;
+        mixThinkUsd += cost.thinkingCostUsd;
         mixTotalUsd += totalUsd;
-        mixCacheSavings += bd.cacheSavingsUsd;
-        mixDowngradeSavings += downgradeSaved;
+        mixCacheSavings += cost.cacheSavingsUsd;
+        mixDowngradeSavings += cost.downgradeSavingsUsd;
 
         if (b.userId) {
           if (scopedUserIdSet.has(b.userId)) {
@@ -494,23 +400,23 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         mRec.cachedTokens += b.cachedInputTokens;
         mRec.outputTokens += b.outputTokens;
         mRec.spendUsd += totalUsd;
-        mRec.cacheSavingsUsd += bd.cacheSavingsUsd;
+        mRec.cacheSavingsUsd += cost.cacheSavingsUsd;
         modelAgg.set(resolvedModel, mRec);
 
         const surf = b.clientSurface || 'antigravity';
         const sRec = surfaceAgg.get(surf) ?? { requestCount: 0, totalTokens: 0, totalUsd: 0 };
         sRec.requestCount += b.requestCount;
-        sRec.totalTokens += totalTok;
+        sRec.totalTokens += cost.totalTokens;
         sRec.totalUsd += totalUsd;
         surfaceAgg.set(surf, sRec);
       } else if (previousKeySet.has(b.usageDate)) {
         const pt = prevDailyMap.get(b.usageDate)!;
         pt.totalUsd = Number((pt.totalUsd + totalUsd).toFixed(4));
         pt.requestCount += b.requestCount;
-        pt.totalTokens += totalTok;
+        pt.totalTokens += cost.totalTokens;
         prevSpendUsd += totalUsd;
         prevRequestCount += b.requestCount;
-        prevCacheSavingsUsd += bd.cacheSavingsUsd;
+        prevCacheSavingsUsd += cost.cacheSavingsUsd;
         if (b.userId && scopedUserIdSet.has(b.userId)) prevActiveUsers.add(b.userId);
       }
     }
@@ -636,7 +542,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       for (const tm of bu.teams) teamNameMap.set(tm.teamId, tm.name);
     }
 
-    let activeUsersAlertCount = 0;
+    let nearCapPeopleCount = 0;
     let activeUsersDowngradedCount = 0;
     let activeUsersBlockedCount = 0;
 
@@ -664,7 +570,12 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
                 }
               : undefined,
           dailyMicroUsd: dailyMicro,
-          inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+          inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd(
+            'user_monthly',
+            u.userId,
+            now,
+            billingCycleStartDay,
+          ),
           now,
         });
         const { effectiveStatus } = computeEffectiveUserStatus({
@@ -673,11 +584,13 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
           buMetrics: buById.get(u.buId),
           orgMetrics: orgById.get(u.orgId),
         });
-        if (effectiveStatus === 'alert') activeUsersAlertCount += 1;
-        else if (effectiveStatus === 'downgraded') {
+        // Past the first alert level of their own cap, also when that cap already stopped them
+        if (userMetrics.status !== 'healthy') nearCapPeopleCount += 1;
+        const status = resolvePersonBudgetStatus(effectiveStatus, userMetrics.status);
+        if (status === 'downgraded') {
           activeUsersDowngradedCount += 1;
           currentGuardrailedUsers.add(u.userId);
-        } else if (effectiveStatus === 'blocked') {
+        } else if (status === 'blocked') {
           activeUsersBlockedCount += 1;
           currentGuardrailedUsers.add(u.userId);
         }
@@ -692,7 +605,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
           effectiveLimitUsd: Number(userMetrics.effectiveLimitUsd.toFixed(2)),
           monthlyUncapped: Boolean(pol.monthlyUncapped),
           utilizationPct: userMetrics.utilizationPct,
-          status: effectiveStatus as RankedScopeSummary['status'],
+          status,
           userCount: 1,
           requestCount: Math.max(
             sqlAgg?.requestCount ?? 0,
@@ -947,23 +860,16 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       scopeMonthlyUncapped,
     );
 
-    // Executive EOM Forecast using fractional elapsed days
-    const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
-    const elapsedDaysFrac = Math.max(
-      0.5,
-      (now.getTime() - Date.parse(monthStartIso)) / 86_400_000,
-    );
-    const avgDailyBurnUsd = effectiveMonthlySpendUsd / elapsedDaysFrac;
-    const projectedMonthEndUsd = Number((avgDailyBurnUsd * daysInMonth).toFixed(2));
-    const projectScopeCrossingDate = (thresholdPct: number): string | null => {
-      if (scopeMonthlyUncapped || scopeMonthlyLimitUsd <= 0 || avgDailyBurnUsd <= 0) return null;
-      const targetUsd = (scopeMonthlyLimitUsd * thresholdPct) / 100;
-      if (effectiveMonthlySpendUsd >= targetUsd) return todayKey;
-      const daysUntil = Math.ceil((targetUsd - effectiveMonthlySpendUsd) / avgDailyBurnUsd);
-      const crossDay = td + daysUntil;
-      if (crossDay > daysInMonth) return null;
-      return getUtcDateKey(new Date(Date.UTC(ty, tm - 1, crossDay)));
-    };
+    const monthEnd = forecastMonthEnd({
+      dailySpend: Array.from(spendByDay, ([date, spendUsd]) => ({ date, spendUsd })),
+      todayKey,
+      monthStartDate,
+      nextMonthStartDate,
+      monthToDateUsd: effectiveMonthlySpendUsd,
+      monthlyCapUsd: scopeMonthlyUncapped ? null : scopeMonthlyLimitUsd,
+      downgradePct: scopeDowngradePct,
+      hardStopPct: scopeHardStopPct,
+    });
 
     const resolvedScopeId = effectiveScopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
     const resolvedScopeName =
@@ -1002,7 +908,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         orgUtilizationPct: effectiveOrgUtilizationPct,
         activeDowngradesCount: activeUsersDowngradedCount,
         activeBlocksCount: activeUsersBlockedCount,
-        nearCapCount: activeUsersAlertCount,
+        nearCapCount: nearCapPeopleCount,
         pendingTopupsCount: pendingTopups.length,
         cacheSavingsUsd: Number(totalCacheSavingsMtd.toFixed(2)),
         cacheHitRatePct,
@@ -1011,9 +917,9 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         reconciliationDriftPct: avgAbsDriftPct,
         reconciliationDriftPctSigned: avgSignedDriftPct,
         reconciliationError: billingQueryError,
-        projectedMonthEndUsd,
-        projectedDowngradeDate: projectScopeCrossingDate(scopeDowngradePct),
-        projectedHardStopDate: projectScopeCrossingDate(scopeHardStopPct),
+        projectedMonthEndUsd: monthEnd.projectedEomUsd,
+        projectedDowngradeDate: monthEnd.projectedDowngradeDate,
+        projectedHardStopDate: monthEnd.projectedHardStopDate,
       },
       dailySeries,
       modelBreakdown,

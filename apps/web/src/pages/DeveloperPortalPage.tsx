@@ -89,6 +89,7 @@ import {
   formatLatency,
   formatPercent,
   formatRoleLabel,
+  formatShortDate,
   formatTokens,
   formatUsdSubtitle,
 } from '../utils/format';
@@ -1371,8 +1372,10 @@ export function DeveloperPortalPage({
   const teamMonthlyUncapped = Boolean(currentCtx.team.monthlyUncapped);
   const buMonthlyUncapped = Boolean(currentCtx.bu.monthlyUncapped);
   const resetInfo = formatNextMonthlyResetDate(
-    currentCtx.user.policy?.resetTimezone || myUsage?.timezone || 'UTC',
+    // Budgets reset in the organization's time zone, whatever an older personal policy says.
+    myUsage?.timezone || currentCtx.user.policy?.resetTimezone || 'UTC',
     locale,
+    capabilities?.billingCycleStartDay,
   );
   const activeTopupUsd = currentCtx.user.activeTopupUsd ?? 0;
   const topupExpiresAt =
@@ -3438,13 +3441,14 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                 title={formatUsdSubtitle(portalMe.coaching.projectedEomUsd, 2) ?? undefined}
                 className="rounded-md bg-well px-2 py-0.5 text-ink"
               >
-                Est. EOM <strong>{fmtPortalMoney(portalMe.coaching.projectedEomUsd)}</strong>
+                Month-end forecast{' '}
+                <strong>{fmtPortalMoney(portalMe.coaching.projectedEomUsd)}</strong>
               </span>
               {portalMe.coaching.projectedCrossingDate ? (
                 <span className="rounded-md bg-status-alert-bg px-2 py-0.5 font-semibold text-status-alert">
                   {portalMe.coaching.projectedCrossingKind === 'hard_stop'
-                    ? `100% cap projected ${portalMe.coaching.projectedCrossingDate}`
-                    : `90% downgrade projected ${portalMe.coaching.projectedCrossingDate}`}
+                    ? `Reaches the cap around ${formatShortDate(portalMe.coaching.projectedCrossingDate)}`
+                    : `Lower-cost models start around ${formatShortDate(portalMe.coaching.projectedCrossingDate)}`}
                 </span>
               ) : null}
             </div>

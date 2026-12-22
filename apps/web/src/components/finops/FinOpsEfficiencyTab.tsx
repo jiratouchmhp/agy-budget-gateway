@@ -28,6 +28,7 @@ import {
   formatDisplayCurrency,
   formatPercent,
   formatScopeLabel,
+  formatShortDate,
   formatTokens,
   formatUsdSubtitle,
 } from '../../utils/format';
@@ -37,6 +38,7 @@ import {
   UnitEconomicsTrendPanel,
 } from '../charts/FinOpsCharts';
 import { EmptyState } from '../PageState';
+import { PaginationBar } from '../PaginationBar';
 import { StatusTag } from '../StatusTag';
 import { useToast } from '../ToastProvider';
 import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
@@ -56,6 +58,31 @@ interface FinOpsEfficiencyTabProps {
       auditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
     },
   ) => void;
+}
+
+const NO_DATA_HINT = 'Shows once people send requests.';
+const ANOMALIES_PER_PAGE = 10;
+
+/** When the money was spent. The check can run a day later, so its own time would mislead. */
+function describeSpendTime(anomaly: FinOpsAnomaly): string {
+  if (anomaly.anomalyType === 'daily_spike') {
+    try {
+      const { date } = JSON.parse(anomaly.detailJson ?? '{}') as { date?: unknown };
+      if (typeof date === 'string') return formatShortDate(date);
+    } catch {
+      // A row without a day still has the time of the check.
+    }
+  }
+  return formatDateTime(anomaly.detectedAt);
+}
+
+/** Takes the place of a rate or average when there was nothing to measure. */
+function NoDataValue() {
+  return (
+    <span className="text-[18px] leading-8 font-semibold text-mid" data-testid="no-data-value">
+      No data yet
+    </span>
+  );
 }
 
 const REASON_LABELS: Record<string, string> = {
@@ -94,11 +121,17 @@ export function FinOpsEfficiencyTab({
   const { pushToast } = useToast();
   const [inspectTraceId, setInspectTraceId] = useState<string | null>(null);
   const [anomalies, setAnomalies] = useState<FinOpsAnomaly[]>([]);
+  const [anomalyTotal, setAnomalyTotal] = useState(0);
   const [anomalyFilter, setAnomalyFilter] = useState<'open' | 'all'>('open');
   const [loadingAnomalies, setLoadingAnomalies] = useState(true);
   const [checkingAnomalies, setCheckingAnomalies] = useState(false);
   const [anomalyError, setAnomalyError] = useState<string | null>(null);
   const [updatingAnomalyId, setUpdatingAnomalyId] = useState<string | null>(null);
+
+  // A page number belongs to one list. Another unit or another filter starts at page 1 again.
+  const anomalyListKey = `${data.scope.scopeType}:${data.scope.scopeId}:${anomalyFilter}`;
+  const [anomalyPaging, setAnomalyPaging] = useState({ listKey: anomalyListKey, page: 1 });
+  const anomalyPage = anomalyPaging.listKey === anomalyListKey ? anomalyPaging.page : 1;
 
   const loadAnomalies = useCallback(
     async (evaluate = false, signal?: AbortSignal) => {
@@ -115,23 +148,27 @@ export function FinOpsEfficiencyTab({
             scopeId: data.scope.scopeId,
             status: anomalyFilter === 'open' ? 'open' : 'all',
             evaluate,
-            limit: 50,
+            limit: ANOMALIES_PER_PAGE,
+            offset: (anomalyPage - 1) * ANOMALIES_PER_PAGE,
           },
           { signal },
         );
         setAnomalies(res.anomalies);
+        setAnomalyTotal(res.total);
+        // The last row of the last page was closed, so show the page before it.
+        if (res.anomalies.length === 0 && anomalyPage > 1) {
+          const lastPage = Math.max(1, Math.ceil(res.total / ANOMALIES_PER_PAGE));
+          setAnomalyPaging({ listKey: anomalyListKey, page: lastPage });
+        }
         if (evaluate) {
           const newlyDetected = res.newlyDetectedCount ?? res.newlyDetected ?? 0;
-          const openCount = res.anomalies.filter((a) => a.status === 'open').length;
           pushToast({
-            variant: newlyDetected > 0 || openCount > 0 ? 'warning' : 'success',
+            variant: newlyDetected > 0 ? 'warning' : 'success',
             title: 'Spend anomaly check completed',
             description:
               newlyDetected > 0
-                ? `Detected ${newlyDetected} new spend anomal${newlyDetected === 1 ? 'y' : 'ies'} (${openCount} open in this scope).`
-                : openCount > 0
-                  ? `No new anomalies detected (${openCount} open in this scope).`
-                  : 'No spend anomalies detected against rolling baselines.',
+                ? `Found ${newlyDetected} new spend anomal${newlyDetected === 1 ? 'y' : 'ies'}.`
+                : 'Nothing new was found.',
           });
         }
       } catch (err) {
@@ -152,7 +189,14 @@ export function FinOpsEfficiencyTab({
         }
       }
     },
-    [data.scope.scopeType, data.scope.scopeId, anomalyFilter, pushToast],
+    [
+      data.scope.scopeType,
+      data.scope.scopeId,
+      anomalyFilter,
+      anomalyListKey,
+      anomalyPage,
+      pushToast,
+    ],
   );
 
   useEffect(() => {
@@ -167,12 +211,8 @@ export function FinOpsEfficiencyTab({
   ) {
     setUpdatingAnomalyId(anomaly.anomalyId);
     try {
-      const updated = await updateFinOpsAnomalyStatus(anomaly.anomalyId, nextStatus);
-      setAnomalies((prev) =>
-        anomalyFilter === 'open' && nextStatus !== 'open'
-          ? prev.filter((a) => a.anomalyId !== anomaly.anomalyId)
-          : prev.map((a) => (a.anomalyId === anomaly.anomalyId ? updated : a)),
-      );
+      await updateFinOpsAnomalyStatus(anomaly.anomalyId, nextStatus);
+      await loadAnomalies(false);
       pushToast({
         variant: 'success',
         title: `Anomaly marked ${anomalyStatusBadge(nextStatus).label}`,
@@ -204,6 +244,15 @@ export function FinOpsEfficiencyTab({
         100
       : null;
 
+  // With no requests every rate below is 0, which would read as a perfect score.
+  const hasRequests =
+    data.modelEfficiency.some((m) => m.requestCount > 0) ||
+    data.unitEconomicsDaily.some((d) => d.requests > 0);
+  const hasSpendChange =
+    varianceAttribution.currentPeriodUsd > 0 || varianceAttribution.previousPeriodUsd > 0;
+  // Without requests a suggestion such as "used only 0% of its cap" says nothing about real use.
+  const suggestions = hasRequests ? recommendations : [];
+
   function handleRecommendationAction(rec: FinOpsRecommendation) {
     if (rec.actionTarget === 'simulator') {
       onJumpToSimulator();
@@ -229,14 +278,20 @@ export function FinOpsEfficiencyTab({
             <Gauge className="size-3.5 text-muted" strokeWidth={1.75} />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span
-              title={formatUsdSubtitle(kpis.blendedUsdPer1mTokens, 2) ?? undefined}
-              className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
-            >
-              {fmtMoney(kpis.blendedUsdPer1mTokens)}
-            </span>
-            <span className="text-[12px] text-muted">/ 1M tok</span>
-            {rateDeltaPct !== null ? (
+            {hasRequests ? (
+              <>
+                <span
+                  title={formatUsdSubtitle(kpis.blendedUsdPer1mTokens, 2) ?? undefined}
+                  className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
+                >
+                  {fmtMoney(kpis.blendedUsdPer1mTokens)}
+                </span>
+                <span className="text-[12px] text-muted">/ 1M tok</span>
+              </>
+            ) : (
+              <NoDataValue />
+            )}
+            {hasRequests && rateDeltaPct !== null ? (
               <span
                 className={cn(
                   'ml-auto inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold',
@@ -255,7 +310,9 @@ export function FinOpsEfficiencyTab({
           <p className="mt-3 text-[11.5px] text-mid tabular-nums">
             {kpis.previousBlendedUsdPer1mTokens !== null
               ? `Prior period ${fmtMoney(kpis.previousBlendedUsdPer1mTokens)} / 1M tok`
-              : 'Effective rate across all models & cache reads'}
+              : hasRequests
+                ? 'Effective rate across all models & cache reads'
+                : NO_DATA_HINT}
           </p>
         </article>
 
@@ -266,19 +323,31 @@ export function FinOpsEfficiencyTab({
             <Brain className="size-3.5 text-muted" strokeWidth={1.75} />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-              {formatPercent(kpis.thinkingCostSharePct)}
-            </span>
-            <span className="text-[12px] text-muted">of output spend</span>
+            {hasRequests ? (
+              <>
+                <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
+                  {formatPercent(kpis.thinkingCostSharePct)}
+                </span>
+                <span className="text-[12px] text-muted">of output spend</span>
+              </>
+            ) : (
+              <NoDataValue />
+            )}
           </div>
           <p className="mt-3 text-[11.5px] text-mid tabular-nums">
-            <strong
-              title={formatUsdSubtitle(kpis.thinkingTaxUsd, 2) ?? undefined}
-              className="text-ink"
-            >
-              {fmtMoney(kpis.thinkingTaxUsd)}
-            </strong>{' '}
-            hidden reasoning · {kpis.thinkingToOutputRatio.toFixed(1)}× think:output ratio
+            {hasRequests ? (
+              <>
+                <strong
+                  title={formatUsdSubtitle(kpis.thinkingTaxUsd, 2) ?? undefined}
+                  className="text-ink"
+                >
+                  {fmtMoney(kpis.thinkingTaxUsd)}
+                </strong>{' '}
+                hidden reasoning · {kpis.thinkingToOutputRatio.toFixed(1)}× think:output ratio
+              </>
+            ) : (
+              NO_DATA_HINT
+            )}
           </p>
         </article>
 
@@ -289,20 +358,32 @@ export function FinOpsEfficiencyTab({
             <Database className="size-3.5 text-muted" strokeWidth={1.75} />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span
-              title={formatUsdSubtitle(kpis.missedCacheOpportunityUsd, 2) ?? undefined}
-              className={cn(
-                'font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em]',
-                kpis.missedCacheOpportunityUsd > 0 ? 'text-plot' : 'text-positive',
-              )}
-            >
-              {fmtMoney(kpis.missedCacheOpportunityUsd)}
-            </span>
-            <span className="text-[12px] text-muted">recoverable</span>
+            {hasRequests ? (
+              <>
+                <span
+                  title={formatUsdSubtitle(kpis.missedCacheOpportunityUsd, 2) ?? undefined}
+                  className={cn(
+                    'font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em]',
+                    kpis.missedCacheOpportunityUsd > 0 ? 'text-plot' : 'text-positive',
+                  )}
+                >
+                  {fmtMoney(kpis.missedCacheOpportunityUsd)}
+                </span>
+                <span className="text-[12px] text-muted">recoverable</span>
+              </>
+            ) : (
+              <NoDataValue />
+            )}
           </div>
           <p className="mt-3 text-[11.5px] text-mid tabular-nums">
-            Actual <strong className="text-ink">{formatPercent(kpis.cacheHitRatePct)}</strong> vs.{' '}
-            {thresholds.cacheTargetPct}% target
+            {hasRequests ? (
+              <>
+                Actual <strong className="text-ink">{formatPercent(kpis.cacheHitRatePct)}</strong>{' '}
+                vs. {thresholds.cacheTargetPct}% target
+              </>
+            ) : (
+              NO_DATA_HINT
+            )}
           </p>
         </article>
 
@@ -313,10 +394,16 @@ export function FinOpsEfficiencyTab({
             <Layers className="size-3.5 text-muted" strokeWidth={1.75} />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-              {kpis.longContextCliffRequests.toLocaleString('en-US')}
-            </span>
-            <span className="text-[12px] text-muted">cliff calls</span>
+            {hasRequests ? (
+              <>
+                <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
+                  {kpis.longContextCliffRequests.toLocaleString('en-US')}
+                </span>
+                <span className="text-[12px] text-muted">cliff calls</span>
+              </>
+            ) : (
+              <NoDataValue />
+            )}
             {kpis.frictionEventsCount > 0 ? (
               <span className="ml-auto rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-mid">
                 {kpis.frictionEventsCount} errors/blocks
@@ -324,33 +411,45 @@ export function FinOpsEfficiencyTab({
             ) : null}
           </div>
           <p className="mt-3 text-[11.5px] text-mid tabular-nums">
-            {kpis.contextBloat100kRequests} calls &gt;100k in · 429:{kpis.frictionBreakdown.budget429} ·
-            499:{kpis.frictionBreakdown.disconnect499} · 5xx:{kpis.frictionBreakdown.upstream5xx}
+            {hasRequests
+              ? `${kpis.contextBloat100kRequests} calls >100k in · 429:${kpis.frictionBreakdown.budget429} · 499:${kpis.frictionBreakdown.disconnect499} · 5xx:${kpis.frictionBreakdown.upstream5xx}`
+              : NO_DATA_HINT}
           </p>
         </article>
       </section>
 
       {/* Band 2: Model Cost-vs-Volume Matrix & Pareto Spend Concentration */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ModelEfficiencyMatrixChart
-          models={data.modelEfficiency}
-          displayCurrency={displayCurrency}
-          exchangeRateToUsd={exchangeRateToUsd}
-        />
-        <ParetoConcentrationCard
-          concentration={data.concentration}
-          displayCurrency={displayCurrency}
-          exchangeRateToUsd={exchangeRateToUsd}
-        />
-      </section>
+      {hasRequests ? (
+        <>
+          <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <ModelEfficiencyMatrixChart
+              models={data.modelEfficiency}
+              displayCurrency={displayCurrency}
+              exchangeRateToUsd={exchangeRateToUsd}
+            />
+            <ParetoConcentrationCard
+              concentration={data.concentration}
+              displayCurrency={displayCurrency}
+              exchangeRateToUsd={exchangeRateToUsd}
+            />
+          </section>
 
-      {/* Band 3: Daily Unit Economics Trend */}
-      <UnitEconomicsTrendPanel
-        daily={data.unitEconomicsDaily}
-        cacheTargetPct={thresholds.cacheTargetPct}
-        displayCurrency={displayCurrency}
-        exchangeRateToUsd={exchangeRateToUsd}
-      />
+          {/* Band 3: Daily Unit Economics Trend */}
+          <UnitEconomicsTrendPanel
+            daily={data.unitEconomicsDaily}
+            cacheTargetPct={thresholds.cacheTargetPct}
+            displayCurrency={displayCurrency}
+            exchangeRateToUsd={exchangeRateToUsd}
+          />
+        </>
+      ) : (
+        <section className="ledger-surface" data-testid="efficiency-charts-empty">
+          <EmptyState
+            title="No data yet"
+            description="Model costs, spend by person and daily trends show here once people send requests."
+          />
+        </section>
+      )}
 
       {/* Band 4: Period Variance Drivers + Runaway Agent Burst Watchlist */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -365,21 +464,27 @@ export function FinOpsEfficiencyTab({
                 Top scope and model movers driving period-over-period delta.
               </p>
             </div>
-            <span
-              title={formatUsdSubtitle(varianceAttribution.totalDeltaUsd, 2) ?? undefined}
-              className={cn(
-                'rounded-md px-2 py-0.5 font-mono-tabular text-[12px] font-semibold',
-                varianceAttribution.totalDeltaUsd <= 0
-                  ? 'bg-positive-soft text-positive'
-                  : 'bg-well text-ink',
-              )}
-            >
-              {varianceAttribution.totalDeltaUsd >= 0 ? '+' : '-'}
-              {fmtMoney(Math.abs(varianceAttribution.totalDeltaUsd))}
-              {varianceAttribution.totalDeltaPct !== null
-                ? ` (${varianceAttribution.totalDeltaPct >= 0 ? '+' : ''}${varianceAttribution.totalDeltaPct.toFixed(0)}%)`
-                : ''}
-            </span>
+            {hasSpendChange ? (
+              <span
+                title={formatUsdSubtitle(varianceAttribution.totalDeltaUsd, 2) ?? undefined}
+                className={cn(
+                  'rounded-md px-2 py-0.5 font-mono-tabular text-[12px] font-semibold',
+                  varianceAttribution.totalDeltaUsd <= 0
+                    ? 'bg-positive-soft text-positive'
+                    : 'bg-well text-ink',
+                )}
+              >
+                {varianceAttribution.totalDeltaUsd >= 0 ? '+' : '-'}
+                {fmtMoney(Math.abs(varianceAttribution.totalDeltaUsd))}
+                {varianceAttribution.totalDeltaPct !== null
+                  ? ` (${varianceAttribution.totalDeltaPct >= 0 ? '+' : ''}${varianceAttribution.totalDeltaPct.toFixed(0)}%)`
+                  : ''}
+              </span>
+            ) : (
+              <span className="shrink-0 rounded-md bg-well px-2 py-0.5 text-[12px] font-medium text-mid">
+                No data yet
+              </span>
+            )}
           </div>
 
           <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -469,18 +574,26 @@ export function FinOpsEfficiencyTab({
                 'shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 font-mono-tabular text-[11.5px] font-semibold',
                 runawayBursts.length > 0
                   ? 'bg-status-alert-bg text-status-alert'
-                  : 'bg-positive-soft text-positive',
+                  : hasRequests
+                    ? 'bg-positive-soft text-positive'
+                    : 'bg-well text-mid',
               )}
             >
-              {runawayBursts.length} flagged
+              {hasRequests || runawayBursts.length > 0
+                ? `${runawayBursts.length} flagged`
+                : 'No data yet'}
             </span>
           </div>
 
           {runawayBursts.length === 0 ? (
             <div className="py-10 text-center">
-              <p className="text-[13px] font-medium text-ink">No runaway bursts detected</p>
+              <p className="text-[13px] font-medium text-ink">
+                {hasRequests ? 'No runaway bursts detected' : 'No data yet'}
+              </p>
               <p className="mt-1 text-[12px] text-muted">
-                Hourly spend, velocity, and context size stayed within guardrails over the last 14 days.
+                {hasRequests
+                  ? 'Hourly spend, velocity, and context size stayed within guardrails over the last 14 days.'
+                  : NO_DATA_HINT}
               </p>
             </div>
           ) : (
@@ -559,7 +672,7 @@ export function FinOpsEfficiencyTab({
                     : 'bg-well text-mid',
                 )}
               >
-                {anomalies.length} {anomalyFilter === 'open' ? 'open' : 'total'}
+                {anomalyTotal.toLocaleString('en-US')} {anomalyFilter === 'open' ? 'open' : 'total'}
               </span>
             </div>
             <p className="mt-0.5 text-[12px] text-muted">
@@ -637,9 +750,11 @@ export function FinOpsEfficiencyTab({
         ) : anomalies.length === 0 ? (
           <div className="px-6 py-8 text-center">
             <p className="text-[13px] font-medium text-ink">
-              {anomalyFilter === 'open'
-                ? 'No open spend anomalies'
-                : 'No spend anomalies recorded'}
+              {!hasRequests
+                ? 'No data yet'
+                : anomalyFilter === 'open'
+                  ? 'No open spend anomalies'
+                  : 'No spend anomalies recorded'}
             </p>
             <p className="mt-1 text-[12px] text-muted">
               Click <strong className="text-ink">Run Check</strong> to evaluate current daily and
@@ -681,11 +796,11 @@ export function FinOpsEfficiencyTab({
                       <StatusTag label={badge.label} tone={badge.tone} />
                     </div>
                     <p className="font-mono-tabular text-[11.5px] text-mid">
-                      Observed{' '}
+                      {describeSpendTime(anomaly)}:{' '}
                       <strong className="text-ink">{fmtMoney(anomaly.observedUsd)}</strong> vs.
                       baseline <strong className="text-ink">{fmtMoney(anomaly.baselineUsd)}</strong>
                       {ratio !== null ? ` (${ratio.toFixed(1)}×)` : ''} · z=
-                      {anomaly.zScore.toFixed(1)}σ · {formatDateTime(anomaly.detectedAt)}
+                      {anomaly.zScore.toFixed(1)}σ
                     </p>
                   </div>
 
@@ -729,6 +844,16 @@ export function FinOpsEfficiencyTab({
             })}
           </div>
         )}
+        {anomalyTotal > ANOMALIES_PER_PAGE ? (
+          <PaginationBar
+            page={anomalyPage}
+            pageSize={ANOMALIES_PER_PAGE}
+            total={anomalyTotal}
+            totalPages={Math.ceil(anomalyTotal / ANOMALIES_PER_PAGE)}
+            itemLabel="anomalies"
+            onPageChange={(page) => setAnomalyPaging({ listKey: anomalyListKey, page })}
+          />
+        ) : null}
       </section>
 
       {/* Band 5: Deterministic Actionable Optimization Playbook */}
@@ -743,18 +868,22 @@ export function FinOpsEfficiencyTab({
             </p>
           </div>
           <span className="font-mono-tabular text-[12px] text-mid">
-            {recommendations.length} action{recommendations.length === 1 ? '' : 's'}
+            {suggestions.length} action{suggestions.length === 1 ? '' : 's'}
           </span>
         </div>
 
-        {recommendations.length === 0 ? (
+        {suggestions.length === 0 ? (
           <EmptyState
-            title="Operating efficiently"
-            description="No high-impact token waste, chronic top-up friction, or stranded allocation issues detected in this window."
+            title={hasRequests ? 'Operating efficiently' : 'No data yet'}
+            description={
+              hasRequests
+                ? 'No high-impact token waste, chronic top-up friction, or stranded allocation issues detected in this window.'
+                : 'Suggestions show here once people send requests.'
+            }
           />
         ) : (
           <div className="divide-y divide-line">
-            {recommendations.map((rec) => (
+            {suggestions.map((rec) => (
               <div
                 key={rec.id}
                 className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 transition-colors hover:bg-surface-hover"

@@ -116,6 +116,17 @@ function authMethodSignalLevel(method: string): 'healthy' | 'medium' | 'info' {
   }
 }
 
+const NO_TRAFFIC_HINT = 'No requests in the last 24 hours.';
+
+/** Takes the place of a rate or time when there was nothing to measure. */
+function NoDataValue() {
+  return (
+    <p className="mt-2.5 text-lg leading-8 font-semibold text-mid" data-testid="no-data-value">
+      No data yet
+    </p>
+  );
+}
+
 export function SystemHealthPage({
   onJumpToAuditErrors,
   onJumpToActiveKeys,
@@ -157,16 +168,18 @@ export function SystemHealthPage({
   if (!summary) return null;
 
   const { slo24h, workstationAuth } = summary;
-  const availabilityPct =
-    slo24h.availabilityPct ??
-    (slo24h.totalRequests > 0
-      ? Number((((slo24h.totalRequests - slo24h.error5xxCount) / slo24h.totalRequests) * 100).toFixed(2))
-      : 100);
-  const success2xxSharePct =
-    slo24h.success2xxSharePct ??
-    (slo24h.totalRequests > 0
-      ? Number(((slo24h.successCount / slo24h.totalRequests) * 100).toFixed(1))
-      : 100);
+  // The API reports 100% when there was no traffic. Nothing was measured, so nothing is claimed.
+  const hasTraffic = slo24h.totalRequests > 0;
+  const availabilityPct = hasTraffic
+    ? (slo24h.availabilityPct ??
+      Number((((slo24h.totalRequests - slo24h.error5xxCount) / slo24h.totalRequests) * 100).toFixed(2)))
+    : null;
+  const success2xxSharePct = hasTraffic
+    ? (slo24h.success2xxSharePct ??
+      Number(((slo24h.successCount / slo24h.totalRequests) * 100).toFixed(1)))
+    : null;
+  const hasLatency = hasTraffic && slo24h.p50LatencyMs !== null;
+  const hasOverhead = hasTraffic && slo24h.avgBudgetCheckMs !== null;
   const governanceBlocksCount =
     slo24h.governanceBlocksCount ??
     slo24h.budgetBlock429Count + slo24h.policyBlock403Count + slo24h.modelArmorBlock400Count;
@@ -303,12 +316,17 @@ export function SystemHealthPage({
               <Activity className="h-3.5 w-3.5" aria-hidden="true" />
             </span>
           </div>
-          <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-            {availabilityPct.toFixed(2)}%
-          </p>
+          {availabilityPct !== null ? (
+            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
+              {availabilityPct.toFixed(2)}%
+            </p>
+          ) : (
+            <NoDataValue />
+          )}
           <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
-            {slo24h.error5xxCount.toLocaleString()} server 5xx /{' '}
-            {slo24h.totalRequests.toLocaleString()} reqs · 2xx {success2xxSharePct.toFixed(1)}%
+            {success2xxSharePct !== null
+              ? `${slo24h.error5xxCount.toLocaleString()} server 5xx / ${slo24h.totalRequests.toLocaleString()} reqs · 2xx ${success2xxSharePct.toFixed(1)}%`
+              : NO_TRAFFIC_HINT}
           </p>
         </article>
 
@@ -321,17 +339,27 @@ export function SystemHealthPage({
               <Clock className="h-3.5 w-3.5" aria-hidden="true" />
             </span>
           </div>
-          <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-            {slo24h.p50LatencyMs !== null ? formatLatency(slo24h.p50LatencyMs) : '—'}
-            <span className="mx-1.5 text-sm font-normal text-muted">/</span>
-            <span className="text-lg font-medium text-mid">
-              {slo24h.p95LatencyMs !== null ? formatLatency(slo24h.p95LatencyMs) : '—'}
-            </span>
-          </p>
+          {hasLatency ? (
+            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
+              {formatLatency(slo24h.p50LatencyMs)}
+              <span className="mx-1.5 text-sm font-normal text-muted">/</span>
+              <span className="text-lg font-medium text-mid">
+                {slo24h.p95LatencyMs !== null ? formatLatency(slo24h.p95LatencyMs) : '—'}
+              </span>
+            </p>
+          ) : (
+            <NoDataValue />
+          )}
           <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
-            TTFT p50:{' '}
-            {slo24h.p50TtftMs !== null ? formatLatency(slo24h.p50TtftMs) : 'n/a'} · p95:{' '}
-            {slo24h.p95TtftMs !== null ? formatLatency(slo24h.p95TtftMs) : 'n/a'}
+            {hasTraffic ? (
+              <>
+                TTFT p50:{' '}
+                {slo24h.p50TtftMs !== null ? formatLatency(slo24h.p50TtftMs) : 'n/a'} · p95:{' '}
+                {slo24h.p95TtftMs !== null ? formatLatency(slo24h.p95TtftMs) : 'n/a'}
+              </>
+            ) : (
+              NO_TRAFFIC_HINT
+            )}
           </p>
         </article>
 
@@ -344,12 +372,22 @@ export function SystemHealthPage({
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
             </span>
           </div>
-          <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-            {slo24h.avgBudgetCheckMs !== null ? `${slo24h.avgBudgetCheckMs}ms` : '—'}
-          </p>
+          {hasOverhead ? (
+            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
+              {slo24h.avgBudgetCheckMs}ms
+            </p>
+          ) : (
+            <NoDataValue />
+          )}
           <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
-            Redis budget avg · Model Armor:{' '}
-            {slo24h.avgModelArmorMs !== null ? `${slo24h.avgModelArmorMs}ms` : 'n/a'}
+            {hasTraffic ? (
+              <>
+                Average budget check · Model Armor:{' '}
+                {slo24h.avgModelArmorMs !== null ? `${slo24h.avgModelArmorMs}ms` : 'n/a'}
+              </>
+            ) : (
+              NO_TRAFFIC_HINT
+            )}
           </p>
         </article>
 

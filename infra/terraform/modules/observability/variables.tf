@@ -106,3 +106,25 @@ variable "cloud_sql_instance_name" {
   type        = string
   default     = ""
 }
+
+variable "alert_push_base_url" {
+  description = "Cloud Run address of the Gateway that Pub/Sub delivers budget alerts to. Must be the run.app address: Pub/Sub cannot reach a service with internal ingress through a custom domain."
+  type        = string
+}
+
+variable "alert_push_sa_email" {
+  description = "Service account Pub/Sub signs in with when it delivers budget alerts (from modules/security)."
+  type        = string
+}
+
+variable "alert_push_token" {
+  description = "Extra token added to the delivery address when Cloud Run checks the caller itself (from modules/cloud_run). Empty otherwise."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "maintenance_job_name" {
+  description = "Cloud Run job that runs the hourly checks, watched by the job failure alert policy (from modules/cloud_run)."
+  type        = string
+}

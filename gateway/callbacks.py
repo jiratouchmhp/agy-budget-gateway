@@ -284,6 +284,11 @@ INTEGER_SCHEMA_KEYS = {
 
 GEMINI_ONLY_SCHEMA_KEYS = {"propertyOrdering", "nullable"}
 
+# LiteLLM's router reads these keys to choose a fallback and removes them before it calls a provider.
+_FALLBACK_REQUEST_KEYS = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+# Requests on these routes go to the provider as they are, without the router, so they cannot fall back.
+_ROUTES_WITHOUT_FALLBACK = frozenset({"pass_through_endpoint", "allm_passthrough_route"})
+
 EXTERNAL_SECRET_CACHE_TTL_SEC = 300.0
 _ENV_INTERPOLATION_RE = re.compile(r"os\.environ\s*[/.\[]|\$\{[^}]*\}", re.IGNORECASE)
 _SAFE_PROJECT_ID_RE = re.compile(
@@ -671,6 +676,14 @@ def _sync_metadata_key(data: Dict[str, Any], key: str, value: Any) -> Dict[str, 
     return md
 
 
+class _RequestState(dict):
+    """What the budget hook remembers about a request, kept as `_agy_ctx` in its metadata.
+
+    LiteLLM also reports failed sign-ins, with the raw JSON the caller sent. JSON never decodes to
+    this type, so callers cannot pass off an entry of their own as ours.
+    """
+
+
 def _lookup_metadata_key(container: Any, key: str) -> Any:
     """Look up a metadata key across metadata / litellm_metadata / litellm_params dicts."""
     if not isinstance(container, dict):
@@ -989,7 +1002,9 @@ def _extract_failure_status_and_code(exc: Any, response_obj: Any = None) -> Tupl
 
     status = int(raw_status) if raw_status is not None else (504 if is_timeout else 500)
     if status == 429:
-        return 429, "UPSTREAM_RATE_LIMIT"
+        # LiteLLM raises this class when the caller's own key is over its limit.
+        own_limit = type(exc).__name__ == "ProxyRateLimitError"
+        return 429, "RATE_LIMIT_KEY" if own_limit else "UPSTREAM_RATE_LIMIT"
     if status == 504 or is_timeout:
         return status, "UPSTREAM_TIMEOUT"
     if status == 503:
@@ -1000,6 +1015,8 @@ def _extract_failure_status_and_code(exc: Any, response_obj: Any = None) -> Tupl
         return 400, "UPSTREAM_BAD_REQUEST"
     if status in (401, 403):
         return status, "UPSTREAM_AUTH_ERROR"
+    if status == 499:
+        return 499, "CLIENT_DISCONNECTED"
     if status >= 500:
         return status, "UPSTREAM_ERROR"
     return status, "REQUEST_FAILED"
@@ -1806,6 +1823,39 @@ def _normalize_protojson_schema(node: Any) -> Any:
     return cleaned
 
 
+def _with_unique_tool_call_ids(messages: List[Any]) -> List[Any]:
+    """Return the chat messages with a different id on every tool call.
+
+    LiteLLM builds these ids from the tool name when it translates Gemini `contents`. A tool that was
+    called twice then has the same id twice, and Claude refuses the whole request.
+    """
+    used: Set[str] = set()
+    times: Dict[str, int] = {}
+    waiting: Dict[str, List[str]] = {}
+    result: List[Any] = []
+    for msg in messages:
+        if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
+            waiting = {}  # tool results always follow the message that made the calls
+            calls: List[Any] = []
+            for call in msg["tool_calls"]:
+                old_id = call.get("id") if isinstance(call, dict) else None
+                if isinstance(old_id, str) and old_id:
+                    times[old_id] = times.get(old_id, 0) + 1
+                    new_id = old_id
+                    while new_id in used:
+                        new_id = f"{old_id}-{times[old_id]}"
+                        times[old_id] += 1
+                    used.add(new_id)
+                    waiting.setdefault(old_id, []).append(new_id)
+                    call = {**call, "id": new_id}
+                calls.append(call)
+            msg = {**msg, "tool_calls": calls}
+        elif isinstance(msg, dict) and waiting.get(str(msg.get("tool_call_id"))):
+            msg = {**msg, "tool_call_id": waiting[str(msg["tool_call_id"])].pop(0)}
+        result.append(msg)
+    return result
+
+
 class AntigravityCompatCallback(CustomLogger):
     """Preserves Antigravity billing headers and normalizes protojson payloads."""
 
@@ -1919,6 +1969,25 @@ class AntigravityCompatCallback(CustomLogger):
         await _resolve_and_inject_external_secret_key(data)
 
         return data
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: Dict[str, Any], call_type: Any
+    ) -> Optional[Dict[str, Any]]:
+        """Adapt the request before each attempt on a model that is not Gemini.
+
+        `async_pre_call_hook` only sees the model that was asked for, so it misses the vendor change
+        when a budget downgrade or a fallback picks another one. This returns a copy, because a later
+        attempt can go back to Gemini.
+        """
+        model = str(_lookup_metadata_key(kwargs, "model_group") or kwargs.get("model") or "").lower()
+        if not model or "gemini" in model:
+            return None
+        adapted = dict(kwargs)
+        if isinstance(kwargs.get("tools"), list):
+            adapted["tools"] = _normalize_protojson_schema(kwargs["tools"])
+        if isinstance(kwargs.get("messages"), list):
+            adapted["messages"] = _with_unique_tool_call_ids(kwargs["messages"])
+        return adapted
 
 
 class NativeGenAIModelArmorCallback(CustomLogger):
@@ -5116,14 +5185,14 @@ class HierarchicalBudgetCallback(CustomLogger):
             self._webhook_client = httpx.AsyncClient(timeout=5.0)
             return self._webhook_client
 
-    async def _post_webhook(self, provider: str, url: str, alert_obj: Dict[str, Any]) -> None:
-        """Non-blocking HTTPS webhook delivery for Slack/Teams budget alerts."""
+    async def _post_webhook(self, provider: str, url: str, alert_obj: Dict[str, Any]) -> bool:
+        """Send one budget alert to Slack or Teams. Returns True only when the channel accepted it."""
         if not _is_safe_webhook_url(url):
             logger.warning("Blocked unsafe %s webhook URL by SSRF guard", provider)
-            return
+            return False
         client = await self._get_webhook_client()
         if client is None:
-            return
+            return False
         if alert_obj.get("alertType") == "hourly_runaway":
             summary = (
                 f"[AGY Hourly Runaway Alert] User {alert_obj.get('userEmail') or alert_obj.get('scopeId')} "
@@ -5158,19 +5227,73 @@ class HierarchicalBudgetCallback(CustomLogger):
                     provider,
                     getattr(resp, "status_code", "unknown"),
                 )
+                return False
+            return True
         except Exception as exc:
             logger.warning("Non-fatal %s webhook delivery failure: %s", provider, exc)
+            return False
 
-    def _schedule_webhook_dispatch(self, provider: str, url: str, alert_obj: Dict[str, Any]) -> None:
-        if not _is_safe_webhook_url(url):
-            logger.warning("Skipping unsafe %s webhook URL (SSRF guard)", provider)
+    def _deliver_alert(
+        self,
+        alert_obj: Dict[str, Any],
+        pubsub_payload: Dict[str, Any],
+        ops_cfg: Mapping[str, Any],
+        *,
+        label: str,
+    ) -> None:
+        """Send an alert to Slack and Teams, then publish it with the channels that accepted it.
+
+        The Control Plane skips the channels named in `deliveredChannels` and sends the others
+        itself. Publishing after the webhooks answer means a failed webhook is not lost.
+        """
+        targets: List[Tuple[str, str]] = []
+        for provider in ("slack", "teams"):
+            url = str(ops_cfg.get(f"{provider}_webhook_url") or "").strip()
+            if not url:
+                continue
+            if _is_safe_webhook_url(url):
+                targets.append((provider, url))
+            else:
+                logger.warning("Skipping unsafe %s webhook URL (SSRF guard)", provider)
+
+        def publish(delivered: List[str]) -> None:
+            if not self._pubsub_client or not self._alerts_topic:
+                return
+            data = json.dumps(
+                {
+                    **pubsub_payload,
+                    "alertId": alert_obj["alertId"],
+                    "scopeId": alert_obj["scopeId"],
+                    "scopeName": alert_obj["scopeName"],
+                    "deliveredChannels": delivered,
+                }
+            ).encode("utf-8")
+            self._enqueue_telemetry(
+                lambda: self._pubsub_client.publish(self._alerts_topic, data),
+                label=label,
+                client=self._pubsub_client,
+            )
+
+        if not targets:
+            publish([])
             return
-        try:
-            task = asyncio.create_task(self._post_webhook(provider, url, alert_obj))
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
-        except RuntimeError:
-            pass
+
+        async def send_then_publish() -> None:
+            delivered: List[str] = []
+            try:
+                accepted = await asyncio.gather(
+                    *(self._post_webhook(provider, url, alert_obj) for provider, url in targets),
+                    return_exceptions=True,
+                )
+                delivered = [
+                    provider for (provider, _), ok in zip(targets, accepted) if ok is True
+                ]
+            finally:
+                publish(delivered)
+
+        task = asyncio.create_task(send_then_publish())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     @staticmethod
     def _compute_effective_limit_micro(
@@ -5355,7 +5478,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             else None
         )
         now_ms = int(time.time() * 1000)
-        return {
+        return _RequestState({
             "fail_open": True,
             "request_id": request_id,
             "trace_id": trace_id,
@@ -5399,15 +5522,28 @@ class HierarchicalBudgetCallback(CustomLogger):
             "billing_cycle_start_day": _parse_billing_cycle_start_day(billing_cycle_start_day),
             "_settled": False,
             "_finops_emitted": False,
-        }
+        })
 
     async def _resolve_actual_served_model(
         self,
         response_obj: Any,
         fallback_served_model: str,
+        kwargs: Any = None,
     ) -> Tuple[str, Optional[Dict[str, str]]]:
-        """Inspect response_obj for actual post-fallback catalog model and return (model_id, model_cfg)."""
+        """Return the catalog model that answered, also after a fallback, and its config."""
         base_model = _normalize_model_id(fallback_served_model) or fallback_served_model
+
+        # LiteLLM names the answering model group on the attempt it logs and on the response.
+        group: Any = _lookup_metadata_key(kwargs, "model_group")
+        if not group:
+            hidden = _safe_field(_safe_field(response_obj, "_hidden_params"), "additional_headers")
+            group = _safe_field(hidden, "x-litellm-model-group")
+        group = _normalize_model_id(group) if isinstance(group, str) else ""
+        if group:
+            cfg = await self._get_model_config(group)
+            if cfg is not None or group == base_model or group in FALLBACK_PRICING_PER_1M:
+                return group, cfg
+
         raw_resp_model: Any = None
         if response_obj is not None and response_obj != "redacted-by-litellm":
             for attr in ("model", "modelVersion", "model_version"):
@@ -5499,8 +5635,6 @@ class HierarchicalBudgetCallback(CustomLogger):
             ),
         }
 
-        slack_url = str(ops_cfg.get("slack_webhook_url") or "").strip()
-        teams_url = str(ops_cfg.get("teams_webhook_url") or "").strip()
         alert_email_recipients = self._parse_alert_email_recipients(ops_cfg)
         now_epoch = int(now_utc.timestamp())
 
@@ -5590,29 +5724,20 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "acknowledged": False,
             }
 
-            if self._pubsub_client and self._alerts_topic:
-                pubsub_payload = {
-                    "event_type": "BUDGET_THRESHOLD_CROSSED",
-                    "timestamp": now_utc.isoformat(),
-                    "scope": scope_label,
-                    "threshold_pct": threshold_pct,
-                    "actualPct": alert_obj["actualPct"],
-                    "actionTaken": action_taken,
-                    "spendUsd": spend_usd,
-                    "effectiveLimitUsd": effective_limit_usd,
-                    "hierarchy": hierarchy,
-                    "requested_model": requested_model,
-                    "topup_url": self._portal_topup_url(),
-                    "alertEmailRecipients": list(alert_email_recipients),
-                }
-                encoded = json.dumps(pubsub_payload).encode("utf-8")
-                self._enqueue_telemetry(
-                    lambda data_bytes=encoded: self._pubsub_client.publish(
-                        self._alerts_topic, data_bytes
-                    ),
-                    label="Pub/Sub budget threshold alert",
-                    client=self._pubsub_client,
-                )
+            pubsub_payload = {
+                "event_type": "BUDGET_THRESHOLD_CROSSED",
+                "timestamp": now_utc.isoformat(),
+                "scope": scope_label,
+                "threshold_pct": threshold_pct,
+                "actualPct": alert_obj["actualPct"],
+                "actionTaken": action_taken,
+                "spendUsd": spend_usd,
+                "effectiveLimitUsd": effective_limit_usd,
+                "hierarchy": hierarchy,
+                "requested_model": requested_model,
+                "topup_url": self._portal_topup_url(),
+                "alertEmailRecipients": list(alert_email_recipients),
+            }
 
             if r is not None:
                 lpush_fn = getattr(r, "lpush", None)
@@ -5625,10 +5750,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     except Exception as exc:
                         logger.warning("Failed to push live alert to Redis agy:alerts:recent: %s", exc)
 
-            if slack_url:
-                self._schedule_webhook_dispatch("slack", slack_url, alert_obj)
-            if teams_url:
-                self._schedule_webhook_dispatch("teams", teams_url, alert_obj)
+            self._deliver_alert(
+                alert_obj, pubsub_payload, ops_cfg, label="Pub/Sub budget threshold alert"
+            )
 
     async def _check_and_dispatch_hourly_runaway_alert(
         self,
@@ -5731,32 +5855,23 @@ class HierarchicalBudgetCallback(CustomLogger):
             runaway_threshold_usd=round(threshold_usd, 4),
         )
 
-        if self._pubsub_client and self._alerts_topic:
-            pubsub_payload = {
-                "event_type": "HOURLY_RUNAWAY_BURST",
-                "alertType": "hourly_runaway",
-                "timestamp": ts.isoformat(),
-                "scope": "hourly_runaway",
-                "hour_bucket": hour_bucket,
-                "hourly_spend_usd": hourly_spend_usd,
-                "runaway_threshold_usd": round(threshold_usd, 4),
-                "actualPct": alert_obj["actualPct"],
-                "actionTaken": "NOTIFY",
-                "spendUsd": hourly_spend_usd,
-                "effectiveLimitUsd": round(threshold_usd, 4),
-                "hierarchy": hierarchy,
-                "requested_model": served_model,
-                "topup_url": self._portal_topup_url(),
-                "alertEmailRecipients": list(alert_email_recipients),
-            }
-            encoded = json.dumps(pubsub_payload).encode("utf-8")
-            self._enqueue_telemetry(
-                lambda data_bytes=encoded: self._pubsub_client.publish(
-                    self._alerts_topic, data_bytes
-                ),
-                label="Pub/Sub hourly runaway burst alert",
-                client=self._pubsub_client,
-            )
+        pubsub_payload = {
+            "event_type": "HOURLY_RUNAWAY_BURST",
+            "alertType": "hourly_runaway",
+            "timestamp": ts.isoformat(),
+            "scope": "hourly_runaway",
+            "hour_bucket": hour_bucket,
+            "hourly_spend_usd": hourly_spend_usd,
+            "runaway_threshold_usd": round(threshold_usd, 4),
+            "actualPct": alert_obj["actualPct"],
+            "actionTaken": "NOTIFY",
+            "spendUsd": hourly_spend_usd,
+            "effectiveLimitUsd": round(threshold_usd, 4),
+            "hierarchy": hierarchy,
+            "requested_model": served_model,
+            "topup_url": self._portal_topup_url(),
+            "alertEmailRecipients": list(alert_email_recipients),
+        }
 
         lpush_fn = getattr(r, "lpush", None)
         ltrim_fn = getattr(r, "ltrim", None)
@@ -5768,12 +5883,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             except Exception as exc:
                 logger.warning("Failed to push hourly_runaway alert to agy:alerts:recent: %s", exc)
 
-        slack_url = str(ops_cfg.get("slack_webhook_url") or "").strip()
-        teams_url = str(ops_cfg.get("teams_webhook_url") or "").strip()
-        if slack_url:
-            self._schedule_webhook_dispatch("slack", slack_url, alert_obj)
-        if teams_url:
-            self._schedule_webhook_dispatch("teams", teams_url, alert_obj)
+        self._deliver_alert(
+            alert_obj, pubsub_payload, ops_cfg, label="Pub/Sub hourly runaway burst alert"
+        )
         return True
 
     async def _resolve_live_downgrade_target(
@@ -5836,6 +5948,107 @@ class HierarchicalBudgetCallback(CustomLogger):
         if _is_permitted(fallback):
             return fallback
         return None
+
+    @staticmethod
+    def _fixed_fallback_models(model_id: str) -> List[Any]:
+        """Return the config.yaml fallback list for a model, as the running router holds it."""
+        router = getattr(sys.modules.get("litellm.proxy.proxy_server"), "llm_router", None)
+        settings = getattr(router, "settings", None)
+        entries = getattr(settings() if callable(settings) else router, "fallbacks", None)
+        generic: List[Any] = []
+        for entry in entries if isinstance(entries, list) else []:
+            for source, targets in entry.items() if isinstance(entry, dict) else ():
+                if not isinstance(targets, list):
+                    continue
+                if source == "*":
+                    generic = targets
+                elif _normalize_model_id(source) == model_id:
+                    return targets
+        return generic
+
+    async def _resolve_fallback_models(
+        self,
+        *,
+        data: Dict[str, Any],
+        served_model: str,
+        served_model_cfg: Optional[Mapping[str, Any]],
+        hierarchy: Dict[str, str],
+        effective_allowed: Optional[Set[str]],
+        max_cost_usd: Optional[float],
+    ) -> List[str]:
+        """Return the models that may answer if `served_model` fails, in order.
+
+        Uses the chain an admin saved on the model, or the fixed config.yaml list when none is
+        saved. Either way it leaves out every model this caller could not ask for directly.
+        """
+        chain: List[Any] = (
+            self._parse_string_list_field(
+                (served_model_cfg or {}).get("fallback_model_ids"), lowercase=False
+            )
+            or self._fixed_fallback_models(served_model)
+        )
+        usable: List[str] = []
+        seen = {served_model}
+        for name in chain:
+            model_id = _normalize_model_id(name) if isinstance(name, str) else ""
+            if not model_id or model_id in seen:
+                continue
+            seen.add(model_id)
+            if effective_allowed is not None and model_id not in effective_allowed:
+                continue
+            cfg = await self._get_model_config(model_id)
+            if cfg is not None and str(cfg.get("enabled", "true")).strip().lower() == "false":
+                continue
+            pilot_teams = self._parse_pilot_team_ids(cfg)
+            if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
+                continue
+            if max_cost_usd is not None and (
+                self._estimate_raw_cost_micro_usd(data, model_id, cfg) > max_cost_usd * MICRO_USD
+            ):
+                continue
+            usable.append(name)
+        # A failed Redis read looks like "no limits", so do not trust the checks above after one.
+        return [] if self._is_redis_circuit_open() else usable
+
+    @staticmethod
+    def _set_request_fallbacks(
+        data: Dict[str, Any], call_type: str, models: List[str]
+    ) -> List[str]:
+        """Give LiteLLM the fallback models for this request only, and return the ones in effect.
+
+        Routing fields sent by the caller are removed first. LiteLLM would follow their fallback
+        lists to models the caller's policy does not allow, and `model_group` is where LiteLLM names
+        the model that answered, which decides the price.
+        """
+        for holder in (data, data.get("router_settings_override")):
+            if isinstance(holder, dict):
+                for key in _FALLBACK_REQUEST_KEYS:
+                    holder.pop(key, None)
+        for metadata in (data.get("metadata"), data.get("litellm_metadata")):
+            if isinstance(metadata, dict):
+                metadata.pop("model_group", None)
+        if call_type in _ROUTES_WITHOUT_FALLBACK:
+            # LiteLLM does not say which model these requests name, so this is logged for each one.
+            _log_structured("WARNING", "Fallback models are not used on this route", route=call_type)
+            return []
+        if models:
+            data["fallbacks"] = list(models)
+        else:
+            data["disable_fallbacks"] = True
+        return models
+
+    @staticmethod
+    def _may_still_be_answered(ctx: Mapping[str, Any], kwargs: Any) -> bool:
+        """Return True while LiteLLM can still retry the model or move to a fallback.
+
+        LiteLLM reports the first failed attempt at once, before it retries or falls back. If the
+        request then fails for good, it calls `async_post_call_failure_hook`.
+        """
+        if ctx.get("fallback_models"):
+            return True
+        tried = _lookup_metadata_key(kwargs, "attempted_retries")
+        allowed = _lookup_metadata_key(kwargs, "max_retries")
+        return isinstance(tried, int) and isinstance(allowed, int) and tried < allowed
 
     def _resolve_redis_ca_cert_path(self) -> Optional[str]:
         """Resolve Redis TLS CA cert file path from REDIS_CA_CERT_PATH or inline REDIS_CA_CERT."""
@@ -6164,43 +6377,6 @@ class HierarchicalBudgetCallback(CustomLogger):
         except Exception:
             return None, None
 
-    def _publish_alerts_async(
-        self,
-        hierarchy: Dict[str, str],
-        alerts_csv: str,
-        model: str,
-        *,
-        ops_cfg: Optional[Mapping[str, Any]] = None,
-    ) -> None:
-        if not alerts_csv or not self._pubsub_client or not self._alerts_topic:
-            return
-        effective_ops = ops_cfg if ops_cfg is not None else (self._ops_cache[1] if self._ops_cache else {})
-        recipients = self._parse_alert_email_recipients(effective_ops)
-        for item in alerts_csv.split(","):
-            if ":" not in item:
-                continue
-            parts = [p.strip() for p in item.split(":")]
-            scope_label = parts[0]
-            pct_str = parts[1] if len(parts) >= 2 else "0"
-            payload = {
-                "event_type": "BUDGET_THRESHOLD_CROSSED",
-                "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
-                "scope": scope_label,
-                "threshold_pct": int(pct_str),
-                "hierarchy": hierarchy,
-                "requested_model": model,
-                "topup_url": self._portal_topup_url(),
-                "alertEmailRecipients": list(recipients),
-            }
-            encoded = json.dumps(payload).encode("utf-8")
-            self._enqueue_telemetry(
-                lambda data_bytes=encoded: self._pubsub_client.publish(
-                    self._alerts_topic, data_bytes
-                ),
-                label="Pub/Sub budget threshold alert",
-                client=self._pubsub_client,
-            )
-
     async def _emit_policy_rejection_telemetry(
         self,
         *,
@@ -6417,6 +6593,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         call_type: str,
         **kwargs: Any,
     ) -> Dict[str, Any]:
+        # When LiteLLM's own per-key rate limit refuses a request, LiteLLM calls this hook again for
+        # each model on its fixed list while it handles that error. The limit covers every model, so
+        # these tries are refused too, and each would leave budget reserved that nobody releases.
+        refusal = sys.exc_info()[1]
+        if getattr(refusal, "status_code", None) == 429:
+            raise refusal
+
         hierarchy = self._extract_hierarchy(user_api_key_dict)
         now_utc = dt.datetime.now(dt.timezone.utc)
         requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
@@ -6515,6 +6698,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     attribution=attribution,
                 )
                 _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
+                self._set_request_fallbacks(data, call_type, [])
                 return data
 
             # Pipeline cold pre-call model, ops, and scope allowlist lookups in 1 Redis RTT
@@ -7182,6 +7366,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     attribution=attribution,
                 )
                 _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
+                self._set_request_fallbacks(data, call_type, [])
                 return data
 
             budget_check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
@@ -7465,6 +7650,18 @@ class HierarchicalBudgetCallback(CustomLogger):
                 else await self._get_model_config(served_model)
             )
             egress_boundary, wire_protocol = self._extract_model_routing_metadata(served_model_cfg)
+            fallback_models = self._set_request_fallbacks(
+                data,
+                call_type,
+                await self._resolve_fallback_models(
+                    data=data,
+                    served_model=served_model,
+                    served_model_cfg=served_model_cfg,
+                    hierarchy=hierarchy,
+                    effective_allowed=effective_allowed,
+                    max_cost_usd=max_cost_usd_per_request,
+                ),
+            )
 
             dep_cfg: Optional[Dict[str, str]] = None
             if (
@@ -7506,7 +7703,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     pass
 
         # Attach tracking state in metadata for post-call settlement & headers
-        ctx = {
+        ctx = _RequestState({
             "request_id": request_id,
             "trace_id": trace_id,
             "span_id": span_id,
@@ -7517,6 +7714,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "user_id": hierarchy["user_id"],
             "requested_model": requested_model,
             "served_model": served_model,
+            "fallback_models": fallback_models,
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
             "budget_action": effective_action,
@@ -7556,7 +7754,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "fail_open": False,
             "_settled": False,
             "_finops_emitted": False,
-        }
+        })
         _sync_metadata_key(data, "_agy_ctx", ctx)
 
         # Resolve opt-in Secret Manager `agy_secret_ref` if still present (no-op if handled by compat hook).
@@ -7844,9 +8042,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         traceback_str: Optional[str] = None,
         **kwargs: Any,
     ) -> Optional[HTTPException]:
+        """Called once when a request has failed for good, after every retry and fallback."""
         ctx = _lookup_metadata_key(request_data, "_agy_ctx")
-        if isinstance(ctx, dict) and ctx:
-            await self._settle_once(ctx, actual_micro_usd=0)
+        if isinstance(ctx, _RequestState):
+            await self._finish_failed_request(ctx, request_data, original_exception)
         return None
 
     @staticmethod
@@ -8339,9 +8538,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         proposed_tool_names = [t["tool_name"] for t in proposed_tools]
 
         served_model, model_cfg = await self._resolve_actual_served_model(
-            response_obj, ctx["served_model"]
+            response_obj, ctx["served_model"], kwargs
         )
         ctx["served_model"] = served_model
+        fell_back = _safe_int(_lookup_metadata_key(kwargs, "attempted_fallbacks")) > 0
         cfg_egress, cfg_proto = self._extract_model_routing_metadata(model_cfg)
         egress_boundary = cfg_egress or ctx.get("egress_boundary")
         wire_protocol = cfg_proto or ctx.get("wire_protocol")
@@ -8492,6 +8692,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             conversation_id=conversation_id,
             requested_model=ctx["requested_model"],
             served_model=served_model,
+            fallback_used=fell_back or None,
             egress_boundary=egress_boundary,
             wire_protocol=wire_protocol,
             budget_action=ctx["budget_action"],
@@ -8538,14 +8739,25 @@ class HierarchicalBudgetCallback(CustomLogger):
         ctx = _lookup_metadata_key(kwargs, "_agy_ctx")
         if not isinstance(ctx, dict) or not ctx:
             return
-        # Always release inflight reservation on upstream error (idempotent)
+        if self._may_still_be_answered(ctx, kwargs):
+            return
+        exc = kwargs.get("exception") or kwargs.get("original_exception")
+        await self._finish_failed_request(ctx, kwargs, exc, response_obj)
+
+    async def _finish_failed_request(
+        self,
+        ctx: Dict[str, Any],
+        kwargs: Dict[str, Any],
+        exc: Any,
+        response_obj: Any = None,
+    ) -> None:
+        """Release the reservation and record the failure. Runs once per request."""
         await self._settle_once(ctx, actual_micro_usd=0)
 
         if ctx.get("_finops_emitted"):
             return
         ctx["_finops_emitted"] = True
 
-        exc = kwargs.get("exception") or kwargs.get("original_exception")
         http_status, error_code = _extract_failure_status_and_code(exc, response_obj)
         latency_ms = max(int(time.time() * 1000) - int(ctx.get("started_at_ms") or 0), 0)
         trace_id = (
@@ -8558,10 +8770,14 @@ class HierarchicalBudgetCallback(CustomLogger):
         budget_check_ms = ctx.get("budget_check_ms")
         ttft_ms = ctx.get("ttft_ms")
         model_armor_ms = self._extract_model_armor_ms(kwargs)
+        fallback_models = ctx.get("fallback_models") or None
+        message = "Gateway upstream request failed"
+        if fallback_models and ttft_ms is not None:
+            message = "Stream broke after it had started, so no fallback model could take over"
 
         _log_structured(
             "ERROR" if http_status >= 500 else "WARNING",
-            "Gateway upstream request failed",
+            message,
             trace_id=trace_id,
             span_id=span_id,
             request_id=ctx["request_id"],

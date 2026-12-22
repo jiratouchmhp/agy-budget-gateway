@@ -102,10 +102,21 @@ proxy_only_subnet_cidr      = "10.42.240.0/23"
 #   so test laptops connect in 2 minutes using temporary Phase 1 keys.
 # Stage 2 (Production): set enable_gateway_mtls = true with your corporate PKI Root CA PEM
 #   (automatically defaults allow_phase1_static_keys = false and locks Cloud Run ingress
-#   to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING).
+#   to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER).
 enable_gateway_mtls            = false
 mtls_alb_scheme                = "external" # "external" (hybrid laptops) or "internal" (VPN/Interconnect)
 mtls_trust_anchor_pem_file     = ""         # e.g. "../../certs/corp-root-ca.pem"
 mtls_gateway_domain            = ""         # e.g. "agy-gateway.company.com"
 mtls_server_ssl_certificate_id = ""         # Leave empty for Google-managed SSL cert on mtls_gateway_domain
 allow_phase1_static_keys       = true       # Set false for production once mTLS is rolled out
+
+# --- 10. Alert Emails & SCIM ---
+# Without a mail server or an email webhook, alerts still reach Slack, Teams and the console, but nobody gets
+# an email. Create the password secret yourself (steps in docs/operations.md), never put the password here.
+smtp_host               = ""    # e.g. "smtp.example.com"
+smtp_port               = 587   # 587 or 465 (25 only for a server in your own network)
+smtp_from               = ""    # e.g. "ai-budget@example.com" (required with smtp_host)
+smtp_user               = ""    # Leave empty together with smtp_password_secret_id for a relay without a sign-in
+smtp_password_secret_id = ""    # e.g. "agy-smtp-password-pilot"
+alert_email_webhook_url = ""    # Email service over HTTPS, used instead of smtp_host
+enable_scim_relay       = false # Set true to let Entra ID or Okta create and disable people through the Gateway

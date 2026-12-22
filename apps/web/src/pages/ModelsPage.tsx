@@ -2398,11 +2398,11 @@ export function ModelsPage({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <label htmlFor="model-add-fallback-select" className="ledger-label mb-0">
-                    Fallback Models (Reliability Failover Chain)
+                    Fallback models
                   </label>
                   <p className="mt-0.5 text-[11px] text-muted">
-                    Ordered failover models tried automatically if this upstream returns 429/5xx or
-                    times out.
+                    Tried in this order when the model answers with an error, such as too many
+                    requests or a server error. A model that is only slow is not replaced.
                   </p>
                 </div>
                 {fallbackModelIds.length > 0 ? (

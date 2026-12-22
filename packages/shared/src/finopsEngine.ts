@@ -9,10 +9,16 @@
 
 import {
   DEFAULT_MODEL_PRICING_MAP,
+  computeCostBreakdown,
+  computeDowngradeSavingsMicroUsd,
+  computeUtilizationPct,
   getDefaultModelPricing,
+  microUsdToUsd,
   resolveModelAlias,
 } from './pricing.js';
 import type {
+  BudgetDecision,
+  BudgetStatus,
   DeveloperCoachingSummary,
   DeveloperCoachingTip,
   DisplayCurrency,
@@ -27,6 +33,7 @@ import type {
   SpendConcentrationSummary,
   SpendDriverItem,
   StatisticalForecast,
+  UsageTimeRange,
   WhatIfBaseline,
   WhatIfScenarioInput,
   WhatIfScenarioResult,
@@ -63,6 +70,320 @@ export const EFFORT_TIER_LABELS: Record<EffortTier, string> = {
   low: 'Low Effort',
   default: 'Standard / Default',
 };
+
+// ---------------------------------------------------------------------------
+// What a usage row cost
+// ---------------------------------------------------------------------------
+
+export interface UsageCostRow {
+  requestedModel: string;
+  servedModel: string;
+  budgetAction: BudgetDecision;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  estimatedUsd: number;
+  /** True when the source recorded what the calls cost, including zero for blocked or failed calls. */
+  hasSettledCost?: boolean;
+}
+
+export interface UsageCost {
+  resolvedModel: string;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  totalInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  inputCostUsd: number;
+  cachedInputCostUsd: number;
+  outputCostUsd: number;
+  thinkingCostUsd: number;
+  /** Always equals the sum of the four parts above. */
+  totalUsd: number;
+  cacheSavingsUsd: number;
+  downgradeSavingsUsd: number;
+}
+
+/**
+ * The cost a source recorded for a row, or null when the source carries no cost.
+ * Zero is a real cost: a blocked or failed call is not charged.
+ */
+export function recordedCostUsd(row: {
+  estimatedUsd: number;
+  hasSettledCost?: boolean;
+}): number | null {
+  const usd = Number.isFinite(row.estimatedUsd) ? Math.max(0, row.estimatedUsd) : 0;
+  return row.hasSettledCost || usd > 0 ? usd : null;
+}
+
+/**
+ * The one place that decides what a usage row cost. Every screen, export and report uses it, so
+ * their totals agree with the ledger. Tokens are priced from the catalog only when the source has
+ * no cost of its own, such as calls made directly to Vertex AI.
+ */
+export function computeUsageCost(
+  row: UsageCostRow,
+  catalogById?: Map<string, ModelCatalogEntry>,
+): UsageCost {
+  const resolvedModel = resolveModelAlias(row.servedModel);
+  const listPrice = computeCostBreakdown({
+    modelId: resolvedModel,
+    inputTokens: row.inputTokens,
+    cachedTokens: row.cachedInputTokens,
+    outputTokens: row.outputTokens,
+    thinkingTokens: row.thinkingTokens,
+    pricingEntry: catalogById?.get(resolvedModel),
+  });
+  const totalUsd = recordedCostUsd(row) ?? listPrice.costUsd;
+
+  // Split the recorded cost over the four parts in proportion to list price, so they add up to it.
+  // A recorded cost without any priced tokens stays whole on the input part.
+  const scale = listPrice.costUsd > 0 ? totalUsd / listPrice.costUsd : 0;
+  const unsplitUsd = listPrice.costUsd > 0 ? 0 : totalUsd;
+
+  // A call that was not charged saved nothing.
+  const charged = totalUsd > 0;
+  const downgradeSavingsUsd =
+    charged && row.budgetAction === 'DOWNGRADE'
+      ? microUsdToUsd(
+          computeDowngradeSavingsMicroUsd({
+            requestedModel: row.requestedModel,
+            servedModel: row.servedModel,
+            inputTokens: row.inputTokens,
+            cachedTokens: row.cachedInputTokens,
+            outputTokens: row.outputTokens,
+            thinkingTokens: row.thinkingTokens,
+            catalogById,
+          }),
+        )
+      : 0;
+
+  const totalInputTokens = listPrice.billableInputTokens + listPrice.cachedInputTokens;
+  return {
+    resolvedModel,
+    uncachedInputTokens: listPrice.billableInputTokens,
+    cachedInputTokens: listPrice.cachedInputTokens,
+    totalInputTokens,
+    outputTokens: listPrice.outputTokens,
+    thinkingTokens: listPrice.thinkingTokens,
+    totalTokens: totalInputTokens + listPrice.outputTokens + listPrice.thinkingTokens,
+    inputCostUsd: listPrice.inputCostUsd * scale + unsplitUsd,
+    cachedInputCostUsd: listPrice.cachedInputCostUsd * scale,
+    outputCostUsd: listPrice.outputCostUsd * scale,
+    thinkingCostUsd: listPrice.thinkingCostUsd * scale,
+    totalUsd,
+    cacheSavingsUsd: charged ? listPrice.cacheSavingsUsd : 0,
+    downgradeSavingsUsd,
+  };
+}
+
+/** Only the total of `computeUsageCost`, for callers that do not need its parts. */
+export function usageCostUsd(
+  row: UsageCostRow,
+  catalogById?: Map<string, ModelCatalogEntry>,
+): number {
+  return recordedCostUsd(row) ?? computeUsageCost(row, catalogById).totalUsd;
+}
+
+// ---------------------------------------------------------------------------
+// Billing months and reporting windows
+// ---------------------------------------------------------------------------
+
+const DAY_MS = 86_400_000;
+
+function parseDateKey(raw: string | null | undefined): number | null {
+  if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+  const ms = Date.parse(`${raw}T00:00:00Z`);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function toDateKey(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** Moves a `YYYY-MM-DD` day forward (or back, with a negative number) by whole days. */
+export function addDaysToDateKey(dateKey: string, days: number): string {
+  const ms = parseDateKey(dateKey);
+  return ms === null ? dateKey : toDateKey(ms + days * DAY_MS);
+}
+
+/**
+ * First day of a billing month, and first day of the next one. With a start day of 15, the billing
+ * month `2026-12` runs from 15 December to 14 January, which is how the gateway counts it.
+ */
+export function getBillingMonthBounds(
+  billingMonth: string,
+  billingCycleStartDay = 1,
+): { startDate: string; nextStartDate: string; days: number } {
+  const [year, month] = billingMonth.split('-').map(Number);
+  const startMs = Date.UTC(year, month - 1, billingCycleStartDay);
+  const nextMs = Date.UTC(year, month, billingCycleStartDay);
+  return {
+    startDate: toDateKey(startMs),
+    nextStartDate: toDateKey(nextMs),
+    days: Math.round((nextMs - startMs) / DAY_MS),
+  };
+}
+
+export interface ReportingWindow {
+  /** Every day in the window, oldest first. */
+  dayKeys: string[];
+  /** The same number of days immediately before the window. */
+  previousKeys: string[];
+}
+
+/**
+ * Turns a range such as "month to date" into days. All reports share it, so they cover the same
+ * period. Ranges made of months follow the organization's billing months.
+ */
+export function resolveReportingWindow(params: {
+  range: UsageTimeRange;
+  /** Today in the organization's time zone. */
+  todayKey: string;
+  /** The billing month that today belongs to. */
+  billingMonth: string;
+  billingCycleStartDay?: number;
+  /** A specific billing month. Takes priority over `range`. */
+  month?: string | null;
+  from?: string | null;
+  to?: string | null;
+}): ReportingWindow {
+  const startDay = params.billingCycleStartDay ?? 1;
+  const todayMs = parseDateKey(params.todayKey) ?? 0;
+  const [billingYear, billingMonthNumber] = params.billingMonth.split('-').map(Number);
+  const monthStart = (year: number, monthNumber: number) =>
+    Date.UTC(year, monthNumber - 1, startDay);
+
+  let startMs: number;
+  let endMs = todayMs;
+  if (params.month && /^\d{4}-\d{2}$/.test(params.month)) {
+    const [year, monthNumber] = params.month.split('-').map(Number);
+    startMs = monthStart(year, monthNumber);
+    endMs = Math.min(monthStart(year, monthNumber + 1) - DAY_MS, todayMs);
+  } else {
+    switch (params.range) {
+      case 'custom': {
+        const to = parseDateKey(params.to) ?? todayMs;
+        const from = parseDateKey(params.from) ?? to - 29 * DAY_MS;
+        startMs = Math.min(from, to);
+        endMs = Math.max(from, to);
+        startMs = Math.max(startMs, endMs - 365 * DAY_MS);
+        break;
+      }
+      case 'last_month':
+        startMs = monthStart(billingYear, billingMonthNumber - 1);
+        endMs = monthStart(billingYear, billingMonthNumber) - DAY_MS;
+        break;
+      case '1d':
+        startMs = todayMs;
+        break;
+      case '7d':
+        startMs = todayMs - 6 * DAY_MS;
+        break;
+      case '14d':
+        startMs = todayMs - 13 * DAY_MS;
+        break;
+      case '30d':
+        startMs = todayMs - 29 * DAY_MS;
+        break;
+      case '90d':
+        startMs = todayMs - 89 * DAY_MS;
+        break;
+      case 'qtd':
+        startMs = monthStart(billingYear, Math.floor((billingMonthNumber - 1) / 3) * 3 + 1);
+        break;
+      case 'ytd':
+        startMs = monthStart(billingYear, 1);
+        break;
+      case '12m':
+        startMs = monthStart(billingYear, billingMonthNumber - 11);
+        break;
+      case 'mtd':
+      default:
+        startMs = monthStart(billingYear, billingMonthNumber);
+    }
+  }
+
+  const dayKeys: string[] = [];
+  for (let ms = startMs; ms <= endMs; ms += DAY_MS) dayKeys.push(toDateKey(ms));
+  const spanDays = Math.max(1, dayKeys.length);
+  const previousKeys: string[] = [];
+  for (let back = spanDays; back >= 1; back -= 1) {
+    previousKeys.push(toDateKey(startMs - back * DAY_MS));
+  }
+  return { dayKeys, previousKeys };
+}
+
+/** The share of a month that a period covers, for comparing its spend with a monthly price. */
+export function getMonthFraction(params: {
+  range: UsageTimeRange;
+  month?: string | null;
+  dayCount: number;
+  billingMonth: string;
+  billingCycleStartDay?: number;
+}): number {
+  const dayCount = Math.max(1, params.dayCount);
+  if (params.month || params.range === 'mtd') {
+    const month = params.month || params.billingMonth;
+    return Math.min(1, dayCount / getBillingMonthBounds(month, params.billingCycleStartDay).days);
+  }
+  return params.range === 'last_month' ? 1 : dayCount / 30;
+}
+
+// ---------------------------------------------------------------------------
+// Budget status of a person, and comparison with fixed seats
+// ---------------------------------------------------------------------------
+
+/**
+ * The status shown for a person. Blocked and downgraded count by effect, because a team, unit or
+ * organization cap really does stop them. "Near cap" looks at the person's own daily and monthly
+ * caps only: being in a team that is near its cap says nothing about that person's own use.
+ */
+export function resolvePersonBudgetStatus(
+  effectiveStatus: BudgetStatus,
+  ownStatus: BudgetStatus,
+): BudgetStatus {
+  if (effectiveStatus === 'blocked' || effectiveStatus === 'downgraded') return effectiveStatus;
+  return ownStatus === 'healthy' ? 'healthy' : 'alert';
+}
+
+export interface SeatComparison {
+  equivalentSeatCostUsd: number | null;
+  savingsUsd: number | null;
+  savingsPct: number | null;
+}
+
+/**
+ * Compares spend with buying a seat for each person who used the tool in the period.
+ * Empty until an administrator has entered the organization's real seat price.
+ */
+export function compareWithSeats(params: {
+  seatPriceConfirmed: boolean | undefined;
+  seatPriceUsd: number | undefined;
+  activePeople: number;
+  /** Share of a month that the period covers. */
+  monthFraction: number;
+  spendUsd: number;
+}): SeatComparison {
+  const seatPriceUsd = params.seatPriceUsd ?? 0;
+  if (!params.seatPriceConfirmed || !(seatPriceUsd > 0)) {
+    return { equivalentSeatCostUsd: null, savingsUsd: null, savingsPct: null };
+  }
+  const equivalentSeatCostUsd = Number(
+    (Math.max(0, params.activePeople) * seatPriceUsd * params.monthFraction).toFixed(2),
+  );
+  const savingsUsd = Number((equivalentSeatCostUsd - params.spendUsd).toFixed(2));
+  return {
+    equivalentSeatCostUsd,
+    savingsUsd,
+    savingsPct:
+      equivalentSeatCostUsd > 0
+        ? Number(((savingsUsd / equivalentSeatCostUsd) * 100).toFixed(1))
+        : null,
+  };
+}
 
 /**
  * Computes missed prompt cache savings (USD) when a model or scope sits below `cacheTargetPct`.
@@ -645,6 +966,7 @@ export function buildDeveloperCoachingSummary(params: {
   monthlyUncapped?: boolean;
   downgradePct: number;
   hardStopPct: number;
+  /** Day number in the billing month, counting today. */
   daysElapsed: number;
   daysInMonth: number;
   todayKey: string;
@@ -653,37 +975,32 @@ export function buildDeveloperCoachingSummary(params: {
   thinkingCostSharePct: number;
   longContextRequests: number;
   totalRequests: number;
+  /** Spend per day for the forecast, ideally 35 days. Defaults to `dailyBurn14d`. */
+  dailyHistory?: readonly DailySpend[];
   dailyBurn14d: Array<{ date: string; spendUsd: number; requests: number }>;
   topModels: DeveloperCoachingSummary['topModels'];
 }): DeveloperCoachingSummary {
-  const elapsedFrac = Math.max(0.5, params.daysElapsed);
-  const dailyRate = params.mtdSpendUsd / elapsedFrac;
-  const projectedEomUsd = Number((dailyRate * params.daysInMonth).toFixed(2));
-
-  let projectedCrossingDate: string | null = null;
-  let projectedCrossingKind: 'downgrade' | 'hard_stop' | null = null;
-
-  if (!params.monthlyUncapped && params.effectiveLimitUsd > 0 && dailyRate > 0) {
-    const [ty, tm, td] = params.todayKey.split('-').map(Number);
-    const hardUsd = (params.effectiveLimitUsd * params.hardStopPct) / 100;
-    const dgUsd = (params.effectiveLimitUsd * params.downgradePct) / 100;
-    const projectDay = (targetUsd: number): string | null => {
-      if (params.mtdSpendUsd >= targetUsd) return params.todayKey;
-      const daysUntil = Math.ceil((targetUsd - params.mtdSpendUsd) / dailyRate);
-      const crossDay = td + daysUntil;
-      if (crossDay > params.daysInMonth) return null;
-      return new Date(Date.UTC(ty, tm - 1, crossDay)).toISOString().slice(0, 10);
-    };
-    const hsDate = projectDay(hardUsd);
-    const dgDate = projectDay(dgUsd);
-    if (hsDate) {
-      projectedCrossingDate = hsDate;
-      projectedCrossingKind = 'hard_stop';
-    } else if (dgDate) {
-      projectedCrossingDate = dgDate;
-      projectedCrossingKind = 'downgrade';
-    }
-  }
+  const monthStartDate = addDaysToDateKey(
+    params.todayKey,
+    1 - Math.max(1, Math.ceil(params.daysElapsed)),
+  );
+  const forecast = forecastMonthEnd({
+    dailySpend: params.dailyHistory ?? params.dailyBurn14d,
+    todayKey: params.todayKey,
+    monthStartDate,
+    nextMonthStartDate: addDaysToDateKey(monthStartDate, params.daysInMonth),
+    monthToDateUsd: params.mtdSpendUsd,
+    monthlyCapUsd: params.monthlyUncapped ? null : params.effectiveLimitUsd,
+    downgradePct: params.downgradePct,
+    hardStopPct: params.hardStopPct,
+  });
+  const projectedCrossingDate =
+    forecast.projectedHardStopDate ?? forecast.projectedDowngradeDate;
+  const projectedCrossingKind = forecast.projectedHardStopDate
+    ? 'hard_stop'
+    : forecast.projectedDowngradeDate
+      ? 'downgrade'
+      : null;
 
   const tips: DeveloperCoachingTip[] = [];
   if (params.totalRequests >= 3) {
@@ -740,7 +1057,7 @@ export function buildDeveloperCoachingSummary(params: {
   }
 
   return {
-    projectedEomUsd,
+    projectedEomUsd: forecast.projectedEomUsd,
     projectedCrossingDate,
     projectedCrossingKind,
     personalCacheHitRatePct: Number(params.personalCacheHitRatePct.toFixed(1)),
@@ -754,10 +1071,286 @@ export function buildDeveloperCoachingSummary(params: {
   };
 }
 
-const Z_SCORE_90 = 1.2815515655446004; // Standard normal 90th percentile (symmetric P10/P90)
-const EWMA_VARIANCE_ALPHA = 0.25;
+// ---------------------------------------------------------------------------
+// Month-end forecast
+// ---------------------------------------------------------------------------
 
-/** Standard normal CDF via Abramowitz & Stegun 7.1.26 erf approximation (error < 1.5e-7). */
+/** Days of history the forecast uses. It normally reaches into the previous month. */
+export const FORECAST_HISTORY_DAYS = 35;
+/** A day from a week ago counts half as much as yesterday. */
+const PACE_HALF_LIFE_DAYS = 7;
+/** A change in daily spend must last this many days before the older days are set aside. */
+const NEW_LEVEL_MIN_DAYS = 5;
+/** How clearly recent days must differ from older ones to count as a new level. */
+const NEW_LEVEL_SCORE = 2.5;
+/** A steady rise or fall needs at least this many days, and this ratio of slope to its error. */
+const TREND_MIN_DAYS = 14;
+const TREND_SCORE = 3;
+/** One step must leave this much less unexplained than a straight line to be preferred over it. */
+const STEP_OVER_TREND = 0.8;
+/** A steady rise or fall is expected to go on, each day by a twentieth less than the day before. */
+const TREND_FADE = 0.95;
+/** The part of a day's surprise that moves the pace itself. It follows from the half-life. */
+const PACE_DRIFT = 1 - 2 ** (-1 / PACE_HALF_LIFE_DAYS);
+/** An unusual day may differ from the other days by this many times their normal variation. */
+const UNUSUAL_DAY_LIMIT = 2.5;
+/** Day-to-day variation assumed until enough days have been seen, as a share of daily spend. */
+const ASSUMED_VARIATION = 0.3;
+const ASSUMED_VARIATION_DAYS = 3;
+/** 10th and 90th percentile of a normal distribution. */
+const LIKELY_RANGE_Z = 1.2815515655446004;
+
+export interface DailySpend {
+  date: string;
+  spendUsd: number;
+}
+
+export interface MonthEndForecastInput {
+  /** Spend per day in any order. Days without spend can be left out. */
+  dailySpend: readonly DailySpend[];
+  /** Today in the organization's time zone. */
+  todayKey: string;
+  /** First day of the current billing month. */
+  monthStartDate: string;
+  /** First day of the next billing month. */
+  nextMonthStartDate: string;
+  /** Month-to-date total from the ledger. Defaults to the sum of `dailySpend` in this month. */
+  monthToDateUsd?: number;
+  /** Null when there is no cap. */
+  monthlyCapUsd: number | null;
+  downgradePct?: number;
+  hardStopPct?: number;
+}
+
+export interface MonthEndForecast extends StatisticalForecast {
+  monthToDateUsd: number;
+  /** The forecast shown everywhere. Always equal to `p50EomUsd`. */
+  projectedEomUsd: number;
+  projectedEomPct: number | null;
+  projectedDowngradeDate: string | null;
+  projectedHardStopDate: string | null;
+  /** Expected spend per day over a normal week of five weekdays and two weekend days. */
+  avgDailyBurnUsd: number;
+}
+
+interface SpendDay {
+  /** 1 is yesterday. */
+  age: number;
+  spendUsd: number;
+  weekend: boolean;
+}
+
+interface DailyPace {
+  /** Expected spend for a day like this, at today's level. */
+  usdPerDay: number;
+  /** Variance of a single day around the pace. */
+  variance: number;
+  /** How many equally weighted days the pace is worth. Fewer days make it less certain. */
+  effectiveDays: number;
+  averageAge: number;
+  /** Steady rise or fall per day in USD, and how uncertain it is. Zero when there is none. */
+  changePerDay: number;
+  changeError: number;
+}
+
+function isWeekendDay(ms: number): boolean {
+  const dayOfWeek = new Date(ms).getUTCDay();
+  return dayOfWeek === 0 || dayOfWeek === 6;
+}
+
+/** Complete days before today, oldest first, starting at the first day with any spend. */
+function listCompleteDays(dailySpend: readonly DailySpend[], todayMs: number): SpendDay[] {
+  const spendByAge = new Map<number, number>();
+  let oldestAge = 0;
+  for (const point of dailySpend) {
+    const ms = parseDateKey(String(point.date ?? '').slice(0, 10));
+    if (ms === null || !Number.isFinite(point.spendUsd)) continue;
+    const age = Math.round((todayMs - ms) / DAY_MS);
+    if (age < 1 || age > FORECAST_HISTORY_DAYS || point.spendUsd <= 0) continue;
+    spendByAge.set(age, (spendByAge.get(age) ?? 0) + point.spendUsd);
+    oldestAge = Math.max(oldestAge, age);
+  }
+  const days: SpendDay[] = [];
+  for (let age = oldestAge; age >= 1; age -= 1) {
+    days.push({
+      age,
+      spendUsd: spendByAge.get(age) ?? 0,
+      weekend: isWeekendDay(todayMs - age * DAY_MS),
+    });
+  }
+  return days;
+}
+
+/**
+ * How clearly recent days are higher (or lower) than older days. Weekdays are compared with
+ * weekdays and weekends with weekends. It ranks days instead of averaging them (a Mann-Whitney
+ * test), so a single extreme day cannot look like a new level.
+ */
+function levelChangeScore(older: readonly SpendDay[], recent: readonly SpendDay[]): number {
+  let difference = 0;
+  let variance = 0;
+  for (const weekend of [false, true]) {
+    const before = older.filter((d) => d.weekend === weekend);
+    const after = recent.filter((d) => d.weekend === weekend);
+    const pairs = before.length * after.length;
+    if (pairs === 0) continue;
+    let higher = 0;
+    for (const a of after) {
+      for (const b of before) {
+        if (a.spendUsd > b.spendUsd) higher += 1;
+        else if (a.spendUsd === b.spendUsd) higher += 0.5;
+      }
+    }
+    difference += higher - pairs / 2;
+    variance += (pairs * (before.length + after.length + 1)) / 12;
+  }
+  return variance > 0 ? Math.abs(difference) / Math.sqrt(variance) : 0;
+}
+
+/**
+ * Drops days from before the last lasting change in spend, so a step up (or down) sets the pace as
+ * soon as it has held for five days instead of being averaged away.
+ */
+function daysAtCurrentLevel(days: readonly SpendDay[]): readonly SpendDay[] {
+  let current = days;
+  for (;;) {
+    let bestScore = NEW_LEVEL_SCORE;
+    let bestCut = 0;
+    for (let cut = 1; current.length - cut >= NEW_LEVEL_MIN_DAYS; cut += 1) {
+      const score = levelChangeScore(current.slice(0, cut), current.slice(cut));
+      if (score > bestScore) {
+        bestScore = score;
+        bestCut = cut;
+      }
+    }
+    if (bestCut === 0) return current;
+    current = current.slice(bestCut);
+  }
+}
+
+/** Pulls a day that is far away from all the others back towards them. */
+function limitUnusualDays(values: readonly number[]): number[] {
+  if (values.length < 4) return [...values];
+  const sum = values.reduce((s, v) => s + v, 0);
+  const squares = values.reduce((s, v) => s + v * v, 0);
+  const others = values.length - 1;
+  return values.map((value) => {
+    const mean = (sum - value) / others;
+    const variation = Math.sqrt(Math.max(0, (squares - value * value) / others - mean * mean));
+    const room = UNUSUAL_DAY_LIMIT * Math.max(variation, mean * 0.15);
+    return Math.min(mean + room, Math.max(mean - room, value));
+  });
+}
+
+/** Average spend per day, with recent days counting more. With a trend, the level reached today. */
+function measurePace(days: readonly SpendDay[], trend: SpendTrend | null = null): DailyPace | null {
+  if (days.length === 0) return null;
+  const limited = limitUnusualDays(days.map((d) => d.spendUsd));
+  const average = limited.reduce((s, v) => s + v, 0) / limited.length;
+  const changePerDay = average * (trend?.changePerDay ?? 0);
+  const values = limited.map((v, i) => v + changePerDay * days[i].age);
+  const weights = days.map((d) => 2 ** (-(d.age - 1) / PACE_HALF_LIFE_DAYS));
+  const weightSum = weights.reduce((s, w) => s + w, 0);
+  const usdPerDay = Math.max(0, values.reduce((s, v, i) => s + v * weights[i], 0) / weightSum);
+  const effectiveDays = weightSum ** 2 / weights.reduce((s, w) => s + w * w, 0);
+  // Unusual days are limited in the pace, but they count in full for how much days vary.
+  const observed =
+    days.reduce(
+      (s, d, i) => s + weights[i] * (d.spendUsd + changePerDay * d.age - usdPerDay) ** 2,
+      0,
+    ) / weightSum;
+  const assumed = (ASSUMED_VARIATION * usdPerDay) ** 2;
+  return {
+    usdPerDay,
+    variance:
+      (effectiveDays * observed + ASSUMED_VARIATION_DAYS * assumed) /
+      (effectiveDays - 1 + ASSUMED_VARIATION_DAYS),
+    effectiveDays,
+    averageAge: days.reduce((s, d, i) => s + d.age * weights[i], 0) / weightSum,
+    changePerDay,
+    changeError: average * (trend?.error ?? 0),
+  };
+}
+
+interface SpendTrend {
+  /** Change per day and its error, as a share of average daily spend. */
+  changePerDay: number;
+  error: number;
+}
+
+function sumOfSquares(values: readonly number[]): number {
+  const mean = values.reduce((s, v) => s + v, 0) / Math.max(1, values.length);
+  return values.reduce((s, v) => s + (v - mean) ** 2, 0);
+}
+
+/**
+ * Finds a steady rise or fall over the whole history. Returns null when there is none, or when one
+ * step up or down explains the days clearly better than a straight line does.
+ */
+function findSteadyTrend(days: readonly SpendDay[]): SpendTrend | null {
+  // Put weekdays and weekends on the same scale: 1 is an average day of its kind.
+  const points: Array<{ age: number; value: number }> = [];
+  for (const weekend of [false, true]) {
+    const sameKind = days.filter((d) => d.weekend === weekend);
+    const values = limitUnusualDays(sameKind.map((d) => d.spendUsd));
+    const mean = values.reduce((s, v) => s + v, 0) / Math.max(1, values.length);
+    if (mean > 0) sameKind.forEach((d, i) => points.push({ age: d.age, value: values[i] / mean }));
+  }
+  const count = points.length;
+  if (count < TREND_MIN_DAYS) return null;
+  points.sort((a, b) => b.age - a.age);
+
+  const averageAge = points.reduce((s, p) => s + p.age, 0) / count;
+  const averageValue = points.reduce((s, p) => s + p.value, 0) / count;
+  const ageSpread = points.reduce((s, p) => s + (p.age - averageAge) ** 2, 0);
+  const changePerDay =
+    points.reduce((s, p) => s + (averageAge - p.age) * (p.value - averageValue), 0) / ageSpread;
+  const errorAroundLine = points.reduce(
+    (s, p) => s + (p.value - averageValue - changePerDay * (averageAge - p.age)) ** 2,
+    0,
+  );
+  const error = Math.sqrt(errorAroundLine / (count - 2) / ageSpread);
+  if (changePerDay === 0 || Math.abs(changePerDay) < TREND_SCORE * error) return null;
+
+  const values = points.map((p) => p.value);
+  for (let cut = 1; count - cut >= NEW_LEVEL_MIN_DAYS; cut += 1) {
+    const errorAroundStep = sumOfSquares(values.slice(0, cut)) + sumOfSquares(values.slice(cut));
+    if (errorAroundStep < STEP_OVER_TREND * errorAroundLine) return null;
+  }
+  return { changePerDay, error };
+}
+
+interface WeekPace {
+  weekday: DailyPace;
+  weekend: DailyPace;
+}
+
+function measureWeekPace(days: readonly SpendDay[]): WeekPace | null {
+  const trend = findSteadyTrend(days);
+  const current = trend ? days : daysAtCurrentLevel(days);
+  const weekday = measurePace(current.filter((d) => !d.weekend), trend);
+  const weekend = measurePace(current.filter((d) => d.weekend), trend);
+  if (weekday && weekend) return { weekday, weekend };
+  const known = weekday ?? weekend;
+  if (!known) return null;
+
+  // One kind of day has not been seen at this level yet. Keep the ratio between weekdays and
+  // weekends from the older days, or treat them alike when there are none.
+  const older = days.slice(0, days.length - current.length);
+  const olderWeekday = measurePace(older.filter((d) => !d.weekend))?.usdPerDay ?? 0;
+  const olderWeekend = measurePace(older.filter((d) => d.weekend))?.usdPerDay ?? 0;
+  const bothSeen = olderWeekday > 0 && olderWeekend > 0;
+  const ratio = !bothSeen ? 1 : weekday ? olderWeekend / olderWeekday : olderWeekday / olderWeekend;
+  const estimated: DailyPace = {
+    ...known,
+    usdPerDay: known.usdPerDay * ratio,
+    variance: known.variance * ratio ** 2,
+    effectiveDays: 1,
+  };
+  return weekday ? { weekday, weekend: estimated } : { weekday: estimated, weekend: known };
+}
+
+/** Normal distribution, from Abramowitz and Stegun 7.1.26 (error below 1.5e-7). */
 function standardNormalCdf(z: number): number {
   if (!Number.isFinite(z)) return z > 0 ? 1 : 0;
   const sign = z < 0 ? -1 : 1;
@@ -772,123 +1365,134 @@ function standardNormalCdf(z: number): number {
 }
 
 /**
- * Weekday vs weekend weighted statistical EOM forecast with EWMA variance bands (P10 / P50 / P90)
- * and analytical probability of exhausting `monthlyCapUsd` before month-end.
+ * The month-end forecast. There is only this one, so every screen and report shows the same number.
+ *
+ * It takes what has been spent, then adds the current pace for each day that is left. The pace is
+ * measured on up to 35 complete days, separately for weekdays and weekends. Recent days count more,
+ * days from before a lasting change are left out, and one unusual day has a limited effect. Today is
+ * left out because it is not over yet: it counts as a normal day, or as what has already been spent
+ * if that is more.
+ *
+ * The likely range covers normal variation between days, how well the pace is known, and that the
+ * pace can move. The share of the cap and the dates on which the cap is reached come from the same
+ * day-by-day amounts.
  */
-export function computeStatisticalForecast(
-  dailyPoints: Array<{ date: string; spendUsd: number }>,
-  remainingDays: number,
-  monthlyCapUsd: number | null,
-): StatisticalForecast {
-  const safeRemainingDays = Number.isFinite(remainingDays)
-    ? Math.max(0, Math.floor(remainingDays))
-    : 0;
+export function forecastMonthEnd(input: MonthEndForecastInput): MonthEndForecast {
+  const todayMs = parseDateKey(input.todayKey) ?? 0;
+  const monthStartMs = parseDateKey(input.monthStartDate) ?? todayMs;
+  const nextMonthMs = parseDateKey(input.nextMonthStartDate) ?? todayMs + DAY_MS;
 
-  const parsed = dailyPoints
-    .map((p) => {
-      const dateStr = String(p.date ?? '').slice(0, 10);
-      const ms = Date.parse(`${dateStr}T00:00:00Z`);
-      const spend = Number.isFinite(p.spendUsd) ? Math.max(0, p.spendUsd) : 0;
-      const dow = Number.isNaN(ms) ? 1 : new Date(ms).getUTCDay();
-      return {
-        date: dateStr,
-        ms,
-        spendUsd: spend,
-        isWeekend: dow === 0 || dow === 6,
-      };
-    })
-    .filter((p) => p.date.length === 10 && !Number.isNaN(p.ms))
-    .sort((a, b) => a.ms - b.ms);
+  let todaySpendUsd = 0;
+  let summedMonthToDateUsd = 0;
+  for (const point of input.dailySpend) {
+    const ms = parseDateKey(String(point.date ?? '').slice(0, 10));
+    if (ms === null || !Number.isFinite(point.spendUsd) || point.spendUsd <= 0) continue;
+    if (ms === todayMs) todaySpendUsd += point.spendUsd;
+    if (ms >= monthStartMs && ms <= todayMs) summedMonthToDateUsd += point.spendUsd;
+  }
+  const monthToDateUsd = Math.max(0, input.monthToDateUsd ?? summedMonthToDateUsd);
 
-  if (parsed.length === 0) {
-    return {
-      p10EomUsd: 0,
-      p50EomUsd: 0,
-      p90EomUsd: 0,
-      exhaustionProbabilityPct: 0,
-      weekdayAvgUsd: 0,
-      weekendAvgUsd: 0,
+  let pace = measureWeekPace(listCompleteDays(input.dailySpend, todayMs));
+  if (!pace) {
+    // No complete day to measure. Fall back to the average of this month, or to today's spend.
+    const earlierDays = Math.round((todayMs - monthStartMs) / DAY_MS);
+    const earlierUsd = Math.max(0, monthToDateUsd - todaySpendUsd);
+    const usdPerDay = earlierDays > 0 && earlierUsd > 0 ? earlierUsd / earlierDays : todaySpendUsd;
+    const average: DailyPace = {
+      usdPerDay,
+      variance: (ASSUMED_VARIATION * usdPerDay) ** 2,
+      effectiveDays: 1,
+      averageAge: 1,
+      changePerDay: 0,
+      changeError: 0,
     };
+    pace = { weekday: average, weekend: average };
   }
 
-  let currentSpendUsd = 0;
-  let weekdaySum = 0;
-  let weekdayCount = 0;
-  let weekendSum = 0;
-  let weekendCount = 0;
+  const capUsd =
+    input.monthlyCapUsd !== null && Number.isFinite(input.monthlyCapUsd)
+      ? input.monthlyCapUsd
+      : null;
+  const downgradeUsd =
+    capUsd !== null && capUsd > 0 ? (capUsd * (input.downgradePct ?? 90)) / 100 : null;
+  const hardStopUsd =
+    capUsd !== null && capUsd > 0 ? (capUsd * (input.hardStopPct ?? 100)) / 100 : null;
 
-  for (const p of parsed) {
-    currentSpendUsd += p.spendUsd;
-    if (p.isWeekend) {
-      weekendSum += p.spendUsd;
-      weekendCount += 1;
-    } else {
-      weekdaySum += p.spendUsd;
-      weekdayCount += 1;
+  let expectedUsd = monthToDateUsd;
+  let variance = 0;
+  let trendError = 0;
+  let fadedDays = 0;
+  let fade = 1;
+  const daysLeft = { weekday: 0, weekend: 0 };
+  const amountsToCome: number[] = [];
+  let projectedDowngradeDate: string | null = null;
+  let projectedHardStopDate: string | null = null;
+  for (let ms = todayMs; ms < nextMonthMs; ms += DAY_MS) {
+    const kind = isWeekendDay(ms) ? 'weekend' : 'weekday';
+    const { usdPerDay, changePerDay, changeError, averageAge, variance: dayVariance } = pace[kind];
+    if (ms > todayMs) {
+      fade *= TREND_FADE;
+      fadedDays += fade;
+    }
+    const wholeDay = Math.max(0, usdPerDay + changePerDay * fadedDays);
+    const stillToCome = ms === todayMs ? Math.max(0, wholeDay - todaySpendUsd) : wholeDay;
+    const shareOfDay = wholeDay > 0 ? stillToCome / wholeDay : 0;
+    expectedUsd += stillToCome;
+    variance += shareOfDay * dayVariance;
+    trendError += shareOfDay * (averageAge + fadedDays) * changeError;
+    daysLeft[kind] += shareOfDay;
+    amountsToCome.push(stillToCome);
+    if (downgradeUsd !== null && !projectedDowngradeDate && expectedUsd >= downgradeUsd) {
+      projectedDowngradeDate = toDateKey(ms);
+    }
+    if (hardStopUsd !== null && !projectedHardStopDate && expectedUsd >= hardStopUsd) {
+      projectedHardStopDate = toDateKey(ms);
     }
   }
-
-  const overallAvg = currentSpendUsd / parsed.length;
-  const weekdayAvgUsd = weekdayCount > 0 ? weekdaySum / weekdayCount : 0;
-  const weekendAvgUsd = weekendCount > 0 ? weekendSum / weekendCount : 0;
-
-  // For projection, fall back to overallAvg only if one day-class has 0 observations so far
-  const projWeekdayRate = weekdayCount > 0 ? weekdayAvgUsd : overallAvg;
-  const projWeekendRate = weekendCount > 0 ? weekendAvgUsd : overallAvg;
-
-  // Count how many of the remaining calendar days are weekdays vs weekends
-  const lastMs = parsed[parsed.length - 1].ms;
-  let remainingWeekdays = 0;
-  let remainingWeekends = 0;
-  for (let d = 1; d <= safeRemainingDays; d += 1) {
-    const dow = new Date(lastMs + d * 86_400_000).getUTCDay();
-    if (dow === 0 || dow === 6) {
-      remainingWeekends += 1;
-    } else {
-      remainingWeekdays += 1;
-    }
+  // The pace itself also moves from day to day, and each move affects all the days after it.
+  const squares = amountsToCome.reduce((s, usd) => s + usd ** 2, 0);
+  const relativeVariance = squares > 0 ? variance / squares : 0;
+  let laterUsd = 0;
+  for (const usd of amountsToCome.reverse()) {
+    laterUsd += usd;
+    variance += (PACE_DRIFT * laterUsd) ** 2 * relativeVariance;
   }
-
-  const expectedRemainingUsd =
-    remainingWeekdays * projWeekdayRate + remainingWeekends * projWeekendRate;
-  const rawP50 = currentSpendUsd + expectedRemainingUsd;
-
-  // EWMA variance of day-type-adjusted residuals so weekday/weekend cadence does not inflate bands
-  let ewmaVar = 0;
-  for (let i = 0; i < parsed.length; i += 1) {
-    const p = parsed[i];
-    const expected = p.isWeekend ? projWeekendRate : projWeekdayRate;
-    const sqErr = (p.spendUsd - expected) ** 2;
-    ewmaVar = i === 0 ? sqErr : EWMA_VARIANCE_ALPHA * sqErr + (1 - EWMA_VARIANCE_ALPHA) * ewmaVar;
-  }
-
-  const dailyStd = Math.sqrt(Math.max(0, ewmaVar));
-  const remainingStd = dailyStd * Math.sqrt(safeRemainingDays);
-
-  const rawP10 = Math.max(currentSpendUsd, rawP50 - Z_SCORE_90 * remainingStd);
-  const rawP90 = Math.max(rawP50, rawP50 + Z_SCORE_90 * remainingStd);
+  // A pace that is a little wrong is wrong on every day that is left, so this part adds up faster.
+  variance +=
+    (daysLeft.weekday ** 2 * pace.weekday.variance) / pace.weekday.effectiveDays +
+    (daysLeft.weekend ** 2 * pace.weekend.variance) / pace.weekend.effectiveDays +
+    trendError ** 2;
+  const spread = Math.sqrt(variance);
 
   let exhaustionProbabilityPct = 0;
-  if (monthlyCapUsd !== null && Number.isFinite(monthlyCapUsd)) {
-    if (monthlyCapUsd <= 0) {
-      exhaustionProbabilityPct = rawP50 > 0 || currentSpendUsd > 0 ? 100 : 0;
-    } else if (currentSpendUsd >= monthlyCapUsd) {
-      exhaustionProbabilityPct = 100;
-    } else if (remainingStd <= 1e-9) {
-      exhaustionProbabilityPct = rawP50 >= monthlyCapUsd ? 100 : 0;
-    } else {
-      const z = (monthlyCapUsd - rawP50) / remainingStd;
-      const prob = 1 - standardNormalCdf(z);
-      exhaustionProbabilityPct = Number((Math.max(0, Math.min(1, prob)) * 100).toFixed(1));
+  if (capUsd !== null) {
+    if (capUsd <= 0) exhaustionProbabilityPct = expectedUsd > 0 ? 100 : 0;
+    else if (monthToDateUsd >= capUsd) exhaustionProbabilityPct = 100;
+    else if (spread <= 1e-9) exhaustionProbabilityPct = expectedUsd >= capUsd ? 100 : 0;
+    else {
+      const chance = 1 - standardNormalCdf((capUsd - expectedUsd) / spread);
+      exhaustionProbabilityPct = Number((Math.max(0, Math.min(1, chance)) * 100).toFixed(1));
     }
   }
 
+  const p50EomUsd = Number(expectedUsd.toFixed(2));
   return {
-    p10EomUsd: Number(rawP10.toFixed(2)),
-    p50EomUsd: Number(rawP50.toFixed(2)),
-    p90EomUsd: Number(rawP90.toFixed(2)),
+    p10EomUsd: Number(
+      Math.min(p50EomUsd, Math.max(monthToDateUsd, expectedUsd - LIKELY_RANGE_Z * spread)).toFixed(2),
+    ),
+    p50EomUsd,
+    p90EomUsd: Number(Math.max(p50EomUsd, expectedUsd + LIKELY_RANGE_Z * spread).toFixed(2)),
     exhaustionProbabilityPct,
-    weekdayAvgUsd: Number(weekdayAvgUsd.toFixed(2)),
-    weekendAvgUsd: Number(weekendAvgUsd.toFixed(2)),
+    weekdayAvgUsd: Number(pace.weekday.usdPerDay.toFixed(2)),
+    weekendAvgUsd: Number(pace.weekend.usdPerDay.toFixed(2)),
+    monthToDateUsd: Number(monthToDateUsd.toFixed(4)),
+    projectedEomUsd: p50EomUsd,
+    projectedEomPct:
+      capUsd !== null && capUsd > 0 ? computeUtilizationPct(p50EomUsd, capUsd, false) : null,
+    projectedDowngradeDate,
+    projectedHardStopDate,
+    avgDailyBurnUsd: Number(
+      ((pace.weekday.usdPerDay * 5 + pace.weekend.usdPerDay * 2) / 7).toFixed(4),
+    ),
   };
 }

@@ -24,18 +24,28 @@ import {
   type User,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
-import type {
-  DailySpendAggregateRow,
-  EfficiencySignalRow,
-  InferenceToolTokenSummary,
-  ModelSpendAggregateRow,
-  RawRunawayBurstRow,
-  RunawayBurstThresholdOptions,
-  ScopeAggregate,
-  ScopeSpendRollup,
-  ToolUsageQueryFilter,
-  UsageAnalyticsBucketRow,
-  UsageAnalyticsFilter,
+import {
+  ATTRIBUTION_KEY_SQL,
+  ATTRIBUTION_PROJECT_LIMIT,
+  ATTRIBUTION_REPO_LIMIT,
+  ATTRIBUTION_WORKFLOW_LIMIT,
+  COMPLETED_REQUEST_SQL,
+  emptyAttribution,
+  summarizeAttribution,
+  type AttributionAndOutcomes,
+  type AttributionFilter,
+  type AttributionGroup,
+  type DailySpendAggregateRow,
+  type EfficiencySignalRow,
+  type InferenceToolTokenSummary,
+  type ModelSpendAggregateRow,
+  type RawRunawayBurstRow,
+  type RunawayBurstThresholdOptions,
+  type ScopeAggregate,
+  type ScopeSpendRollup,
+  type ToolUsageQueryFilter,
+  type UsageAnalyticsBucketRow,
+  type UsageAnalyticsFilter,
 } from '../db/repository.js';
 
 const GCP_METADATA_TOKEN_URL =
@@ -46,6 +56,16 @@ const BQ_QUERY_TIMEOUT_MS = 25_000;
 const BQ_MAX_POLL_ATTEMPTS = 12;
 const BQ_MAX_RESULT_PAGES = 200;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
+
+/**
+ * Leaves out the checks an admin runs when adding a model. They are kept in the request log but
+ * are not anyone's usage.
+ */
+const EXCLUDE_MODEL_CHECKS_CLAUSES = [
+  "NOT STARTS_WITH(LOWER(COALESCE(served_model, '')), '__agy_probe_')",
+  "NOT STARTS_WITH(LOWER(COALESCE(requested_model, '')), '__agy_probe_')",
+  "LOWER(COALESCE(client_surface, '')) != 'ops-model-preflight'",
+] as const;
 
 export type ExtendedGatewaySloSummary = GatewaySloSummary & {
   availabilityPct: number;
@@ -66,31 +86,6 @@ export interface MonthlyUsageRollupRow {
   activeUsersCount: number;
   downgradedCount: number;
   blockedCount: number;
-}
-
-export interface AttributionDimensionRow {
-  key: string;
-  label: string;
-  requestCount: number;
-  totalTokens: number;
-  totalUsd: number;
-  sharePct: number;
-  activeUsersCount: number;
-  conversationCount: number;
-}
-
-export interface UsageAttributionSummary {
-  byRepo: AttributionDimensionRow[];
-  byProject: AttributionDimensionRow[];
-  byWorkflow: AttributionDimensionRow[];
-}
-
-export interface AiCoeOutcomesSummary {
-  completedRequests: number;
-  erroredRequests: number;
-  errorLoopWasteUsd: number;
-  costPerCompletedRequestUsd: number;
-  successRatePct: number;
 }
 
 export interface BigQueryToolAnalyticsRollup {
@@ -399,10 +394,7 @@ export class BigQueryTelemetryService {
   >();
   private readonly attributionOutcomesCache = new Map<
     string,
-    {
-      expiresAtMs: number;
-      value: { attribution: UsageAttributionSummary; aiCoeOutcomes: AiCoeOutcomesSummary };
-    }
+    { expiresAtMs: number; value: AttributionAndOutcomes }
   >();
 
   constructor(
@@ -884,6 +876,7 @@ export class BigQueryTelemetryService {
           COUNTIF(budget_action = 'BLOCK') AS blocked_count
         FROM \`${this.finopsTable}\`
         WHERE event_ts >= @monthStartTs
+          AND ${EXCLUDE_MODEL_CHECKS_CLAUSES.join(' AND ')}
         GROUP BY org_id, bu_id, team_id, user_id
       `;
       const dailySql = `
@@ -892,6 +885,7 @@ export class BigQueryTelemetryService {
           SUM(COALESCE(estimated_usd, 0)) AS spend_usd
         FROM \`${this.finopsTable}\`
         WHERE event_ts >= @dayStartTs
+          AND ${EXCLUDE_MODEL_CHECKS_CLAUSES.join(' AND ')}
         GROUP BY user_id
       `;
 
@@ -972,7 +966,7 @@ export class BigQueryTelemetryService {
     if (!this.finopsTable) return [];
     const projectId = this.finopsTable.split('.')[0];
     const tz = normalizeIanaTimeZone(timeZone);
-    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
@@ -1048,7 +1042,7 @@ export class BigQueryTelemetryService {
     const dateExpr = useMonthlyRollup
       ? `FORMAT_DATE('%Y-%m-01', DATE(event_ts, @tz))`
       : `FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz))`;
-    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
@@ -1142,6 +1136,7 @@ export class BigQueryTelemetryService {
       outputTokens: toNum(r.output_tokens),
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
+      hasSettledCost: true,
       totalLatencyMs: toNum(r.total_latency_ms),
       telemetrySource: 'custom_logs' as const,
       authMethod: 'gateway_key' as const,
@@ -1151,14 +1146,21 @@ export class BigQueryTelemetryService {
   /**
    * Monthly push-down rollup (`GROUP BY YYYY-MM`, <= 12 rows/year) used for multi-month
    * date ranges (`90d`, `qtd`, `ytd`, `12m`, or `custom` windows spanning > 45 days).
+   * Months are billing months, so they start on `billingCycleStartDay`.
    */
   public async getMonthlyUsageRollup(
     filter: UsageAnalyticsFilter & { untilIso?: string },
     timeZone?: string,
+    billingCycleStartDay = 1,
   ): Promise<MonthlyUsageRollupRow[]> {
     if (!this.finopsTable) return [];
     const tz = normalizeIanaTimeZone(timeZone);
-    const cacheKey = JSON.stringify({ filter, tz });
+    // Days before the start day belong to the previous billing month.
+    const daysToShift = Math.min(27, Math.max(0, Math.trunc(billingCycleStartDay) - 1));
+    const localDate = 'DATE(event_ts, @tz)';
+    const billingDate =
+      daysToShift > 0 ? `DATE_SUB(${localDate}, INTERVAL ${daysToShift} DAY)` : localDate;
+    const cacheKey = JSON.stringify({ filter, tz, daysToShift });
     const nowMs = this.now();
     const cached = this.monthlyRollupCache.get(cacheKey);
     if (cached && nowMs < cached.expiresAtMs) {
@@ -1166,12 +1168,7 @@ export class BigQueryTelemetryService {
     }
 
     const projectId = this.finopsTable.split('.')[0];
-    const clauses: string[] = [
-      'event_ts >= @sinceTs',
-      "NOT STARTS_WITH(LOWER(COALESCE(served_model, '')), '__agy_probe_')",
-      "NOT STARTS_WITH(LOWER(COALESCE(requested_model, '')), '__agy_probe_')",
-      "LOWER(COALESCE(client_surface, '')) != 'ops-model-preflight'",
-    ];
+    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
@@ -1223,7 +1220,7 @@ export class BigQueryTelemetryService {
 
     const sql = `
       SELECT
-        FORMAT_DATE('%Y-%m', DATE(event_ts, @tz)) AS usage_month,
+        FORMAT_DATE('%Y-%m', ${billingDate}) AS usage_month,
         SUM(GREATEST(COALESCE(input_tokens, 0) - COALESCE(cached_input_tokens, 0), 0)) AS uncached_input_tokens,
         SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
         SUM(COALESCE(output_tokens, 0)) AS output_tokens,
@@ -1272,31 +1269,15 @@ export class BigQueryTelemetryService {
   }
 
   /**
-   * SQL push-down attribution breakdown (`byRepo`, `byProject`, `byWorkflow`) and
-   * AI CoE outcome metrics (`completedRequests`, `erroredRequests`, `errorLoopWasteUsd`,
-   * `costPerCompletedRequestUsd`, `successRatePct`) from Plane A BigQuery FinOps.
+   * Spend by repository, project and workflow, plus how many calls completed, over every request
+   * in the window. `includeServedModel` narrows the result to some models; `provider` names that
+   * choice so each one is cached on its own.
    */
   public async getAttributionAndOutcomes(
-    filter: UsageAnalyticsFilter & { untilIso?: string; provider?: string },
-  ): Promise<{
-    attribution: UsageAttributionSummary;
-    aiCoeOutcomes: AiCoeOutcomesSummary;
-  }> {
-    const emptyOutcomes: AiCoeOutcomesSummary = {
-      completedRequests: 0,
-      erroredRequests: 0,
-      errorLoopWasteUsd: 0,
-      costPerCompletedRequestUsd: 0,
-      successRatePct: 0,
-    };
-    const emptyAttribution: UsageAttributionSummary = {
-      byRepo: [],
-      byProject: [],
-      byWorkflow: [],
-    };
-    if (!this.finopsTable) {
-      return { attribution: emptyAttribution, aiCoeOutcomes: emptyOutcomes };
-    }
+    filter: AttributionFilter & { provider?: string },
+    includeServedModel?: (servedModel: string) => boolean,
+  ): Promise<AttributionAndOutcomes> {
+    if (!this.finopsTable) return emptyAttribution();
 
     const cacheKey = JSON.stringify(filter);
     const nowMs = this.now();
@@ -1306,12 +1287,7 @@ export class BigQueryTelemetryService {
     }
 
     const projectId = this.finopsTable.split('.')[0];
-    const clauses: string[] = [
-      'event_ts >= @sinceTs',
-      "NOT STARTS_WITH(LOWER(COALESCE(served_model, '')), '__agy_probe_')",
-      "NOT STARTS_WITH(LOWER(COALESCE(requested_model, '')), '__agy_probe_')",
-      "LOWER(COALESCE(client_surface, '')) != 'ops-model-preflight'",
-    ];
+    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
@@ -1319,6 +1295,10 @@ export class BigQueryTelemetryService {
         parameterValue: { value: filter.sinceIso },
       },
     ];
+    const addString = (name: string, value: string): string => {
+      params.push({ name, parameterType: { type: 'STRING' }, parameterValue: { value } });
+      return `@${name}`;
+    };
     if (filter.untilIso) {
       clauses.push('event_ts < @untilTs');
       params.push({
@@ -1327,169 +1307,103 @@ export class BigQueryTelemetryService {
         parameterValue: { value: filter.untilIso },
       });
     }
-    if (filter.orgId) {
-      clauses.push('org_id = @orgId');
-      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
-    }
-    if (filter.buId) {
-      clauses.push('bu_id = @buId');
-      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
-    }
-    if (filter.teamId) {
-      clauses.push('team_id = @teamId');
-      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
-    }
-    if (filter.userId) {
-      clauses.push('user_id = @userId');
-      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
-    }
+    if (filter.orgId) clauses.push(`org_id = ${addString('orgId', filter.orgId)}`);
+    if (filter.buId) clauses.push(`bu_id = ${addString('buId', filter.buId)}`);
+    if (filter.teamId) clauses.push(`team_id = ${addString('teamId', filter.teamId)}`);
+    if (filter.userId) clauses.push(`user_id = ${addString('userId', filter.userId)}`);
     if (filter.modelId) {
-      clauses.push('(served_model = @modelId OR requested_model = @modelId)');
-      params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
+      const p = addString('modelId', filter.modelId);
+      clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = @clientSurface');
-      params.push({
-        name: 'clientSurface',
-        parameterType: { type: 'STRING' },
-        parameterValue: { value: filter.clientSurface },
-      });
+      clauses.push(`client_surface = ${addString('clientSurface', filter.clientSurface)}`);
     }
-    if (filter.provider && filter.provider !== 'all') {
-      const pLower = filter.provider.toLowerCase();
-      if (pLower === 'anthropic') {
-        clauses.push("LOWER(COALESCE(served_model, '')) LIKE '%claude%'");
-      } else if (pLower === 'openai') {
-        clauses.push(
-          "(LOWER(COALESCE(served_model, '')) LIKE '%gpt%' OR LOWER(COALESCE(served_model, '')) LIKE '%o1%' OR LOWER(COALESCE(served_model, '')) LIKE '%o3%') AND LOWER(COALESCE(served_model, '')) NOT LIKE '%azure%'",
-        );
-      } else if (pLower === 'azure_openai') {
-        clauses.push("LOWER(COALESCE(served_model, '')) LIKE '%azure%'");
-      } else if (pLower === 'xai') {
-        clauses.push("LOWER(COALESCE(served_model, '')) LIKE '%grok%'");
-      } else if (pLower === 'google') {
-        clauses.push(
-          "LOWER(COALESCE(served_model, '')) NOT LIKE '%claude%' AND LOWER(COALESCE(served_model, '')) NOT LIKE '%gpt%' AND LOWER(COALESCE(served_model, '')) NOT LIKE '%grok%' AND LOWER(COALESCE(served_model, '')) NOT LIKE '%azure%'",
-        );
-      }
+    if (includeServedModel) {
+      const modelRows = await this.runQuery(
+        projectId,
+        `SELECT DISTINCT served_model FROM \`${this.finopsTable}\` WHERE ${clauses.join(' AND ')}`,
+        params,
+      );
+      const models = modelRows
+        .map((r) => toStr(r.served_model))
+        .filter((model) => includeServedModel(model));
+      if (models.length === 0) return emptyAttribution();
+      clauses.push(
+        `COALESCE(served_model, '') IN (${models.map((model, i) => addString(`servedModel${i}`, model)).join(', ')})`,
+      );
     }
 
     const where = clauses.join(' AND ');
-    const outcomesSql = `
+    const totalsSql = `
       SELECT
-        COUNTIF(COALESCE(http_status, 200) >= 200 AND COALESCE(http_status, 200) < 300 AND COALESCE(budget_action, 'ALLOW') != 'BLOCK') AS completed_requests,
-        COUNTIF(COALESCE(http_status, 200) >= 400 OR COALESCE(budget_action, 'ALLOW') = 'BLOCK') AS errored_requests,
-        SUM(IF(COALESCE(http_status, 200) >= 400 OR COALESCE(budget_action, 'ALLOW') = 'BLOCK', COALESCE(estimated_usd, 0), 0)) AS error_loop_waste_usd,
-        SUM(COALESCE(estimated_usd, 0)) AS total_usd
+        COUNT(*) AS req_count,
+        COUNTIF(${COMPLETED_REQUEST_SQL}) AS completed_requests,
+        SUM(COALESCE(estimated_usd, 0)) AS total_usd,
+        SUM(IF(${COMPLETED_REQUEST_SQL}, 0, COALESCE(estimated_usd, 0))) AS errored_usd
       FROM \`${this.finopsTable}\`
       WHERE ${where}
     `;
-
-    const buildDimSql = (colExpr: string, limitNum: number) => `
+    const groupBy = async (keySql: string, limit: number): Promise<AttributionGroup[]> => {
+      const rows = await this.runQuery(
+        projectId,
+        `
       SELECT
-        ${colExpr} AS dim_key,
+        ${keySql} AS dim_key,
         COUNT(*) AS req_count,
         SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0)) AS total_tokens,
         SUM(COALESCE(estimated_usd, 0)) AS total_usd,
         COUNT(DISTINCT NULLIF(user_id, '')) AS active_users_count,
-        COUNT(DISTINCT NULLIF(conversation_id, '')) AS conversation_count
+        COUNT(DISTINCT NULLIF(TRIM(conversation_id), '')) AS conversation_count
       FROM \`${this.finopsTable}\`
       WHERE ${where}
       GROUP BY 1
-      ORDER BY total_usd DESC, req_count DESC
-      LIMIT ${limitNum}
-    `;
-
-    const WORKFLOW_LABELS: Record<string, string> = {
-      interactive_ide: 'Interactive IDE',
-      ci_agent: 'CI Agent',
-      background_subagent: 'Background Subagent',
-      api: 'API',
-    };
-
-    const mapDimRows = (
-      rows: Array<Record<string, unknown>>,
-      totalUsdDenominator: number,
-      totalReqDenominator: number,
-      labelMap?: Record<string, string>,
-    ): AttributionDimensionRow[] =>
-      rows
+      ORDER BY total_usd DESC, req_count DESC, dim_key ASC
+      LIMIT ${limit}
+    `,
+        params,
+      );
+      return rows
         .filter((r) => Boolean(toStr(r.dim_key)))
-        .map((r) => {
-          const key = toStr(r.dim_key);
-          const usd = toNum(r.total_usd);
-          const reqs = Math.round(toNum(r.req_count));
-          const sharePct =
-            totalUsdDenominator > 0
-              ? Number(((usd / totalUsdDenominator) * 100).toFixed(1))
-              : totalReqDenominator > 0
-                ? Number(((reqs / totalReqDenominator) * 100).toFixed(1))
-                : 0;
-          return {
-            key,
-            label: labelMap?.[key] ?? (key === 'unattributed' ? 'Unattributed' : key),
-            requestCount: reqs,
-            totalTokens: Math.round(toNum(r.total_tokens)),
-            totalUsd: Number(usd.toFixed(6)),
-            sharePct,
-            activeUsersCount: Math.round(toNum(r.active_users_count)),
-            conversationCount: Math.round(toNum(r.conversation_count)),
-          };
-        });
-
-    const outcomeRows = await this.runQuery(projectId, outcomesSql, params);
-    const oc = outcomeRows[0] ?? {};
-    const completedRequests = Math.round(toNum(oc.completed_requests));
-    const erroredRequests = Math.round(toNum(oc.errored_requests));
-    const totalOutcomeReqs = completedRequests + erroredRequests;
-    const totalUsd = toNum(oc.total_usd);
-    const errorLoopWasteUsd = Number(toNum(oc.error_loop_waste_usd).toFixed(4));
-    const aiCoeOutcomes: AiCoeOutcomesSummary = {
-      completedRequests,
-      erroredRequests,
-      errorLoopWasteUsd,
-      costPerCompletedRequestUsd:
-        completedRequests > 0 ? Number((totalUsd / completedRequests).toFixed(6)) : 0,
-      successRatePct:
-        totalOutcomeReqs > 0
-          ? Number(((completedRequests / totalOutcomeReqs) * 100).toFixed(1))
-          : 0,
+        .map((r) => ({
+          key: toStr(r.dim_key),
+          requestCount: Math.round(toNum(r.req_count)),
+          totalTokens: toNum(r.total_tokens),
+          totalUsd: toNum(r.total_usd),
+          peopleCount: Math.round(toNum(r.active_users_count)),
+          conversationCount: Math.round(toNum(r.conversation_count)),
+        }));
     };
 
-    let attribution: UsageAttributionSummary = emptyAttribution;
+    const totalsRow = (await this.runQuery(projectId, totalsSql, params))[0] ?? {};
+    let groups: Parameters<typeof summarizeAttribution>[1] = {
+      byRepo: [],
+      byProject: [],
+      byWorkflow: [],
+    };
     try {
-      const [repoRows, projectRows, workflowRows] = await Promise.all([
-        this.runQuery(
-          projectId,
-          buildDimSql("COALESCE(NULLIF(TRIM(repo_slug), ''), 'unattributed')", 20),
-          params,
-        ),
-        this.runQuery(
-          projectId,
-          buildDimSql("COALESCE(NULLIF(TRIM(project_tag), ''), 'unattributed')", 20),
-          params,
-        ),
-        this.runQuery(
-          projectId,
-          buildDimSql("COALESCE(NULLIF(TRIM(workflow_type), ''), 'interactive_ide')", 10),
-          params,
-        ),
+      const [byRepo, byProject, byWorkflow] = await Promise.all([
+        groupBy(ATTRIBUTION_KEY_SQL.repo, ATTRIBUTION_REPO_LIMIT),
+        groupBy(ATTRIBUTION_KEY_SQL.project, ATTRIBUTION_PROJECT_LIMIT),
+        groupBy(ATTRIBUTION_KEY_SQL.workflow, ATTRIBUTION_WORKFLOW_LIMIT),
       ]);
-      attribution = {
-        byRepo: mapDimRows(repoRows, totalUsd, totalOutcomeReqs),
-        byProject: mapDimRows(projectRows, totalUsd, totalOutcomeReqs),
-        byWorkflow: mapDimRows(workflowRows, totalUsd, totalOutcomeReqs, WORKFLOW_LABELS),
-      };
+      groups = { byRepo, byProject, byWorkflow };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!/unrecognized name|not found/i.test(msg)) {
         throw err;
       }
-      // Graceful fallback when older BigQuery tables have not yet migrated Wave 3 attribution columns
-      attribution = emptyAttribution;
+      // Older tables do not have the repository, project and workflow columns yet.
     }
 
-    const result = { attribution, aiCoeOutcomes };
+    const result = summarizeAttribution(
+      {
+        requestCount: Math.round(toNum(totalsRow.req_count)),
+        completedRequests: Math.round(toNum(totalsRow.completed_requests)),
+        totalUsd: toNum(totalsRow.total_usd),
+        erroredUsd: toNum(totalsRow.errored_usd),
+      },
+      groups,
+    );
     this.attributionOutcomesCache.set(cacheKey, {
       expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
       value: result,
@@ -1785,6 +1699,7 @@ export class BigQueryTelemetryService {
           outputTokens,
           thinkingTokens,
           estimatedUsd: cost.costUsd,
+          hasSettledCost: false, // This log has tokens but no cost.
           totalLatencyMs,
           telemetrySource: 'antigravity_direct',
           authMethod: parsed.authMethod,
@@ -1830,7 +1745,7 @@ export class BigQueryTelemetryService {
     if (!this.finopsTable) return empty();
     const projectId = this.finopsTable.split('.')[0];
     const tz = normalizeIanaTimeZone(timeZone);
-    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
@@ -2528,7 +2443,7 @@ export class BigQueryTelemetryService {
         COUNT(*) AS total_requests,
         COUNTIF(COALESCE(http_status, 200) >= 200 AND COALESCE(http_status, 200) < 300) AS success_count,
         COUNTIF(COALESCE(http_status, 200) >= 500) AS error_5xx_count,
-        COUNTIF(COALESCE(http_status, 200) = 429 OR budget_action = 'BLOCK') AS budget_block_429_count,
+        COUNTIF(COALESCE(http_status, 200) = 429 OR (budget_action = 'BLOCK' AND COALESCE(http_status, 200) < 400)) AS budget_block_429_count,
         COUNTIF(COALESCE(http_status, 200) = 403) AS policy_block_403_count,
         COUNTIF(COALESCE(http_status, 200) = 400) AS model_armor_block_400_count,
         COUNTIF(budget_action = 'DOWNGRADE') AS downgrade_count,
@@ -2667,7 +2582,7 @@ export class BigQueryTelemetryService {
         SUM(IF(COALESCE(input_tokens, 0) > 272000, COALESCE(estimated_usd, 0), 0)) AS over_272k_usd,
         COUNTIF(COALESCE(http_status, 200) = 400) AS s400,
         COUNTIF(COALESCE(http_status, 200) = 403) AS s403,
-        COUNTIF(COALESCE(http_status, 200) = 429 OR budget_action = 'BLOCK') AS s429,
+        COUNTIF(COALESCE(http_status, 200) = 429 OR (budget_action = 'BLOCK' AND COALESCE(http_status, 200) < 400)) AS s429,
         COUNTIF(COALESCE(http_status, 200) = 499) AS s499,
         COUNTIF(COALESCE(http_status, 200) >= 500) AS s5xx,
         SUM(COALESCE(input_tokens, 0)) AS total_input_tokens

@@ -52,6 +52,7 @@ import { AuthGatePage } from './pages/AuthGatePage';
 import { BudgetsWorkspace, type BudgetsTab } from './pages/BudgetsWorkspace';
 import { DashboardPage, type DashboardScopeSelection } from './pages/DashboardPage';
 import { GatewayWorkspace, type GatewayTab } from './pages/GatewayWorkspace';
+import type { SettingsSubTab } from './pages/OpsSettingsPage';
 import { formatIdpProviderLabel, setActiveDisplayCurrency } from './utils/format';
 
 const DeveloperPortalPage = React.lazy(() =>
@@ -124,6 +125,12 @@ type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
 type ModelsSubView = 'catalog' | 'vault';
 type KeysSubView = 'devices' | 'keys';
 
+function readSettingsView(raw: string): SettingsSubTab | null {
+  return raw === 'guardrails' || raw === 'workstation' || raw === 'distribution' || raw === 'telemetry'
+    ? raw
+    : null;
+}
+
 function readInitialRoute(): {
   mode: AppMode;
   section: PrimarySection;
@@ -132,6 +139,7 @@ function readInitialRoute(): {
   accessTab: AccessTab;
   auditPlane: AuditPlane;
   modelsView: ModelsSubView;
+  settingsView: SettingsSubTab;
   keysView: KeysSubView | undefined;
   range: UsageTimeRange;
   month: string | null;
@@ -159,7 +167,8 @@ function readInitialRoute(): {
     (rawViewParam !== 'catalog' &&
     rawViewParam !== 'vault' &&
     rawViewParam !== 'devices' &&
-    rawViewParam !== 'keys'
+    rawViewParam !== 'keys' &&
+    readSettingsView(rawViewParam) === null
       ? rawViewParam
       : '') ||
     window.location.hash.replace(/^#\/?/, '')
@@ -175,6 +184,7 @@ function readInitialRoute(): {
       ? rawPlane
       : 'finops';
   const modelsView: ModelsSubView = rawViewParam === 'vault' ? 'vault' : 'catalog';
+  const settingsView = readSettingsView(rawViewParam) ?? 'guardrails';
   const keysView: KeysSubView | undefined =
     rawViewParam === 'devices' || rawViewParam === 'keys' ? rawViewParam : undefined;
   const rawRange = (params.get('range') || '14d').toLowerCase();
@@ -226,6 +236,7 @@ function readInitialRoute(): {
   const common = {
     auditPlane,
     modelsView,
+    settingsView,
     keysView,
     range,
     month,
@@ -320,6 +331,7 @@ export function App() {
   const [addUserNonce, setAddUserNonce] = useState(0);
   const [gatewayTab, setGatewayTab] = useState<GatewayTab>(initial.gatewayTab);
   const [modelsSubView, setModelsSubView] = useState<ModelsSubView>(initial.modelsView);
+  const [settingsView, setSettingsView] = useState<SettingsSubTab>(initial.settingsView);
   const [accessTab, setAccessTab] = useState<AccessTab>(initial.accessTab);
   const [keysSubView, setKeysSubView] = useState<KeysSubView | undefined>(initial.keysView);
   const [auditInitialPlane, setAuditInitialPlane] = useState<AuditPlane>(initial.auditPlane);
@@ -432,6 +444,7 @@ export function App() {
       setBudgetsStatusFilter(parsed.budgetsStatus);
       setGatewayTab(parsed.gatewayTab);
       setModelsSubView(parsed.modelsView);
+      setSettingsView(parsed.settingsView);
       setAccessTab(parsed.accessTab);
       setKeysSubView(parsed.keysView);
       setAuditInitialPlane(parsed.auditPlane);
@@ -652,6 +665,8 @@ export function App() {
         url.searchParams.delete('status');
         if (gatewayTab === 'models') {
           url.searchParams.set('view', modelsSubView);
+        } else if (gatewayTab === 'ops' && settingsView !== 'guardrails') {
+          url.searchParams.set('view', settingsView);
         }
       } else if (activeSection === 'access') {
         url.searchParams.set('sub', accessTab);
@@ -680,6 +695,7 @@ export function App() {
       activeSection === 'budgets' ? budgetsTab : '',
       activeSection === 'gateway' ? gatewayTab : '',
       activeSection === 'gateway' && gatewayTab === 'models' ? modelsSubView : '',
+      activeSection === 'gateway' && gatewayTab === 'ops' ? settingsView : '',
       activeSection === 'access' ? accessTab : '',
       activeSection === 'access' && accessTab === 'keys' ? (keysSubView ?? '') : '',
       activeSection === 'access' && accessTab === 'audit' ? auditInitialPlane : '',
@@ -722,6 +738,7 @@ export function App() {
     budgetsStatusFilter,
     gatewayTab,
     modelsSubView,
+    settingsView,
     accessTab,
     keysSubView,
     auditInitialPlane,
@@ -888,6 +905,7 @@ export function App() {
       budgetsTab?: BudgetsTab;
       statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: GatewayTab;
+      settingsTab?: SettingsSubTab;
       accessTab?: AccessTab;
       auditPlane?: 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
     },
@@ -895,6 +913,7 @@ export function App() {
     if (opts?.budgetsTab) setBudgetsTab(opts.budgetsTab);
     if (opts?.statusFilter !== undefined) setBudgetsStatusFilter(opts.statusFilter);
     if (opts?.gatewayTab) setGatewayTab(opts.gatewayTab);
+    if (opts?.settingsTab) setSettingsView(opts.settingsTab);
     if (opts?.accessTab) setAccessTab(opts.accessTab);
     if (opts?.auditPlane) setAuditInitialPlane(opts.auditPlane);
     setAuditInitialStatusClass('');
@@ -1189,6 +1208,8 @@ export function App() {
                       onTabChange={setGatewayTab}
                       initialModelsView={modelsSubView}
                       onModelsViewChange={setModelsSubView}
+                      settingsTab={settingsView}
+                      onSettingsTabChange={setSettingsView}
                       capabilities={capabilities}
                       userRole={effectiveRole}
                       isOrgAdmin={isOrgAdmin}

@@ -41,6 +41,7 @@ import {
   wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
+import { resolveScimBaseUrl } from './scim.js';
 
 export function registerIdentityRoutes(app: FastifyInstance, services: AppServices): void {
   // Unified Multi-IdP Health, Status & Governance Summary
@@ -275,9 +276,6 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       });
 
       const opsSettings = await services.repo.getOpsSettings();
-      const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
-        .trim()
-        .replace(/\/+$/, '');
       reply.header('Cache-Control', 'no-store');
       return reply.code(201).send({
         sourceId: source.sourceId,
@@ -285,7 +283,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         token: rawToken,
         tokenPrefix,
         scimEnabled: Boolean(updated.scimEnabled),
-        scimBaseUrl: `${baseHost}/scim/v2`,
+        scimBaseUrl: resolveScimBaseUrl(opsSettings, services.config),
         rotatedAt,
       });
     },

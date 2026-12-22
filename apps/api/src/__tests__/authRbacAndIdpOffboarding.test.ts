@@ -1252,6 +1252,12 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
         const carolRehired = await built.services.repo.getUser(carol1!.userId);
         expect(carolRehired?.status).toBe('active');
         expect(carolRehired?.statusSource).toBe('idp');
+        // The gateway lets Carol in again at once, and still refuses Bob.
+        expect(kv.get(`agy:revoked:user:${carol1!.userId}`)).toBeUndefined();
+        expect(JSON.parse(kv.get(`agy:user_id:${carol1!.userId}`)!)).toMatchObject({
+          status: 'active',
+        });
+        expect(kv.get(`agy:revoked:user:${bob1!.userId}`)).toBe('1');
 
         const reactivatedAuditRes = await built.app.inject({
           method: 'GET',

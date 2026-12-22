@@ -2,10 +2,15 @@ import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   DEFAULT_DOWNGRADE_MAP,
+  FORECAST_HISTORY_DAYS,
   IssueKeyInputSchema,
   SelfEnrollInputSchema,
   TokenExchangeInputSchema,
+  addDaysToDateKey,
   buildDeveloperCoachingSummary,
+  computeBudgetStatus,
+  computeUtilizationPct,
+  getBillingMonthBounds,
   getDefaultModelPricing,
   resolveModelAlias,
   type DeveloperCoachingSummary,
@@ -18,15 +23,16 @@ import {
   type User,
 } from '@agy/shared';
 import {
-  getDateKeyInTz,
-  getMonthStartIsoInTz,
-  getUtcDateKey,
+  getLocalMidnightIsoInTz,
+  getPeriodKeys,
+  normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
 import {
   aggregatePersonalUsageBuckets,
   computePersonalToolStats,
   fetchPersonalRecentRequests,
+  getBurnDayKeys,
   isSyntheticProbeRecord,
 } from '../services/personalUsageService.js';
 import {
@@ -430,32 +436,41 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
 
       const now = new Date();
       const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
-      const todayKey = getDateKeyInTz(now, tz);
-      const [ty, tm, td] = todayKey.split('-').map(Number);
-      const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
-      const monthStartIso = getMonthStartIsoInTz(now, tz);
-      const fourteenDaysAgoDate = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 13)));
-      const fourteenDaysAgoIso = `${fourteenDaysAgoDate}T00:00:00.000Z`;
-      const coachingSinceIso = [monthStartIso, fourteenDaysAgoIso].sort()[0];
+      const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+      const { dayKey: todayKey, monthKey, monthStartIso } = getPeriodKeys(
+        now,
+        tz,
+        billingCycleStartDay,
+      );
+      const { startDate: monthStartDate, days: daysInMonth } = getBillingMonthBounds(
+        monthKey,
+        billingCycleStartDay,
+      );
+      const burnDayKeys = getBurnDayKeys(todayKey);
+      const coachingSinceIso = [monthStartIso, getLocalMidnightIsoInTz(burnDayKeys[0], tz)].sort()[0];
+      const historySinceIso = [
+        monthStartIso,
+        getLocalMidnightIsoInTz(addDaysToDateKey(todayKey, -FORECAST_HISTORY_DAYS), tz),
+      ].sort()[0];
       const useBq = services.bqTelemetry.isFinOpsEnabled;
 
       const [userBuckets, teamBuckets, userSignals, userRawTools, recentRequests] = await Promise.all([
         (useBq
           ? services.bqTelemetry
-              .getUsageAnalyticsBuckets({ userId: targetUser.userId, sinceIso: coachingSinceIso }, tz)
+              .getUsageAnalyticsBuckets({ userId: targetUser.userId, sinceIso: historySinceIso }, tz)
               .catch(() => [])
-          : services.repo.getUsageAnalyticsBuckets({
-              userId: targetUser.userId,
-              sinceIso: coachingSinceIso,
-            })),
+          : services.repo.getUsageAnalyticsBuckets(
+              { userId: targetUser.userId, sinceIso: historySinceIso },
+              tz,
+            )),
         (useBq
           ? services.bqTelemetry
               .getUsageAnalyticsBuckets({ teamId: targetUser.teamId, sinceIso: monthStartIso }, tz)
               .catch(() => [])
-          : services.repo.getUsageAnalyticsBuckets({
-              teamId: targetUser.teamId,
-              sinceIso: monthStartIso,
-            })),
+          : services.repo.getUsageAnalyticsBuckets(
+              { teamId: targetUser.teamId, sinceIso: monthStartIso },
+              tz,
+            )),
         (useBq
           ? services.bqTelemetry
               .getEfficiencyAndFrictionSignals({ userId: targetUser.userId, sinceIso: monthStartIso })
@@ -497,20 +512,11 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         }));
 
       const catalogById = new Map(models.map((m) => [resolveModelAlias(m.modelId), m]));
-      const bucketTz = useBq ? tz : 'UTC';
-      const bucketTodayKey = getDateKeyInTz(now, bucketTz);
-      const [bty, btm, btd] = bucketTodayKey.split('-').map(Number);
-      const bucketMonthStartDate = `${bucketTodayKey.slice(0, 7)}-01`;
-      const burnDayKeys: string[] = [];
-      for (let i = 13; i >= 0; i -= 1) {
-        burnDayKeys.push(getUtcDateKey(new Date(Date.UTC(bty, btm - 1, btd - i))));
-      }
-
       const personalAgg = aggregatePersonalUsageBuckets({
         buckets: userBuckets,
         catalogById,
-        todayKey: bucketTodayKey,
-        monthStartDate: bucketMonthStartDate,
+        todayKey,
+        monthStartDate,
         burnDayKeys,
       });
 
@@ -572,14 +578,37 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         updatedAt: now.toISOString(),
       };
       const effectivePol = userPolicy ?? fallbackPolicy;
-      const monthlySpendUsd = userMonthlySnap?.spendAfterUsd ?? 0;
-      const dailySpendUsd = userDailySnap?.spendAfterUsd ?? 0;
+      // With BigQuery, the gateway writes usage there and not to SQL, so take whichever has more.
+      const monthlySpendUsd = Math.max(
+        userMonthlySnap?.spendAfterUsd ?? 0,
+        useBq ? personalSpendMtd : 0,
+      );
+      const dailySpendUsd = Math.max(
+        userDailySnap?.spendAfterUsd ?? 0,
+        useBq ? personalAgg.windows.today.spendUsd : 0,
+      );
       const effectiveLimitUsd = userMonthlySnap?.effectiveLimitUsd ?? effectivePol.monthlyUsdLimit;
       const activeTopupUsd = Math.max(0, Number((effectiveLimitUsd - effectivePol.monthlyUsdLimit).toFixed(4)));
-      const utilizationPct = userMonthlySnap?.pctAfter ?? 0;
-      const dailyLimitUsd = userDailySnap?.effectiveLimitUsd ?? effectivePol.dailyUsdLimit;
+      const isAheadOfSnapshot = monthlySpendUsd > (userMonthlySnap?.spendAfterUsd ?? 0);
+      const utilizationPct = isAheadOfSnapshot
+        ? computeUtilizationPct(
+            monthlySpendUsd,
+            effectiveLimitUsd,
+            Boolean(effectivePol.monthlyUncapped),
+          )
+        : (userMonthlySnap?.pctAfter ?? 0);
+      const monthlyStatus = isAheadOfSnapshot
+        ? computeBudgetStatus(utilizationPct, effectivePol)
+        : (userMonthlySnap?.status ?? 'healthy');
+      // Without a daily cap the snapshot says 0, which would read as "nothing allowed".
+      const dailyLimitUsd =
+        effectivePol.dailyUsdLimit === null || effectivePol.dailyUsdLimit === undefined
+          ? null
+          : (userDailySnap?.effectiveLimitUsd ?? effectivePol.dailyUsdLimit);
       const dailyUtilizationPct =
-        dailyLimitUsd !== null && dailyLimitUsd > 0 ? (userDailySnap?.pctAfter ?? 0) : null;
+        dailyLimitUsd !== null && dailyLimitUsd > 0
+          ? computeUtilizationPct(dailySpendUsd, dailyLimitUsd)
+          : null;
       const activeKeyCount = keys.filter(
         (k) => !k.revokedAt && Date.parse(k.expiresAt) > now.getTime(),
       ).length;
@@ -600,7 +629,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         dailyLimitUsd,
         utilizationPct,
         dailyUtilizationPct,
-        status: userMonthlySnap?.status ?? 'healthy',
+        status: monthlyStatus,
         requestCount: 0,
         downgradedCount: 0,
         blockedCount: 0,
@@ -617,7 +646,8 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         monthlyUncapped: Boolean(effectivePol.monthlyUncapped),
         downgradePct: effectivePol.downgradePct,
         hardStopPct: effectivePol.hardStopPct,
-        daysElapsed: Math.max(0.5, (now.getTime() - Date.parse(monthStartIso)) / 86_400_000),
+        daysElapsed:
+          Math.round((Date.parse(todayKey) - Date.parse(monthStartDate)) / 86_400_000) + 1,
         daysInMonth,
         todayKey,
         personalCacheHitRatePct,
@@ -625,6 +655,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         thinkingCostSharePct,
         longContextRequests,
         totalRequests: personalReqsMtd,
+        dailyHistory: personalAgg.dailySpend,
         dailyBurn14d: personalAgg.dailyBurn14d.map(({ date, spendUsd, requests }) => ({
           date,
           spendUsd,

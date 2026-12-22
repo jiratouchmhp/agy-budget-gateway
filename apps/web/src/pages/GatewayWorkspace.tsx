@@ -57,6 +57,8 @@ interface GatewayWorkspaceProps {
   onTabChange?: (tab: GatewayTab) => void;
   initialModelsView?: 'catalog' | 'vault';
   onModelsViewChange?: (view: 'catalog' | 'vault') => void;
+  settingsTab: SettingsSubTab;
+  onSettingsTabChange: (tab: SettingsSubTab) => void;
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
   isOrgAdmin?: boolean;
@@ -125,6 +127,8 @@ export function GatewayWorkspace({
   onTabChange,
   initialModelsView,
   onModelsViewChange,
+  settingsTab: settingsSubTab,
+  onSettingsTabChange: setSettingsSubTab,
   capabilities,
   userRole = null,
   isOrgAdmin = false,
@@ -161,7 +165,6 @@ export function GatewayWorkspace({
   };
 
   const [activeTab, setActiveTab] = useState<GatewayTab>(resolveValidTab(initialTab));
-  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('guardrails');
 
   // Single canonical OpsSettings state shared across all settings sub-tabs (GW-01 / FE-02)
   const [opsSettings, setOpsSettings] = useState<OpsSettings | null>(null);

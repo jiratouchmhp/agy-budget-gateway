@@ -213,6 +213,11 @@ export interface UsageAnalyticsBucketRow {
   outputTokens: number;
   thinkingTokens: number;
   estimatedUsd: number;
+  /**
+   * True when the source recorded what these calls cost, including zero for a call that was
+   * blocked or failed. Only rows without a recorded cost are priced from their tokens.
+   */
+  hasSettledCost?: boolean;
   /** Sum of positive request latencies (ms) for exact additive tok/s & TPM calculation */
   totalLatencyMs?: number;
   /** Origin telemetry source when aggregated across 3 PAYG sources */
@@ -257,6 +262,233 @@ export interface RunawayBurstThresholdOptions {
   minHourlyUsd: number;
   minHourlyRequests: number;
   limit?: number;
+}
+
+export interface AttributionDimensionRow {
+  key: string;
+  label: string;
+  requestCount: number;
+  totalTokens: number;
+  totalUsd: number;
+  sharePct: number;
+  activeUsersCount: number;
+  conversationCount: number;
+}
+
+export interface UsageAttributionSummary {
+  byRepo: AttributionDimensionRow[];
+  byProject: AttributionDimensionRow[];
+  byWorkflow: AttributionDimensionRow[];
+}
+
+export interface AiCoeOutcomesSummary {
+  completedRequests: number;
+  erroredRequests: number;
+  errorLoopWasteUsd: number;
+  costPerCompletedRequestUsd: number;
+  successRatePct: number;
+}
+
+export interface AttributionAndOutcomes {
+  attribution: UsageAttributionSummary;
+  aiCoeOutcomes: AiCoeOutcomesSummary;
+}
+
+export type AttributionFilter = UsageAnalyticsFilter & {
+  /** End of the window, not included. */
+  untilIso?: string;
+};
+
+/** One line of a grouped attribution query, before labels and shares are added. */
+export interface AttributionGroup {
+  key: string;
+  requestCount: number;
+  totalTokens: number;
+  totalUsd: number;
+  peopleCount: number;
+  conversationCount: number;
+}
+
+export interface AttributionTotals {
+  requestCount: number;
+  completedRequests: number;
+  totalUsd: number;
+  /** Cost of every call that did not complete. */
+  erroredUsd: number;
+}
+
+/** How many lines of each attribution list are returned, highest spend first. */
+export const ATTRIBUTION_REPO_LIMIT = 20;
+export const ATTRIBUTION_PROJECT_LIMIT = 20;
+export const ATTRIBUTION_WORKFLOW_LIMIT = 10;
+
+const WORKFLOW_TYPE_LABELS: Record<string, string> = {
+  interactive_ide: 'Interactive IDE',
+  ci_agent: 'CI Agent',
+  background_subagent: 'Background Subagent',
+  api: 'API',
+};
+
+/** Turns grouped query results into the attribution and outcomes blocks of the usage response. */
+export function summarizeAttribution(
+  totals: AttributionTotals,
+  groups: {
+    byRepo: readonly AttributionGroup[];
+    byProject: readonly AttributionGroup[];
+    byWorkflow: readonly AttributionGroup[];
+  },
+): AttributionAndOutcomes {
+  const completedRequests = totals.completedRequests;
+  const erroredRequests = Math.max(0, totals.requestCount - completedRequests);
+  const toRows = (
+    rows: readonly AttributionGroup[],
+    labels: Record<string, string> = {},
+  ): AttributionDimensionRow[] =>
+    rows.map((g) => ({
+      key: g.key,
+      label: labels[g.key] ?? (g.key === 'unattributed' ? 'Unattributed' : g.key),
+      requestCount: g.requestCount,
+      totalTokens: Math.round(g.totalTokens),
+      totalUsd: Number(g.totalUsd.toFixed(6)),
+      sharePct:
+        totals.totalUsd > 0
+          ? Number(((g.totalUsd / totals.totalUsd) * 100).toFixed(1))
+          : totals.requestCount > 0
+            ? Number(((g.requestCount / totals.requestCount) * 100).toFixed(1))
+            : 0,
+      activeUsersCount: g.peopleCount,
+      conversationCount: g.conversationCount,
+    }));
+
+  return {
+    attribution: {
+      byRepo: toRows(groups.byRepo),
+      byProject: toRows(groups.byProject),
+      byWorkflow: toRows(groups.byWorkflow, WORKFLOW_TYPE_LABELS),
+    },
+    aiCoeOutcomes: {
+      completedRequests,
+      erroredRequests,
+      errorLoopWasteUsd: Number(totals.erroredUsd.toFixed(4)),
+      costPerCompletedRequestUsd:
+        completedRequests > 0 ? Number((totals.totalUsd / completedRequests).toFixed(6)) : 0,
+      successRatePct:
+        totals.requestCount > 0
+          ? Number(((completedRequests / totals.requestCount) * 100).toFixed(1))
+          : 0,
+    },
+  };
+}
+
+export function emptyAttribution(): AttributionAndOutcomes {
+  return summarizeAttribution(
+    { requestCount: 0, completedRequests: 0, totalUsd: 0, erroredUsd: 0 },
+    { byRepo: [], byProject: [], byWorkflow: [] },
+  );
+}
+
+/**
+ * Leaves out the checks an admin runs when adding a model. They are kept in the request log but
+ * are not anyone's usage. The wording works on SQLite and PostgreSQL.
+ */
+export const EXCLUDE_MODEL_CHECKS_SQL = `substr(lower(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
+           AND substr(lower(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
+           AND lower(COALESCE(client_surface, '')) <> 'ops-model-preflight'`;
+
+/** A call completed when it returned a success status and was not stopped by a budget. */
+export const COMPLETED_REQUEST_SQL = `COALESCE(http_status, 200) BETWEEN 200 AND 299 AND COALESCE(budget_action, 'ALLOW') <> 'BLOCK'`;
+
+export const ATTRIBUTION_KEY_SQL = {
+  repo: "COALESCE(NULLIF(TRIM(repo_slug), ''), 'unattributed')",
+  project: "COALESCE(NULLIF(TRIM(project_tag), ''), 'unattributed')",
+  workflow: "COALESCE(NULLIF(TRIM(workflow_type), ''), 'interactive_ide')",
+} as const;
+
+export interface UtcOffsetStep {
+  fromIso: string;
+  offsetMinutes: number;
+}
+
+/**
+ * Lists how far a time zone is from UTC since a given moment: one entry, plus one for each clock
+ * change. Both databases group requests by local day from this list, so a request made late in the
+ * evening counts on the same day in every report. Empty for UTC.
+ */
+export function listUtcOffsetSteps(
+  timeZone: string | null | undefined,
+  sinceIso: string,
+  now: Date = new Date(),
+): UtcOffsetStep[] {
+  const zone = timeZone?.trim();
+  if (!zone || zone === 'UTC') return [];
+  let format: Intl.DateTimeFormat;
+  try {
+    format = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+    });
+  } catch {
+    return [];
+  }
+  const minuteMs = 60_000;
+  const stepMs = 7 * 86_400_000;
+  const offsetAt = (ms: number): number => {
+    const part: Record<string, number> = {};
+    for (const { type, value } of format.formatToParts(new Date(ms))) part[type] = Number(value);
+    const localMs = Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute);
+    return Math.round((localMs - Math.floor(ms / minuteMs) * minuteMs) / minuteMs);
+  };
+
+  const endMs = now.getTime() + 2 * 86_400_000;
+  const parsedStart = Date.parse(sinceIso);
+  let cursor = Number.isFinite(parsedStart) ? Math.min(parsedStart, endMs) : endMs - 400 * 86_400_000;
+  let offset = offsetAt(cursor);
+  const steps: UtcOffsetStep[] = [
+    { fromIso: new Date(cursor).toISOString(), offsetMinutes: offset },
+  ];
+  while (cursor < endMs) {
+    const next = Math.min(cursor + stepMs, endMs);
+    const nextOffset = offsetAt(next);
+    if (nextOffset !== offset) {
+      let before = cursor;
+      let after = next;
+      while (after - before > minuteMs) {
+        const middle =
+          before + Math.max(1, Math.floor((after - before) / 2 / minuteMs)) * minuteMs;
+        if (offsetAt(middle) === offset) before = middle;
+        else after = middle;
+      }
+      const changeMs = Math.floor(after / minuteMs) * minuteMs;
+      steps.push({ fromIso: new Date(changeMs).toISOString(), offsetMinutes: nextOffset });
+      offset = nextOffset;
+    }
+    cursor = next;
+  }
+  return steps;
+}
+
+/**
+ * SQL for the minutes to add to `event_ts` to get local time. `toLiteral` writes one moment and
+ * `toValue` one offset in the database's own syntax. The values come from `listUtcOffsetSteps`,
+ * never from a request.
+ */
+export function utcOffsetCaseSql(
+  steps: readonly UtcOffsetStep[],
+  toLiteral: (iso: string) => string,
+  toValue: (minutes: number) => string,
+): string {
+  if (steps.length <= 1) return toValue(steps[0]?.offsetMinutes ?? 0);
+  const branches = steps
+    .slice(1)
+    .reverse()
+    .map((s) => `WHEN event_ts >= ${toLiteral(s.fromIso)} THEN ${toValue(s.offsetMinutes)}`)
+    .join(' ');
+  return `CASE ${branches} ELSE ${toValue(steps[0].offsetMinutes)} END`;
 }
 
 export interface ToolUsageQueryFilter {
@@ -679,6 +911,8 @@ export interface ControlPlaneRepository {
     policy: BudgetPolicy | null;
     revokedGrantUsd: number;
   } | null>;
+  /** Marks approved top-ups whose window has ended as expired. Returns how many changed. */
+  expireApprovedTopUps(now: Date): Promise<number>;
 
   // Identity Config & Mappings
   hasIdpConfig(): Promise<boolean>;
@@ -775,8 +1009,23 @@ export interface ControlPlaneRepository {
   ): Promise<number>;
   getDailySpendSeries(sinceIso: string): Promise<DailySpendAggregateRow[]>;
   getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]>;
-  getUsageAnalyticsBuckets(filter: UsageAnalyticsFilter): Promise<UsageAnalyticsBucketRow[]>;
-  getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]>;
+  /** Usage per day and person. Days are UTC days unless a time zone is given. */
+  getUsageAnalyticsBuckets(
+    filter: UsageAnalyticsFilter,
+    timeZone?: string,
+  ): Promise<UsageAnalyticsBucketRow[]>;
+  getHourlyDemandSeries(
+    filter: UsageAnalyticsFilter,
+    timeZone?: string,
+  ): Promise<HourlyDemandPoint[]>;
+  /**
+   * Spend by repository, project and workflow, plus how many calls completed, over every request
+   * in the window. `includeServedModel` narrows the result to some models.
+   */
+  getAttributionAndOutcomes(
+    filter: AttributionFilter,
+    includeServedModel?: (servedModel: string) => boolean,
+  ): Promise<AttributionAndOutcomes>;
   getEfficiencyAndFrictionSignals(filter: UsageAnalyticsFilter): Promise<EfficiencySignalRow[]>;
   getRunawayBurstOutliers(
     filter: UsageAnalyticsFilter,
@@ -1467,6 +1716,20 @@ function toDisplayCurrency(raw: unknown): DisplayCurrency {
   return 'USD';
 }
 
+/** SQLite expression for the local day (`YYYY-MM-DD`) or hour (`HH`) of `event_ts`. */
+function localTimeSql(part: 'day' | 'hour', timeZone: string | undefined, sinceIso: string): string {
+  const utcSql = part === 'day' ? 'substr(event_ts, 1, 10)' : 'substr(event_ts, 12, 2)';
+  const steps = listUtcOffsetSteps(timeZone, sinceIso);
+  if (steps.length === 0) return utcSql;
+  const shiftSql = utcOffsetCaseSql(
+    steps,
+    (iso) => `'${iso}'`,
+    (minutes) => `'${minutes} minutes'`,
+  );
+  const format = part === 'day' ? '%Y-%m-%d' : '%H';
+  return `COALESCE(strftime('${format}', event_ts, ${shiftSql}), ${utcSql})`;
+}
+
 function mapOpsRow(r: SqlRow): OpsSettings {
   return {
     modelArmorMode: toStr(r.model_armor_mode) as OpsSettings['modelArmorMode'],
@@ -1502,6 +1765,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.seat_benchmark_usd_per_user === undefined || r.seat_benchmark_usd_per_user === null
         ? 30
         : toNum(r.seat_benchmark_usd_per_user, 30),
+    seatPriceConfirmed: toBool(r.seat_price_confirmed),
     cacheTargetPct:
       r.cache_target_pct === undefined || r.cache_target_pct === null
         ? 70
@@ -3156,6 +3420,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'seat_benchmark_usd_per_user')) {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN seat_benchmark_usd_per_user REAL NOT NULL DEFAULT 30;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'seat_price_confirmed')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN seat_price_confirmed INTEGER NOT NULL DEFAULT 0;',
       );
     }
     if (!opsCols.some((c) => toStr(c.name) === 'cache_target_pct')) {
@@ -4978,6 +5247,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.seatBenchmarkUsdPerUser !== undefined
           ? input.seatBenchmarkUsdPerUser
           : (current.seatBenchmarkUsdPerUser ?? 30),
+      seatPriceConfirmed: input.seatPriceConfirmed ?? current.seatPriceConfirmed ?? false,
       cacheTargetPct:
         input.cacheTargetPct !== undefined
           ? input.cacheTargetPct
@@ -5083,7 +5353,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
            allow_managed_vault_api_keys,
            default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
-           cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
+           seat_price_confirmed, cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
            deployment_profile, zero_exposure_broker_enabled, broker_access_token_ttl_seconds,
            broker_refresh_token_ttl_days, max_devices_per_user, enforce_antigravity_client_only,
@@ -5093,7 +5363,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
            min_client_version, billing_cycle_start_day, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -5111,6 +5381,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            default_user_monthly_usd_limit = excluded.default_user_monthly_usd_limit,
            default_user_daily_usd_limit = excluded.default_user_daily_usd_limit,
            seat_benchmark_usd_per_user = excluded.seat_benchmark_usd_per_user,
+           seat_price_confirmed = excluded.seat_price_confirmed,
            cache_target_pct = excluded.cache_target_pct,
            runaway_hourly_usd = excluded.runaway_hourly_usd,
            runaway_hourly_req = excluded.runaway_hourly_req,
@@ -5161,6 +5432,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.seatBenchmarkUsdPerUser ?? 30,
+        (next.seatPriceConfirmed ?? false) ? 1 : 0,
         next.cacheTargetPct ?? 70,
         next.runawayHourlyUsdThreshold ?? 15,
         next.runawayHourlyReqThreshold ?? 30,
@@ -5581,6 +5853,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         revokedGrantUsd: Number(revokedGrantUsd.toFixed(4)),
       };
     });
+  }
+
+  public async expireApprovedTopUps(now: Date): Promise<number> {
+    const result = this.conn()
+      .prepare(
+        `UPDATE topup_requests
+         SET status = 'expired'
+         WHERE status = 'approved' AND expires_at IS NOT NULL AND expires_at <= ?`,
+      )
+      .run(now.toISOString());
+    return Number(result.changes);
   }
 
   // -------------------------------------------------------------------------
@@ -6945,9 +7228,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                 SUM(CASE WHEN budget_action = 'BLOCK' THEN 1 ELSE 0 END) AS blocked_count
          FROM finops_events
          WHERE event_ts >= ?
-           AND substr(lower(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
-           AND substr(lower(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
-           AND lower(COALESCE(client_surface, '')) <> 'ops-model-preflight'
+           AND ${EXCLUDE_MODEL_CHECKS_SQL}
          GROUP BY org_id, bu_id, team_id, user_id`,
       )
       .all(params.monthStartIso) as SqlRow[];
@@ -6964,9 +7245,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         `SELECT user_id, SUM(cost_micro_usd) AS spend_micro
          FROM finops_events
          WHERE event_ts >= ?
-           AND substr(lower(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
-           AND substr(lower(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
-           AND lower(COALESCE(client_surface, '')) <> 'ops-model-preflight'
+           AND ${EXCLUDE_MODEL_CHECKS_SQL}
          GROUP BY user_id`,
       )
       .all(params.dayStartIso) as SqlRow[];
@@ -7001,7 +7280,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(
         `SELECT COALESCE(SUM(cost_micro_usd), 0) AS spend_micro
          FROM finops_events
-         WHERE ${col} = ? AND event_ts >= ?`,
+         WHERE ${col} = ? AND event_ts >= ?
+           AND ${EXCLUDE_MODEL_CHECKS_SQL}`,
       )
       .get(scopeId, sinceIso) as SqlRow;
     return toNum(row?.spend_micro, 0);
@@ -7061,8 +7341,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async getUsageAnalyticsBuckets(
     filter: UsageAnalyticsFilter,
+    timeZone?: string,
   ): Promise<UsageAnalyticsBucketRow[]> {
-    const clauses: string[] = ['event_ts >= ?'];
+    const clauses: string[] = ['event_ts >= ?', EXCLUDE_MODEL_CHECKS_SQL];
     const args: Array<string | number> = [filter.sinceIso];
     if (filter.orgId) {
       clauses.push('org_id = ?');
@@ -7091,7 +7372,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
     const rows = this.conn()
       .prepare(
-        `SELECT substr(event_ts, 1, 10) AS usage_date,
+        `SELECT ${localTimeSql('day', timeZone, filter.sinceIso)} AS usage_date,
                 org_id, bu_id, team_id, user_id, user_email,
                 COALESCE(client_surface, 'antigravity') AS client_surface,
                 requested_model, served_model, budget_action,
@@ -7126,6 +7407,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       outputTokens: toNum(r.output_tokens),
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
+      hasSettledCost: true,
       totalLatencyMs: toNum(r.total_latency_ms),
       telemetrySource: 'custom_logs' as const,
       authMethod: 'gateway_key' as const,
@@ -7174,7 +7456,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                 SUM(CASE WHEN COALESCE(input_tokens, 0) > 272000 THEN COALESCE(estimated_usd, 0) ELSE 0 END) AS over_272k_usd,
                 SUM(CASE WHEN COALESCE(http_status, 200) = 400 THEN 1 ELSE 0 END) AS s400,
                 SUM(CASE WHEN COALESCE(http_status, 200) = 403 THEN 1 ELSE 0 END) AS s403,
-                SUM(CASE WHEN COALESCE(http_status, 200) = 429 OR budget_action = 'BLOCK' THEN 1 ELSE 0 END) AS s429,
+                SUM(CASE WHEN COALESCE(http_status, 200) = 429 OR (budget_action = 'BLOCK' AND COALESCE(http_status, 200) < 400) THEN 1 ELSE 0 END) AS s429,
                 SUM(CASE WHEN COALESCE(http_status, 200) = 499 THEN 1 ELSE 0 END) AS s499,
                 SUM(CASE WHEN COALESCE(http_status, 200) >= 500 THEN 1 ELSE 0 END) AS s5xx,
                 COALESCE(SUM(input_tokens), 0) AS total_input_tokens
@@ -7274,8 +7556,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }));
   }
 
-  public async getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]> {
-    const clauses: string[] = ['event_ts >= ?'];
+  public async getHourlyDemandSeries(
+    filter: UsageAnalyticsFilter,
+    timeZone?: string,
+  ): Promise<HourlyDemandPoint[]> {
+    const clauses: string[] = ['event_ts >= ?', EXCLUDE_MODEL_CHECKS_SQL];
     const args: Array<string | number> = [filter.sinceIso];
     if (filter.orgId) {
       clauses.push('org_id = ?');
@@ -7304,7 +7589,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
     const rows = this.conn()
       .prepare(
-        `SELECT CAST(substr(event_ts, 12, 2) AS INTEGER) AS hr,
+        `SELECT CAST(${localTimeSql('hour', timeZone, filter.sinceIso)} AS INTEGER) AS hr,
                 COUNT(*) AS req_count,
                 COALESCE(SUM(estimated_usd), 0) AS total_usd,
                 COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0) AS total_tokens
@@ -7334,6 +7619,106 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         isOfficeHour: hour >= 9 && hour < 17,
       };
     });
+  }
+
+  public async getAttributionAndOutcomes(
+    filter: AttributionFilter,
+    includeServedModel?: (servedModel: string) => boolean,
+  ): Promise<AttributionAndOutcomes> {
+    const clauses: string[] = ['event_ts >= ?', EXCLUDE_MODEL_CHECKS_SQL];
+    const args: Array<string | number> = [filter.sinceIso];
+    if (filter.untilIso) {
+      clauses.push('event_ts < ?');
+      args.push(filter.untilIso);
+    }
+    if (filter.orgId) {
+      clauses.push('org_id = ?');
+      args.push(filter.orgId);
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = ?');
+      args.push(filter.buId);
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = ?');
+      args.push(filter.teamId);
+    }
+    if (filter.userId) {
+      clauses.push('user_id = ?');
+      args.push(filter.userId);
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = ? OR requested_model = ?)');
+      args.push(filter.modelId, filter.modelId);
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = ?');
+      args.push(filter.clientSurface);
+    }
+    if (includeServedModel) {
+      const models = (
+        this.conn()
+          .prepare(`SELECT DISTINCT served_model FROM finops_events WHERE ${clauses.join(' AND ')}`)
+          .all(...args) as SqlRow[]
+      )
+        .map((r) => toStr(r.served_model))
+        .filter((model) => includeServedModel(model));
+      if (models.length === 0) return emptyAttribution();
+      clauses.push(`served_model IN (${models.map(() => '?').join(', ')})`);
+      args.push(...models);
+    }
+    const where = clauses.join(' AND ');
+
+    const totals = this.conn()
+      .prepare(
+        `SELECT COUNT(*) AS req_count,
+                COALESCE(SUM(CASE WHEN ${COMPLETED_REQUEST_SQL} THEN 1 ELSE 0 END), 0) AS completed_count,
+                COALESCE(SUM(estimated_usd), 0) AS total_usd,
+                COALESCE(SUM(CASE WHEN ${COMPLETED_REQUEST_SQL} THEN 0 ELSE estimated_usd END), 0) AS errored_usd
+         FROM finops_events
+         WHERE ${where}`,
+      )
+      .get(...args) as SqlRow;
+
+    const groupBy = (keySql: string, limit: number): AttributionGroup[] =>
+      (
+        this.conn()
+          .prepare(
+            `SELECT ${keySql} AS group_key,
+                    COUNT(*) AS req_count,
+                    COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(estimated_usd), 0) AS total_usd,
+                    COUNT(DISTINCT NULLIF(user_id, '')) AS people_count,
+                    COUNT(DISTINCT NULLIF(TRIM(conversation_id), '')) AS conversation_count
+             FROM finops_events
+             WHERE ${where}
+             GROUP BY 1
+             ORDER BY total_usd DESC, req_count DESC, group_key ASC
+             LIMIT ?`,
+          )
+          .all(...args, limit) as SqlRow[]
+      ).map((r) => ({
+        key: toStr(r.group_key),
+        requestCount: toNum(r.req_count),
+        totalTokens: toNum(r.total_tokens),
+        totalUsd: toNum(r.total_usd),
+        peopleCount: toNum(r.people_count),
+        conversationCount: toNum(r.conversation_count),
+      }));
+
+    return summarizeAttribution(
+      {
+        requestCount: toNum(totals?.req_count),
+        completedRequests: toNum(totals?.completed_count),
+        totalUsd: toNum(totals?.total_usd),
+        erroredUsd: toNum(totals?.errored_usd),
+      },
+      {
+        byRepo: groupBy(ATTRIBUTION_KEY_SQL.repo, ATTRIBUTION_REPO_LIMIT),
+        byProject: groupBy(ATTRIBUTION_KEY_SQL.project, ATTRIBUTION_PROJECT_LIMIT),
+        byWorkflow: groupBy(ATTRIBUTION_KEY_SQL.workflow, ATTRIBUTION_WORKFLOW_LIMIT),
+      },
+    );
   }
 
   // -------------------------------------------------------------------------

@@ -41,11 +41,21 @@ import {
   type WorkstationOs,
 } from '@agy/shared';
 import { isStandaloneIdpProvider } from '../config.js';
+import {
+  describeAlertDelivery,
+  getEmailTransport,
+  sendTestEmail,
+} from '../services/alertDispatcher.js';
 import type { ExtendedGatewaySloSummary } from '../services/bigqueryTelemetry.js';
 import type {
   LiteLlmDetailedModelInfo,
   LiteLlmRegisterModelPayload,
 } from '../services/litellmClient.js';
+import {
+  describeScheduledChecks,
+  getLastMaintenanceRun,
+  type MaintenanceRun,
+} from '../services/maintenance.js';
 import {
   assertSafeModelApiBase,
   buildLiteLlmModelPayload,
@@ -70,6 +80,7 @@ import {
   type AppServices,
 } from './context.js';
 import { resolveOidcClientConfig, resolveOidcClientConfigForSource } from './oidcSso.js';
+import { resolveScimBaseUrl } from './scim.js';
 
 function getOidcProviderLabel(provider: IdpProvider): string {
   switch (provider) {
@@ -301,8 +312,12 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
     displayCurrency: opsSettings.displayCurrency ?? 'USD',
     exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+    billingCycleStartDay: opsSettings.billingCycleStartDay ?? 1,
     deployedPromptAuditRetentionDays: services.config.deployedPromptAuditRetentionDays,
     enabledOidcSources,
+    emailTransport: getEmailTransport(),
+    iapProtected: services.config.trustIapHeaders,
+    scimBaseUrl: resolveScimBaseUrl(opsSettings, services.config),
   };
 }
 
@@ -2248,7 +2263,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   const MODEL_ARMOR_PROBE_TIMEOUT_MS = 3_000;
 
   type ExtendedComponentHealthCheck = Omit<ComponentHealthCheck, 'id'> & {
-    id: ComponentHealthCheck['id'] | 'model_armor';
+    id: ComponentHealthCheck['id'] | 'model_armor' | 'scheduled_checks' | 'alert_delivery';
   };
 
   interface ModelArmorProbeResult {
@@ -2272,6 +2287,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     bqSocProbe: { value: { ok: boolean; message: string }; latencyMs: number } | null;
     cloudTraceProbe: { ok: boolean; latencyMs: number; detail: string } | null;
     modelArmorProbe: ModelArmorProbeResult;
+    lastMaintenanceRun: MaintenanceRun | null;
     bqSlo24h: ExtendedGatewaySloSummary | null;
   }
 
@@ -2436,8 +2452,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
     const successCount = recent.filter((e) => e.httpStatus >= 200 && e.httpStatus < 300).length;
     const error5xxCount = recent.filter((e) => e.httpStatus >= 500).length;
+    // The gateway marks every refusal as BLOCK, also those with status 403, 400 and 503.
     const budgetBlock429Count = recent.filter(
-      (e) => e.httpStatus === 429 || e.budgetAction === 'BLOCK',
+      (e) => e.httpStatus === 429 || (e.budgetAction === 'BLOCK' && e.httpStatus < 400),
     ).length;
     const policyBlock403Count = recent.filter((e) => e.httpStatus === 403).length;
     const modelArmorBlock400Count = recent.filter((e) => e.httpStatus === 400).length;
@@ -2519,6 +2536,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           bqSocProbe,
           cloudTraceProbe,
           modelArmorProbe,
+          lastMaintenanceRun,
           bqSlo24h,
         ] = await Promise.all([
           timed(() => services.repo.ping(2_500).catch(() => false)),
@@ -2556,6 +2574,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             envModelArmorLocation,
             envModelArmorEnabled,
           ),
+          getLastMaintenanceRun(services),
           services.bqTelemetry.isFinOpsEnabled
             ? services.bqTelemetry.getGatewaySloSummary(since24hIso, 24).catch(() => ({
                 windowHours: 24,
@@ -2593,6 +2612,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           bqSocProbe,
           cloudTraceProbe,
           modelArmorProbe,
+          lastMaintenanceRun,
           bqSlo24h,
         };
       };
@@ -2836,6 +2856,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         });
       }
 
+      components.push({
+        id: 'scheduled_checks',
+        label: 'Scheduled checks',
+        latencyMs: null,
+        ...describeScheduledChecks(probes.lastMaintenanceRun),
+      });
+
+      components.push({
+        id: 'alert_delivery',
+        label: 'Alert delivery',
+        latencyMs: null,
+        ...(await describeAlertDelivery(services, opsSettings)),
+      });
+
       const nowMs = Date.now();
       const activeKeys = allKeys.filter((k) => !k.revokedAt && Date.parse(k.expiresAt) > nowMs);
       const activePhase1Keys = activeKeys.filter((k) => k.authPhase === 'phase1_portal').length;
@@ -2921,6 +2955,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         defaultResetTimezone: before.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: before.defaultUserMonthlyUsdLimit,
         seatBenchmarkUsdPerUser: before.seatBenchmarkUsdPerUser,
+        seatPriceConfirmed: before.seatPriceConfirmed ?? false,
+        billingCycleStartDay: before.billingCycleStartDay ?? 1,
         cacheTargetPct: before.cacheTargetPct,
         runawayHourlyUsdThreshold: before.runawayHourlyUsdThreshold,
         runawayHourlyReqThreshold: before.runawayHourlyReqThreshold,
@@ -2956,6 +2992,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         defaultResetTimezone: updated.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: updated.defaultUserMonthlyUsdLimit,
         seatBenchmarkUsdPerUser: updated.seatBenchmarkUsdPerUser,
+        seatPriceConfirmed: updated.seatPriceConfirmed ?? false,
+        billingCycleStartDay: updated.billingCycleStartDay ?? 1,
         cacheTargetPct: updated.cacheTargetPct,
         runawayHourlyUsdThreshold: updated.runawayHourlyUsdThreshold,
         runawayHourlyReqThreshold: updated.runawayHourlyReqThreshold,
@@ -3052,6 +3090,19 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       };
       return response;
     }
+  });
+
+  // Sends a real email to the saved alert recipients and reports what the mail server answered
+  app.post('/api/v1/ops/test-email', async (req) => {
+    const result = await sendTestEmail(services, { log: req.log });
+    await recordAdminAudit(services, req, {
+      action: 'ops.test_email',
+      targetType: 'ops_settings',
+      targetId: 'alert_email',
+      summary: `Test email: ${result.message}`,
+      after: { ok: result.ok, transport: result.transport, recipients: result.recipients },
+    });
+    return result;
   });
 
   // Bulk-revoke all active Phase 1 static virtual keys (Testing / POC Only -> Production mTLS cutover)

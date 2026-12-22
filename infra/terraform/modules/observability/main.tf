@@ -97,6 +97,10 @@ resource "google_bigquery_table" "inference_usage_events" {
     { name = "tool_names_json", type = "STRING", mode = "NULLABLE", description = "JSON array of tool names proposed on this turn (metadata only)" },
     { name = "declared_tool_count", type = "INTEGER", mode = "NULLABLE", description = "Total tool declarations advertised on the request" },
     { name = "tool_schema_est_tokens", type = "INTEGER", mode = "NULLABLE", description = "Estimated input tokens consumed by tool and MCP schema definitions" },
+    { name = "repo_slug", type = "STRING", mode = "NULLABLE", description = "Git repository the call was made for, such as org/repo" },
+    { name = "project_tag", type = "STRING", mode = "NULLABLE", description = "Project or cost tag sent by the client" },
+    { name = "workflow_type", type = "STRING", mode = "NULLABLE", description = "interactive_ide, ci_agent, background_subagent or api" },
+    { name = "conversation_id", type = "STRING", mode = "NULLABLE", description = "Agent conversation the call belongs to" },
   ])
 }
 
@@ -150,6 +154,9 @@ resource "google_bigquery_table" "tool_usage_events" {
     { name = "generator_invocations", type = "INTEGER", mode = "NULLABLE" },
     { name = "programming_language", type = "STRING", mode = "NULLABLE" },
     { name = "termination_reason", type = "STRING", mode = "NULLABLE" },
+    { name = "repo_slug", type = "STRING", mode = "NULLABLE", description = "Git repository the call was made for, such as org/repo" },
+    { name = "project_tag", type = "STRING", mode = "NULLABLE", description = "Project or cost tag sent by the client" },
+    { name = "workflow_type", type = "STRING", mode = "NULLABLE", description = "interactive_ide, ci_agent, background_subagent or api" },
   ])
 }
 
@@ -268,6 +275,15 @@ resource "google_pubsub_topic" "budget_alerts_dlq" {
   name    = "agy-budget-alerts-dlq-${var.environment}"
 }
 
+# Pub/Sub attaches an identity token for this account to every delivery.
+resource "google_service_account_iam_member" "alert_push_token_creator" {
+  service_account_id = "projects/${var.project_id}/serviceAccounts/${var.alert_push_sa_email}"
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${google_project_service_identity.pubsub_sa.email}"
+}
+
+# Delivers every budget alert to the Gateway, which passes it on to the Control Plane. Pub/Sub cannot
+# call the Control Plane itself, because it cannot sign in to Google IAP.
 resource "google_pubsub_subscription" "budget_alerts_sub" {
   project                    = var.project_id
   name                       = "agy-budget-alerts-sub-${var.environment}"
@@ -275,9 +291,44 @@ resource "google_pubsub_subscription" "budget_alerts_sub" {
   ack_deadline_seconds       = 30
   message_retention_duration = "604800s" # 7 days
 
+  push_config {
+    push_endpoint = "${var.alert_push_base_url}/agy-broker/internal/alerts${nonsensitive(var.alert_push_token != "") ? "?token=${var.alert_push_token}" : ""}"
+
+    oidc_token {
+      service_account_email = var.alert_push_sa_email
+      audience              = var.alert_push_base_url
+    }
+  }
+
+  # Without this, Google deletes the subscription after 31 days without an alert.
+  expiration_policy {
+    ttl = ""
+  }
+
+  # Five attempts spread over about 15 minutes, so a restart of the Control Plane loses nothing.
+  retry_policy {
+    minimum_backoff = "60s"
+    maximum_backoff = "600s"
+  }
+
   dead_letter_policy {
     dead_letter_topic     = google_pubsub_topic.budget_alerts_dlq.id
     max_delivery_attempts = 5
+  }
+
+  depends_on = [google_service_account_iam_member.alert_push_token_creator]
+}
+
+# Keeps alerts that could not be delivered, so an operator can read them and publish them again.
+resource "google_pubsub_subscription" "budget_alerts_dlq_sub" {
+  project                    = var.project_id
+  name                       = "agy-budget-alerts-dlq-sub-${var.environment}"
+  topic                      = google_pubsub_topic.budget_alerts_dlq.id
+  ack_deadline_seconds       = 60
+  message_retention_duration = "604800s" # 7 days
+
+  expiration_policy {
+    ttl = ""
   }
 }
 
@@ -296,7 +347,7 @@ resource "google_pubsub_subscription_iam_member" "dlq_subscriber" {
 }
 
 # ------------------------------------------------------------------------------
-# Cloud Monitoring SRE Alert Policies (Gateway 5xx/p99, Control Plane 5xx, Redis, Cloud SQL, DLQ, IdP Sync)
+# Cloud Monitoring SRE Alert Policies (Gateway 5xx/p99, Control Plane 5xx, Redis, Cloud SQL, DLQ, IdP Sync, Scheduled Checks)
 # ------------------------------------------------------------------------------
 locals {
   effective_alert_email    = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
@@ -427,7 +478,7 @@ resource "google_monitoring_alert_policy" "budget_alerts_dlq" {
 
   documentation {
     mime_type = "text/markdown"
-    content   = "One or more budget threshold notifications failed 5 delivery attempts and routed to `${google_pubsub_topic.budget_alerts_dlq.name}`. Inspect downstream Pub/Sub alert subscribers."
+    content   = "A budget alert could not be delivered after 5 attempts, so nobody was emailed about it. Read it with `gcloud pubsub subscriptions pull ${google_pubsub_subscription.budget_alerts_dlq_sub.name} --limit=10`, then look for `Alert delivery rejected` in the logs of `${local.effective_cp_svc}` and for errors on `/agy-broker/internal/alerts` in the logs of `${local.effective_gateway_svc}`."
   }
 }
 
@@ -461,6 +512,39 @@ resource "google_monitoring_alert_policy" "idp_sync_job_failure" {
   documentation {
     mime_type = "text/markdown"
     content   = "Scheduled IdP directory sync job (`${local.effective_idp_sync_job}`) failed. Offboarded users may not be automatically revoked until resolved. Check Cloud Run Job execution logs and Cloud Identity / Entra credentials."
+  }
+}
+
+resource "google_monitoring_alert_policy" "maintenance_job_failure" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Scheduled Checks Job Failure (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Scheduled checks job failed executions > 0 in 15m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"${var.maintenance_job_name}\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"failed\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "The hourly checks (`${var.maintenance_job_name}`) did not finish. Unusual spend may go unnoticed, or old prompt records may stay longer than allowed. Search the job's logs for `maintenance_task_failed` to see which check failed and why."
   }
 }
 

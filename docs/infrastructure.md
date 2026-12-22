@@ -10,8 +10,8 @@ Every deployment separates administration, inference proxying, private state, an
 | :--- | :--- | :--- |
 | **Control Plane** (`agy-control-plane-<env>`) | Cloud Run (`2 vCPU`, `2 GiB`, min `1`/max `5`, `300s` timeout, VPC egress `ALL_TRAFFIC`, `/healthz` startup, `/livez` liveness) | Serves Fastify `/api/*`, React Admin UI & **My Workspace** (`/` and `/?mode=portal`, `en`/`th-TH`), OIDC PKCE SSO, Partner handoff (`/api/v1/auth/partner/*`), ES256 Device Broker (`/api/v1/broker/*`), Tenant Config Export/Import (`/api/v1/ops/{export,import}-config`), `/api/v1/setup/*`, live IdP sync (`?dryRun=true`), and BigQuery REST queries (`apps/api/src/services/bigqueryTelemetry.ts`). |
 | **Control Plane Security & Build** | Multi-stage `apps/api/Dockerfile` (nonroot runtime) | Enforces strict browser headers (`CSP`, `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store` on `/api/*`). Stage 1 cross-compiles 6 Go 1.24 `agy-connect` binaries; Stage 2 packages `agy-connect.vsix`, Linux `.deb`/`.rpm` (`amd64`/`arm64`), and `SHA256SUMS` into `/app/client-downloads`. Passes `PROMPT_AUDIT_RETENTION_DAYS` and optional `OIDC_SERVICE_ACCOUNT_ROLES`. |
-| **Control Plane Jobs** | Cloud Run Jobs | `agy-idp-directory-sync-job-<env>` runs the 15-minute IdP sync in `multi_device` / IAP mode. `agy-bootstrap-reset-job-<env>` is off by default (`enable_bootstrap_reset_job = false`) for production safety. |
-| **LiteLLM Data Plane** (`agy-litellm-gateway-<env>`) | Cloud Run (`4 vCPU`, `8 GiB`, min `1`/max `20`, `cpu_idle = false`, nonroot UID `65532`, `3600s` timeout, VPC egress `PRIVATE_RANGES_ONLY`) | Proxies long agentic SSE turns up to 60 minutes. Sets `DISABLE_ADMIN_UI=true` and `NO_DOCS=True` (`/ui` returns `404`), mounts `CLIENT_IP_HASH_SALT`, `gateway/custom_auth.py`, `gateway/otel_ingest.py` (`/agy-otel/v1/{logs,traces}` + `/agy-broker/*` relay), and an `otelcol-google:0.166.0` sidecar (`1 vCPU`, `512 MiB`, `127.0.0.1:4318`) for trace-only export. |
+| **Control Plane Jobs** | Cloud Run Jobs | `agy-maintenance-job-<env>` runs every hour in every mode. It checks for unusual spend, removes old prompt records, and closes finished top-ups. `agy-idp-directory-sync-job-<env>` runs the 15-minute IdP sync in `multi_device` / IAP mode. `agy-bootstrap-reset-job-<env>` is off by default (`enable_bootstrap_reset_job = false`) for production safety. |
+| **LiteLLM Data Plane** (`agy-litellm-gateway-<env>`) | Cloud Run (`4 vCPU`, `8 GiB`, min `1`/max `20`, `cpu_idle = false`, nonroot UID `65532`, `3600s` timeout, VPC egress `PRIVATE_RANGES_ONLY`) | Proxies long agentic SSE turns up to 60 minutes. Sets `DISABLE_ADMIN_UI=true` and `NO_DOCS=True` (`/ui` returns `404`), mounts `CLIENT_IP_HASH_SALT`, `gateway/custom_auth.py`, `gateway/otel_ingest.py` (`/agy-otel/v1/{logs,traces}` + `/agy-broker/*` and optional `/scim/v2/*` relay), and an `otelcol-google:0.166.0` sidecar (`1 vCPU`, `512 MiB`, `127.0.0.1:4318`) for trace-only export. |
 | **Private VPC State** | Cloud SQL PostgreSQL 16 (`agy-budget-pg-<env>`) & Memorystore Redis 7.2 (`agy-budget-redis-<env>`) | Private Service Access `/16` range with zero public IPs. PostgreSQL hosts `litellm` and `agy_control_plane` with `ENCRYPTED_ONLY` SSL and PITR. Redis requires AUTH and `SERVER_AUTHENTICATION` CA-verified TLS. |
 
 ### Split-Plane BigQuery isolation
@@ -71,12 +71,13 @@ No client-side check on an unmanaged personal laptop stops a local admin with a 
 
 ### IAP `/agy-broker/*` Relay Architecture
 
-When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), unauthenticated downloads and headless `agy-connect` refreshes cannot attach Google browser IAP cookies. The Gateway exposes a strict 17-route relay (`BrokerRelayProxy` in `gateway/otel_ingest.py`) to bridge them safely:
+When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), unauthenticated downloads and headless `agy-connect` refreshes cannot attach Google browser IAP cookies. The same is true for Pub/Sub and for an outside identity provider. The Gateway passes a short, fixed list of routes on to the Control Plane (`BrokerRelayProxy` in `gateway/otel_ingest.py`):
 
 - **Automatic endpoint discovery:** When `trustIapHeaders` is true or `authMode == "gcp_identity"`, `resolvePublicEndpoints()` emits `brokerPublicUrl = <GATEWAY_URL>/agy-broker` and `setupBaseUrl = <GATEWAY_URL>/agy-broker/setup`. Without IAP (`oidc_sso` or `internal_vpc`), clients can call `<CONTROL_PLANE_URL>/api/v1/{broker,setup}` directly or use `/agy-broker/*`.
 - **IAM forwarding:** `BrokerRelayProxy` caches (45m TTL) a GCE Metadata IAM ID token for `CONTROL_PLANE_IAM_AUDIENCE` as `agy-gateway-sa-<env>` and forwards to `CONTROL_PLANE_INTERNAL_URL`. It strips inbound `Authorization`/`Cookie` (passing `agy_bt_` as `X-AGY-Broker-Access-Token` only on `/agy-broker/me/usage`), keeps `DPoP`/`Content-Type`/`Accept`/`User-Agent`, and caps bodies at 2 MiB (JSON) or 100 MiB (downloads). Terraform grants `agy-gateway-sa-<env>` `roles/run.invoker` and `roles/iap.httpsResourceAccessor` on the Control Plane.
+- **The caller's own token:** The Gateway needs `Authorization` for itself, so the token of Pub/Sub or of the identity provider travels in `X-AGY-Relayed-Bearer`. The Control Plane checks that token like any other. Sending the header without a valid token gains nothing.
 
-| Gateway Relay Route (`/agy-broker/*`) | Upstream Control Plane Route | Purpose |
+| Gateway Relay Route | Upstream Control Plane Route | Purpose |
 | :--- | :--- | :--- |
 | `GET /agy-broker/setup/manifest` | `/api/v1/setup/manifest` | Public distribution flags, endpoints, and SHA-256 metadata |
 | `GET /agy-broker/setup/extension.vsix` | `/api/v1/setup/extension.vsix` | Streaming Antigravity IDE extension download (`.vsix`) |
@@ -90,8 +91,38 @@ When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identit
 | `POST /agy-broker/device/complete`, `complete-bootstrap` | `/api/v1/broker/device/{complete,complete-bootstrap}` | Finish PKCE or Partner bootstrap with DPoP proof |
 | `POST /agy-broker/token`, `POST /agy-broker/revoke` | `/api/v1/broker/{token,revoke}` | Rotating refresh token exchange and self-revocation |
 | `GET /agy-broker/me/usage` | `/api/v1/broker/me/usage` | Caller-only personal usage (ES256 `agy_bt_` + DPoP `ath`/`jkt`/`jti`) |
+| `POST /agy-broker/internal/alerts` | `/api/v1/internal/alerts/ingest` | Budget alerts from Pub/Sub (Google identity token of `agy-alerts-sa-<env>`) |
+| `/scim/v2/{Users,Groups,ServiceProviderConfig}` | `/scim/v2/*` | People from Entra ID or Okta (SCIM token of the identity source). Off unless `enable_scim_relay = true`. Limited to 300 calls a minute per address. |
 
-`/api/v1/broker/device/approve`, `/api/v1/broker/devices`, `/api/v1/identity/*`, and all Admin/Portal routes are never exposed through `/agy-broker/*`. Device approval always requires a browser session directly on the Control Plane behind IAP or OIDC SSO.
+`/api/v1/broker/device/approve`, `/api/v1/broker/devices`, `/api/v1/identity/*`, and all Admin/Portal routes are never exposed through the Gateway. Device approval always requires a browser session directly on the Control Plane behind IAP or OIDC SSO.
+
+### How a budget alert reaches people
+
+```mermaid
+flowchart LR
+    GW["Gateway\n(a budget passes a limit)"]
+    PS["Pub/Sub\nagy-budget-alerts"]
+    RL["Gateway\n/agy-broker/internal/alerts"]
+    CP["Control Plane\n(checks, saves, sends)"]
+    CHAT["Slack, Teams"]
+    MAIL["Email"]
+    DLQ["agy-budget-alerts-dlq-sub\n(kept 7 days)"]
+
+    GW -->|"at once"| CHAT
+    GW -->|"alert + channels that accepted it"| PS
+    PS -->|"signed delivery"| RL
+    RL --> CP
+    CP --> MAIL
+    CP -.->|"only if the Gateway's attempt failed"| CHAT
+    PS -.->|"after 5 failed attempts"| DLQ
+```
+
+- **Who may deliver:** Pub/Sub signs in as `agy-alerts-sa-<env>`, an account that can do nothing else. The Control Plane accepts a delivery only if Google signed the token, the token was made out to the Gateway's `run.app` address, and it belongs to that account. Your own sign-in provider plays no part in this, so it works the same with Entra ID, Okta, or Google.
+- **Why the `run.app` address:** Pub/Sub can reach a service with internal ingress only through that address, never through a custom domain. The subscription therefore ignores `gateway_public_url`.
+- **Private networks:** When Cloud Run itself checks callers of the Gateway (`internal_vpc` with `argolis_require_invoker_iam = true`), it removes the signature from the token it has checked. Terraform then adds a second token to the delivery address and stores it in `agy-alert-push-token-<env>`, so the Control Plane still has something to check.
+- **Upgrades:** The subscription existed before, but nothing read it. The upgrade changes it in place. Alerts from the last 7 days are then delivered and saved, and only those from the last day are sent.
+
+What to do when an alert does not arrive is in [Day-2 Operations](operations.md#how-alerts-travel).
 
 ### Signed Client Release Pipeline (`.github/workflows/release-client.yml`)
 
@@ -136,8 +167,8 @@ sha256sum -c SHA256SUMS --ignore-missing
 | `modules/networking` | VPC `agy-gateway-vpc-<env>`, subnet `10.42.0.0/20` (Private Google Access), `/16` PSA range `agy-psa-range-<env>`, Cloud Router + Cloud NAT (`ERRORS_ONLY`), IAP SSH firewall (`35.235.240.0/20`). With `enable_internal_alb = true`: `/23` proxy-only subnet (`10.42.240.0/23`), Serverless NEGs, Regional Internal HTTPS ALB (`INTERNAL_MANAGED`, TLS 1.2 `MODERN`), optional self-signed CA + Private Cloud DNS `corp.internal`. With `enable_gateway_mtls = true`: Certificate Manager `TrustConfig`, `ServerTlsPolicy` (`REJECT_INVALID`), and mTLS ALB headers. |
 | `modules/security` | Dedicated service accounts, project IAM roles, Cloud KMS keyring `agy-governance-kr-<env>`, `agy-soc-prompt-audit-key` (`7776000s` rotation), and 10 Secret Manager secret shells with per-secret accessors. |
 | `modules/data` | Cloud SQL PostgreSQL 16 (`agy-budget-pg-<env>`, `litellm` & `agy_control_plane` DBs, `agy` user) and Memorystore Redis 7.2 (`agy-budget-redis-<env>`). |
-| `modules/observability` | BigQuery datasets/tables (`ag_finops`, `ag_audit_prompts`), IAM bindings, Pub/Sub topic `agy-budget-alerts-<env>`, sub `agy-budget-alerts-sub-<env>` (7d, 5 attempts), DLQ `agy-budget-alerts-dlq-<env>`, and 4 Cloud Monitoring SRE alert policies (`enable_monitoring_alerts = true`). |
-| `modules/cloud_run` | Cloud Run services (`agy-litellm-gateway-<env>`, `agy-control-plane-<env>`), runtime secrets (`agy-redis-auth-<env>`, `agy-otel-config-<env>`, optional `agy-mtls-edge-secret-<env>`), 15m IdP scheduler/job, optional weekly FinOps digest scheduler, and opt-in `agy-bootstrap-reset-job-<env>`. |
+| `modules/observability` | BigQuery datasets/tables (`ag_finops`, `ag_audit_prompts`), IAM bindings, Pub/Sub topic `agy-budget-alerts-<env>`, sub `agy-budget-alerts-sub-<env>` (delivers to the Gateway, 7d, 5 attempts), DLQ `agy-budget-alerts-dlq-<env>` with sub `agy-budget-alerts-dlq-sub-<env>`, and 9 Cloud Monitoring SRE alert policies (`enable_monitoring_alerts = true`). |
+| `modules/cloud_run` | Cloud Run services (`agy-litellm-gateway-<env>`, `agy-control-plane-<env>`), runtime secrets (`agy-redis-auth-<env>`, `agy-otel-config-<env>`, optional `agy-mtls-edge-secret-<env>` and `agy-alert-push-token-<env>`), 15m IdP scheduler/job, hourly checks scheduler/job, optional weekly FinOps digest scheduler, and opt-in `agy-bootstrap-reset-job-<env>`. |
 | `modules/test_vm` *(opt-in)* | Shielded Debian 12 VM `agy-cli-test-vm-<env>` (`enable_test_vm = true`), zero public IP, IAP SSH, preinstalled `agy` CLI, and `agy-loopback-proxy.service`. |
 
 ### Service accounts and least-privilege IAM
@@ -147,8 +178,9 @@ Every workload runs under a dedicated, non-default service account:
 | Service Account | Project Roles | Resource-Scoped Grants | Secret Manager Access |
 | :--- | :--- | :--- | :--- |
 | `agy-gateway-sa-<env>` | `aiplatform.user`, `modelarmor.user`, `cloudsql.client`, `cloudtrace.agent`, `logging.logWriter` | BigQuery `WRITER` on `ag_finops` & `ag_audit_prompts`; Pub/Sub publisher on `agy-budget-alerts-<env>`; `roles/run.invoker` + (if IAP) `roles/iap.httpsResourceAccessor` on Control Plane | `agy-litellm-master-key`, `agy-litellm-salt-key`, `agy-pg-password`, `agy-client-ip-hash-salt`, `agy-redis-auth`, `agy-otel-config`, optional `agy-mtls-edge-secret` |
-| `agy-control-plane-sa-<env>` | `cloudsql.client`, `logging.logWriter`, `bigquery.jobUser`, `cloudtrace.user` | BigQuery `READER` on `ag_finops`; optional `READER` on `ag_audit_prompts` + KMS `cryptoKeyDecrypter` (`enable_console_soc_audit_viewer = true`); Pub/Sub publisher; `roles/run.invoker` on Gateway | `agy-litellm-master-key`, `agy-pg-password`, `agy-oidc-client-secret`, `agy-session-secret`, `agy-bootstrap-admin-password`, `agy-self-serve-invite-code`, `agy-broker-signing-key`, `agy-citizen-id-pepper`, `agy-redis-auth` |
-| `agy-idp-sync-sa-<env>` | `logging.logWriter` | `roles/run.invoker` on sync job & Control Plane; `roles/iap.httpsResourceAccessor` when IAP is on; Scheduler SA holds `serviceAccountTokenCreator` | None |
+| `agy-control-plane-sa-<env>` | `cloudsql.client`, `logging.logWriter`, `bigquery.jobUser`, `cloudtrace.user` | BigQuery `READER` on `ag_finops`; optional `READER` on `ag_audit_prompts` + KMS `cryptoKeyDecrypter` (`enable_console_soc_audit_viewer = true`); Pub/Sub publisher; `roles/run.invoker` on Gateway | `agy-litellm-master-key`, `agy-pg-password`, `agy-oidc-client-secret`, `agy-session-secret`, `agy-bootstrap-admin-password`, `agy-self-serve-invite-code`, `agy-broker-signing-key`, `agy-citizen-id-pepper`, `agy-redis-auth`, optional `agy-alert-push-token` and your mail password secret |
+| `agy-alerts-sa-<env>` | None | `roles/run.invoker` on Gateway (Pub/Sub signs in with it to deliver budget alerts) | None |
+| `agy-idp-sync-sa-<env>` | `logging.logWriter` | `roles/run.invoker` on sync job, hourly checks job & Control Plane; `roles/iap.httpsResourceAccessor` when IAP is on; Scheduler SA holds `serviceAccountTokenCreator` | None |
 | `agy-cloudbuild-sa-<env>` | `cloudbuild.builds.builder`, `artifactregistry.writer`, `logging.logWriter`, `storage.objectUser` | Created by `deploy.sh` for remote container builds only | None |
 | `agy-test-vm-sa-<env>` *(opt)* | `logging.logWriter`, `monitoring.metricWriter` | `roles/run.invoker` on Gateway and Control Plane | None |
 
@@ -156,7 +188,7 @@ Google-managed service agents receive narrow bindings:
 - **IAP SA** (`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`): `roles/run.invoker` on Control Plane when IAP is enabled.
 - **Model Armor SA** (`service-<PROJECT_NUMBER>@gcp-sa-modelarmor.iam.gserviceaccount.com`): `roles/dlp.reader` and `roles/dlp.user` for regional DLP templates.
 - **BigQuery encryption SA:** `roles/cloudkms.cryptoKeyEncrypterDecrypter` on `agy-soc-prompt-audit-key`.
-- **Pub/Sub SA:** publisher on the DLQ topic and subscriber on the alerts subscription.
+- **Pub/Sub SA:** publisher on the DLQ topic, subscriber on the alerts subscription, and `roles/iam.serviceAccountTokenCreator` on `agy-alerts-sa-<env>` only.
 
 ### Secret Manager layout and multi-environment isolation
 
@@ -173,7 +205,23 @@ Google-managed service agents receive narrow bindings:
 9. `agy-citizen-id-pepper-<env>` — 256-bit hex pepper (`CITIZEN_ID_PEPPER`, Control Plane only; override `citizen_id_pepper_secret_id`).
 10. `agy-client-ip-hash-salt-<env>` — 256-bit hex salt (`CLIENT_IP_HASH_SALT`, Gateway only, for Plane B SOC `client_ip_hash`).
 
-Terraform adds runtime secrets (`agy-redis-auth-<env>`, `agy-otel-config-<env>`, and optional `agy-mtls-edge-secret-<env>`). `deploy.sh` and `destroy.sh` isolate each environment via `environments/<env>/generated.auto.tfvars`, persistent `environments/<env>/overrides.tfvars`, and per-env Terraform workspaces or GCS `prefix=agy/<PROJECT_ID>/<ENV>` (aborting if pulled state targets a different `project_id`).
+Terraform adds runtime secrets (`agy-redis-auth-<env>`, `agy-otel-config-<env>`, and optional `agy-mtls-edge-secret-<env>` and `agy-alert-push-token-<env>`). You create the secret for the mail password yourself, and Terraform only lets the Control Plane read it. `deploy.sh` and `destroy.sh` isolate each environment via `environments/<env>/generated.auto.tfvars`, persistent `environments/<env>/overrides.tfvars`, and per-env Terraform workspaces or GCS `prefix=agy/<PROJECT_ID>/<ENV>` (aborting if pulled state targets a different `project_id`).
+
+### Email, SCIM, and hourly check settings
+
+Set these in `environments/<env>/deploy.env`, or use the Terraform name in `overrides.tfvars`. The steps are in [Day-2 Operations](operations.md#set-up-alert-emails).
+
+| `deploy.env` | Terraform Variable | What it does |
+| :--- | :--- | :--- |
+| `SMTP_HOST`, `SMTP_PORT` | `smtp_host`, `smtp_port` | Mail server and port (default `587`; port 25 works only for a server in your own network) |
+| `SMTP_FROM` | `smtp_from` | Sender address, required with a mail server |
+| `SMTP_USER`, `SMTP_PASSWORD_SECRET_ID` | `smtp_user`, `smtp_password_secret_id` | User name, and the name of the secret that holds the password. Set both or neither. |
+| `ALERT_EMAIL_WEBHOOK_URL`, `ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID` | `alert_email_webhook_url`, `alert_email_webhook_token_secret_id` | Email service over HTTPS, used instead of a mail server |
+| `ENABLE_SCIM_RELAY` | `enable_scim_relay` | Lets an outside identity provider reach SCIM through the Gateway (default `false`) |
+
+Terraform refuses settings that would deploy and then not work: a mail server without a sender, a user name without a password, and SCIM through a Gateway that the identity provider cannot call.
+
+The Control Plane and `agy-maintenance-job-<env>` both send email and get the same settings. Run `terraform test` in `infra/terraform` after changing this part. It needs no Google Cloud project.
 
 ## Sizing Profiles, Ingress Modes, and Org Policies
 
@@ -192,7 +240,7 @@ Pick `pilot` to minimize spend during evaluations, or `ha_prod` when a single-zo
 
 ### Ingress modes (`multi_device` vs `internal_vpc`)
 
-- **`multi_device` (default):** Both services use `INGRESS_TRAFFIC_ALL` (or `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING` on Gateway when `enable_gateway_mtls = true`) with standard `*.run.app` URLs so laptops connect without a VPN. Gateway sets `invoker_iam_disabled = true` and authenticates calls via DPoP broker tokens, mTLS, or virtual keys. Control Plane uses Cloud Run IAP (`gcp_identity`), OIDC PKCE (`oidc_sso`), or signed cookies (`local_pilot`).
+- **`multi_device` (default):** Both services use `INGRESS_TRAFFIC_ALL` (or `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER` on Gateway when `enable_gateway_mtls = true`) with standard `*.run.app` URLs so laptops connect without a VPN. Gateway sets `invoker_iam_disabled = true` and authenticates calls via DPoP broker tokens, mTLS, or virtual keys. Control Plane uses Cloud Run IAP (`gcp_identity`), OIDC PKCE (`oidc_sso`), or signed cookies (`local_pilot`).
 - **`internal_vpc`:** Both services set `INGRESS_TRAFFIC_INTERNAL_ONLY` behind a Regional Internal HTTPS ALB (`INTERNAL_MANAGED`) for Cloud VPN / Interconnect workstations. Provide a corporate cert via `internal_alb_ssl_certificate_id` (or `create_self_signed_internal_cert = true` for testing). The ALB routes `/v1beta/`, `/v1beta1/`, `/v1beta:`, `/v1/`, `/models`, `/chat/`, `/key/`, `/v1internal:`, and `/agy-otel/` to the Gateway, and `/api/`, `/healthz`, and `/` to the Control Plane.
 
 ### Custom domains, Cloud Armor, and org policies

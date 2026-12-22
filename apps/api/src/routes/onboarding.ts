@@ -606,6 +606,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
 
     const idpConfig = await services.repo.getIdpConfig();
     const processedUsers: User[] = [];
+    const reactivatedUserIds: string[] = [];
     const policiesToSync: BudgetPolicy[] = [];
     let createdCount = 0;
     let updatedCount = 0;
@@ -639,6 +640,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
               status: 'active',
             })) ?? existing;
           updatedCount += 1;
+          if (existing.status !== 'active') reactivatedUserIds.push(existing.userId);
         }
 
         if (item.tempPassword) {
@@ -670,6 +672,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     }
     for (const user of processedUsers) {
       await services.budgetEngine.syncUserIdentityToRedis(user);
+    }
+    for (const userId of reactivatedUserIds) {
+      await services.budgetEngine.restoreUserInRedis(userId);
     }
 
     const prev = await services.repo.getOnboardingState();
@@ -928,6 +933,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         defaultUserMonthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit,
         defaultUserDailyUsdLimit: opsSettings.defaultUserDailyUsdLimit,
         seatBenchmarkUsdPerUser: opsSettings.seatBenchmarkUsdPerUser,
+        seatPriceConfirmed: opsSettings.seatPriceConfirmed ?? false,
+        billingCycleStartDay: opsSettings.billingCycleStartDay ?? 1,
         cacheTargetPct: opsSettings.cacheTargetPct,
         runawayHourlyUsdThreshold: opsSettings.runawayHourlyUsdThreshold,
         runawayHourlyReqThreshold: opsSettings.runawayHourlyReqThreshold,

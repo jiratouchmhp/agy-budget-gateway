@@ -382,7 +382,7 @@ mtls_gateway_domain        = "agy-gateway.company.com"
 allow_phase1_static_keys   = false
 ```
 
-Terraform provisions a GCP Certificate Manager `TrustConfig` + `ServerTlsPolicy` (`REJECT_INVALID`), restricts Cloud Run Gateway ingress to `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING`, and shares `X-AGY-LB-Edge-Secret` (`agy-mtls-edge-secret-<env>`) with `gateway/custom_auth.py`. For a quick pilot before connecting corporate PKI, generate test certs and install on one laptop, then click **Close Phase 1 & Revoke Keys** in **Workstation Access**:
+Terraform provisions a GCP Certificate Manager `TrustConfig` + `ServerTlsPolicy` (`REJECT_INVALID`), restricts Cloud Run Gateway ingress to `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`, and shares `X-AGY-LB-Edge-Secret` (`agy-mtls-edge-secret-<env>`) with `gateway/custom_auth.py`. For a quick pilot before connecting corporate PKI, generate test certs and install on one laptop, then click **Close Phase 1 & Revoke Keys** in **Workstation Access**:
 
 ```bash
 bash scripts/generate-dev-mtls-cert.sh --email "alice@company.com" --out-dir "./certs/pilot-mtls"

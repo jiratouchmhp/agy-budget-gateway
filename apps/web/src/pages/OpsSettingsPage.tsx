@@ -3,10 +3,12 @@ import {
   getRoleCapabilities,
   type ConcreteTelemetrySourceId,
   type DisplayCurrency,
+  type EmailTransport,
   type ModelArmorMode,
   type OpsCapabilities,
   type OpsSettings,
   type TenantConfigExport,
+  type TestEmailResponse,
   type TestTelemetrySourceResponse,
   type UserRole,
 } from '@agy/shared';
@@ -32,6 +34,7 @@ import {
   getOpsSettings,
   importTenantConfig,
   revokePhase1Keys,
+  sendTestEmail,
   testAlertWebhook,
   testTelemetrySource,
   updateOpsSettings,
@@ -96,6 +99,39 @@ interface OpsSettingsPageProps {
   onResetOnboarding?: () => Promise<void> | void;
   onOpenModels?: () => void;
   onRefreshCapabilities?: () => void;
+}
+
+/** The saved seat price, or blank until an admin has entered one. The built-in default is not theirs. */
+function savedSeatPrice(s: OpsSettings): string {
+  const price = s.seatBenchmarkUsdPerUser ?? 0;
+  return s.seatPriceConfirmed && price > 0 ? String(price) : '';
+}
+
+function describeEmailStatus(
+  transport: EmailTransport | undefined,
+): { label: string; tone: 'healthy' | 'alert'; hint: string } | null {
+  switch (transport) {
+    case 'smtp':
+      return {
+        label: 'Email is set up',
+        tone: 'healthy',
+        hint: 'Budget alerts go to these addresses through your mail server.',
+      };
+    case 'webhook':
+      return {
+        label: 'Email is set up',
+        tone: 'healthy',
+        hint: 'Budget alerts go to these addresses through your email service.',
+      };
+    case 'none':
+      return {
+        label: 'Email is not set up',
+        tone: 'alert',
+        hint: 'No alert emails are sent. An administrator can add a mail server in the deployment settings.',
+      };
+    default:
+      return null;
+  }
 }
 
 function triggerJsonDownload(filename: string, payload: unknown) {
@@ -178,7 +214,7 @@ export function OpsSettingsPage({
   const [savingMinClientVersion, setSavingMinClientVersion] = useState(false);
 
   // Telemetry & Alerts form state
-  const [seatBenchmarkUsd, setSeatBenchmarkUsd] = useState('30');
+  const [seatPriceUsd, setSeatPriceUsd] = useState('');
   const [cacheTargetPct, setCacheTargetPct] = useState('70');
   const [runawayHourlyUsd, setRunawayHourlyUsd] = useState('15');
   const [runawayHourlyReq, setRunawayHourlyReq] = useState('30');
@@ -195,6 +231,11 @@ export function OpsSettingsPage({
   const [webhookTestMsg, setWebhookTestMsg] = useState<
     Partial<Record<'slack' | 'teams', { ok: boolean; message: string }>>
   >({});
+  const [sendingTestEmail, setSendingTestEmail] = useState(false);
+  const [testEmailResult, setTestEmailResult] = useState<Pick<
+    TestEmailResponse,
+    'ok' | 'message' | 'recipients'
+  > | null>(null);
   const [testingSource, setTestingSource] = useState<ConcreteTelemetrySourceId | null>(null);
   const [sourceTestResults, setSourceTestResults] = useState<
     Partial<Record<ConcreteTelemetrySourceId, TestTelemetrySourceResponse>>
@@ -237,7 +278,7 @@ export function OpsSettingsPage({
         ? String(s.defaultUserDailyUsdLimit)
         : '',
     );
-    setSeatBenchmarkUsd(String(s.seatBenchmarkUsdPerUser ?? 30));
+    setSeatPriceUsd(savedSeatPrice(s));
     setCacheTargetPct(String(s.cacheTargetPct ?? 70));
     setRunawayHourlyUsd(String(s.runawayHourlyUsdThreshold ?? 15));
     setRunawayHourlyReq(String(s.runawayHourlyReqThreshold ?? 30));
@@ -417,7 +458,7 @@ export function OpsSettingsPage({
           .split(/[,\n]+/)
           .map((s) => s.trim())
           .filter(Boolean);
-        const parsedSeatBenchmark = Number(seatBenchmarkUsd);
+        const parsedSeatPrice = seatPriceUsd.trim() === '' ? 0 : Number(seatPriceUsd);
         const parsedCacheTarget = Number(cacheTargetPct);
         const parsedRunawayUsd = Number(runawayHourlyUsd);
         const parsedRunawayReq = Number(runawayHourlyReq);
@@ -442,11 +483,20 @@ export function OpsSettingsPage({
           return;
         }
 
+        if (!Number.isFinite(parsedSeatPrice) || parsedSeatPrice < 0 || parsedSeatPrice > 1000) {
+          pushToast({
+            variant: 'error',
+            title: 'Check the seat price',
+            description: 'Enter an amount from $1 to $1,000, or leave it blank to hide the comparison.',
+          });
+          setSaving(false);
+          return;
+        }
+
         updated = await updateOpsSettings({
-          seatBenchmarkUsdPerUser:
-            Number.isFinite(parsedSeatBenchmark) && parsedSeatBenchmark >= 0
-              ? Math.min(1000, parsedSeatBenchmark)
-              : 30,
+          // Only a price an admin typed in counts as confirmed. Blank removes it and hides the comparison.
+          seatBenchmarkUsdPerUser: parsedSeatPrice,
+          seatPriceConfirmed: parsedSeatPrice > 0,
           cacheTargetPct:
             Number.isFinite(parsedCacheTarget)
               ? Math.max(10, Math.min(95, Math.round(parsedCacheTarget)))
@@ -528,8 +578,7 @@ export function OpsSettingsPage({
             : activeSubTab === 'telemetry'
               ? 'Telemetry & alert settings saved'
               : 'Guardrails & display settings saved',
-        description:
-          'Synced live to Control Plane & Redis (takes effect across gateway workers within 15 seconds).',
+        description: 'Takes effect within 15 seconds.',
       });
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
@@ -602,6 +651,24 @@ export function OpsSettingsPage({
       pushToast({ variant: 'error', title: 'Webhook test failed', description: msg });
     } finally {
       setTestingWebhook(null);
+    }
+  }
+
+  async function handleSendTestEmail() {
+    if (readOnly) return;
+    setSendingTestEmail(true);
+    setTestEmailResult(null);
+    try {
+      const res = await sendTestEmail();
+      setTestEmailResult({ ok: res.ok, message: res.message, recipients: res.recipients ?? [] });
+    } catch (err) {
+      setTestEmailResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'The test email could not be sent.',
+        recipients: [],
+      });
+    } finally {
+      setSendingTestEmail(false);
     }
   }
 
@@ -818,13 +885,16 @@ export function OpsSettingsPage({
     settings && minClientVersion.trim() !== (settings.minClientVersion ?? ''),
   );
 
+  const alertEmailsDirty = alertEmailsRaw.trim() !== settings.alertEmailRecipients.join(', ');
+  const emailStatus = describeEmailStatus(capabilities?.emailTransport);
+
   const isDirty = Boolean(
     settings &&
       (activeSubTab === 'workstation'
         ? effectiveAllowPhase1StaticKeys !== (settings.allowPhase1StaticKeys ?? true) ||
           minClientVersionDirty
         : activeSubTab === 'telemetry'
-          ? seatBenchmarkUsd !== String(settings.seatBenchmarkUsdPerUser ?? 30) ||
+          ? seatPriceUsd.trim() !== savedSeatPrice(settings) ||
             cacheTargetPct !== String(settings.cacheTargetPct ?? 70) ||
             runawayHourlyUsd !== String(settings.runawayHourlyUsdThreshold ?? 15) ||
             runawayHourlyReq !== String(settings.runawayHourlyReqThreshold ?? 30) ||
@@ -845,7 +915,7 @@ export function OpsSettingsPage({
                 : '') ||
             slackWebhookUrl.trim() !== (settings.slackWebhookUrl ?? '') ||
             teamsWebhookUrl.trim() !== (settings.teamsWebhookUrl ?? '') ||
-            alertEmailsRaw.trim() !== settings.alertEmailRecipients.join(', ') ||
+            alertEmailsDirty ||
             bqBillingExportTable.trim() !== (settings.bqBillingExportTable ?? '') ||
             bqAgyVertexDirectTable.trim() !== (settings.bqAgyVertexDirectTable ?? '') ||
             bqAgyVertexAuditTable.trim() !== (settings.bqAgyVertexAuditTable ?? '')
@@ -1685,11 +1755,11 @@ export function OpsSettingsPage({
             <section className="ledger-surface space-y-4 p-5">
               <div className="border-b border-border pb-3">
                 <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                  Alert Routing &amp; Audit Retention
+                  Alerts and record keeping
                 </h2>
                 <p className="mt-0.5 text-xs text-ink-secondary">
-                  Live Slack/Teams webhook targets for 70/85/90/100% budget alerts and deployed SOC
-                  audit retention.
+                  Where budget alerts go at 70, 85, 90 and 100% of a cap, and how long prompt records
+                  are kept.
                 </p>
               </div>
 
@@ -1728,9 +1798,7 @@ export function OpsSettingsPage({
                       {webhookTestMsg.slack.message}
                     </p>
                   ) : (
-                    <p className="ledger-hint">
-                      HTTPS-only webhook synced live to Gateway Redis alerts.
-                    </p>
+                    <p className="ledger-hint">Must be an https address.</p>
                   )}
                 </div>
 
@@ -1768,47 +1836,82 @@ export function OpsSettingsPage({
                       {webhookTestMsg.teams.message}
                     </p>
                   ) : (
-                    <p className="ledger-hint">
-                      HTTPS-only connector receiving 70/85/90/100% alerts.
-                    </p>
+                    <p className="ledger-hint">Must be an https address.</p>
                   )}
                 </div>
               </div>
 
               <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
-                <div>
-                  <label htmlFor="ops-emails" className="ledger-label">
-                    Alert Email Recipients (Pub/Sub Metadata)
-                  </label>
-                  <input
-                    id="ops-emails"
-                    type="text"
-                    disabled={readOnly}
-                    placeholder="finops-alerts@company.example.com, soc-ai@company.example.com"
-                    value={alertEmailsRaw}
-                    onChange={(e) => setAlertEmailsRaw(e.target.value)}
-                    className="ledger-input font-mono-tabular"
-                  />
-                  <p className="ledger-hint">
-                    Stored metadata for downstream Pub/Sub email subscribers.
-                  </p>
+                <div data-testid="ops-email-settings">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor="ops-emails" className="ledger-label">
+                      Alert email recipients
+                    </label>
+                    {emailStatus ? (
+                      <span className="mb-1.5" data-testid="ops-email-status">
+                        <StatusTag label={emailStatus.label} tone={emailStatus.tone} />
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      id="ops-emails"
+                      type="text"
+                      disabled={readOnly}
+                      placeholder="finops-alerts@company.example.com, soc-ai@company.example.com"
+                      value={alertEmailsRaw}
+                      onChange={(e) => {
+                        setAlertEmailsRaw(e.target.value);
+                        setTestEmailResult(null);
+                      }}
+                      className="ledger-input font-mono-tabular"
+                    />
+                    {!readOnly ? (
+                      <button
+                        type="button"
+                        id="btn-send-test-email"
+                        data-testid="btn-send-test-email"
+                        disabled={sendingTestEmail || alertEmailsDirty}
+                        onClick={() => void handleSendTestEmail()}
+                        className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                      >
+                        {sendingTestEmail ? 'Sending…' : 'Send test email'}
+                      </button>
+                    ) : null}
+                  </div>
+                  {testEmailResult ? (
+                    <p
+                      role="status"
+                      data-testid="ops-test-email-result"
+                      className={cn(
+                        'mt-1 text-[11.5px]',
+                        testEmailResult.ok ? 'text-status-healthy' : 'text-status-blocked',
+                      )}
+                    >
+                      {testEmailResult.message}
+                      {testEmailResult.ok && testEmailResult.recipients.length > 0
+                        ? ` Sent to ${testEmailResult.recipients.join(', ')}.`
+                        : ''}
+                    </p>
+                  ) : (
+                    <p className="ledger-hint">
+                      {!readOnly && alertEmailsDirty
+                        ? 'Save your changes first. The test goes to the saved addresses.'
+                        : (emailStatus?.hint ?? 'Separate addresses with commas.')}
+                    </p>
+                  )}
                 </div>
 
                 <div
                   data-testid="ops-deployed-soc-retention"
                   className="rounded-lg border border-line bg-paper px-3.5 py-2.5"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold tracking-wider text-muted uppercase">
-                      Deployed SOC Prompt Audit Retention
-                    </span>
-                    <StatusTag label="TERRAFORM MANAGED" tone="neutral" mono />
-                  </div>
+                  <span className="text-xs font-medium text-ink">Prompt records are kept for</span>
                   <p className="mt-1 font-mono-tabular text-[15px] font-semibold text-ink">
                     {deployedRetentionDays} days
                   </p>
-                  <p className="mt-0.5 text-[11px] text-muted">
-                    Read-only infrastructure value enforced by BigQuery CMEK partition TTL.
+                  <p className="mt-0.5 text-[11.5px] text-muted">
+                    Set in the deployment settings. It cannot be changed here.
                   </p>
                 </div>
               </div>
@@ -1902,18 +2005,18 @@ export function OpsSettingsPage({
             <section className="ledger-surface space-y-4 p-5">
               <div className="border-b border-border pb-3">
                 <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                  FinOps ROI &amp; Anomaly Thresholds
+                  Savings and unusual use
                 </h2>
                 <p className="mt-0.5 text-xs text-ink-secondary">
-                  Controls PAYG-vs-seat comparisons, prompt cache targets, and hourly runaway burst
-                  detection across Executive &amp; FinOps dashboards.
+                  The seat price to compare with, the prompt cache target, and the hourly use that
+                  counts as unusual for one person.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div>
                   <label htmlFor="ops-seat-benchmark" className="ledger-label">
-                    Fixed-Seat Benchmark (USD/mo)
+                    Your seat price (USD a month)
                   </label>
                   <input
                     id="ops-seat-benchmark"
@@ -1921,13 +2024,16 @@ export function OpsSettingsPage({
                     type="number"
                     min="0"
                     max="1000"
-                    step="1"
+                    step="any"
                     disabled={readOnly}
-                    value={seatBenchmarkUsd}
-                    onChange={(e) => setSeatBenchmarkUsd(e.target.value)}
+                    placeholder="Not set"
+                    value={seatPriceUsd}
+                    onChange={(e) => setSeatPriceUsd(e.target.value)}
                     className="ledger-input font-mono-tabular"
                   />
-                  <p className="ledger-hint">Set to 0 to hide PAYG vs flat-seat ROI.</p>
+                  <p className="ledger-hint">
+                    The comparison counts active people only. Leave blank to hide it.
+                  </p>
                 </div>
                 <div>
                   <label htmlFor="ops-cache-target" className="ledger-label">

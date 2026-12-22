@@ -8,6 +8,10 @@ terraform {
       source  = "hashicorp/google-beta"
       version = ">= 6.0.0"
     }
+    tls = {
+      source  = "hashicorp/tls"
+      version = ">= 4.0.0"
+    }
   }
 }
 
@@ -72,6 +76,25 @@ locals {
 
   effective_broker_signing_key_secret_id = var.broker_signing_key_secret_id != "" ? var.broker_signing_key_secret_id : lookup(var.control_plane_secret_ids, "agy-broker-signing-key", "")
   effective_citizen_id_pepper_secret_id  = var.citizen_id_pepper_secret_id != "" ? var.citizen_id_pepper_secret_id : lookup(var.control_plane_secret_ids, "agy-citizen-id-pepper", "")
+
+  # True when Cloud Run checks callers of the Gateway itself. It then removes the signature from their
+  # token, so the Control Plane cannot check a delivery from Pub/Sub without a token of its own.
+  gateway_requires_invoker_iam = !(var.access_mode == "multi_device" || var.enable_gateway_mtls) && var.argolis_require_invoker_iam
+  alert_push_token             = local.gateway_requires_invoker_iam ? sha256(tls_private_key.alert_push_token_seed[0].private_key_pem) : ""
+
+  # Email settings, shared by the Control Plane and the hourly checks.
+  email_env = {
+    SMTP_HOST = var.smtp_host
+    SMTP_PORT = var.smtp_host != "" ? tostring(var.smtp_port) : ""
+    SMTP_USER = var.smtp_user
+    SMTP_FROM = var.smtp_from
+  }
+  email_secret_env = {
+    for name, secret_id in {
+      SMTP_PASS                 = var.smtp_password_secret_id
+      ALERT_EMAIL_WEBHOOK_TOKEN = var.alert_email_webhook_token_secret_id
+    } : name => secret_id if secret_id != ""
+  }
 
   # Plan-time-known IAP principals (humans, groups, domains).
   # Note: idp_sync_sa_email is bound in a dedicated `count` resource below so fresh
@@ -209,6 +232,45 @@ resource "google_secret_manager_secret_iam_member" "mtls_edge_secret_gateway_acc
   member    = "serviceAccount:${var.gateway_sa_email}"
 }
 
+# Token that Pub/Sub adds to its deliveries when Cloud Run checks callers of the Gateway itself
+resource "tls_private_key" "alert_push_token_seed" {
+  count     = local.gateway_requires_invoker_iam ? 1 : 0
+  algorithm = "ED25519"
+}
+
+resource "google_secret_manager_secret" "alert_push_token" {
+  count     = local.gateway_requires_invoker_iam ? 1 : 0
+  project   = var.project_id
+  secret_id = "agy-alert-push-token-${var.environment}"
+
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_version" "alert_push_token" {
+  count       = local.gateway_requires_invoker_iam ? 1 : 0
+  secret      = google_secret_manager_secret.alert_push_token[0].id
+  secret_data = local.alert_push_token
+}
+
+resource "google_secret_manager_secret_iam_member" "alert_push_token_control_plane_accessor" {
+  count     = local.gateway_requires_invoker_iam ? 1 : 0
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.alert_push_token[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.control_plane_sa_email}"
+}
+
+# The operator creates these secrets. Terraform only lets the Control Plane read them.
+resource "google_secret_manager_secret_iam_member" "email_secrets_control_plane_accessor" {
+  for_each  = local.email_secret_env
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.control_plane_sa_email}"
+}
+
 # ------------------------------------------------------------------------------
 # 1. LiteLLM OSS Gateway (Data Plane — 3600s SSE Timeout, OTel Sidecar)
 # ------------------------------------------------------------------------------
@@ -222,10 +284,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
   # (invoker_iam_disabled = true, zero allUsers IAM bindings).
   # In 'internal_vpc' mode, INGRESS_TRAFFIC_INTERNAL_ONLY restricts traffic strictly
   # to the Regional Internal HTTPS ALB (INTERNAL_MANAGED) and private VPC egress.
-  # When enable_gateway_mtls is true, INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING blocks direct
+  # When enable_gateway_mtls is true, INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER blocks direct
   # `*.run.app` calls so every external workstation must traverse the mTLS-verifying ALB.
-  ingress              = var.enable_gateway_mtls ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING" : (var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY")
-  invoker_iam_disabled = (var.access_mode == "multi_device" || var.enable_gateway_mtls) ? true : !var.argolis_require_invoker_iam
+  ingress              = var.enable_gateway_mtls ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : (var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY")
+  invoker_iam_disabled = !local.gateway_requires_invoker_iam
   custom_audiences     = compact([var.gateway_public_url])
 
   template {
@@ -402,6 +464,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         value = var.enable_control_plane_iap ? "true" : "false"
       }
       env {
+        name  = "SCIM_RELAY_ENABLED"
+        value = var.enable_scim_relay ? "true" : "false"
+      }
+      env {
         name  = "BUDGET_FAIL_OPEN"
         value = "false"
       }
@@ -532,6 +598,15 @@ resource "google_cloud_run_v2_service_iam_member" "gateway_control_plane_invoker
   name     = google_cloud_run_v2_service.litellm_gateway.name
   role     = "roles/run.invoker"
   member   = "serviceAccount:${var.control_plane_sa_email}"
+}
+
+# Lets Pub/Sub deliver budget alerts to the Gateway when Cloud Run checks callers itself.
+resource "google_cloud_run_v2_service_iam_member" "gateway_alert_push_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.litellm_gateway.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.alert_push_sa_email}"
 }
 
 resource "google_cloud_run_v2_service_iam_member" "gateway_test_vm_invoker" {
@@ -686,6 +761,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = "true"
       }
       env {
+        name  = "DISABLE_IN_PROCESS_MAINTENANCE"
+        value = "true" # Cloud Scheduler starts agy-maintenance-job-<environment> every hour instead
+      }
+      env {
         name  = "OIDC_ENFORCE"
         value = var.oidc_enforce ? "true" : "false"
       }
@@ -707,6 +786,14 @@ resource "google_cloud_run_v2_service" "control_plane" {
       env {
         name  = "TRUST_IAP_HEADERS"
         value = var.enable_control_plane_iap ? "true" : "false"
+      }
+      env {
+        name  = "CONTROL_PLANE_INTERNAL_ONLY"
+        value = var.access_mode == "multi_device" ? "false" : "true"
+      }
+      env {
+        name  = "SCIM_RELAY_ENABLED"
+        value = var.enable_scim_relay ? "true" : "false"
       }
       env {
         name  = "SYNC_PUBLIC_HOSTS_FROM_ENV"
@@ -816,6 +903,50 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name  = "BQ_TOOL_USAGE_TABLE"
         value = var.tool_usage_table_fqn
       }
+      # Both must match what the budget alert subscription in modules/observability puts in its token
+      env {
+        name  = "PUBSUB_PUSH_AUDIENCE"
+        value = google_cloud_run_v2_service.litellm_gateway.uri
+      }
+      env {
+        name  = "PUBSUB_PUSH_SERVICE_ACCOUNT_EMAIL"
+        value = var.alert_push_sa_email
+      }
+      dynamic "env" {
+        for_each = local.gateway_requires_invoker_iam ? [1] : []
+        content {
+          name = "PUBSUB_PUSH_TOKEN"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.alert_push_token[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = local.email_env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      env {
+        name  = "ALERT_EMAIL_WEBHOOK_URL"
+        value = var.alert_email_webhook_url
+      }
+      dynamic "env" {
+        for_each = local.email_secret_env
+        content {
+          name = env.key
+          value_source {
+            secret_key_ref {
+              secret  = env.value
+              version = "latest"
+            }
+          }
+        }
+      }
       env {
         name  = "BQ_SOC_AUDIT_TABLE"
         value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
@@ -916,8 +1047,27 @@ resource "google_cloud_run_v2_service" "control_plane" {
   depends_on = [
     google_secret_manager_secret_version.redis_auth,
     google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+    google_secret_manager_secret_version.alert_push_token,
+    google_secret_manager_secret_iam_member.alert_push_token_control_plane_accessor,
+    google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor,
     google_project_service_identity.iap_sa,
   ]
+
+  # Each of these would deploy without an error and then not work.
+  lifecycle {
+    precondition {
+      condition     = var.smtp_host == "" || var.smtp_from != ""
+      error_message = "smtp_host needs smtp_from, the address that alert emails come from."
+    }
+    precondition {
+      condition     = (var.smtp_user == "") == (var.smtp_password_secret_id == "")
+      error_message = "Set smtp_user and smtp_password_secret_id together, or leave both empty for a mail server without a sign-in."
+    }
+    precondition {
+      condition     = !var.enable_scim_relay || !(var.enable_gateway_mtls || local.gateway_requires_invoker_iam)
+      error_message = "enable_scim_relay needs a Gateway that your identity provider can call. Leave enable_gateway_mtls off, and use access_mode = \"multi_device\" or argolis_require_invoker_iam = false."
+    }
+  }
 }
 
 # Grant Google's IAP service agent roles/run.invoker on Control Plane when IAP is enabled.
@@ -1590,6 +1740,10 @@ resource "google_cloud_run_v2_job" "weekly_finops_digest" {
           value = "true"
         }
         env {
+          name  = "DISABLE_IN_PROCESS_MAINTENANCE"
+          value = "true"
+        }
+        env {
           name  = "SEED_MODE"
           value = "none"
         }
@@ -1778,4 +1932,196 @@ resource "google_cloud_scheduler_job" "weekly_finops_digest" {
     google_iap_web_cloud_run_service_iam_member.control_plane_iap_idp_sync_accessor,
     google_cloud_run_v2_job_iam_member.weekly_finops_digest_job_invoker,
   ]
+}
+
+# ------------------------------------------------------------------------------
+# 6. Cloud Scheduler + Cloud Run Job — Hourly Checks (Unusual Spend, Prompt Retention, Finished Top-Ups)
+# ------------------------------------------------------------------------------
+# Runs in every access mode: Cloud Scheduler starts the job through run.googleapis.com, so neither IAP
+# nor a private network stands in the way. The job ends with an error code when a check failed.
+resource "google_cloud_run_v2_job" "maintenance" {
+  project             = var.project_id
+  name                = "agy-maintenance-job-${var.environment}"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    task_count = 1
+
+    template {
+      service_account = var.control_plane_sa_email
+      timeout         = "600s"
+      max_retries     = 1
+
+      vpc_access {
+        network_interfaces {
+          network    = var.vpc_name
+          subnetwork = var.subnet_name
+        }
+        egress = "ALL_TRAFFIC"
+      }
+
+      containers {
+        image   = var.control_plane_image
+        command = ["node", "apps/api/dist/maintenanceJob.js"]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "1Gi"
+          }
+        }
+
+        env {
+          name  = "NODE_ENV"
+          value = "production"
+        }
+        env {
+          name  = "GCP_PROJECT_ID"
+          value = var.project_id
+        }
+        env {
+          name  = "GCP_REGION"
+          value = var.region
+        }
+        env {
+          name  = "GATEWAY_PUBLIC_HOST"
+          value = var.gateway_public_url
+        }
+        env {
+          name  = "CONTROL_PLANE_HOST"
+          value = var.control_plane_public_url
+        }
+        env {
+          name  = "PGHOST"
+          value = var.cloud_sql_private_ip
+        }
+        env {
+          name  = "PGPORT"
+          value = "5432"
+        }
+        env {
+          name  = "PGDATABASE"
+          value = var.control_plane_db_name
+        }
+        env {
+          name  = "PGUSER"
+          value = var.pg_user
+        }
+        env {
+          name  = "PGSSLMODE"
+          value = "require"
+        }
+        env {
+          name = "PGPASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-pg-password"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_HOST"
+          value = var.redis_host
+        }
+        env {
+          name  = "REDIS_PORT"
+          value = tostring(var.redis_port)
+        }
+        env {
+          name = "REDIS_PASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.redis_auth.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_SSL"
+          value = "true"
+        }
+        env {
+          name  = "REDIS_CA_CERT"
+          value = var.redis_server_ca_cert
+        }
+        env {
+          name  = "BQ_FINOPS_TABLE"
+          value = var.finops_table_fqn
+        }
+        env {
+          name  = "PROMPT_AUDIT_RETENTION_DAYS"
+          value = tostring(var.prompt_audit_retention_days)
+        }
+        dynamic "env" {
+          for_each = local.email_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+        env {
+          name  = "ALERT_EMAIL_WEBHOOK_URL"
+          value = var.alert_email_webhook_url
+        }
+        dynamic "env" {
+          for_each = local.email_secret_env
+          content {
+            name = env.key
+            value_source {
+              secret_key_ref {
+                secret  = env.value
+                version = "latest"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+    google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor,
+  ]
+}
+
+resource "google_cloud_run_v2_job_iam_member" "maintenance_job_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.maintenance.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.idp_sync_sa_email}"
+}
+
+resource "google_cloud_scheduler_job" "maintenance" {
+  project          = var.project_id
+  region           = var.region
+  name             = "agy-maintenance-${var.environment}"
+  description      = "Starts the hourly checks: unusual spend, prompt records past retention, and finished top-ups."
+  schedule         = "5 * * * *"
+  time_zone        = "Etc/UTC"
+  attempt_deadline = "180s"
+
+  retry_config {
+    retry_count = 3
+  }
+
+  http_target {
+    http_method = "POST"
+    uri         = "https://run.googleapis.com/v2/projects/${var.project_id}/locations/${var.region}/jobs/${google_cloud_run_v2_job.maintenance.name}:run"
+    headers = {
+      "Content-Type" = "application/json"
+    }
+    body = base64encode("{}")
+
+    oauth_token {
+      service_account_email = var.idp_sync_sa_email
+      scope                 = "https://www.googleapis.com/auth/cloud-platform"
+    }
+  }
+
+  depends_on = [google_cloud_run_v2_job_iam_member.maintenance_job_invoker]
 }

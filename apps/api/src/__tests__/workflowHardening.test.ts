@@ -653,10 +653,36 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
         expect(orgBody.scope.breadcrumbs.length).toBeGreaterThanOrEqual(1);
         expect(orgBody.roi).toBeTruthy();
         expect(orgBody.roi.seatBenchmarkUsdPerUser).toBe(30);
-        expect(typeof orgBody.roi.equivalentSeatCostUsd).toBe('number');
-        expect(typeof orgBody.roi.paygVsSeatsSavingsUsd).toBe('number');
+        // The built-in seat price is not the customer's price, so nothing is compared with it
+        expect(orgBody.roi.equivalentSeatCostUsd).toBeNull();
+        expect(orgBody.roi.paygVsSeatsSavingsUsd).toBeNull();
         expect(typeof orgBody.roi.idleProvisionedUsersCount).toBe('number');
-        expect(typeof orgBody.roi.idleSeatWasteAvoidedUsd).toBe('number');
+        expect(orgBody.roi.idleSeatWasteAvoidedUsd).toBeNull();
+
+        // Once an admin confirms a price, it is compared for active people only
+        const confirmSeatPrice = await app.inject({
+          method: 'PUT',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+          payload: { seatBenchmarkUsdPerUser: 30, seatPriceConfirmed: true },
+        });
+        expect(confirmSeatPrice.statusCode).toBe(200);
+        const seatBody = (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/analytics/usage?scopeType=org&range=14d',
+            headers: adminHeaders,
+          })
+        ).json();
+        expect(seatBody.roi.equivalentSeatCostUsd).toBeCloseTo(
+          (seatBody.adoption.activeUsersCount * 30 * 14) / 30,
+          2,
+        );
+        expect(seatBody.roi.paygVsSeatsSavingsUsd).toBeCloseTo(
+          seatBody.roi.equivalentSeatCostUsd - seatBody.summary.totalUsd,
+          2,
+        );
+        expect(typeof seatBody.roi.idleSeatWasteAvoidedUsd).toBe('number');
         expect(typeof orgBody.roi.totalOptimizationSavingsUsd).toBe('number');
         expect(typeof orgBody.roi.effectiveDiscountPct).toBe('number');
         expect(orgBody.adoption.provisionedUsersCount).toBeGreaterThan(0);

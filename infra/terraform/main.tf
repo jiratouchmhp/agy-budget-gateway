@@ -146,9 +146,16 @@ module "observability" {
   gateway_service_name            = local.gateway_service_name
   control_plane_service_name      = local.control_plane_service_name
   idp_sync_job_name               = "agy-idp-directory-sync-job-${var.environment}"
+  maintenance_job_name            = module.cloud_run.maintenance_job_name
+
+  # Not a cycle: the Cloud Run services use the topic, and only the subscription uses the Gateway address.
+  # For the same reason, never add a module-level depends_on between observability and cloud_run.
+  alert_push_base_url = module.cloud_run.alert_push_base_url
+  alert_push_token    = module.cloud_run.alert_push_token
+  alert_push_sa_email = module.security.alert_push_sa_email
 }
 
-# 5. Cloud Run Services (LiteLLM Gateway + OTel Sidecar, Control Plane) & IdP Sync / Bootstrap Reset Jobs
+# 5. Cloud Run Services (LiteLLM Gateway + OTel Sidecar, Control Plane) & IdP Sync / Hourly Checks / Bootstrap Reset Jobs
 module "cloud_run" {
   source = "./modules/cloud_run"
 
@@ -215,6 +222,17 @@ module "cloud_run" {
   gateway_otel_traces_sampler     = var.gateway_otel_traces_sampler
   enable_weekly_finops_digest     = var.enable_weekly_finops_digest
   weekly_finops_digest_schedule   = var.weekly_finops_digest_schedule
+
+  # Alert emails and SCIM
+  alert_push_sa_email                 = module.security.alert_push_sa_email
+  smtp_host                           = var.smtp_host
+  smtp_port                           = var.smtp_port
+  smtp_user                           = var.smtp_user
+  smtp_from                           = var.smtp_from
+  smtp_password_secret_id             = var.smtp_password_secret_id
+  alert_email_webhook_url             = var.alert_email_webhook_url
+  alert_email_webhook_token_secret_id = var.alert_email_webhook_token_secret_id
+  enable_scim_relay                   = var.enable_scim_relay
 }
 
 # 6. Optional Private IAP-Accessible Antigravity CLI Test VM (Zero Public IP)

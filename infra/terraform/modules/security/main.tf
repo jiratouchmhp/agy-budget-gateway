@@ -36,6 +36,13 @@ resource "google_service_account" "idp_sync_sa" {
   display_name = "Antigravity Cloud Scheduler IdP Directory Sync SA"
 }
 
+# Pub/Sub signs in to the Gateway as this account when it delivers budget alerts. It can do nothing else.
+resource "google_service_account" "alert_push_sa" {
+  project      = var.project_id
+  account_id   = "agy-alerts-sa-${var.environment}"
+  display_name = "Antigravity Pub/Sub Budget Alert Delivery SA"
+}
+
 resource "google_service_account" "test_vm_sa" {
   count        = var.enable_test_vm ? 1 : 0
   project      = var.project_id

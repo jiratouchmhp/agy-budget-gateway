@@ -3,6 +3,7 @@ import {
   TOOL_CATEGORY_LABELS,
   ToolAnalyticsQuerySchema,
   ToolLogsQuerySchema,
+  UsageAnalyticsQuerySchema,
   buildToolsExportCsv,
   coalesceToolUsageEvents,
   computeToolAnalytics,
@@ -14,15 +15,10 @@ import {
   type ToolLeaderboardRow,
   type ToolScopeBreakdownRow,
   type ToolUsageAnalyticsResponse,
-  type UsageTimeRange,
 } from '@agy/shared';
 import type { BigQueryToolAnalyticsRollup } from '../services/bigqueryTelemetry.js';
-import {
-  getDateKeyInTz,
-  getLocalMidnightIsoInTz,
-  getUtcDateKey,
-  normalizeTimeZone,
-} from '../services/budgetEngine.js';
+import { normalizeBillingCycleStartDay, normalizeTimeZone } from '../services/budgetEngine.js';
+import { resolveUsageWindow } from '../services/telemetryAggregator.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -30,73 +26,11 @@ import {
   type AppServices,
 } from './context.js';
 
-function computeToolRangeWindow(
-  range: UsageTimeRange,
-  now: Date,
-  timeZone: string,
-  explicitMonth?: string,
-): {
-  sinceIso: string;
-  untilIso?: string;
-  dayKeys: string[];
-  previousSinceIso: string;
-  previousUntilIso: string;
-} {
-  const todayKey = getDateKeyInTz(now, timeZone);
-  const [ty, tm, td] = todayKey.split('-').map(Number);
-  const todayUtc = new Date(Date.UTC(ty, tm - 1, td));
-  let startUtc: Date;
-  let endUtc: Date = todayUtc;
-  let boundedUntil: string | undefined;
-
-  if (explicitMonth && /^\d{4}-\d{2}$/.test(explicitMonth)) {
-    const [ey, em] = explicitMonth.split('-').map(Number);
-    startUtc = new Date(Date.UTC(ey, em - 1, 1));
-    const lastOfMonth = new Date(Date.UTC(ey, em, 0));
-    if (lastOfMonth.getTime() < todayUtc.getTime()) {
-      endUtc = lastOfMonth;
-      const nextMonth = new Date(Date.UTC(ey, em, 1));
-      boundedUntil = getLocalMidnightIsoInTz(getUtcDateKey(nextMonth), timeZone);
-    }
-  } else if (range === 'last_month') {
-    startUtc = new Date(Date.UTC(ty, tm - 2, 1));
-    endUtc = new Date(Date.UTC(ty, tm - 1, 0));
-    const thisMonthStart = new Date(Date.UTC(ty, tm - 1, 1));
-    boundedUntil = getLocalMidnightIsoInTz(getUtcDateKey(thisMonthStart), timeZone);
-  } else if (range === '1d') {
-    startUtc = todayUtc;
-  } else if (range === '7d') {
-    startUtc = new Date(Date.UTC(ty, tm - 1, td - 6));
-  } else if (range === '14d') {
-    startUtc = new Date(Date.UTC(ty, tm - 1, td - 13));
-  } else if (range === '30d') {
-    startUtc = new Date(Date.UTC(ty, tm - 1, td - 29));
-  } else {
-    startUtc = new Date(Date.UTC(ty, tm - 1, 1));
-  }
-
-  const dayKeys: string[] = [];
-  const cursor = new Date(startUtc.getTime());
-  while (cursor.getTime() <= endUtc.getTime()) {
-    dayKeys.push(getUtcDateKey(cursor));
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  const spanDays = Math.max(1, dayKeys.length);
-  const prevStart = new Date(startUtc.getTime());
-  prevStart.setUTCDate(prevStart.getUTCDate() - spanDays);
-
-  const firstDay = dayKeys[0] ?? todayKey;
-  const sinceIso = getLocalMidnightIsoInTz(firstDay, timeZone);
-  const previousSinceIso = getLocalMidnightIsoInTz(getUtcDateKey(prevStart), timeZone);
-
-  return {
-    sinceIso,
-    untilIso: boundedUntil,
-    dayKeys,
-    previousSinceIso,
-    previousUntilIso: sinceIso,
-  };
-}
+/** The tools report covers the same periods as the usage report, also a custom one. */
+const ToolAnalyticsRouteQuerySchema = ToolAnalyticsQuerySchema.extend({
+  from: UsageAnalyticsQuerySchema.shape.from,
+  to: UsageAnalyticsQuerySchema.shape.to,
+});
 
 function roundToolMetric(val: number, decimals = 4): number {
   const f = 10 ** decimals;
@@ -355,7 +289,7 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
     req: FastifyRequest,
     reply: FastifyReply,
   ) => {
-    const query = parseOrReply(ToolAnalyticsQuerySchema, req.query, reply);
+    const query = parseOrReply(ToolAnalyticsRouteQuerySchema, req.query, reply);
     if (!query) return null;
 
     const authUser = getAuthenticatedUser(req);
@@ -457,7 +391,12 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
     for (const u of users) scopeLabels.set(u.userId, { name: u.displayName || u.email, subtitle: u.email });
 
     const now = new Date();
-    const win = computeToolRangeWindow(query.range, now, tz, query.month);
+    const win = resolveUsageWindow(
+      query,
+      now,
+      tz,
+      normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
+    );
     const useBq = services.bqTelemetry.isToolUsageEnabled;
 
     const currentFilter = {
@@ -472,7 +411,7 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
     const prevFilter = {
       ...scopeFilter,
       sinceIso: win.previousSinceIso,
-      untilIso: win.previousUntilIso,
+      untilIso: win.sinceIso,
       ...(query.toolCategory !== 'all' ? { toolCategory: query.toolCategory } : {}),
       ...(query.mcpServer ? { mcpServer: query.mcpServer } : {}),
       ...(query.telemetrySource !== 'all' ? { telemetrySource: query.telemetrySource } : {}),

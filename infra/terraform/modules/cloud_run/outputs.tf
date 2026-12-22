@@ -27,3 +27,23 @@ output "control_plane_sa_email" {
   description = "Control Plane service account email (used for Google Admin Console Cloud Identity Groups Reader assignment)."
   value       = var.control_plane_sa_email
 }
+
+output "maintenance_job_name" {
+  description = "Cloud Run job that checks for unusual spend, removes old prompt records, and closes finished top-ups every hour."
+  value       = google_cloud_run_v2_job.maintenance.name
+}
+
+output "alert_push_base_url" {
+  description = "Cloud Run address of the Gateway for budget alert deliveries (exported once the Gateway and the Control Plane are ready to take them)."
+  value       = google_cloud_run_v2_service.litellm_gateway.uri
+  depends_on = [
+    google_cloud_run_v2_service.control_plane,
+    google_cloud_run_v2_service_iam_member.gateway_alert_push_invoker,
+  ]
+}
+
+output "alert_push_token" {
+  description = "Token for the delivery address of the budget alert subscription. Empty unless Cloud Run checks callers of the Gateway itself."
+  value       = local.alert_push_token
+  sensitive   = true
+}

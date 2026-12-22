@@ -945,6 +945,8 @@ export interface OpsSettings {
   defaultUserDailyUsdLimit?: number | null;
   /** Configurable fixed-seat benchmark (USD / user / month) for PAYG vs seat ROI calculation. Set 0 to disable. */
   seatBenchmarkUsdPerUser?: number;
+  /** True once an admin has entered the organization's real seat price. The seat comparison stays hidden until then. */
+  seatPriceConfirmed?: boolean;
   /** Target prompt cache hit rate (%) used to quantify missed prompt cache savings in FinOps Efficiency diagnostics. */
   cacheTargetPct?: number;
   /** Hourly single-user USD threshold that flags a potential runaway agentic loop. */
@@ -1025,6 +1027,7 @@ export interface UpdateOpsSettingsInput {
   defaultUserMonthlyUsdLimit?: number;
   defaultUserDailyUsdLimit?: number | null;
   seatBenchmarkUsdPerUser?: number;
+  seatPriceConfirmed?: boolean;
   cacheTargetPct?: number;
   runawayHourlyUsdThreshold?: number;
   runawayHourlyReqThreshold?: number;
@@ -2473,6 +2476,12 @@ export interface OpsCapabilities {
   billingCycleStartDay?: number;
   deployedPromptAuditRetentionDays?: number;
   enabledOidcSources?: EnabledOidcSourceSummary[];
+  /** How alert and report emails leave the platform. `none` means no email is sent. */
+  emailTransport?: EmailTransport;
+  /** SCIM address an outside identity provider can reach. Null when no outside caller can get through. */
+  scimBaseUrl?: string | null;
+  /** True when Google IAP sits in front of the Control Plane, so callers without a Google identity are stopped first. */
+  iapProtected?: boolean;
 }
 
 export interface RevokePhase1KeysResponse {
@@ -2735,6 +2744,7 @@ export interface SpendForecast {
   effectiveBudgetUsd: number | null;
   monthlyUncapped?: boolean;
   avgDailyBurnUsd: number;
+  /** The single month-end forecast shown everywhere. Equals `p50EomUsd`; the likely range is `p10EomUsd` to `p90EomUsd`. */
   projectedEomUsd: number;
   projectedEomPct: number | null;
   projectedDowngradeDate: string | null;
@@ -2889,6 +2899,15 @@ export interface TestWebhookResponse {
   message: string;
 }
 
+export type EmailTransport = 'smtp' | 'webhook' | 'none';
+
+export interface TestEmailResponse {
+  ok: boolean;
+  transport: EmailTransport;
+  recipients: string[];
+  message: string;
+}
+
 export interface RoiSummary {
   cacheSavingsUsd: number;
   downgradeSavingsUsd: number;
@@ -2964,7 +2983,11 @@ export interface TokenUsageAnalyticsResponse {
   guardrails?: {
     blockedCount: number;
     downgradedCount: number;
+    /** People past the first alert threshold of their own daily or monthly cap (same value as `nearCapPeopleCount`). */
     nearCapCount: number;
+    nearCapPeopleCount?: number;
+    /** Teams in the selected scope past the first alert threshold of the team cap. */
+    nearCapTeamsCount?: number;
     pendingTopupsCount: number;
   };
   previousPeriod?: {

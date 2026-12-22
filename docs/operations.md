@@ -32,10 +32,10 @@ curl -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/<USER_UUID>" \
 
 ### FinOps analytics and 3-source PAYG telemetry
 
-Open **Dashboard** (`GET /api/v1/analytics/usage`) to review Vertex AI Pay-As-You-Go spend, adoption, ROI, and Org → BU → Team → User drill-downs across `7d`, `14d`, `30d`, `mtd`, `last_month`, or any billing month (`YYYY-MM`).
+Open **Dashboard** (`GET /api/v1/analytics/usage`) to review Vertex AI Pay-As-You-Go spend, adoption, savings, and Org → BU → Team → User drill-downs across `7d`, `14d`, `30d`, `mtd`, `last_month`, or any billing month (`YYYY-MM`).
 
-- **ROI benchmark:** Compares actual spend against Prompt Cache savings, 90% Auto-Downgrade savings, and a configurable Fixed-Seat Benchmark (`seatBenchmarkUsdPerUser` in **Gateway → Guardrails & Settings → Guardrails & Models**, default `$30/user/mo`; `$0` disables).
-- **Token anatomy & forecasting:** Breaks each call into Uncached Input, Cached Input (90–95% discount), Output, and Thinking tokens with exact USD cost. Includes additive `tok/s` and `TPM` velocity, a 90-day heatmap, `Bars` / `K-Line (OHLC)` views, EOM projections, `2x` 7-day spike flags, and formula-safe CSV exports.
+- **Savings realised:** Adds up what prompt caching and automatic downgrades saved on calls that were charged. A comparison with buying seats appears only after an admin has entered your own seat price in **Gateway → Guardrails & Settings → Telemetry & Alerts**. It counts active people only. Leave the price blank to hide it.
+- **Token anatomy & forecasting:** Breaks each call into Uncached Input, Cached Input (90–95% discount), Output, and Thinking tokens with exact USD cost. Includes additive `tok/s` and `TPM` velocity, a 90-day heatmap, `Bars` / `K-Line (OHLC)` views, one month-end forecast with a likely range, `2x` 7-day spike flags, and formula-safe CSV exports.
 - **Role isolation:** Applies equally across all three sources (`developer` sees self; `team_manager` sees own team; `finops_viewer`, `bu_admin`, and `org_admin` see the whole org).
 
 Click **Unified PAYG** in the top filter bar to check source health, inspect `Logs ↔ LiteLLM` drift, or isolate one source:
@@ -66,9 +66,9 @@ curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/emergency" \
   -d '{"scopeType":"team","scopeId":"<TEAM_ID>","amountUsd":500,"durationDays":3,"reason":"SEV-1 mitigation","operatorEmail":"oncall@company.com"}'
 ```
 
-### Alert webhooks, FinOps operating cadence, and Pub/Sub DLQ
+### Alert settings and FinOps operating cadence
 
-Configure Slack/Teams webhooks (verify via `POST /api/v1/ops/test-webhook`), default new-user caps, `seatBenchmarkUsdPerUser`, efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), reset timezone, and distribution settings in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts via `POST /api/v1/logs/alerts/:alertId/ack` or `.../ack-all`. **My Workspace** (`/?mode=portal`) supports English (`en`) and Thai (`th-TH`).
+Configure Slack/Teams webhooks (verify via `POST /api/v1/ops/test-webhook`), alert email recipients (see [Set up alert emails](#set-up-alert-emails)), default new-user caps, `seatBenchmarkUsdPerUser`, efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), reset timezone, and distribution settings in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts via `POST /api/v1/logs/alerts/:alertId/ack` or `.../ack-all`. **My Workspace** (`/?mode=portal`) supports English (`en`) and Thai (`th-TH`).
 
 | Cadence | Console View & Endpoint | Operational Action |
 | :--- | :--- | :--- |
@@ -76,13 +76,100 @@ Configure Slack/Teams webhooks (verify via `POST /api/v1/ops/test-webhook`), def
 | **Mid-month triage** | **Dashboard → Overview** & **Efficiency & Waste** (`GET /api/v1/analytics/efficiency`) | Inspect Burn-Up and Anatomy views for spikes, review Pareto concentration and runaway bursts, and jump straight to **Trace** or **Cap**. |
 | **Policy modeling** | **Dashboard → What-If Simulator** | Adjust the 4 sliders against live history to estimate savings and see how many users would hit 90% downgrade or 100% hard stop. |
 | **Month-end close** | **Dashboard → Chargeback & FOCUS** (`GET /api/v1/analytics/chargeback`, `.../focus/export.csv`) | Rebalance under-utilized (`<25%`) pools toward constrained (`>=90%`) teams and export FOCUS 1.2 CSV (`ListCost` vs. `EffectiveCost`). |
-| **Self-service coaching** | **My Workspace** (`/?mode=portal`) | Engineers view their 14-day spend sparkline, EOM projection, allowed models, and cache/thinking tips before hitting caps. |
+| **Self-service coaching** | **My Workspace** (`/?mode=portal`) | Engineers view their 14-day spend sparkline, month-end forecast, allowed models, and cache/thinking tips before hitting caps. |
 
-Deduplicated 70%, 85%, 90%, and 100% alerts publish to `agy-budget-alerts-<env>` and deliver to `agy-budget-alerts-sub-<env>` (7-day retention). Messages failing 5 attempts route to dead-letter topic `agy-budget-alerts-dlq-<env>`:
+### How alerts travel
+
+There are two kinds of alerts, and they start in different places.
+
+**Budget alerts** start in the Gateway. It compares a budget with its limits (70%, 85%, 90%, and 100% unless you changed them) when a request comes in. The alert therefore goes out with the next request after a budget has passed a limit, which can be the next morning. The Gateway also raises an alert when one person spends more in an hour than you allow:
+
+1. The Gateway sends the alert to Slack and Teams right away, if they are set up.
+2. It puts the alert in the Pub/Sub topic `agy-budget-alerts-<env>`, together with the names of the channels that accepted it.
+3. Pub/Sub delivers the alert to the Gateway address `/agy-broker/internal/alerts`, and the Gateway hands it to the Control Plane. The detour is needed because Google IAP can protect the Control Plane, and Pub/Sub cannot sign in to IAP. It works the same in every set-up.
+4. The Control Plane checks that the delivery really comes from this installation's Pub/Sub, saves the alert, and sends it to the channels it has not reached yet. That always includes email.
+
+**Unusual daily spend** is found by the [hourly checks](#see-whether-the-scheduled-checks-are-running), which send the message themselves.
+
+Each alert is sent once. If the Control Plane is down, Pub/Sub tries again for about 15 minutes. After five failed attempts it moves the alert to `agy-budget-alerts-dlq-sub-<env>` and keeps it there for 7 days. An alert that waited longer than a day is saved in the console, but no longer sent.
+
+To check that alerts arrive, open **Gateway → System Health** and look at **Alert delivery**. It says whether email is set up and when the last alert came in. It warns when alert emails fail, for example because the mail password expired, and when an alert from the Gateway never arrived. In the second case:
 
 ```bash
-gcloud pubsub subscriptions pull "agy-budget-alerts-sub-<ENV>" --project="my-gcp-project" --limit=10
+# 1. Read the alerts that could not be delivered:
+gcloud pubsub subscriptions pull "agy-budget-alerts-dlq-sub-<ENV>" --project="my-gcp-project" --limit=10
+
+# 2. Find out why the Control Plane turned them away:
+gcloud logging read 'resource.labels.service_name="agy-control-plane-<ENV>" AND jsonPayload.message="Alert delivery rejected"' \
+  --project="my-gcp-project" --limit=10 --format="value(timestamp,jsonPayload.code,jsonPayload.reason)"
+
+# 3. After fixing the cause, send an alert again (paste the DATA column from step 1):
+gcloud pubsub topics publish "agy-budget-alerts-<ENV>" --project="my-gcp-project" --message='<DATA>'
 ```
+
+Acknowledging the alert in **Access → Audit & Traces** also clears the warning.
+
+### Set up alert emails
+
+Until a mail server or an email service is set up, nobody receives an alert by email. The settings page and System Health both say so.
+
+1. **Store the mail password.** Use a mail server that accepts port 587 or 465. Google Cloud blocks port 25 to the internet, so that port only works for a server in your own network. Put the password in Secret Manager, never in a file:
+
+   ```bash
+   printf '%s' '<MAIL_PASSWORD>' | gcloud secrets create "agy-smtp-password-<ENV>" --data-file=- --replication-policy=automatic --project="my-gcp-project"
+   ```
+
+2. **Add the mail server** to `environments/<env>/deploy.env`. Most providers only accept a sender address that you have verified with them:
+
+   ```bash
+   SMTP_HOST="smtp.example.com"
+   SMTP_PORT="587"
+   SMTP_FROM="ai-budget@example.com"
+   SMTP_USER="ai-budget@example.com"
+   SMTP_PASSWORD_SECRET_ID="agy-smtp-password-<ENV>"
+   ```
+
+   Leave out the last two lines for a relay that trusts your network address instead of a password.
+
+3. **Deploy:** `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env --skip-build`.
+4. **Save the recipients** in **Gateway → Guardrails & Settings → Telemetry & Alerts → Alert email recipients**.
+5. **Press "Send test email".** It sends a real message through the same path as every alert, and shows what the mail server answered.
+
+| The test says | What to do |
+| :--- | :--- |
+| Email is not set up yet | The settings from step 2 did not reach the Control Plane. Check `deploy.env` and deploy again. |
+| Could not connect to … on port … | The host name or port is wrong, or a firewall is in the way. |
+| The encrypted connection to … failed | The port and the server do not match. Use `465` if the server encrypts from the start, and `587` otherwise. |
+| The mail server did not accept the user name or password | Correct the password with `gcloud secrets versions add`, then [roll the Control Plane](#rotating-platform-secrets-and-agy-broker-signing-key-env). |
+| The security certificate of … is not trusted | Use the host name that is on the server's certificate, not its IP address. The platform sends a password only to a server with a publicly trusted certificate, not one from your company's own authority. |
+| It refused … (550 …) | That address does not exist at your mail provider. The other recipients got the message. |
+| The mail server accepted the test | The message left the platform. If it does not arrive, check the spam folder and whether the sender's domain allows this mail server (SPF and DKIM). |
+
+If your company sends email through a web service instead, set `ALERT_EMAIL_WEBHOOK_URL` (it must start with `https://`). The platform posts JSON with `to`, `subject`, `text`, and `html`, plus `from` when you set `SMTP_FROM`. If the service needs a bearer token, store it in Secret Manager and set `ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID` to the secret's name. The web service is used when both are set.
+
+### See whether the scheduled checks are running
+
+Three checks run at five past every hour, without anyone pressing a button:
+
+- **Unusual spend.** Compares each person, team, business unit, and organization with their own normal weekday or weekend, and sends one message about a sudden rise. The message names who started it, and lists the team, unit, and organization totals that went up with it. Everything found in the same hour goes into the same message. A rise that lasts for hours or days is reported once. You hear about it again if spend goes back to normal and then rises again, or if it goes on after someone marked it as resolved in **Dashboard → Efficiency & Waste**. The first run also lists unusual days of the past five weeks there, but sends no messages about them.
+- **Old prompt records.** Removes records that are older than your retention setting.
+- **Finished top-ups.** Closes top-ups whose end date has passed.
+
+Open **Gateway → System Health** and look at **Scheduled checks**. It shows when they last ran and what they found. It warns when they have never run, when the last run is more than 3 hours old, and when one of them failed.
+
+```bash
+# Run them now:
+gcloud run jobs execute "agy-maintenance-job-<ENV>" --region="<REGION>" --project="my-gcp-project" --wait
+
+# See which check failed, and why:
+gcloud logging read 'resource.labels.job_name="agy-maintenance-job-<ENV>" AND jsonPayload.event="maintenance_task_failed"' \
+  --project="my-gcp-project" --limit=5 --format="value(timestamp,jsonPayload.task,jsonPayload.error)"
+
+# Make sure the hourly schedule exists and is not paused:
+gcloud scheduler jobs describe "agy-maintenance-<ENV>" --location="<REGION>" --project="my-gcp-project" --format="value(state,schedule,lastAttemptTime)"
+```
+
+An installation without Cloud Scheduler runs the same checks inside the Control Plane. Set `DISABLE_IN_PROCESS_MAINTENANCE=true` to turn that off when something else starts `node apps/api/dist/maintenanceJob.js` for you.
 
 ## 2. Model Catalog, Live Onboarding, and Credential Rotation
 
@@ -204,6 +291,31 @@ Connect multiple identity providers in **Access → Identity & SSO** (`/api/v1/i
 | **Conflict precedence** (`multiIdpConflictPolicy`) | `source_priority` *(default)* lets the lowest integer `priority` own BU, Team, and Role. `highest_privilege` keeps the highest active mapped role. `manual_review` flags `identityConflict=true` for admin resolution (`POST /api/v1/identity/users/:userId/resolve-conflict`). |
 | **Cross-source offboarding** (`crossSourceOffboardPolicy`) | `primary_authoritative` *(default)* unlinks secondary removals (`user_identities.status = 'unlinked'`) and offboards only on primary removal/disable. `all_sources_absent` offboards only when absent everywhere. Manual admin suspension (`statusSource = 'admin'`) always wins. |
 
+### Turn on SCIM
+
+With SCIM, Entra ID or Okta tells the platform about new and removed people itself, so nobody has to wait for the 15-minute sync. When Google IAP protects the Control Plane, an identity provider cannot reach it. The Gateway can pass its calls on, but only after you turn that on:
+
+1. Add `ENABLE_SCIM_RELAY="true"` to `environments/<env>/deploy.env` and run `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env --skip-build`.
+2. Open **Access → Identity & SSO**, edit the identity source, and switch on **Let this provider add and remove people through SCIM**.
+3. Press **Generate SCIM Token** and copy the token. It is shown once. Copy the SCIM address shown next to it as well. It looks like `<GATEWAY_URL>/scim/v2`.
+4. Enter both at your identity provider. In Entra ID they are **Tenant URL** and **Secret token** under **Provisioning**. In Okta they are the SCIM base URL and the bearer token.
+5. Turn off group push there. The platform takes people through SCIM, not groups. New people join the default team of the identity source.
+
+Check the connection before you start provisioning:
+
+```bash
+curl -fsS "${GATEWAY_URL}/scim/v2/Users?count=1" -H "Authorization: Bearer <SCIM_TOKEN>"
+```
+
+| Answer | Meaning |
+| :--- | :--- |
+| `401` | The token is wrong, or SCIM is switched off for that identity source. |
+| `404` | The Gateway does not pass SCIM on. Repeat step 1. |
+| `429` | More than 300 calls a minute from one address, or 20 wrong tokens within 5 minutes. Wait, then try again. |
+| `502` | The Gateway cannot reach the Control Plane. See the [relay smoke tests](#iap-agy-broker-relay-smoke-tests). |
+
+Without Google IAP (`oidc_sso` or `local_pilot`), skip step 1: the console shows the Control Plane address, which works directly. SCIM cannot work while the Gateway asks for client certificates (`enable_gateway_mtls`) or while Cloud Run only lets Google accounts in (`internal_vpc` with `argolis_require_invoker_iam`). Terraform refuses that combination. Use the 15-minute sync there.
+
 ### Closing Phase 1 keys, instant offboarding, and `<1s` device revocation
 
 Once `agy-connect` or corporate mTLS certificates are live, disable Phase 1 static virtual keys in **Gateway → Guardrails & Settings → Workstation Access** (or via API). This sets `allow_phase1_static_keys = false` (`HTTP 403 PHASE1_STATIC_KEYS_DISABLED`), blocks live `phase1_portal` traffic, and deletes `phase1_portal` keys in LiteLLM while keeping `citizen_dpop`, `mtls_cert`, `phase2_broker`, and admin probes intact.
@@ -255,6 +367,7 @@ gcloud run services update "agy-control-plane-<ENV>" --region="<REGION>" --proje
 | `agy-bootstrap-admin-password` | `agy-control-plane` | Applies on bootstrap only when the admin has no password hash yet. |
 | `agy-client-ip-hash-salt` | `agy-litellm-gateway` | Rotates `CLIENT_IP_HASH_SALT` for Plane B SOC `client_ip_hash`. |
 | `agy-broker-signing-key` | `agy-control-plane` | Rotate every 90–180 days (commands below). Zero user re-login. |
+| `agy-smtp-password` (yours) | `agy-control-plane` | Follow your mail provider. Press **Send test email** afterwards. |
 | `agy-ext-*` | None (live API) | Use test-before-rotate in [Section 2](#external-provider-credential-vaulting-and-zero-downtime-rotation). |
 | `agy-litellm-salt-key` | **DO NOT ROTATE** | Breaks decryption of all DB-backed LiteLLM models (see Section 2). |
 | `agy-citizen-id-pepper` | **DO NOT ROTATE MID-COHORT** | Program-epoch secret only (see [Citizen Programs](citizen-programs.md)). |
@@ -304,7 +417,7 @@ CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.<MODEL_ARMOR_LOCA
 
 ### IAP `/agy-broker/*` relay smoke tests
 
-When Cloud Run IAP protects `agy-control-plane-<env>`, unauthenticated downloads and `agy-connect` refreshes route through `${GATEWAY_URL}/agy-broker/*` (see the 17-route allowlist in [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture)). Run these smoke checks after deploys or IAM edits:
+When Cloud Run IAP protects `agy-control-plane-<env>`, unauthenticated downloads and `agy-connect` refreshes route through `${GATEWAY_URL}/agy-broker/*` (see the fixed list of routes in [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture)). Run these smoke checks after deploys or IAM edits:
 
 ```bash
 curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"                                       # 1. IAM ID token relay
@@ -390,7 +503,7 @@ gcloud logging read \
   --format="table(timestamp,protoPayload.methodName,protoPayload.requestMetadata.callerSuppliedUserAgent)"
 
 gcloud logging read \
-  'resource.type=("cloud_run_revision" OR "cloud_run_job") AND (resource.labels.service_name=("agy-litellm-gateway-<ENV>" OR "agy-control-plane-<ENV>") OR resource.labels.job_name="agy-idp-directory-sync-job-<ENV>") AND severity>=WARNING' \
+  'resource.type=("cloud_run_revision" OR "cloud_run_job") AND (resource.labels.service_name=("agy-litellm-gateway-<ENV>" OR "agy-control-plane-<ENV>") OR resource.labels.job_name=("agy-idp-directory-sync-job-<ENV>" OR "agy-maintenance-job-<ENV>")) AND severity>=WARNING' \
   --project="my-gcp-project" --limit=50
 ```
 
@@ -404,7 +517,7 @@ Click any row in **Access → Audit & Traces** to open the 3-tier Trace Waterfal
 2. **`bigquery_measured`:** Persisted stage timings (`budget_check_ms`, `model_armor_ms`, `ttft_ms`, `latency_ms`) once Cloud Trace ages out.
 3. **`bigquery_estimated`:** Labeled fallback for pre-migration rows.
 
-Open **Gateway → System Health** (`GET /api/v1/ops/health-summary`) for live dependency pings and 24h SLO metrics, and **Access → Devices & Keys** (`GET /api/v1/broker/devices`, `GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) for device and key audits. Terraform (`enable_monitoring_alerts = true`) creates 4 Cloud Monitoring alerts (Gateway `5xx`, Control Plane `5xx`, Pub/Sub DLQ backlog, IdP Sync failure) routed to `alert_notification_email` (or `admin_user_email`).
+Open **Gateway → System Health** (`GET /api/v1/ops/health-summary`) for live dependency pings and 24h SLO metrics, and **Access → Devices & Keys** (`GET /api/v1/broker/devices`, `GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) for device and key audits. Terraform (`enable_monitoring_alerts = true`) creates 9 Cloud Monitoring alerts: errors in the Gateway and the Control Plane, slow Gateway answers, Redis memory, Cloud SQL CPU and disk, budget alerts that could not be delivered, and failures of the directory sync and the hourly checks. They go to `alert_notification_email` (or `admin_user_email`).
 
 ### Dual-layer tool-level telemetry
 
@@ -462,6 +575,8 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 | Gateway `403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | `enforceAntigravityClientOnly` enabled and caller omitted Antigravity paths/headers | Route through Antigravity via `agy-connect`, or disable `enforceAntigravityClientOnly` in `PUT /api/v1/ops/settings`. |
 | Partner handoff `401` (`ASSERTION_REPLAYED` / `ASSERTION_TTL_EXCEEDED`) | Reused `jti`, or assertion JWT `exp - iat > 300s` | Mint a fresh UUID `jti` per call and keep assertion TTL `<= 300` seconds. |
 | `/agy-broker/*` returns `502` or `503` | `CONTROL_PLANE_INTERNAL_URL` missing on Gateway, or `agy-gateway-sa-<env>` lacks invoker/IAP roles | Verify Gateway env vars and Control Plane IAM/IAP bindings in `modules/cloud_run`, then test `curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"`. |
+| No alert emails | No mail server set up, no recipients saved, or alerts are not collected | Read **Alert delivery** in **Gateway → System Health**, then follow [Set up alert emails](#set-up-alert-emails) or [How alerts travel](#how-alerts-travel). |
+| **Scheduled checks** warns in System Health | The hourly job is missing, paused, or failing | Follow [See whether the scheduled checks are running](#see-whether-the-scheduled-checks-are-running). |
 | Control Plane API `401` | Expired `agy_session` cookie, missing Bearer JWT under `OIDC_ENFORCE=true`, or missing IAP headers | Sign in again via SSO or `/api/v1/auth/login`; verify `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, or `TRUST_IAP_HEADERS=true`. |
 | Admin Console `302` or `403` | Missing from `iap_access_members`, unmapped IdP group under `deny` (`UNMAPPED_IDP_GROUP`), retired bootstrap password (`BOOTSTRAP_ADMIN_RETIRED`), `FORBIDDEN_ROLE`, or `USER_INACTIVE` | Add principal to `iap_access_members` and redeploy (`--skip-build`); add user to mapped group; use SSO once bootstrap is retired; verify role/status. |
 | Directory sync reports `jit_claims_only` or 0 groups | Missing Google Admin **Groups Reader** on `agy-control-plane-sa-<env>`, unset `gcpCustomerId`, missing Entra consent (`GroupMember.Read.All` / `User.Read.All`), placeholder secret, or `generic_oidc` active | Call `GET /api/v1/identity/discover-groups` and follow `warning` / `actionRequired`; grant directory roles and upload the real client secret. |

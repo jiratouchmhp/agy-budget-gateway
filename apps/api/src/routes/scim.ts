@@ -6,10 +6,12 @@ import {
   type Team,
   type User,
 } from '@agy/shared';
+import { readCallerBearer } from '../services/googleOidc.js';
 import { isEmailDomainAllowedForSource } from '../services/multiIdpUserResolver.js';
 import {
   isCohortExpired,
   recordAdminAudit,
+  resolvePublicEndpoints,
   wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
@@ -75,12 +77,6 @@ function sendScimError(
   });
 }
 
-function extractBearerToken(req: FastifyRequest): string {
-  const raw = req.headers.authorization;
-  const header = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
-  return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
-}
-
 function hashScimToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
 }
@@ -90,7 +86,7 @@ async function authenticateScimRequest(
   reply: FastifyReply,
   services: AppServices,
 ): Promise<IdpSourceConfig | null> {
-  const rawToken = extractBearerToken(req);
+  const rawToken = readCallerBearer(req.headers);
   if (!rawToken) {
     sendScimError(reply, 401, 'Missing Authorization Bearer SCIM token');
     return null;
@@ -107,6 +103,25 @@ async function authenticateScimRequest(
     return null;
   }
   return source;
+}
+
+/**
+ * The SCIM address to enter at the identity provider. Null when a caller outside Google Cloud cannot
+ * get through: Google IAP or a private network stops it before the request reaches this server.
+ */
+export function resolveScimBaseUrl(
+  opsSettings: Parameters<typeof resolvePublicEndpoints>[0],
+  config: AppServices['config'],
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const isOn = (value: string | undefined) => (value ?? '').trim().toLowerCase() === 'true';
+  const { controlPlaneHost, gatewayPublicHost } = resolvePublicEndpoints(opsSettings, config);
+  const viaGateway = isOn(env.SCIM_RELAY_ENABLED);
+  if (!viaGateway && (config.trustIapHeaders || isOn(env.CONTROL_PLANE_INTERNAL_ONLY))) {
+    return null;
+  }
+  const host = viaGateway ? gatewayPublicHost : controlPlaneHost;
+  return host ? `${host}/scim/v2` : null;
 }
 
 function deriveBaseScimUrl(req: FastifyRequest, services: AppServices): string {
@@ -508,6 +523,7 @@ async function applyScimUserStateUpdate(params: {
       }
 
       await ensureUserDefaultPolicyAndRedisSync(services, currentUser, source);
+      await services.budgetEngine.restoreUserInRedis(currentUser.userId);
       await recordAdminAudit(services, req, {
         action: 'user.scim_reactivated',
         targetType: 'user',

@@ -81,7 +81,10 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.tool_usage_events` (
   attributed_usd         NUMERIC,
   generator_invocations  INT64,
   programming_language   STRING,
-  termination_reason     STRING
+  termination_reason     STRING,
+  repo_slug              STRING,
+  project_tag            STRING,
+  workflow_type          STRING
 )
 PARTITION BY DATE(event_ts)
 CLUSTER BY org_id, bu_id, team_id, tool_name;

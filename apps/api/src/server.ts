@@ -33,6 +33,7 @@ import { IdpAdapter, type VerifiedOidcClaims } from './services/idpAdapter.js';
 import { startIdpAutoSyncScheduler } from './services/idpAutoSyncScheduler.js';
 import { IdpDirectorySyncService } from './services/idpDirectorySync.js';
 import { LiteLlmClient, LiteLlmUpstreamError, type FetchImpl } from './services/litellmClient.js';
+import { startMaintenanceScheduler } from './services/maintenance.js';
 import {
   FixedWindowRateLimiter,
   extractClientIp,
@@ -671,6 +672,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname === '/api/v1/ops/export-config' ||
     pathname === '/api/v1/ops/import-config' ||
     pathname === '/api/v1/ops/test-webhook' ||
+    pathname === '/api/v1/ops/test-email' ||
     pathname === '/api/v1/ops/revoke-phase1-keys' ||
     // Covers POST/PATCH/DELETE on /api/v1/hierarchy/orgs(/:orgId) and /api/v1/hierarchy/bus(/:buId)
     pathname.startsWith('/api/v1/hierarchy/orgs') ||
@@ -1840,9 +1842,11 @@ export async function buildApp(
   }
 
   const idpAutoSync = startIdpAutoSyncScheduler(services);
+  const maintenance = startMaintenanceScheduler(services);
 
   app.addHook('onClose', async () => {
     idpAutoSync.stop();
+    maintenance.stop();
     await rateLimiter.close();
     await budgetEngine.close();
     await repo.close();

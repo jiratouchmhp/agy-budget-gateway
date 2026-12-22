@@ -304,6 +304,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     default_user_monthly_usd_limit  NUMERIC(12, 4) NOT NULL DEFAULT 100,
     default_user_daily_usd_limit    NUMERIC(12, 4) DEFAULT 25,
     seat_benchmark_usd_per_user     NUMERIC(12, 4) NOT NULL DEFAULT 30,
+    seat_price_confirmed            BOOLEAN NOT NULL DEFAULT FALSE,
     cache_target_pct                INT NOT NULL DEFAULT 70,
     runaway_hourly_usd              NUMERIC(10, 2) NOT NULL DEFAULT 15,
     runaway_hourly_req              INT NOT NULL DEFAULT 30,

@@ -2,20 +2,24 @@ import type { FastifyInstance } from 'fastify';
 import {
   ChargebackQuerySchema,
   EFFORT_TIER_LABELS,
+  FORECAST_HISTORY_DAYS,
   FinOpsEfficiencyQuerySchema,
   SendFinOpsDigestInputSchema,
+  addDaysToDateKey,
   buildFocus12Csv,
-  computeCostBreakdown,
-  computeDowngradeSavingsMicroUsd,
+  compareWithSeats,
   computeMissedCacheOpportunityUsd,
   computeSpendConcentration,
   computeSpendDrivers,
+  computeUsageCost,
   computeUtilizationPct,
   extractEffortTier,
+  forecastMonthEnd,
   generateFinOpsRecommendations,
+  getBillingMonthBounds,
   getDefaultModelPricing,
+  getMonthFraction,
   isSafeHttpsIssuerUrl,
-  microUsdToUsd,
   resolveModelAlias,
   type AllocationHealth,
   type ChargebackReportResponse,
@@ -42,14 +46,13 @@ import {
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
-  getBillingMonthInTz,
-  getDateKeyInTz,
   getLocalMidnightIsoInTz,
-  getMonthStartIsoInTz,
-  getUtcDateKey,
+  getMonthKey,
+  getPeriodKeys,
+  normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
-import { fetchUnifiedTelemetry } from '../services/telemetryAggregator.js';
+import { fetchUnifiedTelemetry, resolveUsageWindow } from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
   getAuthenticatedUser,
@@ -213,177 +216,18 @@ function formatDigestMoney(
   return converted < 0 ? `-${sym}${formatted}` : `${sym}${formatted}`;
 }
 
-function computeRangeWindow(
-  range: UsageTimeRange,
+/** The selected period, with its first day and the day after its last one as billing timestamps. */
+function resolveBillingWindow(
+  query: { range: UsageTimeRange; month?: string; from?: string; to?: string },
   now: Date,
   timeZone: string,
-  explicitMonth?: string,
-  customFrom?: string,
-  customTo?: string,
-): {
-  sinceIso: string;
-  dayKeys: string[];
-  previousSinceIso: string;
-  previousKeys: string[];
-  billingPeriodStart: string;
-  billingPeriodEnd: string;
-} {
-  const todayKey = getDateKeyInTz(now, timeZone);
-  const [ty, tm, td] = todayKey.split('-').map(Number);
-  const todayUtc = new Date(Date.UTC(ty, tm - 1, td));
-  let startUtc: Date;
-  let endUtc: Date = todayUtc;
-
-  const parseYmdUtc = (raw?: string): Date | null => {
-    if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
-    const [y, m, d] = raw.split('-').map(Number);
-    const dt = new Date(Date.UTC(y, m - 1, d));
-    return Number.isNaN(dt.getTime()) ? null : dt;
-  };
-
-  if (explicitMonth && /^\d{4}-\d{2}$/.test(explicitMonth)) {
-    const [ey, em] = explicitMonth.split('-').map(Number);
-    startUtc = new Date(Date.UTC(ey, em - 1, 1));
-    const lastOfMonth = new Date(Date.UTC(ey, em, 0));
-    endUtc = lastOfMonth.getTime() < todayUtc.getTime() ? lastOfMonth : todayUtc;
-  } else if (range === 'custom') {
-    const parsedEnd = parseYmdUtc(customTo) ?? todayUtc;
-    const parsedStart =
-      parseYmdUtc(customFrom) ??
-      new Date(
-        Date.UTC(parsedEnd.getUTCFullYear(), parsedEnd.getUTCMonth(), parsedEnd.getUTCDate() - 29),
-      );
-    if (parsedStart.getTime() <= parsedEnd.getTime()) {
-      startUtc = parsedStart;
-      endUtc = parsedEnd;
-    } else {
-      startUtc = parsedEnd;
-      endUtc = parsedStart;
-    }
-    const maxStartMs = endUtc.getTime() - 365 * 86_400_000;
-    if (startUtc.getTime() < maxStartMs) {
-      startUtc = new Date(maxStartMs);
-    }
-  } else if (range === 'last_month') {
-    startUtc = new Date(Date.UTC(ty, tm - 2, 1));
-    endUtc = new Date(Date.UTC(ty, tm - 1, 0));
-  } else if (range === '1d') {
-    startUtc = todayUtc;
-  } else if (range === '7d') {
-    startUtc = new Date(Date.UTC(ty, tm - 1, td - 6));
-  } else if (range === '14d') {
-    startUtc = new Date(Date.UTC(ty, tm - 1, td - 13));
-  } else if (range === '30d') {
-    startUtc = new Date(Date.UTC(ty, tm - 1, td - 29));
-  } else if (range === '90d') {
-    startUtc = new Date(Date.UTC(ty, tm - 1, td - 89));
-  } else if (range === 'qtd') {
-    const qStartMonth0 = Math.floor((tm - 1) / 3) * 3;
-    startUtc = new Date(Date.UTC(ty, qStartMonth0, 1));
-  } else if (range === 'ytd') {
-    startUtc = new Date(Date.UTC(ty, 0, 1));
-  } else if (range === '12m') {
-    startUtc = new Date(Date.UTC(ty, tm - 12, 1));
-  } else {
-    startUtc = new Date(Date.UTC(ty, tm - 1, 1));
-  }
-
-  const dayKeys: string[] = [];
-  const cursor = new Date(startUtc.getTime());
-  while (cursor.getTime() <= endUtc.getTime()) {
-    dayKeys.push(getUtcDateKey(cursor));
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-
-  const spanDays = Math.max(1, dayKeys.length);
-  const prevStart = new Date(startUtc.getTime());
-  prevStart.setUTCDate(prevStart.getUTCDate() - spanDays);
-  const previousKeys: string[] = [];
-  const prevCursor = new Date(prevStart.getTime());
-  for (let i = 0; i < spanDays; i += 1) {
-    previousKeys.push(getUtcDateKey(prevCursor));
-    prevCursor.setUTCDate(prevCursor.getUTCDate() + 1);
-  }
-
-  const firstDay = dayKeys[0] ?? todayKey;
-  const lastDay = dayKeys[dayKeys.length - 1] ?? todayKey;
-  const nextAfterEnd = new Date(Date.parse(`${lastDay}T00:00:00Z`) + 86_400_000)
-    .toISOString()
-    .slice(0, 10);
-
-  return {
-    sinceIso: getLocalMidnightIsoInTz(firstDay, timeZone),
-    dayKeys,
-    previousSinceIso: getLocalMidnightIsoInTz(previousKeys[0] ?? todayKey, timeZone),
-    previousKeys,
-    billingPeriodStart: `${firstDay}T00:00:00Z`,
-    billingPeriodEnd: `${nextAfterEnd}T00:00:00Z`,
-  };
-}
-
-function computeBucketUsdBreakdown(
-  bucket: UsageAnalyticsBucketRow,
-  catalogById: Map<string, ModelCatalogEntry>,
+  billingCycleStartDay: number,
 ) {
-  const resolvedServed = resolveModelAlias(bucket.servedModel);
-  const pricingEntry = catalogById.get(resolvedServed);
-  const bd = computeCostBreakdown({
-    modelId: resolvedServed,
-    inputTokens: bucket.inputTokens,
-    cachedTokens: bucket.cachedInputTokens,
-    outputTokens: bucket.outputTokens,
-    thinkingTokens: bucket.thinkingTokens,
-    pricingEntry,
-  });
-
-  const recordedUsd = Math.max(0, bucket.estimatedUsd);
-  let inputCostUsd = bd.inputCostUsd;
-  let cachedInputCostUsd = bd.cachedInputCostUsd;
-  let outputCostUsd = bd.outputCostUsd;
-  let thinkingCostUsd = bd.thinkingCostUsd;
-  let totalUsd = recordedUsd > 0 ? recordedUsd : bd.costUsd;
-
-  if (recordedUsd > 0 && bd.costUsd > 0 && Math.abs(recordedUsd - bd.costUsd) > 0.000001) {
-    const scale = recordedUsd / bd.costUsd;
-    inputCostUsd = bd.inputCostUsd * scale;
-    cachedInputCostUsd = bd.cachedInputCostUsd * scale;
-    outputCostUsd = bd.outputCostUsd * scale;
-    thinkingCostUsd = bd.thinkingCostUsd * scale;
-  } else if (recordedUsd === 0 && bd.costUsd === 0) {
-    totalUsd = 0;
-  }
-
-  const downgradeSavingsUsd =
-    bucket.budgetAction === 'DOWNGRADE'
-      ? microUsdToUsd(
-          computeDowngradeSavingsMicroUsd({
-            requestedModel: bucket.requestedModel,
-            servedModel: bucket.servedModel,
-            inputTokens: bucket.inputTokens,
-            cachedTokens: bucket.cachedInputTokens,
-            outputTokens: bucket.outputTokens,
-            thinkingTokens: bucket.thinkingTokens,
-            catalogById,
-          }),
-        )
-      : 0;
-
+  const period = resolveUsageWindow(query, now, timeZone, billingCycleStartDay);
   return {
-    resolvedServed,
-    uncachedInputTokens: bd.billableInputTokens,
-    cachedInputTokens: bd.cachedInputTokens,
-    totalInputTokens: bd.billableInputTokens + bd.cachedInputTokens,
-    outputTokens: bd.outputTokens,
-    thinkingTokens: bd.thinkingTokens,
-    totalTokens:
-      bd.billableInputTokens + bd.cachedInputTokens + bd.outputTokens + bd.thinkingTokens,
-    inputCostUsd,
-    cachedInputCostUsd,
-    outputCostUsd,
-    thinkingCostUsd,
-    totalUsd,
-    cacheSavingsUsd: bd.cacheSavingsUsd,
-    downgradeSavingsUsd,
+    ...period,
+    billingPeriodStart: `${period.rangeStartDate}T00:00:00Z`,
+    billingPeriodEnd: `${addDaysToDateKey(period.rangeEndDate, 1)}T00:00:00Z`,
   };
 }
 
@@ -574,22 +418,22 @@ export function buildFocus12RecordsFromBuckets(params: {
   for (const b of buckets) {
     if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
     if (isEphemeralProbeBucket(b)) continue;
-    const calc = computeBucketUsdBreakdown(b, catalogById);
-    const catalogEntry = catalogById.get(calc.resolvedServed);
+    const calc = computeUsageCost(b, catalogById);
+    const catalogEntry = catalogById.get(calc.resolvedModel);
     const pricing =
       catalogEntry ??
-      getDefaultModelPricing(calc.resolvedServed) ?? {
+      getDefaultModelPricing(calc.resolvedModel) ?? {
         inputUsdPer1m: 2.0,
         cachedInputUsdPer1m: 0.2,
         outputUsdPer1m: 10.0,
         thinkingOutputUsdPer1m: 10.0,
       };
-    const provider = inferProvider(calc.resolvedServed, catalogById);
+    const provider = inferProvider(calc.resolvedModel, catalogById);
     const focusProvider = resolveFocusProviderAndService(catalogEntry, provider);
     const contractResolution = resolveEffectiveRateCardAndCommitment({
       usageDate: b.usageDate,
-      resolvedModel: calc.resolvedServed,
-      displayName: catalogEntry?.displayName ?? calc.resolvedServed,
+      resolvedModel: calc.resolvedModel,
+      displayName: catalogEntry?.displayName ?? calc.resolvedModel,
       provider,
       pricingHistoryByModel,
       activeCommitments,
@@ -631,7 +475,7 @@ export function buildFocus12RecordsFromBuckets(params: {
       rateCardUnitPrice: number | null;
     }> = [
       {
-        skuPriceId: `${calc.resolvedServed}:input_uncached`,
+        skuPriceId: `${calc.resolvedModel}:input_uncached`,
         tokens: calc.uncachedInputTokens,
         listUnitPrice: pricing.inputUsdPer1m,
         listCost: (calc.uncachedInputTokens * pricing.inputUsdPer1m) / 1_000_000,
@@ -639,7 +483,7 @@ export function buildFocus12RecordsFromBuckets(params: {
         rateCardUnitPrice: rateCard ? rateCard.inputUsdPer1m : null,
       },
       {
-        skuPriceId: `${calc.resolvedServed}:input_cached`,
+        skuPriceId: `${calc.resolvedModel}:input_cached`,
         tokens: calc.cachedInputTokens,
         listUnitPrice: pricing.inputUsdPer1m, // List price before prompt cache discount
         listCost: (calc.cachedInputTokens * pricing.inputUsdPer1m) / 1_000_000,
@@ -647,7 +491,7 @@ export function buildFocus12RecordsFromBuckets(params: {
         rateCardUnitPrice: rateCard ? rateCard.cachedInputUsdPer1m : null,
       },
       {
-        skuPriceId: `${calc.resolvedServed}:output_visible`,
+        skuPriceId: `${calc.resolvedModel}:output_visible`,
         tokens: calc.outputTokens,
         listUnitPrice: pricing.outputUsdPer1m,
         listCost: (calc.outputTokens * pricing.outputUsdPer1m) / 1_000_000,
@@ -655,7 +499,7 @@ export function buildFocus12RecordsFromBuckets(params: {
         rateCardUnitPrice: rateCard ? rateCard.outputUsdPer1m : null,
       },
       {
-        skuPriceId: `${calc.resolvedServed}:output_thinking`,
+        skuPriceId: `${calc.resolvedModel}:output_thinking`,
         tokens: calc.thinkingTokens,
         listUnitPrice: listThinkingRate,
         listCost: (calc.thinkingTokens * listThinkingRate) / 1_000_000,
@@ -709,7 +553,7 @@ export function buildFocus12RecordsFromBuckets(params: {
         PublisherName: publisherNameForProvider(provider),
         ServiceCategory: 'AI and Machine Learning',
         ServiceName: focusProvider.serviceName as Focus12Record['ServiceName'],
-        SkuId: calc.resolvedServed,
+        SkuId: calc.resolvedModel,
         SkuPriceId: comp.skuPriceId,
         PricingCategory: pricingCategory,
         PricingUnit: '1M Tokens',
@@ -748,25 +592,29 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const runawayUsdThreshold = opsSettings.runawayHourlyUsdThreshold ?? 15;
     const runawayReqThreshold = opsSettings.runawayHourlyReqThreshold ?? 30;
 
-    const { sinceIso, dayKeys, previousSinceIso, previousKeys } = computeRangeWindow(
-      query.range,
+    const {
+      sinceIso,
+      dayKeys,
+      previousSinceIso,
+      previousKeys,
+      rangeStartDate,
+      rangeEndDate,
+    } = resolveUsageWindow(
+      query,
       now,
       timeZone,
-      query.month,
-      query.from,
-      query.to,
+      normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
     );
-    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
-    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
     const fetchSinceIso = [sinceIso, previousSinceIso].sort()[0];
     const thirtyDaysAgoIso = new Date(now.getTime() - 30 * 86_400_000).toISOString();
 
-    const [tree, catalog, allActiveOrgUsers, approvedTopups30d, activePhase1Keys] =
+    const [tree, catalog, allActiveOrgUsers, activeTopups, expiredTopups, activePhase1Keys] =
       await Promise.all([
         buildHierarchyTree(services, { includeUsers: false, authUser }),
         services.repo.listModels(),
         services.repo.listUsers({ status: 'active' }),
         services.repo.listTopUpRequests({ status: 'approved' }),
+        services.repo.listTopUpRequests({ status: 'expired' }),
         services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
       ]);
 
@@ -985,7 +833,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     for (const b of unified.activeBuckets) {
       if (isEphemeralProbeBucket(b)) continue;
-      const calc = computeBucketUsdBreakdown(b, catalogById);
+      const calc = computeUsageCost(b, catalogById);
 
       const childKey =
         childScopeType === 'bu' ? b.buId : childScopeType === 'team' ? b.teamId : b.userId;
@@ -994,8 +842,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         prevTotalUsd += calc.totalUsd;
         prevTotalTokens += calc.totalTokens;
         prevModelUsd.set(
-          calc.resolvedServed,
-          (prevModelUsd.get(calc.resolvedServed) ?? 0) + calc.totalUsd,
+          calc.resolvedModel,
+          (prevModelUsd.get(calc.resolvedModel) ?? 0) + calc.totalUsd,
         );
         if (childKey) {
           prevScopeDriverMap.set(childKey, (prevScopeDriverMap.get(childKey) ?? 0) + calc.totalUsd);
@@ -1014,7 +862,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       totalOutputCostUsd += calc.outputCostUsd;
       totalThinkingCostUsd += calc.thinkingCostUsd;
 
-      const m = modelAgg.get(calc.resolvedServed) ?? {
+      const m = modelAgg.get(calc.resolvedModel) ?? {
         requestCount: 0,
         uncachedInputTokens: 0,
         cachedInputTokens: 0,
@@ -1036,7 +884,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       m.outputCostUsd += calc.outputCostUsd;
       m.thinkingCostUsd += calc.thinkingCostUsd;
       m.totalUsd += calc.totalUsd;
-      modelAgg.set(calc.resolvedServed, m);
+      modelAgg.set(calc.resolvedModel, m);
 
       const tier = extractEffortTier(b.requestedModel);
       const ef = effortAgg.get(tier) ?? {
@@ -1067,8 +915,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         const uAgg = userSpendMap.get(b.userId) ?? { usd: 0, modelUsd: new Map() };
         uAgg.usd += calc.totalUsd;
         uAgg.modelUsd.set(
-          calc.resolvedServed,
-          (uAgg.modelUsd.get(calc.resolvedServed) ?? 0) + calc.totalUsd,
+          calc.resolvedModel,
+          (uAgg.modelUsd.get(calc.resolvedModel) ?? 0) + calc.totalUsd,
         );
         userSpendMap.set(b.userId, uAgg);
       }
@@ -1407,7 +1255,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       string,
       { scopeType: ScopeType; scopeId: string; scopeName: string; count: number; totalUsd: number }
     >();
-    for (const t of approvedTopups30d) {
+    // An expired top-up was approved too, so both count towards "needed N top-ups in 30 days".
+    for (const t of [...activeTopups, ...expiredTopups]) {
       if (t.createdAt < thirtyDaysAgoIso) continue;
       if (scopeType === 'bu' && t.scopeType === 'bu' && t.scopeId !== scopeId) continue;
       if (scopeType === 'team' && t.scopeType === 'team' && t.scopeId !== scopeId) continue;
@@ -1562,16 +1411,15 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const now = new Date();
     const opsSettings = await services.repo.getOpsSettings();
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
-    const { sinceIso, dayKeys, billingPeriodStart, billingPeriodEnd } = computeRangeWindow(
-      query.range,
-      now,
-      timeZone,
-      query.month,
-      query.from,
-      query.to,
-    );
-    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
-    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const {
+      sinceIso,
+      dayKeys,
+      rangeStartDate,
+      rangeEndDate,
+      billingPeriodStart,
+      billingPeriodEnd,
+    } = resolveBillingWindow(query, now, timeZone, billingCycleStartDay);
 
     const [tree, catalog, allActiveOrgUsers, pricingHistory, commitmentPools] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser }),
@@ -1673,7 +1521,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     for (const b of scopedActiveBuckets) {
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
-      const calc = computeBucketUsdBreakdown(b, catalogById);
+      const calc = computeUsageCost(b, catalogById);
       if (scopeType === 'team') {
         const prevT = teamSpend.get(b.teamId) ?? {
           usd: 0,
@@ -1722,12 +1570,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       ts.add(u.userId);
     }
 
-    const daysInWindow = Math.max(1, dayKeys.length);
-    const proration =
-      query.month || query.range === 'last_month' || query.range === '30d'
-        ? 1
-        : Math.max(1 / 30, daysInWindow / 30);
-    const seatBenchmark = opsSettings.seatBenchmarkUsdPerUser ?? 30;
+    const monthFraction = getMonthFraction({
+      range: query.range,
+      month: query.month,
+      dayCount: dayKeys.length,
+      billingMonth: getMonthKey(now, timeZone, billingCycleStartDay),
+      billingCycleStartDay,
+    });
 
     // Group BUs (or single Team when team-clamped) by Cost Center
     const ccGroups = new Map<
@@ -1848,10 +1697,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
           strandedBudgetUsd += Math.max(0, g.effectiveBudgetUsd - g.actualSpendUsd);
         }
 
-        const paygVsSeatsSavingsUsd =
-          seatBenchmark > 0 && g.provisionedUsers > 0
-            ? Number((g.provisionedUsers * seatBenchmark * proration - g.actualSpendUsd).toFixed(2))
-            : null;
+        const { savingsUsd: paygVsSeatsSavingsUsd } = compareWithSeats({
+          seatPriceConfirmed: opsSettings.seatPriceConfirmed,
+          seatPriceUsd: opsSettings.seatBenchmarkUsdPerUser,
+          activePeople: g.activeUsers,
+          monthFraction,
+          spendUsd: g.actualSpendUsd,
+        });
 
         return {
           costCenter,
@@ -1873,6 +1725,9 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         };
       })
       .sort((a, b) => b.actualSpendUsd - a.actualSpendUsd || b.effectiveBudgetUsd - a.effectiveBudgetUsd);
+
+    // Spend that belongs to no cost center is still spend, so the total here matches the dashboard.
+    totalActual += unallocatedDirectVertexUsd;
 
     const buLookup = new Map(
       Array.from(buById.entries()).map(([id, b]) => [id, { name: b.name, costCenter: b.costCenter }]),
@@ -1942,16 +1797,15 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const now = new Date();
     const opsSettings = await services.repo.getOpsSettings();
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
-    const { sinceIso, dayKeys, billingPeriodStart, billingPeriodEnd } = computeRangeWindow(
-      query.range,
-      now,
-      timeZone,
-      query.month,
-      query.from,
-      query.to,
-    );
-    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
-    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const {
+      sinceIso,
+      dayKeys,
+      rangeStartDate,
+      rangeEndDate,
+      billingPeriodStart,
+      billingPeriodEnd,
+    } = resolveBillingWindow(query, now, timeZone, billingCycleStartDay);
 
     const [tree, catalog, allUsers, pricingHistory, commitmentPools] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser }),
@@ -2075,23 +1929,30 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const now = new Date();
     const opsSettings = await services.repo.getOpsSettings();
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
-    const billingMonth = getBillingMonthInTz(now, timeZone);
-    const monthStartIso = getMonthStartIsoInTz(now, timeZone);
-    const { sinceIso, dayKeys, previousSinceIso, previousKeys } = computeRangeWindow(
-      params.range,
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const { monthKey: billingMonth, monthStartIso } = getPeriodKeys(
       now,
       timeZone,
-      params.month,
-      params.from,
-      params.to,
+      billingCycleStartDay,
     );
-    const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso].sort()[0];
-    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
-    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
-    const todayDate = getDateKeyInTz(now, timeZone);
-    const [ty, tm, td] = todayDate.split('-').map(Number);
-    const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
-    const monthStartDate = `${billingMonth}-01`;
+    const { startDate: monthStartDate, nextStartDate: nextMonthStartDate } = getBillingMonthBounds(
+      billingMonth,
+      billingCycleStartDay,
+    );
+    const {
+      todayKey: todayDate,
+      sinceIso,
+      dayKeys,
+      previousSinceIso,
+      previousKeys,
+      rangeStartDate,
+      rangeEndDate,
+    } = resolveUsageWindow(params, now, timeZone, billingCycleStartDay);
+    const forecastSinceIso = getLocalMidnightIsoInTz(
+      addDaysToDateKey(todayDate, -FORECAST_HISTORY_DAYS),
+      timeZone,
+    );
+    const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso, forecastSinceIso].sort()[0];
 
     const [tree, catalog, allActiveUsers, pendingTopups] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser: params.authUser }),
@@ -2225,8 +2086,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     >();
 
     for (const b of scopedDigestBuckets) {
-      const calc = computeBucketUsdBreakdown(b, catalogById);
-      if (b.usageDate >= monthStartDate) mtdSpendUsd += calc.totalUsd;
+      const calc = computeUsageCost(b, catalogById);
+      if (b.usageDate >= monthStartDate && b.usageDate <= todayDate) mtdSpendUsd += calc.totalUsd;
       recentDays.set(b.usageDate, (recentDays.get(b.usageDate) ?? 0) + calc.totalUsd);
 
       const moverKey =
@@ -2243,13 +2104,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       downgradeSavingsUsd += calc.downgradeSavingsUsd;
       totalInput += calc.totalInputTokens;
       totalCached += calc.cachedInputTokens;
-      const mCache = modelCacheAgg.get(calc.resolvedServed) ?? {
+      const mCache = modelCacheAgg.get(calc.resolvedModel) ?? {
         uncachedInputTokens: 0,
         cachedInputTokens: 0,
       };
       mCache.uncachedInputTokens += calc.uncachedInputTokens;
       mCache.cachedInputTokens += calc.cachedInputTokens;
-      modelCacheAgg.set(calc.resolvedServed, mCache);
+      modelCacheAgg.set(calc.resolvedModel, mCache);
       if (b.userId && scopedUserIds.has(b.userId)) activeUserIds.add(b.userId);
       if (moverKey && (scopeType !== 'team' || scopedUserIds.has(moverKey))) {
         const label =
@@ -2264,23 +2125,24 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     }
 
-    const elapsedFrac = Math.max(0.5, (now.getTime() - Date.parse(monthStartIso)) / 86_400_000);
-    const projectedEomUsd = Number(((mtdSpendUsd / elapsedFrac) * daysInMonth).toFixed(2));
+    const { projectedEomUsd, projectedEomPct } = forecastMonthEnd({
+      dailySpend: Array.from(recentDays, ([date, spendUsd]) => ({ date, spendUsd })),
+      todayKey: todayDate,
+      monthStartDate,
+      nextMonthStartDate,
+      monthToDateUsd: mtdSpendUsd,
+      monthlyCapUsd: effectiveBudgetUsd,
+    });
     const utilizationPct =
       effectiveBudgetUsd && effectiveBudgetUsd > 0
         ? computeUtilizationPct(mtdSpendUsd, effectiveBudgetUsd)
-        : null;
-    const projectedEomPct =
-      effectiveBudgetUsd && effectiveBudgetUsd > 0
-        ? computeUtilizationPct(projectedEomUsd, effectiveBudgetUsd)
         : null;
 
     const todaySpend = recentDays.get(todayDate) ?? 0;
     let prevSum = 0;
     let prevCount = 0;
     for (let i = 1; i <= 7; i += 1) {
-      const k = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - i)));
-      const v = recentDays.get(k) ?? 0;
+      const v = recentDays.get(addDaysToDateKey(todayDate, -i)) ?? 0;
       if (v > 0) {
         prevSum += v;
         prevCount += 1;
@@ -2290,12 +2152,19 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const anomalyRatio = rolling7dAvg > 0 ? Number((todaySpend / rolling7dAvg).toFixed(2)) : 0;
     const anomalyDetected = prevCount >= 3 && todaySpend >= 1 && anomalyRatio >= 2;
 
-    const seatBench = opsSettings.seatBenchmarkUsdPerUser ?? 30;
-    const proration = Math.min(1, Math.max(1 / 30, dayKeys.length / 30));
-    const paygVsSeatsSavingsUsd =
-      seatBench > 0 && scopedUsers.length > 0
-        ? Number((scopedUsers.length * seatBench * proration - windowSpendUsd).toFixed(2))
-        : null;
+    const { savingsUsd: paygVsSeatsSavingsUsd } = compareWithSeats({
+      seatPriceConfirmed: opsSettings.seatPriceConfirmed,
+      seatPriceUsd: opsSettings.seatBenchmarkUsdPerUser,
+      activePeople: activeUserIds.size,
+      monthFraction: getMonthFraction({
+        range: params.range,
+        month: params.month,
+        dayCount: dayKeys.length,
+        billingMonth,
+        billingCycleStartDay,
+      }),
+      spendUsd: windowSpendUsd,
+    });
 
     const topMovers = computeSpendDrivers(curMoverMap, prevMoverMap, 3).map((d) => ({
       label: d.label,
@@ -2425,7 +2294,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     const summaryLines = [
       `*Antigravity FinOps Digest — ${digest.scopeName}* (${digest.periodLabel})`,
-      `• MTD Spend: *${fmtMoney(digest.mtdSpendUsd, 2)}*${digest.effectiveBudgetUsd ? ` / ${fmtMoney(digest.effectiveBudgetUsd, 0)} (${digest.utilizationPct?.toFixed(0)}%)` : ''} · Projected EOM: *${fmtMoney(digest.projectedEomUsd, 0)}*`,
+      `• MTD Spend: *${fmtMoney(digest.mtdSpendUsd, 2)}*${digest.effectiveBudgetUsd ? ` / ${fmtMoney(digest.effectiveBudgetUsd, 0)} (${digest.utilizationPct?.toFixed(0)}%)` : ''} · Month-end forecast: *${fmtMoney(digest.projectedEomUsd, 0)}*`,
       `• Savings: Cache *${fmtMoney(digest.cacheSavingsUsd, 2)}* + Auto-Downgrade *${fmtMoney(digest.downgradeSavingsUsd, 2)}*${digest.paygVsSeatsSavingsUsd !== null ? ` · PAYG vs Seats: *${digest.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}${fmtMoney(Math.abs(digest.paygVsSeatsSavingsUsd), 0)}*` : ''}`,
       `• Adoption: *${digest.activeUsersCount}/${digest.provisionedUsersCount}* active devs · Pending top-ups: *${digest.pendingTopupsCount}* · Runaway bursts: *${digest.runawayBurstsCount}*`,
     ];

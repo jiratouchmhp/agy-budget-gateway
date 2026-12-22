@@ -12,7 +12,11 @@ import {
   type User,
 } from '@agy/shared';
 import { dispatchAlert, type AlertSeverity } from '../services/alertDispatcher.js';
-import { getMonthStartIsoInTz, normalizeTimeZone } from '../services/budgetEngine.js';
+import {
+  getMonthStartIsoInTz,
+  normalizeBillingCycleStartDay,
+  normalizeTimeZone,
+} from '../services/budgetEngine.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -281,6 +285,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       const monthStartIso = getMonthStartIsoInTz(
         now,
         normalizeTimeZone(opsSettings.defaultResetTimezone),
+        normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
       );
       const uniqueTargets = new Map<string, { scopeType: TopUpRequest['scopeType']; scopeId: string }>();
       for (const t of pendingTargets) {
@@ -485,6 +490,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       const monthStartIso = getMonthStartIsoInTz(
         now,
         normalizeTimeZone(opsSettings.defaultResetTimezone),
+        normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
       );
       const priorRequests = await services.repo.listTopUpRequests({
         requesterUserId,

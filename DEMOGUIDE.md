@@ -61,7 +61,7 @@ The TypeScript workspace (`pnpm-workspace.yaml`) shares pricing logic, validatio
 | :--- | :--- |
 | `packages/shared/src/pricing.ts` | Defines the 11-model Vertex AI catalog (Gemini 4 1P plus optional Anthropic, OpenAI, and xAI Model Garden routes), cache discounts, thinking-token rates, long-context multipliers, and integer micro-USD math. |
 | `packages/shared/src/schemas.ts`, `types.ts` | Holds Zod schemas (`BootstrapConfigSchema`), budget policies, IdP configs, partner handoff assertions, and sanitized Tenant Config Export/Import bundles. |
-| `packages/shared/src/finopsEngine.ts`, `toolAnalyticsEngine.ts` | Computes burn-up runway forecasts, Pay-As-You-Go vs. seat ROI deltas, cache and downgrade savings, FOCUS 1.2 rows, and agent tool breakdowns. |
+| `packages/shared/src/finopsEngine.ts`, `toolAnalyticsEngine.ts` | Computes the month-end forecast, cache and downgrade savings, the optional comparison with seats, FOCUS 1.2 rows, and agent tool breakdowns. |
 | `apps/api/Dockerfile` | Builds the Control Plane API and React UI, cross-compiles all 6 `agy-connect` Go binaries, and packages `agy-connect.vsix`, Linux `.deb`/`.rpm` bundles, and a unified `SHA256SUMS` manifest. |
 | `gateway/Dockerfile` | Layers Python callbacks, the Redis Lua script, and LiteLLM proxy config onto the LiteLLM OSS base image (supports pinning an `@sha256:` digest via `LITELLM_BASE_IMAGE`). |
 
@@ -369,7 +369,7 @@ No login is required. The Admin Console opens with full operator privileges (`de
 Before sharing your screen, open `Dashboard → Overview` and verify three things:
 
 1. **Header & scope:** The scope selector shows `Org: Acme Global Financial` (local demo) or your org name (live GCP), with a green status dot beside the avatar and no red error banners.
-2. **KPI strip:** Four cards populate cleanly. In local demo mode you should see `MTD Spend vs. Cap` (`~$13,866 / $25,000`, `55.5% cap`), `PAYG ROI & Savings`, `Adoption & Cost` (`12 / 12 active`), and `Guardrails & Approvals` (`1 Blocked`, `1 downgraded`, `3 pending` top-ups).
+2. **KPI strip:** Four cards populate cleanly. In local demo mode you should see `MTD Spend vs. Cap` (`~$13,866 / $25,000`, `55.5% cap`), `Savings realised`, `Adoption & Cost` (`12 / 12 active`), and `Guardrails & Approvals` (`1 Blocked`, `1 downgraded`, `3 pending` top-ups).
 3. **Catalog & health:** Open **Gateway → Models & Vault** to verify `11 / 11 active routed` models (local) or your live Vertex AI routes (GCP). Glance at **Gateway → System Health** to confirm green checks across dependencies.
 
 ---
@@ -388,11 +388,11 @@ Pick one or two questions tailored to the leaders in the room before sharing you
 
 ### Track A: 10-Minute Executive Briefing (4 Scenes)
 
-#### Scene 1: Executive FinOps & PAYG ROI (~2.5 minutes)
+#### Scene 1: Executive FinOps & Savings (~2.5 minutes)
 
 - **What to Do (Click Sequence):**
-  1. Start on **Dashboard → Overview**. Point out the scope selector (`Org: Acme Global Financial · CC-1000-CORP`), the 4 KPI cards (`MTD Spend vs. Cap`, `PAYG ROI & Savings`, `Adoption & Cost`, `Guardrails & Approvals`), and the **Inference spend trend** chart.
-  2. Click **`Burn-Up`** and **`Savings & ROI`** above the chart to show month-end projections alongside live savings from prompt caching and 90% auto-downgrades.
+  1. Start on **Dashboard → Overview**. Point out the scope selector (`Org: Acme Global Financial · CC-1000-CORP`), the 4 KPI cards (`MTD Spend vs. Cap`, `Savings realised`, `Adoption & Cost`, `Guardrails & Approvals`), and the **Inference spend trend** chart.
+  2. Click **`Burn-Up`** and **`Savings`** above the chart to show the month-end forecast alongside live savings from prompt caching and 90% auto-downgrades.
   3. Open **`Efficiency & Waste`** to show cache hit rates and frontier-vs-Flash token mix. Glance at **`What-If Simulator`** to show how Finance models cap changes before applying them.
   4. Open **`Chargeback & FOCUS`** to show cost-center Budget-vs-Actuals (`CC-2100-PLAT`, `CC-2200-DIGI`, `CC-2300-RISK`) and point to **Export FOCUS 1.2 CSV**.
 - **Expected Visual Outcome:** Clean blue charts show MTD spend (`~$13,866 / $25,000`, `55.5%`), cache savings (`~$3,973`), downgrade savings, BU burn bars, and a cost-center chargeback table ready for FOCUS 1.2 CSV export—with no prompt text anywhere.

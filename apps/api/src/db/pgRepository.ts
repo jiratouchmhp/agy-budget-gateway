@@ -119,11 +119,24 @@ import {
   type UserStatusSource,
 } from '@agy/shared';
 import {
+  ATTRIBUTION_KEY_SQL,
+  ATTRIBUTION_PROJECT_LIMIT,
+  ATTRIBUTION_REPO_LIMIT,
+  ATTRIBUTION_WORKFLOW_LIMIT,
+  COMPLETED_REQUEST_SQL,
+  EXCLUDE_MODEL_CHECKS_SQL,
   defaultSourceNameForProvider,
+  emptyAttribution,
+  listUtcOffsetSteps,
   makeDefaultIdpConfig,
   makeDefaultOpsSettings,
   slugify,
+  summarizeAttribution,
+  utcOffsetCaseSql,
   type ApproveBrokerEnrollmentInput,
+  type AttributionAndOutcomes,
+  type AttributionFilter,
+  type AttributionGroup,
   type BrokerEnrollmentRecord,
   type BrokerEnrollmentStatus,
   type ControlPlaneRepository,
@@ -542,6 +555,23 @@ function toDisplayCurrency(raw: unknown): DisplayCurrency {
   return 'USD';
 }
 
+/** PostgreSQL expression for the local day (`YYYY-MM-DD`) or hour (0-23) of `event_ts`. */
+function localTimeSql(part: 'day' | 'hour', timeZone: string | undefined, sinceIso: string): string {
+  const steps = listUtcOffsetSteps(timeZone, sinceIso);
+  const utcSql = "event_ts AT TIME ZONE 'UTC'";
+  const localSql =
+    steps.length === 0
+      ? utcSql
+      : `(${utcSql}) + (${utcOffsetCaseSql(
+          steps,
+          (iso) => `'${iso}'::timestamptz`,
+          (minutes) => String(minutes),
+        )}) * INTERVAL '1 minute'`;
+  return part === 'day'
+    ? `TO_CHAR(${localSql}, 'YYYY-MM-DD')`
+    : `EXTRACT(HOUR FROM ${localSql})::int`;
+}
+
 function mapOpsRow(r: PgRow): OpsSettings {
   return {
     modelArmorMode: String(r.model_armor_mode) as OpsSettings['modelArmorMode'],
@@ -577,6 +607,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.seat_benchmark_usd_per_user === undefined || r.seat_benchmark_usd_per_user === null
         ? 30
         : toNum(r.seat_benchmark_usd_per_user, 30),
+    seatPriceConfirmed: toBool(r.seat_price_confirmed),
     cacheTargetPct:
       r.cache_target_pct === undefined || r.cache_target_pct === null
         ? 70
@@ -2038,6 +2069,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 100;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_daily_usd_limit NUMERIC(12, 4) DEFAULT 25;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS seat_benchmark_usd_per_user NUMERIC(12, 4) NOT NULL DEFAULT 30;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS seat_price_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS cache_target_pct INT NOT NULL DEFAULT 70;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS runaway_hourly_usd NUMERIC(10, 2) NOT NULL DEFAULT 15;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS runaway_hourly_req INT NOT NULL DEFAULT 30;
@@ -3886,6 +3918,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.seatBenchmarkUsdPerUser !== undefined
           ? input.seatBenchmarkUsdPerUser
           : (current.seatBenchmarkUsdPerUser ?? 30),
+      seatPriceConfirmed: input.seatPriceConfirmed ?? current.seatPriceConfirmed ?? false,
       cacheTargetPct:
         input.cacheTargetPct !== undefined
           ? input.cacheTargetPct
@@ -3990,7 +4023,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
          allow_managed_vault_api_keys,
          default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
-         cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
+         seat_price_confirmed, cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
          bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
          deployment_profile, zero_exposure_broker_enabled, broker_access_token_ttl_seconds,
          broker_refresh_token_ttl_days, max_devices_per_user, enforce_antigravity_client_only,
@@ -4000,7 +4033,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
          min_client_version, billing_cycle_start_day, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, NOW())
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -4018,6 +4051,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          default_user_monthly_usd_limit = EXCLUDED.default_user_monthly_usd_limit,
          default_user_daily_usd_limit = EXCLUDED.default_user_daily_usd_limit,
          seat_benchmark_usd_per_user = EXCLUDED.seat_benchmark_usd_per_user,
+         seat_price_confirmed = EXCLUDED.seat_price_confirmed,
          cache_target_pct = EXCLUDED.cache_target_pct,
          runaway_hourly_usd = EXCLUDED.runaway_hourly_usd,
          runaway_hourly_req = EXCLUDED.runaway_hourly_req,
@@ -4068,6 +4102,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.seatBenchmarkUsdPerUser ?? 30,
+        next.seatPriceConfirmed ?? false,
         next.cacheTargetPct ?? 70,
         next.runawayHourlyUsdThreshold ?? 15,
         next.runawayHourlyReqThreshold ?? 30,
@@ -4482,6 +4517,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         revokedGrantUsd: Number(revokedGrantUsd.toFixed(4)),
       };
     });
+  }
+
+  public async expireApprovedTopUps(now: Date): Promise<number> {
+    const res = await this.query(
+      `UPDATE topup_requests
+       SET status = 'expired'
+       WHERE status = 'approved' AND expires_at IS NOT NULL AND expires_at <= $1::timestamptz`,
+      [now.toISOString()],
+    );
+    return res.rowCount ?? 0;
   }
 
   // Identity Config, Multi-IdP Sources, Group Mappings & User Identities
@@ -5823,9 +5868,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               SUM(CASE WHEN budget_action = 'BLOCK' THEN 1 ELSE 0 END)::int AS blocked_count
        FROM finops_events
        WHERE event_ts >= $1::timestamptz
-         AND SUBSTR(LOWER(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
-         AND SUBSTR(LOWER(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
-         AND LOWER(COALESCE(client_surface, '')) <> 'ops-model-preflight'
+         AND ${EXCLUDE_MODEL_CHECKS_SQL}
        GROUP BY org_id, bu_id, team_id, user_id`,
       [params.monthStartIso],
     );
@@ -5841,9 +5884,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT user_id, SUM(cost_micro_usd)::bigint AS spend_micro
        FROM finops_events
        WHERE event_ts >= $1::timestamptz
-         AND SUBSTR(LOWER(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
-         AND SUBSTR(LOWER(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
-         AND LOWER(COALESCE(client_surface, '')) <> 'ops-model-preflight'
+         AND ${EXCLUDE_MODEL_CHECKS_SQL}
        GROUP BY user_id`,
       [params.dayStartIso],
     );
@@ -5877,7 +5918,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const res = await this.query(
       `SELECT COALESCE(SUM(cost_micro_usd), 0)::bigint AS spend_micro
        FROM finops_events
-       WHERE ${col} = $1 AND event_ts >= $2::timestamptz`,
+       WHERE ${col} = $1 AND event_ts >= $2::timestamptz
+         AND ${EXCLUDE_MODEL_CHECKS_SQL}`,
       [scopeId, sinceIso],
     );
     return toNum(res.rows[0]?.spend_micro, 0);
@@ -5935,8 +5977,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async getUsageAnalyticsBuckets(
     filter: UsageAnalyticsFilter,
+    timeZone?: string,
   ): Promise<UsageAnalyticsBucketRow[]> {
-    const clauses: string[] = ['event_ts >= $1::timestamptz'];
+    const clauses: string[] = ['event_ts >= $1::timestamptz', EXCLUDE_MODEL_CHECKS_SQL];
     const args: unknown[] = [filter.sinceIso];
     const addParam = (val: unknown): string => {
       args.push(val);
@@ -5956,7 +5999,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     }
 
     const res = await this.query(
-      `SELECT TO_CHAR(event_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS usage_date,
+      `SELECT ${localTimeSql('day', timeZone, filter.sinceIso)} AS usage_date,
               org_id, bu_id, team_id, user_id, user_email,
               COALESCE(client_surface, 'antigravity') AS client_surface,
               requested_model, served_model, budget_action,
@@ -5991,6 +6034,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       outputTokens: toNum(r.output_tokens),
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
+      hasSettledCost: true,
       totalLatencyMs: toNum(r.total_latency_ms),
       telemetrySource: 'custom_logs' as const,
       authMethod: 'gateway_key' as const,
@@ -6029,7 +6073,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               COALESCE(SUM(estimated_usd) FILTER (WHERE COALESCE(input_tokens, 0) > 272000), 0)::double precision AS over_272k_usd,
               COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 400)::int AS s400,
               COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 403)::int AS s403,
-              COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 429 OR budget_action = 'BLOCK')::int AS s429,
+              COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 429 OR (budget_action = 'BLOCK' AND COALESCE(http_status, 200) < 400))::int AS s429,
               COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 499)::int AS s499,
               COUNT(*) FILTER (WHERE COALESCE(http_status, 200) >= 500)::int AS s5xx,
               COALESCE(SUM(input_tokens), 0)::bigint AS total_input_tokens
@@ -6120,8 +6164,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     }));
   }
 
-  public async getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]> {
-    const clauses: string[] = ['event_ts >= $1::timestamptz'];
+  public async getHourlyDemandSeries(
+    filter: UsageAnalyticsFilter,
+    timeZone?: string,
+  ): Promise<HourlyDemandPoint[]> {
+    const clauses: string[] = ['event_ts >= $1::timestamptz', EXCLUDE_MODEL_CHECKS_SQL];
     const args: unknown[] = [filter.sinceIso];
     const addParam = (val: unknown): string => {
       args.push(val);
@@ -6141,7 +6188,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     }
 
     const res = await this.query(
-      `SELECT EXTRACT(HOUR FROM event_ts AT TIME ZONE 'UTC')::int AS hr,
+      `SELECT ${localTimeSql('hour', timeZone, filter.sinceIso)} AS hr,
               COUNT(*)::int AS req_count,
               COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
               COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0)::bigint AS total_tokens
@@ -6171,6 +6218,94 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         isOfficeHour: hour >= 9 && hour < 17,
       };
     });
+  }
+
+  public async getAttributionAndOutcomes(
+    filter: AttributionFilter,
+    includeServedModel?: (servedModel: string) => boolean,
+  ): Promise<AttributionAndOutcomes> {
+    const clauses: string[] = ['event_ts >= $1::timestamptz', EXCLUDE_MODEL_CHECKS_SQL];
+    const args: unknown[] = [filter.sinceIso];
+    const addParam = (val: unknown): string => {
+      args.push(val);
+      return `$${args.length}`;
+    };
+
+    if (filter.untilIso) clauses.push(`event_ts < ${addParam(filter.untilIso)}::timestamptz`);
+    if (filter.orgId) clauses.push(`org_id = ${addParam(filter.orgId)}`);
+    if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
+    if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
+    if (filter.userId) clauses.push(`user_id = ${addParam(filter.userId)}`);
+    if (filter.modelId) {
+      const p = addParam(filter.modelId);
+      clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
+    }
+    if (filter.clientSurface) {
+      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+    }
+    if (includeServedModel) {
+      const res = await this.query(
+        `SELECT DISTINCT served_model FROM finops_events WHERE ${clauses.join(' AND ')}`,
+        args,
+      );
+      const models = res.rows
+        .map((r) => String(r.served_model ?? ''))
+        .filter((model) => includeServedModel(model));
+      if (models.length === 0) return emptyAttribution();
+      clauses.push(`served_model = ANY(${addParam(models)}::text[])`);
+    }
+    const where = clauses.join(' AND ');
+
+    const groupBy = async (keySql: string, limit: number): Promise<AttributionGroup[]> => {
+      const res = await this.query(
+        `SELECT ${keySql} AS group_key,
+                COUNT(*)::bigint AS req_count,
+                COALESCE(SUM(input_tokens::bigint + output_tokens + thinking_tokens), 0)::bigint AS total_tokens,
+                COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
+                COUNT(DISTINCT NULLIF(user_id, ''))::bigint AS people_count,
+                COUNT(DISTINCT NULLIF(TRIM(conversation_id), ''))::bigint AS conversation_count
+         FROM finops_events
+         WHERE ${where}
+         GROUP BY 1
+         ORDER BY total_usd DESC, req_count DESC, group_key ASC
+         LIMIT $${args.length + 1}`,
+        [...args, limit],
+      );
+      return res.rows.map((r) => ({
+        key: String(r.group_key),
+        requestCount: toNum(r.req_count),
+        totalTokens: toNum(r.total_tokens),
+        totalUsd: toNum(r.total_usd),
+        peopleCount: toNum(r.people_count),
+        conversationCount: toNum(r.conversation_count),
+      }));
+    };
+
+    const [totalsRes, byRepo, byProject, byWorkflow] = await Promise.all([
+      this.query(
+        `SELECT COUNT(*)::bigint AS req_count,
+                COUNT(*) FILTER (WHERE ${COMPLETED_REQUEST_SQL})::bigint AS completed_count,
+                COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
+                COALESCE(SUM(estimated_usd) FILTER (WHERE NOT (${COMPLETED_REQUEST_SQL})), 0)::double precision AS errored_usd
+         FROM finops_events
+         WHERE ${where}`,
+        args,
+      ),
+      groupBy(ATTRIBUTION_KEY_SQL.repo, ATTRIBUTION_REPO_LIMIT),
+      groupBy(ATTRIBUTION_KEY_SQL.project, ATTRIBUTION_PROJECT_LIMIT),
+      groupBy(ATTRIBUTION_KEY_SQL.workflow, ATTRIBUTION_WORKFLOW_LIMIT),
+    ]);
+    const totals = totalsRes.rows[0];
+
+    return summarizeAttribution(
+      {
+        requestCount: toNum(totals?.req_count),
+        completedRequests: toNum(totals?.completed_count),
+        totalUsd: toNum(totals?.total_usd),
+        erroredUsd: toNum(totals?.errored_usd),
+      },
+      { byRepo, byProject, byWorkflow },
+    );
   }
 
   // Plane B SOC Audit Events

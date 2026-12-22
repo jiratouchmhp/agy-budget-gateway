@@ -771,12 +771,13 @@ export function usePortalLocale(): {
 }
 
 /**
- * Formats the next monthly quota reset date (1st of next calendar month in `timeZone`)
- * for clean display in EN (`Jan 1`) or TH (`1 ม.ค.`).
+ * The day on which monthly budgets start again: the next billing start day in `timeZone`, which is
+ * the 1st unless an admin chose another day. Reads `Jan 1` in English or `1 ม.ค.` in Thai.
  */
 export function formatNextMonthlyResetDate(
   timeZone: string | null | undefined,
   locale: PortalLocale,
+  billingCycleStartDay = 1,
 ): { dateLabel: string; timeZone: string } {
   const safeTz = (timeZone && timeZone.trim()) || 'UTC';
   try {
@@ -785,10 +786,15 @@ export function formatNextMonthlyResetDate(
       timeZone: safeTz,
       year: 'numeric',
       month: '2-digit',
+      day: '2-digit',
     }).formatToParts(now);
     const y = Number(parts.find((p) => p.type === 'year')?.value ?? now.getUTCFullYear());
     const m = Number(parts.find((p) => p.type === 'month')?.value ?? now.getUTCMonth() + 1);
-    const nextMonthUtc = new Date(Date.UTC(y, m, 1, 12, 0, 0));
+    const d = Number(parts.find((p) => p.type === 'day')?.value ?? now.getUTCDate());
+    const isBeforeStartDay = d < billingCycleStartDay;
+    const nextMonthUtc = new Date(
+      Date.UTC(y, isBeforeStartDay ? m - 1 : m, billingCycleStartDay, 12, 0, 0),
+    );
     const dateLabel = new Intl.DateTimeFormat(locale === 'th' ? 'th-TH' : 'en-US', {
       month: 'short',
       day: 'numeric',

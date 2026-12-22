@@ -84,6 +84,16 @@ import { TopUpsPage } from './TopUpsPage';
 
 export type BudgetsTab = 'structure' | 'people' | 'approvals';
 
+type PeopleSort = 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
+
+/** A link can open the directory with `?sort=`, for example with the highest use of a cap first. */
+function readPeopleSort(): PeopleSort {
+  const raw = new URLSearchParams(window.location.search).get('sort');
+  return raw === 'utilization_desc' || raw === 'requests_desc' || raw === 'name_asc'
+    ? raw
+    : 'spend_desc';
+}
+
 interface BudgetsWorkspaceProps {
   initialTab?: BudgetsTab;
   onTabChange?: (tab: BudgetsTab) => void;
@@ -169,6 +179,44 @@ function statusToHealthText(status: BudgetStatus, uncapped?: boolean): string {
   }
 }
 
+type DirectoryPerson = PaginatedUsersResponse['items'][number];
+
+/**
+ * Says when the limit comes from above the person, for example "Team at 72%". Returns null when the
+ * person's own cap is the one that matters, because the status tag already shows that.
+ */
+function describeParentCap(
+  u: DirectoryPerson,
+  capUsageByScopeId: Map<string, number>,
+): string | null {
+  if (!u.effectiveStatus || u.effectiveStatus === 'healthy') return null;
+
+  let scopeLabel: string;
+  let usagePct: number | undefined;
+  switch (u.limitingScope) {
+    case 'team_monthly':
+      scopeLabel = 'Team';
+      usagePct = capUsageByScopeId.get(u.teamId);
+      break;
+    case 'bu_monthly':
+      scopeLabel = 'Unit';
+      usagePct = capUsageByScopeId.get(u.buId);
+      break;
+    case 'org_monthly':
+      scopeLabel = 'Organization';
+      usagePct = capUsageByScopeId.get(u.orgId);
+      break;
+    default:
+      return null;
+  }
+
+  if (usagePct === undefined) {
+    return `${scopeLabel} ${u.effectiveStatus === 'blocked' ? 'at' : 'near'} its cap`;
+  }
+  // Rounded down, so 99.6% never reads as a cap that has been reached.
+  return `${scopeLabel} at ${Math.floor(usagePct)}%`;
+}
+
 /**
  * Unified Budgets & People workspace built for 1,000–50,000+ users:
  * - Structure tab: lightweight Org -> BU -> Team tree (?includeUsers=false, 0 inline users)
@@ -235,9 +283,7 @@ export function BudgetsWorkspace({
   const [roleFilter, setRoleFilter] = useState<UserRole | ''>(initialRoleFilter);
   const [accountStatusFilter, setAccountStatusFilter] = useState<'all' | UserStatus>('active');
   const [budgetFilter, setBudgetFilter] = useState<'all' | BudgetStatus>(initialStatusFilter);
-  const [sortBy, setSortBy] = useState<
-    'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc'
-  >('spend_desc');
+  const [sortBy, setSortBy] = useState<PeopleSort>(readPeopleSort);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
@@ -305,6 +351,16 @@ export function BudgetsWorkspace({
       setActiveTab('people');
     }
   }, [initialStatusFilter]);
+
+  // Keep the directory's sort order in the address, so a link or a reload shows the same list.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (activeTab === 'people' && sortBy !== 'spend_desc') url.searchParams.set('sort', sortBy);
+    else url.searchParams.delete('sort');
+    if (url.href !== window.location.href) {
+      window.history.replaceState(window.history.state, '', url);
+    }
+  }, [activeTab, sortBy]);
 
   useEffect(() => {
     setRoleFilter(initialRoleFilter);
@@ -492,6 +548,13 @@ export function BudgetsWorkspace({
     () => businessUnits.flatMap((bu) => bu.teams.map((t) => ({ ...t, buName: bu.name }))),
     [businessUnits],
   );
+  const capUsageByScopeId = useMemo(() => {
+    const usage = new Map<string, number>();
+    if (primaryOrg) usage.set(primaryOrg.orgId, primaryOrg.utilizationPct);
+    for (const bu of businessUnits) usage.set(bu.buId, bu.utilizationPct);
+    for (const team of allTeams) usage.set(team.teamId, team.utilizationPct);
+    return usage;
+  }, [primaryOrg, businessUnits, allTeams]);
   const manageableTeams = useMemo(
     () =>
       isBuAdmin && currentBuId
@@ -652,9 +715,12 @@ export function BudgetsWorkspace({
   const kpiTotalCount = peopleRes?.facets.total ?? tree?.totals.totalUsers ?? 0;
   const kpiSuspendedCount = peopleRes?.facets.suspended ?? tree?.totals.suspendedUsers ?? 0;
   const kpiOffboardedCount = peopleRes?.facets.offboarded ?? tree?.totals.offboardedUsers ?? 0;
-  const kpiAlertCount = peopleRes?.facets.alert ?? tree?.totals.alertCount ?? 0;
-  const kpiDowngradedCount = peopleRes?.facets.downgraded ?? tree?.totals.downgradedCount ?? 0;
-  const kpiBlockedCount = peopleRes?.facets.blocked ?? tree?.totals.blockedCount ?? 0;
+  // The directory's status counts follow the chosen account status. This card is about active people,
+  // so it does not switch to the suspended or offboarded ones.
+  const capCounts = accountStatusFilter === 'active' ? peopleRes?.facets : undefined;
+  const kpiAlertCount = capCounts?.alert ?? tree?.totals.alertCount ?? 0;
+  const kpiDowngradedCount = capCounts?.downgraded ?? tree?.totals.downgradedCount ?? 0;
+  const kpiBlockedCount = capCounts?.blocked ?? tree?.totals.blockedCount ?? 0;
   const kpiNearOrOverCapCount = kpiAlertCount + kpiDowngradedCount + kpiBlockedCount;
 
   const hasActivePeopleFilters =
@@ -2028,7 +2094,7 @@ export function BudgetsWorkspace({
                   {kpiNearOrOverCapCount.toLocaleString('en-US')}
                 </p>
                 <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-muted">
-                  {kpiAlertCount} alert · {kpiDowngradedCount} downgraded
+                  {kpiAlertCount} near cap · {kpiDowngradedCount} downgraded
                 </p>
               </div>
             </button>
@@ -2155,7 +2221,7 @@ export function BudgetsWorkspace({
                   [
                     ['all', 'All caps', undefined],
                     ['healthy', 'Healthy', peopleRes?.facets.healthy],
-                    ['alert', 'Alert', peopleRes?.facets.alert],
+                    ['alert', 'Near cap', peopleRes?.facets.alert],
                     ['downgraded', 'Downgraded', peopleRes?.facets.downgraded],
                     ['blocked', 'Blocked', peopleRes?.facets.blocked],
                   ] as const
@@ -2622,6 +2688,7 @@ export function BudgetsWorkspace({
                           inActorScope;
                         const userIsLocal = isLocalProvider(u.idpProvider);
                         const isSelected = selectedUserIds.has(u.userId);
+                        const parentCapNote = describeParentCap(u, capUsageByScopeId);
                         const isLastActiveOrgAdmin =
                           u.role === 'org_admin' &&
                           u.userStatus === 'active' &&
@@ -2745,10 +2812,7 @@ export function BudgetsWorkspace({
                             <td className="w-[116px] px-2.5 py-3">
                               {u.monthlyUncapped || u.policy.monthlyUncapped ? (
                                 <>
-                                  <div className="flex justify-between font-mono-tabular text-[11px]">
-                                    <span className="font-medium text-mid">Uncapped</span>
-                                    <span className="text-muted">No cap</span>
-                                  </div>
+                                  <div className="font-mono-tabular text-[11px] text-mid">No cap</div>
                                   <div
                                     aria-label="Uncapped monthly budget"
                                     className="mt-1 h-2 w-full rounded-full bg-well"
@@ -2779,20 +2843,21 @@ export function BudgetsWorkspace({
                               <div className="flex flex-col items-start gap-1">
                                 {u.userStatus === 'active' ? (
                                   <>
-                                    <BudgetStatusTag status={u.effectiveStatus ?? u.status} />
-                                    {u.limitingScope &&
-                                    u.limitingScope !== 'user_monthly' &&
-                                    u.limitingScope !== 'user_daily' &&
-                                    (u.effectiveStatus === 'blocked' ||
-                                      u.effectiveStatus === 'downgraded') ? (
-                                      <StatusTag
-                                        label={`${u.effectiveStatus === 'blocked' ? 'Blocked' : 'Downgraded'} by ${u.limitingScope.toUpperCase()} cap`}
-                                        tone={
+                                    <BudgetStatusTag status={u.status} />
+                                    {parentCapNote ? (
+                                      <span
+                                        data-testid={`people-parent-cap-${u.userId}`}
+                                        className={cn(
+                                          'text-[11.5px] font-medium',
                                           u.effectiveStatus === 'blocked'
-                                            ? 'blocked'
-                                            : 'downgraded'
-                                        }
-                                      />
+                                            ? 'text-status-blocked'
+                                            : u.effectiveStatus === 'downgraded'
+                                              ? 'text-status-downgraded'
+                                              : 'text-status-alert',
+                                        )}
+                                      >
+                                        {parentCapNote}
+                                      </span>
                                     ) : null}
                                   </>
                                 ) : (

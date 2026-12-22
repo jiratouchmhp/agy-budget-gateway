@@ -20,8 +20,6 @@ import {
   type IdpProvider,
   type OpsSettings,
   type OrgNode,
-  type PaginatedUsersFacets,
-  type PaginatedUsersResponse,
   type PortalAuthSource,
   type ScopeBudgetMetrics,
   type ScopeType,
@@ -42,9 +40,8 @@ import type { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js'
 import type { BrokerCryptoService } from '../services/brokerCrypto.js';
 import type { CloudTraceClient } from '../services/cloudTraceClient.js';
 import {
-  getBillingMonthInTz,
-  getDayStartIsoInTz,
-  getMonthStartIsoInTz,
+  getPeriodKeys,
+  normalizeBillingCycleStartDay,
   normalizeTimeZone,
   type BudgetEngine,
 } from '../services/budgetEngine.js';
@@ -880,9 +877,12 @@ export async function buildHierarchyTree(
   const now = new Date();
   const opsSettings = await services.repo.getOpsSettings();
   const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
-  const billingMonth = getBillingMonthInTz(now, timeZone);
-  const monthStartIso = getMonthStartIsoInTz(now, timeZone);
-  const dayStartIso = getDayStartIsoInTz(now, timeZone);
+  const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+  const {
+    monthKey: billingMonth,
+    monthStartIso,
+    dayStartIso,
+  } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
   const [orgs, allBus, allTeams, allUsers, policies, rollup, bqRollup, activeKeys] = await Promise.all([
     services.repo.listOrganizations(),
@@ -981,7 +981,12 @@ export async function buildHierarchyTree(
       ),
       inflightMicroUsd: includeUsers
         ? Math.max(
-            services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+            services.budgetEngine.getLocalInflightMicroUsd(
+              'user_monthly',
+              u.userId,
+              now,
+              billingCycleStartDay,
+            ),
             redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
           )
         : 0,
@@ -1020,7 +1025,12 @@ export async function buildHierarchyTree(
       ),
       dailyMicroUsd: 0,
       inflightMicroUsd: Math.max(
-        services.budgetEngine.getLocalInflightMicroUsd('team_monthly', t.teamId, now),
+        services.budgetEngine.getLocalInflightMicroUsd(
+          'team_monthly',
+          t.teamId,
+          now,
+          billingCycleStartDay,
+        ),
         redisSnap.inflightMonthlyByTeam.get(t.teamId) ?? 0,
       ),
       now,
@@ -1049,7 +1059,12 @@ export async function buildHierarchyTree(
       ),
       dailyMicroUsd: 0,
       inflightMicroUsd: Math.max(
-        services.budgetEngine.getLocalInflightMicroUsd('bu_monthly', b.buId, now),
+        services.budgetEngine.getLocalInflightMicroUsd(
+          'bu_monthly',
+          b.buId,
+          now,
+          billingCycleStartDay,
+        ),
         redisSnap.inflightMonthlyByBu.get(b.buId) ?? 0,
       ),
       now,
@@ -1079,7 +1094,12 @@ export async function buildHierarchyTree(
       ),
       dailyMicroUsd: 0,
       inflightMicroUsd: Math.max(
-        services.budgetEngine.getLocalInflightMicroUsd('org_monthly', o.orgId, now),
+        services.budgetEngine.getLocalInflightMicroUsd(
+          'org_monthly',
+          o.orgId,
+          now,
+          billingCycleStartDay,
+        ),
         redisSnap.inflightMonthlyByOrg.get(o.orgId) ?? 0,
       ),
       now,
@@ -1099,277 +1119,6 @@ export async function buildHierarchyTree(
     generatedAt: now.toISOString(),
     organizations,
     totals,
-  };
-}
-
-export interface PaginatedUsersQueryInput {
-  q?: string;
-  buId?: string;
-  teamId?: string;
-  role?: UserRole;
-  userStatus?: UserStatus;
-  budgetStatus?: BudgetStatus;
-  sortBy: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
-  page: number;
-  pageSize: number;
-}
-
-/**
- * High-scale server-paginated user directory designed for 1,000–50,000+ users.
- * Computes facets and sorting from SQL + BigQuery spend rollups, then hydrates live
- * Memorystore Redis spend and active key counts ONLY for the active page slice (<= 100 rows).
- */
-export async function queryPaginatedUsers(
-  services: AppServices,
-  query: PaginatedUsersQueryInput,
-  authUser?: User,
-): Promise<PaginatedUsersResponse> {
-  const now = new Date();
-  const opsSettings = await services.repo.getOpsSettings();
-  const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
-  const billingMonth = getBillingMonthInTz(now, timeZone);
-  const monthStartIso = getMonthStartIsoInTz(now, timeZone);
-  const dayStartIso = getDayStartIsoInTz(now, timeZone);
-
-  const effectiveTeamId =
-    authUser?.role === 'team_manager' ? authUser.teamId : query.teamId || undefined;
-  const effectiveBuId =
-    authUser?.role === 'team_manager'
-      ? undefined
-      : authUser?.role === 'bu_admin'
-        ? authUser.buId
-        : query.buId || undefined;
-
-  const [orgs, bus, teams, users, policies, rollup, bqRollup] = await Promise.all([
-    services.repo.listOrganizations(),
-    services.repo.listBusinessUnits(),
-    services.repo.listTeams(),
-    services.repo.listUsers({
-      buId: effectiveBuId,
-      teamId: effectiveTeamId,
-    }),
-    services.repo.listBudgetPolicies(),
-    services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
-    services.bqTelemetry.isFinOpsEnabled
-      ? services.bqTelemetry
-          .getScopeSpendSummary({ monthStartIso, dayStartIso })
-          .catch(() => emptyRollup())
-      : Promise.resolve(emptyRollup()),
-  ]);
-
-  const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
-  const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
-  const policyByKey = new Map(policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
-  const getPolicy = (scopeType: ScopeType, scopeId: string): BudgetPolicy =>
-    policyByKey.get(`${scopeType}:${scopeId}`) ?? makeFallbackPolicy(scopeType, scopeId);
-
-  const orgMetricsById = new Map<string, ScopeBudgetMetrics>();
-  for (const o of orgs) {
-    orgMetricsById.set(
-      o.orgId,
-      buildMetrics({
-        policy: getPolicy('org', o.orgId),
-        agg: mergeScopeAggregate(rollup.monthlyByOrg.get(o.orgId), bqRollup.monthlyByOrg.get(o.orgId), 0),
-        dailyMicroUsd: 0,
-        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('org_monthly', o.orgId, now),
-        now,
-      }),
-    );
-  }
-  const buMetricsById = new Map<string, ScopeBudgetMetrics>();
-  for (const b of bus) {
-    buMetricsById.set(
-      b.buId,
-      buildMetrics({
-        policy: getPolicy('bu', b.buId),
-        agg: mergeScopeAggregate(rollup.monthlyByBu.get(b.buId), bqRollup.monthlyByBu.get(b.buId), 0),
-        dailyMicroUsd: 0,
-        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('bu_monthly', b.buId, now),
-        now,
-      }),
-    );
-  }
-  const teamMetricsById = new Map<string, ScopeBudgetMetrics>();
-  for (const t of teams) {
-    teamMetricsById.set(
-      t.teamId,
-      buildMetrics({
-        policy: getPolicy('team', t.teamId),
-        agg: mergeScopeAggregate(rollup.monthlyByTeam.get(t.teamId), bqRollup.monthlyByTeam.get(t.teamId), 0),
-        dailyMicroUsd: 0,
-        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('team_monthly', t.teamId, now),
-        now,
-      }),
-    );
-  }
-
-  const facets: PaginatedUsersFacets = {
-    total: users.length,
-    active: 0,
-    suspended: 0,
-    offboarded: 0,
-    healthy: 0,
-    alert: 0,
-    downgraded: 0,
-    blocked: 0,
-  };
-
-  const qLower = query.q?.trim().toLowerCase() ?? '';
-  const candidates: Array<{
-    user: User;
-    buName: string;
-    teamName: string;
-    metrics: ScopeBudgetMetrics;
-    effectiveStatus: BudgetStatus;
-    limitingScope: EnforcementScope | null;
-  }> = [];
-
-  for (const u of users) {
-    if (u.status === 'active') facets.active += 1;
-    else if (u.status === 'suspended') facets.suspended += 1;
-    else facets.offboarded += 1;
-
-    const metrics = buildMetrics({
-      policy: getPolicy('user', u.userId),
-      agg: mergeScopeAggregate(rollup.monthlyByUser.get(u.userId), bqRollup.monthlyByUser.get(u.userId), 0),
-      dailyMicroUsd: Math.max(
-        rollup.dailyByUser.get(u.userId) ?? 0,
-        bqRollup.dailyByUser.get(u.userId) ?? 0,
-      ),
-      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
-      now,
-    });
-    const { effectiveStatus, limitingScope } = computeEffectiveUserStatus({
-      userMetrics: metrics,
-      teamMetrics: teamMetricsById.get(u.teamId),
-      buMetrics: buMetricsById.get(u.buId),
-      orgMetrics: orgMetricsById.get(u.orgId),
-    });
-
-    if (effectiveStatus === 'healthy') facets.healthy += 1;
-    else if (effectiveStatus === 'alert') facets.alert += 1;
-    else if (effectiveStatus === 'downgraded') facets.downgraded += 1;
-    else facets.blocked += 1;
-
-    if (query.role && u.role !== query.role) continue;
-    if (query.userStatus && u.status !== query.userStatus) continue;
-    if (query.budgetStatus && effectiveStatus !== query.budgetStatus && metrics.status !== query.budgetStatus) {
-      continue;
-    }
-
-    const buName = buNameById.get(u.buId) ?? u.buId;
-    const teamName = teamNameById.get(u.teamId) ?? u.teamId;
-    if (qLower) {
-      const hay = `${u.displayName} ${u.email} ${u.userId} ${teamName} ${buName}`.toLowerCase();
-      if (!hay.includes(qLower)) continue;
-    }
-
-    candidates.push({ user: u, buName, teamName, metrics, effectiveStatus, limitingScope });
-  }
-
-  candidates.sort((a, b) => {
-    switch (query.sortBy) {
-      case 'utilization_desc':
-        return (
-          b.metrics.utilizationPct - a.metrics.utilizationPct ||
-          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
-          a.user.displayName.localeCompare(b.user.displayName)
-        );
-      case 'requests_desc':
-        return (
-          b.metrics.requestCount - a.metrics.requestCount ||
-          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd
-        );
-      case 'name_asc':
-        return a.user.displayName.localeCompare(b.user.displayName);
-      case 'spend_desc':
-      default:
-        return (
-          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
-          b.metrics.utilizationPct - a.metrics.utilizationPct ||
-          a.user.displayName.localeCompare(b.user.displayName)
-        );
-    }
-  });
-
-  const total = candidates.length;
-  const totalPages = Math.max(1, Math.ceil(total / query.pageSize));
-  const safePage = Math.min(Math.max(1, query.page), totalPages);
-  const startIdx = (safePage - 1) * query.pageSize;
-  const pageSlice = candidates.slice(startIdx, startIdx + query.pageSize);
-
-  // Hydrate live Redis spend + active key counts strictly for the current page (<= 100 users)
-  const sliceIds = pageSlice.map((c) => c.user.userId);
-  const [redisSnap, sliceKeyArrays] = await Promise.all([
-    sliceIds.length > 0
-      ? services.budgetEngine.getLiveRedisSpendSnapshot(
-          { orgIds: [], buIds: [], teamIds: [], userIds: sliceIds },
-          now,
-        )
-      : Promise.resolve({
-          monthlyByOrg: new Map<string, number>(),
-          monthlyByBu: new Map<string, number>(),
-          monthlyByTeam: new Map<string, number>(),
-          monthlyByUser: new Map<string, number>(),
-          dailyByUser: new Map<string, number>(),
-          inflightMonthlyByOrg: new Map<string, number>(),
-          inflightMonthlyByBu: new Map<string, number>(),
-          inflightMonthlyByTeam: new Map<string, number>(),
-          inflightMonthlyByUser: new Map<string, number>(),
-        }),
-    Promise.all(
-      sliceIds.map((uid) => services.repo.listIssuedKeys({ userId: uid, activeOnly: true })),
-    ),
-  ]);
-
-  const items = pageSlice.map((entry, idx) => {
-    const u = entry.user;
-    const hydratedMetrics = buildMetrics({
-      policy: entry.metrics.policy,
-      agg: mergeScopeAggregate(
-        rollup.monthlyByUser.get(u.userId),
-        bqRollup.monthlyByUser.get(u.userId),
-        redisSnap.monthlyByUser.get(u.userId) ?? 0,
-      ),
-      dailyMicroUsd: Math.max(
-        rollup.dailyByUser.get(u.userId) ?? 0,
-        bqRollup.dailyByUser.get(u.userId) ?? 0,
-        redisSnap.dailyByUser.get(u.userId) ?? 0,
-      ),
-      inflightMicroUsd: Math.max(
-        services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
-        redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
-      ),
-      now,
-    });
-    const hydratedEffective = computeEffectiveUserStatus({
-      userMetrics: hydratedMetrics,
-      teamMetrics: teamMetricsById.get(u.teamId),
-      buMetrics: buMetricsById.get(u.buId),
-      orgMetrics: orgMetricsById.get(u.orgId),
-    });
-    const { status: userStatus, ...userRest } = u;
-    return {
-      ...userRest,
-      ...hydratedMetrics,
-      userStatus,
-      activeKeyCount: sliceKeyArrays[idx]?.length ?? 0,
-      limitingScope: hydratedEffective.limitingScope,
-      effectiveStatus: hydratedEffective.effectiveStatus,
-      buName: entry.buName,
-      teamName: entry.teamName,
-    };
-  });
-
-  return {
-    billingMonth,
-    generatedAt: now.toISOString(),
-    items,
-    total,
-    page: safePage,
-    pageSize: query.pageSize,
-    totalPages,
-    facets,
   };
 }
 

@@ -92,6 +92,15 @@ SOC_AUDIT_GROUP_EMAIL="${SOC_AUDIT_GROUP_EMAIL:-}"
 ADMIN_USER_EMAIL="${ADMIN_USER_EMAIL:-}"
 INTERNAL_ALB_SSL_CERT_ID="${INTERNAL_ALB_SSL_CERT_ID:-}"
 PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-}"
+# Alert emails and SCIM (see "Set up alert emails" and "Turn on SCIM" in docs/operations.md)
+SMTP_HOST="${SMTP_HOST:-}"
+SMTP_PORT="${SMTP_PORT:-587}"
+SMTP_USER="${SMTP_USER:-}"
+SMTP_FROM="${SMTP_FROM:-}"
+SMTP_PASSWORD_SECRET_ID="${SMTP_PASSWORD_SECRET_ID:-}"
+ALERT_EMAIL_WEBHOOK_URL="${ALERT_EMAIL_WEBHOOK_URL:-}"
+ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID="${ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID:-}"
+ENABLE_SCIM_RELAY="${ENABLE_SCIM_RELAY:-false}"
 ORG_ID="${ORG_ID:-}"
 FOLDER_ID="${FOLDER_ID:-}"
 BILLING_ACCOUNT_ID="${BILLING_ACCOUNT_ID:-}"
@@ -171,6 +180,17 @@ Environment Overrides:
   BQ_BILLING_EXPORT_TABLE, ENABLE_CONSOLE_SOC_AUDIT_VIEWER,
   FINOPS_VIEWER_GROUP_EMAIL, SOC_AUDIT_GROUP_EMAIL, ADMIN_USER_EMAIL,
   INTERNAL_ALB_SSL_CERT_ID, PROMPT_AUDIT_RETENTION_DAYS, ORG_ID, FOLDER_ID, BILLING_ACCOUNT_ID
+
+Alert Emails and SCIM (steps in docs/operations.md):
+  SMTP_HOST, SMTP_PORT (default: 587), SMTP_FROM
+                                  Mail server that sends budget and spend alerts, and the sender address.
+  SMTP_USER, SMTP_PASSWORD_SECRET_ID
+                                  Sign-in for the mail server. The second one is the name of a Secret Manager
+                                  secret that you create. Never put the password itself in deploy.env.
+  ALERT_EMAIL_WEBHOOK_URL, ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID
+                                  Email service that takes messages over HTTPS, used instead of a mail server.
+  ENABLE_SCIM_RELAY (default: false)
+                                  Set true to let Entra ID or Okta create and disable people through the Gateway.
 
 Custom Terraform Overrides:
   Generated variables are written to environments/<env>/generated.auto.tfvars (never overwriting
@@ -415,6 +435,16 @@ fi
 
 if [[ ! "${ENV_NAME}" =~ ^[a-z][a-z0-9-]{0,14}$ ]]; then
   echo "ERROR: Invalid --env '${ENV_NAME}' (must be lowercase letters, digits, or hyphens, max 15 chars)." >&2
+  exit 1
+fi
+
+if [[ ! "${SMTP_PORT}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: SMTP_PORT must be a number (got '${SMTP_PORT}')." >&2
+  exit 1
+fi
+
+if [[ "${ENABLE_SCIM_RELAY}" != "true" && "${ENABLE_SCIM_RELAY}" != "false" ]]; then
+  echo "ERROR: ENABLE_SCIM_RELAY must be 'true' or 'false' (got '${ENABLE_SCIM_RELAY}')." >&2
   exit 1
 fi
 
@@ -1080,6 +1110,16 @@ oidc_client_id             = "${OIDC_CLIENT_ID}"
 oidc_enforce               = ${OIDC_ENFORCE}
 oidc_service_account_roles = "${OIDC_SERVICE_ACCOUNT_ROLES}"
 
+# Alert emails and SCIM
+smtp_host                           = "${SMTP_HOST}"
+smtp_port                           = ${SMTP_PORT}
+smtp_user                           = "${SMTP_USER}"
+smtp_from                           = "${SMTP_FROM}"
+smtp_password_secret_id             = "${SMTP_PASSWORD_SECRET_ID}"
+alert_email_webhook_url             = "${ALERT_EMAIL_WEBHOOK_URL}"
+alert_email_webhook_token_secret_id = "${ALERT_EMAIL_WEBHOOK_TOKEN_SECRET_ID}"
+enable_scim_relay                   = ${ENABLE_SCIM_RELAY}
+
 # Sizing profile (${SIZING})
 pg_availability_type             = "${PG_AVAILABILITY_TYPE}"
 pg_tier                          = "${PG_TIER}"
@@ -1217,10 +1257,11 @@ migrate_bq_additive_columns() {
     return 0
   fi
   local bq_url="https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/queries"
-  local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64, ADD COLUMN IF NOT EXISTS tool_call_count INT64, ADD COLUMN IF NOT EXISTS tool_names_json STRING, ADD COLUMN IF NOT EXISTS declared_tool_count INT64, ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT64"
+  local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64, ADD COLUMN IF NOT EXISTS tool_call_count INT64, ADD COLUMN IF NOT EXISTS tool_names_json STRING, ADD COLUMN IF NOT EXISTS declared_tool_count INT64, ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT64, ADD COLUMN IF NOT EXISTS repo_slug STRING, ADD COLUMN IF NOT EXISTS project_tag STRING, ADD COLUMN IF NOT EXISTS workflow_type STRING, ADD COLUMN IF NOT EXISTS conversation_id STRING"
   local soc_ddl="ALTER TABLE \`${PROJECT_ID}.ag_audit_prompts.prompt_audit_events\` ADD COLUMN IF NOT EXISTS detected_findings STRING"
   local tools_ddl="CREATE TABLE IF NOT EXISTS \`${PROJECT_ID}.ag_finops.tool_usage_events\` (event_ts TIMESTAMP NOT NULL, event_id STRING NOT NULL, telemetry_source STRING NOT NULL, event_kind STRING NOT NULL, request_id STRING, trace_id STRING, conversation_id STRING, trajectory_id STRING, execution_id STRING, tool_call_id STRING, org_id STRING NOT NULL, bu_id STRING NOT NULL, team_id STRING NOT NULL, user_id STRING NOT NULL, user_email STRING NOT NULL, client_surface STRING, client_version STRING, auth_method STRING, served_model STRING, tool_name STRING, tool_category STRING, mcp_server STRING, step_type STRING, status STRING NOT NULL, error_code STRING, duration_ms INT64, arg_bytes INT64, result_bytes INT64, result_est_tokens INT64, declared_tool_count INT64, tool_schema_est_tokens INT64, attributed_usd NUMERIC, generator_invocations INT64, programming_language STRING, termination_reason STRING) PARTITION BY DATE(event_ts) CLUSTER BY org_id, bu_id, team_id, tool_name"
-  for ddl in "${finops_ddl}" "${soc_ddl}" "${tools_ddl}"; do
+  local tools_columns_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.tool_usage_events\` ADD COLUMN IF NOT EXISTS repo_slug STRING, ADD COLUMN IF NOT EXISTS project_tag STRING, ADD COLUMN IF NOT EXISTS workflow_type STRING"
+  for ddl in "${finops_ddl}" "${soc_ddl}" "${tools_ddl}" "${tools_columns_ddl}"; do
     local payload
     payload="$(python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "useLegacySql": False, "location": sys.argv[2]}))' "${ddl}" "${REGION}" 2>/dev/null || true)"
     if [[ -n "${payload}" ]]; then
@@ -1375,6 +1416,17 @@ if [[ -z "${GATEWAY_ENDPOINT_URL}" ]]; then
   else
     GATEWAY_ENDPOINT_URL="${GATEWAY_PUBLIC_URL}"
   fi
+fi
+
+# Run the hourly checks once now. Until the first run, System Health warns that they never ran.
+MAINTENANCE_JOB="$(tf_out maintenance_job_name)"
+if [[ -n "${MAINTENANCE_JOB}" ]]; then
+  if gcloud run jobs execute "${MAINTENANCE_JOB}" --region="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
+    echo "  [OK] Started the hourly checks (${MAINTENANCE_JOB}). Cloud Scheduler starts them every hour from now on."
+  else
+    echo "  [WARN] Could not start the hourly checks (${MAINTENANCE_JOB}) now. Cloud Scheduler starts them within the hour." >&2
+  fi
+  echo ""
 fi
 
 BOOTSTRAP_RESET_JOB="$(tf_out bootstrap_reset_job_name)"

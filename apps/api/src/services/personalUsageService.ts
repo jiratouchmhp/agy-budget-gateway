@@ -1,14 +1,17 @@
 import {
+  addDaysToDateKey,
   coalesceToolUsageEvents,
   computeActiveTopupUsd,
   computeBudgetStatus,
-  computeCostBreakdown,
   computeEffectiveLimitUsd,
   computeThroughputRates,
+  computeUsageCost,
   computeUtilizationPct,
+  getBillingMonthBounds,
   getDefaultModelPricing,
   microUsdToUsd,
   resolveModelAlias,
+  usageCostUsd,
   type BrokerBudgetAction,
   type BrokerDailyBurnPoint,
   type BrokerPersonalUsageResponse,
@@ -30,9 +33,10 @@ import {
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
   getDateKeyInTz,
-  getDayStartIsoInTz,
-  getMonthStartIsoInTz,
+  getMonthKey,
+  getPeriodKeys,
   getUtcDateKey,
+  normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from './budgetEngine.js';
 import {
@@ -123,17 +127,23 @@ export function getNextDailyResetIsoInTz(
 }
 
 /**
- * Returns the UTC ISO timestamp of the 1st of next month at 00:00 local time in `tz`.
+ * Returns the UTC ISO timestamp at which the next billing month starts: 00:00 local time in `tz` on
+ * the billing start day, or on the 1st when none is set.
  */
 export function getNextMonthlyResetIsoInTz(
   now: Date = new Date(),
   tz?: string | null,
+  billingCycleStartDay = 1,
 ): string {
   const safeTz = normalizeTimeZone(tz);
-  const todayKey = getDateKeyInTz(now, safeTz);
-  const [ty, tm] = todayKey.split('-').map(Number);
-  const nextMonthFirstKey = getUtcDateKey(new Date(Date.UTC(ty, tm, 1)));
-  return getExactLocalMidnightIsoInTz(nextMonthFirstKey, safeTz);
+  const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
+  const { nextStartDate } = getBillingMonthBounds(getMonthKey(now, safeTz, startDay), startDay);
+  return getExactLocalMidnightIsoInTz(nextStartDate, safeTz);
+}
+
+/** The last 14 days up to today, oldest first. */
+export function getBurnDayKeys(todayKey: string): string[] {
+  return Array.from({ length: 14 }, (_, i) => addDaysToDateKey(todayKey, i - 13));
 }
 
 function inferModelProvider(
@@ -327,6 +337,8 @@ export interface PersonalUsageBucketAggregation {
   personalThinkingCostUsd: number;
   personalReqsMtd: number;
   personalSpendMtd: number;
+  /** Spend on every day in the given buckets, for the month-end forecast. */
+  dailySpend: Array<{ date: string; spendUsd: number }>;
 }
 
 export function aggregatePersonalUsageBuckets(
@@ -347,6 +359,7 @@ export function aggregatePersonalUsageBuckets(
   let personalThinkingCostUsd = 0;
   let personalReqsMtd = 0;
   let personalSpendMtd = 0;
+  const spendByDay = new Map<string, number>();
   const personalModelMap = new Map<
     string,
     { spendUsd: number; totalTokens: number; requests: number }
@@ -355,31 +368,25 @@ export function aggregatePersonalUsageBuckets(
   for (const b of buckets) {
     if (isSyntheticProbeRecord(b)) continue;
 
-    const resolved = resolveModelAlias(b.servedModel || b.requestedModel || 'unknown');
-    const bd = computeCostBreakdown({
-      modelId: resolved,
-      inputTokens: b.inputTokens,
-      cachedTokens: b.cachedInputTokens,
-      outputTokens: b.outputTokens,
-      thinkingTokens: b.thinkingTokens,
-      pricingEntry: catalogById.get(resolved),
-    });
-    const usd = b.estimatedUsd > 0 ? b.estimatedUsd : bd.costUsd;
-    const totalTokens =
-      bd.billableInputTokens + bd.cachedInputTokens + bd.outputTokens + bd.thinkingTokens;
+    const cost = computeUsageCost(
+      { ...b, servedModel: b.servedModel || b.requestedModel || 'unknown' },
+      catalogById,
+    );
+    const { resolvedModel: resolved, totalUsd: usd, totalTokens } = cost;
+    spendByDay.set(b.usageDate, (spendByDay.get(b.usageDate) ?? 0) + usd);
     const latencyMs =
       typeof b.totalLatencyMs === 'number' && Number.isFinite(b.totalLatencyMs) && b.totalLatencyMs > 0
         ? b.totalLatencyMs
         : 0;
 
     const contribution = {
-      billableInputTokens: bd.billableInputTokens,
-      cachedInputTokens: bd.cachedInputTokens,
-      outputTokens: bd.outputTokens,
-      thinkingTokens: bd.thinkingTokens,
+      billableInputTokens: cost.uncachedInputTokens,
+      cachedInputTokens: cost.cachedInputTokens,
+      outputTokens: cost.outputTokens,
+      thinkingTokens: cost.thinkingTokens,
       totalTokens,
       spendUsd: usd,
-      cacheSavedUsd: bd.cacheSavingsUsd,
+      cacheSavedUsd: cost.cacheSavingsUsd,
       requestCount: b.requestCount,
       latencyMs,
     };
@@ -398,11 +405,10 @@ export function aggregatePersonalUsageBuckets(
 
     if (b.usageDate >= monthStartDate && b.usageDate <= todayKey) {
       addBucketToWindow(monthAcc, contribution);
-      personalInputTok += bd.billableInputTokens + bd.cachedInputTokens;
-      personalCachedTok += bd.cachedInputTokens;
-      const scale = usd > 0 && bd.costUsd > 0 ? usd / bd.costUsd : 1;
-      personalOutputCostUsd += bd.outputCostUsd * scale;
-      personalThinkingCostUsd += bd.thinkingCostUsd * scale;
+      personalInputTok += cost.totalInputTokens;
+      personalCachedTok += cost.cachedInputTokens;
+      personalOutputCostUsd += cost.outputCostUsd;
+      personalThinkingCostUsd += cost.thinkingCostUsd;
       personalReqsMtd += b.requestCount;
       personalSpendMtd += usd;
       const mp = personalModelMap.get(resolved) ?? { spendUsd: 0, totalTokens: 0, requests: 0 };
@@ -475,6 +481,7 @@ export function aggregatePersonalUsageBuckets(
     personalThinkingCostUsd,
     personalReqsMtd,
     personalSpendMtd,
+    dailySpend: Array.from(spendByDay, ([date, spendUsd]) => ({ date, spendUsd })),
   };
 }
 
@@ -493,9 +500,7 @@ function mapRecentRequest(ev: FinOpsEvent): BrokerRecentRequestItem {
           timedDurationMs: latencyMs,
         }).outputTokPerSec
       : 0;
-  const costUsd = Number(
-    (ev.estimatedUsd > 0 ? ev.estimatedUsd : microUsdToUsd(ev.costMicroUsd)).toFixed(6),
-  );
+  const costUsd = Number(usageCostUsd({ ...ev, hasSettledCost: true }).toFixed(6));
 
   return {
     requestId: ev.requestId,
@@ -649,20 +654,18 @@ export async function buildBrokerPersonalUsage(
   const now = options?.now ?? new Date();
   const opsSettings = await services.repo.getOpsSettings();
   const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+  const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
   const useBq = services.bqTelemetry.isFinOpsEnabled;
-  const bucketTz = useBq ? tz : 'UTC';
 
-  const bucketTodayKey = getDateKeyInTz(now, bucketTz);
-  const [bty, btm, btd] = bucketTodayKey.split('-').map(Number);
-  const bucketMonthStartDate = `${bucketTodayKey.slice(0, 7)}-01`;
-  const burnDayKeys: string[] = [];
-  for (let i = 13; i >= 0; i -= 1) {
-    burnDayKeys.push(getUtcDateKey(new Date(Date.UTC(bty, btm - 1, btd - i))));
-  }
-
-  const monthStartIso = getMonthStartIsoInTz(now, tz);
-  const dayStartIso = getDayStartIsoInTz(now, tz);
-  const fourteenDaysAgoIso = getExactLocalMidnightIsoInTz(burnDayKeys[0], bucketTz);
+  const {
+    dayKey: todayKey,
+    monthKey,
+    monthStartIso,
+    dayStartIso,
+  } = getPeriodKeys(now, tz, billingCycleStartDay);
+  const { startDate: monthStartDate } = getBillingMonthBounds(monthKey, billingCycleStartDay);
+  const burnDayKeys = getBurnDayKeys(todayKey);
+  const fourteenDaysAgoIso = getExactLocalMidnightIsoInTz(burnDayKeys[0], tz);
   const sinceIso = [monthStartIso, fourteenDaysAgoIso].sort()[0];
 
   const [
@@ -693,9 +696,9 @@ export async function buildBrokerPersonalUsage(
       ? services.bqTelemetry
           .getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz)
           .catch(() =>
-            services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }),
+            services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz),
           )
-      : services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }),
+      : services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz),
     services.bqTelemetry.isToolUsageEnabled
       ? services.bqTelemetry
           .listToolUsageEventsForRange({
@@ -748,8 +751,8 @@ export async function buildBrokerPersonalUsage(
   const aggregated = aggregatePersonalUsageBuckets({
     buckets: userBuckets,
     catalogById,
-    todayKey: bucketTodayKey,
-    monthStartDate: bucketMonthStartDate,
+    todayKey,
+    monthStartDate,
     burnDayKeys,
   });
 
@@ -802,7 +805,7 @@ export async function buildBrokerPersonalUsage(
   const buMonthlySpendUsd = Math.max(buMonthlySnap?.spendAfterUsd ?? 0, bqBuMonthlyUsd);
 
   const dailyResetAtIso = getNextDailyResetIsoInTz(now, tz);
-  const monthlyResetAtIso = getNextMonthlyResetIsoInTz(now, tz);
+  const monthlyResetAtIso = getNextMonthlyResetIsoInTz(now, tz, billingCycleStartDay);
 
   const devices: BrokerUsageDeviceItem[] = activeDevices
     .map((d) => ({

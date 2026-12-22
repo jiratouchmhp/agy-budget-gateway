@@ -78,6 +78,11 @@ output "idp_sync_job_name" {
   value       = module.cloud_run.idp_sync_job_name
 }
 
+output "maintenance_job_name" {
+  description = "Cloud Run job that checks for unusual spend, removes old prompt records, and closes finished top-ups every hour."
+  value       = module.cloud_run.maintenance_job_name
+}
+
 output "bootstrap_reset_job_name" {
   description = "Cloud Run v2 Job name for cleanly purging demo data and re-bootstrapping starter configuration."
   value       = module.cloud_run.bootstrap_reset_job_name
@@ -131,6 +136,11 @@ output "bigquery_soc_audit_dataset" {
 output "budget_alerts_topic" {
   description = "Pub/Sub topic receiving 70%/85%/90%/100% hierarchical budget threshold events."
   value       = module.observability.budget_alerts_topic_id
+}
+
+output "budget_alerts_dlq_subscription" {
+  description = "Subscription holding budget alerts that could not be delivered."
+  value       = module.observability.budget_alerts_dlq_subscription_name
 }
 
 output "budget_alerts_dlq_topic" {

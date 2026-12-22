@@ -144,13 +144,13 @@ import type {
   SocCaseTriage,
   SocTriageStatus,
   StagedIdpGroupMappingInput,
-  StatisticalForecast,
   Team,
   TelemetrySourceId,
   TenantConfigExport,
   TenantConfigImportInput,
   TenantConfigImportResult,
   TestProviderCredentialInput,
+  TestEmailResponse,
   TestTelemetrySourceInput,
   TestTelemetrySourceResponse,
   TestWebhookInput,
@@ -232,6 +232,9 @@ export class ApiError extends Error {
   }
 }
 
+/** Hierarchy requests that are still running, keyed by query string. See `getHierarchy`. */
+const runningHierarchyRequests = new Map<string, Promise<HierarchyTreeResponse>>();
+
 const unauthorizedListeners = new Set<() => void>();
 const iapSessionExpiredListeners = new Set<() => void>();
 
@@ -258,6 +261,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
   const res = await fetch(url, { ...init, credentials: 'include', headers });
   const text = await res.text();
+  if (init?.method && init.method !== 'GET') {
+    // A read that started before this change must not answer a reload that follows it.
+    runningHierarchyRequests.clear();
+  }
   let parsed: unknown = null;
   if (text) {
     try {
@@ -398,10 +405,9 @@ export interface AiCoeOutcomesSummary {
   successRatePct: number;
 }
 
-export type ExtendedTokenUsageAnalyticsResponse = Omit<TokenUsageAnalyticsResponse, 'forecast'> & {
-  forecast: TokenUsageAnalyticsResponse['forecast'] & {
-    statisticalForecast?: StatisticalForecast;
-  };
+export type ExtendedTokenUsageAnalyticsResponse = TokenUsageAnalyticsResponse & {
+  /** The prompt cache target saved in the settings. */
+  cacheTargetPct?: number;
   attribution?: UsageAttributionSummary;
   aiCoeOutcomes?: AiCoeOutcomesSummary;
 };
@@ -757,12 +763,24 @@ export async function resetOnboarding(): Promise<{ onboardingState: OnboardingSt
 // Hierarchy & Budget Policy CRUD
 // ---------------------------------------------------------------------------
 
+/**
+ * The app frame (sidebar budget) and the page inside it both need this tree the moment a
+ * section opens. A caller that asks while the same request is still running shares its answer.
+ * A finished request is never reused, so every later call reads fresh data.
+ */
 export async function getHierarchy(options?: {
   includeUsers?: boolean;
 }): Promise<HierarchyTreeResponse> {
   const qs =
     options?.includeUsers === false ? '?includeUsers=false' : '';
-  return requestJson<HierarchyTreeResponse>(`/api/v1/hierarchy${qs}`);
+  const running = runningHierarchyRequests.get(qs);
+  if (running) return running;
+
+  const request = requestJson<HierarchyTreeResponse>(`/api/v1/hierarchy${qs}`).finally(() => {
+    if (runningHierarchyRequests.get(qs) === request) runningHierarchyRequests.delete(qs);
+  });
+  runningHierarchyRequests.set(qs, request);
+  return request;
 }
 
 export interface PaginatedUsersParams {
@@ -1373,7 +1391,8 @@ export interface RotateIdpSourceScimTokenResponse {
   sourceId: string;
   token: string;
   scimToken?: string;
-  scimBaseUrl?: string;
+  /** Null when no outside identity provider can reach this site. */
+  scimBaseUrl?: string | null;
   scimEnabled?: boolean;
   rotatedAt?: string;
 }
@@ -1797,6 +1816,14 @@ export async function testAlertWebhook(input: TestWebhookInput): Promise<TestWeb
   return requestJson<TestWebhookResponse>('/api/v1/ops/test-webhook', {
     method: 'POST',
     body: JSON.stringify(input),
+  });
+}
+
+/** Asks the server to email the saved alert recipients. The response says what really happened. */
+export async function sendTestEmail(): Promise<TestEmailResponse> {
+  return requestJson<TestEmailResponse>('/api/v1/ops/test-email', {
+    method: 'POST',
+    body: JSON.stringify({}),
   });
 }
 

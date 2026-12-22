@@ -1170,6 +1170,7 @@ export class IdpAdapter {
             if (statusReactivated) {
               if (budgetEngine) {
                 await budgetEngine.syncUserIdentityToRedis(updated);
+                await budgetEngine.restoreUserInRedis(updated.userId);
               }
               await this.recordSystemAuditEvent(repo, {
                 action: 'user.idp_reactivated',
@@ -1499,6 +1500,7 @@ export class IdpAdapter {
           if (statusReactivated) {
             if (budgetEngine) {
               await budgetEngine.syncUserIdentityToRedis(updatedUser);
+              await budgetEngine.restoreUserInRedis(updatedUser.userId);
             }
             await this.recordSystemAuditEvent(repo, {
               action: 'user.idp_reactivated',

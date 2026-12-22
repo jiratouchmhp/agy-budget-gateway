@@ -295,6 +295,9 @@ function deriveReadOnlyEndpoint(
 const WORKSPACE_USER_READER_REGEX =
   /admin\.directory\.user\.readonly|user management reader|suspended-user lookup unavailable\s*\(http 403\)/i;
 
+const SCIM_UNREACHABLE_TEXT =
+  'Outside identity providers cannot reach this site yet, but an administrator can turn on SCIM access in the deployment settings.';
+
 interface IdentityPageProps {
   onOpenPeople?: () => void;
   onOpenOnboarding?: () => void;
@@ -418,9 +421,7 @@ export function IdentityPage({
 
   // Per-source SCIM 2.0 Push Provisioning state
   const [scimBusySourceId, setScimBusySourceId] = useState<string | null>(null);
-  const [revealedScimTokens, setRevealedScimTokens] = useState<
-    Record<string, { token: string; scimBaseUrl: string }>
-  >({});
+  const [revealedScimTokens, setRevealedScimTokens] = useState<Record<string, string>>({});
 
   // Sub-tab 1: Group Mappings, Discovery & Dry-Run Sync state
   const [mappingSourceFilter, setMappingSourceFilter] = useState<string>('all');
@@ -459,6 +460,11 @@ export function IdentityPage({
 
   // RBAC: IdP Config, Sources, Mappings, Sync & Partner Federation writes require org_admin
   const canManageIdentity = !userRole || userRole === 'org_admin';
+
+  // The address an outside provider can really reach. The browser's own address may sit behind
+  // Google sign-in, so it must never be offered as the SCIM address.
+  const scimBaseUrl = capabilities?.scimBaseUrl ?? null;
+  const canAddSaml = capabilities?.iapProtected !== true;
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1027,9 +1033,11 @@ export function IdentityPage({
       pushToast({
         variant: 'success',
         title: `SCIM 2.0 ${nextEnabled ? 'enabled' : 'disabled'} for ${source.name}`,
-        description: nextEnabled
-          ? 'Push provisioning endpoint is active. Generate a SCIM bearer token to connect Entra ID or Okta.'
-          : 'Incoming SCIM 2.0 requests for this source will be rejected.',
+        description: !nextEnabled
+          ? 'Incoming SCIM 2.0 requests for this source will be rejected.'
+          : scimBaseUrl
+            ? 'Generate a SCIM token next, then add it to your identity provider.'
+            : SCIM_UNREACHABLE_TEXT,
       });
       await loadData(true);
     } catch (err) {
@@ -1048,11 +1056,7 @@ export function IdentityPage({
     setScimBusySourceId(source.sourceId);
     try {
       const res = await rotateIdpSourceScimToken(source.sourceId);
-      const scimBaseUrl = res.scimBaseUrl || `${window.location.origin}/scim/v2`;
-      setRevealedScimTokens((prev) => ({
-        ...prev,
-        [source.sourceId]: { token: res.token, scimBaseUrl },
-      }));
+      setRevealedScimTokens((prev) => ({ ...prev, [source.sourceId]: res.token }));
       pushToast({
         variant: 'success',
         title: `SCIM bearer token generated for ${source.name}`,
@@ -1576,20 +1580,22 @@ export function IdentityPage({
                         : 'Sync Now'}
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  id="btn-hero-connect-saml"
-                  data-testid="btn-hero-connect-saml"
-                  onClick={() => {
-                    openSourceConfigDrawer(undefined);
-                    setSrcProvider('saml_sso');
-                    setSrcName('SAML 2.0 Enterprise SSO');
-                  }}
-                  className="ledger-btn-secondary"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
-                  Add SAML 2.0
-                </button>
+                {canAddSaml ? (
+                  <button
+                    type="button"
+                    id="btn-hero-connect-saml"
+                    data-testid="btn-hero-connect-saml"
+                    onClick={() => {
+                      openSourceConfigDrawer(undefined);
+                      setSrcProvider('saml_sso');
+                      setSrcName('SAML 2.0 Enterprise SSO');
+                    }}
+                    className="ledger-btn-secondary"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
+                    Add SAML 2.0
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   id="btn-hero-connect-idp"
@@ -1897,44 +1903,50 @@ export function IdentityPage({
                               <span className="font-medium text-ink">SCIM 2.0 Push</span>
                               <StatusTag
                                 label={
-                                  source.scimEnabled
-                                    ? source.scimTokenConfigured
-                                      ? 'ACTIVE'
-                                      : 'NEEDS TOKEN'
-                                    : 'OFF'
+                                  !source.scimEnabled
+                                    ? 'Off'
+                                    : !scimBaseUrl
+                                      ? 'Not reachable'
+                                      : source.scimTokenConfigured
+                                        ? 'On'
+                                        : 'Needs a token'
                                 }
                                 tone={
-                                  source.scimEnabled
-                                    ? source.scimTokenConfigured
+                                  !source.scimEnabled
+                                    ? 'neutral'
+                                    : scimBaseUrl && source.scimTokenConfigured
                                       ? 'healthy'
                                       : 'alert'
-                                    : 'neutral'
                                 }
-                                mono
                               />
-                              <button
-                                type="button"
-                                data-testid={`copy-scim-url-${source.sourceId}`}
-                                onClick={() =>
-                                  handleHeroCopy(
-                                    `scim-url-${source.sourceId}`,
-                                    `${window.location.origin}/scim/v2`,
-                                  )
-                                }
-                                title={`Copy SCIM 2.0 Base URL: ${window.location.origin}/scim/v2`}
-                                className="inline-flex max-w-[280px] items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[10.5px] text-mid transition-colors hover:border-plot hover:text-plot"
-                              >
-                                {heroCopiedKey === `scim-url-${source.sourceId}` ? (
-                                  <Check className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
-                                ) : (
-                                  <Copy className="h-3 w-3 shrink-0 text-muted" strokeWidth={1.75} />
-                                )}
-                                <span className="truncate">
-                                  {heroCopiedKey === `scim-url-${source.sourceId}`
-                                    ? 'Copied SCIM URL'
-                                    : `${window.location.origin}/scim/v2`}
-                                </span>
-                              </button>
+                              {scimBaseUrl ? (
+                                <button
+                                  type="button"
+                                  data-testid={`copy-scim-url-${source.sourceId}`}
+                                  onClick={() =>
+                                    handleHeroCopy(`scim-url-${source.sourceId}`, scimBaseUrl)
+                                  }
+                                  title={`Copy SCIM address: ${scimBaseUrl}`}
+                                  className="inline-flex max-w-[280px] items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[10.5px] text-mid transition-colors hover:border-plot hover:text-plot"
+                                >
+                                  {heroCopiedKey === `scim-url-${source.sourceId}` ? (
+                                    <Check
+                                      className="h-3 w-3 shrink-0 text-positive"
+                                      strokeWidth={2}
+                                    />
+                                  ) : (
+                                    <Copy
+                                      className="h-3 w-3 shrink-0 text-muted"
+                                      strokeWidth={1.75}
+                                    />
+                                  )}
+                                  <span className="truncate">
+                                    {heroCopiedKey === `scim-url-${source.sourceId}`
+                                      ? 'Copied'
+                                      : scimBaseUrl}
+                                  </span>
+                                </button>
+                              ) : null}
                             </div>
 
                             {canManageIdentity ? (
@@ -1983,6 +1995,15 @@ export function IdentityPage({
                             ) : null}
                           </div>
 
+                          {!scimBaseUrl ? (
+                            <p
+                              data-testid={`scim-unreachable-${source.sourceId}`}
+                              className="text-[11.5px] leading-relaxed text-mid"
+                            >
+                              {SCIM_UNREACHABLE_TEXT}
+                            </p>
+                          ) : null}
+
                           {revealedScimTokens[source.sourceId] ? (
                             <div
                               data-testid={`scim-token-reveal-${source.sourceId}`}
@@ -1993,7 +2014,7 @@ export function IdentityPage({
                                   One-Time SCIM Bearer Token — copy now (shown once)
                                 </p>
                                 <code className="block truncate font-mono-tabular text-[11px] text-ink select-all">
-                                  {revealedScimTokens[source.sourceId].token}
+                                  {revealedScimTokens[source.sourceId]}
                                 </code>
                               </div>
                               <div className="flex shrink-0 items-center gap-1.5">
@@ -2003,7 +2024,7 @@ export function IdentityPage({
                                   onClick={() =>
                                     handleHeroCopy(
                                       `scim-tok-${source.sourceId}`,
-                                      revealedScimTokens[source.sourceId].token,
+                                      revealedScimTokens[source.sourceId],
                                     )
                                   }
                                   className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
@@ -4326,7 +4347,11 @@ export function IdentityPage({
             ? `Configure Identity Source — ${editingSource.name}`
             : 'Connect Identity Provider Source'
         }
-        subtitle="Connect Microsoft Entra ID, Google Cloud Identity, Generic OIDC, or SAML 2.0 Enterprise SSO directly without redeploying."
+        subtitle={
+          canAddSaml
+            ? 'Connect Microsoft Entra ID, Google Cloud Identity, Generic OIDC, or SAML 2.0 Enterprise SSO directly without redeploying.'
+            : 'Connect Microsoft Entra ID, Google Cloud Identity or Generic OIDC directly without redeploying.'
+        }
         testId="identity-source-config-drawer"
         widthClass="max-w-xl"
         footer={
@@ -4389,12 +4414,17 @@ export function IdentityPage({
               <option value="entra_id">Microsoft Entra ID (OIDC + Graph Sync)</option>
               <option value="gcp_cloud_identity">Google Cloud Identity / Workspace</option>
               <option value="generic_oidc">Generic OIDC (Okta / Ping / ThaID)</option>
-              <option value="saml_sso">SAML 2.0 Enterprise SSO (Okta / Entra / ADFS)</option>
+              {canAddSaml || editingSource?.provider === 'saml_sso' ? (
+                <option value="saml_sso">SAML 2.0 Enterprise SSO (Okta / Entra / ADFS)</option>
+              ) : null}
               <option value="standalone_local">Standalone Local (No External IdP)</option>
             </select>
-            <p className="ledger-hint">
-              All enterprise identity providers can be connected directly from Standalone Local mode
-              with zero redeployment.
+            <p className="ledger-hint" data-testid="src-provider-hint">
+              {canAddSaml
+                ? 'All enterprise identity providers can be connected directly from Standalone Local mode with zero redeployment.'
+                : editingSource?.provider === 'saml_sso'
+                  ? 'Google sign-in protects this site, so people must pass it before SAML sign-in can start.'
+                  : 'SAML is not offered here because Google sign-in already protects this site.'}
             </p>
           </div>
 
@@ -4826,15 +4856,23 @@ export function IdentityPage({
                   Automatically offboard users &amp; revoke keys when removed or disabled in IdP
                 </label>
 
-                <label className="flex items-center gap-2.5 font-medium text-ink">
+                <label className="flex items-start gap-2.5 font-medium text-ink">
                   <input
                     type="checkbox"
                     data-testid="src-scim-enabled"
                     checked={srcScimEnabled}
                     onChange={(e) => setSrcScimEnabled(e.target.checked)}
-                    className="h-4 w-4 accent-plot"
+                    className="h-4 w-4 shrink-0 accent-plot"
                   />
-                  Enable SCIM 2.0 push provisioning ({window.location.origin}/scim/v2)
+                  <span>
+                    Let this provider add and remove people through SCIM
+                    <span
+                      data-testid="src-scim-address"
+                      className="mt-0.5 block text-[11.5px] font-normal text-mid"
+                    >
+                      {scimBaseUrl ? `SCIM address: ${scimBaseUrl}` : SCIM_UNREACHABLE_TEXT}
+                    </span>
+                  </span>
                 </label>
               </>
             ) : null}

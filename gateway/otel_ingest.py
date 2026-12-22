@@ -25,14 +25,16 @@ import gzip
 import hashlib
 import hmac
 import inspect
+import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import sys
 import time
 import uuid
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import quote, urlencode, urlparse
 
 from fastapi import HTTPException, Request
@@ -1095,6 +1097,10 @@ _SAFE_RELAY_RESPONSE_HEADERS = (
     "etag",
     "x-content-type-options",
 )
+# The relay signs in to the Control Plane with its own credential in `Authorization`, so a caller's
+# bearer token travels in this header instead. The Control Plane checks it like any other token.
+RELAYED_BEARER_HEADER = "X-AGY-Relayed-Bearer"
+_BEARER_VALUE_RE = re.compile(r"\A[\x21-\x7e]{1,8192}\Z")
 
 
 def _extract_query_string(request: Any) -> str:
@@ -1144,6 +1150,52 @@ def _extract_broker_access_token(req_headers: Mapping[str, str]) -> Optional[str
     ):
         return direct_tok
     return None
+
+
+def _extract_caller_bearer(headers: Any) -> str:
+    """Return the caller's `Authorization: Bearer` token, or an empty string when there is none."""
+    raw = ""
+    for name, value in (headers.items() if headers is not None else ()):
+        if str(name).strip().lower() == "authorization":
+            raw = str(value).strip()
+            break
+    scheme, _, token = raw.partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not _BEARER_VALUE_RE.match(token):
+        return ""
+    return token
+
+
+async def _read_relay_body(request: Any, limit: int) -> Optional[bytes]:
+    """Read a request body, stopping at `limit` bytes. Returns None when the body is larger."""
+    stream_fn = getattr(request, "stream", None)
+    if callable(stream_fn):
+        received = bytearray()
+        async for chunk in stream_fn():
+            received.extend(chunk)
+            if len(received) > limit:
+                return None
+        return bytes(received)
+    body_fn = getattr(request, "body", None)
+    raw_body = await body_fn() if callable(body_fn) else b""
+    return raw_body if len(raw_body) <= limit else None
+
+
+def _relay_response_headers(
+    upstream_headers: Mapping[str, str],
+    allowed: Iterable[str] = _SAFE_RELAY_RESPONSE_HEADERS,
+) -> Dict[str, str]:
+    """Copy the response headers a caller may see.
+
+    The HTTP client has already unpacked a compressed body, so the upstream length no longer
+    matches it and must not be repeated.
+    """
+    unpacked = upstream_headers.get("content-encoding", "identity").lower() not in ("", "identity")
+    return {
+        name: upstream_headers[name]
+        for name in allowed
+        if upstream_headers.get(name) and not (unpacked and name == "content-length")
+    }
 
 
 class BrokerRelayProxy:
@@ -1342,6 +1394,10 @@ class BrokerRelayProxy:
         stream_binary: bool = False,
         max_download_bytes: int = MAX_BROKER_RELAY_DOWNLOAD_BYTES,
         forward_broker_token: bool = False,
+        relayed_bearer: str = "",
+        max_body_bytes: int = MAX_BROKER_RELAY_BODY_BYTES,
+        extra_request_headers: Optional[Mapping[str, str]] = None,
+        extra_response_headers: Tuple[str, ...] = (),
     ) -> Any:
         base_url = (
             self._base_url
@@ -1366,12 +1422,11 @@ class BrokerRelayProxy:
 
         raw_body: Optional[bytes] = None
         if method.upper() != "GET":
-            body_fn = getattr(request, "body", None)
-            raw_body = await body_fn() if callable(body_fn) else b""
-            if len(raw_body) > MAX_BROKER_RELAY_BODY_BYTES:
+            raw_body = await _read_relay_body(request, max_body_bytes)
+            if raw_body is None:
                 raise HTTPException(
                     status_code=413,
-                    detail=f"Broker relay payload exceeds {MAX_BROKER_RELAY_BODY_BYTES} bytes limit.",
+                    detail=f"Broker relay payload exceeds {max_body_bytes} bytes limit.",
                 )
 
         req_headers_raw = getattr(request, "headers", None) or {}
@@ -1396,6 +1451,9 @@ class BrokerRelayProxy:
                 upstream_headers["X-AGY-Broker-Access-Token"] = broker_token
         else:
             broker_token = None
+        if relayed_bearer:
+            upstream_headers[RELAYED_BEARER_HEADER] = relayed_bearer
+        upstream_headers.update(extra_request_headers or {})
 
         if use_iap_signed_jwt:
             signed_jwt = await self.get_signed_iap_jwt(base_url)
@@ -1448,10 +1506,7 @@ class BrokerRelayProxy:
             }
             raw_ct = resp_headers_lower.get("content-type", "")
             media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else None
-            out_headers: Dict[str, str] = {}
-            for hdr_key in _SAFE_RELAY_RESPONSE_HEADERS:
-                if resp_headers_lower.get(hdr_key):
-                    out_headers[hdr_key] = resp_headers_lower[hdr_key]
+            out_headers = _relay_response_headers(resp_headers_lower)
 
             status_code = int(getattr(resp, "status_code", 200) or 200)
 
@@ -1547,10 +1602,9 @@ class BrokerRelayProxy:
         }
         raw_ct = resp_headers_lower.get("content-type", "")
         media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else None
-        out_headers = {}
-        for hdr_key in _SAFE_RELAY_RESPONSE_HEADERS:
-            if resp_headers_lower.get(hdr_key):
-                out_headers[hdr_key] = resp_headers_lower[hdr_key]
+        out_headers = _relay_response_headers(
+            resp_headers_lower, (*_SAFE_RELAY_RESPONSE_HEADERS, *extra_response_headers)
+        )
 
         raw_resp_content = getattr(resp, "content", None)
         if isinstance(raw_resp_content, (bytes, bytearray)):
@@ -1719,7 +1773,303 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             upstream_path="/api/v1/broker/workload-exchange",
         )
 
+    @router.post("/internal/alerts")
+    async def relay_internal_alerts(request: Request) -> Any:
+        """Pass a Pub/Sub alert push on. The Control Plane checks the token and stores the alert.
+
+        The upstream status goes back unchanged, because Pub/Sub decides from it whether to retry.
+        """
+        bearer = _extract_caller_bearer(getattr(request, "headers", None))
+        if not bearer:
+            raise HTTPException(
+                status_code=401,
+                detail="A sign-in token is required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return await active_proxy.forward(
+            request,
+            method="POST",
+            upstream_path="/api/v1/internal/alerts/ingest",
+            relayed_bearer=bearer,
+        )
+
     return router
+
+
+MAX_SCIM_RELAY_BODY_BYTES = 256 * 1024  # one person's profile is a few KiB
+SCIM_REQUEST_LIMIT, SCIM_REQUEST_WINDOW_SEC = 300, 60
+SCIM_FAILED_SIGN_IN_LIMIT, SCIM_FAILED_SIGN_IN_WINDOW_SEC = 20, 300
+MAX_LOCAL_RATE_COUNTERS = 4096
+RATE_LIMIT_REDIS_RETRY_SEC = 5.0
+_SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
+_SCIM_ID_RE = re.compile(r"\A(?!\.+\Z)[A-Za-z0-9._:@-]{1,128}\Z")
+_PUBLIC_HOST_RE = re.compile(r"\A[A-Za-z0-9.-]{1,253}(?::\d{1,5})?\Z")
+_SCIM_COLLECTION_METHODS: Dict[str, Tuple[str, ...]] = {
+    "ServiceProviderConfig": ("GET",),
+    "ResourceTypes": ("GET",),
+    "Schemas": ("GET",),
+    "Users": ("GET", "POST"),
+    "Groups": ("GET",),
+}
+_SCIM_ITEM_METHODS: Dict[str, Tuple[str, ...]] = {
+    "Users": ("GET", "PUT", "PATCH", "DELETE"),
+    "Groups": ("GET",),
+}
+
+
+def scim_relay_enabled() -> bool:
+    return (os.getenv("SCIM_RELAY_ENABLED") or "").strip().lower() == "true"
+
+
+def is_scim_path(raw_path: str) -> bool:
+    """Return True for any path under `/scim`.
+
+    LiteLLM mounts its own paid `/scim/v2` routes in the same app. They answer before any route
+    added later, so these paths are taken out of its hands whether the relay is on or off.
+    """
+    cleaned = re.sub(r"/+", "/", "/" + str(raw_path or "").split("?", 1)[0]).lower()
+    return cleaned == "/scim" or cleaned.startswith("/scim/")
+
+
+class RelayRateCounter:
+    """Fixed-window counters in Redis, kept in this process while Redis cannot be reached."""
+
+    def __init__(self, *, redis_client: Any = None) -> None:
+        self._redis_client = redis_client
+        self._redis_retry_at = 0.0
+        self._local: Dict[str, Tuple[int, float]] = {}
+
+    async def count(self, key: str, window_sec: int, *, add: bool) -> Tuple[int, int]:
+        """Return (events in the current window, seconds until it ends), adding one event if asked."""
+        if time.monotonic() >= self._redis_retry_at:
+            try:
+                return await self._count_in_redis(f"agy:rl:scim:{key}", window_sec, add)
+            except Exception as exc:
+                self._redis_retry_at = time.monotonic() + RATE_LIMIT_REDIS_RETRY_SEC
+                logger.warning("SCIM rate limits are counted in this process; Redis failed: %s", exc)
+        return self._count_locally(key, window_sec, add)
+
+    async def _count_in_redis(self, key: str, window_sec: int, add: bool) -> Tuple[int, int]:
+        client = self._redis_client
+        if client is None:
+            import custom_auth  # type: ignore[import-not-found]
+
+            client = await custom_auth._get_redis()
+        pipe = client.pipeline(transaction=True)
+        if add:
+            # Create the counter together with its expiry, so a counter can never outlive its window.
+            pipe.set(key, 0, ex=window_sec, nx=True)
+            pipe.incr(key)
+        else:
+            pipe.get(key)
+        pipe.ttl(key)
+        *_, current, ttl = await pipe.execute()
+        return int(current or 0), int(ttl) if int(ttl) > 0 else window_sec
+
+    def _count_locally(self, key: str, window_sec: int, add: bool) -> Tuple[int, int]:
+        now = time.monotonic()
+        current, ends_at = self._local.get(key, (0, 0.0))
+        if ends_at <= now:
+            current, ends_at = 0, now + window_sec
+        if add:
+            current += 1
+            if key not in self._local and len(self._local) >= MAX_LOCAL_RATE_COUNTERS:
+                self._drop_oldest_local(now)
+            self._local[key] = (current, ends_at)
+        return current, max(1, math.ceil(ends_at - now))
+
+    def _drop_oldest_local(self, now: float) -> None:
+        live = {k: v for k, v in self._local.items() if v[1] > now}
+        by_age = sorted(live, key=lambda k: live[k][1])
+        for key in by_age[: max(0, len(live) - MAX_LOCAL_RATE_COUNTERS * 9 // 10)]:
+            del live[key]
+        self._local = live
+
+
+class _AsgiRequest:
+    """The parts of an incoming request the relay needs, read from ASGI before FastAPI routing."""
+
+    def __init__(self, scope: Mapping[str, Any], receive: Any) -> None:
+        self.method = str(scope.get("method") or "GET").upper()
+        self.path = str(scope.get("path") or "")
+        self.query_params = bytes(scope.get("query_string") or b"").decode("latin-1")
+        self.client = scope.get("client")
+        self.headers: Dict[str, str] = {}
+        for raw_name, raw_value in scope.get("headers") or []:
+            name = raw_name.decode("latin-1").lower()
+            value = raw_value.decode("latin-1")
+            if name == "x-forwarded-for" and name in self.headers:
+                value = f"{self.headers[name]}, {value}"  # keep the hop order across repeated headers
+            elif name in self.headers:
+                continue
+            self.headers[name] = value
+        self._receive = receive
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        while True:
+            message = await self._receive()
+            if message.get("type") == "http.disconnect":
+                raise ConnectionError("The caller closed the connection.")
+            yield message.get("body", b"")
+            if not message.get("more_body"):
+                return
+
+
+def _relay_caller_key(request: Any) -> str:
+    """Group requests by the last public address in X-Forwarded-For; earlier entries can be forged."""
+    address: Any = None
+    try:
+        import custom_auth  # type: ignore[import-not-found]
+
+        address = custom_auth._extract_caller_ip(request, request.headers)
+    except Exception as exc:
+        logger.warning("Could not read the caller address for SCIM rate limits: %s", exc)
+    if isinstance(address, ipaddress.IPv6Address):
+        # One subscriber usually holds a whole /64, so a single address is not a limit.
+        address = ipaddress.ip_network((address, 64), strict=False)
+    return hashlib.sha256(str(address or "unknown").encode("utf-8")).hexdigest()[:32]
+
+
+class ScimRelay:
+    """Public `/scim/v2/*` entry for identity providers that cannot pass Google IAP.
+
+    Off unless `SCIM_RELAY_ENABLED` is "true". The Control Plane still checks the source's token.
+    """
+
+    def __init__(
+        self,
+        *,
+        proxy: Optional[BrokerRelayProxy] = None,
+        counter: Optional[RelayRateCounter] = None,
+    ) -> None:
+        self._proxy = proxy
+        self._counter = counter or RelayRateCounter()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        status, headers, body = await self.respond(_AsgiRequest(scope, receive))
+        await send({
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (name.lower().encode("latin-1"), value.encode("latin-1", "replace"))
+                for name, value in headers.items()
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+    async def respond(self, request: _AsgiRequest) -> Tuple[int, Dict[str, str], bytes]:
+        if not scim_relay_enabled():
+            return self._error(404, "Not found.")
+
+        caller = _relay_caller_key(request)
+        failures, wait = await self._counter.count(
+            f"fail:{caller}", SCIM_FAILED_SIGN_IN_WINDOW_SEC, add=False
+        )
+        if failures >= SCIM_FAILED_SIGN_IN_LIMIT:
+            return self._too_many("Too many failed sign-ins from this address.", wait)
+        requests, wait = await self._counter.count(
+            f"req:{caller}", SCIM_REQUEST_WINDOW_SEC, add=True
+        )
+        if requests > SCIM_REQUEST_LIMIT:
+            return self._too_many("Too many requests from this address.", wait)
+
+        resource, _, item_id = request.path.removeprefix("/scim/v2/").partition("/")
+        has_item = "/" in request.path.removeprefix("/scim/v2/")
+        methods = (_SCIM_ITEM_METHODS if has_item else _SCIM_COLLECTION_METHODS).get(resource)
+        if not request.path.startswith("/scim/v2/") or methods is None:
+            return self._error(404, "Not found.")
+        if has_item and not _SCIM_ID_RE.match(item_id):
+            return self._error(400, "The id contains characters that are not allowed.")
+        if request.method not in methods:
+            return self._error(
+                405, "This method is not supported here.", {"Allow": ", ".join(methods)}
+            )
+
+        bearer = _extract_caller_bearer(request.headers)
+        if not bearer:
+            await self._count_failed_sign_in(caller)
+            return self._error(
+                401, "A sign-in token is required.", {"WWW-Authenticate": "Bearer"}
+            )
+        return await self._forward(request, caller, bearer)
+
+    async def _forward(
+        self, request: _AsgiRequest, caller: str, bearer: str
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        public_host = request.headers.get("host", "")
+        try:
+            resp = await (self._proxy or _default_broker_relay).forward(
+                request,
+                method=request.method,
+                upstream_path=request.path,  # checked above, so it holds no unsafe characters
+                relayed_bearer=bearer,
+                max_body_bytes=MAX_SCIM_RELAY_BODY_BYTES,
+                # Lets the Control Plane build links the identity provider can open.
+                extra_request_headers=(
+                    {"X-Forwarded-Host": public_host} if _PUBLIC_HOST_RE.match(public_host) else None
+                ),
+                extra_response_headers=(
+                    "location",
+                    "retry-after",
+                    "www-authenticate",
+                    "x-goog-iap-generated-response",
+                ),
+            )
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                return self._error(413, "The request is too large.")
+            logger.warning("SCIM relay could not reach the Control Plane: %s", exc.detail)
+            return self._error(502, "The directory service cannot be reached. Try again later.")
+        except ConnectionError:
+            return self._error(400, "The request ended early.")
+
+        status = int(resp.status_code)
+        headers = {str(k).lower(): str(v) for k, v in dict(resp.headers).items()}
+        if headers.pop("x-goog-iap-generated-response", "").lower() == "true":
+            # IAP refused the gateway itself. A 401 here would send the admin after the wrong token.
+            logger.error("IAP refused the SCIM relay's own credential (HTTP %s)", status)
+            return self._error(502, "The directory service cannot be reached. Try again later.")
+        if status == 401:
+            await self._count_failed_sign_in(caller)
+        if resp.media_type:
+            headers["content-type"] = str(resp.media_type)
+        body = getattr(resp, "body", None)
+        if body is None:
+            body = resp.content
+        if status not in (204, 304):
+            headers["content-length"] = str(len(body))
+        return status, headers, bytes(body)
+
+    async def _count_failed_sign_in(self, caller: str) -> None:
+        failures, _ = await self._counter.count(
+            f"fail:{caller}", SCIM_FAILED_SIGN_IN_WINDOW_SEC, add=True
+        )
+        if failures == SCIM_FAILED_SIGN_IN_LIMIT:
+            logger.warning(
+                "SCIM sign-in from caller %s is paused after %d failures", caller[:12], failures
+            )
+
+    def _too_many(self, reason: str, wait_sec: int) -> Tuple[int, Dict[str, str], bytes]:
+        return self._error(
+            429, f"{reason} Try again in {wait_sec} seconds.", {"Retry-After": str(wait_sec)}
+        )
+
+    @staticmethod
+    def _error(
+        status: int, detail: str, headers: Optional[Mapping[str, str]] = None
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        body = json.dumps(
+            {"schemas": [_SCIM_ERROR_SCHEMA], "status": str(status), "detail": detail}
+        ).encode("utf-8")
+        return status, {
+            "content-type": "application/scim+json",
+            "content-length": str(len(body)),
+            "cache-control": "no-store",
+            **(headers or {}),
+        }, body
+
+
+_default_scim_relay = ScimRelay()
 
 
 _BLOCKED_PUBLIC_ADMIN_EXACT_PATHS = frozenset({
@@ -1799,6 +2149,7 @@ async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
 class _AdminUiLockdownASGI:
     """Pure ASGI middleware that blocks LiteLLM Admin UI & schema endpoints with HTTP 404.
 
+    It also answers every `/scim` request itself, ahead of LiteLLM's own `/scim/v2` routes.
     Wraps Starlette/FastAPI `middleware_stack` directly so it works safely even when
     registered after ASGI startup (avoiding Starlette's `Cannot add middleware after
     an application has started` RuntimeError and avoiding BaseHTTPMiddleware stream buffering).
@@ -1809,6 +2160,9 @@ class _AdminUiLockdownASGI:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if isinstance(scope, Mapping) and scope.get("type") == "http":
+            if is_scim_path(str(scope.get("path", ""))):
+                await _default_scim_relay(scope, receive, send)
+                return
             if is_blocked_public_admin_path(str(scope.get("path", ""))):
                 body = b'{"detail":"Not Found"}'
                 await send({

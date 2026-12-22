@@ -26,6 +26,11 @@ output "idp_sync_sa_email" {
   ]
 }
 
+output "alert_push_sa_email" {
+  description = "Email of the service account Pub/Sub uses to deliver budget alerts to the Gateway."
+  value       = google_service_account.alert_push_sa.email
+}
+
 output "soc_audit_cmek_key_id" {
   description = "Cloud KMS crypto key ID exported after the BigQuery encryption SA IAM grant completes."
   value       = google_kms_crypto_key_iam_member.bq_cmek_encrypter.crypto_key_id

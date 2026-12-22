@@ -38,6 +38,11 @@ output "budget_alerts_dlq_topic_id" {
 }
 
 output "budget_alerts_subscription_id" {
-  description = "Pull subscription ID wired to the budget alerts topic and dead-letter queue."
+  description = "Subscription ID that delivers budget alerts to the Gateway."
   value       = google_pubsub_subscription.budget_alerts_sub.id
+}
+
+output "budget_alerts_dlq_subscription_name" {
+  description = "Subscription holding budget alerts that could not be delivered (read it with gcloud pubsub subscriptions pull)."
+  value       = google_pubsub_subscription.budget_alerts_dlq_sub.name
 }

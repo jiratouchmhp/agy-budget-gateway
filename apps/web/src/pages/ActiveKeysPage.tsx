@@ -7,6 +7,7 @@ import type {
   AdminApiTokenStatus,
   AdminKeyRecord,
   HierarchyTreeResponse,
+  OpsCapabilities,
   PaginatedKeysResponse,
   ServiceAccount,
   ServiceAccountStatus,
@@ -19,6 +20,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  Info,
   KeyRound,
   Plus,
   RefreshCw,
@@ -36,6 +38,7 @@ import {
   decideAccessReviewItem,
   getAccessReviewCampaign,
   getAdminKeys,
+  getCapabilities,
   getHierarchy,
   listAccessReviews,
   listAdminApiTokens,
@@ -1120,6 +1123,8 @@ export function WorkloadIdentitiesPanel({ userRole = null }: WorkloadIdentitiesP
 
 interface AdminApiTokensPanelProps {
   userRole?: UserRole | null;
+  /** Read from the server when the parent page does not pass it. */
+  capabilities?: OpsCapabilities | null;
 }
 
 const ORG_ADMIN_TOKEN_ROLES: UserRole[] = [
@@ -1133,11 +1138,31 @@ const ORG_ADMIN_TOKEN_ROLES: UserRole[] = [
 
 const BU_ADMIN_TOKEN_ROLES: UserRole[] = ['bu_admin', 'team_manager', 'developer'];
 
-export function AdminApiTokensPanel({ userRole = null }: AdminApiTokensPanelProps) {
+export function AdminApiTokensPanel({
+  userRole = null,
+  capabilities: capabilitiesProp,
+}: AdminApiTokensPanelProps) {
   const { pushToast } = useToast();
   const isBuAdmin = userRole === 'bu_admin';
   const canManage = !userRole || userRole === 'org_admin' || isBuAdmin;
   const availableRoles = isBuAdmin ? BU_ADMIN_TOKEN_ROLES : ORG_ADMIN_TOKEN_ROLES;
+
+  const [loadedCapabilities, setLoadedCapabilities] = useState<OpsCapabilities | null>(null);
+  const capabilities = capabilitiesProp ?? loadedCapabilities;
+  const needsCapabilities = capabilitiesProp === undefined;
+
+  useEffect(() => {
+    if (!needsCapabilities) return;
+    let active = true;
+    getCapabilities()
+      .then((caps) => {
+        if (active) setLoadedCapabilities(caps);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [needsCapabilities]);
 
   const [tokens, setTokens] = useState<AdminApiToken[]>([]);
   const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
@@ -1298,6 +1323,22 @@ export function AdminApiTokensPanel({ userRole = null }: AdminApiTokensPanelProp
 
   return (
     <div className="space-y-4" data-testid="admin-api-tokens-panel">
+      {capabilities?.iapProtected ? (
+        <div
+          data-testid="admin-tokens-iap-notice"
+          className="flex items-start gap-2.5 rounded-xl border border-line bg-paper px-4 py-3 text-xs leading-relaxed text-mid"
+        >
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+          <p>
+            <strong className="font-semibold text-ink">
+              A token alone is not enough on this site.
+            </strong>{' '}
+            Google sign-in protects it, so a script or tool that uses a token must also be able to
+            pass Google sign-in. Otherwise it is stopped before the token is checked.
+          </p>
+        </div>
+      ) : null}
+
       {/* One-Time Revealed Token Box */}
       {revealedToken ? (
         <div

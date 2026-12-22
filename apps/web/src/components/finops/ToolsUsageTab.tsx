@@ -24,6 +24,7 @@ import {
   formatUsdSubtitle,
 } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
+import { PrelineEmptyState } from '../preline/PrelinePrimitives';
 import {
   McpAndWorkflowHealthCard,
   ToolCategoryMixCard,
@@ -53,6 +54,13 @@ interface ToolsUsageTabProps {
   onPageSizeChange: (pageSize: number) => void;
   onExportCsv: () => void;
   onOpenToolAuditLogs: () => void;
+}
+
+/** Takes the place of a rate or average when there was nothing to measure. */
+function NoDataValue() {
+  return (
+    <span className="font-sans text-[18px] font-semibold tracking-normal text-mid">No data yet</span>
+  );
 }
 
 export function ToolsUsageTab({
@@ -88,6 +96,17 @@ export function ToolsUsageTab({
     });
 
   const { summary, coverage } = data;
+  const hasCalls = summary.totalInvocations > 0;
+  const filtersActive = categoryFilter !== 'all' || sourceFilter !== 'all';
+  const noDataHint = filtersActive
+    ? 'No tool calls match these filters.'
+    : 'Shows once people use tools.';
+  const toolTokens = summary.toolSchemaEstTokens + summary.toolResultEstTokens;
+  // A run time of 0 means none was reported, not that every call was instant.
+  const hasRunTimes =
+    summary.p50DurationMs !== null && (summary.p95DurationMs ?? summary.p50DurationMs) > 0;
+  const hasAgentActivity =
+    summary.totalAgentTurns > 0 || data.hookOutcomes.length > 0 || data.clientFleet.length > 0;
   const otlpSnippet = [
     `export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT="${coverage.otlpEndpointUrl}"`,
     `export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL="http/json"`,
@@ -230,11 +249,16 @@ export function ToolsUsageTab({
 
         <div className="rounded-xl border border-line bg-card p-5 shadow-[0_2px_8px_rgb(2_6_23/0.04)]">
           <p className="text-[12px] font-medium text-mid">Tool success rate</p>
-          <p className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-            {formatPercent(summary.successRatePct)}
+          <p
+            data-testid="tools-success-rate"
+            className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
+          >
+            {hasCalls ? formatPercent(summary.successRatePct) : <NoDataValue />}
           </p>
           <p className="mt-1.5 text-[11.5px] text-muted">
-            {summary.errorCount} err · {summary.deniedCount} denied · {summary.canceledCount} canceled
+            {hasCalls
+              ? `${summary.errorCount} err · ${summary.deniedCount} denied · ${summary.canceledCount} canceled`
+              : noDataHint}
           </p>
         </div>
 
@@ -244,25 +268,30 @@ export function ToolsUsageTab({
             title={formatUsdSubtitle(summary.estimatedToolTokenTaxUsd, 3) ?? undefined}
             className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
           >
-            {fmtMoney(summary.estimatedToolTokenTaxUsd, 3)}
+            {toolTokens > 0 ? fmtMoney(summary.estimatedToolTokenTaxUsd, 3) : <NoDataValue />}
           </p>
           <p className="mt-1.5 text-[11.5px] text-muted">
-            {formatTokens(summary.toolSchemaEstTokens + summary.toolResultEstTokens)} tok
-            {summary.toolTokenTaxSharePct !== null
-              ? ` (${summary.toolTokenTaxSharePct.toFixed(1)}% of input)`
-              : ''}
+            {toolTokens > 0
+              ? `${formatTokens(toolTokens)} tok${
+                  summary.toolTokenTaxSharePct !== null
+                    ? ` (${summary.toolTokenTaxSharePct.toFixed(1)}% of input)`
+                    : ''
+                }`
+              : noDataHint}
           </p>
         </div>
 
         <div className="rounded-xl border border-line bg-card p-5 shadow-[0_2px_8px_rgb(2_6_23/0.04)]">
           <p className="text-[12px] font-medium text-mid">Calls / turn &amp; median time</p>
           <p className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-            {summary.avgToolsPerInferenceTurn.toFixed(2)}×
+            {hasCalls ? `${summary.avgToolsPerInferenceTurn.toFixed(2)}×` : <NoDataValue />}
           </p>
           <p className="mt-1.5 text-[11.5px] text-muted">
-            {summary.p50DurationMs !== null
-              ? `p50 ${formatLatency(summary.p50DurationMs)} · p95 ${formatLatency(summary.p95DurationMs ?? 0)}`
-              : 'Enable Client OTLP for latency'}
+            {!hasCalls
+              ? noDataHint
+              : hasRunTimes
+                ? `p50 ${formatLatency(summary.p50DurationMs)} · p95 ${formatLatency(summary.p95DurationMs ?? summary.p50DurationMs)}`
+                : 'No run times reported yet'}
           </p>
         </div>
 
@@ -278,28 +307,64 @@ export function ToolsUsageTab({
       </div>
 
       {/* 2x2 Pocket Studio Charts Grid */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ToolDailyTrendPanel
-          dailyTrend={data.dailyTrend}
-          totalInvocations={summary.totalInvocations}
-          errorRatePct={100 - summary.successRatePct}
-        />
-        <ToolCategoryMixCard
-          categoryMix={data.categoryMix}
-          totalInvocations={summary.totalInvocations}
-          mcpSharePct={summary.mcpSharePct}
-          activeCategory={categoryFilter}
-          onSelectCategory={onCategoryFilterChange}
-        />
-        <TopToolsLeaderboardCard tools={data.topTools} />
-        <McpAndWorkflowHealthCard
-          mcpServers={data.mcpServers}
-          hookOutcomes={data.hookOutcomes}
-          clientFleet={data.clientFleet}
-          avgLlmCallsPerAgentTurn={summary.avgLlmCallsPerAgentTurn}
-          totalAgentTurns={summary.totalAgentTurns}
-        />
-      </div>
+      {hasCalls ? (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <ToolDailyTrendPanel
+            dailyTrend={data.dailyTrend}
+            totalInvocations={summary.totalInvocations}
+            errorRatePct={100 - summary.successRatePct}
+          />
+          <ToolCategoryMixCard
+            categoryMix={data.categoryMix}
+            totalInvocations={summary.totalInvocations}
+            mcpSharePct={summary.mcpSharePct}
+            activeCategory={categoryFilter}
+            onSelectCategory={onCategoryFilterChange}
+          />
+          <TopToolsLeaderboardCard tools={data.topTools} />
+          <McpAndWorkflowHealthCard
+            mcpServers={data.mcpServers}
+            hookOutcomes={data.hookOutcomes}
+            clientFleet={data.clientFleet}
+            avgLlmCallsPerAgentTurn={summary.avgLlmCallsPerAgentTurn}
+            totalAgentTurns={summary.totalAgentTurns}
+          />
+        </div>
+      ) : (
+        <>
+          <section
+            data-testid="tools-charts-empty"
+            className="rounded-xl border border-line bg-card shadow-[0_2px_8px_rgb(2_6_23/0.04)]"
+          >
+            <PrelineEmptyState
+              title="No data yet"
+              description={
+                filtersActive
+                  ? noDataHint
+                  : 'Daily activity, the tool mix and error rates show here once people use tools.'
+              }
+              actionLabel={filtersActive ? 'Clear filters' : undefined}
+              onAction={
+                filtersActive
+                  ? () => {
+                      onCategoryFilterChange('all');
+                      onSourceFilterChange('all');
+                    }
+                  : undefined
+              }
+            />
+          </section>
+          {hasAgentActivity ? (
+            <McpAndWorkflowHealthCard
+              mcpServers={data.mcpServers}
+              hookOutcomes={data.hookOutcomes}
+              clientFleet={data.clientFleet}
+              avgLlmCallsPerAgentTurn={summary.avgLlmCallsPerAgentTurn}
+              totalAgentTurns={summary.totalAgentTurns}
+            />
+          ) : null}
+        </>
+      )}
 
       {/* Server-Paginated Tool / MCP / Scope Breakdown Table */}
       <section className="rounded-xl border border-line bg-card shadow-[0_2px_8px_rgb(2_6_23/0.04)]">
@@ -516,7 +581,7 @@ export function ToolsUsageTab({
                         </span>
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
-                        {formatPercent(srv.errorRatePct)}
+                        {srv.invocations > 0 ? formatPercent(srv.errorRatePct) : '—'}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
                         {srv.p95DurationMs !== null ? formatLatency(srv.p95DurationMs) : '—'}
@@ -578,7 +643,7 @@ export function ToolsUsageTab({
                         {sc.mcpInvocations.toLocaleString()}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
-                        {formatPercent(sc.errorRatePct)}
+                        {sc.invocations > 0 ? formatPercent(sc.errorRatePct) : '—'}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-mid">
                         {formatTokens(sc.resultEstTokens)}

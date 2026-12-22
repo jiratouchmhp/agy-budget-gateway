@@ -3,6 +3,7 @@ import type {
   BillingPeriodClosure,
   ChargebackReportResponse,
   CommitmentType,
+  CostCenterBvaRow,
   DisplayCurrency,
   FinOpsDigestPayload,
   HierarchyTreeResponse,
@@ -88,6 +89,44 @@ const COMMITMENT_TYPE_LABELS: Record<CommitmentType, string> = {
   enterprise_commit: 'Enterprise Commit',
 };
 
+/** Takes the place of an amount when there was nothing to measure. */
+function NoDataValue() {
+  return (
+    <p className="mt-2.5 text-[18px] leading-[30px] font-semibold text-mid" data-testid="no-data-value">
+      No data yet
+    </p>
+  );
+}
+
+function describeAllocationHealth(
+  row: CostCenterBvaRow,
+  hasSpend: boolean,
+): { label: string; chipClass: string; dotClass: string } {
+  const neutral = { chipClass: 'border-line bg-well text-mid', dotClass: 'bg-previous' };
+  if (!hasSpend) return { label: 'No data yet', ...neutral };
+  if (row.utilizationPct === null) return { label: 'No cap', ...neutral };
+  switch (row.allocationHealth) {
+    case 'constrained':
+      return {
+        label: 'Constrained',
+        chipClass: 'border-status-blocked-border bg-status-blocked-bg text-status-blocked',
+        dotClass: 'bg-status-blocked',
+      };
+    case 'under_utilized':
+      return {
+        label: 'Under-utilized',
+        chipClass: 'border-status-alert-border bg-status-alert-bg text-status-alert',
+        dotClass: 'bg-status-alert',
+      };
+    case 'balanced':
+      return {
+        label: 'Balanced',
+        chipClass: 'border-status-healthy-border bg-positive-soft text-positive',
+        dotClass: 'bg-positive',
+      };
+  }
+}
+
 export function ChargebackFocusTab({
   report,
   digest,
@@ -113,6 +152,8 @@ export function ChargebackFocusTab({
 
   // Wave 3: Period Close Lock, Commitments & Rate Cards state
   const activeBillingMonth = month || report.billingPeriodStart.slice(0, 7);
+  // The report names the first moment after the period, as FOCUS files do.
+  const lastBilledDay = new Date(Date.parse(report.billingPeriodEnd) - 1).toISOString().slice(0, 10);
   const [periodLocks, setPeriodLocks] = useState<BillingPeriodClosure[]>([]);
   const [togglingLock, setTogglingLock] = useState(false);
   const [copiedChecksum, setCopiedChecksum] = useState(false);
@@ -455,7 +496,7 @@ export function ChargebackFocusTab({
       pushToast({
         variant: 'success',
         title: `Rebalanced ${fmtMoney(applied.amountUsd, 0)}`,
-        description: `${applied.from.scopeName} → ${applied.to.scopeName} synced atomically to DB & Redis.`,
+        description: `${applied.from.scopeName} → ${applied.to.scopeName}. Both caps are updated.`,
       });
       setRebalanceOpen(false);
       setRebalancePreview(null);
@@ -476,6 +517,12 @@ export function ChargebackFocusTab({
   const isUsd = !displayCurrency || displayCurrency === 'USD';
 
   const { summary, costCenterRows, focusPreview } = report;
+  // Before the first spend of a period, budget comparisons would read as "well under budget".
+  const hasSpend =
+    summary.totalActualSpendUsd > 0 || costCenterRows.some((row) => row.activeUsers > 0);
+  // The API leaves the seat comparison empty until an admin has entered the real seat price.
+  const showSeatComparison =
+    hasSpend && costCenterRows.some((row) => typeof row.paygVsSeatsSavingsUsd === 'number');
   const effectiveCalendarRange: UsageTimeRange =
     month ? 'mtd' : range === 'last_month' ? 'last_month' : 'mtd';
   const wasRollingRange = !month && range !== 'mtd' && range !== 'last_month';
@@ -597,9 +644,11 @@ export function ChargebackFocusTab({
             {fmtMoney(summary.totalActualSpendUsd)}
           </p>
           <p className="mt-2 text-xs text-muted tabular-nums-strict">
-            {summary.unallocatedDirectVertexUsd > 0
-              ? `Includes ${fmtMoney(summary.unallocatedDirectVertexUsd)} unallocated direct Vertex`
-              : '100% attributed to enterprise cost centers'}
+            {!hasSpend
+              ? 'No spend in this period yet'
+              : summary.unallocatedDirectVertexUsd > 0
+                ? `Includes ${fmtMoney(summary.unallocatedDirectVertexUsd)} that belongs to no cost center`
+                : 'All of it belongs to a cost center'}
           </p>
         </article>
 
@@ -612,18 +661,26 @@ export function ChargebackFocusTab({
               <Scale className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
             </span>
           </div>
-          <p
-            title={formatUsdSubtitle(summary.netVarianceUsd, 0) ?? undefined}
-            className={cn(
-              'mt-2.5 text-[24px] leading-tight font-semibold tracking-tight tabular-nums-strict',
-              summary.netVarianceUsd <= 0 ? 'text-positive' : 'text-status-alert',
-            )}
-          >
-            {summary.netVarianceUsd <= 0 ? '-' : '+'}
-            {fmtMoney(Math.abs(summary.netVarianceUsd), 0)}
-          </p>
+          {hasSpend ? (
+            <p
+              title={formatUsdSubtitle(summary.netVarianceUsd, 0) ?? undefined}
+              className={cn(
+                'mt-2.5 text-[24px] leading-tight font-semibold tracking-tight tabular-nums-strict',
+                summary.netVarianceUsd <= 0 ? 'text-positive' : 'text-status-alert',
+              )}
+            >
+              {summary.netVarianceUsd <= 0 ? '-' : '+'}
+              {fmtMoney(Math.abs(summary.netVarianceUsd), 0)}
+            </p>
+          ) : (
+            <NoDataValue />
+          )}
           <p className="mt-2 text-xs text-muted">
-            {summary.netVarianceUsd <= 0 ? 'Under allocated budget' : 'Over base allocation'}
+            {!hasSpend
+              ? 'Shows after the first spend'
+              : summary.netVarianceUsd <= 0
+                ? 'Under allocated budget'
+                : 'Over base allocation'}
           </p>
         </article>
 
@@ -636,15 +693,20 @@ export function ChargebackFocusTab({
               <TrendingDown className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
             </span>
           </div>
-          <p
-            title={formatUsdSubtitle(summary.strandedBudgetUsd, 0) ?? undefined}
-            className="mt-2.5 text-[24px] leading-tight font-semibold tracking-tight text-ink tabular-nums-strict"
-          >
-            {fmtMoney(summary.strandedBudgetUsd, 0)}
-          </p>
+          {hasSpend ? (
+            <p
+              title={formatUsdSubtitle(summary.strandedBudgetUsd, 0) ?? undefined}
+              className="mt-2.5 text-[24px] leading-tight font-semibold tracking-tight text-ink tabular-nums-strict"
+            >
+              {fmtMoney(summary.strandedBudgetUsd, 0)}
+            </p>
+          ) : (
+            <NoDataValue />
+          )}
           <p className="mt-2 text-xs text-muted tabular-nums-strict">
-            {summary.underUtilizedCount} under-utilized (&lt;25%) · {summary.constrainedCount}{' '}
-            constrained (≥90%)
+            {hasSpend
+              ? `${summary.underUtilizedCount} under-utilized (<25%) · ${summary.constrainedCount} constrained (≥90%)`
+              : 'Shows after the first spend'}
           </p>
         </article>
       </section>
@@ -747,17 +809,16 @@ export function ChargebackFocusTab({
                 className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid"
               >
                 {month
-                  ? `Calendar month ${month}`
+                  ? `Billing month ${month}`
                   : range === 'last_month'
-                    ? 'Previous calendar month'
-                    : 'Current calendar month (MTD)'}
+                    ? 'Last billing month'
+                    : 'This billing month so far'}
               </span>
             </div>
             <p className="mt-0.5 text-xs text-muted">
-              Period {report.billingPeriodStart.slice(0, 10)} to {report.billingPeriodEnd.slice(0, 10)}{' '}
-              ({report.timezone}) ·{' '}
+              Period {report.billingPeriodStart.slice(0, 10)} to {lastBilledDay} ({report.timezone}) ·{' '}
               {wasRollingRange
-                ? 'BvA always aligns to full calendar months rather than rolling windows.'
+                ? 'This table always covers a billing month, whatever period is chosen above.'
                 : 'Ready for monthly ERP / Finance close.'}
             </p>
           </div>
@@ -795,7 +856,14 @@ export function ChargebackFocusTab({
                   <th className="ledger-th text-right">Effective Cap</th>
                   <th className="ledger-th text-right">Actual PAYG</th>
                   <th className="ledger-th text-right">Variance (BvA)</th>
-                  <th className="ledger-th text-right">PAYG vs Seats</th>
+                  {showSeatComparison ? (
+                    <th
+                      title="What seats for the active people would have cost, minus the actual spend. A plus means seats cost more."
+                      className="ledger-th text-right"
+                    >
+                      Compared with seats
+                    </th>
+                  ) : null}
                   <th className="ledger-th">Allocation Health</th>
                   {canEditPolicy ? <th className="ledger-th text-right">Action</th> : null}
                 </tr>
@@ -860,7 +928,7 @@ export function ChargebackFocusTab({
                       ) : null}
                     </td>
                     <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
-                      {row.utilizationPct === null && row.effectiveBudgetUsd === 0 ? (
+                      {!hasSpend || (row.utilizationPct === null && row.effectiveBudgetUsd === 0) ? (
                         <span className="text-muted">—</span>
                       ) : (
                         <span
@@ -875,50 +943,44 @@ export function ChargebackFocusTab({
                         </span>
                       )}
                     </td>
-                    <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
-                      {row.paygVsSeatsSavingsUsd !== null ? (
-                        <span
-                          title={formatUsdSubtitle(row.paygVsSeatsSavingsUsd, 0) ?? undefined}
-                          className={cn(
-                            'font-semibold',
-                            row.paygVsSeatsSavingsUsd >= 0 ? 'text-positive' : 'text-status-alert',
-                          )}
-                        >
-                          {row.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
-                          {fmtMoney(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
-                        </span>
-                      ) : (
-                        <span className="text-muted">—</span>
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-3.5 py-3">
-                      <span
-                        className={cn(
-                          'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium',
-                          row.allocationHealth === 'constrained'
-                            ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
-                            : row.allocationHealth === 'under_utilized'
-                              ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
-                              : 'border-status-healthy-border bg-positive-soft text-positive',
+                    {showSeatComparison ? (
+                      <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
+                        {typeof row.paygVsSeatsSavingsUsd === 'number' ? (
+                          <span
+                            title={formatUsdSubtitle(row.paygVsSeatsSavingsUsd, 0) ?? undefined}
+                            className={cn(
+                              'font-semibold',
+                              row.paygVsSeatsSavingsUsd >= 0
+                                ? 'text-positive'
+                                : 'text-status-alert',
+                            )}
+                          >
+                            {row.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
+                            {fmtMoney(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
+                          </span>
+                        ) : (
+                          <span className="text-muted">—</span>
                         )}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            'size-1.5 rounded-full',
-                            row.allocationHealth === 'constrained'
-                              ? 'bg-status-blocked'
-                              : row.allocationHealth === 'under_utilized'
-                                ? 'bg-status-alert'
-                                : 'bg-positive',
-                          )}
-                        />
-                        {row.allocationHealth === 'constrained'
-                          ? 'Constrained'
-                          : row.allocationHealth === 'under_utilized'
-                            ? 'Under-utilized'
-                            : 'Balanced'}
-                      </span>
+                      </td>
+                    ) : null}
+                    <td className="whitespace-nowrap px-3.5 py-3">
+                      {(() => {
+                        const health = describeAllocationHealth(row, hasSpend);
+                        return (
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium',
+                              health.chipClass,
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn('size-1.5 rounded-full', health.dotClass)}
+                            />
+                            {health.label}
+                          </span>
+                        );
+                      })()}
                     </td>
                     {canEditPolicy ? (
                       <td className="whitespace-nowrap px-3.5 py-3 text-right">
@@ -1071,20 +1133,29 @@ export function ChargebackFocusTab({
                       <strong className="text-ink">{fmtMoney(digest.mtdSpendUsd)}</strong>
                       {digest.effectiveBudgetUsd
                         ? ` / ${fmtMoney(digest.effectiveBudgetUsd, 0)} (${digest.utilizationPct?.toFixed(0)}%)`
-                        : ''}{' '}
-                      · EOM{' '}
-                      <strong className="text-ink">{fmtMoney(digest.projectedEomUsd, 0)}</strong>
+                        : ''}
+                      {digest.projectedEomUsd > 0 ? (
+                        <>
+                          {' '}
+                          · Month-end forecast{' '}
+                          <strong className="text-ink">{fmtMoney(digest.projectedEomUsd, 0)}</strong>
+                        </>
+                      ) : null}
                     </span>
                   </li>
                   <li className="flex items-start gap-2">
                     <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-teal" aria-hidden="true" />
                     <span>
                       Savings: Cache{' '}
-                      <strong className="text-positive">
+                      <strong
+                        className={digest.cacheSavingsUsd > 0 ? 'text-positive' : 'text-ink'}
+                      >
                         {fmtMoney(digest.cacheSavingsUsd)}
                       </strong>{' '}
                       + Downgrade{' '}
-                      <strong className="text-positive">
+                      <strong
+                        className={digest.downgradeSavingsUsd > 0 ? 'text-positive' : 'text-ink'}
+                      >
                         {fmtMoney(digest.downgradeSavingsUsd)}
                       </strong>
                     </span>
@@ -1124,7 +1195,7 @@ export function ChargebackFocusTab({
               </div>
             ) : (
               <div className="mt-4 rounded-xl border border-line bg-paper p-5 text-xs text-muted">
-                Loading digest preview…
+                The preview could not be loaded. Refresh the page to try again.
               </div>
             )}
           </div>

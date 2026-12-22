@@ -42,11 +42,11 @@ export function BudgetStatusTag({ status }: { status: BudgetStatus }) {
     case 'healthy':
       return <StatusTag label="Healthy" tone="healthy" />;
     case 'alert':
-      return <StatusTag label="Alert (70–85%)" tone="alert" />;
+      return <StatusTag label="Near cap" tone="alert" />;
     case 'downgraded':
-      return <StatusTag label="Downgraded (90%)" tone="downgraded" />;
+      return <StatusTag label="Downgraded" tone="downgraded" />;
     case 'blocked':
-      return <StatusTag label="Blocked (100%)" tone="blocked" />;
+      return <StatusTag label="Blocked" tone="blocked" />;
   }
 }
 

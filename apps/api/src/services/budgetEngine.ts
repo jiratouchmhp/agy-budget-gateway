@@ -1394,6 +1394,25 @@ export class BudgetEngine {
   }
 
   /**
+   * Lifts the block that `revokeUserInRedis` put on a person. Call it whenever an account goes back
+   * to active: otherwise the Gateway keeps refusing the person until the block runs out, although
+   * the account is active and signing in works again. Revoked devices stay revoked, so the person
+   * signs in again on each workstation.
+   */
+  public async restoreUserInRedis(userId: string): Promise<void> {
+    const trimmed = userId.trim();
+    if (!trimmed || !this.redis) return;
+    try {
+      await this.redis.del(`agy:revoked:user:${trimmed}`);
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] restoreUserInRedis failed for user '${trimmed}':`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  /**
    * Checks whether a DPoP proof `jti` is fresh and atomically records it for 180s
    * (`SET agy:dpop:jti:<sha256hex(jti)> 1 EX 180 NX`), falling back to an in-memory
    * TTL map when Redis is absent. Returns `true` if fresh (unused), `false` if replayed.
@@ -1665,7 +1684,13 @@ export class BudgetEngine {
       const sqlMicro = await this.repo.getSingleScopeSpendMicroUsd(d.scope, d.scopeId, d.sinceIso);
       const spendMicro = Math.max(sqlMicro, redisSpendByScope.get(d.scope) ?? 0);
       const spendUsd = microUsdToUsd(spendMicro);
-      const pct = computeUtilizationPct(spendUsd, d.limitUsd);
+      // The Gateway skips a scope without a cap, so it is never near or over one. `limitUsd` is 0 then.
+      const uncapped =
+        !d.policy ||
+        (d.scope === 'user_daily'
+          ? d.policy.dailyUsdLimit === null || d.policy.dailyUsdLimit === undefined
+          : Boolean(d.policy.monthlyUncapped));
+      const pct = computeUtilizationPct(spendUsd, d.limitUsd, uncapped);
       snapshots.push({
         scope: d.scope,
         scopeId: d.scopeId,
@@ -1675,7 +1700,7 @@ export class BudgetEngine {
         effectiveLimitUsd: d.limitUsd,
         pctBefore: prior?.pctBefore ?? pct,
         pctAfter: pct,
-        status: computeBudgetStatus(pct, d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
+        status: uncapped ? 'healthy' : computeBudgetStatus(pct, d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
       });
     }
     return snapshots;
