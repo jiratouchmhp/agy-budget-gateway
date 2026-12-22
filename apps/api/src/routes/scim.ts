@@ -1,0 +1,1100 @@
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  DEFAULT_DOWNGRADE_MAP,
+  type IdpSourceConfig,
+  type Team,
+  type User,
+} from '@agy/shared';
+import { isEmailDomainAllowedForSource } from '../services/multiIdpUserResolver.js';
+import {
+  isCohortExpired,
+  recordAdminAudit,
+  wouldLeaveZeroActiveOrgAdmins,
+  type AppServices,
+} from './context.js';
+
+const SCIM_CONTENT_TYPE = 'application/scim+json; charset=utf-8';
+const SCIM_USER_SCHEMA = 'urn:ietf:params:scim:schemas:core:2.0:User';
+const SCIM_GROUP_SCHEMA = 'urn:ietf:params:scim:schemas:core:2.0:Group';
+const SCIM_LIST_SCHEMA = 'urn:ietf:params:scim:api:messages:2.0:ListResponse';
+const SCIM_ERROR_SCHEMA = 'urn:ietf:params:scim:api:messages:2.0:Error';
+const SCIM_SP_CONFIG_SCHEMA = 'urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig';
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+interface ScimEmailEntry {
+  value?: string;
+  type?: string;
+  primary?: boolean;
+}
+
+interface ScimNameObject {
+  formatted?: string;
+  givenName?: string;
+  familyName?: string;
+}
+
+interface ScimUserPayload {
+  schemas?: string[];
+  externalId?: string;
+  userName?: string;
+  displayName?: string;
+  name?: ScimNameObject;
+  emails?: ScimEmailEntry[];
+  active?: boolean | string;
+}
+
+interface ScimPatchOperation {
+  op?: string;
+  path?: string;
+  value?: unknown;
+}
+
+interface ScimPatchPayload {
+  schemas?: string[];
+  Operations?: ScimPatchOperation[];
+}
+
+function sendScimJson(reply: FastifyReply, status: number, payload: unknown): FastifyReply {
+  reply.header('Cache-Control', 'no-store');
+  return reply.code(status).type(SCIM_CONTENT_TYPE).send(payload);
+}
+
+function sendScimError(
+  reply: FastifyReply,
+  status: number,
+  detail: string,
+  scimType?: string,
+): FastifyReply {
+  return sendScimJson(reply, status, {
+    schemas: [SCIM_ERROR_SCHEMA],
+    status: String(status),
+    ...(scimType ? { scimType } : {}),
+    detail,
+  });
+}
+
+function extractBearerToken(req: FastifyRequest): string {
+  const raw = req.headers.authorization;
+  const header = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+  return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+}
+
+function hashScimToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+async function authenticateScimRequest(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  services: AppServices,
+): Promise<IdpSourceConfig | null> {
+  const rawToken = extractBearerToken(req);
+  if (!rawToken) {
+    sendScimError(reply, 401, 'Missing Authorization Bearer SCIM token');
+    return null;
+  }
+
+  const tokenHash = hashScimToken(rawToken);
+  const source = await services.repo.findIdpSourceByScimTokenHash(tokenHash);
+  if (!source || !source.enabled || source.scimEnabled !== true) {
+    sendScimError(
+      reply,
+      401,
+      'Invalid SCIM Bearer token or SCIM 2.0 provisioning is disabled for this identity source',
+    );
+    return null;
+  }
+  return source;
+}
+
+function deriveBaseScimUrl(req: FastifyRequest, services: AppServices): string {
+  const rawHost = req.headers['x-forwarded-host'] ?? req.headers.host;
+  const host = (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.split(',')[0]?.trim();
+  const rawProto = req.headers['x-forwarded-proto'];
+  const proto =
+    (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim() ||
+    req.protocol ||
+    'https';
+  if (host) {
+    return `${proto}://${host}/scim/v2`;
+  }
+  const fallback = (services.config.controlPlaneHost || 'https://localhost').replace(/\/+$/, '');
+  return `${fallback}/scim/v2`;
+}
+
+function deriveDisplayNameFromEmail(email: string): string {
+  const local = email.split('@')[0] ?? 'User';
+  const formatted = local
+    .split(/[._+-]+/)
+    .filter(Boolean)
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(' ')
+    .trim();
+  return formatted.length >= 2 ? formatted.slice(0, 120) : email.slice(0, 120);
+}
+
+function parseScimBoolean(raw: unknown): boolean | undefined {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'true') return true;
+    if (lower === 'false') return false;
+  }
+  return undefined;
+}
+
+function extractEmailFromScimPayload(body: ScimUserPayload): string {
+  const fromUserName = typeof body.userName === 'string' ? body.userName.trim().toLowerCase() : '';
+  if (fromUserName && SIMPLE_EMAIL_RE.test(fromUserName)) {
+    return fromUserName;
+  }
+  if (Array.isArray(body.emails)) {
+    const primary = body.emails.find((e) => e?.primary && typeof e.value === 'string');
+    const first = body.emails.find((e) => typeof e?.value === 'string' && e.value.trim().length > 0);
+    const picked = (primary?.value ?? first?.value ?? '').trim().toLowerCase();
+    if (picked && SIMPLE_EMAIL_RE.test(picked)) {
+      return picked;
+    }
+  }
+  return '';
+}
+
+function extractDisplayNameFromScimPayload(body: ScimUserPayload, fallbackEmail: string): string {
+  if (typeof body.displayName === 'string' && body.displayName.trim().length > 0) {
+    return body.displayName.trim().slice(0, 120);
+  }
+  if (body.name && typeof body.name === 'object') {
+    if (typeof body.name.formatted === 'string' && body.name.formatted.trim().length > 0) {
+      return body.name.formatted.trim().slice(0, 120);
+    }
+    const combined = [body.name.givenName, body.name.familyName]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map((s) => s.trim())
+      .join(' ');
+    if (combined.length > 0) {
+      return combined.slice(0, 120);
+    }
+  }
+  return deriveDisplayNameFromEmail(fallbackEmail);
+}
+
+function toScimUserResource(user: User, scimBaseUrl: string, teamName?: string) {
+  const nameParts = user.displayName.trim().split(/\s+/).filter(Boolean);
+  const givenName = nameParts[0] ?? user.displayName;
+  const familyName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
+  return {
+    schemas: [SCIM_USER_SCHEMA],
+    id: user.userId,
+    externalId: user.idpSubject,
+    userName: user.email,
+    displayName: user.displayName,
+    name: {
+      formatted: user.displayName,
+      givenName,
+      ...(familyName ? { familyName } : {}),
+    },
+    emails: [
+      {
+        value: user.email,
+        type: 'work',
+        primary: true,
+      },
+    ],
+    active: user.status === 'active',
+    groups: [
+      {
+        value: user.teamId,
+        ...(teamName ? { display: teamName } : {}),
+        $ref: `${scimBaseUrl}/Groups/${encodeURIComponent(user.teamId)}`,
+      },
+    ],
+    meta: {
+      resourceType: 'User',
+      created: user.createdAt,
+      lastModified: user.updatedAt,
+      location: `${scimBaseUrl}/Users/${encodeURIComponent(user.userId)}`,
+    },
+  };
+}
+
+function toScimGroupResource(team: Team, members: User[], scimBaseUrl: string) {
+  return {
+    schemas: [SCIM_GROUP_SCHEMA],
+    id: team.teamId,
+    displayName: team.name,
+    members: members.map((u) => ({
+      value: u.userId,
+      display: u.email,
+      $ref: `${scimBaseUrl}/Users/${encodeURIComponent(u.userId)}`,
+    })),
+    meta: {
+      resourceType: 'Group',
+      created: team.createdAt,
+      lastModified: team.updatedAt,
+      location: `${scimBaseUrl}/Groups/${encodeURIComponent(team.teamId)}`,
+    },
+  };
+}
+
+function parseScimPagination(query: { startIndex?: string; count?: string }): {
+  startIndex: number;
+  count: number;
+} {
+  const parsedStart = Number.parseInt(String(query.startIndex ?? '1'), 10);
+  const startIndex = Number.isFinite(parsedStart) && parsedStart >= 1 ? parsedStart : 1;
+  const parsedCount = Number.parseInt(String(query.count ?? '100'), 10);
+  const count = Number.isFinite(parsedCount)
+    ? Math.max(0, Math.min(200, parsedCount))
+    : 100;
+  return { startIndex, count };
+}
+
+function parseEqFilter(
+  rawFilter: string | undefined,
+): { attribute: string; value: string } | null | 'invalid' {
+  const trimmed = (rawFilter ?? '').trim();
+  if (!trimmed) return null;
+  const match = /^([A-Za-z][A-Za-z0-9_.-]*)\s+eq\s+(?:"([^"]*)"|'([^']*)')$/i.exec(trimmed);
+  if (!match) return 'invalid';
+  return {
+    attribute: match[1].toLowerCase(),
+    value: (match[2] ?? match[3] ?? '').trim(),
+  };
+}
+
+async function resolveDefaultScimTeam(
+  services: AppServices,
+  source: IdpSourceConfig,
+): Promise<Team | null> {
+  const [idpConfig, teams] = await Promise.all([
+    services.repo.getIdpConfig(),
+    services.repo.listTeams(),
+  ]);
+  const preferredTeamId = source.defaultTeamId ?? idpConfig.defaultTeamId;
+  const preferred = preferredTeamId
+    ? teams.find((t) => t.teamId === preferredTeamId && t.active && !isCohortExpired(t.expiresAt))
+    : undefined;
+  if (preferred) return preferred;
+  return teams.find((t) => t.active && !isCohortExpired(t.expiresAt)) ?? teams[0] ?? null;
+}
+
+async function ensureUserDefaultPolicyAndRedisSync(
+  services: AppServices,
+  user: User,
+  source: IdpSourceConfig,
+): Promise<void> {
+  const existingPolicy = await services.repo.getBudgetPolicy('user', user.userId);
+  if (!existingPolicy) {
+    const opsSettings = await services.repo.getOpsSettings();
+    const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
+      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
+      dailyUsdLimit:
+        opsSettings.defaultUserDailyUsdLimit !== undefined
+          ? opsSettings.defaultUserDailyUsdLimit
+          : 25,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: `scim:${source.sourceId}`,
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+  } else {
+    await services.budgetEngine.syncPolicyToRedis(existingPolicy);
+  }
+  await services.budgetEngine.syncUserIdentityToRedis(user);
+}
+
+async function offboardUserViaScim(params: {
+  services: AppServices;
+  req: FastifyRequest;
+  source: IdpSourceConfig;
+  user: User;
+  reason: string;
+}): Promise<{ user: User; revokedKeysCount: number; revokedDevicesCount: number }> {
+  const { services, req, source, user, reason } = params;
+  const nowIso = new Date().toISOString();
+
+  const updated =
+    (await services.repo.updateUser(user.userId, {
+      status: 'offboarded',
+      statusSource: 'idp',
+      lastIdpSyncAt: nowIso,
+    })) ?? {
+      ...user,
+      status: 'offboarded' as const,
+      statusSource: 'idp' as const,
+      lastIdpSyncAt: nowIso,
+    };
+
+  await services.repo.bumpUserSessionVersion(user.userId);
+
+  const [revokedKeys, revokedDevices, identities] = await Promise.all([
+    services.repo.revokeAllUserKeys(user.userId, reason, nowIso),
+    services.repo.revokeAllDevicesForUser(user.userId, reason, nowIso),
+    services.repo.listUserIdentities(user.userId),
+  ]);
+
+  for (const ui of identities) {
+    if (
+      ui.status === 'active' &&
+      (ui.sourceId === source.sourceId ||
+        (!ui.sourceId && ui.idpProvider === source.provider))
+    ) {
+      await services.repo.updateUserIdentityStatus(ui.identityId, {
+        status: 'disabled_in_idp',
+        lastSeenAt: nowIso,
+      });
+    }
+  }
+
+  await services.budgetEngine.revokeUserInRedis(
+    user.userId,
+    revokedDevices.map((d) => d.deviceId),
+  );
+  await services.budgetEngine.syncUserIdentityToRedis(updated);
+
+  for (const key of revokedKeys) {
+    try {
+      await services.litellmClient.deleteKey(key.litellmKeyHash);
+    } catch (err) {
+      console.warn(
+        `[SCIM] Non-fatal LiteLLM key delete error for ${key.keyId}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  await recordAdminAudit(services, req, {
+    action: 'user.scim_offboarded',
+    targetType: 'user',
+    targetId: user.userId,
+    buId: user.buId,
+    actorEmail: `scim:${source.sourceId}`,
+    actorRole: 'org_admin',
+    authSource: 'scim_bearer',
+    summary: `SCIM 2.0 instant offboarding of '${user.email}' from '${source.name}' (revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s))`,
+    before: {
+      status: user.status,
+      statusSource: user.statusSource ?? 'idp',
+      email: user.email,
+      buId: user.buId,
+    },
+    after: {
+      status: 'offboarded',
+      statusSource: 'idp',
+      sourceId: source.sourceId,
+      sourceName: source.name,
+      revokedKeysCount: revokedKeys.length,
+      revokedDevicesCount: revokedDevices.length,
+      reason,
+    },
+  });
+
+  return {
+    user: updated,
+    revokedKeysCount: revokedKeys.length,
+    revokedDevicesCount: revokedDevices.length,
+  };
+}
+
+async function applyScimUserStateUpdate(params: {
+  services: AppServices;
+  req: FastifyRequest;
+  reply: FastifyReply;
+  source: IdpSourceConfig;
+  user: User;
+  active?: boolean;
+  displayName?: string;
+  email?: string;
+  externalId?: string;
+  reason: string;
+}): Promise<User | null> {
+  const { services, req, reply, source, user, active, displayName, email, externalId, reason } =
+    params;
+  const nowIso = new Date().toISOString();
+
+  // Check last-org_admin protection before deactivating
+  if (active === false) {
+    if (await wouldLeaveZeroActiveOrgAdmins(services, user.userId, user.role, 'offboarded')) {
+      sendScimError(
+        reply,
+        409,
+        'Cannot offboard the last active organization administrator.',
+        'mutability',
+      );
+      return null;
+    }
+  }
+
+  let currentUser = user;
+
+  // Apply profile edits (displayName, email) if provided
+  const profilePatch: {
+    displayName?: string;
+    email?: string;
+    lastIdpSyncAt: string;
+  } = { lastIdpSyncAt: nowIso };
+  let hasProfileChange = false;
+  if (displayName && displayName.trim().length > 0 && displayName.trim() !== currentUser.displayName) {
+    profilePatch.displayName = displayName.trim().slice(0, 120);
+    hasProfileChange = true;
+  }
+  if (email && SIMPLE_EMAIL_RE.test(email) && email.toLowerCase() !== currentUser.email.toLowerCase()) {
+    const normalizedEmail = email.toLowerCase();
+    const conflict = await services.repo.getUserByEmail(normalizedEmail);
+    if (conflict && conflict.userId !== currentUser.userId) {
+      sendScimError(reply, 409, `Email '${normalizedEmail}' is already assigned to another user`, 'uniqueness');
+      return null;
+    }
+    profilePatch.email = normalizedEmail;
+    hasProfileChange = true;
+  }
+
+  if (hasProfileChange) {
+    currentUser = (await services.repo.updateUser(currentUser.userId, profilePatch)) ?? currentUser;
+  }
+
+  if (externalId && externalId.trim().length > 0) {
+    await services.repo.upsertUserIdentity({
+      userId: currentUser.userId,
+      sourceId: source.sourceId,
+      idpProvider: source.provider,
+      idpSubject: externalId.trim(),
+      externalEmail: currentUser.email,
+      emailVerified: true,
+      isAuthoritative:
+        !currentUser.authoritativeSourceId ||
+        currentUser.authoritativeSourceId === source.sourceId,
+      status: active === false ? 'disabled_in_idp' : 'active',
+      lastGroups: [],
+      lastSeenAt: nowIso,
+    });
+  }
+
+  if (active === false) {
+    const res = await offboardUserViaScim({
+      services,
+      req,
+      source,
+      user: currentUser,
+      reason,
+    });
+    return res.user;
+  }
+
+  if (active === true && currentUser.status !== 'active') {
+    const currentStatusSource = currentUser.statusSource ?? 'idp';
+    if (currentStatusSource === 'idp') {
+      const reactivated =
+        (await services.repo.updateUser(currentUser.userId, {
+          status: 'active',
+          statusSource: 'idp',
+          lastIdpSyncAt: nowIso,
+        })) ?? { ...currentUser, status: 'active' as const, statusSource: 'idp' as const };
+      currentUser = reactivated;
+
+      const identities = await services.repo.listUserIdentities(currentUser.userId);
+      for (const ui of identities) {
+        if (
+          ui.status !== 'active' &&
+          (ui.sourceId === source.sourceId ||
+            (!ui.sourceId && ui.idpProvider === source.provider))
+        ) {
+          await services.repo.updateUserIdentityStatus(ui.identityId, {
+            status: 'active',
+            lastSeenAt: nowIso,
+          });
+        }
+      }
+
+      await ensureUserDefaultPolicyAndRedisSync(services, currentUser, source);
+      await recordAdminAudit(services, req, {
+        action: 'user.scim_reactivated',
+        targetType: 'user',
+        targetId: currentUser.userId,
+        buId: currentUser.buId,
+        actorEmail: `scim:${source.sourceId}`,
+        actorRole: 'org_admin',
+        authSource: 'scim_bearer',
+        summary: `SCIM 2.0 reactivated '${currentUser.email}' from '${user.status}' via '${source.name}'`,
+        before: { status: user.status, statusSource: currentStatusSource },
+        after: {
+          status: 'active',
+          statusSource: 'idp',
+          sourceId: source.sourceId,
+          sourceName: source.name,
+        },
+      });
+      return currentUser;
+    }
+    // ACC-01: Do not reactivate admin-suspended/offboarded accounts via SCIM
+  }
+
+  if (hasProfileChange) {
+    await services.budgetEngine.syncUserIdentityToRedis(currentUser);
+  }
+  return currentUser;
+}
+
+export function registerScimRoutes(app: FastifyInstance, services: AppServices): void {
+  // Support RFC 7644 `application/scim+json` media type sent by Okta, Entra ID & OneLogin
+  if (!app.hasContentTypeParser('application/scim+json')) {
+    const defaultJsonParser = app.getDefaultJsonParser('error', 'error');
+    app.addContentTypeParser(
+      'application/scim+json',
+      { parseAs: 'string' },
+      (req, body, done) => {
+        const raw = typeof body === 'string' ? body : body.toString('utf8');
+        if (raw.trim().length === 0) {
+          done(null, {});
+          return;
+        }
+        defaultJsonParser(req, raw, done);
+      },
+    );
+  }
+
+  // 1. RFC 7643 ServiceProviderConfig
+  app.get('/scim/v2/ServiceProviderConfig', async (req, reply) => {
+    const source = await authenticateScimRequest(req, reply, services);
+    if (!source) return;
+
+    const baseUrl = deriveBaseScimUrl(req, services);
+    return sendScimJson(reply, 200, {
+      schemas: [SCIM_SP_CONFIG_SCHEMA],
+      documentationUri: 'https://datatracker.ietf.org/doc/html/rfc7644',
+      patch: { supported: true },
+      bulk: { supported: false, maxOperations: 0, maxPayloadSize: 0 },
+      filter: { supported: true, maxResults: 200 },
+      changePassword: { supported: false },
+      sort: { supported: false },
+      etag: { supported: false },
+      authenticationSchemes: [
+        {
+          type: 'oauthbearertoken',
+          name: 'OAuth Bearer Token',
+          description:
+            'Authentication scheme using the per-source SCIM 2.0 Bearer Token',
+          primary: true,
+        },
+      ],
+      meta: {
+        resourceType: 'ServiceProviderConfig',
+        location: `${baseUrl}/ServiceProviderConfig`,
+      },
+    });
+  });
+
+  // 2. List / Filter SCIM Users
+  app.get<{ Querystring: { filter?: string; startIndex?: string; count?: string } }>(
+    '/scim/v2/Users',
+    async (req, reply) => {
+      const source = await authenticateScimRequest(req, reply, services);
+      if (!source) return;
+
+      const parsedFilter = parseEqFilter(req.query?.filter);
+      if (parsedFilter === 'invalid') {
+        return sendScimError(
+          reply,
+          400,
+          'Unsupported SCIM filter expression. Expected format: userName eq "user@example.com"',
+          'invalidFilter',
+        );
+      }
+
+      const { startIndex, count } = parseScimPagination(req.query ?? {});
+      const [allUsers, teams] = await Promise.all([
+        services.repo.listUsers(),
+        services.repo.listTeams(),
+      ]);
+      const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
+
+      let filtered = allUsers;
+      if (parsedFilter) {
+        const needle = parsedFilter.value.toLowerCase();
+        if (
+          parsedFilter.attribute === 'username' ||
+          parsedFilter.attribute === 'emails.value' ||
+          parsedFilter.attribute === 'email'
+        ) {
+          filtered = allUsers.filter((u) => u.email.toLowerCase() === needle);
+        } else if (parsedFilter.attribute === 'externalid') {
+          filtered = allUsers.filter((u) => u.idpSubject.toLowerCase() === needle);
+        } else if (parsedFilter.attribute === 'id') {
+          filtered = allUsers.filter((u) => u.userId.toLowerCase() === needle);
+        } else if (parsedFilter.attribute === 'active') {
+          const wantActive = needle === 'true';
+          filtered = allUsers.filter((u) => (u.status === 'active') === wantActive);
+        } else {
+          return sendScimError(
+            reply,
+            400,
+            `Unsupported SCIM filter attribute '${parsedFilter.attribute}'`,
+            'invalidFilter',
+          );
+        }
+      }
+
+      const offset = Math.max(0, startIndex - 1);
+      const slice = count === 0 ? [] : filtered.slice(offset, offset + count);
+      const baseUrl = deriveBaseScimUrl(req, services);
+
+      return sendScimJson(reply, 200, {
+        schemas: [SCIM_LIST_SCHEMA],
+        totalResults: filtered.length,
+        startIndex,
+        itemsPerPage: slice.length,
+        Resources: slice.map((u) =>
+          toScimUserResource(u, baseUrl, teamNameById.get(u.teamId)),
+        ),
+      });
+    },
+  );
+
+  // 3. Get Single SCIM User
+  app.get<{ Params: { id: string } }>('/scim/v2/Users/:id', async (req, reply) => {
+    const source = await authenticateScimRequest(req, reply, services);
+    if (!source) return;
+
+    const user = await services.repo.getUser(req.params.id);
+    if (!user) {
+      return sendScimError(reply, 404, `User '${req.params.id}' not found`);
+    }
+    const team = await services.repo.getTeam(user.teamId);
+    const baseUrl = deriveBaseScimUrl(req, services);
+    return sendScimJson(reply, 200, toScimUserResource(user, baseUrl, team?.name));
+  });
+
+  // 4. Create / Link SCIM User
+  app.post('/scim/v2/Users', async (req, reply) => {
+    const source = await authenticateScimRequest(req, reply, services);
+    if (!source) return;
+
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as ScimUserPayload)
+        : {};
+
+    const email = extractEmailFromScimPayload(body);
+    if (!email) {
+      return sendScimError(
+        reply,
+        400,
+        'SCIM User payload must include a valid email in userName or emails[].value',
+        'invalidValue',
+      );
+    }
+
+    if (!isEmailDomainAllowedForSource(email, source)) {
+      return sendScimError(
+        reply,
+        403,
+        `Email domain for '${email}' is not permitted by identity source '${source.name}'`,
+      );
+    }
+
+    const displayName = extractDisplayNameFromScimPayload(body, email);
+    const externalId =
+      (typeof body.externalId === 'string' && body.externalId.trim()) ||
+      `scim:${source.sourceId}:${email}`;
+    const activeFlag = parseScimBoolean(body.active);
+    const desiredActive = activeFlag !== false;
+    const nowIso = new Date().toISOString();
+
+    // Check for existing user by identity link, provider+subject, or canonical email
+    let existingUser: User | null = null;
+    const existingLink = await services.repo.getUserIdentityByProviderSubject(
+      source.provider,
+      externalId,
+    );
+    if (existingLink) {
+      existingUser = await services.repo.getUser(existingLink.userId);
+    }
+    if (!existingUser) {
+      existingUser = await services.repo.getUserByIdpSubject(source.provider, externalId);
+    }
+    if (!existingUser) {
+      existingUser = await services.repo.getUserByEmail(email);
+    }
+
+    const baseUrl = deriveBaseScimUrl(req, services);
+
+    if (existingUser) {
+      await services.repo.upsertUserIdentity({
+        userId: existingUser.userId,
+        sourceId: source.sourceId,
+        idpProvider: source.provider,
+        idpSubject: externalId,
+        externalEmail: email,
+        emailVerified: true,
+        isAuthoritative:
+          !existingUser.authoritativeSourceId ||
+          existingUser.authoritativeSourceId === source.sourceId,
+        status: desiredActive ? 'active' : 'disabled_in_idp',
+        lastGroups: [],
+        lastSeenAt: nowIso,
+      });
+
+      const updated = await applyScimUserStateUpdate({
+        services,
+        req,
+        reply,
+        source,
+        user: existingUser,
+        active: activeFlag,
+        displayName,
+        reason: 'scim_post_deactivated',
+      });
+      if (!updated) return;
+
+      await ensureUserDefaultPolicyAndRedisSync(services, updated, source);
+      const team = await services.repo.getTeam(updated.teamId);
+      reply.header('Location', `${baseUrl}/Users/${encodeURIComponent(updated.userId)}`);
+      return sendScimJson(reply, 201, toScimUserResource(updated, baseUrl, team?.name));
+    }
+
+    const defaultTeam = await resolveDefaultScimTeam(services, source);
+    if (!defaultTeam) {
+      return sendScimError(
+        reply,
+        400,
+        'No active default team is available to provision SCIM users',
+      );
+    }
+
+    const created = await services.repo.createUser({
+      email,
+      displayName,
+      orgId: defaultTeam.orgId,
+      buId: defaultTeam.buId,
+      teamId: defaultTeam.teamId,
+      role: 'developer',
+      status: desiredActive ? 'active' : 'offboarded',
+      statusSource: 'idp',
+      idpProvider: source.provider,
+      idpSubject: externalId,
+      authoritativeSourceId: source.sourceId,
+      identityConflict: false,
+      identityConflictDetail: null,
+      lastIdpSyncAt: nowIso,
+    });
+
+    await services.repo.upsertUserIdentity({
+      userId: created.userId,
+      sourceId: source.sourceId,
+      idpProvider: source.provider,
+      idpSubject: externalId,
+      externalEmail: email,
+      emailVerified: true,
+      isAuthoritative: true,
+      status: desiredActive ? 'active' : 'disabled_in_idp',
+      lastGroups: [],
+      lastSeenAt: nowIso,
+    });
+
+    await ensureUserDefaultPolicyAndRedisSync(services, created, source);
+    if (!desiredActive) {
+      await services.budgetEngine.revokeUserInRedis(created.userId, []);
+    }
+
+    await recordAdminAudit(services, req, {
+      action: 'user.scim_provisioned',
+      targetType: 'user',
+      targetId: created.userId,
+      buId: created.buId,
+      actorEmail: `scim:${source.sourceId}`,
+      actorRole: 'org_admin',
+      authSource: 'scim_bearer',
+      summary: `SCIM 2.0 provisioned '${created.email}' into team '${defaultTeam.name}' via '${source.name}'`,
+      after: {
+        userId: created.userId,
+        email: created.email,
+        displayName: created.displayName,
+        buId: created.buId,
+        teamId: created.teamId,
+        role: created.role,
+        status: created.status,
+        sourceId: source.sourceId,
+      },
+    });
+
+    reply.header('Location', `${baseUrl}/Users/${encodeURIComponent(created.userId)}`);
+    return sendScimJson(reply, 201, toScimUserResource(created, baseUrl, defaultTeam.name));
+  });
+
+  // 5. Replace SCIM User (PUT)
+  app.put<{ Params: { id: string } }>('/scim/v2/Users/:id', async (req, reply) => {
+    const source = await authenticateScimRequest(req, reply, services);
+    if (!source) return;
+
+    const existing = await services.repo.getUser(req.params.id);
+    if (!existing) {
+      return sendScimError(reply, 404, `User '${req.params.id}' not found`);
+    }
+
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as ScimUserPayload)
+        : {};
+
+    const activeFlag = parseScimBoolean(body.active);
+    const nextEmail = extractEmailFromScimPayload(body) || undefined;
+    const hasExplicitName =
+      (typeof body.displayName === 'string' && body.displayName.trim().length > 0) ||
+      Boolean(body.name && typeof body.name === 'object');
+    const nextDisplayName = hasExplicitName
+      ? extractDisplayNameFromScimPayload(body, nextEmail ?? existing.email)
+      : undefined;
+    const nextExternalId =
+      typeof body.externalId === 'string' && body.externalId.trim().length > 0
+        ? body.externalId.trim()
+        : undefined;
+
+    const updated = await applyScimUserStateUpdate({
+      services,
+      req,
+      reply,
+      source,
+      user: existing,
+      active: activeFlag,
+      displayName: nextDisplayName,
+      email: nextEmail,
+      externalId: nextExternalId,
+      reason: 'scim_put_deactivated',
+    });
+    if (!updated) return;
+
+    const team = await services.repo.getTeam(updated.teamId);
+    const baseUrl = deriveBaseScimUrl(req, services);
+    return sendScimJson(reply, 200, toScimUserResource(updated, baseUrl, team?.name));
+  });
+
+  // 6. Patch SCIM User (RFC 7644 PatchOp — handles Okta & Entra ID patch variants)
+  app.patch<{ Params: { id: string } }>('/scim/v2/Users/:id', async (req, reply) => {
+    const source = await authenticateScimRequest(req, reply, services);
+    if (!source) return;
+
+    const existing = await services.repo.getUser(req.params.id);
+    if (!existing) {
+      return sendScimError(reply, 404, `User '${req.params.id}' not found`);
+    }
+
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as ScimPatchPayload)
+        : {};
+    const ops = Array.isArray(body.Operations) ? body.Operations : [];
+    if (ops.length === 0) {
+      return sendScimError(
+        reply,
+        400,
+        'SCIM PATCH payload must include a non-empty Operations array',
+        'invalidSyntax',
+      );
+    }
+
+    let nextActive: boolean | undefined;
+    let nextDisplayName: string | undefined;
+    let nextGivenName: string | undefined;
+    let nextFamilyName: string | undefined;
+    let nextEmail: string | undefined;
+    let nextExternalId: string | undefined;
+
+    for (const opEntry of ops) {
+      const op = String(opEntry.op ?? 'replace').trim().toLowerCase();
+      if (op !== 'replace' && op !== 'add' && op !== 'remove') {
+        return sendScimError(
+          reply,
+          400,
+          `Unsupported SCIM PATCH operation '${opEntry.op}'`,
+          'invalidSyntax',
+        );
+      }
+      const path = String(opEntry.path ?? '').trim().toLowerCase();
+      const val = opEntry.value;
+
+      if (!path && val && typeof val === 'object' && !Array.isArray(val)) {
+        const obj = val as ScimUserPayload;
+        const parsedBool = parseScimBoolean(obj.active);
+        if (parsedBool !== undefined) nextActive = parsedBool;
+        if (typeof obj.displayName === 'string' && obj.displayName.trim()) {
+          nextDisplayName = obj.displayName.trim();
+        }
+        if (obj.name && typeof obj.name === 'object') {
+          if (typeof obj.name.formatted === 'string' && obj.name.formatted.trim()) {
+            nextDisplayName = obj.name.formatted.trim();
+          }
+          if (typeof obj.name.givenName === 'string') nextGivenName = obj.name.givenName.trim();
+          if (typeof obj.name.familyName === 'string') nextFamilyName = obj.name.familyName.trim();
+        }
+        const extractedEmail = extractEmailFromScimPayload(obj);
+        if (extractedEmail) nextEmail = extractedEmail;
+        if (typeof obj.externalId === 'string' && obj.externalId.trim()) {
+          nextExternalId = obj.externalId.trim();
+        }
+        continue;
+      }
+
+      if (path === 'active') {
+        const parsedBool = op === 'remove' ? false : parseScimBoolean(val);
+        if (parsedBool === undefined) {
+          return sendScimError(reply, 400, 'SCIM active attribute must be a boolean', 'invalidValue');
+        }
+        nextActive = parsedBool;
+      } else if (path === 'displayname' || path === 'name.formatted') {
+        if (typeof val === 'string' && val.trim()) {
+          nextDisplayName = val.trim();
+        }
+      } else if (path === 'name.givenname') {
+        if (typeof val === 'string') nextGivenName = val.trim();
+      } else if (path === 'name.familyname') {
+        if (typeof val === 'string') nextFamilyName = val.trim();
+      } else if (path === 'username' || path.startsWith('emails')) {
+        if (typeof val === 'string' && SIMPLE_EMAIL_RE.test(val.trim())) {
+          nextEmail = val.trim().toLowerCase();
+        } else if (Array.isArray(val)) {
+          const extracted = extractEmailFromScimPayload({ emails: val as ScimEmailEntry[] });
+          if (extracted) nextEmail = extracted;
+        }
+      } else if (path === 'externalid') {
+        if (typeof val === 'string' && val.trim()) {
+          nextExternalId = val.trim();
+        }
+      }
+    }
+
+    if (!nextDisplayName && (nextGivenName || nextFamilyName)) {
+      const existingParts = existing.displayName.trim().split(/\s+/);
+      const given = nextGivenName ?? existingParts[0] ?? '';
+      const family = nextFamilyName ?? existingParts.slice(1).join(' ');
+      const merged = [given, family].filter(Boolean).join(' ').trim();
+      if (merged) nextDisplayName = merged;
+    }
+
+    const updated = await applyScimUserStateUpdate({
+      services,
+      req,
+      reply,
+      source,
+      user: existing,
+      active: nextActive,
+      displayName: nextDisplayName,
+      email: nextEmail,
+      externalId: nextExternalId,
+      reason: 'scim_patch_deactivated',
+    });
+    if (!updated) return;
+
+    const team = await services.repo.getTeam(updated.teamId);
+    const baseUrl = deriveBaseScimUrl(req, services);
+    return sendScimJson(reply, 200, toScimUserResource(updated, baseUrl, team?.name));
+  });
+
+  // 7. Delete SCIM User (instant offboarding honoring last-org_admin protection)
+  app.delete<{ Params: { id: string } }>('/scim/v2/Users/:id', async (req, reply) => {
+    const source = await authenticateScimRequest(req, reply, services);
+    if (!source) return;
+
+    const existing = await services.repo.getUser(req.params.id);
+    if (!existing) {
+      return sendScimError(reply, 404, `User '${req.params.id}' not found`);
+    }
+
+    if (await wouldLeaveZeroActiveOrgAdmins(services, existing.userId, existing.role, 'offboarded')) {
+      return sendScimError(
+        reply,
+        409,
+        'Cannot offboard the last active organization administrator.',
+        'mutability',
+      );
+    }
+
+    await offboardUserViaScim({
+      services,
+      req,
+      source,
+      user: existing,
+      reason: 'scim_deleted',
+    });
+
+    reply.header('Cache-Control', 'no-store');
+    return reply.code(204).send();
+  });
+
+  // 8. List SCIM Groups (Teams mapped as SCIM 2.0 Groups)
+  app.get<{ Querystring: { filter?: string; startIndex?: string; count?: string } }>(
+    '/scim/v2/Groups',
+    async (req, reply) => {
+      const source = await authenticateScimRequest(req, reply, services);
+      if (!source) return;
+
+      const parsedFilter = parseEqFilter(req.query?.filter);
+      if (parsedFilter === 'invalid') {
+        return sendScimError(
+          reply,
+          400,
+          'Unsupported SCIM filter expression. Expected format: displayName eq "Platform"',
+          'invalidFilter',
+        );
+      }
+
+      const { startIndex, count } = parseScimPagination(req.query ?? {});
+      const [teams, activeUsers] = await Promise.all([
+        services.repo.listTeams(),
+        services.repo.listUsers({ status: 'active' }),
+      ]);
+
+      let filtered = teams;
+      if (parsedFilter) {
+        const needle = parsedFilter.value.toLowerCase();
+        if (parsedFilter.attribute === 'displayname') {
+          filtered = teams.filter((t) => t.name.toLowerCase() === needle);
+        } else if (parsedFilter.attribute === 'id') {
+          filtered = teams.filter((t) => t.teamId.toLowerCase() === needle);
+        } else {
+          return sendScimError(
+            reply,
+            400,
+            `Unsupported SCIM Group filter attribute '${parsedFilter.attribute}'`,
+            'invalidFilter',
+          );
+        }
+      }
+
+      const usersByTeam = new Map<string, User[]>();
+      for (const u of activeUsers) {
+        const list = usersByTeam.get(u.teamId) ?? [];
+        list.push(u);
+        usersByTeam.set(u.teamId, list);
+      }
+
+      const offset = Math.max(0, startIndex - 1);
+      const slice = count === 0 ? [] : filtered.slice(offset, offset + count);
+      const baseUrl = deriveBaseScimUrl(req, services);
+
+      return sendScimJson(reply, 200, {
+        schemas: [SCIM_LIST_SCHEMA],
+        totalResults: filtered.length,
+        startIndex,
+        itemsPerPage: slice.length,
+        Resources: slice.map((team) =>
+          toScimGroupResource(team, usersByTeam.get(team.teamId) ?? [], baseUrl),
+        ),
+      });
+    },
+  );
+
+  // 8b. Get Single SCIM Group
+  app.get<{ Params: { id: string } }>('/scim/v2/Groups/:id', async (req, reply) => {
+    const source = await authenticateScimRequest(req, reply, services);
+    if (!source) return;
+
+    const team = await services.repo.getTeam(req.params.id);
+    if (!team) {
+      return sendScimError(reply, 404, `Group '${req.params.id}' not found`);
+    }
+    const members = await services.repo.listUsers({ teamId: team.teamId, status: 'active' });
+    const baseUrl = deriveBaseScimUrl(req, services);
+    return sendScimJson(reply, 200, toScimGroupResource(team, members, baseUrl));
+  });
+}

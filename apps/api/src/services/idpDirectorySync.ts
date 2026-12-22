@@ -1,8 +1,11 @@
-import type {
-  DiscoveredIdpGroup,
-  IdpConfig,
-  IdpGroupMapping,
-  IdpSyncMode,
+import crypto from 'node:crypto';
+import {
+  isSafeHttpsIssuerUrl,
+  type DiscoveredIdpGroup,
+  type IdpConfig,
+  type IdpGroupMapping,
+  type IdpSourceConfig,
+  type IdpSyncMode,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import type { FetchImpl } from './litellmClient.js';
@@ -13,6 +16,8 @@ const CLOUD_IDENTITY_SCOPE =
 const ADMIN_DIRECTORY_BASE_URL = 'https://admin.googleapis.com/admin/directory/v1';
 const ADMIN_DIRECTORY_USER_READONLY_SCOPE =
   'https://www.googleapis.com/auth/admin.directory.user.readonly';
+const SECRET_MANAGER_BASE_URL = 'https://secretmanager.googleapis.com/v1';
+const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0';
 const GCE_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
@@ -22,8 +27,293 @@ const GCE_METADATA_EMAIL_URL =
 const METADATA_TIMEOUT_MS = 2_500;
 const API_TIMEOUT_MS = 10_000;
 const TOKEN_CACHE_TTL_MS = 45 * 60 * 1000;
+const SECRET_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute TTL cache for GCP Secret Manager lookups
 const MAX_DISCOVER_PAGES = 10;
 const MAX_MEMBERSHIP_PAGES = 100;
+
+const SAFE_ENV_SECRET_REF_RE = /^(?:env:)?([A-Z][A-Z0-9_]{1,127})$/;
+const SAFE_GCP_SECRET_REF_RE =
+  /^projects\/([a-zA-Z0-9._-]+)\/secrets\/([a-zA-Z0-9._-]+)(?:\/versions\/(latest|[0-9]+))?$/;
+
+export type IdpDirectoryConfig = IdpConfig & {
+  clientSecretRef?: string | null;
+  directoryApiMode?: string | null;
+};
+
+export interface ResolvedIdpClientSecret {
+  secret: string;
+  source: 'env' | 'gcp_secret_manager' | 'fallback_global' | 'none';
+  ref: string | null;
+  resolvedFromRef: boolean;
+  error?: string;
+}
+
+export interface ResolveIdpClientSecretOptions {
+  fetchImpl?: FetchImpl;
+  metadataTokenFetcher?: (scope?: string) => Promise<string>;
+  now?: () => number;
+  nodeEnv?: string;
+  allowGlobalFallback?: boolean;
+}
+
+const gcpSecretValueCache = new Map<string, { value: string; expiresAtMs: number }>();
+
+/**
+ * Clears the in-memory 5-minute GCP Secret Manager cache (intended for deterministic unit tests).
+ */
+export function clearIdpClientSecretCache(): void {
+  gcpSecretValueCache.clear();
+}
+
+async function fetchGcpSecretManagerAccessToken(
+  options: ResolveIdpClientSecretOptions,
+): Promise<string> {
+  if (options.metadataTokenFetcher) {
+    const token = (await options.metadataTokenFetcher(CLOUD_PLATFORM_SCOPE)).trim();
+    if (!token) {
+      throw new Error('Metadata token fetcher returned an empty Secret Manager token');
+    }
+    return token;
+  }
+  const hasCustomFetch = Boolean(options.fetchImpl);
+  if (!hasCustomFetch && options.nodeEnv === 'test') {
+    throw new Error('GCE metadata server is unavailable in local test environment');
+  }
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const tokenUrl = `${GCE_METADATA_TOKEN_URL}?scopes=${encodeURIComponent(CLOUD_PLATFORM_SCOPE)}`;
+  const res = await fetchImpl(tokenUrl, {
+    method: 'GET',
+    headers: { 'Metadata-Flavor': 'Google' },
+    signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`GCE metadata token endpoint returned HTTP ${res.status}`);
+  }
+  const payload = (await res.json()) as { access_token?: string };
+  const token = payload.access_token?.trim();
+  if (!token) {
+    throw new Error('GCE metadata token response missing access_token');
+  }
+  return token;
+}
+
+/**
+ * Resolves a per-source IdP client secret or directory API token reference:
+ * - `env:VAR_NAME` (or uppercase `VAR_NAME`) -> reads `process.env[VAR_NAME]`
+ * - `projects/<proj>/secrets/<name>[/versions/<ver|latest>]` -> accesses GCP Secret Manager REST API
+ *   with a 5-minute in-memory TTL cache
+ * - Cleanly falls back to `fallbackSecret` (typically `services.config.oidcClientSecret`) when
+ *   `clientSecretRef` is unset or unavailable (unless `allowGlobalFallback === false`).
+ */
+export async function resolveIdpClientSecret(
+  clientSecretRef: string | null | undefined,
+  fallbackSecret = '',
+  options: ResolveIdpClientSecretOptions = {},
+): Promise<ResolvedIdpClientSecret> {
+  const ref = (clientSecretRef ?? '').trim();
+  const fallback = (fallbackSecret ?? '').trim();
+  const allowGlobalFallback = options.allowGlobalFallback !== false;
+
+  if (!ref) {
+    if (allowGlobalFallback && fallback) {
+      return {
+        secret: fallback,
+        source: 'fallback_global',
+        ref: null,
+        resolvedFromRef: false,
+      };
+    }
+    return {
+      secret: '',
+      source: 'none',
+      ref: null,
+      resolvedFromRef: false,
+    };
+  }
+
+  // 1. Environment variable reference (`env:VAR_NAME` or `VAR_NAME`)
+  const envMatch = SAFE_ENV_SECRET_REF_RE.exec(ref);
+  if (envMatch) {
+    const varName = envMatch[1];
+    const envVal = process.env[varName]?.trim() ?? '';
+    if (envVal) {
+      return {
+        secret: envVal,
+        source: 'env',
+        ref,
+        resolvedFromRef: true,
+      };
+    }
+    const errMsg = `Environment variable '${varName}' referenced by clientSecretRef '${ref}' is not set`;
+    if (allowGlobalFallback && fallback) {
+      return {
+        secret: fallback,
+        source: 'fallback_global',
+        ref,
+        resolvedFromRef: false,
+        error: errMsg,
+      };
+    }
+    return {
+      secret: '',
+      source: 'none',
+      ref,
+      resolvedFromRef: false,
+      error: errMsg,
+    };
+  }
+
+  // 2. GCP Secret Manager reference (`projects/<proj>/secrets/<name>[/versions/<ver|latest>]`)
+  const gcpMatch = SAFE_GCP_SECRET_REF_RE.exec(ref);
+  if (gcpMatch) {
+    const project = gcpMatch[1];
+    const secretName = gcpMatch[2];
+    const version = gcpMatch[3] || 'latest';
+    const normalizedPath = `projects/${project}/secrets/${secretName}/versions/${version}`;
+    const nowMs = (options.now ?? (() => Date.now()))();
+    const cached = gcpSecretValueCache.get(normalizedPath);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return {
+        secret: cached.value,
+        source: 'gcp_secret_manager',
+        ref,
+        resolvedFromRef: true,
+      };
+    }
+
+    try {
+      const token = await fetchGcpSecretManagerAccessToken(options);
+      const fetchImpl = options.fetchImpl ?? fetch;
+      const accessUrl = `${SECRET_MANAGER_BASE_URL}/${normalizedPath}:access`;
+      const res = await fetchImpl(accessUrl, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        throw new Error(`Secret Manager returned HTTP ${res.status}`);
+      }
+      const body = (await res.json()) as { payload?: { data?: string } };
+      const encoded = body.payload?.data?.trim();
+      if (!encoded) {
+        throw new Error('Secret Manager response missing payload.data');
+      }
+      const decoded = Buffer.from(encoded, 'base64').toString('utf8').trim();
+      if (!decoded) {
+        throw new Error('Secret Manager payload decoded to an empty string');
+      }
+      gcpSecretValueCache.set(normalizedPath, {
+        value: decoded,
+        expiresAtMs: nowMs + SECRET_CACHE_TTL_MS,
+      });
+      return {
+        secret: decoded,
+        source: 'gcp_secret_manager',
+        ref,
+        resolvedFromRef: true,
+      };
+    } catch (err) {
+      const errMsg = `Failed to access GCP Secret Manager '${normalizedPath}': ${
+        err instanceof Error ? err.message : 'unknown error'
+      }`;
+      if (allowGlobalFallback && fallback) {
+        return {
+          secret: fallback,
+          source: 'fallback_global',
+          ref,
+          resolvedFromRef: false,
+          error: errMsg,
+        };
+      }
+      return {
+        secret: '',
+        source: 'none',
+        ref,
+        resolvedFromRef: false,
+        error: errMsg,
+      };
+    }
+  }
+
+  const invalidErr = `Unsupported clientSecretRef format '${ref}'`;
+  if (allowGlobalFallback && fallback) {
+    return {
+      secret: fallback,
+      source: 'fallback_global',
+      ref,
+      resolvedFromRef: false,
+      error: invalidErr,
+    };
+  }
+  return {
+    secret: '',
+    source: 'none',
+    ref,
+    resolvedFromRef: false,
+    error: invalidErr,
+  };
+}
+
+/**
+ * Extracts the HTTPS Okta tenant origin (`https://<domain>`) from an OIDC issuer URL
+ * when targeting Okta (`okta.com` / `oktapreview.com` / `okta-emea.com` / `okta-gov.com`),
+ * or any safe HTTPS issuer when `directoryApiMode === 'okta'`.
+ */
+export function extractOktaBaseUrl(
+  issuerUrl: string | null | undefined,
+  directoryApiMode?: string | null,
+): string | null {
+  const trimmed = (issuerUrl ?? '').trim();
+  if (!trimmed || !isSafeHttpsIssuerUrl(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const isOktaHost =
+      host === 'okta.com' ||
+      host.endsWith('.okta.com') ||
+      host === 'oktapreview.com' ||
+      host.endsWith('.oktapreview.com') ||
+      host === 'okta-emea.com' ||
+      host.endsWith('.okta-emea.com') ||
+      host === 'okta-gov.com' ||
+      host.endsWith('.okta-gov.com');
+    if (isOktaHost || (directoryApiMode ?? '').trim().toLowerCase() === 'okta') {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isOktaDirectorySource(idpConfig: IdpDirectoryConfig): boolean {
+  if (idpConfig.activeProvider !== 'generic_oidc') return false;
+  return extractOktaBaseUrl(idpConfig.oidcIssuerUrl, idpConfig.directoryApiMode) !== null;
+}
+
+function parseOktaNextLink(linkHeader: string | null | undefined, expectedBaseUrl: string): string {
+  if (!linkHeader) return '';
+  // RFC 5988: <https://acme.okta.com/api/v1/users?after=...&limit=200>; rel="next"
+  const parts = linkHeader.split(',');
+  for (const part of parts) {
+    const match = /<([^>]+)>\s*;\s*rel\s*=\s*"?next"?/i.exec(part.trim());
+    if (match?.[1]) {
+      const candidate = match[1].trim();
+      if (candidate.startsWith(`${expectedBaseUrl}/api/v1/`)) {
+        return candidate;
+      }
+    }
+  }
+  return '';
+}
+
+function buildOktaActionRequired(): string {
+  return (
+    `Configure a read-only Okta API token via the source's clientSecretRef ` +
+    `(e.g. env:OKTA_API_TOKEN or projects/<project>/secrets/okta-api-token/versions/latest) ` +
+    `with Read-Only Admin permissions to enable live Okta directory sync and auto-offboarding.`
+  );
+}
 
 export interface IdpDirectorySyncOptions {
   fetchImpl?: FetchImpl;
@@ -120,6 +410,35 @@ interface GraphUserDoc {
   accountEnabled?: boolean;
 }
 
+interface OktaUserDoc {
+  id?: string;
+  status?: string;
+  profile?: {
+    email?: string;
+    login?: string;
+    firstName?: string;
+    lastName?: string;
+    displayName?: string;
+  };
+}
+
+interface OktaGroupDoc {
+  id?: string;
+  type?: string;
+  profile?: {
+    name?: string;
+    description?: string;
+  };
+}
+
+function mapOktaUserStatusEnabled(rawStatus: string | undefined): boolean {
+  const status = (rawStatus ?? '').trim().toUpperCase();
+  if (status === 'SUSPENDED' || status === 'DEPROVISIONED' || status === 'LOCKED_OUT') {
+    return false;
+  }
+  return true;
+}
+
 function deriveDisplayNameFromEmail(email: string): string {
   const local = email.split('@')[0] ?? 'User';
   const formatted = local
@@ -170,6 +489,7 @@ export class IdpDirectorySyncService {
     string,
     { token: string; expiresAtMs: number }
   >();
+  private readonly sourceSecretRefRegistry = new Map<string, string>();
 
   constructor(
     private readonly config: Pick<
@@ -183,6 +503,70 @@ export class IdpDirectorySyncService {
     this.customTokenFetcher = options.metadataTokenFetcher;
     this.customSaEmailFetcher = options.saEmailFetcher;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  /**
+   * Registers per-source `clientSecretRef` entries keyed by provider identity coordinates
+   * so callers invoking `IdpDirectorySyncService` through `IdpAdapter` (`idpSourceToConfig`)
+   * automatically inherit each source's Secret Manager / env var secret reference.
+   */
+  public registerSourceSecretRefs(sources: IdpSourceConfig[]): void {
+    this.sourceSecretRefRegistry.clear();
+    for (const src of sources) {
+      const ref = src.clientSecretRef?.trim();
+      if (!ref) continue;
+      if (src.provider === 'entra_id') {
+        if (src.entraTenantId.trim() && src.entraClientId.trim()) {
+          this.sourceSecretRefRegistry.set(
+            `entra_id:${src.entraTenantId.trim().toLowerCase()}:${src.entraClientId.trim().toLowerCase()}`,
+            ref,
+          );
+        }
+        if (src.entraTenantId.trim()) {
+          this.sourceSecretRefRegistry.set(
+            `entra_id:tenant:${src.entraTenantId.trim().toLowerCase()}`,
+            ref,
+          );
+        }
+      } else if (src.provider === 'generic_oidc') {
+        if (src.oidcIssuerUrl.trim() && src.oidcClientId.trim()) {
+          this.sourceSecretRefRegistry.set(
+            `generic_oidc:${src.oidcIssuerUrl.trim().toLowerCase()}:${src.oidcClientId.trim().toLowerCase()}`,
+            ref,
+          );
+        }
+        if (src.oidcIssuerUrl.trim()) {
+          this.sourceSecretRefRegistry.set(
+            `generic_oidc:issuer:${src.oidcIssuerUrl.trim().toLowerCase()}`,
+            ref,
+          );
+        }
+      }
+    }
+  }
+
+  private resolveSecretRefForConfig(idpConfig: IdpDirectoryConfig): string | null {
+    const direct = idpConfig.clientSecretRef?.trim();
+    if (direct) return direct;
+    if (idpConfig.activeProvider === 'entra_id') {
+      const tenant = idpConfig.entraTenantId.trim().toLowerCase();
+      const client = idpConfig.entraClientId.trim().toLowerCase();
+      return (
+        this.sourceSecretRefRegistry.get(`entra_id:${tenant}:${client}`) ??
+        this.sourceSecretRefRegistry.get(`entra_id:tenant:${tenant}`) ??
+        null
+      );
+    }
+    if (idpConfig.activeProvider === 'generic_oidc') {
+      const issuer = idpConfig.oidcIssuerUrl.trim().toLowerCase();
+      const client = idpConfig.oidcClientId.trim().toLowerCase();
+      return (
+        this.sourceSecretRefRegistry.get(`generic_oidc:${issuer}:${client}`) ??
+        this.sourceSecretRefRegistry.get(`generic_oidc:issuer:${issuer}`) ??
+        null
+      );
+    }
+    return null;
   }
 
   public async getControlPlaneServiceAccountEmail(): Promise<string | null> {
@@ -399,7 +783,7 @@ export class IdpDirectorySyncService {
   }
 
   private async getEntraGraphToken(
-    idpConfig: IdpConfig,
+    idpConfig: IdpDirectoryConfig,
   ): Promise<
     | { ok: true; token: string }
     | { ok: false; warning: string; actionRequired: string }
@@ -410,13 +794,20 @@ export class IdpDirectorySyncService {
         ? this.config.oidcClientId
         : '';
     const clientId = (idpConfig.entraClientId || explicitConfigClientId).trim();
-    const clientSecret = this.config.oidcClientSecret.trim();
+    const secretRef = this.resolveSecretRefForConfig(idpConfig);
+    const resolvedSecret = await resolveIdpClientSecret(secretRef, this.config.oidcClientSecret, {
+      fetchImpl: this.fetchImpl,
+      metadataTokenFetcher: this.customTokenFetcher,
+      now: this.now,
+      nodeEnv: this.config.nodeEnv,
+    });
+    const clientSecret = resolvedSecret.secret;
 
     if (!tenantId || !clientId || !clientSecret) {
       const missing: string[] = [];
       if (!tenantId) missing.push('entraTenantId');
       if (!clientId) missing.push('entraClientId');
-      if (!clientSecret) missing.push('OIDC_CLIENT_SECRET');
+      if (!clientSecret) missing.push(secretRef ? `clientSecretRef (${secretRef})` : 'OIDC_CLIENT_SECRET');
       return {
         ok: false,
         warning: `Microsoft Graph directory sync unavailable: missing ${missing.join(', ')}. Falling back to JIT OIDC claims.`,
@@ -424,7 +815,8 @@ export class IdpDirectorySyncService {
       };
     }
 
-    const cacheKey = `${tenantId}:${clientId}`;
+    const secretHash = crypto.createHash('sha256').update(clientSecret, 'utf8').digest('hex').slice(0, 12);
+    const cacheKey = `${tenantId}:${clientId}:${secretHash}`;
     const nowMs = this.now();
     const cached = this.cachedEntraTokens.get(cacheKey);
     if (cached && cached.expiresAtMs > nowMs) {
@@ -477,11 +869,383 @@ export class IdpDirectorySyncService {
     }
   }
 
+  private async getOktaApiCredentials(
+    idpConfig: IdpDirectoryConfig,
+  ): Promise<
+    | { ok: true; baseUrl: string; token: string }
+    | { ok: false; warning: string; actionRequired: string | null }
+  > {
+    const baseUrl = extractOktaBaseUrl(idpConfig.oidcIssuerUrl, idpConfig.directoryApiMode);
+    if (!baseUrl) {
+      return {
+        ok: false,
+        warning: 'Issuer URL is not an Okta tenant domain.',
+        actionRequired: null,
+      };
+    }
+    const secretRef = this.resolveSecretRefForConfig(idpConfig);
+    if (!secretRef) {
+      return {
+        ok: false,
+        warning:
+          'Okta directory API sync requires an Okta SSWS API token configured via clientSecretRef. Falling back to JIT OIDC claims.',
+        actionRequired: buildOktaActionRequired(),
+      };
+    }
+    const resolved = await resolveIdpClientSecret(secretRef, '', {
+      fetchImpl: this.fetchImpl,
+      metadataTokenFetcher: this.customTokenFetcher,
+      now: this.now,
+      nodeEnv: this.config.nodeEnv,
+      allowGlobalFallback: false,
+    });
+    if (!resolved.secret) {
+      return {
+        ok: false,
+        warning:
+          resolved.error ??
+          `Okta API token referenced by '${secretRef}' could not be resolved. Falling back to JIT OIDC claims.`,
+        actionRequired: buildOktaActionRequired(),
+      };
+    }
+    return { ok: true, baseUrl, token: resolved.secret };
+  }
+
+  private async discoverOktaGroups(
+    idpConfig: IdpDirectoryConfig,
+  ): Promise<IdpGroupDiscoverResult> {
+    const creds = await this.getOktaApiCredentials(idpConfig);
+    if (!creds.ok) {
+      return {
+        syncMode: 'jit_claims_only',
+        groups: [],
+        warning: creds.warning,
+        actionRequired: creds.actionRequired,
+        serviceAccountEmail: null,
+      };
+    }
+
+    const discovered: DiscoveredIdpGroup[] = [];
+    let nextUrl = `${creds.baseUrl}/api/v1/groups?limit=200`;
+    try {
+      for (let page = 0; page < MAX_DISCOVER_PAGES && nextUrl; page += 1) {
+        const res = await this.fetchImpl(nextUrl, {
+          method: 'GET',
+          headers: {
+            Authorization: `SSWS ${creds.token}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(API_TIMEOUT_MS),
+        });
+        if (res.status === 401 || res.status === 403) {
+          return {
+            syncMode: 'jit_claims_only',
+            groups: [],
+            warning: `Okta /api/v1/groups returned HTTP ${res.status} (verify SSWS API token permissions).`,
+            actionRequired: buildOktaActionRequired(),
+            serviceAccountEmail: null,
+          };
+        }
+        if (!res.ok) {
+          return {
+            syncMode: 'jit_claims_only',
+            groups: [],
+            warning: `Okta /api/v1/groups returned HTTP ${res.status}.`,
+            actionRequired: buildOktaActionRequired(),
+            serviceAccountEmail: null,
+          };
+        }
+        const rows = (await res.json()) as OktaGroupDoc[];
+        for (const g of Array.isArray(rows) ? rows : []) {
+          const groupId = g.id?.trim() || '';
+          if (!groupId) continue;
+          discovered.push({
+            groupId,
+            displayName: g.profile?.name?.trim() || groupId,
+            provider: 'generic_oidc',
+          });
+        }
+        nextUrl = parseOktaNextLink(res.headers.get('link'), creds.baseUrl);
+      }
+    } catch (err) {
+      return {
+        syncMode: 'jit_claims_only',
+        groups: [],
+        warning: `Okta group discovery failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        actionRequired: buildOktaActionRequired(),
+        serviceAccountEmail: null,
+      };
+    }
+
+    return {
+      syncMode: 'directory_api_live',
+      groups: discovered,
+      warning: null,
+      actionRequired: null,
+      serviceAccountEmail: null,
+    };
+  }
+
+  private async fetchAllOktaDirectoryUsers(
+    idpConfig: IdpDirectoryConfig,
+  ): Promise<IdpMappedMembershipsResult> {
+    const creds = await this.getOktaApiCredentials(idpConfig);
+    if (!creds.ok) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning: creds.warning,
+        actionRequired: creds.actionRequired,
+        serviceAccountEmail: null,
+      };
+    }
+
+    const memberByEmail = new Map<string, IdpDirectoryMember>();
+    let nextUrl = `${creds.baseUrl}/api/v1/users?limit=200`;
+
+    try {
+      for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
+        const res = await this.fetchImpl(nextUrl, {
+          method: 'GET',
+          headers: {
+            Authorization: `SSWS ${creds.token}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(API_TIMEOUT_MS),
+        });
+        if (res.status === 401 || res.status === 403) {
+          return {
+            syncMode: 'jit_claims_only',
+            groupsDiscovered: 0,
+            members: [],
+            allMappedGroupsSucceeded: false,
+            truncated: false,
+            warning: `Okta /api/v1/users returned HTTP ${res.status} (verify SSWS API token permissions).`,
+            actionRequired: buildOktaActionRequired(),
+            serviceAccountEmail: null,
+          };
+        }
+        if (!res.ok) {
+          return {
+            syncMode: 'jit_claims_only',
+            groupsDiscovered: 0,
+            members: [],
+            allMappedGroupsSucceeded: false,
+            truncated: false,
+            warning: `Okta /api/v1/users returned HTTP ${res.status}.`,
+            actionRequired: buildOktaActionRequired(),
+            serviceAccountEmail: null,
+          };
+        }
+
+        const users = (await res.json()) as OktaUserDoc[];
+        for (const u of Array.isArray(users) ? users : []) {
+          const status = (u.status ?? '').trim().toUpperCase();
+          if (status === 'STAGED') continue;
+          const email = (u.profile?.email || u.profile?.login || '').trim().toLowerCase();
+          if (!email || !email.includes('@')) continue;
+          const accountEnabled = mapOktaUserStatusEnabled(status);
+          const displayName =
+            u.profile?.displayName?.trim() ||
+            [u.profile?.firstName, u.profile?.lastName].filter(Boolean).join(' ').trim() ||
+            deriveDisplayNameFromEmail(email);
+          const idpSubject = u.id?.trim() || `okta:${email}`;
+          const existing = memberByEmail.get(email);
+          if (existing) {
+            existing.accountEnabled = existing.accountEnabled && accountEnabled;
+          } else {
+            memberByEmail.set(email, {
+              email,
+              displayName,
+              idpSubject,
+              accountEnabled,
+              groupIds: [],
+            });
+          }
+        }
+
+        nextUrl = parseOktaNextLink(res.headers.get('link'), creds.baseUrl);
+      }
+    } catch (err) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning: `Okta /api/v1/users directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        actionRequired: buildOktaActionRequired(),
+        serviceAccountEmail: null,
+      };
+    }
+
+    const truncated = Boolean(nextUrl);
+    return {
+      syncMode: 'directory_api_live',
+      groupsDiscovered: 0,
+      members: Array.from(memberByEmail.values()),
+      allMappedGroupsSucceeded: true,
+      truncated,
+      warning: truncated
+        ? `Okta /api/v1/users exceeded the ${MAX_MEMBERSHIP_PAGES * 200}-user pagination cap; auto-offboarding paused for safety.`
+        : null,
+      actionRequired: null,
+      serviceAccountEmail: null,
+    };
+  }
+
+  private async fetchOktaMappedMemberships(
+    idpConfig: IdpDirectoryConfig,
+    providerMappings: IdpGroupMapping[],
+  ): Promise<IdpMappedMembershipsResult> {
+    const creds = await this.getOktaApiCredentials(idpConfig);
+    if (!creds.ok) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning: creds.warning,
+        actionRequired: creds.actionRequired,
+        serviceAccountEmail: null,
+      };
+    }
+
+    const memberByEmail = new Map<string, IdpDirectoryMember>();
+    const groupWarnings: string[] = [];
+    let groupsDiscovered = 0;
+    let failedGroups = 0;
+    let truncated = false;
+
+    try {
+      for (const mapping of providerMappings) {
+        let nextUrl = `${creds.baseUrl}/api/v1/groups/${encodeURIComponent(mapping.idpGroupId)}/users?limit=200`;
+        let groupListed = false;
+        let groupFailed = false;
+
+        for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
+          const res = await this.fetchImpl(nextUrl, {
+            method: 'GET',
+            headers: {
+              Authorization: `SSWS ${creds.token}`,
+              Accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(API_TIMEOUT_MS),
+          });
+          if (res.status === 401 || res.status === 403) {
+            return {
+              syncMode: 'jit_claims_only',
+              groupsDiscovered: 0,
+              members: [],
+              allMappedGroupsSucceeded: false,
+              truncated: false,
+              warning: `Okta group membership lookup returned HTTP ${res.status} (verify SSWS API token permissions).`,
+              actionRequired: buildOktaActionRequired(),
+              serviceAccountEmail: null,
+            };
+          }
+          if (!res.ok) {
+            groupFailed = true;
+            groupWarnings.push(
+              `Okta group '${mapping.idpGroupId}' returned HTTP ${res.status}.`,
+            );
+            break;
+          }
+          groupListed = true;
+
+          const users = (await res.json()) as OktaUserDoc[];
+          for (const u of Array.isArray(users) ? users : []) {
+            const status = (u.status ?? '').trim().toUpperCase();
+            if (status === 'STAGED') continue;
+            const email = (u.profile?.email || u.profile?.login || '').trim().toLowerCase();
+            if (!email || !email.includes('@')) continue;
+            const accountEnabled = mapOktaUserStatusEnabled(status);
+            const displayName =
+              u.profile?.displayName?.trim() ||
+              [u.profile?.firstName, u.profile?.lastName].filter(Boolean).join(' ').trim() ||
+              deriveDisplayNameFromEmail(email);
+            const idpSubject = u.id?.trim() || `okta:${email}`;
+            const existing = memberByEmail.get(email);
+            if (existing) {
+              existing.accountEnabled = existing.accountEnabled && accountEnabled;
+              if (!existing.groupIds.includes(mapping.idpGroupId)) {
+                existing.groupIds.push(mapping.idpGroupId);
+              }
+            } else {
+              memberByEmail.set(email, {
+                email,
+                displayName,
+                idpSubject,
+                accountEnabled,
+                groupIds: [mapping.idpGroupId],
+              });
+            }
+          }
+
+          nextUrl = parseOktaNextLink(res.headers.get('link'), creds.baseUrl);
+        }
+
+        if (nextUrl) {
+          truncated = true;
+          groupWarnings.push(
+            `Okta group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * 200}-member pagination cap; auto-offboarding paused for safety.`,
+          );
+        }
+        if (groupFailed) {
+          failedGroups += 1;
+        } else if (groupListed) {
+          groupsDiscovered += 1;
+        }
+      }
+    } catch (err) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning: `Okta directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        actionRequired: buildOktaActionRequired(),
+        serviceAccountEmail: null,
+      };
+    }
+
+    if (groupsDiscovered === 0) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated,
+        warning:
+          groupWarnings.join(' ') ||
+          'None of the configured Okta groups could be queried.',
+        actionRequired: buildOktaActionRequired(),
+        serviceAccountEmail: null,
+      };
+    }
+
+    return {
+      syncMode: 'directory_api_live',
+      groupsDiscovered,
+      members: Array.from(memberByEmail.values()),
+      allMappedGroupsSucceeded: failedGroups === 0 && groupsDiscovered === providerMappings.length,
+      truncated,
+      warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
+      actionRequired: null,
+      serviceAccountEmail: null,
+    };
+  }
+
   private resolveGcpCustomerId(idpConfig: IdpConfig): string {
     return (idpConfig.gcpCustomerId || this.config.gcpDirectoryCustomerId || '').trim();
   }
 
-  public async discoverGroups(idpConfig: IdpConfig): Promise<IdpGroupDiscoverResult> {
+  public async discoverGroups(idpConfig: IdpDirectoryConfig): Promise<IdpGroupDiscoverResult> {
     const provider = idpConfig.activeProvider;
     const saEmail =
       provider === 'gcp_cloud_identity'
@@ -499,6 +1263,9 @@ export class IdpDirectorySyncService {
     }
 
     if (provider === 'generic_oidc') {
+      if (isOktaDirectorySource(idpConfig)) {
+        return this.discoverOktaGroups(idpConfig);
+      }
       const claim = idpConfig.oidcGroupsClaim || 'groups';
       return {
         syncMode: 'jit_claims_only',
@@ -704,7 +1471,7 @@ export class IdpDirectorySyncService {
    * group mappings required).
    */
   public async fetchAllDirectoryUsers(
-    idpConfig: IdpConfig,
+    idpConfig: IdpDirectoryConfig,
     mappings?: IdpGroupMapping[],
   ): Promise<IdpMappedMembershipsResult> {
     const provider = idpConfig.activeProvider;
@@ -727,6 +1494,9 @@ export class IdpDirectorySyncService {
     }
 
     if (provider === 'generic_oidc') {
+      if (isOktaDirectorySource(idpConfig)) {
+        return this.fetchAllOktaDirectoryUsers(idpConfig);
+      }
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
@@ -748,7 +1518,7 @@ export class IdpDirectorySyncService {
   }
 
   private async fetchAllEntraDirectoryUsers(
-    idpConfig: IdpConfig,
+    idpConfig: IdpDirectoryConfig,
   ): Promise<IdpMappedMembershipsResult> {
     const tokenResult = await this.getEntraGraphToken(idpConfig);
     if (!tokenResult.ok) {
@@ -1008,7 +1778,7 @@ export class IdpDirectorySyncService {
   }
 
   public async fetchMappedMemberships(
-    idpConfig: IdpConfig,
+    idpConfig: IdpDirectoryConfig,
     mappings: IdpGroupMapping[],
   ): Promise<IdpMappedMembershipsResult> {
     const provider = idpConfig.activeProvider;
@@ -1031,6 +1801,25 @@ export class IdpDirectorySyncService {
     }
 
     if (provider === 'generic_oidc') {
+      if (isOktaDirectorySource(idpConfig)) {
+        const oktaMappings = mappings.filter((m) => m.idpProvider === 'generic_oidc');
+        if (oktaMappings.length === 0) {
+          const probe = await this.discoverOktaGroups(idpConfig);
+          return {
+            syncMode: 'jit_claims_only',
+            groupsDiscovered: probe.groups.length,
+            members: [],
+            allMappedGroupsSucceeded: false,
+            truncated: false,
+            warning:
+              probe.warning ??
+              `Connected to Okta directory (${probe.groups.length} groups discovered), but no group-to-team mappings are configured yet.`,
+            actionRequired: probe.actionRequired,
+            serviceAccountEmail: null,
+          };
+        }
+        return this.fetchOktaMappedMemberships(idpConfig, oktaMappings);
+      }
       const claim = idpConfig.oidcGroupsClaim || 'groups';
       return {
         syncMode: 'jit_claims_only',
@@ -1295,7 +2084,7 @@ export class IdpDirectorySyncService {
   }
 
   private async fetchEntraGraphMemberships(
-    idpConfig: IdpConfig,
+    idpConfig: IdpDirectoryConfig,
     providerMappings: IdpGroupMapping[],
   ): Promise<IdpMappedMembershipsResult> {
     const tokenResult = await this.getEntraGraphToken(idpConfig);

@@ -1,9 +1,10 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   AdminAuditLogsQuerySchema,
   FinOpsLogsQuerySchema,
   SocLogsQuerySchema,
+  UpsertSocCaseTriageInputSchema,
   coalesceToolUsageEvents,
   type BudgetAlertEvent,
   type FinOpsEvent,
@@ -17,9 +18,42 @@ import {
   getAuthenticatedUser,
   parseOrReply,
   recordAdminAudit,
+  resolveActorEmail,
   type AppServices,
 } from './context.js';
 import { isValidW3cTraceId } from '../services/cloudTraceClient.js';
+
+const MAX_LOG_EXPORT_ROWS = 25_000;
+
+function extractSocAccessReason(req: FastifyRequest): string | null {
+  const rawHeader = req.headers['x-agy-access-reason'];
+  const headerVal = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
+  const queryObj = (req.query ?? {}) as Record<string, unknown>;
+  const queryVal = typeof queryObj.reason === 'string' ? queryObj.reason.trim() : '';
+  const combined = headerVal || queryVal;
+  return combined ? combined.slice(0, 500) : null;
+}
+
+function enforceSocOrAuditRole(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  actionDesc: string,
+): { allowed: true; authUser: User | undefined } | { allowed: false } {
+  const authUser = getAuthenticatedUser(req);
+  if (
+    authUser &&
+    authUser.role !== 'org_admin' &&
+    authUser.role !== 'bu_admin' &&
+    authUser.role !== 'security_auditor'
+  ) {
+    reply.code(403).send({
+      error: `Insufficient role '${authUser.role}' for ${actionDesc}`,
+      code: 'FORBIDDEN_ROLE',
+    });
+    return { allowed: false };
+  }
+  return { allowed: true, authUser };
+}
 
 const AlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -508,11 +542,14 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       .send(`${lines.join('\n')}\n`);
   });
 
-  // Plane B: SOC Redacted Prompt & Response Audit (Model Armor SDP, paginated, bounded previews by default)
+  // Plane B: SOC Redacted Prompt & Response Audit (Model Armor SDP, paginated, bounded previews by default + joined triage)
   app.get('/api/v1/logs/soc', async (req, reply) => {
+    const roleCheck = enforceSocOrAuditRole(req, reply, 'GET /api/v1/logs/soc');
+    if (!roleCheck.allowed) return;
+
     const query = parseOrReply(SocLogsQuerySchema, req.query, reply);
     if (!query) return;
-    const authUser = getAuthenticatedUser(req);
+    const authUser = roleCheck.authUser;
     const offset =
       query.offset !== undefined
         ? query.offset
@@ -535,33 +572,142 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       ? await services.bqTelemetry.listSocAuditEvents(effectiveFilter)
       : await services.repo.listSocAuditEvents(effectiveFilter);
 
-    if (effectiveFilter.includeFullBody) {
+    const triageMap = await services.repo.getSocTriageMap(res.events.map((e) => e.auditId));
+    const eventsWithTriage: SocAuditEvent[] = res.events.map((ev) => ({
+      ...ev,
+      triage: triageMap.get(ev.auditId) ?? null,
+    }));
+
+    const accessReason = extractSocAccessReason(req);
+    if (effectiveFilter.includeFullBody || accessReason) {
       await recordAdminAudit(services, req, {
         action: 'soc.view',
         targetType: 'soc_audit_log',
         targetId: effectiveFilter.buId ?? 'org',
-        summary: `Viewed full-body Plane B SOC audit records (${res.events.length} returned)`,
+        buId: effectiveFilter.buId ?? null,
+        summary: `Viewed ${effectiveFilter.includeFullBody ? 'full-body ' : ''}Plane B SOC audit records (${eventsWithTriage.length} returned)${accessReason ? ` [reason: ${accessReason}]` : ''}`,
         after: {
-          includeFullBody: true,
+          includeFullBody: effectiveFilter.includeFullBody,
           buId: effectiveFilter.buId ?? null,
           verdict: query.verdict ?? null,
           from: effectiveFilter.fromIso ?? null,
           to: effectiveFilter.toIso ?? null,
-          returnedCount: res.events.length,
+          returnedCount: eventsWithTriage.length,
+          reason: accessReason,
         },
       });
     }
 
     return {
       ...res,
+      events: eventsWithTriage,
       page: query.page ?? Math.floor(offset / query.limit) + 1,
       limit: query.limit,
     };
   });
 
-  // Plane B detail: Load full redacted prompt/response for a single SOC record on expand
-  app.get<{ Params: { auditId: string } }>('/api/v1/logs/soc/:auditId', async (req, reply) => {
+  // Plane B: Server-side Redacted SOC Metadata + Triage Export (org_admin, bu_admin, security_auditor)
+  app.get('/api/v1/logs/soc/export.json', async (req, reply) => {
+    const roleCheck = enforceSocOrAuditRole(req, reply, 'GET /api/v1/logs/soc/export.json');
+    if (!roleCheck.allowed) return;
+
+    const query = parseOrReply(SocLogsQuerySchema, req.query, reply);
+    if (!query) return;
+    const authUser = roleCheck.authUser;
+    const defaultFromIso =
+      services.bqTelemetry.isSocEnabled && !query.from && !query.to && !query.search
+        ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        : undefined;
+    const effectiveFilter = {
+      ...query,
+      fromIso: query.from ?? defaultFromIso,
+      toIso: query.to,
+      limit: MAX_LOG_EXPORT_ROWS,
+      offset: 0,
+      includeFullBody: false,
+      buId: authUser?.role === 'bu_admin' ? authUser.buId : query.buId,
+    };
+    const res = services.bqTelemetry.isSocEnabled
+      ? await services.bqTelemetry.listSocAuditEvents(effectiveFilter)
+      : await services.repo.listSocAuditEvents(effectiveFilter);
+
+    const triageMap = await services.repo.getSocTriageMap(res.events.map((e) => e.auditId));
+    const exportedEvents = res.events.map((ev) => ({
+      auditId: ev.auditId,
+      requestId: ev.requestId,
+      traceId: ev.traceId,
+      eventTs: ev.eventTs,
+      userEmail: ev.userEmail,
+      buId: ev.buId,
+      teamId: ev.teamId,
+      servedModel: ev.servedModel,
+      modelArmorVerdict: ev.modelArmorVerdict,
+      detectedFindings: ev.detectedFindings,
+      redactedPromptJson: ev.redactedPromptJson,
+      redactedResponseText: ev.redactedResponseText,
+      clientIpHash: ev.clientIpHash,
+      triage: triageMap.get(ev.auditId) ?? null,
+    }));
+
+    const accessReason = extractSocAccessReason(req);
+    await recordAdminAudit(services, req, {
+      action: 'soc.export',
+      targetType: 'soc_audit_json',
+      targetId: effectiveFilter.buId ?? 'org',
+      buId: effectiveFilter.buId ?? null,
+      summary: `Exported Plane B SOC audit metadata & triage JSON (${exportedEvents.length} rows)${accessReason ? ` [reason: ${accessReason}]` : ''}`,
+      after: {
+        rows: exportedEvents.length,
+        buId: effectiveFilter.buId ?? null,
+        verdict: query.verdict ?? null,
+        from: effectiveFilter.fromIso ?? null,
+        to: effectiveFilter.toIso ?? null,
+        reason: accessReason,
+      },
+    });
+
+    return reply
+      .header('Content-Type', 'application/json; charset=utf-8')
+      .header('Content-Disposition', 'attachment; filename="agy-soc-audit.json"')
+      .send({
+        exportedAt: new Date().toISOString(),
+        total: res.total,
+        count: exportedEvents.length,
+        events: exportedEvents,
+      });
+  });
+
+  // Plane B: Enforce Prompt Audit Retention Policy (org_admin only)
+  app.post('/api/v1/logs/soc/enforce-retention', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin') {
+      return reply.code(403).send({
+        error: 'Only organization administrators can enforce SOC prompt audit retention purges',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const opsSettings = await services.repo.getOpsSettings();
+    const retentionDays = opsSettings.promptAuditRetentionDays;
+    const deletedRows = await services.repo.purgeExpiredSocAuditEvents(retentionDays);
+
+    await recordAdminAudit(services, req, {
+      action: 'soc.enforce_retention',
+      targetType: 'soc_audit_log',
+      targetId: 'org',
+      summary: `Enforced SOC prompt audit retention (${retentionDays}d): purged ${deletedRows} expired record(s)`,
+      after: { retentionDays, deletedRows },
+    });
+
+    return { deletedRows, retentionDays };
+  });
+
+  // Plane B detail: Load full redacted prompt/response + joined triage for a single SOC record
+  app.get<{ Params: { auditId: string } }>('/api/v1/logs/soc/:auditId', async (req, reply) => {
+    const roleCheck = enforceSocOrAuditRole(req, reply, 'GET /api/v1/logs/soc/:auditId');
+    if (!roleCheck.allowed) return;
+
+    const authUser = roleCheck.authUser;
     const record = services.bqTelemetry.isSocEnabled
       ? await services.bqTelemetry.getSocAuditEventById(req.params.auditId)
       : await services.repo.getSocAuditEventById(req.params.auditId);
@@ -574,26 +720,86 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         code: 'FORBIDDEN_BU_SCOPE',
       });
     }
+
+    const triageMap = await services.repo.getSocTriageMap([record.auditId]);
+    const triage = triageMap.get(record.auditId) ?? null;
+    const accessReason = extractSocAccessReason(req);
+
     await recordAdminAudit(services, req, {
       action: 'soc.view',
       targetType: 'soc_audit_event',
       targetId: record.auditId,
-      summary: `Expanded full-body Plane B SOC audit event '${record.auditId}' (${record.userEmail})`,
+      buId: record.buId,
+      summary: `Expanded full-body Plane B SOC audit event '${record.auditId}' (${record.userEmail})${accessReason ? ` [reason: ${accessReason}]` : ''}`,
       after: {
         auditId: record.auditId,
         requestId: record.requestId,
         buId: record.buId,
         verdict: record.modelArmorVerdict,
+        reason: accessReason,
       },
     });
-    return record;
+    return { ...record, triage };
   });
 
-  // Append-Only Control Plane Admin Audit Trail (org_admin / bu_admin; bu_admin strictly BU-scoped)
+  // Plane B Case Triage Workflow (org_admin, bu_admin [BU-scoped], security_auditor)
+  app.patch<{ Params: { auditId: string } }>(
+    '/api/v1/logs/soc/:auditId/triage',
+    async (req, reply) => {
+      const roleCheck = enforceSocOrAuditRole(req, reply, 'PATCH /api/v1/logs/soc/:auditId/triage');
+      if (!roleCheck.allowed) return;
+
+      const input = parseOrReply(UpsertSocCaseTriageInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+
+      const authUser = roleCheck.authUser;
+      const record = services.bqTelemetry.isSocEnabled
+        ? await services.bqTelemetry.getSocAuditEventById(req.params.auditId)
+        : await services.repo.getSocAuditEventById(req.params.auditId);
+      if (!record) {
+        return reply.code(404).send({ error: 'SOC audit record not found', code: 'NOT_FOUND' });
+      }
+      if (authUser?.role === 'bu_admin' && record.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only triage SOC records within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+
+      const prevTriageMap = await services.repo.getSocTriageMap([record.auditId]);
+      const prevTriage = prevTriageMap.get(record.auditId) ?? null;
+      const updatedBy = resolveActorEmail(req, 'soc-analyst@local', input.updatedBy);
+
+      const saved = await services.repo.upsertSocTriage(record.auditId, {
+        triageStatus: input.triageStatus,
+        assigneeEmail: input.assigneeEmail,
+        resolutionNote: input.resolutionNote,
+        ticketUrl: input.ticketUrl,
+        updatedBy,
+      });
+
+      await recordAdminAudit(services, req, {
+        action: 'soc.triage_updated',
+        targetType: 'soc_audit_event',
+        targetId: record.auditId,
+        buId: record.buId,
+        summary: `Updated SOC case triage for '${record.auditId}' -> '${saved.triageStatus}'${saved.assigneeEmail ? ` (assignee=${saved.assigneeEmail})` : ''}`,
+        before: prevTriage,
+        after: saved,
+      });
+
+      return saved;
+    },
+  );
+
+  // Append-Only Control Plane Admin Audit Trail (org_admin / bu_admin / security_auditor; bu_admin strictly BU-scoped)
   app.get('/api/v1/logs/admin', async (req, reply) => {
+    const roleCheck = enforceSocOrAuditRole(req, reply, 'GET /api/v1/logs/admin');
+    if (!roleCheck.allowed) return;
+
     const query = parseOrReply(AdminAuditLogsQuerySchema, req.query, reply);
     if (!query) return;
-    const authUser = getAuthenticatedUser(req);
+    const authUser = roleCheck.authUser;
     const offset =
       query.offset !== undefined
         ? query.offset
@@ -616,6 +822,141 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       page: query.page ?? Math.floor(offset / query.limit) + 1,
       limit: query.limit,
     };
+  });
+
+  // Server-side Admin Audit CSV Export (up to 25,000 rows including forensic metadata & diffs)
+  app.get('/api/v1/logs/admin/export.csv', async (req, reply) => {
+    const roleCheck = enforceSocOrAuditRole(req, reply, 'GET /api/v1/logs/admin/export.csv');
+    if (!roleCheck.allowed) return;
+
+    const query = parseOrReply(AdminAuditLogsQuerySchema, req.query, reply);
+    if (!query) return;
+    const authUser = roleCheck.authUser;
+    const effectiveBuId = authUser?.role === 'bu_admin' ? authUser.buId : query.buId;
+
+    const res = await services.repo.listAdminAuditEvents({
+      action: query.action,
+      actorEmail: query.actorEmail,
+      buId: effectiveBuId,
+      search: query.search,
+      fromIso: query.from,
+      toIso: query.to,
+      limit: MAX_LOG_EXPORT_ROWS,
+      offset: 0,
+    });
+
+    const header = [
+      'audit_id',
+      'event_ts',
+      'actor_email',
+      'actor_role',
+      'action',
+      'target_type',
+      'target_id',
+      'summary',
+      'before_json',
+      'after_json',
+      'client_ip',
+      'user_agent',
+      'auth_source',
+      'request_id',
+      'bu_id',
+    ];
+    const lines = [header.join(',')];
+    for (const ev of res.events) {
+      lines.push(
+        [
+          ev.auditId,
+          ev.eventTs,
+          ev.actorEmail,
+          ev.actorRole,
+          ev.action,
+          ev.targetType,
+          ev.targetId,
+          ev.summary,
+          ev.beforeJson ?? '',
+          ev.afterJson ?? '',
+          ev.clientIp ?? '',
+          ev.userAgent ?? '',
+          ev.authSource ?? '',
+          ev.requestId ?? '',
+          ev.buId ?? '',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    }
+
+    await recordAdminAudit(services, req, {
+      action: 'logs.export',
+      targetType: 'admin_audit_csv',
+      targetId: effectiveBuId ?? 'org',
+      buId: effectiveBuId ?? null,
+      summary: `Exported admin audit trail CSV (${res.events.length} rows)`,
+      after: {
+        format: 'csv',
+        rows: res.events.length,
+        buId: effectiveBuId ?? null,
+        action: query.action ?? null,
+        actorEmail: query.actorEmail ?? null,
+        from: query.from ?? null,
+        to: query.to ?? null,
+      },
+    });
+
+    return reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header('Content-Disposition', 'attachment; filename="agy-admin-audit.csv"')
+      .send(`${lines.join('\n')}\n`);
+  });
+
+  // Server-side Admin Audit NDJSON Export (SIEM-ready, up to 25,000 rows including forensic metadata & diffs)
+  app.get('/api/v1/logs/admin/export.ndjson', async (req, reply) => {
+    const roleCheck = enforceSocOrAuditRole(req, reply, 'GET /api/v1/logs/admin/export.ndjson');
+    if (!roleCheck.allowed) return;
+
+    const query = parseOrReply(AdminAuditLogsQuerySchema, req.query, reply);
+    if (!query) return;
+    const authUser = roleCheck.authUser;
+    const effectiveBuId = authUser?.role === 'bu_admin' ? authUser.buId : query.buId;
+
+    const res = await services.repo.listAdminAuditEvents({
+      action: query.action,
+      actorEmail: query.actorEmail,
+      buId: effectiveBuId,
+      search: query.search,
+      fromIso: query.from,
+      toIso: query.to,
+      limit: MAX_LOG_EXPORT_ROWS,
+      offset: 0,
+    });
+
+    const ndjsonBody =
+      res.events.length > 0
+        ? `${res.events.map((ev) => JSON.stringify(ev)).join('\n')}\n`
+        : '';
+
+    await recordAdminAudit(services, req, {
+      action: 'logs.export',
+      targetType: 'admin_audit_ndjson',
+      targetId: effectiveBuId ?? 'org',
+      buId: effectiveBuId ?? null,
+      summary: `Exported admin audit trail NDJSON (${res.events.length} rows)`,
+      after: {
+        format: 'ndjson',
+        rows: res.events.length,
+        buId: effectiveBuId ?? null,
+        action: query.action ?? null,
+        actorEmail: query.actorEmail ?? null,
+        from: query.from ?? null,
+        to: query.to ?? null,
+      },
+    });
+
+    return reply
+      .header('Content-Type', 'application/x-ndjson; charset=utf-8')
+      .header('Content-Disposition', 'attachment; filename="agy-admin-audit.ndjson"')
+      .send(ndjsonBody);
   });
 
   // OpenTelemetry Waterfall Spans by Trace ID (3-tier: SQL -> Live Cloud Trace -> Measured/Estimated BigQuery, role-scoped)

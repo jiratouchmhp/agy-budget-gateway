@@ -94,3 +94,15 @@ variable "mtls_server_ssl_certificate_id" {
   type        = string
   default     = ""
 }
+
+variable "enable_cloud_armor_waf" {
+  description = "When true, creates google_compute_security_policy.gateway_waf (OWASP SQLi/XSS + per-IP rate limiting) and attaches it to the External mTLS Gateway backend service."
+  type        = bool
+  default     = false
+}
+
+variable "cloud_armor_broker_rpm_limit" {
+  description = "Per-IP requests-per-minute (RPM) throttle limit on /agy-broker/device/* and /agy-broker/token endpoints."
+  type        = number
+  default     = 120
+}

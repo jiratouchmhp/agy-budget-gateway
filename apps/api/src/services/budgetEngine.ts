@@ -510,6 +510,7 @@ export class BudgetEngine {
   private readonly localInflight = new Map<string, number>();
   private readonly localDpopJtis = new Map<string, number>();
   private readonly localRevokedDevices = new Map<string, number>();
+  private readonly localRevokedServiceAccounts = new Map<string, number>();
   private cachedBrokerJwks: BrokerJwks | null = null;
   private lastBrokerJwksEnsureAt = 0;
   private lockChain: Promise<void> = Promise.resolve();
@@ -555,6 +556,7 @@ export class BudgetEngine {
       await this.syncOpsSettingsToRedis().catch(() => {});
       await this.syncAllUserIdentitiesToRedis().catch(() => {});
       await this.syncRecentlyRevokedDevicesToRedisInternal().catch(() => {});
+      await this.syncRevokedServiceAccountsToRedisInternal().catch(() => {});
       return;
     }
 
@@ -615,6 +617,7 @@ export class BudgetEngine {
         await this.syncOpsSettingsToRedisInternal();
         await this.syncAllUserIdentitiesToRedisInternal();
         await this.syncRecentlyRevokedDevicesToRedisInternal();
+        await this.syncRevokedServiceAccountsToRedisInternal();
         if (this.cachedBrokerJwks) {
           await this.redis.set('agy:broker:jwks', JSON.stringify(this.cachedBrokerJwks));
         }
@@ -747,9 +750,53 @@ export class BudgetEngine {
       downgrade_pct: String(policy.downgradePct),
       hard_stop_pct: String(policy.hardStopPct),
       downgrade_map_json: JSON.stringify(policy.downgradeMap),
+      rpm_limit:
+        policy.rpmLimit !== null && policy.rpmLimit !== undefined && policy.rpmLimit > 0
+          ? String(policy.rpmLimit)
+          : '',
+      tpm_limit:
+        policy.tpmLimit !== null && policy.tpmLimit !== undefined && policy.tpmLimit > 0
+          ? String(policy.tpmLimit)
+          : '',
+      max_parallel_requests:
+        policy.maxParallelRequests !== null &&
+        policy.maxParallelRequests !== undefined &&
+        policy.maxParallelRequests > 0
+          ? String(policy.maxParallelRequests)
+          : '',
       allowed_models_json:
         policy.allowedModelIds && policy.allowedModelIds.length > 0
           ? JSON.stringify(policy.allowedModelIds)
+          : '',
+      allowed_mcp_servers:
+        policy.allowedMcpServers && policy.allowedMcpServers.length > 0
+          ? JSON.stringify(policy.allowedMcpServers)
+          : '',
+      blocked_mcp_servers:
+        policy.blockedMcpServers && policy.blockedMcpServers.length > 0
+          ? JSON.stringify(policy.blockedMcpServers)
+          : '',
+      blocked_tools:
+        policy.blockedTools && policy.blockedTools.length > 0
+          ? JSON.stringify(policy.blockedTools)
+          : '',
+      max_tool_schema_est_tokens:
+        policy.maxToolSchemaEstTokens !== null &&
+        policy.maxToolSchemaEstTokens !== undefined &&
+        policy.maxToolSchemaEstTokens > 0
+          ? String(policy.maxToolSchemaEstTokens)
+          : '',
+      max_input_tokens_per_request:
+        policy.maxInputTokensPerRequest !== null &&
+        policy.maxInputTokensPerRequest !== undefined &&
+        policy.maxInputTokensPerRequest > 0
+          ? String(policy.maxInputTokensPerRequest)
+          : '',
+      max_cost_usd_per_request:
+        policy.maxCostUsdPerRequest !== null &&
+        policy.maxCostUsdPerRequest !== undefined &&
+        policy.maxCostUsdPerRequest > 0
+          ? String(policy.maxCostUsdPerRequest)
           : '',
     });
     if (policy.scopeType === 'user') {
@@ -894,6 +941,7 @@ export class BudgetEngine {
       long_context_threshold: String(model.longContextThreshold),
       long_context_multiplier: String(model.longContextMultiplier),
       downgrade_target_model_id: model.downgradeTargetModelId ?? '',
+      fallback_model_ids: JSON.stringify(model.fallbackModelIds ?? []),
       deployment_backend: deploymentBackend,
       wire_protocol: wireProtocol,
       egress_boundary: egressBoundary,
@@ -987,6 +1035,8 @@ export class BudgetEngine {
         (settings.allowPipeToShellInstallers ?? false) ? 'true' : 'false',
       primary_distribution_channel:
         settings.primaryDistributionChannel ?? 'ide_extension',
+      runaway_hourly_usd_threshold: String(settings.runawayHourlyUsdThreshold ?? 15),
+      min_client_version: settings.minClientVersion ?? '',
     });
   }
 
@@ -1121,6 +1171,94 @@ export class BudgetEngine {
       for (const [deviceId, ttl] of pendingRevocations.entries()) {
         await this.redis.set(`agy:revoked:device:${deviceId}`, '1', 'EX', ttl);
       }
+    }
+  }
+
+  /**
+   * Re-populates `agy:revoked:sa:<saId>` tombstones in Redis after a Redis reconnect/flush
+   * so revoked non-human workload service accounts cannot reuse short-lived workload tokens.
+   */
+  private async syncRevokedServiceAccountsToRedisInternal(): Promise<void> {
+    if (!this.redis) return;
+    const nowMs = Date.now();
+    const pendingRevocations = new Map<string, number>();
+
+    for (const [saId, expMs] of this.localRevokedServiceAccounts.entries()) {
+      const remSec = Math.ceil((expMs - nowMs) / 1000);
+      if (remSec > 0) {
+        pendingRevocations.set(saId, Math.max(60, remSec));
+      } else {
+        this.localRevokedServiceAccounts.delete(saId);
+      }
+    }
+
+    const revokedSas = await this.repo
+      .listServiceAccounts({ status: 'revoked' })
+      .catch(() => []);
+    for (const sa of revokedSas) {
+      if (!sa.saId) continue;
+      if (!pendingRevocations.has(sa.saId)) {
+        pendingRevocations.set(sa.saId, 86_400);
+      }
+    }
+
+    if (pendingRevocations.size === 0) return;
+
+    if (typeof this.redis.pipeline === 'function') {
+      const pipe = this.redis.pipeline();
+      for (const [saId, ttl] of pendingRevocations.entries()) {
+        pipe.set(`agy:revoked:sa:${saId}`, '1', 'EX', ttl);
+      }
+      const results = await pipe.exec();
+      if (!results) {
+        throw new Error('Redis pipeline returned null while re-populating revoked service accounts');
+      }
+      for (const [cmdErr] of results) {
+        if (cmdErr) throw cmdErr;
+      }
+    } else {
+      for (const [saId, ttl] of pendingRevocations.entries()) {
+        await this.redis.set(`agy:revoked:sa:${saId}`, '1', 'EX', ttl);
+      }
+    }
+  }
+
+  /**
+   * Immediately flags a revoked non-human workload Service Account in Redis
+   * (`agy:revoked:sa:<saId>`, EX 86400) so already-minted `agy_workload_bt` tokens
+   * are rejected instantly by LiteLLM Gateway `custom_auth.py`.
+   */
+  public async revokeServiceAccountInRedis(
+    saId: string,
+    ttlSeconds = 86_400,
+  ): Promise<void> {
+    const trimmed = saId.trim();
+    if (!trimmed) return;
+    const ttl = Math.max(60, Math.floor(ttlSeconds));
+    this.localRevokedServiceAccounts.set(trimmed, Date.now() + ttl * 1000);
+    if (!this.redis) return;
+    try {
+      await this.redis.set(`agy:revoked:sa:${trimmed}`, '1', 'EX', ttl);
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] revokeServiceAccountInRedis failed for service account '${trimmed}':`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  public async clearRevokedServiceAccountInRedis(saId: string): Promise<void> {
+    const trimmed = saId.trim();
+    if (!trimmed) return;
+    this.localRevokedServiceAccounts.delete(trimmed);
+    if (!this.redis) return;
+    try {
+      await this.redis.del(`agy:revoked:sa:${trimmed}`);
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] clearRevokedServiceAccountInRedis failed for service account '${trimmed}':`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 

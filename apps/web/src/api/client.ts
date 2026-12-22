@@ -30,6 +30,7 @@ import type {
   CreateOrgInput,
   CreatePartnerFederationInput,
   CreateProviderCredentialInput,
+  CreateServiceAccountInput,
   CreateTeamInput,
   CreateTopUpInput,
   CreateUserInput,
@@ -42,6 +43,10 @@ import type {
   EnforcementScope,
   EnrollmentDeepLinks,
   ExecutionMode,
+  FinOpsAnomaly,
+  FinOpsAnomalySeverity,
+  FinOpsAnomalyStatus,
+  FinOpsAnomalyType,
   FinOpsDigestPayload,
   FinOpsEfficiencyResponse,
   FinOpsEvent,
@@ -114,9 +119,13 @@ import type {
   SelfEnrollInput,
   SelfEnrollResponse,
   SendDigestResponse,
+  ServiceAccount,
+  ServiceAccountStatus,
   SetupManifestArtifact,
   SetupManifestResponse,
   SocAuditEvent,
+  SocCaseTriage,
+  SocTriageStatus,
   StagedIdpGroupMappingInput,
   Team,
   TelemetrySourceId,
@@ -156,6 +165,7 @@ import type {
   UpdateTeamInput,
   UpdateUserInput,
   UpsertBudgetPolicyInput,
+  UpsertSocCaseTriageInput,
   UsageTimeRange,
   User,
   UserIdentityLink,
@@ -1199,6 +1209,31 @@ export async function applyEmergencyTopUp(input: EmergencyTopUpInput): Promise<{
   });
 }
 
+export interface CancelOrRevokeTopUpResponse {
+  requestId?: string;
+  status?: TopUpStatus | string;
+  canceled?: boolean;
+  cancelled?: boolean;
+  revoked?: boolean;
+  revokedGrantUsd?: number;
+  topup?: TopUpRequest;
+  policy?: BudgetPolicy | null;
+  message?: string;
+}
+
+export async function cancelOrRevokeTopUp(
+  requestId: string,
+  reason?: string,
+): Promise<CancelOrRevokeTopUpResponse> {
+  const qs = toQueryString({ reason: reason?.trim() || undefined });
+  return requestJson<CancelOrRevokeTopUpResponse>(
+    `/api/v1/topups/${encodeURIComponent(requestId)}${qs}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Identity & Access (Entra ID / GCP Cloud Identity)
 // ---------------------------------------------------------------------------
@@ -1280,6 +1315,92 @@ export async function deleteIdpSource(
     `/api/v1/identity/sources/${encodeURIComponent(sourceId)}`,
     { method: 'DELETE' },
   );
+}
+
+export interface RotateIdpSourceScimTokenResponse {
+  sourceId: string;
+  token: string;
+  scimToken?: string;
+  scimBaseUrl?: string;
+  scimEnabled?: boolean;
+  rotatedAt?: string;
+}
+
+export async function rotateIdpSourceScimToken(
+  sourceId: string,
+): Promise<RotateIdpSourceScimTokenResponse> {
+  const res = await requestJson<
+    Partial<RotateIdpSourceScimTokenResponse> & {
+      bearerToken?: string;
+    }
+  >(`/api/v1/identity/sources/${encodeURIComponent(sourceId)}/scim-token`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  const token = res.token ?? res.scimToken ?? res.bearerToken ?? '';
+  return {
+    sourceId: res.sourceId ?? sourceId,
+    token,
+    scimToken: res.scimToken ?? token,
+    scimBaseUrl: res.scimBaseUrl,
+    scimEnabled: res.scimEnabled,
+    rotatedAt: res.rotatedAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Workload Identities / CI-CD Service Accounts (`/api/v1/service-accounts`)
+// ---------------------------------------------------------------------------
+
+export interface ListServiceAccountsParams {
+  status?: ServiceAccountStatus | 'all';
+  buId?: string;
+  teamId?: string;
+  search?: string;
+}
+
+export async function listServiceAccounts(
+  params?: ListServiceAccountsParams,
+): Promise<ServiceAccount[]> {
+  const qs = toQueryString({
+    status: params?.status && params.status !== 'all' ? params.status : undefined,
+    buId: params?.buId,
+    teamId: params?.teamId,
+  });
+  const data = await requestJson<unknown>(`/api/v1/service-accounts${qs}`);
+  return unwrapArray<ServiceAccount>(data, ['serviceAccounts', 'items', 'data']);
+}
+
+export async function createServiceAccount(
+  input: CreateServiceAccountInput,
+): Promise<ServiceAccount> {
+  const res = await requestJson<{ serviceAccount?: ServiceAccount } & ServiceAccount>(
+    '/api/v1/service-accounts',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+  return res.serviceAccount ?? res;
+}
+
+export async function revokeServiceAccount(
+  saId: string,
+  reason?: string,
+): Promise<{ revoked: boolean; saId: string; serviceAccount?: ServiceAccount }> {
+  const qs = toQueryString({ reason: reason?.trim() || undefined });
+  const res = await requestJson<{
+    revoked?: boolean;
+    saId?: string;
+    serviceAccount?: ServiceAccount;
+  }>(`/api/v1/service-accounts/${encodeURIComponent(saId)}${qs}`, {
+    method: 'DELETE',
+  });
+  return {
+    revoked: res.revoked ?? true,
+    saId: res.saId ?? saId,
+    serviceAccount: res.serviceAccount,
+  };
 }
 
 export interface DiscoverIdentityGroupsResponse {
@@ -1739,6 +1860,7 @@ export async function getFinOpsLogs(params?: FinOpsLogsFilterParams): Promise<Fi
 export async function getSocLogsPage(params?: {
   buId?: string;
   verdict?: ModelArmorVerdict;
+  triageStatus?: SocTriageStatus;
   search?: string;
   from?: string;
   to?: string;
@@ -1751,6 +1873,7 @@ export async function getSocLogsPage(params?: {
   const qs = toQueryString({
     buId: params?.buId,
     verdict: params?.verdict,
+    triageStatus: params?.triageStatus,
     search: params?.search,
     from: params?.from,
     to: params?.to,
@@ -1784,6 +1907,81 @@ export async function getSocLogs(params?: {
 
 export async function getSocLogDetail(auditId: string): Promise<SocAuditEvent> {
   return requestJson<SocAuditEvent>(`/api/v1/logs/soc/${encodeURIComponent(auditId)}`);
+}
+
+export async function updateSocTriage(
+  auditId: string,
+  input: UpsertSocCaseTriageInput,
+): Promise<SocCaseTriage> {
+  const res = await requestJson<{ triage?: SocCaseTriage } & SocCaseTriage>(
+    `/api/v1/logs/soc/${encodeURIComponent(auditId)}/triage`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    },
+  );
+  return res.triage ?? res;
+}
+
+export interface EnforceSocRetentionResponse {
+  deletedRows?: number;
+  deletedCount?: number;
+  purgedCount?: number;
+  retentionDays?: number;
+  enforcedAt?: string;
+  message?: string;
+}
+
+export async function enforceSocRetention(): Promise<EnforceSocRetentionResponse> {
+  return requestJson<EnforceSocRetentionResponse>('/api/v1/logs/soc/enforce-retention', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export interface AdminAuditExportParams {
+  action?: string;
+  actorEmail?: string;
+  buId?: string;
+  search?: string;
+  from?: string;
+  to?: string;
+}
+
+export function exportAdminAuditUrl(
+  format: 'csv' | 'ndjson',
+  params?: AdminAuditExportParams,
+): string {
+  const qs = toQueryString({
+    action: params?.action,
+    actorEmail: params?.actorEmail,
+    buId: params?.buId,
+    search: params?.search,
+    from: params?.from,
+    to: params?.to,
+  });
+  return `/api/v1/logs/admin/export.${format}${qs}`;
+}
+
+export interface SocAuditExportParams {
+  buId?: string;
+  verdict?: ModelArmorVerdict;
+  triageStatus?: SocTriageStatus;
+  search?: string;
+  from?: string;
+  to?: string;
+}
+
+export function exportSocAuditUrl(params?: SocAuditExportParams): string {
+  const qs = toQueryString({
+    buId: params?.buId,
+    verdict: params?.verdict,
+    triageStatus: params?.triageStatus,
+    search: params?.search,
+    from: params?.from,
+    to: params?.to,
+  });
+  return `/api/v1/logs/soc/export.json${qs}`;
 }
 
 export async function getAdminAuditLogs(params?: {
@@ -2378,6 +2576,78 @@ export async function sendFinOpsDigest(input: {
     method: 'POST',
     body: JSON.stringify(input),
   });
+}
+
+// ---------------------------------------------------------------------------
+// FinOps Spend Anomaly Detection & Triage (`/api/v1/analytics/anomalies`)
+// ---------------------------------------------------------------------------
+
+export interface FinOpsAnomaliesParams {
+  status?: FinOpsAnomalyStatus | 'all';
+  severity?: FinOpsAnomalySeverity;
+  scopeType?: ScopeType;
+  scopeId?: string;
+  anomalyType?: FinOpsAnomalyType;
+  evaluate?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListFinOpsAnomaliesResponse {
+  anomalies: FinOpsAnomaly[];
+  total: number;
+  evaluated?: boolean;
+  newlyDetectedCount?: number;
+  newlyDetected?: number;
+}
+
+export async function listFinOpsAnomalies(
+  params?: FinOpsAnomaliesParams,
+  options?: { signal?: AbortSignal },
+): Promise<ListFinOpsAnomaliesResponse> {
+  const qs = toQueryString({
+    status: params?.status && params.status !== 'all' ? params.status : undefined,
+    severity: params?.severity,
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+    anomalyType: params?.anomalyType,
+    evaluate: params?.evaluate ? 'true' : undefined,
+    limit: params?.limit,
+    offset: params?.offset,
+  });
+  const data = await requestJson<{
+    anomalies?: FinOpsAnomaly[];
+    items?: FinOpsAnomaly[];
+    total?: number;
+    evaluated?: boolean;
+    newlyDetectedCount?: number;
+    newlyDetected?: number;
+  }>(`/api/v1/analytics/anomalies${qs}`, {
+    signal: options?.signal,
+  });
+  const anomalies = unwrapArray<FinOpsAnomaly>(data, ['anomalies', 'items', 'data']);
+  const detected = data.newlyDetectedCount ?? data.newlyDetected;
+  return {
+    anomalies,
+    total: typeof data.total === 'number' ? data.total : anomalies.length,
+    evaluated: data.evaluated,
+    newlyDetectedCount: detected,
+    newlyDetected: detected,
+  };
+}
+
+export async function updateFinOpsAnomalyStatus(
+  anomalyId: string,
+  status: FinOpsAnomalyStatus,
+): Promise<FinOpsAnomaly> {
+  const res = await requestJson<{ anomaly?: FinOpsAnomaly } & FinOpsAnomaly>(
+    `/api/v1/analytics/anomalies/${encodeURIComponent(anomalyId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    },
+  );
+  return res.anomaly ?? res;
 }
 
 // ---------------------------------------------------------------------------

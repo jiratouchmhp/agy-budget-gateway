@@ -1,4 +1,13 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  SignJWT,
+  createLocalJWKSet,
+  jwtVerify,
+  type JSONWebKeySet,
+  type JWTPayload,
+} from 'jose';
+import { z } from 'zod';
 import {
   BrokerBootstrapCompleteInputSchema,
   BrokerDeviceApproveInputSchema,
@@ -8,22 +17,28 @@ import {
   BrokerTokenRefreshInputSchema,
   BrokerTopUpRequestSchema,
   DevicesQuerySchema,
+  isSafeHttpsIssuerUrl,
   resolveModelAlias,
   type ModelCatalogEntry,
   type OpsSettings,
   type PaginatedDevicesResponse,
   type SelfBootstrapResponse,
+  type ServiceAccount,
   type Team,
   type User,
 } from '@agy/shared';
 import type { EnrolledDeviceRecord } from '../db/repository.js';
 import {
+  BROKER_TOKEN_AUDIENCE,
+  BROKER_TOKEN_ISSUER,
+  BROKER_TOKEN_PREFIX,
   BrokerCryptoError,
   generateOpaqueToken,
   generateUserCode,
   type BrokerAccessTokenClaims,
   type VerifiedDpopProof,
 } from '../services/brokerCrypto.js';
+import type { FetchImpl } from '../services/litellmClient.js';
 import { buildBrokerPersonalUsage } from '../services/personalUsageService.js';
 import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
 import {
@@ -43,6 +58,273 @@ import { dispatchTopUpWebhookNotification } from './topups.js';
 const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SELF_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const REFRESH_TOKEN_GRACE_WINDOW_MS = 60 * 1000; // 60s same-device DPoP retry grace (EUX-04)
+const WIF_OIDC_FETCH_TIMEOUT_MS = 8_000;
+const WIF_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const BrokerWorkloadExchangeInputSchema = z.object({
+  saId: z.string().trim().min(1).max(128),
+  oidcToken: z.string().trim().min(10).max(16_384).optional(),
+});
+
+export type WorkloadOidcVerifier = (params: {
+  oidcToken: string;
+  expectedIssuer: string;
+  sa: ServiceAccount;
+  fetchImpl: FetchImpl;
+}) => Promise<JWTPayload>;
+
+let workloadOidcVerifierOverride: WorkloadOidcVerifier | null = null;
+const wifJwksCache = new Map<string, { jwks: ReturnType<typeof createLocalJWKSet>; issuer: string; expiresAtMs: number }>();
+
+/**
+ * Safe test override hook allowing unit tests to inject deterministic upstream OIDC
+ * verification for `POST /api/v1/broker/workload-exchange` without weakening production verification.
+ */
+export function setWorkloadOidcVerifierForTests(verifier: WorkloadOidcVerifier | null): void {
+  workloadOidcVerifierOverride = verifier;
+}
+
+export function clearWorkloadJwksCacheForTests(): void {
+  wifJwksCache.clear();
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+  valid: boolean;
+}
+
+function parseSemver(raw: string): ParsedSemver {
+  let s = raw.trim();
+  if (!s) return { major: 0, minor: 0, patch: 0, prerelease: [], valid: false };
+  if (s.startsWith('v') || s.startsWith('V')) s = s.slice(1);
+  const plusIdx = s.indexOf('+');
+  if (plusIdx >= 0) s = s.slice(0, plusIdx);
+  let prerelease: string[] = [];
+  const dashIdx = s.indexOf('-');
+  if (dashIdx >= 0) {
+    const preStr = s.slice(dashIdx + 1).trim();
+    s = s.slice(0, dashIdx);
+    if (preStr) prerelease = preStr.split('.');
+  }
+  const parts = s.split('.');
+  if (parts.length === 0 || parts.length > 3) {
+    return { major: 0, minor: 0, patch: 0, prerelease: [], valid: false };
+  }
+  const nums = [0, 0, 0];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!/^\d+$/.test(parts[i])) {
+      return { major: 0, minor: 0, patch: 0, prerelease: [], valid: false };
+    }
+    nums[i] = Number.parseInt(parts[i], 10);
+  }
+  return { major: nums[0], minor: nums[1], patch: nums[2], prerelease, valid: true };
+}
+
+/**
+ * SemVer 2.0.0 comparator matching `client/agy-connect/update.go`.
+ * Returns -1 when a < b, 0 when a == b, and +1 when a > b.
+ */
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa.valid || !pb.valid) {
+    const na = a.trim().replace(/^[vV]/, '');
+    const nb = b.trim().replace(/^[vV]/, '');
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  }
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+  const maxLen = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i >= pa.prerelease.length) return -1;
+    if (i >= pb.prerelease.length) return 1;
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === ib) continue;
+    const aNum = /^\d+$/.test(ia);
+    const bNum = /^\d+$/.test(ib);
+    if (aNum && bNum) {
+      const diff = Number.parseInt(ia, 10) - Number.parseInt(ib, 10);
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else {
+      return ia < ib ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Safe glob/exact matcher for `wifSubjectPattern` (supports `*` and `?` wildcards
+ * without catastrophic regex backtracking).
+ */
+export function matchesWifSubjectPattern(subject: string, pattern: string): boolean {
+  const sub = subject.trim();
+  const pat = pattern.trim();
+  if (!sub || !pat) return false;
+  if (!pat.includes('*') && !pat.includes('?')) {
+    return sub === pat;
+  }
+  // Collapse consecutive wildcards to avoid backtracking
+  const normalizedPat = pat.replace(/\*+/g, '*');
+  const escaped = normalizedPat
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`).test(sub);
+}
+
+function normalizeIssuerUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+async function verifyWorkloadUpstreamOidcJwt(params: {
+  oidcToken: string;
+  sa: ServiceAccount;
+  fetchImpl: FetchImpl;
+}): Promise<JWTPayload> {
+  const expectedIssuer = normalizeIssuerUrl(params.sa.wifIssuer);
+  if (workloadOidcVerifierOverride) {
+    return workloadOidcVerifierOverride({
+      oidcToken: params.oidcToken,
+      expectedIssuer,
+      sa: params.sa,
+      fetchImpl: params.fetchImpl,
+    });
+  }
+
+  if (!isSafeHttpsIssuerUrl(expectedIssuer)) {
+    throw new BrokerCryptoError(
+      'Configured service account WIF issuer URL is not a safe public https:// URL',
+      'INVALID_WIF_ISSUER',
+      400,
+    );
+  }
+
+  const nowMs = Date.now();
+  let cached = wifJwksCache.get(expectedIssuer);
+  if (!cached || cached.expiresAtMs <= nowMs) {
+    const discoveryUrl = `${expectedIssuer}/.well-known/openid-configuration`;
+    const discRes = await params.fetchImpl(discoveryUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(WIF_OIDC_FETCH_TIMEOUT_MS),
+    });
+    if (!discRes.ok) {
+      throw new BrokerCryptoError(
+        `WIF OIDC discovery failed with HTTP ${discRes.status}`,
+        'WIF_DISCOVERY_FAILED',
+        401,
+      );
+    }
+    const discDoc = (await discRes.json()) as { issuer?: string; jwks_uri?: string };
+    const jwksUri = discDoc.jwks_uri?.trim() ?? '';
+    if (!jwksUri || !isSafeHttpsIssuerUrl(jwksUri)) {
+      throw new BrokerCryptoError(
+        'WIF OIDC discovery document missing a safe public https:// jwks_uri',
+        'WIF_DISCOVERY_INVALID',
+        401,
+      );
+    }
+    const jwksRes = await params.fetchImpl(jwksUri, {
+      method: 'GET',
+      signal: AbortSignal.timeout(WIF_OIDC_FETCH_TIMEOUT_MS),
+    });
+    if (!jwksRes.ok) {
+      throw new BrokerCryptoError(
+        `WIF OIDC JWKS fetch failed with HTTP ${jwksRes.status}`,
+        'WIF_JWKS_FAILED',
+        401,
+      );
+    }
+    const jwksDoc = (await jwksRes.json()) as JSONWebKeySet;
+    const jwks = createLocalJWKSet(jwksDoc);
+    cached = {
+      jwks,
+      issuer: normalizeIssuerUrl(discDoc.issuer || expectedIssuer),
+      expiresAtMs: nowMs + WIF_JWKS_CACHE_TTL_MS,
+    };
+    wifJwksCache.set(expectedIssuer, cached);
+  }
+
+  const { payload } = await jwtVerify(params.oidcToken, cached.jwks, {
+    issuer: [expectedIssuer, `${expectedIssuer}/`, cached.issuer],
+  });
+  return payload;
+}
+
+async function signWorkloadBrokerToken(params: {
+  services: AppServices;
+  sa: ServiceAccount;
+  ttlSeconds: number;
+  wifIssuer: string;
+  wifSubject: string;
+}): Promise<string> {
+  const { services, sa, ttlSeconds, wifIssuer, wifSubject } = params;
+  const broker = services.brokerCrypto as unknown as {
+    signWorkloadAccessToken?: (input: {
+      sa: ServiceAccount;
+      ttlSeconds: number;
+      wifIssuer: string;
+      wifSubject: string;
+    }) => Promise<string>;
+    activeKey?: { kid: string; privateKey: crypto.KeyObject };
+  };
+
+  if (typeof broker.signWorkloadAccessToken === 'function') {
+    return broker.signWorkloadAccessToken({ sa, ttlSeconds, wifIssuer, wifSubject });
+  }
+
+  const activeKey = broker.activeKey;
+  if (!activeKey?.privateKey || !activeKey.kid) {
+    throw new BrokerCryptoError(
+      'Broker ES256 signing key is unavailable for workload token minting',
+      'BROKER_SIGNING_KEY_UNAVAILABLE',
+      500,
+    );
+  }
+
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + ttlSeconds;
+  const jti = crypto.randomUUID();
+
+  const claims: JWTPayload = {
+    typ: 'agy_workload_bt',
+    sa_id: sa.saId,
+    sa_name: sa.name,
+    email: `sa-${sa.saId}@workload.internal`,
+    org_id: sa.orgId,
+    bu_id: sa.buId,
+    team_id: sa.teamId,
+    allowed_cidrs: sa.allowedCidrs,
+    ...(sa.allowedModelIds ? { allowed_models: sa.allowedModelIds } : {}),
+    wif_iss: wifIssuer,
+    wif_sub: wifSubject,
+  };
+
+  const compactJwt = await new SignJWT(claims)
+    .setProtectedHeader({
+      alg: 'ES256',
+      typ: 'agy_workload_bt',
+      kid: activeKey.kid,
+    })
+    .setIssuer(BROKER_TOKEN_ISSUER)
+    .setAudience(BROKER_TOKEN_AUDIENCE)
+    .setSubject(`sa:${sa.saId}`)
+    .setJti(jti)
+    .setIssuedAt(iat)
+    .setExpirationTime(exp)
+    .sign(activeKey.privateKey);
+
+  return `${BROKER_TOKEN_PREFIX}${compactJwt}`;
+}
 
 function deriveRequestIpPrefix(req: FastifyRequest): string | null {
   const rawFwd = req.headers['x-forwarded-for'];
@@ -1055,16 +1337,36 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const validated = await validateActiveUserAndCohort(user, services, reply);
     if (!validated) return;
 
-    const newRefreshToken = `rt_${generateOpaqueToken(36)}`;
-    const newRefreshTokenHash = services.brokerCrypto.hashOpaqueToken(newRefreshToken);
-    const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
-    const newRefreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
-
     const rawHeaderVersion = req.headers['x-agy-client-version'];
     const headerClientVersion =
       (Array.isArray(rawHeaderVersion) ? rawHeaderVersion[0] : rawHeaderVersion)?.trim() ?? '';
     const nextClientVersion =
       (input.clientVersion?.trim() || headerClientVersion).slice(0, 64) || undefined;
+
+    // Enforce configured minimum client version floor before rotating the refresh token
+    const minClientVersion = (opsSettings.minClientVersion ?? '').trim();
+    if (minClientVersion) {
+      const effectiveClientVersion = nextClientVersion || device.clientVersion?.trim() || '';
+      if (
+        !effectiveClientVersion ||
+        effectiveClientVersion.toLowerCase() === 'unknown' ||
+        compareSemver(effectiveClientVersion, minClientVersion) < 0
+      ) {
+        reply.header('X-AGY-Min-Client-Version', minClientVersion);
+        return reply.code(426).send({
+          error: `Client version '${effectiveClientVersion || 'unknown'}' is below the minimum supported version '${minClientVersion}'. Run 'agy-connect update' to upgrade.`,
+          code: 'CLIENT_VERSION_UNSUPPORTED',
+          minClientVersion,
+          minSupportedVersion: minClientVersion,
+          clientVersion: effectiveClientVersion || null,
+        });
+      }
+    }
+
+    const newRefreshToken = `rt_${generateOpaqueToken(36)}`;
+    const newRefreshTokenHash = services.brokerCrypto.hashOpaqueToken(newRefreshToken);
+    const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
+    const newRefreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
 
     let rotated = await services.repo.rotateDeviceRefreshToken(device.deviceId, {
       expectedRefreshTokenHash: expectedHashForRotation,
@@ -1132,6 +1434,154 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
   app.post('/api/v1/broker/token/refresh', async (req, reply) =>
     handleTokenRefresh(req, reply, '/api/v1/broker/token/refresh'),
   );
+
+  // 7b. CI/CD Workload Identity Federation (WIF) Token Exchange (public; verified via upstream OIDC JWKS)
+  app.post('/api/v1/broker/workload-exchange', async (req, reply) => {
+    const input = parseOrReply(BrokerWorkloadExchangeInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    const oidcToken = input.oidcToken?.trim() || extractBearerToken(req);
+    if (!oidcToken) {
+      return reply.code(401).send({
+        error: 'Upstream OIDC JWT is required in body.oidcToken or Authorization: Bearer header',
+        code: 'MISSING_OIDC_TOKEN',
+      });
+    }
+
+    const sa = await services.repo.getServiceAccount(input.saId);
+    if (!sa) {
+      return reply.code(404).send({
+        error: `Service account '${input.saId}' not found`,
+        code: 'SERVICE_ACCOUNT_NOT_FOUND',
+      });
+    }
+    if (sa.status !== 'active') {
+      return reply.code(401).send({
+        error: `Service account '${sa.saId}' has been revoked`,
+        code: 'SERVICE_ACCOUNT_REVOKED',
+      });
+    }
+    if (sa.expiresAt && Date.parse(sa.expiresAt) <= Date.now()) {
+      return reply.code(401).send({
+        error: `Service account '${sa.saId}' has expired`,
+        code: 'SERVICE_ACCOUNT_EXPIRED',
+      });
+    }
+
+    const team = await services.repo.getTeam(sa.teamId);
+    if (!team || !team.active) {
+      return reply.code(403).send({
+        error: 'Service account team is inactive',
+        code: 'TEAM_INACTIVE',
+      });
+    }
+    if (isCohortExpired(team.expiresAt)) {
+      return reply.code(403).send({
+        error: 'Service account team cohort has expired',
+        code: 'COHORT_EXPIRED',
+      });
+    }
+
+    let claims: JWTPayload;
+    try {
+      claims = await verifyWorkloadUpstreamOidcJwt({
+        oidcToken,
+        sa,
+        fetchImpl: services.oidcFetchImpl ?? fetch,
+      });
+    } catch (err) {
+      if (err instanceof BrokerCryptoError) {
+        return replyBrokerCryptoError(reply, err);
+      }
+      return reply.code(401).send({
+        error: `Upstream WIF OIDC JWT verification failed: ${err instanceof Error ? err.message : String(err)}`,
+        code: 'INVALID_WIF_OIDC_TOKEN',
+      });
+    }
+
+    const verifiedIss = typeof claims.iss === 'string' ? normalizeIssuerUrl(claims.iss) : '';
+    const expectedIss = normalizeIssuerUrl(sa.wifIssuer);
+    if (!verifiedIss || verifiedIss !== expectedIss) {
+      return reply.code(401).send({
+        error: `OIDC token issuer '${verifiedIss || '<missing>'}' does not match configured wifIssuer '${expectedIss}'`,
+        code: 'WIF_ISSUER_MISMATCH',
+      });
+    }
+
+    const verifiedSub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
+    if (!verifiedSub || !matchesWifSubjectPattern(verifiedSub, sa.wifSubjectPattern)) {
+      return reply.code(403).send({
+        error: `OIDC token subject '${verifiedSub || '<missing>'}' does not match wifSubjectPattern '${sa.wifSubjectPattern}'`,
+        code: 'WIF_SUBJECT_MISMATCH',
+      });
+    }
+
+    await services.budgetEngine.ensureBrokerJwksInRedis(services.brokerCrypto.getPublicJwks());
+
+    const ttlSeconds = Math.min(
+      3600,
+      Math.max(60, opsSettings.brokerAccessTokenTtlSeconds ?? 900),
+    );
+    let accessToken: string;
+    try {
+      accessToken = await signWorkloadBrokerToken({
+        services,
+        sa,
+        ttlSeconds,
+        wifIssuer: verifiedIss,
+        wifSubject: verifiedSub,
+      });
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    const nowIso = new Date().toISOString();
+    await services.repo.touchServiceAccountLastUsed(sa.saId, nowIso);
+
+    await recordAdminAudit(services, req, {
+      action: 'service_account.workload_exchange',
+      targetType: 'service_account',
+      targetId: sa.saId,
+      buId: sa.buId,
+      actorEmail: `sa:${sa.saId}`,
+      actorRole: 'developer',
+      authSource: 'wif',
+      summary: `Minted short-lived workload token for SA '${sa.name}' (${sa.saId}) via WIF subject '${verifiedSub}'`,
+      after: {
+        saId: sa.saId,
+        orgId: sa.orgId,
+        buId: sa.buId,
+        teamId: sa.teamId,
+        wifIssuer: verifiedIss,
+        wifSubject: verifiedSub,
+        expiresIn: ttlSeconds,
+      },
+    });
+
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    reply.header('Cache-Control', 'no-store');
+    return {
+      accessToken,
+      tokenType: 'Bearer',
+      expiresIn: ttlSeconds,
+      saId: sa.saId,
+      orgId: sa.orgId,
+      buId: sa.buId,
+      teamId: sa.teamId,
+      gatewayUrl: endpoints.gatewayPublicHost,
+      otlpEndpoint: endpoints.otlpEndpoint,
+      allowedCidrs: sa.allowedCidrs,
+      allowedModelIds: sa.allowedModelIds,
+    };
+  });
 
   // 8. Revoke Device via DPoP Proof OR Authenticated Session (public route with self-enforced auth)
   app.post('/api/v1/broker/revoke', async (req, reply) => {

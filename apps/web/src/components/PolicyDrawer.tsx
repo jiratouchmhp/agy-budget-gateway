@@ -11,6 +11,8 @@ import {
   Layers,
   Save,
   ShieldCheck,
+  Wrench,
+  X,
 } from 'lucide-react';
 import { upsertBudgetPolicy } from '../api/client';
 import { formatCurrency, formatScopeLabel, formatSpendPrecise } from '../utils/format';
@@ -40,6 +42,118 @@ interface PolicyDrawerProps {
   onSaved: () => void;
 }
 
+function parseGovernanceList(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
+interface ChipListInputProps {
+  id: string;
+  label: string;
+  placeholder: string;
+  hint: string;
+  items: string[];
+  draft: string;
+  onDraftChange: (next: string) => void;
+  onItemsChange: (next: string[]) => void;
+  tone?: 'neutral' | 'blocked';
+}
+
+function ChipListInput({
+  id,
+  label,
+  placeholder,
+  hint,
+  items,
+  draft,
+  onDraftChange,
+  onItemsChange,
+  tone = 'neutral',
+}: ChipListInputProps) {
+  function commitDraft(rawValue: string) {
+    const tokens = parseGovernanceList(rawValue);
+    if (tokens.length === 0) {
+      onDraftChange('');
+      return;
+    }
+    onItemsChange(Array.from(new Set([...items, ...tokens])));
+    onDraftChange('');
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <label htmlFor={id} className="ledger-label">
+        {label}
+      </label>
+      <div className="rounded-lg border border-line bg-card p-2 transition-colors focus-within:border-plot">
+        {items.length > 0 ? (
+          <div className="mb-1.5 flex flex-wrap gap-1.5">
+            {items.map((chip) => (
+              <span
+                key={chip}
+                className={
+                  tone === 'blocked'
+                    ? 'inline-flex items-center gap-1 rounded-full border border-status-blocked-border bg-status-blocked-bg/70 px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-status-blocked'
+                    : 'inline-flex items-center gap-1 rounded-full border border-line bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-ink'
+                }
+              >
+                <span className="max-w-[200px] truncate">{chip}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${chip}`}
+                  onClick={() => onItemsChange(items.filter((x) => x !== chip))}
+                  className="rounded-full p-0.5 transition-colors hover:bg-black/10 dark:hover:bg-white/10"
+                >
+                  <X className="size-2.5" strokeWidth={2.2} />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <input
+          id={id}
+          type="text"
+          value={draft}
+          placeholder={items.length > 0 ? 'Add another (comma or Enter)…' : placeholder}
+          onChange={(e) => {
+            const val = e.target.value;
+            if (val.includes(',')) {
+              const parts = val.split(',');
+              const remainder = parts.pop() ?? '';
+              const added = parts.map((p) => p.trim()).filter(Boolean);
+              if (added.length > 0) {
+                onItemsChange(Array.from(new Set([...items, ...added])));
+              }
+              onDraftChange(remainder);
+            } else {
+              onDraftChange(val);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitDraft(draft);
+            } else if (e.key === 'Backspace' && draft === '' && items.length > 0) {
+              onItemsChange(items.slice(0, -1));
+            }
+          }}
+          onBlur={() => {
+            if (draft.trim()) commitDraft(draft);
+          }}
+          className="w-full bg-transparent px-1 py-0.5 font-mono-tabular text-xs text-ink placeholder:text-muted focus:outline-none"
+        />
+      </div>
+      <p className="ledger-hint">{hint}</p>
+    </div>
+  );
+}
+
 export function PolicyDrawer({
   target,
   models,
@@ -60,6 +174,16 @@ export function PolicyDrawer({
   const [maxParallelRequests, setMaxParallelRequests] = useState('');
   const [restrictModels, setRestrictModels] = useState(false);
   const [allowedModelIds, setAllowedModelIds] = useState<string[]>([]);
+  const [allowedMcpServers, setAllowedMcpServers] = useState<string[]>([]);
+  const [allowedMcpDraft, setAllowedMcpDraft] = useState('');
+  const [blockedMcpServers, setBlockedMcpServers] = useState<string[]>([]);
+  const [blockedMcpDraft, setBlockedMcpDraft] = useState('');
+  const [blockedTools, setBlockedTools] = useState<string[]>([]);
+  const [blockedToolsDraft, setBlockedToolsDraft] = useState('');
+  const [maxToolSchemaEstTokens, setMaxToolSchemaEstTokens] = useState('');
+  const [maxInputTokensPerRequest, setMaxInputTokensPerRequest] = useState('');
+  const [maxCostUsdPerRequest, setMaxCostUsdPerRequest] = useState('');
+  const [showMcpGuardrails, setShowMcpGuardrails] = useState(false);
   const [downgradeMap, setDowngradeMap] = useState<Record<string, string>>({});
   const [showAdvancedMap, setShowAdvancedMap] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -104,6 +228,47 @@ export function PolicyDrawer({
       setRestrictModels(false);
       setAllowedModelIds([]);
     }
+    const existingAllowedMcp = Array.isArray(target.policy.allowedMcpServers)
+      ? target.policy.allowedMcpServers
+      : [];
+    const existingBlockedMcp = Array.isArray(target.policy.blockedMcpServers)
+      ? target.policy.blockedMcpServers
+      : [];
+    const existingBlockedTools = Array.isArray(target.policy.blockedTools)
+      ? target.policy.blockedTools
+      : [];
+    setAllowedMcpServers(existingAllowedMcp);
+    setAllowedMcpDraft('');
+    setBlockedMcpServers(existingBlockedMcp);
+    setBlockedMcpDraft('');
+    setBlockedTools(existingBlockedTools);
+    setBlockedToolsDraft('');
+    setMaxToolSchemaEstTokens(
+      target.policy.maxToolSchemaEstTokens !== null &&
+        target.policy.maxToolSchemaEstTokens !== undefined
+        ? String(target.policy.maxToolSchemaEstTokens)
+        : '',
+    );
+    setMaxInputTokensPerRequest(
+      target.policy.maxInputTokensPerRequest !== null &&
+        target.policy.maxInputTokensPerRequest !== undefined
+        ? String(target.policy.maxInputTokensPerRequest)
+        : '',
+    );
+    setMaxCostUsdPerRequest(
+      target.policy.maxCostUsdPerRequest !== null &&
+        target.policy.maxCostUsdPerRequest !== undefined
+        ? String(target.policy.maxCostUsdPerRequest)
+        : '',
+    );
+    setShowMcpGuardrails(
+      existingAllowedMcp.length > 0 ||
+        existingBlockedMcp.length > 0 ||
+        existingBlockedTools.length > 0 ||
+        target.policy.maxToolSchemaEstTokens != null ||
+        target.policy.maxInputTokensPerRequest != null ||
+        target.policy.maxCostUsdPerRequest != null,
+    );
     setDowngradeMap({
       ...DEFAULT_DOWNGRADE_MAP,
       ...(target.policy.downgradeMap ?? {}),
@@ -225,6 +390,22 @@ export function PolicyDrawer({
         ? Math.round(Number(maxParallelRequests))
         : null;
 
+    const finalAllowedMcp = Array.from(
+      new Set([...allowedMcpServers, ...parseGovernanceList(allowedMcpDraft)]),
+    );
+    const finalBlockedMcp = Array.from(
+      new Set([...blockedMcpServers, ...parseGovernanceList(blockedMcpDraft)]),
+    );
+    const finalBlockedTools = Array.from(
+      new Set([...blockedTools, ...parseGovernanceList(blockedToolsDraft)]),
+    );
+    const parsedMaxToolSchema =
+      maxToolSchemaEstTokens.trim() !== '' ? Math.round(Number(maxToolSchemaEstTokens)) : null;
+    const parsedMaxInputTokens =
+      maxInputTokensPerRequest.trim() !== '' ? Math.round(Number(maxInputTokensPerRequest)) : null;
+    const parsedMaxCostUsd =
+      maxCostUsdPerRequest.trim() !== '' ? Number(maxCostUsdPerRequest) : null;
+
     if (!Number.isFinite(mLimit) || mLimit < 0) {
       setFormError('Monthly USD limit must be a non-negative number.');
       return;
@@ -243,6 +424,29 @@ export function PolicyDrawer({
     }
     if (parsedParallel !== null && (!Number.isFinite(parsedParallel) || parsedParallel < 1)) {
       setFormError('Max parallel requests must be at least 1 (or empty for unlimited).');
+      return;
+    }
+    if (
+      parsedMaxToolSchema !== null &&
+      (!Number.isFinite(parsedMaxToolSchema) || parsedMaxToolSchema < 0 || parsedMaxToolSchema > 10_000_000)
+    ) {
+      setFormError('Max tool schema tokens must be between 0 and 10,000,000.');
+      return;
+    }
+    if (
+      parsedMaxInputTokens !== null &&
+      (!Number.isFinite(parsedMaxInputTokens) ||
+        parsedMaxInputTokens < 0 ||
+        parsedMaxInputTokens > 10_000_000)
+    ) {
+      setFormError('Max input tokens per request must be between 0 and 10,000,000.');
+      return;
+    }
+    if (
+      parsedMaxCostUsd !== null &&
+      (!Number.isFinite(parsedMaxCostUsd) || parsedMaxCostUsd < 0 || parsedMaxCostUsd > 100_000)
+    ) {
+      setFormError('Max cost USD per request must be between 0 and 100,000.');
       return;
     }
     if (!(a1 <= a2 && a2 <= dg && dg <= hs)) {
@@ -272,6 +476,12 @@ export function PolicyDrawer({
         rpmLimit: parsedRpm,
         maxParallelRequests: parsedParallel,
         allowedModelIds: restrictModels ? allowedModelIds : null,
+        allowedMcpServers: finalAllowedMcp.length > 0 ? finalAllowedMcp : null,
+        blockedMcpServers: finalBlockedMcp.length > 0 ? finalBlockedMcp : null,
+        blockedTools: finalBlockedTools.length > 0 ? finalBlockedTools : null,
+        maxToolSchemaEstTokens: parsedMaxToolSchema,
+        maxInputTokensPerRequest: parsedMaxInputTokens,
+        maxCostUsdPerRequest: parsedMaxCostUsd,
       });
       pushToast({
         variant: 'success',
@@ -868,6 +1078,163 @@ export function PolicyDrawer({
                 </div>
               )}
             </div>
+          </section>
+
+          {/* Collapsible MCP, Tool & Per-Request Guardrails */}
+          <section
+            className="space-y-3 border-t border-line pt-5"
+            data-testid="policy-mcp-tool-guardrails"
+          >
+            <button
+              type="button"
+              id="policy-mcp-guardrails-toggle"
+              data-testid="policy-mcp-guardrails-toggle"
+              aria-expanded={showMcpGuardrails}
+              onClick={() => setShowMcpGuardrails((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 text-left"
+            >
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Wrench className="size-3.5 text-plot" strokeWidth={1.75} />
+                  <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
+                    MCP, Tool &amp; Per-Request Guardrails
+                  </h3>
+                  {(() => {
+                    const activeCount =
+                      (allowedMcpServers.length > 0 ? 1 : 0) +
+                      (blockedMcpServers.length > 0 ? 1 : 0) +
+                      (blockedTools.length > 0 ? 1 : 0) +
+                      (maxToolSchemaEstTokens.trim() !== '' ? 1 : 0) +
+                      (maxInputTokensPerRequest.trim() !== '' ? 1 : 0) +
+                      (maxCostUsdPerRequest.trim() !== '' ? 1 : 0);
+                    return activeCount > 0 ? (
+                      <span className="rounded-full border border-blue-2 bg-blue-1 px-2 py-0.5 font-mono-tabular text-[10px] font-semibold text-blue-5">
+                        {activeCount} active
+                      </span>
+                    ) : null;
+                  })()}
+                </div>
+                <p className="mt-0.5 text-xs text-muted">
+                  Restrict MCP servers, block high-risk tools, and enforce per-request token or USD
+                  ceilings at the Gateway.
+                </p>
+              </div>
+              {showMcpGuardrails ? (
+                <ChevronDown className="size-4 shrink-0 text-muted" />
+              ) : (
+                <ChevronRight className="size-4 shrink-0 text-muted" />
+              )}
+            </button>
+
+            {showMcpGuardrails ? (
+              <div className="space-y-4 rounded-xl border border-line bg-paper/60 p-4">
+                <ChipListInput
+                  id="policy-allowed-mcp-servers"
+                  label="Allowed MCP Servers (Optional Allowlist)"
+                  placeholder="e.g. github, jira, bigquery"
+                  hint="Leave empty to inherit all MCP servers permitted by parent scopes."
+                  items={allowedMcpServers}
+                  draft={allowedMcpDraft}
+                  onDraftChange={setAllowedMcpDraft}
+                  onItemsChange={setAllowedMcpServers}
+                />
+
+                <ChipListInput
+                  id="policy-blocked-mcp-servers"
+                  label="Blocked MCP Servers"
+                  placeholder="e.g. filesystem-unrestricted, shell-exec"
+                  hint="Explicitly denied MCP servers (comma-separated); takes precedence over allowlists."
+                  items={blockedMcpServers}
+                  draft={blockedMcpDraft}
+                  onDraftChange={setBlockedMcpDraft}
+                  onItemsChange={setBlockedMcpServers}
+                  tone="blocked"
+                />
+
+                <ChipListInput
+                  id="policy-blocked-tools"
+                  label="Blocked Tool Names"
+                  placeholder="e.g. run_command, delete_database"
+                  hint="Individual tool identifiers blocked at the Gateway with HTTP 403."
+                  items={blockedTools}
+                  draft={blockedToolsDraft}
+                  onDraftChange={setBlockedToolsDraft}
+                  onItemsChange={setBlockedTools}
+                  tone="blocked"
+                />
+
+                <div className="grid grid-cols-1 items-start gap-3 border-t border-line pt-3.5 sm:grid-cols-3">
+                  <div>
+                    <label
+                      htmlFor="policy-max-tool-schema-tokens"
+                      className="ledger-label"
+                      title="Max Tool Schema Tokens"
+                    >
+                      Max Tool Schema
+                    </label>
+                    <input
+                      id="policy-max-tool-schema-tokens"
+                      data-testid="policy-max-tool-schema-tokens"
+                      type="number"
+                      min="0"
+                      max="10000000"
+                      step="500"
+                      placeholder="Unlimited"
+                      value={maxToolSchemaEstTokens}
+                      onChange={(e) => setMaxToolSchemaEstTokens(e.target.value)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                    <p className="ledger-hint">Caps bloated MCP tool schema tokens.</p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="policy-max-input-tokens"
+                      className="ledger-label"
+                      title="Max Input Tokens / Request"
+                    >
+                      Max Input / Req
+                    </label>
+                    <input
+                      id="policy-max-input-tokens"
+                      data-testid="policy-max-input-tokens"
+                      type="number"
+                      min="0"
+                      max="10000000"
+                      step="1000"
+                      placeholder="Unlimited"
+                      value={maxInputTokensPerRequest}
+                      onChange={(e) => setMaxInputTokensPerRequest(e.target.value)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                    <p className="ledger-hint">Rejects oversized single prompts (tokens).</p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="policy-max-cost-usd"
+                      className="ledger-label"
+                      title="Max Cost / Request (USD)"
+                    >
+                      Max Cost / Req ($)
+                    </label>
+                    <input
+                      id="policy-max-cost-usd"
+                      data-testid="policy-max-cost-usd"
+                      type="number"
+                      min="0"
+                      max="100000"
+                      step="0.05"
+                      placeholder="Unlimited"
+                      value={maxCostUsdPerRequest}
+                      onChange={(e) => setMaxCostUsdPerRequest(e.target.value)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                    <p className="ledger-hint">Circuit breaker per inference call (USD).</p>
+                  </div>
+                </div>
+              </div>
+            ) : null}
           </section>
 
           {/* Threshold Enforcement Tiers */}

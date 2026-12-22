@@ -73,6 +73,7 @@ import {
   getPaginatedUsers,
   getPartnerConfigs,
   revokeUser,
+  rotateIdpSourceScimToken,
   runIdpSync,
   syncIdpSource,
   testIdpConnection,
@@ -392,10 +393,18 @@ export function IdentityPage({
   const [srcOidcIssuerUrl, setSrcOidcIssuerUrl] = useState('');
   const [srcOidcClientId, setSrcOidcClientId] = useState('');
   const [srcOidcGroupsClaim, setSrcOidcGroupsClaim] = useState('groups');
+  const [srcClientSecretRef, setSrcClientSecretRef] = useState('');
+  const [srcScimEnabled, setSrcScimEnabled] = useState(false);
   const [srcSyncInterval, setSrcSyncInterval] = useState('15');
   const [srcAutoOffboard, setSrcAutoOffboard] = useState(true);
   const [savingSourceDrawer, setSavingSourceDrawer] = useState(false);
   const [sourceDrawerError, setSourceDrawerError] = useState<string | null>(null);
+
+  // Per-source SCIM 2.0 Push Provisioning state
+  const [scimBusySourceId, setScimBusySourceId] = useState<string | null>(null);
+  const [revealedScimTokens, setRevealedScimTokens] = useState<
+    Record<string, { token: string; scimBaseUrl: string }>
+  >({});
 
   // Sub-tab 1: Group Mappings, Discovery & Dry-Run Sync state
   const [mappingSourceFilter, setMappingSourceFilter] = useState<string>('all');
@@ -955,6 +964,8 @@ export function IdentityPage({
       setSrcOidcIssuerUrl(source.oidcIssuerUrl ?? '');
       setSrcOidcClientId(source.oidcClientId ?? '');
       setSrcOidcGroupsClaim(source.oidcGroupsClaim || 'groups');
+      setSrcClientSecretRef(source.clientSecretRef ?? '');
+      setSrcScimEnabled(Boolean(source.scimEnabled));
       setSrcSyncInterval(String(source.syncIntervalMinutes ?? 15));
       setSrcAutoOffboard(Boolean(source.autoOffboardEnabled));
     } else {
@@ -977,10 +988,64 @@ export function IdentityPage({
       setSrcOidcIssuerUrl('');
       setSrcOidcClientId('');
       setSrcOidcGroupsClaim('groups');
+      setSrcClientSecretRef('');
+      setSrcScimEnabled(false);
       setSrcSyncInterval('15');
       setSrcAutoOffboard(true);
     }
     setSourceDrawerOpen(true);
+  }
+
+  async function handleToggleSourceScim(source: IdpSourceConfig) {
+    if (!canManageIdentity) return;
+    const nextEnabled = !source.scimEnabled;
+    setScimBusySourceId(source.sourceId);
+    try {
+      await updateIdpSource(source.sourceId, { scimEnabled: nextEnabled });
+      pushToast({
+        variant: 'success',
+        title: `SCIM 2.0 ${nextEnabled ? 'enabled' : 'disabled'} for ${source.name}`,
+        description: nextEnabled
+          ? 'Push provisioning endpoint is active. Generate a SCIM bearer token to connect Entra ID or Okta.'
+          : 'Incoming SCIM 2.0 requests for this source will be rejected.',
+      });
+      await loadData(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Failed to update SCIM setting',
+        description: err instanceof Error ? err.message : 'Unable to update SCIM toggle',
+      });
+    } finally {
+      setScimBusySourceId(null);
+    }
+  }
+
+  async function handleRotateSourceScimToken(source: IdpSourceConfig) {
+    if (!canManageIdentity) return;
+    setScimBusySourceId(source.sourceId);
+    try {
+      const res = await rotateIdpSourceScimToken(source.sourceId);
+      const scimBaseUrl = res.scimBaseUrl || `${window.location.origin}/scim/v2`;
+      setRevealedScimTokens((prev) => ({
+        ...prev,
+        [source.sourceId]: { token: res.token, scimBaseUrl },
+      }));
+      pushToast({
+        variant: 'success',
+        title: `SCIM bearer token generated for ${source.name}`,
+        description: 'Copy the one-time token now — it will not be displayed again after dismissal.',
+      });
+      await loadData(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'SCIM token rotation failed',
+        description: err instanceof Error ? err.message : 'Unable to generate SCIM token',
+      });
+    } finally {
+      setScimBusySourceId(null);
+    }
   }
 
   async function handleSaveSourceDrawer(e: React.FormEvent) {
@@ -1013,6 +1078,12 @@ export function IdentityPage({
       roleManagementMode: srcRoleMode,
       syncIntervalMinutes: numericInterval,
       autoOffboardEnabled: srcAutoOffboard,
+      ...(!isStandaloneProvider(srcProvider)
+        ? {
+            clientSecretRef: srcClientSecretRef.trim() || null,
+            scimEnabled: srcScimEnabled,
+          }
+        : {}),
       ...(srcProvider === 'entra_id'
         ? {
             entraTenantId: srcEntraTenantId.trim(),
@@ -1739,7 +1810,169 @@ export function IdentityPage({
                             <span>{item.linkedUsersCount} linked</span>
                           </>
                         ) : null}
+                        {source.clientSecretRef ? (
+                          <>
+                            <span className="text-line-strong">·</span>
+                            <span
+                              className="max-w-[200px] truncate text-mid"
+                              title={`Client Secret Ref: ${source.clientSecretRef}`}
+                            >
+                              Secret ref configured
+                            </span>
+                          </>
+                        ) : null}
                       </div>
+
+                      {/* SCIM 2.0 Push Provisioning Controls (per external IdP source) */}
+                      {!isStandaloneProvider(source.provider) ? (
+                        <div
+                          data-testid={`scim-panel-${source.sourceId}`}
+                          className="mt-2 space-y-2 rounded-lg border border-line bg-paper/75 px-3 py-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-ink">SCIM 2.0 Push</span>
+                              <StatusTag
+                                label={
+                                  source.scimEnabled
+                                    ? source.scimTokenConfigured
+                                      ? 'ACTIVE'
+                                      : 'NEEDS TOKEN'
+                                    : 'OFF'
+                                }
+                                tone={
+                                  source.scimEnabled
+                                    ? source.scimTokenConfigured
+                                      ? 'healthy'
+                                      : 'alert'
+                                    : 'neutral'
+                                }
+                                mono
+                              />
+                              <button
+                                type="button"
+                                data-testid={`copy-scim-url-${source.sourceId}`}
+                                onClick={() =>
+                                  handleHeroCopy(
+                                    `scim-url-${source.sourceId}`,
+                                    `${window.location.origin}/scim/v2`,
+                                  )
+                                }
+                                title={`Copy SCIM 2.0 Base URL: ${window.location.origin}/scim/v2`}
+                                className="inline-flex max-w-[280px] items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[10.5px] text-mid transition-colors hover:border-plot hover:text-plot"
+                              >
+                                {heroCopiedKey === `scim-url-${source.sourceId}` ? (
+                                  <Check className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
+                                ) : (
+                                  <Copy className="h-3 w-3 shrink-0 text-muted" strokeWidth={1.75} />
+                                )}
+                                <span className="truncate">
+                                  {heroCopiedKey === `scim-url-${source.sourceId}`
+                                    ? 'Copied SCIM URL'
+                                    : `${window.location.origin}/scim/v2`}
+                                </span>
+                              </button>
+                            </div>
+
+                            {canManageIdentity ? (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-mid">
+                                  <span>Enabled</span>
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    data-testid={`toggle-scim-${source.sourceId}`}
+                                    aria-checked={Boolean(source.scimEnabled)}
+                                    aria-label={`Toggle SCIM 2.0 push provisioning for ${source.name}`}
+                                    disabled={scimBusySourceId === source.sourceId}
+                                    onClick={() => void handleToggleSourceScim(source)}
+                                    className={cn(
+                                      'relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 disabled:opacity-50',
+                                      source.scimEnabled
+                                        ? 'border-plot bg-plot'
+                                        : 'border-line-strong bg-well',
+                                    )}
+                                  >
+                                    <span
+                                      className={cn(
+                                        'inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform',
+                                        source.scimEnabled ? 'translate-x-3.5' : 'translate-x-0.5',
+                                      )}
+                                    />
+                                  </button>
+                                </label>
+
+                                <button
+                                  type="button"
+                                  data-testid={`btn-rotate-scim-token-${source.sourceId}`}
+                                  disabled={scimBusySourceId === source.sourceId}
+                                  onClick={() => void handleRotateSourceScimToken(source)}
+                                  className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                                >
+                                  <KeyRound className="h-3 w-3 text-plot" strokeWidth={1.75} />
+                                  {scimBusySourceId === source.sourceId
+                                    ? 'Generating…'
+                                    : source.scimTokenConfigured
+                                      ? 'Rotate SCIM Token'
+                                      : 'Generate SCIM Token'}
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
+
+                          {revealedScimTokens[source.sourceId] ? (
+                            <div
+                              data-testid={`scim-token-reveal-${source.sourceId}`}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-healthy-border bg-positive-soft/60 px-3 py-2"
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <p className="text-[11px] font-semibold text-positive">
+                                  One-Time SCIM Bearer Token — copy now (shown once)
+                                </p>
+                                <code className="block truncate font-mono-tabular text-[11px] text-ink select-all">
+                                  {revealedScimTokens[source.sourceId].token}
+                                </code>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid={`btn-copy-scim-token-${source.sourceId}`}
+                                  onClick={() =>
+                                    handleHeroCopy(
+                                      `scim-tok-${source.sourceId}`,
+                                      revealedScimTokens[source.sourceId].token,
+                                    )
+                                  }
+                                  className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                                >
+                                  {heroCopiedKey === `scim-tok-${source.sourceId}` ? (
+                                    <Check className="h-3 w-3 text-positive" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  {heroCopiedKey === `scim-tok-${source.sourceId}`
+                                    ? 'Copied'
+                                    : 'Copy Token'}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Dismiss one-time SCIM token"
+                                  onClick={() =>
+                                    setRevealedScimTokens((prev) => {
+                                      const next = { ...prev };
+                                      delete next[source.sourceId];
+                                      return next;
+                                    })
+                                  }
+                                  className="grid size-7 place-items-center rounded-md text-muted hover:bg-well hover:text-ink"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
                   </div>
 
@@ -1769,6 +2002,17 @@ export function IdentityPage({
                       >
                         <Settings className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
                         Configure
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid={`btn-edit-source-drawer-${source.sourceId}`}
+                        onClick={() => openSourceConfigDrawer(source)}
+                        title="Edit source credentials, secret ref, and sync settings"
+                        className="ledger-btn-secondary h-8 px-2.5 text-xs"
+                      >
+                        <Pencil className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
+                        Edit
                       </button>
 
                       {showPerSourceSync ? (
@@ -4307,6 +4551,27 @@ export function IdentityPage({
             </div>
           ) : null}
 
+          {!isStandaloneProvider(srcProvider) ? (
+            <div>
+              <label htmlFor="src-client-secret-ref" className="ledger-label">
+                Per-Source Client Secret Ref (Optional)
+              </label>
+              <input
+                id="src-client-secret-ref"
+                data-testid="src-client-secret-ref"
+                type="text"
+                placeholder="projects/<project>/secrets/<secret>/versions/latest"
+                value={srcClientSecretRef}
+                onChange={(e) => setSrcClientSecretRef(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                GCP Secret Manager resource path or uppercase env var name for this source&apos;s
+                OIDC client secret. Leave blank to use the global server secret.
+              </p>
+            </div>
+          ) : null}
+
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label htmlFor="src-allowed-domains" className="ledger-label">
@@ -4350,15 +4615,28 @@ export function IdentityPage({
             </label>
 
             {!isStandaloneProvider(srcProvider) ? (
-              <label className="flex items-center gap-2.5 font-medium text-ink">
-                <input
-                  type="checkbox"
-                  checked={srcAutoOffboard}
-                  onChange={(e) => setSrcAutoOffboard(e.target.checked)}
-                  className="h-4 w-4 accent-plot"
-                />
-                Automatically offboard users &amp; revoke keys when removed or disabled in IdP
-              </label>
+              <>
+                <label className="flex items-center gap-2.5 font-medium text-ink">
+                  <input
+                    type="checkbox"
+                    checked={srcAutoOffboard}
+                    onChange={(e) => setSrcAutoOffboard(e.target.checked)}
+                    className="h-4 w-4 accent-plot"
+                  />
+                  Automatically offboard users &amp; revoke keys when removed or disabled in IdP
+                </label>
+
+                <label className="flex items-center gap-2.5 font-medium text-ink">
+                  <input
+                    type="checkbox"
+                    data-testid="src-scim-enabled"
+                    checked={srcScimEnabled}
+                    onChange={(e) => setSrcScimEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-plot"
+                  />
+                  Enable SCIM 2.0 push provisioning ({window.location.origin}/scim/v2)
+                </label>
+              </>
             ) : null}
           </div>
         </form>

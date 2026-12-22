@@ -1492,8 +1492,8 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
       password: 'Rbac-PilotDev-Pass-123!',
     });
 
-    // Authenticate all 5 roles via real POST /api/v1/auth/login
-    const cookies: Record<UserRole, string> = {
+    // Authenticate all 5 tested roles via real POST /api/v1/auth/login
+    const cookies: Record<Exclude<UserRole, 'security_auditor'>, string> = {
       org_admin: orgAdminCookie,
       bu_admin: (
         await loginForCookie(built, buAdmin.email, 'Rbac-BuAdmin-Pass-123!', '10.0.7.2')
@@ -1508,7 +1508,7 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
         await loginForCookie(built, developer.email, 'Rbac-DevUser-Pass-123!', '10.0.7.5')
       ).cookie,
     };
-    for (const role of Object.keys(cookies) as UserRole[]) {
+    for (const role of Object.keys(cookies) as Array<keyof typeof cookies>) {
       expect(cookies[role]).toMatch(/^agy_session=.+/);
     }
 
@@ -1537,11 +1537,42 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
     //                 developer(2: 1 in bu-engineering/team-platform, 1 in bu-pilot/team-early-adopters)
     //   bu-engineering (5): org_admin(1), bu_admin(1), team_manager(1), finops_viewer(1), developer(1)
     //   team-platform (4):  org_admin(1), bu_admin(1), team_manager(1), finops_viewer(0), developer(1)
-    const expectedRoleCounts: Record<Exclude<UserRole, 'developer'>, Record<UserRole, number>> = {
-      org_admin: { org_admin: 1, bu_admin: 1, team_manager: 1, finops_viewer: 1, developer: 2 },
-      finops_viewer: { org_admin: 1, bu_admin: 1, team_manager: 1, finops_viewer: 1, developer: 2 },
-      bu_admin: { org_admin: 1, bu_admin: 1, team_manager: 1, finops_viewer: 1, developer: 1 },
-      team_manager: { org_admin: 1, bu_admin: 1, team_manager: 1, finops_viewer: 0, developer: 1 },
+    const expectedRoleCounts: Record<
+      Exclude<UserRole, 'developer' | 'security_auditor'>,
+      Record<UserRole, number>
+    > = {
+      org_admin: {
+        org_admin: 1,
+        bu_admin: 1,
+        team_manager: 1,
+        finops_viewer: 1,
+        security_auditor: 0,
+        developer: 2,
+      },
+      finops_viewer: {
+        org_admin: 1,
+        bu_admin: 1,
+        team_manager: 1,
+        finops_viewer: 1,
+        security_auditor: 0,
+        developer: 2,
+      },
+      bu_admin: {
+        org_admin: 1,
+        bu_admin: 1,
+        team_manager: 1,
+        finops_viewer: 1,
+        security_auditor: 0,
+        developer: 1,
+      },
+      team_manager: {
+        org_admin: 1,
+        bu_admin: 1,
+        team_manager: 1,
+        finops_viewer: 0,
+        security_auditor: 0,
+        developer: 1,
+      },
     };
 
     for (const role of ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'] as const) {

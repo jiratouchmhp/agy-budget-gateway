@@ -20,9 +20,10 @@ import type { ControlPlaneRepository } from '../db/repository.js';
 export const ROLE_PRIVILEGE_RANK: Record<UserRole, number> = {
   developer: 1,
   finops_viewer: 2,
-  team_manager: 3,
-  bu_admin: 4,
-  org_admin: 5,
+  security_auditor: 3,
+  team_manager: 4,
+  bu_admin: 5,
+  org_admin: 6,
 };
 
 const PRIVILEGED_ADMIN_ROLES = new Set<UserRole>(['org_admin', 'bu_admin']);

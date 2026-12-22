@@ -84,6 +84,7 @@ export const UserRoleSchema = z.enum([
   'bu_admin',
   'org_admin',
   'finops_viewer',
+  'security_auditor',
 ]);
 
 export const UserStatusSchema = z.enum(['active', 'suspended', 'offboarded']);
@@ -455,6 +456,45 @@ const OptionalNullableSecretManagerRefSchema = z
       ),
   ])
   .transform((val) => (val === '' ? null : val));
+
+const SAFE_ENV_VAR_REF_REGEX = /^(?:env:)?[A-Z][A-Z0-9_]{1,127}$/;
+
+const OptionalNullableClientSecretRefSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(256)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => SAFE_SECRET_MANAGER_REF_REGEX.test(v) || SAFE_ENV_VAR_REF_REGEX.test(v),
+        'Client secret ref must be a GCP Secret Manager resource path (projects/<project>/secrets/<name>[/versions/<ver>]) or an uppercase env var name',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const GovernanceIdentifierSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((v) => !/[\r\n\0]/.test(v), 'Must not contain control characters');
+
+const OptionalNullableGovernanceIdentifierListSchema = z
+  .array(GovernanceIdentifierSchema)
+  .max(200)
+  .transform((arr) => Array.from(new Set(arr)))
+  .nullable()
+  .optional();
+
+const CidrEntrySchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(64)
+  .regex(/^[0-9a-fA-F:.]+(?:\/[0-9]{1,3})?$/, 'Must be a valid IP or CIDR block');
 
 const OptionalNullableSafeApiBaseSchema = z
   .union([
@@ -860,6 +900,12 @@ export const BudgetPolicySchema = z.object({
   rpmLimit: z.number().int().positive().nullable().optional(),
   maxParallelRequests: z.number().int().positive().nullable().optional(),
   allowedModelIds: z.array(SlugIdSchema).max(64).nullable().optional(),
+  allowedMcpServers: OptionalNullableGovernanceIdentifierListSchema,
+  blockedMcpServers: OptionalNullableGovernanceIdentifierListSchema,
+  blockedTools: OptionalNullableGovernanceIdentifierListSchema,
+  maxToolSchemaEstTokens: z.number().int().min(0).max(10_000_000).nullable().optional(),
+  maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
+  maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
   updatedBy: z.string().nullable(),
   updatedAt: z.string(),
 });
@@ -882,6 +928,12 @@ export const UpsertBudgetPolicyInputSchema = z
     rpmLimit: z.number().int().min(1).max(100_000).nullable().optional(),
     maxParallelRequests: z.number().int().min(1).max(1_000).nullable().optional(),
     allowedModelIds: z.array(SlugIdSchema).max(64).nullable().optional(),
+    allowedMcpServers: OptionalNullableGovernanceIdentifierListSchema,
+    blockedMcpServers: OptionalNullableGovernanceIdentifierListSchema,
+    blockedTools: OptionalNullableGovernanceIdentifierListSchema,
+    maxToolSchemaEstTokens: z.number().int().min(0).max(10_000_000).nullable().optional(),
+    maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
+    maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
     updatedBy: z.string().trim().max(120).optional(),
   })
   .refine((val) => val.alertPct1 <= val.alertPct2, {
@@ -896,6 +948,9 @@ export const UpsertBudgetPolicyInputSchema = z
     message: 'downgradePct must be less than or equal to hardStopPct',
     path: ['hardStopPct'],
   });
+
+export const UpdateBudgetPolicySchema = UpsertBudgetPolicyInputSchema;
+export const UpdateBudgetPolicyInputSchema = UpsertBudgetPolicyInputSchema;
 
 export const BulkApplyBudgetInputSchema = z
   .object({
@@ -1066,6 +1121,7 @@ export const ModelCatalogEntrySchema = z.object({
   longContextThreshold: z.number().int().min(0).max(10_000_000),
   longContextMultiplier: z.number().min(1).max(20),
   downgradeTargetModelId: z.string().trim().min(1).nullable(),
+  fallbackModelIds: z.array(z.string()).nullable().optional(),
   servedByGateway: z.boolean().optional(),
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
@@ -1105,6 +1161,12 @@ export const CreateModelCatalogInputSchema = z.object({
   longContextThreshold: z.number().int().min(0).max(10_000_000).default(200_000),
   longContextMultiplier: z.number().min(1).max(20).default(1.0),
   downgradeTargetModelId: z.string().trim().min(1).nullable().default(null),
+  fallbackModelIds: z
+    .array(SlugIdSchema)
+    .max(16)
+    .transform((arr) => Array.from(new Set(arr)))
+    .nullable()
+    .optional(),
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
   upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
@@ -1151,6 +1213,12 @@ export const UpdateModelCatalogInputSchema = z.object({
   longContextThreshold: z.number().int().min(0).max(10_000_000).optional(),
   longContextMultiplier: z.number().min(1).max(20).optional(),
   downgradeTargetModelId: z.string().trim().min(1).nullable().optional(),
+  fallbackModelIds: z
+    .array(SlugIdSchema)
+    .max(16)
+    .transform((arr) => Array.from(new Set(arr)))
+    .nullable()
+    .optional(),
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
   upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
@@ -1182,6 +1250,9 @@ export const UpdateModelCatalogInputSchema = z.object({
   verificationToken: OptionalVerificationTokenSchema,
   complianceAcknowledged: z.boolean().optional(),
 });
+
+export const CreateModelInputSchema = CreateModelCatalogInputSchema;
+export const UpdateModelInputSchema = UpdateModelCatalogInputSchema;
 
 export const ProviderCredentialSchema = z.object({
   credentialId: z.string().min(1),
@@ -1532,6 +1603,10 @@ export const OpsSettingsSchema = z.object({
   hostedCloudIdeUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
   displayCurrency: DisplayCurrencySchema.optional().default('USD'),
   exchangeRateToUsd: z.number().positive().max(100_000).optional().default(1),
+  topupAutoApproveMaxUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
+  topupBuAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
+  topupOrgAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
+  minClientVersion: z.string().nullable().optional().default(null),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -1578,9 +1653,18 @@ export const UpdateOpsSettingsInputSchema = z.object({
   hostedCloudIdeUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   displayCurrency: DisplayCurrencySchema.optional(),
   exchangeRateToUsd: z.number().positive().max(100_000).optional(),
+  topupAutoApproveMaxUsd: z.number().min(0).max(500_000).nullable().optional(),
+  topupBuAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional(),
+  topupOrgAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional(),
+  minClientVersion: z
+    .union([z.literal(''), z.null(), z.string().trim().max(64)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
+
+export const UpdateOpsSettingsSchema = UpdateOpsSettingsInputSchema;
 
 export const TestTelemetrySourceInputSchema = z.object({
   source: ConcreteTelemetrySourceIdSchema,
@@ -1772,6 +1856,9 @@ export const IdpSourceConfigSchema = z.object({
   oidcScopes: z.string().default(''),
   oidcAcrValues: z.string().default(''),
   oidcCitizenIdClaim: z.string().default(''),
+  clientSecretRef: z.string().nullable().optional().default(null),
+  scimEnabled: z.boolean().optional().default(false),
+  scimTokenConfigured: z.boolean().optional().default(false),
   allowLocalSelfRegistration: z.boolean().default(false),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
   roleManagementMode: IdpRoleManagementModeSchema.optional().default('platform_managed'),
@@ -1813,6 +1900,8 @@ export const CreateIdpSourceInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).default(''),
   oidcAcrValues: z.string().trim().max(256).default(''),
   oidcCitizenIdClaim: z.string().trim().max(64).default(''),
+  clientSecretRef: OptionalNullableClientSecretRefSchema.optional().default(null),
+  scimEnabled: z.boolean().optional().default(false),
   allowLocalSelfRegistration: z.boolean().default(false),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
@@ -1844,6 +1933,8 @@ export const UpdateIdpSourceInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
+  scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
@@ -2133,6 +2224,8 @@ export const IdpTestConnectionInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
+  scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   autoOffboardEnabled: z.boolean().optional(),
   syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
@@ -2287,6 +2380,202 @@ export const FinOpsEventSchema = z.object({
   httpStatus: z.number().int(),
 });
 
+export const SocTriageStatusSchema = z.enum([
+  'open',
+  'investigating',
+  'resolved',
+  'false_positive',
+]);
+
+export const SocCaseTriageSchema = z.object({
+  auditId: z.string().min(1),
+  triageStatus: SocTriageStatusSchema,
+  assigneeEmail: z.string().nullable(),
+  resolutionNote: z.string().nullable(),
+  ticketUrl: z.string().nullable(),
+  updatedBy: z.string(),
+  updatedAt: z.string(),
+});
+
+export const UpsertSocCaseTriageInputSchema = z.object({
+  triageStatus: SocTriageStatusSchema,
+  assigneeEmail: OptionalNullableEmailSchema.optional(),
+  resolutionNote: z
+    .union([z.literal(''), z.null(), z.string().trim().max(2000)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  ticketUrl: OptionalNullableUrlSchema.optional(),
+  updatedBy: z.string().trim().max(120).optional(),
+});
+
+export const UpsertSocTriageSchema = UpsertSocCaseTriageInputSchema;
+
+export const FinOpsAnomalyTypeSchema = z.enum(['daily_spike', 'hourly_runaway']);
+
+export const FinOpsAnomalySeveritySchema = z.enum(['warning', 'critical']);
+
+export const FinOpsAnomalyStatusSchema = z.enum([
+  'open',
+  'acked',
+  'resolved',
+  'false_positive',
+]);
+
+export const FinOpsAnomalySchema = z.object({
+  anomalyId: z.string().min(1),
+  scopeType: ScopeTypeSchema,
+  scopeId: z.string().min(1),
+  scopeName: z.string(),
+  anomalyType: FinOpsAnomalyTypeSchema,
+  severity: FinOpsAnomalySeveritySchema,
+  observedUsd: z.number().min(0),
+  baselineUsd: z.number().min(0),
+  zScore: z.number(),
+  status: FinOpsAnomalyStatusSchema,
+  detailJson: z.string().nullable(),
+  detectedAt: z.string(),
+  updatedBy: z.string().nullable(),
+  updatedAt: z.string(),
+});
+
+export const UpdateFinOpsAnomalyStatusInputSchema = z.object({
+  status: FinOpsAnomalyStatusSchema,
+  updatedBy: z.string().trim().max(120).optional(),
+});
+
+export const UpdateFinOpsAnomalyStatusSchema = UpdateFinOpsAnomalyStatusInputSchema;
+
+export const FinOpsAnomaliesQuerySchema = z.object({
+  status: FinOpsAnomalyStatusSchema.optional(),
+  severity: FinOpsAnomalySeveritySchema.optional(),
+  scopeType: ScopeTypeSchema.optional(),
+  scopeId: z.string().trim().max(128).optional(),
+  anomalyType: FinOpsAnomalyTypeSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+export const ServiceAccountStatusSchema = z.enum(['active', 'revoked']);
+
+export const ServiceAccountSchema = z.object({
+  saId: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().nullable(),
+  ownerUserId: z.string().nullable(),
+  orgId: z.string().min(1),
+  buId: z.string().min(1),
+  teamId: z.string().min(1),
+  wifIssuer: z.string().min(1),
+  wifSubjectPattern: z.string().min(1),
+  allowedCidrs: z.array(z.string()),
+  allowedModelIds: z.array(z.string()).nullable(),
+  monthlyUsdLimit: z.number().min(0),
+  status: ServiceAccountStatusSchema,
+  expiresAt: z.string().nullable(),
+  lastUsedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const CreateServiceAccountInputSchema = z.object({
+  saId: SlugIdSchema.optional(),
+  name: z.string().trim().min(2).max(120),
+  description: z
+    .union([z.literal(''), z.null(), z.string().trim().max(500)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  ownerUserId: z
+    .union([z.literal(''), z.null(), z.string().trim().max(128)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  orgId: z.string().trim().min(1).max(128),
+  buId: z.string().trim().min(1).max(128),
+  teamId: z.string().trim().min(1).max(128),
+  wifIssuer: z
+    .string()
+    .trim()
+    .url('WIF issuer must be a valid https:// URL')
+    .refine(
+      isSafeHttpsIssuerUrl,
+      'WIF issuer must be an https:// URL targeting a non-private, non-metadata host',
+    ),
+  wifSubjectPattern: z.string().trim().min(1).max(512),
+  allowedCidrs: z
+    .array(CidrEntrySchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional()
+    .default([]),
+  allowedModelIds: z
+    .array(SlugIdSchema)
+    .max(64)
+    .transform((arr) => Array.from(new Set(arr)))
+    .nullable()
+    .optional(),
+  monthlyUsdLimit: z.number().min(0).max(5_000_000),
+  expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
+});
+
+export const CreateServiceAccountSchema = CreateServiceAccountInputSchema;
+
+export const UpdateServiceAccountInputSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  description: z
+    .union([z.literal(''), z.null(), z.string().trim().max(500)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  ownerUserId: z
+    .union([z.literal(''), z.null(), z.string().trim().max(128)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  buId: z.string().trim().min(1).max(128).optional(),
+  teamId: z.string().trim().min(1).max(128).optional(),
+  wifIssuer: z
+    .string()
+    .trim()
+    .url('WIF issuer must be a valid https:// URL')
+    .refine(
+      isSafeHttpsIssuerUrl,
+      'WIF issuer must be an https:// URL targeting a non-private, non-metadata host',
+    )
+    .optional(),
+  wifSubjectPattern: z.string().trim().min(1).max(512).optional(),
+  allowedCidrs: z
+    .array(CidrEntrySchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
+  allowedModelIds: z
+    .array(SlugIdSchema)
+    .max(64)
+    .transform((arr) => Array.from(new Set(arr)))
+    .nullable()
+    .optional(),
+  monthlyUsdLimit: z.number().min(0).max(5_000_000).optional(),
+  status: ServiceAccountStatusSchema.optional(),
+  expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
+});
+
+export const UpdateServiceAccountSchema = UpdateServiceAccountInputSchema;
+
+export const AdminAuditEventSchema = z.object({
+  auditId: z.string(),
+  eventTs: z.string(),
+  actorEmail: z.string(),
+  actorRole: z.string(),
+  action: z.string(),
+  targetType: z.string(),
+  targetId: z.string(),
+  summary: z.string(),
+  beforeJson: z.string().nullable().optional(),
+  afterJson: z.string().nullable().optional(),
+  clientIp: z.string().nullable().optional(),
+  userAgent: z.string().nullable().optional(),
+  authSource: z.string().nullable().optional(),
+  requestId: z.string().nullable().optional(),
+  buId: z.string().nullable().optional(),
+});
+
 export const SocAuditEventSchema = z.object({
   auditId: z.string(),
   requestId: z.string(),
@@ -2301,6 +2590,7 @@ export const SocAuditEventSchema = z.object({
   redactedPromptJson: z.string(),
   redactedResponseText: z.string(),
   clientIpHash: z.string().nullable(),
+  triage: SocCaseTriageSchema.nullable().optional(),
 });
 
 export const TraceSpanSchema = z.object({
@@ -2800,6 +3090,8 @@ export const OnboardingSaveIdpInputSchema = z.object({
   oidcScopes: z.string().trim().max(512).optional(),
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
+  scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
@@ -2854,6 +3146,7 @@ export const RolePermissionMatrixEntrySchema = z.object({
   canViewModels: z.boolean(),
   canUseGatewaySimulator: z.boolean(),
   canViewSystemHealth: z.boolean(),
+  canViewHealth: z.boolean(),
   canManageSettingsAndGuardrails: z.boolean(),
   canViewSettingsReadOnly: z.boolean(),
   canManageIdentityAndSync: z.boolean(),
@@ -2862,6 +3155,8 @@ export const RolePermissionMatrixEntrySchema = z.object({
   canManageDevicesAndKeys: z.boolean(),
   canViewFinopsAndToolAudit: z.boolean(),
   canViewSocPromptAudit: z.boolean(),
+  canViewSocAudit: z.boolean(),
+  canTriageSocAudit: z.boolean(),
   canViewAdminAudit: z.boolean(),
   canApprove: z.boolean(),
   viewSoc: z.boolean(),
@@ -3551,6 +3846,12 @@ export const TenantConfigExportSchema = z.object({
         rpmLimit: z.number().int().min(1).max(100_000).nullable().optional(),
         maxParallelRequests: z.number().int().min(1).max(1_000).nullable().optional(),
         allowedModelIds: z.array(SlugIdSchema).max(64).nullable().optional(),
+        allowedMcpServers: OptionalNullableGovernanceIdentifierListSchema,
+        blockedMcpServers: OptionalNullableGovernanceIdentifierListSchema,
+        blockedTools: OptionalNullableGovernanceIdentifierListSchema,
+        maxToolSchemaEstTokens: z.number().int().min(0).max(10_000_000).nullable().optional(),
+        maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
+        maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
       }),
     )
     .max(5000)

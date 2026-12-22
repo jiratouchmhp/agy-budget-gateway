@@ -1,20 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import type {
-  AdminAuditEvent,
-  BudgetAlertEvent,
-  BudgetDecision,
-  FinOpsEvent,
-  FinOpsStatusClass,
-  HierarchyTreeResponse,
-  ModelArmorVerdict,
-  OpsCapabilities,
-  ScopeType,
-  SocAuditEvent,
-  ToolCategory,
-  ToolExecutionStatus,
-  ToolTelemetrySource,
-  ToolUsageEvent,
-  UserRole,
+import {
+  getRoleCapabilities,
+  type AdminAuditEvent,
+  type BudgetAlertEvent,
+  type BudgetDecision,
+  type FinOpsEvent,
+  type FinOpsStatusClass,
+  type HierarchyTreeResponse,
+  type ModelArmorVerdict,
+  type OpsCapabilities,
+  type ScopeType,
+  type SocAuditEvent,
+  type SocCaseTriage,
+  type SocTriageStatus,
+  type ToolCategory,
+  type ToolExecutionStatus,
+  type ToolTelemetrySource,
+  type ToolUsageEvent,
+  type UserRole,
 } from '@agy/shared';
 import {
   Activity,
@@ -24,8 +27,10 @@ import {
   ChevronRight,
   Database,
   Download,
+  ExternalLink,
   History,
   Lock,
+  MessageSquare,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -38,6 +43,9 @@ import {
   acknowledgeAllBudgetAlerts,
   acknowledgeBudgetAlert,
   buildFinOpsExportCsvUrl,
+  enforceSocRetention,
+  exportAdminAuditUrl,
+  exportSocAuditUrl,
   getAdminAuditLogs,
   getBudgetAlerts,
   getFinOpsLogsPage,
@@ -45,6 +53,7 @@ import {
   getSocLogDetail,
   getSocLogsPage,
   getToolLogsPage,
+  updateSocTriage,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
@@ -101,6 +110,30 @@ const AUDIT_TIME_WINDOWS: Array<{ id: AuditTimeWindow; label: string; hours: num
   { id: '30d', label: '30d', hours: 24 * 30 },
   { id: 'all', label: 'All', hours: null },
 ];
+
+const SOC_TRIAGE_OPTIONS: Array<{ value: SocTriageStatus; label: string }> = [
+  { value: 'open', label: 'Open' },
+  { value: 'investigating', label: 'Investigating' },
+  { value: 'resolved', label: 'Resolved' },
+  { value: 'false_positive', label: 'False Positive' },
+];
+
+function socTriageBadgeSpec(status: SocTriageStatus): {
+  label: string;
+  tone: 'alert' | 'cobalt' | 'healthy' | 'neutral';
+} {
+  switch (status) {
+    case 'investigating':
+      return { label: 'Investigating', tone: 'cobalt' };
+    case 'resolved':
+      return { label: 'Resolved', tone: 'healthy' };
+    case 'false_positive':
+      return { label: 'False Positive', tone: 'neutral' };
+    case 'open':
+    default:
+      return { label: 'Open', tone: 'alert' };
+  }
+}
 
 function computeFromIso(windowId: AuditTimeWindow): string | undefined {
   const entry = AUDIT_TIME_WINDOWS.find((w) => w.id === windowId);
@@ -216,6 +249,14 @@ export function AuditLogsPage({
   const [verdictFilter, setVerdictFilter] = useState<'' | ModelArmorVerdict>('');
   const [alertAckFilter, setAlertAckFilter] = useState<AlertAckFilter>('all');
   const [expandedSocIds, setExpandedSocIds] = useState<Record<string, boolean>>({});
+  const [expandedAdminIds, setExpandedAdminIds] = useState<Record<string, boolean>>({});
+  const [triageBusyId, setTriageBusyId] = useState<string | null>(null);
+  const [triagePopoverId, setTriagePopoverId] = useState<string | null>(null);
+  const [triageDraftStatus, setTriageDraftStatus] = useState<SocTriageStatus>('open');
+  const [triageDraftAssignee, setTriageDraftAssignee] = useState('');
+  const [triageDraftTicketUrl, setTriageDraftTicketUrl] = useState('');
+  const [triageDraftNote, setTriageDraftNote] = useState('');
+  const [enforcingRetention, setEnforcingRetention] = useState(false);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -246,9 +287,11 @@ export function AuditLogsPage({
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
   const socDisabledByConfig = capabilities?.socViewerEnabled === false;
   const consoleEnabled = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
-  const roleDeniedSoc =
-    Boolean(userRole) && userRole !== 'org_admin' && userRole !== 'bu_admin';
-  const canViewAdminAudit = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const roleCaps = userRole ? getRoleCapabilities(userRole) : null;
+  const roleDeniedSoc = Boolean(roleCaps) && !roleCaps!.canViewSocPromptAudit;
+  const canTriageSoc = !roleCaps || roleCaps.canTriageSocAudit;
+  const canViewAdminAudit = !roleCaps || roleCaps.canViewAdminAudit;
+  const isOrgAdmin = !userRole || userRole === 'org_admin';
   const deployedRetentionDays = capabilities?.deployedPromptAuditRetentionDays ?? 90;
 
   const baseScopeTypes: ScopeType[] =
@@ -510,46 +553,152 @@ export function AuditLogsPage({
     }
   }
 
-  function handleExportAdminAuditCsv() {
-    const headers = [
-      'event_ts',
-      'audit_id',
-      'actor_email',
-      'actor_role',
-      'action',
-      'target_type',
-      'target_id',
-      'summary',
-    ];
-    const lines = [
-      headers.join(','),
-      ...adminEvents.map((ev) =>
-        [
-          ev.eventTs,
-          ev.auditId,
-          ev.actorEmail,
-          ev.actorRole,
-          ev.action,
-          ev.targetType,
-          ev.targetId,
-          ev.summary,
-        ]
-          .map(escapeCsvCell)
-          .join(','),
-      ),
-    ];
-    const blob = new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+  function applySocTriageUpdate(auditId: string, triage: SocCaseTriage) {
+    setSocEvents((prev) =>
+      prev.map((ev) => (ev.auditId === auditId ? { ...ev, triage } : ev)),
+    );
+    setSocDetailsById((prev) =>
+      prev[auditId] ? { ...prev, [auditId]: { ...prev[auditId], triage } } : prev,
+    );
+  }
+
+  async function handleQuickSocTriageChange(
+    item: SocAuditEvent,
+    nextStatus: SocTriageStatus,
+  ) {
+    if (!canTriageSoc) return;
+    setTriageBusyId(item.auditId);
+    try {
+      const updated = await updateSocTriage(item.auditId, {
+        triageStatus: nextStatus,
+        assigneeEmail: item.triage?.assigneeEmail ?? null,
+        resolutionNote: item.triage?.resolutionNote ?? null,
+        ticketUrl: item.triage?.ticketUrl ?? null,
+      });
+      applySocTriageUpdate(item.auditId, updated);
+      pushToast({
+        variant: 'success',
+        title: `Marked case ${socTriageBadgeSpec(nextStatus).label}`,
+        description: `SOC audit record ${item.auditId.slice(0, 12)} updated.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Failed to update SOC triage status',
+        description: err instanceof Error ? err.message : 'Unable to save case triage',
+      });
+    } finally {
+      setTriageBusyId((curr) => (curr === item.auditId ? null : curr));
+    }
+  }
+
+  function openSocTriagePopover(item: SocAuditEvent) {
+    if (triagePopoverId === item.auditId) {
+      setTriagePopoverId(null);
+      return;
+    }
+    const current = item.triage;
+    setTriagePopoverId(item.auditId);
+    setTriageDraftStatus(current?.triageStatus ?? 'open');
+    setTriageDraftAssignee(current?.assigneeEmail ?? '');
+    setTriageDraftTicketUrl(current?.ticketUrl ?? '');
+    setTriageDraftNote(current?.resolutionNote ?? '');
+  }
+
+  async function handleSaveSocTriagePopover(item: SocAuditEvent, e: React.FormEvent) {
+    e.preventDefault();
+    if (!canTriageSoc) return;
+    setTriageBusyId(item.auditId);
+    try {
+      const updated = await updateSocTriage(item.auditId, {
+        triageStatus: triageDraftStatus,
+        assigneeEmail: triageDraftAssignee.trim() || null,
+        ticketUrl: triageDraftTicketUrl.trim() || null,
+        resolutionNote: triageDraftNote.trim() || null,
+      });
+      applySocTriageUpdate(item.auditId, updated);
+      setTriagePopoverId(null);
+      pushToast({
+        variant: 'success',
+        title: 'SOC case triage saved',
+        description: `Status set to ${socTriageBadgeSpec(triageDraftStatus).label}.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Failed to save SOC case notes',
+        description: err instanceof Error ? err.message : 'Unable to save triage metadata',
+      });
+    } finally {
+      setTriageBusyId((curr) => (curr === item.auditId ? null : curr));
+    }
+  }
+
+  function handleExportSocJson() {
+    const url = exportSocAuditUrl({
+      buId: filterBuId,
+      verdict: verdictFilter || undefined,
+      search: search.trim() || undefined,
+      from: computeFromIso(timeWindow),
+    });
     const link = document.createElement('a');
     link.href = url;
-    link.download = `agy-admin-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `agy-soc-audit-${new Date().toISOString().slice(0, 10)}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
     pushToast({
       variant: 'success',
-      title: `Exported ${adminEvents.length} admin change records`,
+      title: 'Exporting SOC Prompt Audit JSON',
+      description: 'Server-side Plane B redacted JSON export started with active filters.',
+    });
+  }
+
+  async function handleEnforceSocRetention() {
+    if (!isOrgAdmin) return;
+    setEnforcingRetention(true);
+    try {
+      const res = await enforceSocRetention();
+      const purged = res.deletedRows ?? res.deletedCount ?? res.purgedCount ?? 0;
+      pushToast({
+        variant: 'success',
+        title: 'SOC retention sweep completed',
+        description:
+          res.message ??
+          `Purged ${purged.toLocaleString('en-US')} expired SOC audit record${purged === 1 ? '' : 's'} older than ${res.retentionDays ?? deployedRetentionDays} days.`,
+      });
+      await loadLogs(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Retention enforcement failed',
+        description: err instanceof Error ? err.message : 'Unable to run SOC retention sweep',
+      });
+    } finally {
+      setEnforcingRetention(false);
+    }
+  }
+
+  function handleExportAdminAudit(format: 'csv' | 'ndjson') {
+    if (adminTotal === 0 && adminEvents.length === 0) return;
+    const url = exportAdminAuditUrl(format, {
+      buId: filterBuId,
+      from: computeFromIso(timeWindow),
+      search: search.trim() || undefined,
+    });
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `agy-admin-audit-${new Date().toISOString().slice(0, 10)}.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    pushToast({
+      variant: 'success',
+      title:
+        format === 'ndjson'
+          ? 'Exporting Admin Audit SIEM NDJSON'
+          : 'Exporting Admin Audit CSV',
+      description: 'Server-side Plane C export started with active filters applied.',
     });
   }
 
@@ -1005,17 +1154,43 @@ export function AuditLogsPage({
               <Download className="h-3.5 w-3.5" />
               Export CSV
             </button>
-          ) : plane === 'admin' ? (
+          ) : plane === 'soc' && !socDisabledByConfig && !roleDeniedSoc ? (
             <button
               type="button"
-              id="audit-export-admin-csv-btn"
-              disabled={adminEvents.length === 0}
-              onClick={handleExportAdminAuditCsv}
-              className="ledger-btn-secondary h-9 py-1"
+              id="audit-export-soc-json-btn"
+              data-testid="audit-export-soc-json-btn"
+              disabled={socEvents.length === 0}
+              onClick={handleExportSocJson}
+              className="ledger-btn-secondary h-9 px-3 py-1"
             >
               <Download className="h-3.5 w-3.5" />
-              Export CSV
+              Export JSON
             </button>
+          ) : plane === 'admin' ? (
+            <>
+              <button
+                type="button"
+                id="audit-export-admin-csv-btn"
+                data-testid="audit-export-admin-csv-btn"
+                disabled={adminEvents.length === 0}
+                onClick={() => handleExportAdminAudit('csv')}
+                className="ledger-btn-secondary h-9 py-1"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export CSV
+              </button>
+              <button
+                type="button"
+                id="audit-export-admin-ndjson-btn"
+                data-testid="audit-export-admin-ndjson-btn"
+                disabled={adminEvents.length === 0}
+                onClick={() => handleExportAdminAudit('ndjson')}
+                className="ledger-btn-secondary h-9 py-1"
+              >
+                <Download className="h-3.5 w-3.5" />
+                SIEM NDJSON
+              </button>
+            </>
           ) : plane === 'alerts' ? (
             <>
               {unackedCount > 0 ? (
@@ -1153,11 +1328,21 @@ export function AuditLogsPage({
               </p>
             </div>
           </div>
-          {isBigQueryLive ? (
-            <div className="shrink-0 whitespace-nowrap">
-              <StatusTag label="Live BigQuery" tone="healthy" mono />
-            </div>
-          ) : null}
+          <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+            {isOrgAdmin ? (
+              <button
+                type="button"
+                id="btn-enforce-soc-retention"
+                data-testid="btn-enforce-soc-retention"
+                disabled={enforcingRetention}
+                onClick={() => void handleEnforceSocRetention()}
+                className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+              >
+                {enforcingRetention ? 'Purging…' : 'Enforce Retention'}
+              </button>
+            ) : null}
+            {isBigQueryLive ? <StatusTag label="Live BigQuery" tone="healthy" mono /> : null}
+          </div>
         </div>
       ) : plane === 'admin' ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-card px-4 py-2.5 text-xs text-mid shadow-2xs sm:flex-nowrap">
@@ -1610,13 +1795,14 @@ export function AuditLogsPage({
                   <h3 className="text-sm font-semibold text-ink">
                     Restricted InfoSec Access (HTTP 403)
                   </h3>
-                  <StatusTag label="ORG / BU ADMIN ONLY" tone="alert" mono />
+                  <StatusTag label="INFOSEC / ADMIN ONLY" tone="alert" mono />
                 </div>
                 <p className="mt-1 max-w-xl text-xs leading-relaxed text-mid">
                   Separation-of-duties policy restricts Plane B redacted prompt audit records to{' '}
-                  <code className="font-mono-tabular">org_admin</code> and{' '}
-                  <code className="font-mono-tabular">bu_admin</code> accounts. Switch back to the
-                  Plane A FinOps Ledger to inspect spend, model mix, and token metrics.
+                  <code className="font-mono-tabular">org_admin</code>,{' '}
+                  <code className="font-mono-tabular">bu_admin</code>, and{' '}
+                  <code className="font-mono-tabular">security_auditor</code> accounts. Switch back
+                  to the Plane A FinOps Ledger to inspect spend, model mix, and token metrics.
                 </p>
               </div>
             </div>
@@ -1637,6 +1823,11 @@ export function AuditLogsPage({
                 const isOpen = !!expandedSocIds[item.auditId];
                 const fullItem = socDetailsById[item.auditId] ?? item;
                 const isLoadingBody = loadingSocDetailId === item.auditId;
+                const currentTriage = fullItem.triage ?? item.triage ?? null;
+                const triageStatus: SocTriageStatus = currentTriage?.triageStatus ?? 'open';
+                const triageBadge = socTriageBadgeSpec(triageStatus);
+                const isTriagePopoverOpen = triagePopoverId === item.auditId;
+                const isUpdatingTriage = triageBusyId === item.auditId;
                 const dotColor =
                   item.modelArmorVerdict === 'BLOCKED'
                     ? 'bg-red-500 dark:bg-red-400'
@@ -1648,7 +1839,7 @@ export function AuditLogsPage({
                   <article
                     key={item.auditId}
                     data-testid={`soc-card-${item.auditId}`}
-                    className="preline-card overflow-hidden"
+                    className="preline-card overflow-visible"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
                       <button
@@ -1666,6 +1857,11 @@ export function AuditLogsPage({
                           className={`h-2 w-2 shrink-0 rounded-[2px] ${dotColor}`}
                         />
                         <ModelArmorVerdictTag verdict={item.modelArmorVerdict} />
+                        <StatusTag
+                          label={triageBadge.label}
+                          tone={triageBadge.tone}
+                          className="shrink-0"
+                        />
                         <span className="truncate font-mono-tabular text-xs font-semibold text-ink">
                           {item.userEmail}
                         </span>
@@ -1679,7 +1875,65 @@ export function AuditLogsPage({
                         </div>
                       </button>
 
-                      <div className="flex items-center gap-3">
+                      <div className="relative flex flex-wrap items-center gap-2">
+                        {currentTriage?.ticketUrl ? (
+                          <a
+                            href={currentTriage.ticketUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={currentTriage.ticketUrl}
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-paper px-2 text-[11px] font-medium text-plot hover:border-plot"
+                          >
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            Ticket
+                          </a>
+                        ) : null}
+
+                        {canTriageSoc ? (
+                          <>
+                            <select
+                              aria-label={`Triage status for ${item.auditId}`}
+                              data-testid={`soc-triage-select-${item.auditId}`}
+                              disabled={isUpdatingTriage}
+                              value={triageStatus}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) =>
+                                void handleQuickSocTriageChange(
+                                  item,
+                                  e.target.value as SocTriageStatus,
+                                )
+                              }
+                              className="h-7 rounded-lg border border-line bg-card px-2 text-[11px] font-medium text-ink focus:border-plot focus:outline-none disabled:opacity-50"
+                            >
+                              {SOC_TRIAGE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+
+                            <button
+                              type="button"
+                              data-testid={`soc-triage-notes-btn-${item.auditId}`}
+                              aria-expanded={isTriagePopoverOpen}
+                              title="Edit triage notes, assignee, and incident ticket URL"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openSocTriagePopover(fullItem);
+                              }}
+                              className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                                isTriagePopoverOpen || currentTriage?.resolutionNote || currentTriage?.ticketUrl
+                                  ? 'border-blue-2 bg-blue-1 text-blue-5'
+                                  : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink'
+                              }`}
+                            >
+                              <MessageSquare className="h-3 w-3" aria-hidden="true" />
+                              Notes
+                            </button>
+                          </>
+                        ) : null}
+
                         <span className="font-mono-tabular text-[11px] text-muted">
                           {formatDateTime(item.eventTs)}
                         </span>
@@ -1691,8 +1945,147 @@ export function AuditLogsPage({
                           <Activity className="h-3 w-3" aria-hidden="true" />
                           Trace
                         </button>
+
+                        {isTriagePopoverOpen && canTriageSoc ? (
+                          <form
+                            data-testid={`soc-triage-popover-${item.auditId}`}
+                            onClick={(e) => e.stopPropagation()}
+                            onSubmit={(e) => void handleSaveSocTriagePopover(item, e)}
+                            className="absolute top-full right-0 z-30 mt-2 w-80 space-y-3 rounded-xl border border-line bg-card p-4 shadow-[var(--shadow-popover)]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-ink">
+                                SOC Case Triage Details
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="Close triage details"
+                                onClick={() => setTriagePopoverId(null)}
+                                className="rounded p-0.5 text-muted hover:bg-well hover:text-ink"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <div>
+                                <label
+                                  htmlFor={`soc-pop-status-${item.auditId}`}
+                                  className="ledger-label"
+                                >
+                                  Status
+                                </label>
+                                <select
+                                  id={`soc-pop-status-${item.auditId}`}
+                                  value={triageDraftStatus}
+                                  onChange={(e) =>
+                                    setTriageDraftStatus(e.target.value as SocTriageStatus)
+                                  }
+                                  className="ledger-input h-8 py-1 text-xs"
+                                >
+                                  {SOC_TRIAGE_OPTIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor={`soc-pop-assignee-${item.auditId}`}
+                                  className="ledger-label"
+                                >
+                                  Assignee Email
+                                </label>
+                                <input
+                                  id={`soc-pop-assignee-${item.auditId}`}
+                                  type="email"
+                                  placeholder="analyst@company.com"
+                                  value={triageDraftAssignee}
+                                  onChange={(e) => setTriageDraftAssignee(e.target.value)}
+                                  className="ledger-input h-8 text-xs"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor={`soc-pop-ticket-${item.auditId}`}
+                                className="ledger-label"
+                              >
+                                Ticket URL (Optional)
+                              </label>
+                              <input
+                                id={`soc-pop-ticket-${item.auditId}`}
+                                type="url"
+                                placeholder="https://jira.company.com/browse/SEC-42"
+                                value={triageDraftTicketUrl}
+                                onChange={(e) => setTriageDraftTicketUrl(e.target.value)}
+                                className="ledger-input h-8 font-mono-tabular text-xs"
+                              />
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor={`soc-pop-note-${item.auditId}`}
+                                className="ledger-label"
+                              >
+                                Resolution Notes (Optional)
+                              </label>
+                              <textarea
+                                id={`soc-pop-note-${item.auditId}`}
+                                rows={2}
+                                maxLength={2000}
+                                placeholder="Findings reviewed; false positive test fixture…"
+                                value={triageDraftNote}
+                                onChange={(e) => setTriageDraftNote(e.target.value)}
+                                className="ledger-input resize-none text-xs"
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => setTriagePopoverId(null)}
+                                className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={isUpdatingTriage}
+                                className="ledger-btn-primary h-7 px-3 text-[11px]"
+                              >
+                                {isUpdatingTriage ? 'Saving…' : 'Save Triage'}
+                              </button>
+                            </div>
+                          </form>
+                        ) : null}
                       </div>
                     </div>
+
+                    {currentTriage &&
+                    (currentTriage.resolutionNote || currentTriage.assigneeEmail) ? (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line/70 bg-paper/50 px-4 py-1.5 text-[11px] text-mid">
+                        {currentTriage.assigneeEmail ? (
+                          <span className="font-mono-tabular">
+                            Assignee:{' '}
+                            <strong className="font-medium text-ink">
+                              {currentTriage.assigneeEmail}
+                            </strong>
+                          </span>
+                        ) : null}
+                        {currentTriage.resolutionNote ? (
+                          <span className="truncate">
+                            Note: <span className="text-ink">{currentTriage.resolutionNote}</span>
+                          </span>
+                        ) : null}
+                        <span className="ml-auto font-mono-tabular text-[10.5px] text-muted">
+                          Updated {formatDateTime(currentTriage.updatedAt)} by{' '}
+                          {currentTriage.updatedBy}
+                        </span>
+                      </div>
+                    ) : null}
 
                     {isOpen ? (
                       <div className="grid grid-cols-1 gap-4 border-t border-line bg-paper p-4 lg:grid-cols-2">
@@ -1748,46 +2141,146 @@ export function AuditLogsPage({
           ) : (
             <>
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[780px] table-fixed border-collapse text-left text-xs">
                   <thead>
                     <tr>
-                      <th className="ledger-th">Timestamp</th>
-                      <th className="ledger-th">Actor</th>
-                      <th className="ledger-th">Action</th>
-                      <th className="ledger-th">Target</th>
+                      <th className="ledger-th w-[155px]">Timestamp</th>
+                      <th className="ledger-th w-[230px]">Actor</th>
+                      <th className="ledger-th w-[170px]">Action</th>
+                      <th className="ledger-th w-[220px]">Target</th>
                       <th className="ledger-th">Details</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
-                    {adminEvents.map((ev) => (
-                      <tr key={ev.auditId} className="hover:bg-surface-hover">
-                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-muted whitespace-nowrap">
-                          {formatDateTime(ev.eventTs)}
-                        </td>
-                        <td className="px-3.5 py-2.5">
-                          <p className="font-mono-tabular text-[11.5px] font-medium text-ink">
-                            {ev.actorEmail}
-                          </p>
-                          {ev.actorRole ? (
-                            <p className="font-mono-tabular text-[10px] text-muted">
-                              {ev.actorRole}
-                            </p>
+                    {adminEvents.map((ev) => {
+                      const isExpanded = Boolean(expandedAdminIds[ev.auditId]);
+                      return (
+                        <React.Fragment key={ev.auditId}>
+                          <tr
+                            data-testid={`admin-audit-row-${ev.auditId}`}
+                            onClick={() =>
+                              setExpandedAdminIds((prev) => ({
+                                ...prev,
+                                [ev.auditId]: !prev[ev.auditId],
+                              }))
+                            }
+                            className="cursor-pointer transition-colors hover:bg-surface-hover"
+                          >
+                            <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-muted whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+                                )}
+                                <span>{formatDateTime(ev.eventTs)}</span>
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2.5">
+                              <p
+                                className="truncate font-mono-tabular text-[11.5px] font-medium text-ink"
+                                title={ev.actorEmail}
+                              >
+                                {ev.actorEmail}
+                              </p>
+                              {ev.actorRole ? (
+                                <p className="truncate font-mono-tabular text-[10px] text-muted">
+                                  {ev.actorRole}
+                                </p>
+                              ) : null}
+                            </td>
+                            <td className="px-3.5 py-2.5 whitespace-nowrap">
+                              <StatusTag label={ev.action} tone="cobalt" mono />
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono-tabular text-[11px]">
+                              <span
+                                className="block truncate"
+                                title={`${ev.targetType}: ${ev.targetId}`}
+                              >
+                                <span className="text-muted">{ev.targetType}:</span>{' '}
+                                <span className="text-ink">{ev.targetId}</span>
+                              </span>
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-mid">
+                              <span className="block truncate" title={ev.summary || ev.afterJson || ''}>
+                                {ev.summary || ev.afterJson || '—'}
+                              </span>
+                            </td>
+                          </tr>
+                          {isExpanded ? (
+                            <tr
+                              data-testid={`admin-audit-detail-${ev.auditId}`}
+                              className="bg-paper/70"
+                            >
+                              <td colSpan={5} className="px-5 py-3 text-[11.5px]">
+                                <div className="space-y-2.5">
+                                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-tabular text-[11px] text-muted">
+                                    <span>
+                                      Client IP:{' '}
+                                      <strong className="font-medium text-ink">
+                                        {ev.clientIp || '—'}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      Request ID:{' '}
+                                      <strong className="font-medium text-ink">
+                                        {ev.requestId || '—'}
+                                      </strong>
+                                    </span>
+                                    {ev.authSource ? (
+                                      <span>
+                                        Auth:{' '}
+                                        <strong className="font-medium text-ink">
+                                          {ev.authSource}
+                                        </strong>
+                                      </span>
+                                    ) : null}
+                                    {ev.buId ? (
+                                      <span>
+                                        BU:{' '}
+                                        <strong className="font-medium text-ink">{ev.buId}</strong>
+                                      </span>
+                                    ) : null}
+                                    {ev.userAgent ? (
+                                      <span className="max-w-[360px] truncate" title={ev.userAgent}>
+                                        UA: <span className="text-mid">{ev.userAgent}</span>
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {ev.summary ? (
+                                    <p className="text-xs leading-relaxed text-ink">{ev.summary}</p>
+                                  ) : null}
+                                  {ev.beforeJson || ev.afterJson ? (
+                                    <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                                      {ev.beforeJson ? (
+                                        <div>
+                                          <p className="mb-1 text-[10px] font-semibold tracking-wider text-muted uppercase">
+                                            Before
+                                          </p>
+                                          <pre className="max-h-36 overflow-auto rounded-lg border border-line bg-card p-2.5 font-mono-tabular text-[11px] text-mid whitespace-pre-wrap">
+                                            {ev.beforeJson}
+                                          </pre>
+                                        </div>
+                                      ) : null}
+                                      {ev.afterJson ? (
+                                        <div>
+                                          <p className="mb-1 text-[10px] font-semibold tracking-wider text-muted uppercase">
+                                            After
+                                          </p>
+                                          <pre className="max-h-36 overflow-auto rounded-lg border border-line bg-card p-2.5 font-mono-tabular text-[11px] text-ink whitespace-pre-wrap">
+                                            {ev.afterJson}
+                                          </pre>
+                                        </div>
+                                      ) : null}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              </td>
+                            </tr>
                           ) : null}
-                        </td>
-                        <td className="px-3.5 py-2.5 whitespace-nowrap">
-                          <StatusTag label={ev.action} tone="cobalt" mono />
-                        </td>
-                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
-                          <span className="text-muted">{ev.targetType}:</span>{' '}
-                          <span className="text-ink">{ev.targetId}</span>
-                        </td>
-                        <td className="max-w-[320px] px-3.5 py-2.5 font-mono-tabular text-[11px] text-mid">
-                          <span className="block truncate" title={ev.summary || ev.afterJson || ''}>
-                            {ev.summary || ev.afterJson || '—'}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                        </React.Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

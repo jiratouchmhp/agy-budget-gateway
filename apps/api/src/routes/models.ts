@@ -829,9 +829,24 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     } = input;
 
     let created: ModelCatalogEntry;
+    const sanitizedFallbackModelIds =
+      input.fallbackModelIds !== undefined
+        ? input.fallbackModelIds === null
+          ? null
+          : Array.from(
+              new Set(
+                input.fallbackModelIds
+                  .map((id) => id.trim())
+                  .filter((id) => id.length > 0 && id !== input.modelId),
+              ),
+            )
+        : undefined;
     try {
       created = await services.repo.createModel({
         ...safeModelFields,
+        ...(sanitizedFallbackModelIds !== undefined
+          ? { fallbackModelIds: sanitizedFallbackModelIds }
+          : {}),
         enabled: effectiveEnabled,
         deploymentBackend,
         wireProtocol,
@@ -1347,7 +1362,25 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       }
     }
 
-    const updated = await services.repo.updateModel(req.params.modelId, input);
+    const sanitizedPatchFallbackModelIds =
+      input.fallbackModelIds !== undefined
+        ? input.fallbackModelIds === null
+          ? null
+          : Array.from(
+              new Set(
+                input.fallbackModelIds
+                  .map((id) => id.trim())
+                  .filter((id) => id.length > 0 && id !== req.params.modelId),
+              ),
+            )
+        : undefined;
+
+    const updated = await services.repo.updateModel(req.params.modelId, {
+      ...input,
+      ...(sanitizedPatchFallbackModelIds !== undefined
+        ? { fallbackModelIds: sanitizedPatchFallbackModelIds }
+        : {}),
+    });
     if (!updated) {
       return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
     }
@@ -1436,12 +1469,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         inputUsdPer1m: before.inputUsdPer1m,
         outputUsdPer1m: before.outputUsdPer1m,
         downgradeTargetModelId: before.downgradeTargetModelId,
+        fallbackModelIds: before.fallbackModelIds ?? null,
       },
       after: {
         enabled: updated.enabled,
         inputUsdPer1m: updated.inputUsdPer1m,
         outputUsdPer1m: updated.outputUsdPer1m,
         downgradeTargetModelId: updated.downgradeTargetModelId,
+        fallbackModelIds: updated.fallbackModelIds ?? null,
       },
     });
     return updated;
@@ -2208,11 +2243,23 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
   const HEALTH_SUMMARY_CACHE_TTL_MS = 30_000;
   const CLOUD_TRACE_PROBE_TIMEOUT_MS = 4_000;
+  const MODEL_ARMOR_PROBE_TIMEOUT_MS = 3_000;
+
+  type ExtendedComponentHealthCheck = Omit<ComponentHealthCheck, 'id'> & {
+    id: ComponentHealthCheck['id'] | 'model_armor';
+  };
+
+  interface ModelArmorProbeResult {
+    status: ComponentHealthCheck['status'];
+    latencyMs: number | null;
+    detail: string;
+  }
 
   interface CachedHealthProbes {
     cachedAtMs: number;
     generatedAt: string;
     gcpProjectId: string | null;
+    modelArmorConfigKey: string;
     dbProbe: { value: boolean; latencyMs: number };
     redisProbe: { value: boolean; latencyMs: number };
     gatewayProbe: {
@@ -2222,14 +2269,127 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     bqFinopsProbe: { value: { ok: boolean; message: string }; latencyMs: number } | null;
     bqSocProbe: { value: { ok: boolean; message: string }; latencyMs: number } | null;
     cloudTraceProbe: { ok: boolean; latencyMs: number; detail: string } | null;
+    modelArmorProbe: ModelArmorProbeResult;
     bqSlo24h: ExtendedGatewaySloSummary | null;
   }
 
   let healthProbesCache: CachedHealthProbes | null = null;
   let healthProbesInFlight: {
-    gcpProjectId: string | null;
+    cacheKey: string;
     promise: Promise<CachedHealthProbes>;
   } | null = null;
+
+  const probeModelArmorEndpoint = async (
+    projectId: string | null,
+    templateId: string,
+    location: string,
+    enabled: boolean,
+  ): Promise<ModelArmorProbeResult> => {
+    if (!enabled) {
+      return {
+        status: 'unconfigured',
+        latencyMs: null,
+        detail: 'Model Armor disabled (MODEL_ARMOR_ENABLED=false)',
+      };
+    }
+    const cleanTpl = templateId.trim();
+    if (!cleanTpl) {
+      return {
+        status: 'unconfigured',
+        latencyMs: null,
+        detail: 'MODEL_ARMOR_TEMPLATE_ID not configured',
+      };
+    }
+
+    const cleanLoc = location.trim() || 'asia-southeast1';
+    const host =
+      cleanLoc === 'global'
+        ? 'https://modelarmor.googleapis.com'
+        : `https://modelarmor.${cleanLoc}.rep.googleapis.com`;
+
+    let templateUrl: string;
+    if (cleanTpl.startsWith('projects/')) {
+      templateUrl = `${host}/v1/${cleanTpl}`;
+    } else if (projectId) {
+      templateUrl = `${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(cleanLoc)}/templates/${encodeURIComponent(cleanTpl)}`;
+    } else {
+      return {
+        status: 'degraded',
+        latencyMs: 1,
+        detail: `MODEL_ARMOR_TEMPLATE_ID '${cleanTpl}' requires GCP_PROJECT_ID (or a full projects/... resource name)`,
+      };
+    }
+
+    const started = Date.now();
+    try {
+      let accessToken = (process.env.MODEL_ARMOR_HEALTH_ACCESS_TOKEN ?? '').trim();
+      if (!accessToken) {
+        try {
+          const metaRes = await fetch(
+            'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+            {
+              method: 'GET',
+              headers: { 'Metadata-Flavor': 'Google' },
+              signal: AbortSignal.timeout(1_500),
+            },
+          );
+          if (metaRes.ok) {
+            const metaJson = (await metaRes.json().catch(() => ({}))) as {
+              access_token?: string;
+            };
+            accessToken = metaJson.access_token?.trim() ?? '';
+          }
+        } catch {
+          // Local/non-GCE environments may not have metadata server; proceed to probe or report cleanly
+        }
+      }
+
+      const headers: Record<string, string> = {};
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
+      const res = await fetch(templateUrl, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(MODEL_ARMOR_PROBE_TIMEOUT_MS),
+      });
+      const latencyMs = Math.max(1, Date.now() - started);
+
+      if (res.ok) {
+        return {
+          status: 'healthy',
+          latencyMs,
+          detail: `Model Armor SDP template '${cleanTpl}' reachable (${cleanLoc})`,
+        };
+      }
+      if (res.status === 404) {
+        return {
+          status: 'degraded',
+          latencyMs,
+          detail: `Model Armor SDP template '${cleanTpl}' not found in ${cleanLoc} (HTTP 404)`,
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        return {
+          status: 'degraded',
+          latencyMs,
+          detail: `Model Armor SDP endpoint reachable (${cleanLoc}) but IAM/auth check returned HTTP ${res.status}`,
+        };
+      }
+      return {
+        status: 'degraded',
+        latencyMs,
+        detail: `Model Armor SDP endpoint probe returned HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        status: 'degraded',
+        latencyMs: Math.max(1, Date.now() - started),
+        detail: `Model Armor SDP probe failed: ${err instanceof Error ? err.message : 'unreachable'}`,
+      };
+    }
+  };
 
   const probeCloudTraceWithTimeout = async (
     projectId: string,
@@ -2331,6 +2491,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           (rawForce.trim() === '1' || rawForce.trim().toLowerCase() === 'true'));
       const since24hIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
       const gcpProjectId = resolveDeploymentGcpProjectId(services);
+      const envModelArmorTemplate = (process.env.MODEL_ARMOR_TEMPLATE_ID ?? '').trim();
+      const envModelArmorLocation = (
+        process.env.MODEL_ARMOR_LOCATION ||
+        process.env.GCP_REGION ||
+        'asia-southeast1'
+      ).trim();
+      const envModelArmorEnabled =
+        (process.env.MODEL_ARMOR_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+      const modelArmorConfigKey = `${envModelArmorEnabled}:${envModelArmorLocation}:${envModelArmorTemplate}`;
+      const cacheKey = `${gcpProjectId ?? ''}|${modelArmorConfigKey}`;
 
       const timed = async <T>(fn: () => Promise<T>): Promise<{ value: T; latencyMs: number }> => {
         const t0 = Date.now();
@@ -2346,6 +2516,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           bqFinopsProbe,
           bqSocProbe,
           cloudTraceProbe,
+          modelArmorProbe,
           bqSlo24h,
         ] = await Promise.all([
           timed(() => services.repo.ping(2_500).catch(() => false)),
@@ -2377,6 +2548,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             ? timed(() => services.bqTelemetry.testTableAccess(services.bqTelemetry.socTableFqn))
             : Promise.resolve(null),
           gcpProjectId ? probeCloudTraceWithTimeout(gcpProjectId) : Promise.resolve(null),
+          probeModelArmorEndpoint(
+            gcpProjectId,
+            envModelArmorTemplate,
+            envModelArmorLocation,
+            envModelArmorEnabled,
+          ),
           services.bqTelemetry.isFinOpsEnabled
             ? services.bqTelemetry.getGatewaySloSummary(since24hIso, 24).catch(() => ({
                 windowHours: 24,
@@ -2406,12 +2583,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           cachedAtMs: doneMs,
           generatedAt: new Date(doneMs).toISOString(),
           gcpProjectId,
+          modelArmorConfigKey,
           dbProbe,
           redisProbe,
           gatewayProbe,
           bqFinopsProbe,
           bqSocProbe,
           cloudTraceProbe,
+          modelArmorProbe,
           bqSlo24h,
         };
       };
@@ -2421,6 +2600,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         !force &&
         healthProbesCache !== null &&
         healthProbesCache.gcpProjectId === gcpProjectId &&
+        healthProbesCache.modelArmorConfigKey === modelArmorConfigKey &&
         checkNowMs - healthProbesCache.cachedAtMs < HEALTH_SUMMARY_CACHE_TTL_MS;
 
       let probes: CachedHealthProbes;
@@ -2429,7 +2609,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       } else if (
         !force &&
         healthProbesInFlight !== null &&
-        healthProbesInFlight.gcpProjectId === gcpProjectId
+        healthProbesInFlight.cacheKey === cacheKey
       ) {
         probes = await healthProbesInFlight.promise;
       } else {
@@ -2441,7 +2621,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           return fresh;
         });
         if (!force) {
-          healthProbesInFlight = { gcpProjectId, promise };
+          healthProbesInFlight = { cacheKey, promise };
         }
         try {
           probes = await promise;
@@ -2467,10 +2647,11 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         bqFinopsProbe,
         bqSocProbe,
         cloudTraceProbe,
+        modelArmorProbe,
       } = probes;
       const slo24h: ExtendedGatewaySloSummary = probes.bqSlo24h ?? localSlo24h!;
 
-      const components: ComponentHealthCheck[] = [];
+      const components: ExtendedComponentHealthCheck[] = [];
 
       components.push({
         id: 'postgres',
@@ -2569,6 +2750,21 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             : cloudTraceProbe.detail,
       });
 
+      components.push({
+        id: 'model_armor',
+        label: 'Google Cloud Model Armor (SDP)',
+        status:
+          opsSettings.modelArmorMode === 'disabled'
+            ? 'unconfigured'
+            : modelArmorProbe.status,
+        latencyMs:
+          opsSettings.modelArmorMode === 'disabled' ? null : modelArmorProbe.latencyMs,
+        detail:
+          opsSettings.modelArmorMode === 'disabled'
+            ? 'Model Armor disabled in Ops settings (modelArmorMode=disabled)'
+            : `${modelArmorProbe.detail} (mode=${opsSettings.modelArmorMode})`,
+      });
+
       const isStandaloneLocal = idpConfig.activeProvider === 'standalone_local';
       const isLocalIdp = isStandaloneLocal || idpConfig.activeProvider === 'self_serve';
       const lastSyncMs = idpConfig.lastSyncAt ? Date.parse(idpConfig.lastSyncAt) : Number.NaN;
@@ -2656,7 +2852,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         components.some((c) => c.status === 'degraded' || c.status === 'down') ||
         slo24h.error5xxCount > 0;
 
-      const response: Omit<OpsHealthSummaryResponse, 'slo24h'> & {
+      const response: Omit<OpsHealthSummaryResponse, 'slo24h' | 'components'> & {
+        components: ExtendedComponentHealthCheck[];
         slo24h: ExtendedGatewaySloSummary;
       } = {
         generatedAt: probes.generatedAt,
@@ -2742,6 +2939,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         extensionMarketplaceUrl: before.extensionMarketplaceUrl,
         officialDownloadDomain: before.officialDownloadDomain,
         hostedCloudIdeUrl: before.hostedCloudIdeUrl,
+        topupAutoApproveMaxUsd: before.topupAutoApproveMaxUsd ?? null,
+        topupBuAdminThresholdUsd: before.topupBuAdminThresholdUsd ?? null,
+        topupOrgAdminThresholdUsd: before.topupOrgAdminThresholdUsd ?? null,
+        minClientVersion: before.minClientVersion ?? null,
       },
       after: {
         modelArmorMode: updated.modelArmorMode,
@@ -2773,6 +2974,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         extensionMarketplaceUrl: updated.extensionMarketplaceUrl,
         officialDownloadDomain: updated.officialDownloadDomain,
         hostedCloudIdeUrl: updated.hostedCloudIdeUrl,
+        topupAutoApproveMaxUsd: updated.topupAutoApproveMaxUsd ?? null,
+        topupBuAdminThresholdUsd: updated.topupBuAdminThresholdUsd ?? null,
+        topupOrgAdminThresholdUsd: updated.topupOrgAdminThresholdUsd ?? null,
+        minClientVersion: updated.minClientVersion ?? null,
       },
     });
     return updated;

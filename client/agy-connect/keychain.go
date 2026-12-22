@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
@@ -13,7 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +29,323 @@ const (
 	keychainAccountName = "credentials"
 	encFileAAD          = "com.antigravity.connect:credentials:v1"
 	encFilePBKDF2Iter   = 100000
+
+	DefaultProfileName = "default"
+	ProfileEnvVar      = "AGY_CONNECT_PROFILE"
 )
+
+var profileNameRE = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+
+var (
+	activeProfileOverrideMu sync.RWMutex
+	activeProfileOverride   string
+)
+
+// ErrInvalidProfileName is returned when a profile name does not match [a-z0-9_-]{1,32}.
+var ErrInvalidProfileName = errors.New("invalid profile name")
+
+// ProfileMetadata stores non-secret summary info for a named profile in profiles.json.
+type ProfileMetadata struct {
+	Name       string `json:"name"`
+	GatewayURL string `json:"gatewayUrl,omitempty"`
+	BrokerURL  string `json:"brokerUrl,omitempty"`
+	UserEmail  string `json:"userEmail,omitempty"`
+	TeamName   string `json:"teamName,omitempty"`
+	DeviceID   string `json:"deviceId,omitempty"`
+	UpdatedAt  string `json:"updatedAt,omitempty"`
+}
+
+// ProfileInfo describes a known profile for `agy-connect profile list`.
+type ProfileInfo struct {
+	Name       string `json:"name"`
+	Active     bool   `json:"active"`
+	Enrolled   bool   `json:"enrolled"`
+	GatewayURL string `json:"gatewayUrl,omitempty"`
+	UserEmail  string `json:"userEmail,omitempty"`
+	TeamName   string `json:"teamName,omitempty"`
+	DeviceID   string `json:"deviceId,omitempty"`
+	Service    string `json:"service"`
+	FilePath   string `json:"filePath"`
+}
+
+type profileRegistryFile struct {
+	Version  int                        `json:"version"`
+	Profiles map[string]ProfileMetadata `json:"profiles"`
+}
+
+// ValidateProfileName validates that name matches [a-z0-9_-]{1,32}.
+func ValidateProfileName(name string) (string, error) {
+	cleaned := strings.TrimSpace(name)
+	if !profileNameRE.MatchString(cleaned) {
+		return "", fmt.Errorf("%w %q: must match ^[a-z0-9_-]{1,32}$", ErrInvalidProfileName, name)
+	}
+	return cleaned, nil
+}
+
+// NormalizeProfileName treats empty string as DefaultProfileName ("default") and validates non-empty names.
+func NormalizeProfileName(name string) (string, error) {
+	cleaned := strings.TrimSpace(name)
+	if cleaned == "" {
+		return DefaultProfileName, nil
+	}
+	return ValidateProfileName(cleaned)
+}
+
+// ProfileKeychainServiceName returns "com.antigravity.connect" for "default" and
+// "com.antigravity.connect.<profile>" for named profiles.
+func ProfileKeychainServiceName(profile string) (string, error) {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return "", err
+	}
+	if norm == DefaultProfileName {
+		return keychainServiceName, nil
+	}
+	return keychainServiceName + "." + norm, nil
+}
+
+// ProfileCredentialsFilePath returns ~/.config/antigravity/credentials.enc for "default"
+// and ~/.config/antigravity/credentials.<profile>.enc for named profiles.
+func ProfileCredentialsFilePath(homeDir, profile string) (string, error) {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return "", err
+	}
+	if norm == DefaultProfileName {
+		return filepath.Join(homeDir, ".config", "antigravity", "credentials.enc"), nil
+	}
+	return filepath.Join(homeDir, ".config", "antigravity", fmt.Sprintf("credentials.%s.enc", norm)), nil
+}
+
+// ActiveProfileFilePath returns ~/.config/antigravity/active_profile.
+func ActiveProfileFilePath(homeDir string) string {
+	return filepath.Join(homeDir, ".config", "antigravity", "active_profile")
+}
+
+// ProfileRegistryFilePath returns ~/.config/antigravity/profiles.json (non-secret metadata index).
+func ProfileRegistryFilePath(homeDir string) string {
+	return filepath.Join(homeDir, ".config", "antigravity", "profiles.json")
+}
+
+// SetActiveProfileOverride sets (or clears when empty) the process-wide --profile CLI flag override.
+func SetActiveProfileOverride(profile string) error {
+	cleaned := strings.TrimSpace(profile)
+	if cleaned != "" {
+		if _, err := ValidateProfileName(cleaned); err != nil {
+			return err
+		}
+	}
+	activeProfileOverrideMu.Lock()
+	activeProfileOverride = cleaned
+	activeProfileOverrideMu.Unlock()
+	return nil
+}
+
+// GetActiveProfileOverride returns the current process-wide --profile CLI flag override, if any.
+func GetActiveProfileOverride() string {
+	activeProfileOverrideMu.RLock()
+	defer activeProfileOverrideMu.RUnlock()
+	return activeProfileOverride
+}
+
+// ReadActiveProfile reads the persisted active profile from ~/.config/antigravity/active_profile,
+// falling back to "default" when absent or unreadable.
+func ReadActiveProfile(homeDir string) string {
+	raw, err := os.ReadFile(ActiveProfileFilePath(homeDir))
+	if err != nil {
+		return DefaultProfileName
+	}
+	cleaned, err := ValidateProfileName(string(raw))
+	if err != nil {
+		return DefaultProfileName
+	}
+	return cleaned
+}
+
+// WriteActiveProfile persists the active profile name atomically to ~/.config/antigravity/active_profile (0600).
+func WriteActiveProfile(homeDir, profile string) error {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(ActiveProfileFilePath(homeDir), []byte(norm+"\n"), 0o600, 0o700)
+}
+
+// ResolveActiveProfile resolves the active profile name using the strict precedence order:
+//  1. Global --profile CLI flag override
+//  2. AGY_CONNECT_PROFILE environment variable
+//  3. Persisted ~/.config/antigravity/active_profile
+//  4. "default"
+func ResolveActiveProfile(homeDir string) (string, error) {
+	if override := GetActiveProfileOverride(); override != "" {
+		return ValidateProfileName(override)
+	}
+	if envVal := strings.TrimSpace(os.Getenv(ProfileEnvVar)); envVal != "" {
+		return ValidateProfileName(envVal)
+	}
+	return ReadActiveProfile(homeDir), nil
+}
+
+func loadProfileRegistry(homeDir string) *profileRegistryFile {
+	reg := &profileRegistryFile{
+		Version:  1,
+		Profiles: map[string]ProfileMetadata{},
+	}
+	raw, err := os.ReadFile(ProfileRegistryFilePath(homeDir))
+	if err != nil {
+		return reg
+	}
+	var parsed profileRegistryFile
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Profiles == nil {
+		return reg
+	}
+	reg.Profiles = parsed.Profiles
+	return reg
+}
+
+func saveProfileRegistry(homeDir string, reg *profileRegistryFile) error {
+	if reg == nil {
+		return nil
+	}
+	reg.Version = 1
+	if reg.Profiles == nil {
+		reg.Profiles = map[string]ProfileMetadata{}
+	}
+	data, err := json.MarshalIndent(reg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return writeFileAtomic(ProfileRegistryFilePath(homeDir), data, 0o600, 0o700)
+}
+
+// RecordProfileMetadata updates non-secret summary metadata for a profile in profiles.json.
+func RecordProfileMetadata(homeDir, profile string, creds *StoredCredentials) error {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return err
+	}
+	reg := loadProfileRegistry(homeDir)
+	meta := ProfileMetadata{
+		Name:      norm,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if creds != nil {
+		meta.GatewayURL = creds.GatewayURL
+		meta.BrokerURL = creds.BrokerURL
+		meta.UserEmail = creds.UserEmail
+		meta.TeamName = creds.TeamName
+		meta.DeviceID = creds.DeviceID
+		if creds.UpdatedAt != "" {
+			meta.UpdatedAt = creds.UpdatedAt
+		}
+	}
+	reg.Profiles[norm] = meta
+	return saveProfileRegistry(homeDir, reg)
+}
+
+// RemoveProfileMetadata removes a profile's non-secret entry from profiles.json.
+func RemoveProfileMetadata(homeDir, profile string) error {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return err
+	}
+	reg := loadProfileRegistry(homeDir)
+	delete(reg.Profiles, norm)
+	return saveProfileRegistry(homeDir, reg)
+}
+
+// ListProfiles returns all known profiles discovered from profiles.json, encrypted credential
+// files under ~/.config/antigravity/, and the active profile.
+func ListProfiles(homeDir string) ([]ProfileInfo, error) {
+	active, err := ResolveActiveProfile(homeDir)
+	if err != nil {
+		active = DefaultProfileName
+	}
+
+	reg := loadProfileRegistry(homeDir)
+	names := map[string]struct{}{
+		DefaultProfileName: {},
+		active:             {},
+	}
+	for k := range reg.Profiles {
+		if norm, vErr := ValidateProfileName(k); vErr == nil {
+			names[norm] = struct{}{}
+		}
+	}
+
+	// Scan ~/.config/antigravity/ for credentials.enc and credentials.<profile>.enc
+	cfgDir := filepath.Join(homeDir, ".config", "antigravity")
+	if entries, readErr := os.ReadDir(cfgDir); readErr == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			fname := entry.Name()
+			if fname == "credentials.enc" {
+				names[DefaultProfileName] = struct{}{}
+				continue
+			}
+			if strings.HasPrefix(fname, "credentials.") && strings.HasSuffix(fname, ".enc") {
+				cand := strings.TrimSuffix(strings.TrimPrefix(fname, "credentials."), ".enc")
+				if norm, vErr := ValidateProfileName(cand); vErr == nil {
+					names[norm] = struct{}{}
+				}
+			}
+		}
+	}
+
+	sortedNames := make([]string, 0, len(names))
+	for n := range names {
+		sortedNames = append(sortedNames, n)
+	}
+	sort.Slice(sortedNames, func(i, j int) bool {
+		if sortedNames[i] == DefaultProfileName {
+			return true
+		}
+		if sortedNames[j] == DefaultProfileName {
+			return false
+		}
+		return sortedNames[i] < sortedNames[j]
+	})
+
+	out := make([]ProfileInfo, 0, len(sortedNames))
+	for _, n := range sortedNames {
+		svcName, _ := ProfileKeychainServiceName(n)
+		filePath, _ := ProfileCredentialsFilePath(homeDir, n)
+		info := ProfileInfo{
+			Name:     n,
+			Active:   n == active,
+			Service:  svcName,
+			FilePath: filePath,
+		}
+		if meta, ok := reg.Profiles[n]; ok {
+			info.GatewayURL = meta.GatewayURL
+			info.UserEmail = meta.UserEmail
+			info.TeamName = meta.TeamName
+			info.DeviceID = meta.DeviceID
+			if meta.DeviceID != "" || meta.GatewayURL != "" {
+				info.Enrolled = true
+			}
+		}
+		if _, statErr := os.Stat(filePath); statErr == nil {
+			info.Enrolled = true
+			if !info.Enrolled || info.DeviceID == "" {
+				if encStore, sErr := NewEncryptedFileStoreForProfile(homeDir, n); sErr == nil {
+					if loaded, lErr := encStore.Load(); lErr == nil && loaded != nil {
+						info.Enrolled = true
+						info.GatewayURL = loaded.GatewayURL
+						info.UserEmail = loaded.UserEmail
+						info.TeamName = loaded.TeamName
+						info.DeviceID = loaded.DeviceID
+					}
+				}
+			}
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
 
 // ErrCredentialsNotFound is returned when no agy-connect credentials are stored in the OS keychain.
 var ErrCredentialsNotFound = errors.New("agy-connect credentials not found")
@@ -73,13 +394,221 @@ type SecretStore interface {
 	BackendName() string
 }
 
-// DefaultSecretStore returns the native OS SecretStore for the current platform.
+// DefaultSecretStore returns the native OS SecretStore for the currently active profile
+// (resolved via --profile, AGY_CONNECT_PROFILE, ~/.config/antigravity/active_profile, or "default").
 func DefaultSecretStore() (SecretStore, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve user home directory: %w", err)
 	}
-	return newPlatformSecretStore(home), nil
+	profile, err := ResolveActiveProfile(home)
+	if err != nil {
+		return nil, err
+	}
+	return DefaultSecretStoreForProfile(home, profile)
+}
+
+// DefaultSecretStoreForProfile returns the OS-native SecretStore scoped to a specific profile.
+// The "default" profile maps to the legacy `com.antigravity.connect` service and
+// `~/.config/antigravity/credentials.enc` with zero breaking migration. Named profiles map
+// to `com.antigravity.connect.<profile>` and `~/.config/antigravity/credentials.<profile>.enc`.
+func DefaultSecretStoreForProfile(homeDir, profile string) (SecretStore, error) {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return nil, err
+	}
+	if norm == DefaultProfileName {
+		return newPlatformSecretStore(homeDir), nil
+	}
+	return newNamedProfileSecretStore(homeDir, norm)
+}
+
+// NewEncryptedFileStoreForProfile returns an AES-256-GCM EncryptedFileStore scoped to a profile.
+func NewEncryptedFileStoreForProfile(homeDir, profile string) (*EncryptedFileStore, error) {
+	filePath, err := ProfileCredentialsFilePath(homeDir, profile)
+	if err != nil {
+		return nil, err
+	}
+	return &EncryptedFileStore{
+		FilePath: filePath,
+	}, nil
+}
+
+// namedProfileSecretStore isolates non-default profiles into dedicated OS keychain service
+// namespaces (`com.antigravity.connect.<profile>`) and `~/.config/antigravity/credentials.<profile>.enc`.
+type namedProfileSecretStore struct {
+	homeDir     string
+	profile     string
+	serviceName string
+	fallback    *EncryptedFileStore
+}
+
+func newNamedProfileSecretStore(homeDir, profile string) (SecretStore, error) {
+	svcName, err := ProfileKeychainServiceName(profile)
+	if err != nil {
+		return nil, err
+	}
+	fb, err := NewEncryptedFileStoreForProfile(homeDir, profile)
+	if err != nil {
+		return nil, err
+	}
+	return &namedProfileSecretStore{
+		homeDir:     homeDir,
+		profile:     profile,
+		serviceName: svcName,
+		fallback:    fb,
+	}, nil
+}
+
+func (s *namedProfileSecretStore) hasLinuxSecretTool() bool {
+	if runtime.GOOS != "linux" || os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+		return false
+	}
+	_, err := exec.LookPath("secret-tool")
+	return err == nil
+}
+
+func (s *namedProfileSecretStore) BackendName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return fmt.Sprintf("macos-keychain (service=%s)", s.serviceName)
+	case "linux":
+		if s.hasLinuxSecretTool() {
+			return fmt.Sprintf("linux-libsecret (service=%s, encrypted-file fallback)", s.serviceName)
+		}
+		return fmt.Sprintf("%s (profile=%s)", s.fallback.BackendName(), s.profile)
+	default:
+		return fmt.Sprintf("%s (profile=%s)", s.fallback.BackendName(), s.profile)
+	}
+}
+
+func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
+	raw, err := marshalCredentials(creds)
+	if err != nil {
+		return err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		encoded := base64.StdEncoding.EncodeToString(raw)
+		stdinCmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
+			s.serviceName, keychainAccountName, encoded)
+		cmd := exec.Command("/usr/bin/security", "-i")
+		cmd.Stdin = strings.NewReader(stdinCmd)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("macOS Keychain save failed (%s): %w (%s)", s.serviceName, err, strings.TrimSpace(stderr.String()))
+		}
+		_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
+		return nil
+	case "linux":
+		if s.hasLinuxSecretTool() {
+			encoded := base64.StdEncoding.EncodeToString(raw)
+			cmd := exec.Command("secret-tool", "store",
+				fmt.Sprintf("--label=Antigravity Connect Credentials (%s)", s.profile),
+				"application", s.serviceName,
+				"account", keychainAccountName,
+			)
+			cmd.Stdin = strings.NewReader(encoded)
+			if err := cmd.Run(); err == nil {
+				_ = s.fallback.Delete()
+				_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
+				return nil
+			}
+		}
+	}
+	if err := s.fallback.Save(creds); err != nil {
+		return err
+	}
+	_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
+	return nil
+}
+
+func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
+	switch runtime.GOOS {
+	case "darwin":
+		cmd := exec.Command("/usr/bin/security", "find-generic-password",
+			"-s", s.serviceName,
+			"-a", keychainAccountName,
+			"-w",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if (errors.As(err, &exitErr) && exitErr.ExitCode() == 44) || strings.Contains(stderr.String(), "could not be found") {
+				return s.fallback.Load()
+			}
+			return nil, fmt.Errorf("macOS Keychain load failed (%s): %w (%s)", s.serviceName, err, strings.TrimSpace(stderr.String()))
+		}
+		payload := strings.TrimSpace(stdout.String())
+		if payload == "" {
+			return nil, ErrCredentialsNotFound
+		}
+		if strings.HasPrefix(payload, "{") {
+			return unmarshalCredentials([]byte(payload))
+		}
+		decoded, decErr := base64.StdEncoding.DecodeString(payload)
+		if decErr != nil {
+			return nil, fmt.Errorf("decode macOS Keychain payload: %w", decErr)
+		}
+		return unmarshalCredentials(decoded)
+	case "linux":
+		if s.hasLinuxSecretTool() {
+			cmd := exec.Command("secret-tool", "lookup",
+				"application", s.serviceName,
+				"account", keychainAccountName,
+			)
+			var stdout bytes.Buffer
+			cmd.Stdout = &stdout
+			if err := cmd.Run(); err == nil {
+				payload := strings.TrimSpace(stdout.String())
+				if payload != "" {
+					if strings.HasPrefix(payload, "{") {
+						return unmarshalCredentials([]byte(payload))
+					}
+					decoded, decErr := base64.StdEncoding.DecodeString(payload)
+					if decErr != nil {
+						return nil, fmt.Errorf("decode secret-tool payload: %w", decErr)
+					}
+					return unmarshalCredentials(decoded)
+				}
+			}
+		}
+	}
+	return s.fallback.Load()
+}
+
+func (s *namedProfileSecretStore) Delete() error {
+	switch runtime.GOOS {
+	case "darwin":
+		cmd := exec.Command("/usr/bin/security", "delete-generic-password",
+			"-s", s.serviceName,
+			"-a", keychainAccountName,
+		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if !((errors.As(err, &exitErr) && exitErr.ExitCode() == 44) || strings.Contains(stderr.String(), "could not be found")) {
+				return fmt.Errorf("macOS Keychain delete failed (%s): %w (%s)", s.serviceName, err, strings.TrimSpace(stderr.String()))
+			}
+		}
+	case "linux":
+		if s.hasLinuxSecretTool() {
+			_ = exec.Command("secret-tool", "clear",
+				"application", s.serviceName,
+				"account", keychainAccountName,
+			).Run()
+		}
+	}
+	_ = RemoveProfileMetadata(s.homeDir, s.profile)
+	err := s.fallback.Delete()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func marshalCredentials(creds *StoredCredentials) ([]byte, error) {

@@ -35,13 +35,14 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
 import tempfile
 import time
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 logger = logging.getLogger("agy.gateway.custom_auth")
@@ -105,9 +106,23 @@ except ImportError:  # pragma: no cover - local unit-test fallback outside LiteL
 
 MTLS_SENTINEL_API_KEY = "mtls-workstation-managed"
 BROKER_TOKEN_PREFIX = "agy_bt_"
+WORKLOAD_TOKEN_TYP = "agy_workload_bt"
 BROKER_TOKEN_ISSUER = "agy-control-plane"
 BROKER_TOKEN_AUDIENCE = "agy-gateway"
 BROKER_JWKS_REDIS_KEY = "agy:broker:jwks"
+
+_SAFE_SA_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_INTERNAL_PROXY_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
 
 DPOP_HEADER = "dpop"
 DPOP_CLOCK_SKEW_SEC = 120
@@ -723,14 +738,398 @@ async def _enforce_antigravity_client_policy(
         )
 
 
+def _strip_ip_port(candidate: str) -> str:
+    """Normalize an IP / X-Forwarded-For token (stripping quotes, brackets, and optional :port)."""
+    s = str(candidate or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    if s.startswith("["):
+        end_bracket = s.find("]")
+        if end_bracket > 1:
+            return s[1:end_bracket]
+    if s.count(":") == 1:
+        host_part, port_part = s.split(":", 1)
+        if port_part.isdigit():
+            s = host_part
+    return s.strip()
+
+
+def _is_trusted_proxy_ip(raw_ip: str) -> bool:
+    """Return True if an IP belongs to RFC1918/loopback/link-local/CGNAT or TRUSTED_PROXY_CIDRS."""
+    cleaned = raw_ip.strip().strip("[]")
+    if not cleaned:
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified or ip.is_multicast:
+        return True
+    for net in _INTERNAL_PROXY_NETWORKS:
+        if ip.version == net.version and ip in net:
+            return True
+    extra_cidrs = (os.getenv("TRUSTED_PROXY_CIDRS") or "").strip()
+    if extra_cidrs:
+        for cidr in extra_cidrs.split(","):
+            cidr_s = cidr.strip()
+            if not cidr_s:
+                continue
+            try:
+                net = ipaddress.ip_network(cidr_s, strict=False)
+                if ip.version == net.version and ip in net:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _extract_caller_ip(
+    request: Any,
+    headers: Mapping[str, str],
+) -> Optional[Any]:
+    """Extract normalized caller IP (`IPv4Address`/`IPv6Address`) from X-Forwarded-For or client host."""
+    raw_ip = ""
+    xff = str(headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        candidates: List[str] = []
+        for raw_tok in xff.split(","):
+            cleaned = _strip_ip_port(raw_tok)
+            if not cleaned:
+                continue
+            try:
+                ipaddress.ip_address(cleaned)
+                candidates.append(cleaned)
+            except ValueError:
+                continue
+        if candidates:
+            try:
+                extra_hops = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "0") or "0"))
+            except ValueError:
+                extra_hops = 0
+            public_seen = 0
+            for ip_str in reversed(candidates):
+                if _is_trusted_proxy_ip(ip_str):
+                    continue
+                if public_seen < extra_hops:
+                    public_seen += 1
+                    continue
+                raw_ip = ip_str
+                break
+            if not raw_ip:
+                raw_ip = candidates[-1]
+
+    if not raw_ip:
+        for alt_hdr in ("x-real-ip", "x-envoy-external-address"):
+            cand = _strip_ip_port(headers.get(alt_hdr, ""))
+            if cand:
+                raw_ip = cand
+                break
+
+    if not raw_ip:
+        client = getattr(request, "client", None)
+        if client is not None:
+            host_attr = getattr(client, "host", None)
+            if isinstance(host_attr, str) and host_attr.strip():
+                raw_ip = _strip_ip_port(host_attr)
+            elif isinstance(client, (tuple, list)) and client:
+                raw_ip = _strip_ip_port(str(client[0]))
+            elif isinstance(client, Mapping) and client.get("host"):
+                raw_ip = _strip_ip_port(str(client["host"]))
+            elif isinstance(client, str):
+                raw_ip = _strip_ip_port(client)
+        if not raw_ip:
+            client_host = getattr(request, "client_host", None)
+            if isinstance(client_host, str) and client_host.strip():
+                raw_ip = _strip_ip_port(client_host)
+
+    if not raw_ip:
+        return None
+    try:
+        parsed_ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return None
+    if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None:
+        return parsed_ip.ipv4_mapped
+    return parsed_ip
+
+
+def _enforce_workload_allowed_cidrs(
+    raw_cidrs: Any,
+    request: Any,
+    headers: Mapping[str, str],
+) -> None:
+    """Enforce optional `allowed_cidrs` claim on headless CI/CD workload tokens (fail-closed)."""
+    if raw_cidrs is None:
+        return
+    cidr_items: List[str] = []
+    if isinstance(raw_cidrs, str):
+        trimmed = raw_cidrs.strip()
+        if not trimmed:
+            return
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except Exception as exc:
+                raise ProxyException(
+                    message="WORKLOAD_CIDR_INVALID: Malformed allowed_cidrs JSON claim.",
+                    type="auth_error",
+                    param="authorization",
+                    code=403,
+                ) from exc
+            if not isinstance(parsed, list):
+                raise ProxyException(
+                    message="WORKLOAD_CIDR_INVALID: allowed_cidrs claim must be a list of CIDRs.",
+                    type="auth_error",
+                    param="authorization",
+                    code=403,
+                )
+            cidr_items = [str(item).strip() for item in parsed if str(item or "").strip()]
+        else:
+            cidr_items = [part.strip() for part in trimmed.split(",") if part.strip()]
+    elif isinstance(raw_cidrs, (list, tuple)):
+        cidr_items = [str(item).strip() for item in raw_cidrs if str(item or "").strip()]
+    else:
+        raise ProxyException(
+            message="WORKLOAD_CIDR_INVALID: allowed_cidrs claim must be a list of CIDR strings.",
+            type="auth_error",
+            param="authorization",
+            code=403,
+        )
+
+    if not cidr_items:
+        return
+
+    networks: List[Any] = []
+    for cidr_str in cidr_items:
+        try:
+            networks.append(ipaddress.ip_network(cidr_str, strict=False))
+        except ValueError as exc:
+            raise ProxyException(
+                message=f"WORKLOAD_CIDR_INVALID: Invalid CIDR '{cidr_str}' in workload token.",
+                type="auth_error",
+                param="authorization",
+                code=403,
+            ) from exc
+
+    caller_ip = _extract_caller_ip(request, headers)
+    if caller_ip is None:
+        raise ProxyException(
+            message="WORKLOAD_CIDR_DENIED: Caller IP could not be resolved to verify allowed_cidrs.",
+            type="auth_error",
+            param="x-forwarded-for",
+            code=403,
+        )
+
+    if not any(caller_ip.version == net.version and caller_ip in net for net in networks):
+        raise ProxyException(
+            message=f"WORKLOAD_CIDR_DENIED: Caller IP '{caller_ip}' is outside workload allowed_cidrs.",
+            type="auth_error",
+            param="x-forwarded-for",
+            code=403,
+        )
+
+
+async def _authenticate_workload_broker_token(
+    request: Any,
+    headers: Dict[str, str],
+    compact_jwt: str,
+    tok_hdr: Dict[str, Any],
+) -> UserAPIKeyAuth:
+    """
+    Authenticate a CI/CD headless workload ES256 broker token (`agy_bt_<jwt>` with
+    `typ == "agy_workload_bt"` and `sa_id` claim; no interactive DPoP header required).
+
+    Verifies ES256 signature against multi-key Control Plane JWKS, `iss`, `aud` (when present),
+    `exp`, optional `allowed_cidrs` caller IP allowlist, and instant Redis revocation
+    (`agy:revoked:sa:<sa_id>`). Maps cleanly to `UserAPIKeyAuth` with `user_id = f"sa:{sa_id}"`
+    and `metadata["client_surface"] = "ci_workload"`.
+    """
+    kid = tok_hdr.get("kid")
+    if not isinstance(kid, str) or not kid.strip():
+        raise ProxyException(
+            message="Workload broker token missing signing key identifier (kid).",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+    signing_key = await _get_broker_signing_key(kid.strip())
+    if signing_key is None:
+        raise ProxyException(
+            message=f"Unknown broker signing key '{kid.strip()}'.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+    try:
+        _, tok_payload = verify_es256_jws(compact_jwt, signing_key)
+    except Exception as exc:
+        raise ProxyException(
+            message="Invalid workload broker token signature.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        ) from exc
+
+    if tok_payload.get("iss") != BROKER_TOKEN_ISSUER:
+        raise ProxyException(
+            message="Invalid workload broker token issuer.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+    aud = tok_payload.get("aud")
+    if aud is not None:
+        valid_aud = aud == BROKER_TOKEN_AUDIENCE or (
+            isinstance(aud, list) and BROKER_TOKEN_AUDIENCE in aud
+        )
+        if not valid_aud:
+            raise ProxyException(
+                message="Invalid workload broker token audience.",
+                type="auth_error",
+                param="authorization",
+                code=401,
+            )
+
+    exp = tok_payload.get("exp")
+    if not _is_numeric_timestamp(exp):
+        raise ProxyException(
+            message="Workload broker token missing valid exp timestamp.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    now = time.time()
+    if now > float(exp) + TOKEN_EXP_CLOCK_SKEW_SEC:
+        raise ProxyException(
+            message="Workload broker token has expired.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    iat = tok_payload.get("iat")
+    if iat is not None:
+        if not _is_numeric_timestamp(iat):
+            raise ProxyException(
+                message="Workload broker token has invalid iat timestamp.",
+                type="auth_error",
+                param="authorization",
+                code=401,
+            )
+        if float(exp) <= float(iat) or (float(exp) - float(iat)) > MAX_TOKEN_LIFETIME_SEC:
+            raise ProxyException(
+                message="Workload broker token lifetime exceeds maximum allowed duration.",
+                type="auth_error",
+                param="authorization",
+                code=401,
+            )
+
+    sa_id = str(tok_payload.get("sa_id") or "").strip()
+    if not sa_id or not _SAFE_SA_ID_RE.match(sa_id):
+        raise ProxyException(
+            message="Workload broker token missing valid sa_id claim.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+    team_id = str(tok_payload.get("team_id") or "").strip()
+    if not team_id:
+        raise ProxyException(
+            message="Workload broker token missing required team_id claim.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    org_id = str(tok_payload.get("org_id") or "org-default").strip() or "org-default"
+    bu_id = str(tok_payload.get("bu_id") or "bu-unassigned").strip() or "bu-unassigned"
+    sa_name = str(tok_payload.get("sa_name") or tok_payload.get("name") or sa_id).strip()
+    email = (
+        str(tok_payload.get("email") or tok_payload.get("sa_email") or f"sa-{sa_id}@workload.internal")
+        .strip()
+        .lower()
+    )
+    mapped_user_id = f"sa:{sa_id}"
+    end_user_id = str(
+        tok_payload.get("end_user_id") or tok_payload.get("sub") or mapped_user_id
+    ).strip()
+
+    # Enforce optional caller IP CIDR allowlist before hitting Redis
+    _enforce_workload_allowed_cidrs(tok_payload.get("allowed_cidrs"), request, headers)
+
+    try:
+        r = await _get_redis()
+    except Exception as exc:
+        logger.exception("Redis connection unavailable during workload auth for SA '%s': %s", sa_id, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+
+    # Instant service-account revocation check (`agy:revoked:sa:<sa_id>`)
+    try:
+        revoked_sa = await r.get(f"agy:revoked:sa:{sa_id}")
+    except Exception as exc:
+        logger.exception("Redis SA revocation lookup failed for SA '%s': %s", sa_id, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+    if isinstance(revoked_sa, bytes):
+        revoked_sa = revoked_sa.decode("utf-8", errors="replace")
+    if revoked_sa is not None and str(revoked_sa).strip().lower() not in ("", "0", "false"):
+        raise ProxyException(
+            message=f"WORKLOAD_SA_REVOKED: Service account '{sa_id}' has been revoked.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+    await _check_user_revoked_in_redis(r, mapped_user_id, param="authorization")
+
+    tpm_limit = _opt_positive_int(tok_payload.get("tpm_limit"))
+    rpm_limit = _opt_positive_int(tok_payload.get("rpm_limit"))
+    max_parallel_requests = _opt_positive_int(tok_payload.get("max_parallel_requests"))
+
+    return UserAPIKeyAuth(
+        api_key=f"sa:{sa_id[:24]}",
+        user_id=mapped_user_id,
+        team_id=team_id,
+        end_user_id=end_user_id,
+        tpm_limit=tpm_limit,
+        rpm_limit=rpm_limit,
+        max_parallel_requests=max_parallel_requests,
+        metadata={
+            "org_id": org_id,
+            "bu_id": bu_id,
+            "team_id": team_id,
+            "user_id": mapped_user_id,
+            "user_email": email,
+            "sa_id": sa_id,
+            "sa_name": sa_name,
+            "auth_phase": "ci_workload",
+            "client_surface": "ci_workload",
+        },
+    )
+
+
 async def _authenticate_dpop_broker_token(
     request: Any,
     headers: Dict[str, str],
     token: str,
 ) -> UserAPIKeyAuth:
     """
-    Authenticate a Zero-Exposure ES256 Broker Access Token (`agy_bt_<jwt>`) paired
-    with a mandatory per-request RFC 9449 DPoP proof header (`DPoP: <jwt>`).
+    Authenticate a Zero-Exposure ES256 Broker Access Token (`agy_bt_<jwt>`):
+    - `typ == "agy_workload_bt"` with `sa_id`: CI/CD headless workload token (no DPoP header).
+    - `typ == "at+jwt"`: Interactive device-bound token paired with mandatory RFC 9449 DPoP proof.
     """
     if ec is None or hashes is None or asym_utils is None:
         raise ProxyException(
@@ -751,7 +1150,17 @@ async def _authenticate_dpop_broker_token(
             code=401,
         ) from exc
 
-    if tok_hdr.get("alg") != "ES256" or str(tok_hdr.get("typ") or "").lower() != "at+jwt":
+    tok_typ = str(tok_hdr.get("typ") or "").strip().lower()
+    if tok_hdr.get("alg") != "ES256":
+        raise ProxyException(
+            message="Invalid broker access token header (alg/typ).",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+    if tok_typ == WORKLOAD_TOKEN_TYP:
+        return await _authenticate_workload_broker_token(request, headers, compact_jwt, tok_hdr)
+    if tok_typ != "at+jwt":
         raise ProxyException(
             message="Invalid broker access token header (alg/typ).",
             type="auth_error",

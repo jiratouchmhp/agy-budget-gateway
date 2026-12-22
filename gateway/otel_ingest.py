@@ -1568,6 +1568,14 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             forward_broker_token=True,
         )
 
+    @router.post("/workload-exchange")
+    async def relay_broker_workload_exchange(request: Request) -> Any:
+        return await active_proxy.forward(
+            request,
+            method="POST",
+            upstream_path="/api/v1/broker/workload-exchange",
+        )
+
     return router
 
 

@@ -27,6 +27,11 @@ import {
   type AppServices,
 } from '../routes/context.js';
 import { resolveOidcClientConfig } from '../routes/oidcSso.js';
+import {
+  extractOktaBaseUrl,
+  resolveIdpClientSecret,
+  type IdpDirectoryConfig,
+} from './idpDirectorySync.js';
 import type { FetchImpl } from './litellmClient.js';
 import {
   idpSourceToConfig,
@@ -448,7 +453,12 @@ export async function runIdpLiveConnectionTest(
     : currentConfig;
   const provider: IdpProvider = input.provider ?? baseConfig.activeProvider;
 
-  const probeConfig: IdpConfig = {
+  const candidateSecretRef =
+    input.clientSecretRef !== undefined
+      ? input.clientSecretRef
+      : (targetSource?.clientSecretRef ?? null);
+
+  const probeConfig: IdpDirectoryConfig = {
     ...baseConfig,
     activeProvider: provider,
     entraTenantId: input.entraTenantId ?? baseConfig.entraTenantId,
@@ -463,6 +473,7 @@ export async function runIdpLiveConnectionTest(
     oidcScopes: input.oidcScopes ?? baseConfig.oidcScopes,
     oidcAcrValues: input.oidcAcrValues ?? baseConfig.oidcAcrValues,
     oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? baseConfig.oidcCitizenIdClaim,
+    clientSecretRef: candidateSecretRef,
     allowLocalSelfRegistration:
       input.allowLocalSelfRegistration ?? baseConfig.allowLocalSelfRegistration,
     unmappedUserPolicy: input.unmappedUserPolicy ?? baseConfig.unmappedUserPolicy,
@@ -947,9 +958,22 @@ export async function runIdpLiveConnectionTest(
   checks.push(oidcChainResult.discoveryCheck);
   checks.push(oidcChainResult.jwksCheck);
 
-  // Client credentials check
+  // Client credentials check (resolving per-source clientSecretRef with fallback to OIDC_CLIENT_SECRET)
   const hasClientId = clientId.length > 0;
-  const hasClientSecret = services.config.oidcClientSecret.trim().length > 0;
+  const resolvedClientSecret = await resolveIdpClientSecret(
+    candidateSecretRef,
+    services.config.oidcClientSecret,
+    { fetchImpl, nodeEnv: services.config.nodeEnv },
+  );
+  const hasClientSecret = resolvedClientSecret.secret.length > 0;
+  const secretSourceDetail = resolvedClientSecret.resolvedFromRef
+    ? `per-source clientSecretRef '${resolvedClientSecret.ref}' (${resolvedClientSecret.source})`
+    : resolvedClientSecret.source === 'fallback_global'
+      ? candidateSecretRef
+        ? `global OIDC_CLIENT_SECRET fallback (${resolvedClientSecret.error ?? 'per-source ref unavailable'})`
+        : 'Secret Manager OIDC_CLIENT_SECRET'
+      : 'not configured';
+
   if (services.config.authMode === 'oidc_sso') {
     if (!hasClientId) {
       checks.push({
@@ -960,7 +984,7 @@ export async function runIdpLiveConnectionTest(
         latencyMs: 0,
         detail: `OIDC Client ID is required when AUTH_MODE='oidc_sso'.`,
         remediation: `Configure the OAuth2/OIDC Client ID for '${provider}' and register the Control Plane redirect URI.`,
-        metadata: { hasClientId: false, hasClientSecret },
+        metadata: { hasClientId: false, hasClientSecret, secretSource: resolvedClientSecret.source },
       });
     } else if (!hasClientSecret) {
       checks.push({
@@ -969,10 +993,23 @@ export async function runIdpLiveConnectionTest(
         severity: 'warning',
         status: 'warn',
         latencyMs: 0,
-        detail: `Client ID is configured, but OIDC_CLIENT_SECRET is not set (PKCE public client only; confidential OIDC token exchange & Entra Graph sync require OIDC_CLIENT_SECRET).`,
+        detail: candidateSecretRef
+          ? `Client ID is configured, but clientSecretRef '${candidateSecretRef}' could not be resolved (${resolvedClientSecret.error ?? 'missing secret'}).`
+          : `Client ID is configured, but OIDC_CLIENT_SECRET is not set (PKCE public client only; confidential OIDC token exchange & Entra Graph sync require a client secret).`,
         remediation:
-          'Store your IdP client secret in Secret Manager and mount it as OIDC_CLIENT_SECRET on Cloud Run.',
-        metadata: { hasClientId: true, hasClientSecret: false },
+          'Configure a valid per-source clientSecretRef (env:VAR_NAME or GCP Secret Manager path) or mount OIDC_CLIENT_SECRET on Cloud Run.',
+        metadata: { hasClientId: true, hasClientSecret: false, secretSource: resolvedClientSecret.source },
+      });
+    } else if (candidateSecretRef && !resolvedClientSecret.resolvedFromRef) {
+      checks.push({
+        id: 'client_credentials',
+        label: 'OIDC Client Credentials',
+        severity: 'warning',
+        status: 'warn',
+        latencyMs: 0,
+        detail: `Client ID is configured using ${secretSourceDetail}.`,
+        remediation: `Verify clientSecretRef '${candidateSecretRef}' is accessible from Cloud Run (Secret Manager Secret Accessor IAM or env var).`,
+        metadata: { hasClientId: true, hasClientSecret: true, secretSource: resolvedClientSecret.source },
       });
     } else {
       checks.push({
@@ -981,9 +1018,9 @@ export async function runIdpLiveConnectionTest(
         severity: 'info',
         status: 'pass',
         latencyMs: 0,
-        detail: 'OIDC Client ID and Secret Manager OIDC_CLIENT_SECRET are both configured.',
+        detail: `OIDC Client ID and ${secretSourceDetail} are both configured.`,
         remediation: null,
-        metadata: { hasClientId: true, hasClientSecret: true },
+        metadata: { hasClientId: true, hasClientSecret: true, secretSource: resolvedClientSecret.source },
       });
     }
   } else if (services.config.authMode === 'gcp_identity' && provider === 'gcp_cloud_identity') {
@@ -997,26 +1034,36 @@ export async function runIdpLiveConnectionTest(
         ? 'Cloud Run IAP handles browser authentication and an OAuth Client ID is also configured for OIDC bearer tokens.'
         : 'Cloud Run IAP handles Google Workspace browser sign-in natively (separate OAuth Client ID is optional under AUTH_MODE=gcp_identity).',
       remediation: null,
-      metadata: { hasClientId, hasClientSecret, iapManaged: true },
+      metadata: { hasClientId, hasClientSecret, secretSource: resolvedClientSecret.source, iapManaged: true },
     });
   } else {
+    const refFailedWithFallback = Boolean(candidateSecretRef && !resolvedClientSecret.resolvedFromRef);
     checks.push({
       id: 'client_credentials',
       label: 'OIDC Client Credentials',
       severity: 'warning',
-      status: hasClientId ? (hasClientSecret || provider === 'gcp_cloud_identity' ? 'pass' : 'warn') : 'warn',
+      status:
+        !hasClientId || refFailedWithFallback
+          ? 'warn'
+          : hasClientSecret || provider === 'gcp_cloud_identity'
+            ? 'pass'
+            : 'warn',
       latencyMs: 0,
       detail: !hasClientId
         ? `No OIDC Client ID is configured yet for '${provider}'.`
-        : hasClientSecret
-          ? 'OIDC Client ID and OIDC_CLIENT_SECRET are configured.'
-          : 'OIDC Client ID is configured without OIDC_CLIENT_SECRET (PKCE public client mode; Entra Graph API requires OIDC_CLIENT_SECRET).',
+        : refFailedWithFallback
+          ? `OIDC Client ID is configured, but clientSecretRef '${candidateSecretRef}' failed (${resolvedClientSecret.error ?? 'unavailable'}); using ${secretSourceDetail}.`
+          : hasClientSecret
+            ? `OIDC Client ID and ${secretSourceDetail} are configured.`
+            : 'OIDC Client ID is configured without a client secret (PKCE public client mode; Entra Graph / Okta directory sync require a configured secret).',
       remediation: !hasClientId
         ? `Configure the OAuth2/OIDC Client ID for '${provider}' before enabling interactive browser SSO.`
-        : !hasClientSecret && provider === 'entra_id'
-          ? 'Mount OIDC_CLIENT_SECRET from Secret Manager to enable Entra Graph directory sync and confidential OIDC login.'
-          : null,
-      metadata: { hasClientId, hasClientSecret },
+        : refFailedWithFallback
+          ? `Verify clientSecretRef '${candidateSecretRef}' exists and is accessible from Cloud Run.`
+          : !hasClientSecret && provider === 'entra_id'
+            ? 'Configure clientSecretRef or mount OIDC_CLIENT_SECRET from Secret Manager to enable Entra Graph directory sync and confidential OIDC login.'
+            : null,
+      metadata: { hasClientId, hasClientSecret, secretSource: resolvedClientSecret.source },
     });
   }
 
@@ -1770,6 +1817,8 @@ export async function buildIdpStatusSummary(
       autoOffboardEnabled: source.autoOffboardEnabled,
       syncIntervalMinutes: source.syncIntervalMinutes,
       unmappedUserPolicy: source.unmappedUserPolicy,
+      scimEnabled: Boolean(source.scimEnabled),
+      scimTokenConfigured: Boolean(source.scimTokenConfigured),
     });
   }
 
@@ -1794,7 +1843,9 @@ export async function buildIdpStatusSummary(
   const effectiveLastSyncAt = primarySource.lastSyncAt ?? idpConfig.lastSyncAt ?? null;
   const hasActiveSyncableExternalSource = enabledSources.some(
     (s) =>
-      (s.provider === 'gcp_cloud_identity' || s.provider === 'entra_id') &&
+      (s.provider === 'gcp_cloud_identity' ||
+        s.provider === 'entra_id' ||
+        (s.provider === 'generic_oidc' && extractOktaBaseUrl(s.tenantOrDomain) !== null)) &&
       s.overallStatus !== 'not_configured',
   );
   let nextScheduledSyncAt: string | null = null;

@@ -1190,9 +1190,13 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    const response: SetupManifestResponse & { latestVersion: string } = {
+    const response: SetupManifestResponse & {
+      latestVersion: string;
+      minSupportedVersion: string | null;
+    } = {
       generatedAt: new Date().toISOString(),
       latestVersion: CLIENT_LATEST_VERSION,
+      minSupportedVersion: opsSettings.minClientVersion ?? null,
       deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
       primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
       channels: {

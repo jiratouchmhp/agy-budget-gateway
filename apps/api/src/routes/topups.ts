@@ -6,12 +6,12 @@ import {
   TopUpsQuerySchema,
   computeEffectiveLimitUsd,
   computeUtilizationPct,
-  isSafeHttpsIssuerUrl,
   microUsdToUsd,
   type BudgetPolicy,
   type TopUpRequest,
   type User,
 } from '@agy/shared';
+import { dispatchAlert, type AlertSeverity } from '../services/alertDispatcher.js';
 import { getMonthStartIsoInTz, normalizeTimeZone } from '../services/budgetEngine.js';
 import {
   getAuthenticatedUser,
@@ -24,7 +24,7 @@ import {
 export interface TopUpWebhookNotificationParams {
   services: AppServices;
   log: FastifyBaseLogger;
-  event: 'created' | 'approved' | 'rejected' | 'emergency';
+  event: 'created' | 'approved' | 'rejected' | 'emergency' | 'auto_approved' | 'revoked';
   scopeLabel: string;
   amountUsd: number;
   durationDays: number;
@@ -41,10 +41,6 @@ export async function dispatchTopUpWebhookNotification(
   const { services, log, event, scopeLabel, amountUsd, durationDays, actorLabel } = params;
   try {
     const opsSettings = await services.repo.getOpsSettings();
-    const slackUrl = opsSettings.slackWebhookUrl?.trim() || '';
-    const teamsUrl = opsSettings.teamsWebhookUrl?.trim() || '';
-    if (!slackUrl && !teamsUrl) return;
-
     const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
       .trim()
       .replace(/\/+$/, '');
@@ -59,6 +55,7 @@ export async function dispatchTopUpWebhookNotification(
     let teamsSummary: string;
     let teamsColor: string;
     let teamsBody: string;
+    let severity: AlertSeverity = 'info';
 
     if (event === 'created') {
       slackText =
@@ -88,7 +85,24 @@ export async function dispatchTopUpWebhookNotification(
         `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
         (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
         (noteText ? `\n\n**Decision Note:** ${noteText}` : '');
+    } else if (event === 'auto_approved') {
+      slackText =
+        `Top-Up Auto-Approved: policy:auto_approve granted +${usdStr} (${durationDays}d) for ${scopeLabel}` +
+        (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
+        (params.expiresAt ? `; expires ${params.expiresAt}` : '') +
+        (noteText ? `. Justification: "${noteText}"` : '') +
+        `.`;
+      teamsTitle = `Budget Top-Up Auto-Approved (+${usdStr})`;
+      teamsSummary = `Top-Up Auto-Approved (+${usdStr}) — ${scopeLabel}`;
+      teamsColor = '1E8E3E';
+      teamsBody =
+        `**Decision:** policy:auto_approve` +
+        (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
+        `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
+        (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
+        (noteText ? `\n\n**Justification:** ${noteText}` : '');
     } else if (event === 'rejected') {
+      severity = 'warning';
       slackText =
         `Top-Up Rejected: ${actorLabel} rejected +${usdStr} (${durationDays}d) request for ${scopeLabel}` +
         (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
@@ -102,7 +116,23 @@ export async function dispatchTopUpWebhookNotification(
         (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
         `\n\n**Scope:** ${scopeLabel}\n\n**Requested Amount:** +${usdStr} (${durationDays} days)` +
         (noteText ? `\n\n**Decision Note:** ${noteText}` : '');
+    } else if (event === 'revoked') {
+      severity = 'warning';
+      slackText =
+        `Top-Up Canceled/Revoked: ${actorLabel} canceled or revoked +${usdStr} (${durationDays}d) top-up for ${scopeLabel}` +
+        (params.requesterLabel ? ` (requester: ${params.requesterLabel})` : '') +
+        (noteText ? `. Reason: "${noteText}"` : '') +
+        `.`;
+      teamsTitle = `Budget Top-Up Revoked (+${usdStr})`;
+      teamsSummary = `Top-Up Revoked (+${usdStr}) — ${scopeLabel}`;
+      teamsColor = 'D93025';
+      teamsBody =
+        `**Actor:** ${actorLabel}` +
+        (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
+        `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
+        (noteText ? `\n\n**Reason:** ${noteText}` : '');
     } else {
+      severity = 'warning';
       slackText =
         `Emergency Top-Up Applied: ${actorLabel} applied +${usdStr} (${durationDays}d) emergency boost to ${scopeLabel}` +
         (params.expiresAt ? ` (expires ${params.expiresAt})` : '') +
@@ -117,51 +147,30 @@ export async function dispatchTopUpWebhookNotification(
         (noteText ? `\n\n**Reason:** ${noteText}` : '');
     }
 
-    const deliver = async (channel: 'slack' | 'teams', url: string, payload: unknown) => {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(5_000),
-        });
-        if (!res.ok) {
-          log.warn(
-            { channel, event, statusCode: res.status, scopeLabel, requestId: params.requestId ?? null },
-            'Top-up webhook returned non-2xx status',
-          );
-        }
-      } catch (err) {
-        log.warn(
-          {
-            channel,
-            event,
-            scopeLabel,
-            requestId: params.requestId ?? null,
-            err: err instanceof Error ? err.message : String(err),
-          },
-          'Top-up webhook delivery failed',
-        );
-      }
-    };
-
-    const deliveries: Array<Promise<void>> = [];
-    if (slackUrl && isSafeHttpsIssuerUrl(slackUrl)) {
-      deliveries.push(deliver('slack', slackUrl, { text: slackText }));
-    }
-    if (teamsUrl && isSafeHttpsIssuerUrl(teamsUrl)) {
-      deliveries.push(
-        deliver('teams', teamsUrl, {
-          '@type': 'MessageCard',
-          '@context': 'http://schema.org/extensions',
-          summary: teamsSummary,
-          themeColor: teamsColor,
-          title: teamsTitle,
-          text: teamsBody,
-        }),
-      );
-    }
-    await Promise.all(deliveries);
+    await dispatchAlert(
+      services,
+      {
+        category: 'topup',
+        severity,
+        title: teamsTitle,
+        summary: teamsSummary,
+        text: slackText,
+        markdownBody: teamsBody,
+        themeColor: teamsColor,
+        dedupKey: params.requestId ? `topup:${event}:${params.requestId}` : undefined,
+        metadata: {
+          event,
+          scopeLabel,
+          amountUsd,
+          durationDays,
+          actorLabel,
+          requesterLabel: params.requesterLabel ?? null,
+          expiresAt: params.expiresAt ?? null,
+          requestId: params.requestId ?? null,
+        },
+      },
+      { log, opsSettings },
+    );
   } catch (err) {
     log.warn(
       {
@@ -170,7 +179,7 @@ export async function dispatchTopUpWebhookNotification(
         requestId: params.requestId ?? null,
         err: err instanceof Error ? err.message : String(err),
       },
-      'Top-up webhook notification failed unexpectedly',
+      'Top-up notification failed unexpectedly',
     );
   }
 }
@@ -217,11 +226,16 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
 
+    const opsSettings = await services.repo.getOpsSettings();
+    const buAdminThreshold = opsSettings.topupBuAdminThresholdUsd ?? 0;
+    const orgAdminThreshold = opsSettings.topupOrgAdminThresholdUsd ?? 0;
+
     const computeCanDecide = (t: TopUpRequest): boolean => {
       if (t.status !== 'pending') return false;
       if (!authUser) return true; // dev_open
       if (authUser.userId === t.requesterUserId) return false;
       if (authUser.role === 'org_admin') return true;
+      if (orgAdminThreshold > 0 && t.requestedUsd > orgAdminThreshold) return false;
       if (authUser.role === 'bu_admin') {
         if (t.scopeType === 'bu') return false;
         if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
@@ -229,6 +243,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         return userById?.get(t.scopeId)?.buId === authUser.buId;
       }
       if (authUser.role === 'team_manager') {
+        if (buAdminThreshold > 0 && t.requestedUsd > buAdminThreshold) return false;
         if (t.scopeType === 'bu' || t.scopeType === 'team') return false;
         if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
         return userById?.get(t.scopeId)?.teamId === authUser.teamId;
@@ -259,13 +274,10 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       const userIds = Array.from(
         new Set(pendingTargets.filter((t) => t.scopeType === 'user').map((t) => t.scopeId)),
       );
-      const [opsSettings, redisSnap] = await Promise.all([
-        services.repo.getOpsSettings(),
-        services.budgetEngine.getLiveRedisSpendSnapshot(
-          { orgIds: [], buIds, teamIds, userIds },
-          now,
-        ),
-      ]);
+      const redisSnap = await services.budgetEngine.getLiveRedisSpendSnapshot(
+        { orgIds: [], buIds, teamIds, userIds },
+        now,
+      );
       const monthStartIso = getMonthStartIsoInTz(
         now,
         normalizeTimeZone(opsSettings.defaultResetTimezone),
@@ -349,9 +361,9 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
     const authUser = getAuthenticatedUser(req);
     if (authUser) {
-      if (authUser.role === 'finops_viewer') {
+      if (authUser.role === 'finops_viewer' || authUser.role === 'security_auditor') {
         return reply.code(403).send({
-          error: 'FinOps viewers have read-only access and cannot submit budget top-up requests',
+          error: 'Read-only roles cannot submit budget top-up requests',
           code: 'FORBIDDEN_ROLE',
         });
       }
@@ -459,6 +471,104 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
+    // Policy-driven Auto-Approve: when topupAutoApproveMaxUsd > 0, user-scope request <= cap,
+    // and requester has not already auto-approved in the current calendar month.
+    const opsSettings = await services.repo.getOpsSettings();
+    const autoApproveMaxUsd = opsSettings.topupAutoApproveMaxUsd ?? 0;
+    if (
+      autoApproveMaxUsd > 0 &&
+      input.scopeType === 'user' &&
+      input.requestedUsd <= autoApproveMaxUsd
+    ) {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const monthStartIso = getMonthStartIsoInTz(
+        now,
+        normalizeTimeZone(opsSettings.defaultResetTimezone),
+      );
+      const priorRequests = await services.repo.listTopUpRequests({
+        requesterUserId,
+        scopeType: 'user',
+      });
+      const alreadyAutoApprovedThisMonth = priorRequests.some(
+        (r) =>
+          (r.approverEmail === 'policy:auto_approve' ||
+            (r.decisionNote ?? '').includes('policy:auto_approve')) &&
+          (r.decidedAt ?? r.createdAt) >= monthStartIso,
+      );
+
+      if (!alreadyAutoApprovedThisMonth) {
+        const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
+        const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
+
+        const { created, updatedPolicy } = await services.repo.withTransaction(async () => {
+          const autoCreated = await services.repo.createTopUpRequest({
+            requesterUserId,
+            scopeType: input.scopeType,
+            scopeId: input.scopeId,
+            requestedUsd: input.requestedUsd,
+            durationDays: input.durationDays,
+            justification: input.justification,
+            status: 'approved',
+            approverEmail: 'policy:auto_approve',
+            decisionNote: autoDecisionNote,
+            decidedAt: nowIso,
+            expiresAt,
+            createdAt: nowIso,
+          });
+          const creditedPolicy = await services.repo.applyTopUpToPolicy(
+            input.scopeType,
+            input.scopeId,
+            input.requestedUsd,
+            expiresAt,
+            'policy:auto_approve',
+            autoCreated.requestId,
+          );
+          return { created: autoCreated, updatedPolicy: creditedPolicy };
+        });
+
+        if (updatedPolicy) {
+          await services.budgetEngine.syncPolicyToRedis(updatedPolicy);
+        }
+
+        await recordAdminAudit(services, req, {
+          action: 'topup.auto_approved',
+          targetType: created.scopeType,
+          targetId: created.scopeId,
+          summary: `Auto-approved $${created.requestedUsd} user top-up (${created.requestId}) under $${autoApproveMaxUsd.toFixed(2)} policy ceiling`,
+          after: {
+            requestId: created.requestId,
+            requestedUsd: created.requestedUsd,
+            durationDays: created.durationDays,
+            decidedBy: 'policy:auto_approve',
+            expiresAt: created.expiresAt,
+            topupAutoApproveMaxUsd: autoApproveMaxUsd,
+          },
+        });
+
+        void dispatchTopUpWebhookNotification({
+          services,
+          log: req.log,
+          event: 'auto_approved',
+          scopeLabel: `${created.scopeType}:${created.scopeName || created.scopeId}`,
+          amountUsd: created.requestedUsd,
+          durationDays: created.durationDays,
+          actorLabel: 'policy:auto_approve',
+          requesterLabel: `${requester.displayName} (${requester.email})`,
+          note: created.justification,
+          expiresAt: created.expiresAt,
+          requestId: created.requestId,
+        });
+
+        return reply.code(201).send({
+          ...created,
+          decidedBy: 'policy:auto_approve',
+          autoApproved: true,
+          policy: updatedPolicy,
+        });
+      }
+    }
+
     const created = await services.repo.createTopUpRequest({
       requesterUserId,
       scopeType: input.scopeType,
@@ -469,7 +579,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       status: 'pending',
     });
 
-    // Non-blocking approver notification via configured Slack/Teams webhooks (BUD-05)
+    // Non-blocking approver notification via configured alert channels (BUD-05)
     void dispatchTopUpWebhookNotification({
       services,
       log: req.log,
@@ -561,6 +671,32 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             error:
               'Segregation of duties violation: you cannot approve your own top-up request or your own managed budget envelope.',
             code: 'SELF_APPROVAL_FORBIDDEN',
+          });
+        }
+
+        // Policy-driven Tiered Dollar Approval Ceilings
+        const opsSettings = await services.repo.getOpsSettings();
+        const orgAdminThreshold = opsSettings.topupOrgAdminThresholdUsd ?? 0;
+        const buAdminThreshold = opsSettings.topupBuAdminThresholdUsd ?? 0;
+
+        if (
+          orgAdminThreshold > 0 &&
+          targetReq.requestedUsd > orgAdminThreshold &&
+          authUser.role !== 'org_admin'
+        ) {
+          return reply.code(403).send({
+            error: `Top-up amount ($${targetReq.requestedUsd.toFixed(2)}) exceeds the $${orgAdminThreshold.toFixed(2)} Org Admin escalation ceiling and requires an organization administrator to approve.`,
+            code: 'TOPUP_THRESHOLD_REQUIRES_ORG_ADMIN',
+          });
+        }
+        if (
+          buAdminThreshold > 0 &&
+          targetReq.requestedUsd > buAdminThreshold &&
+          authUser.role === 'team_manager'
+        ) {
+          return reply.code(403).send({
+            error: `Top-up amount ($${targetReq.requestedUsd.toFixed(2)}) exceeds the $${buAdminThreshold.toFixed(2)} BU Admin escalation ceiling and requires a business unit or organization administrator to approve.`,
+            code: 'TOPUP_THRESHOLD_REQUIRES_BU_ADMIN',
           });
         }
       }
@@ -806,5 +942,165 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       policy: updatedPolicy,
       topup: auditRecord,
     });
+  });
+
+  // Cancel a pending top-up request (requester or authorized admin) or revoke an active approved grant early
+  app.delete<{
+    Params: { requestId: string };
+    Querystring: { reason?: string };
+    Body?: { reason?: string };
+  }>('/api/v1/topups/:requestId', async (req, reply) => {
+    const targetReq = await services.repo.getTopUpRequest(req.params.requestId);
+    if (!targetReq) {
+      return reply.code(404).send({ error: 'Top-up request not found', code: 'NOT_FOUND' });
+    }
+    if (targetReq.status !== 'pending' && targetReq.status !== 'approved') {
+      return reply.code(409).send({
+        error: `Top-up request is already '${targetReq.status}' and cannot be canceled or revoked`,
+        code: 'ALREADY_DECIDED',
+      });
+    }
+
+    const authUser = getAuthenticatedUser(req);
+    if (authUser) {
+      if (authUser.role === 'finops_viewer' || authUser.role === 'security_auditor') {
+        return reply.code(403).send({
+          error: 'Read-only roles cannot cancel or revoke top-up requests',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const isRequesterCancelingPending =
+        targetReq.status === 'pending' && authUser.userId === targetReq.requesterUserId;
+
+      if (!isRequesterCancelingPending) {
+        if (authUser.role === 'developer') {
+          return reply.code(403).send({
+            error:
+              targetReq.status === 'approved'
+                ? 'Developers cannot revoke approved top-up grants; contact an administrator'
+                : 'Developers can only cancel their own pending top-up requests',
+            code: 'FORBIDDEN_USER_SCOPE',
+          });
+        }
+        if (authUser.role === 'team_manager') {
+          if (targetReq.scopeType === 'bu') {
+            return reply.code(403).send({
+              error: 'Team managers cannot cancel or revoke business unit top-up requests',
+              code: 'FORBIDDEN_TEAM_SCOPE',
+            });
+          }
+          if (targetReq.scopeType === 'team' && targetReq.scopeId !== authUser.teamId) {
+            return reply.code(403).send({
+              error: 'Team managers can only cancel or revoke top-ups for their own team',
+              code: 'FORBIDDEN_TEAM_SCOPE',
+            });
+          }
+          if (targetReq.scopeType === 'user') {
+            const targetUser = await services.repo.getUser(targetReq.scopeId);
+            if (!targetUser || targetUser.teamId !== authUser.teamId) {
+              return reply.code(403).send({
+                error: 'Team managers can only cancel or revoke top-ups for members of their own team',
+                code: 'FORBIDDEN_TEAM_SCOPE',
+              });
+            }
+          }
+        } else if (authUser.role === 'bu_admin') {
+          if (targetReq.scopeType === 'bu' && targetReq.scopeId !== authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins can only cancel or revoke top-ups for their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+          if (targetReq.scopeType === 'team') {
+            const targetTeam = await services.repo.getTeam(targetReq.scopeId);
+            if (!targetTeam || targetTeam.buId !== authUser.buId) {
+              return reply.code(403).send({
+                error: 'BU admins can only cancel or revoke top-ups for teams in their own business unit',
+                code: 'FORBIDDEN_BU_SCOPE',
+              });
+            }
+          }
+          if (targetReq.scopeType === 'user') {
+            const targetUser = await services.repo.getUser(targetReq.scopeId);
+            if (!targetUser || targetUser.buId !== authUser.buId) {
+              return reply.code(403).send({
+                error: 'BU admins can only cancel or revoke top-ups for users in their own business unit',
+                code: 'FORBIDDEN_BU_SCOPE',
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const bodyReason =
+      req.body && typeof req.body === 'object' && typeof (req.body as { reason?: unknown }).reason === 'string'
+        ? (req.body as { reason: string }).reason.trim()
+        : '';
+    const queryReason = typeof req.query?.reason === 'string' ? req.query.reason.trim() : '';
+    const reason = bodyReason || queryReason || null;
+    const actorEmail = resolveActorEmail(req, 'org-admin@enterprise.local');
+    const priorStatus = targetReq.status;
+
+    const result = await services.repo.cancelOrRevokeTopUpRequest(
+      targetReq.requestId,
+      actorEmail,
+      reason,
+    );
+    if (!result) {
+      return reply.code(409).send({
+        error: 'Top-up request could not be canceled or revoked (state changed concurrently)',
+        code: 'ALREADY_DECIDED',
+      });
+    }
+
+    if (result.policy) {
+      await services.budgetEngine.syncPolicyToRedis(result.policy);
+    }
+
+    await recordAdminAudit(services, req, {
+      action: 'topup.revoked',
+      targetType: targetReq.scopeType,
+      targetId: targetReq.scopeId,
+      summary:
+        priorStatus === 'approved'
+          ? `Revoked active $${result.revokedGrantUsd.toFixed(2)} top-up grant (${targetReq.requestId}) for ${targetReq.scopeType}:${targetReq.scopeId}`
+          : `Canceled pending $${targetReq.requestedUsd.toFixed(2)} top-up request (${targetReq.requestId}) for ${targetReq.scopeType}:${targetReq.scopeId}`,
+      before: {
+        requestId: targetReq.requestId,
+        status: priorStatus,
+        requestedUsd: targetReq.requestedUsd,
+        expiresAt: targetReq.expiresAt,
+      },
+      after: {
+        requestId: result.topup.requestId,
+        status: result.topup.status,
+        revokedGrantUsd: result.revokedGrantUsd,
+        decisionNote: result.topup.decisionNote,
+        activeTopupGrants: result.policy?.activeTopupGrants ?? [],
+      },
+    });
+
+    void dispatchTopUpWebhookNotification({
+      services,
+      log: req.log,
+      event: 'revoked',
+      scopeLabel: `${targetReq.scopeType}:${targetReq.scopeName || targetReq.scopeId}`,
+      amountUsd: priorStatus === 'approved' ? result.revokedGrantUsd || targetReq.requestedUsd : targetReq.requestedUsd,
+      durationDays: targetReq.durationDays,
+      actorLabel: actorEmail,
+      requesterLabel: `${targetReq.requesterName} (${targetReq.requesterEmail})`,
+      note: result.topup.decisionNote,
+      requestId: targetReq.requestId,
+    });
+
+    return {
+      canceled: true,
+      revoked: priorStatus === 'approved',
+      topup: result.topup,
+      policy: result.policy,
+      revokedGrantUsd: result.revokedGrantUsd,
+    };
   });
 }

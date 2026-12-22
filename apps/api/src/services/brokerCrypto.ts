@@ -36,6 +36,21 @@ export interface BrokerJwks {
   keys: BrokerPublicJwk[];
 }
 
+export interface BrokerSigningKeyConfigEntry {
+  kid?: string;
+  privateKeyPem: string;
+  active?: boolean;
+}
+
+interface LoadedBrokerSigningKey {
+  kid: string;
+  privateKey: crypto.KeyObject;
+  publicKey: crypto.KeyObject;
+  publicJwk: BrokerPublicJwk;
+  thumbprint: string;
+  active: boolean;
+}
+
 export interface BrokerAccessTokenClaims {
   iss: typeof BROKER_TOKEN_ISSUER;
   aud: typeof BROKER_TOKEN_AUDIENCE;
@@ -248,76 +263,216 @@ function extractExpectedPathname(expectedUrl: string): string {
   return normalizePath(withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`);
 }
 
+function normalizeKeyPem(raw: string): string {
+  return raw.trim().replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+}
+
+function loadEcP256SigningKey(
+  rawPem: string,
+  kidOverride: string | undefined,
+  active: boolean,
+  sourceLabel: string,
+): LoadedBrokerSigningKey {
+  const pem = normalizeKeyPem(rawPem);
+  if (!pem) {
+    throw new BrokerCryptoError(
+      `${sourceLabel} must include a non-empty privateKeyPem`,
+      'INVALID_BROKER_KEY',
+      500,
+    );
+  }
+  let parsedPrivateKey: crypto.KeyObject;
+  try {
+    parsedPrivateKey = crypto.createPrivateKey(pem);
+  } catch (err) {
+    throw new BrokerCryptoError(
+      `Invalid ${sourceLabel}: ${err instanceof Error ? err.message : String(err)}`,
+      'INVALID_BROKER_KEY',
+      500,
+    );
+  }
+  if (
+    parsedPrivateKey.asymmetricKeyType !== 'ec' ||
+    parsedPrivateKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1'
+  ) {
+    throw new BrokerCryptoError(
+      `${sourceLabel} must be an EC P-256 (prime256v1) private key for ES256 signing`,
+      'INVALID_BROKER_KEY_CURVE',
+      500,
+    );
+  }
+  const publicKey = crypto.createPublicKey(parsedPrivateKey);
+  const exported = publicKey.export({ format: 'jwk' });
+  const baseJwk = validateP256PublicJwk({
+    kty: exported.kty,
+    crv: exported.crv,
+    x: exported.x,
+    y: exported.y,
+  });
+  const thumbprint = computeJwkThumbprint(baseJwk);
+  const kid = kidOverride?.trim() || `agy-bk-${thumbprint.slice(0, 16)}`;
+  return {
+    kid,
+    privateKey: parsedPrivateKey,
+    publicKey,
+    publicJwk: {
+      ...baseJwk,
+      kid,
+      use: 'sig',
+      alg: 'ES256',
+    },
+    thumbprint,
+    active,
+  };
+}
+
 /**
  * Cryptographic foundation for the Zero-Key-Exposure ES256 + RFC 9449 DPoP Token Broker
  * and HMAC-SHA256 citizen national ID deduplication.
+ *
+ * Supports dual-key / multi-key zero-downtime JWKS rotation via optional `BROKER_SIGNING_KEYS_JSON`
+ * (`Array<{ kid?: string, privateKeyPem: string, active?: boolean }>`) alongside the single-key
+ * `BROKER_SIGNING_PRIVATE_KEY_PEM` configuration.
  */
 export class BrokerCryptoService {
-  private readonly privateKey: crypto.KeyObject;
-  private readonly publicKey: crypto.KeyObject;
-  private readonly publicJwk: BrokerPublicJwk;
-  private readonly kid: string;
+  private readonly keys: LoadedBrokerSigningKey[];
+  private readonly keysByKid: Map<string, LoadedBrokerSigningKey>;
+  private readonly activeKey: LoadedBrokerSigningKey;
 
   constructor(
     private readonly config: Pick<
       AppConfig,
       'brokerSigningPrivateKeyPem' | 'citizenIdPepper' | 'nodeEnv'
-    >,
+    > & {
+      brokerSigningKeysJson?: string;
+    },
   ) {
-    const configuredPem = config.brokerSigningPrivateKeyPem.trim();
-    if (configuredPem) {
-      let parsedPrivateKey: crypto.KeyObject;
+    const loaded: LoadedBrokerSigningKey[] = [];
+    const seenByKid = new Map<string, LoadedBrokerSigningKey>();
+    const seenByThumbprint = new Map<string, LoadedBrokerSigningKey>();
+
+    const configuredKeysJson =
+      config.brokerSigningKeysJson !== undefined
+        ? config.brokerSigningKeysJson.trim()
+        : (process.env.BROKER_SIGNING_KEYS_JSON?.trim() ?? '');
+
+    if (configuredKeysJson) {
+      let parsed: unknown;
       try {
-        parsedPrivateKey = crypto.createPrivateKey(configuredPem);
+        parsed = JSON.parse(configuredKeysJson);
       } catch (err) {
         throw new BrokerCryptoError(
-          `Invalid BROKER_SIGNING_PRIVATE_KEY_PEM: ${err instanceof Error ? err.message : String(err)}`,
+          `Invalid BROKER_SIGNING_KEYS_JSON: ${err instanceof Error ? err.message : String(err)}`,
           'INVALID_BROKER_KEY',
           500,
         );
       }
-      if (
-        parsedPrivateKey.asymmetricKeyType !== 'ec' ||
-        parsedPrivateKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1'
-      ) {
+      if (!Array.isArray(parsed) || parsed.length === 0) {
         throw new BrokerCryptoError(
-          'BROKER_SIGNING_PRIVATE_KEY_PEM must be an EC P-256 (prime256v1) private key for ES256 signing',
-          'INVALID_BROKER_KEY_CURVE',
+          'BROKER_SIGNING_KEYS_JSON must be a non-empty JSON array of { kid?, privateKeyPem, active? }',
+          'INVALID_BROKER_KEY',
           500,
         );
       }
-      this.privateKey = parsedPrivateKey;
-      this.publicKey = crypto.createPublicKey(parsedPrivateKey);
-    } else {
-      const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-      this.privateKey = pair.privateKey;
-      this.publicKey = pair.publicKey;
+      for (let i = 0; i < parsed.length; i += 1) {
+        const entry = parsed[i] as Partial<BrokerSigningKeyConfigEntry> | null;
+        if (!entry || typeof entry !== 'object' || typeof entry.privateKeyPem !== 'string') {
+          throw new BrokerCryptoError(
+            `BROKER_SIGNING_KEYS_JSON[${i}] must be an object with string privateKeyPem`,
+            'INVALID_BROKER_KEY',
+            500,
+          );
+        }
+        if (entry.kid !== undefined && typeof entry.kid !== 'string') {
+          throw new BrokerCryptoError(
+            `BROKER_SIGNING_KEYS_JSON[${i}].kid must be a string when provided`,
+            'INVALID_BROKER_KEY',
+            500,
+          );
+        }
+        const key = loadEcP256SigningKey(
+          entry.privateKeyPem,
+          entry.kid,
+          entry.active === true,
+          `BROKER_SIGNING_KEYS_JSON[${i}]`,
+        );
+        const existingKid = seenByKid.get(key.kid);
+        if (existingKid) {
+          if (existingKid.thumbprint !== key.thumbprint) {
+            throw new BrokerCryptoError(
+              `Duplicate broker signing key kid "${key.kid}" with conflicting public keys`,
+              'INVALID_BROKER_KEY',
+              500,
+            );
+          }
+          if (key.active) existingKid.active = true;
+          continue;
+        }
+        seenByKid.set(key.kid, key);
+        seenByThumbprint.set(key.thumbprint, key);
+        loaded.push(key);
+      }
     }
 
-    const exported = this.publicKey.export({ format: 'jwk' });
-    const baseJwk = validateP256PublicJwk({
-      kty: exported.kty,
-      crv: exported.crv,
-      x: exported.x,
-      y: exported.y,
-    });
-    const thumbprint = computeJwkThumbprint(baseJwk);
-    this.kid = `agy-bk-${thumbprint.slice(0, 16)}`;
-    this.publicJwk = {
-      ...baseJwk,
-      kid: this.kid,
-      use: 'sig',
-      alg: 'ES256',
-    };
+    const configuredPem = (config.brokerSigningPrivateKeyPem ?? '').trim();
+    if (configuredPem) {
+      const singleKey = loadEcP256SigningKey(
+        configuredPem,
+        undefined,
+        loaded.length === 0,
+        'BROKER_SIGNING_PRIVATE_KEY_PEM',
+      );
+      if (!seenByThumbprint.has(singleKey.thumbprint) && !seenByKid.has(singleKey.kid)) {
+        seenByKid.set(singleKey.kid, singleKey);
+        seenByThumbprint.set(singleKey.thumbprint, singleKey);
+        loaded.push(singleKey);
+      }
+    }
+
+    if (loaded.length === 0) {
+      const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const exported = pair.publicKey.export({ format: 'jwk' });
+      const baseJwk = validateP256PublicJwk({
+        kty: exported.kty,
+        crv: exported.crv,
+        x: exported.x,
+        y: exported.y,
+      });
+      const thumbprint = computeJwkThumbprint(baseJwk);
+      const kid = `agy-bk-${thumbprint.slice(0, 16)}`;
+      const ephemeral: LoadedBrokerSigningKey = {
+        kid,
+        privateKey: pair.privateKey,
+        publicKey: pair.publicKey,
+        publicJwk: {
+          ...baseJwk,
+          kid,
+          use: 'sig',
+          alg: 'ES256',
+        },
+        thumbprint,
+        active: true,
+      };
+      seenByKid.set(ephemeral.kid, ephemeral);
+      loaded.push(ephemeral);
+    }
+
+    this.keys = loaded;
+    this.keysByKid = seenByKid;
+    this.activeKey = loaded.find((k) => k.active) ?? loaded[0]!;
   }
 
   public getKeyId(): string {
-    return this.kid;
+    return this.activeKey.kid;
+  }
+
+  public getKeyIds(): string[] {
+    return this.keys.map((k) => k.kid);
   }
 
   public getPublicJwks(): BrokerJwks {
     return {
-      keys: [{ ...this.publicJwk }],
+      keys: this.keys.map((k) => ({ ...k.publicJwk })),
     };
   }
 
@@ -327,7 +482,7 @@ export class BrokerCryptoService {
 
   /**
    * Signs a short-lived ES256 device-bound broker access token matching the shared wire contract:
-   * `"agy_bt_" + compactEs256Jwt`.
+   * `"agy_bt_" + compactEs256Jwt` using the active signing key.
    */
   public async signBrokerAccessToken(input: SignBrokerAccessTokenInput): Promise<string> {
     const iat =
@@ -367,7 +522,7 @@ export class BrokerCryptoService {
       .setProtectedHeader({
         alg: 'ES256',
         typ: 'at+jwt',
-        kid: this.kid,
+        kid: this.activeKey.kid,
       })
       .setIssuer(BROKER_TOKEN_ISSUER)
       .setAudience(BROKER_TOKEN_AUDIENCE)
@@ -375,13 +530,14 @@ export class BrokerCryptoService {
       .setJti(jti)
       .setIssuedAt(iat)
       .setExpirationTime(exp)
-      .sign(this.privateKey);
+      .sign(this.activeKey.privateKey);
 
     return `${BROKER_TOKEN_PREFIX}${compactJwt}`;
   }
 
   /**
-   * Verifies a broker access token (`agy_bt_...`) signed by this broker instance's ES256 key.
+   * Verifies a broker access token (`agy_bt_...`) signed by ANY loaded ES256 key in this
+   * broker's JWKS keyset (supports zero-downtime dual-key rotation).
    */
   public async verifyBrokerAccessToken(
     token: string,
@@ -395,57 +551,97 @@ export class BrokerCryptoService {
       );
     }
     const compactJwt = token.slice(BROKER_TOKEN_PREFIX.length);
+    const verifyOptions = {
+      algorithms: ['ES256'] as string[],
+      issuer: BROKER_TOKEN_ISSUER,
+      audience: BROKER_TOKEN_AUDIENCE,
+      typ: 'at+jwt',
+      ...(nowSec !== undefined ? { currentDate: new Date(nowSec * 1000) } : {}),
+    };
+
+    let headerKid: string | undefined;
     try {
-      const { payload } = await jwtVerify(compactJwt, this.publicKey, {
-        algorithms: ['ES256'],
-        issuer: BROKER_TOKEN_ISSUER,
-        audience: BROKER_TOKEN_AUDIENCE,
-        typ: 'at+jwt',
-        ...(nowSec !== undefined ? { currentDate: new Date(nowSec * 1000) } : {}),
-      });
-      const cnf = payload.cnf as { jkt?: unknown } | undefined;
-      if (
-        typeof payload.sub !== 'string' ||
-        typeof payload.email !== 'string' ||
-        typeof payload.org_id !== 'string' ||
-        typeof payload.bu_id !== 'string' ||
-        typeof payload.team_id !== 'string' ||
-        typeof payload.did !== 'string' ||
-        typeof payload.jti !== 'string' ||
-        !cnf ||
-        typeof cnf.jkt !== 'string' ||
-        typeof payload.iat !== 'number' ||
-        typeof payload.exp !== 'number'
-      ) {
-        throw new BrokerCryptoError(
-          'Broker access token is missing required claims',
-          'INVALID_BROKER_TOKEN_CLAIMS',
-          401,
-        );
+      const header = decodeProtectedHeader(compactJwt);
+      if (typeof header.kid === 'string' && header.kid.trim()) {
+        headerKid = header.kid.trim();
       }
-      return {
-        iss: BROKER_TOKEN_ISSUER,
-        aud: BROKER_TOKEN_AUDIENCE,
-        sub: payload.sub,
-        email: payload.email,
-        org_id: payload.org_id,
-        bu_id: payload.bu_id,
-        team_id: payload.team_id,
-        did: payload.did,
-        jti: payload.jti,
-        cnf: { jkt: cnf.jkt },
-        iat: payload.iat,
-        exp: payload.exp,
-        ...(typeof payload.cohort_exp === 'number' ? { cohort_exp: payload.cohort_exp } : {}),
-      };
-    } catch (err) {
-      if (err instanceof BrokerCryptoError) throw err;
+    } catch {
       throw new BrokerCryptoError(
-        `Broker access token verification failed: ${err instanceof Error ? err.message : String(err)}`,
+        'Broker access token protected header is malformed',
         'INVALID_BROKER_TOKEN',
         401,
       );
     }
+
+    const matchedKey = headerKid ? this.keysByKid.get(headerKid) : undefined;
+    const candidateKeys = matchedKey ? [matchedKey] : this.keys;
+
+    let payload: JWTPayload | null = null;
+    let lastError: unknown = null;
+    for (const candidate of candidateKeys) {
+      try {
+        const verified = await jwtVerify(compactJwt, candidate.publicKey, verifyOptions);
+        payload = verified.payload;
+        break;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    if (!payload) {
+      if (lastError instanceof BrokerCryptoError) throw lastError;
+      throw new BrokerCryptoError(
+        `Broker access token verification failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+        'INVALID_BROKER_TOKEN',
+        401,
+      );
+    }
+
+    const cnf = payload.cnf as { jkt?: unknown } | undefined;
+    if (
+      typeof payload.sub !== 'string' ||
+      typeof payload.email !== 'string' ||
+      typeof payload.org_id !== 'string' ||
+      typeof payload.bu_id !== 'string' ||
+      typeof payload.team_id !== 'string' ||
+      typeof payload.did !== 'string' ||
+      typeof payload.jti !== 'string' ||
+      !cnf ||
+      typeof cnf.jkt !== 'string' ||
+      typeof payload.iat !== 'number' ||
+      typeof payload.exp !== 'number'
+    ) {
+      throw new BrokerCryptoError(
+        'Broker access token is missing required claims',
+        'INVALID_BROKER_TOKEN_CLAIMS',
+        401,
+      );
+    }
+    return {
+      iss: BROKER_TOKEN_ISSUER,
+      aud: BROKER_TOKEN_AUDIENCE,
+      sub: payload.sub,
+      email: payload.email,
+      org_id: payload.org_id,
+      bu_id: payload.bu_id,
+      team_id: payload.team_id,
+      did: payload.did,
+      jti: payload.jti,
+      cnf: { jkt: cnf.jkt },
+      iat: payload.iat,
+      exp: payload.exp,
+      ...(typeof payload.cohort_exp === 'number' ? { cohort_exp: payload.cohort_exp } : {}),
+    };
+  }
+
+  /**
+   * Alias for `verifyBrokerAccessToken` accepting any loaded key in the rotation keyset.
+   */
+  public async verifyAccessToken(
+    token: string,
+    nowSec?: number,
+  ): Promise<BrokerAccessTokenClaims> {
+    return this.verifyBrokerAccessToken(token, nowSec);
   }
 
   /**

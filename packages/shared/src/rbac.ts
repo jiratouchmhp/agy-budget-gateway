@@ -1,5 +1,5 @@
 /**
- * Canonical 5-role RBAC capability matrix and Segregation of Duties (SoD) rules
+ * Canonical 6-role RBAC capability matrix and Segregation of Duties (SoD) rules
  * for the Antigravity Enterprise Governance Platform.
  *
  * Single source of truth shared across `@agy/api` (route guards, onboarding,
@@ -34,6 +34,8 @@ export interface RolePermissionMatrixEntry extends RolePermissionEntry {
   canViewModels: boolean;
   canUseGatewaySimulator: boolean;
   canViewSystemHealth: boolean;
+  /** Canonical alias for `canViewSystemHealth`. */
+  canViewHealth: boolean;
   canManageSettingsAndGuardrails: boolean;
   canViewSettingsReadOnly: boolean;
   canManageIdentityAndSync: boolean;
@@ -42,6 +44,10 @@ export interface RolePermissionMatrixEntry extends RolePermissionEntry {
   canManageDevicesAndKeys: boolean;
   canViewFinopsAndToolAudit: boolean;
   canViewSocPromptAudit: boolean;
+  /** Canonical alias for `canViewSocPromptAudit`. */
+  canViewSocAudit: boolean;
+  /** Allows updating SOC case triage status, assignee, resolution notes, and ticket links. */
+  canTriageSocAudit: boolean;
   canViewAdminAudit: boolean;
 
   // Legacy convenience aliases kept strictly accurate for existing consumers
@@ -65,6 +71,8 @@ export const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
     'Views own team spend, edits member caps (non-self), approves team top-ups, manages devices/keys, and runs gateway simulator.',
   finops_viewer:
     'Organization-wide read-only FinOps analytics, spend ledgers, and system health; no budget edits, prompt bodies, or admin audit.',
+  security_auditor:
+    'Organization-wide read-only audit access to Plane B SOC Prompt Audit (with case triage), Plane A FinOps/Tool audit, Plane C Admin Audit, RBAC matrix, and system health; strictly no mutating privileges.',
   developer:
     'Self-serve Developer Portal access for personal virtual keys/devices, quota tracking, model catalog viewing, and top-up requests.',
 };
@@ -87,6 +95,7 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canViewModels: true,
     canUseGatewaySimulator: true,
     canViewSystemHealth: true,
+    canViewHealth: true,
     canManageSettingsAndGuardrails: true,
     canViewSettingsReadOnly: true,
     canManageIdentityAndSync: true,
@@ -95,6 +104,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canManageDevicesAndKeys: true,
     canViewFinopsAndToolAudit: true,
     canViewSocPromptAudit: true,
+    canViewSocAudit: true,
+    canTriageSocAudit: true,
     canViewAdminAudit: true,
     canApprove: true,
     viewSoc: true,
@@ -131,6 +142,7 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canViewModels: true,
     canUseGatewaySimulator: true,
     canViewSystemHealth: true,
+    canViewHealth: true,
     canManageSettingsAndGuardrails: false,
     canViewSettingsReadOnly: true,
     canManageIdentityAndSync: false,
@@ -139,6 +151,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canManageDevicesAndKeys: true,
     canViewFinopsAndToolAudit: true,
     canViewSocPromptAudit: true,
+    canViewSocAudit: true,
+    canTriageSocAudit: true,
     canViewAdminAudit: true,
     canApprove: true,
     viewSoc: true,
@@ -175,6 +189,7 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canViewModels: true,
     canUseGatewaySimulator: true,
     canViewSystemHealth: false,
+    canViewHealth: false,
     canManageSettingsAndGuardrails: false,
     canViewSettingsReadOnly: false,
     canManageIdentityAndSync: false,
@@ -183,6 +198,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canManageDevicesAndKeys: true,
     canViewFinopsAndToolAudit: true,
     canViewSocPromptAudit: false,
+    canViewSocAudit: false,
+    canTriageSocAudit: false,
     canViewAdminAudit: false,
     canApprove: true,
     viewSoc: false,
@@ -219,6 +236,7 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canViewModels: true,
     canUseGatewaySimulator: false,
     canViewSystemHealth: true,
+    canViewHealth: true,
     canManageSettingsAndGuardrails: false,
     canViewSettingsReadOnly: false,
     canManageIdentityAndSync: false,
@@ -227,6 +245,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canManageDevicesAndKeys: false,
     canViewFinopsAndToolAudit: true,
     canViewSocPromptAudit: false,
+    canViewSocAudit: false,
+    canTriageSocAudit: false,
     canViewAdminAudit: false,
     canApprove: false,
     viewSoc: false,
@@ -247,6 +267,53 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     },
   },
   {
+    role: 'security_auditor',
+    label: 'Security Auditor',
+    scope: 'Full Organization (Audit Read-Only & SOC Triage)',
+    summary: ROLE_DESCRIPTIONS.security_auditor,
+    description: ROLE_DESCRIPTIONS.security_auditor,
+    canViewOrgAndFinops: true,
+    canManageOrgAndBus: false,
+    canManageTeams: false,
+    canManageUsers: false,
+    canEditMemberCaps: false,
+    canApproveTopUps: false,
+    canIssueEmergencyTopUp: false,
+    canManageModelsAndVault: false,
+    canViewModels: true,
+    canUseGatewaySimulator: false,
+    canViewSystemHealth: true,
+    canViewHealth: true,
+    canManageSettingsAndGuardrails: false,
+    canViewSettingsReadOnly: false,
+    canManageIdentityAndSync: false,
+    canViewIdentityReadOnly: false,
+    canViewRolesMatrix: true,
+    canManageDevicesAndKeys: false,
+    canViewFinopsAndToolAudit: true,
+    canViewSocPromptAudit: true,
+    canViewSocAudit: true,
+    canTriageSocAudit: true,
+    canViewAdminAudit: true,
+    canApprove: false,
+    viewSoc: true,
+    manageModelsAndOps: false,
+    manageBudgets: false,
+    developerPortal: true,
+    canEditOrgStructure: false,
+    permissions: {
+      viewOverview: true,
+      manageHierarchy: false,
+      manageBudgets: false,
+      approveTopups: false,
+      manageModelsAndOps: false,
+      manageIdentityAndOnboarding: false,
+      viewFinopsLogs: true,
+      viewSocAuditLogs: true,
+      useDeveloperPortal: true,
+    },
+  },
+  {
     role: 'developer',
     label: 'Developer',
     scope: 'Own Account',
@@ -263,6 +330,7 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canViewModels: true,
     canUseGatewaySimulator: false,
     canViewSystemHealth: false,
+    canViewHealth: false,
     canManageSettingsAndGuardrails: false,
     canViewSettingsReadOnly: false,
     canManageIdentityAndSync: false,
@@ -271,6 +339,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canManageDevicesAndKeys: false,
     canViewFinopsAndToolAudit: false,
     canViewSocPromptAudit: false,
+    canViewSocAudit: false,
+    canTriageSocAudit: false,
     canViewAdminAudit: false,
     canApprove: false,
     viewSoc: false,
@@ -338,5 +408,11 @@ export const SEGREGATION_OF_DUTIES_RULES: Array<{
     title: 'Anti-escalation & Business Unit boundary',
     description:
       'BU Admins cannot create, edit, reset passwords for, or offboard Org Admin users or any users outside their own Business Unit.',
+  },
+  {
+    id: 'security_auditor_read_only_separation',
+    title: 'Security Auditor read-only separation',
+    description:
+      'Security Auditors have organization-wide visibility across Plane B SOC Prompt Audit (with case triage), Plane A FinOps/Tool audit, Plane C Admin Audit, RBAC matrix, and system health, but are strictly prohibited from mutating budgets, users, policies, models, IdP configs, keys, devices, or top-up approvals.',
   },
 ];

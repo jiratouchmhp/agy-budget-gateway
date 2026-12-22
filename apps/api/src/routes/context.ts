@@ -465,9 +465,84 @@ export function resolveActorEmail(
   return bodyOverride?.trim() || fallback;
 }
 
+function extractAuditClientIp(req: FastifyRequest): string | null {
+  const rawFwd = req.headers['x-forwarded-for'];
+  const firstFwd = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd)?.split(',')[0]?.trim();
+  const raw = (firstFwd || req.ip || '').trim();
+  return raw ? raw.slice(0, 64) : null;
+}
+
+function extractAuditUserAgent(req: FastifyRequest): string | null {
+  const raw = req.headers['user-agent'];
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+  return val ? val.slice(0, 256) : null;
+}
+
+function extractAuditRequestId(req: FastifyRequest): string | null {
+  if (typeof req.id === 'string' && req.id.trim().length > 0) {
+    return req.id.trim().slice(0, 128);
+  }
+  const raw = req.headers['x-request-id'];
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+  return val ? val.slice(0, 128) : null;
+}
+
+function extractBuIdFromPayload(val: unknown): string | null {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
+  const candidate = (val as { buId?: unknown }).buId;
+  if (typeof candidate === 'string' && candidate.trim().length > 0 && candidate.trim() !== 'system') {
+    return candidate.trim();
+  }
+  return null;
+}
+
+async function inferAuditBuId(
+  services: AppServices,
+  entry: {
+    targetType: string;
+    targetId: string;
+    before?: unknown;
+    after?: unknown;
+    buId?: string | null;
+  },
+  authUser: User | undefined,
+): Promise<string | null> {
+  if (entry.buId !== undefined) {
+    const trimmed = entry.buId?.trim() ?? '';
+    return trimmed && trimmed !== 'system' ? trimmed : null;
+  }
+  const fromAfter = extractBuIdFromPayload(entry.after);
+  if (fromAfter) return fromAfter;
+  const fromBefore = extractBuIdFromPayload(entry.before);
+  if (fromBefore) return fromBefore;
+
+  const targetType = entry.targetType.trim().toLowerCase();
+  const targetId = entry.targetId.trim();
+  if (targetType === 'bu' && targetId && targetId !== 'org' && targetId !== 'system') {
+    return targetId;
+  }
+  if (targetType === 'team' && targetId) {
+    const team = await services.repo.getTeam(targetId).catch(() => null);
+    if (team?.buId) return team.buId;
+  } else if (targetType === 'user' && targetId && !targetId.startsWith('sa:')) {
+    const user = await services.repo.getUser(targetId).catch(() => null);
+    if (user?.buId && user.buId !== 'system') return user.buId;
+  } else if (targetType === 'service_account' && targetId) {
+    const sa = await services.repo.getServiceAccount(targetId).catch(() => null);
+    if (sa?.buId) return sa.buId;
+  }
+
+  if (authUser?.buId && authUser.buId !== 'system') {
+    return authUser.buId;
+  }
+  return null;
+}
+
 /**
- * Records an append-only administrative audit event (best-effort so logging errors
- * never mask or abort committed control-plane changes).
+ * Records an append-only administrative audit event with forensic request metadata
+ * (`clientIp`, `userAgent`, `authSource`, `requestId`, `buId`) and emits a single-line
+ * structured JSON SIEM log (`agy_siem_event: "admin_audit"`) to stdout/Cloud Logging.
+ * Best-effort so logging errors never mask or abort committed control-plane changes.
  */
 export async function recordAdminAudit(
   services: AppServices,
@@ -479,12 +554,25 @@ export async function recordAdminAudit(
     summary: string;
     before?: unknown;
     after?: unknown;
+    buId?: string | null;
+    actorEmail?: string;
+    actorRole?: string;
+    authSource?: string;
   },
 ): Promise<void> {
   try {
     const authUser = getAuthenticatedUser(req);
-    const actorEmail = resolveActorEmail(req, 'dev-admin@local');
-    const actorRole = authUser?.role ?? 'org_admin';
+    const actorEmail = entry.actorEmail?.trim() || resolveActorEmail(req, 'dev-admin@local');
+    const actorRole = entry.actorRole?.trim() || authUser?.role || 'org_admin';
+    const clientIp = extractAuditClientIp(req);
+    const userAgent = extractAuditUserAgent(req);
+    const requestId = extractAuditRequestId(req);
+    const authSource =
+      entry.authSource?.trim() ||
+      getAuthenticatedSource(req) ||
+      (getIapIdentity(req) ? 'iap' : services.config.authMode === 'dev_open' ? 'dev_open' : 'unknown');
+    const buId = await inferAuditBuId(services, entry, authUser);
+
     const serialize = (val: unknown): string | null => {
       if (val === undefined || val === null) return null;
       try {
@@ -494,7 +582,7 @@ export async function recordAdminAudit(
         return null;
       }
     };
-    await services.repo.recordAdminAuditEvent({
+    const saved = await services.repo.recordAdminAuditEvent({
       actorEmail,
       actorRole,
       action: entry.action,
@@ -503,7 +591,31 @@ export async function recordAdminAudit(
       summary: entry.summary,
       beforeJson: serialize(entry.before),
       afterJson: serialize(entry.after),
+      clientIp,
+      userAgent,
+      authSource,
+      requestId,
+      buId,
     });
+
+    const siemLine = JSON.stringify({
+      severity: 'NOTICE',
+      agy_siem_event: 'admin_audit',
+      auditId: saved.auditId,
+      eventTs: saved.eventTs,
+      actorEmail: saved.actorEmail,
+      actorRole: saved.actorRole,
+      action: saved.action,
+      targetType: saved.targetType,
+      targetId: saved.targetId,
+      summary: saved.summary,
+      clientIp: saved.clientIp ?? null,
+      userAgent: saved.userAgent ?? null,
+      authSource: saved.authSource ?? null,
+      requestId: saved.requestId ?? null,
+      buId: saved.buId ?? null,
+    });
+    process.stdout.write(`${siemLine}\n`);
   } catch (err) {
     console.warn(
       '[AdminAudit] Non-fatal audit write error:',

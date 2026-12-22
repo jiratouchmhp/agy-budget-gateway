@@ -15,6 +15,7 @@ import {
   type EcP256PublicJwk,
   type MdmBundleResponse,
   type PartnerHandoffResponse,
+  type UserRole,
 } from '@agy/shared';
 import { computeJwkThumbprint } from '../services/brokerCrypto.js';
 import type { FetchImpl } from '../services/litellmClient.js';
@@ -141,7 +142,7 @@ function makePkcePair(): { codeVerifier: string; codeChallenge: string } {
 
 async function buildSessionCookie(
   built: BuiltApp,
-  user: { userId: string; email: string; role: 'developer' | 'team_manager' | 'bu_admin' | 'org_admin' | 'finops_viewer' },
+  user: { userId: string; email: string; role: UserRole },
 ): Promise<string> {
   const token = await createSessionToken(user, built.services.sessionSecret);
   return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`;

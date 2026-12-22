@@ -152,8 +152,10 @@ export function Sidebar({
   const effectiveRole: UserRole | null =
     !whoAmI?.authenticated && capabilities?.authMode === 'dev_open' ? 'org_admin' : rawRole;
   const roleCaps = getRoleCapabilities(effectiveRole);
+  const isSecurityAuditor = effectiveRole === 'security_auditor';
 
   const showOpsConsole = canAccessOpsConsole && roleCaps.canViewOrgAndFinops;
+  const showBudgetsWorkspace = !isSecurityAuditor;
   const showIdentity =
     canViewIdentity && (roleCaps.canManageIdentityAndSync || roleCaps.canViewIdentityReadOnly);
   const showRoles = roleCaps.canViewRolesMatrix;
@@ -176,12 +178,14 @@ export function Sidebar({
     },
   ];
 
-  const gatewayItems: Array<{ id: GatewayTab; label: string }> = [
-    { id: 'models', label: roleCaps.canManageModelsAndVault ? 'Models & Vault' : 'Models' },
-    ...(showConsole ? [{ id: 'console' as const, label: 'Test Console' }] : []),
-    ...(showHealth ? [{ id: 'health' as const, label: 'System Health' }] : []),
-    ...(showSettings ? [{ id: 'ops' as const, label: 'Guardrails & Settings' }] : []),
-  ];
+  const gatewayItems: Array<{ id: GatewayTab; label: string }> = isSecurityAuditor
+    ? [...(showHealth ? [{ id: 'health' as const, label: 'System Health' }] : [])]
+    : [
+        { id: 'models', label: roleCaps.canManageModelsAndVault ? 'Models & Vault' : 'Models' },
+        ...(showConsole ? [{ id: 'console' as const, label: 'Test Console' }] : []),
+        ...(showHealth ? [{ id: 'health' as const, label: 'System Health' }] : []),
+        ...(showSettings ? [{ id: 'ops' as const, label: 'Guardrails & Settings' }] : []),
+      ];
 
   const accessItems: Array<{ id: AccessTab; label: string }> = [
     ...(showIdentity ? [{ id: 'identity' as const, label: 'Identity & SSO' }] : []),
@@ -206,7 +210,13 @@ export function Sidebar({
     if (activeSection === group && mode === 'admin') {
       setExpanded((prev) => ({ ...prev, [group]: !prev[group] }));
     } else {
-      onSelectSection(group);
+      if (isSecurityAuditor && group === 'gateway') {
+        onSelectGatewayTab('health');
+      } else if (isSecurityAuditor && group === 'access') {
+        onSelectAccessTab('audit');
+      } else {
+        onSelectSection(group);
+      }
       setExpanded((prev) => ({ ...prev, [group]: true }));
     }
   }
@@ -284,140 +294,144 @@ export function Sidebar({
                 <span className="flex-1 truncate text-left">Dashboard</span>
               </button>
 
-              {/* Budgets Accordion */}
-              <div>
-                <button
-                  type="button"
-                  id={isMobile ? undefined : 'nav-budgets'}
-                  data-testid={isMobile ? undefined : 'nav-budgets'}
-                  aria-expanded={expanded.budgets}
-                  onClick={() => handleGroupTrigger('budgets')}
-                  className={cn(
-                    'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                    activeSection === 'budgets'
-                      ? 'bg-well text-ink'
-                      : 'text-mid hover:bg-well/60 hover:text-ink',
-                  )}
-                >
-                  <Wallet
+              {/* Budgets Accordion (hidden for read-only security_auditor role) */}
+              {showBudgetsWorkspace ? (
+                <div>
+                  <button
+                    type="button"
+                    id={isMobile ? undefined : 'nav-budgets'}
+                    data-testid={isMobile ? undefined : 'nav-budgets'}
+                    aria-expanded={expanded.budgets}
+                    onClick={() => handleGroupTrigger('budgets')}
                     className={cn(
-                      'size-4 shrink-0',
-                      activeSection === 'budgets' ? 'text-ink' : 'text-muted',
+                      'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                      activeSection === 'budgets'
+                        ? 'bg-well text-ink'
+                        : 'text-mid hover:bg-well/60 hover:text-ink',
                     )}
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  <span className="flex-1 truncate text-left">Budgets</span>
-                  {pendingTopupsCount > 0 ? (
-                    <span
-                      data-testid={isMobile ? undefined : 'nav-topups-badge'}
-                      className="preline-badge-count"
-                    >
-                      {pendingTopupsCount > 99 ? '99+' : pendingTopupsCount}
-                    </span>
-                  ) : null}
-                  <ChevronDown
-                    className={cn(
-                      'size-3.5 shrink-0 text-muted transition-transform duration-150',
-                      expanded.budgets && 'rotate-180',
-                    )}
-                    strokeWidth={1.8}
-                    aria-hidden="true"
-                  />
-                </button>
+                  >
+                    <Wallet
+                      className={cn(
+                        'size-4 shrink-0',
+                        activeSection === 'budgets' ? 'text-ink' : 'text-muted',
+                      )}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate text-left">Budgets</span>
+                    {pendingTopupsCount > 0 ? (
+                      <span
+                        data-testid={isMobile ? undefined : 'nav-topups-badge'}
+                        className="preline-badge-count"
+                      >
+                        {pendingTopupsCount > 99 ? '99+' : pendingTopupsCount}
+                      </span>
+                    ) : null}
+                    <ChevronDown
+                      className={cn(
+                        'size-3.5 shrink-0 text-muted transition-transform duration-150',
+                        expanded.budgets && 'rotate-180',
+                      )}
+                      strokeWidth={1.8}
+                      aria-hidden="true"
+                    />
+                  </button>
 
-                {expanded.budgets ? (
-                  <div className="mt-1 ml-[19px] space-y-0.5 border-l border-line pl-3">
-                    {budgetsItems.map((child) => {
-                      const isChildActive = activeSection === 'budgets' && budgetsTab === child.id;
-                      return (
-                        <button
-                          key={child.id}
-                          type="button"
-                          onClick={() => {
-                            onSelectBudgetsTab(child.id);
-                            closeIfMobile?.();
-                          }}
-                          className={cn(
-                            'flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                            isChildActive
-                              ? 'bg-well font-medium text-ink'
-                              : 'text-mid hover:bg-well/55 hover:text-ink',
-                          )}
-                        >
-                          <span className="truncate">{child.label}</span>
-                          {child.count !== undefined ? (
-                            <span className="preline-badge-count">
-                              {child.count > 99 ? '99+' : child.count}
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </div>
+                  {expanded.budgets ? (
+                    <div className="mt-1 ml-[19px] space-y-0.5 border-l border-line pl-3">
+                      {budgetsItems.map((child) => {
+                        const isChildActive = activeSection === 'budgets' && budgetsTab === child.id;
+                        return (
+                          <button
+                            key={child.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectBudgetsTab(child.id);
+                              closeIfMobile?.();
+                            }}
+                            className={cn(
+                              'flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                              isChildActive
+                                ? 'bg-well font-medium text-ink'
+                                : 'text-mid hover:bg-well/55 hover:text-ink',
+                            )}
+                          >
+                            <span className="truncate">{child.label}</span>
+                            {child.count !== undefined ? (
+                              <span className="preline-badge-count">
+                                {child.count > 99 ? '99+' : child.count}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               {/* Gateway Accordion */}
-              <div>
-                <button
-                  type="button"
-                  id={isMobile ? undefined : 'nav-gateway'}
-                  data-testid={isMobile ? undefined : 'nav-gateway'}
-                  aria-expanded={expanded.gateway}
-                  onClick={() => handleGroupTrigger('gateway')}
-                  className={cn(
-                    'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                    activeSection === 'gateway'
-                      ? 'bg-well text-ink'
-                      : 'text-mid hover:bg-well/60 hover:text-ink',
-                  )}
-                >
-                  <Cpu
+              {gatewayItems.length > 0 ? (
+                <div>
+                  <button
+                    type="button"
+                    id={isMobile ? undefined : 'nav-gateway'}
+                    data-testid={isMobile ? undefined : 'nav-gateway'}
+                    aria-expanded={expanded.gateway}
+                    onClick={() => handleGroupTrigger('gateway')}
                     className={cn(
-                      'size-4 shrink-0',
-                      activeSection === 'gateway' ? 'text-ink' : 'text-muted',
+                      'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                      activeSection === 'gateway'
+                        ? 'bg-well text-ink'
+                        : 'text-mid hover:bg-well/60 hover:text-ink',
                     )}
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  <span className="flex-1 truncate text-left">Gateway</span>
-                  <ChevronDown
-                    className={cn(
-                      'size-3.5 shrink-0 text-muted transition-transform duration-150',
-                      expanded.gateway && 'rotate-180',
-                    )}
-                    strokeWidth={1.8}
-                    aria-hidden="true"
-                  />
-                </button>
+                  >
+                    <Cpu
+                      className={cn(
+                        'size-4 shrink-0',
+                        activeSection === 'gateway' ? 'text-ink' : 'text-muted',
+                      )}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate text-left">Gateway</span>
+                    <ChevronDown
+                      className={cn(
+                        'size-3.5 shrink-0 text-muted transition-transform duration-150',
+                        expanded.gateway && 'rotate-180',
+                      )}
+                      strokeWidth={1.8}
+                      aria-hidden="true"
+                    />
+                  </button>
 
-                {expanded.gateway ? (
-                  <div className="mt-1 ml-[19px] space-y-0.5 border-l border-line pl-3">
-                    {gatewayItems.map((child) => {
-                      const isChildActive = activeSection === 'gateway' && gatewayTab === child.id;
-                      return (
-                        <button
-                          key={child.id}
-                          type="button"
-                          onClick={() => {
-                            onSelectGatewayTab(child.id);
-                            closeIfMobile?.();
-                          }}
-                          className={cn(
-                            'flex h-8 w-full items-center rounded-lg px-2.5 text-left text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                            isChildActive
-                              ? 'bg-well font-medium text-ink'
-                              : 'text-mid hover:bg-well/55 hover:text-ink',
-                          )}
-                        >
-                          <span className="truncate">{child.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </div>
+                  {expanded.gateway ? (
+                    <div className="mt-1 ml-[19px] space-y-0.5 border-l border-line pl-3">
+                      {gatewayItems.map((child) => {
+                        const isChildActive = activeSection === 'gateway' && gatewayTab === child.id;
+                        return (
+                          <button
+                            key={child.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectGatewayTab(child.id);
+                              closeIfMobile?.();
+                            }}
+                            className={cn(
+                              'flex h-8 w-full items-center rounded-lg px-2.5 text-left text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                              isChildActive
+                                ? 'bg-well font-medium text-ink'
+                                : 'text-mid hover:bg-well/55 hover:text-ink',
+                            )}
+                          >
+                            <span className="truncate">{child.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               {/* Access Accordion (or Audit & Traces direct link for non-admin viewers) */}
               {hasAccessAccordion ? (
@@ -587,7 +601,7 @@ export function Sidebar({
                 />
               </div>
 
-              {!(activeSection === 'budgets' && budgetsTab === 'structure') ? (
+              {showBudgetsWorkspace && !(activeSection === 'budgets' && budgetsTab === 'structure') ? (
                 <button
                   type="button"
                   onClick={() => {

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ const (
 	DefaultRefreshLeadTime       = 2 * time.Minute
 	DefaultPermanentErrorBackoff = 60 * time.Second
 	MaxProxyRequestBodySize      = 64 * 1024 * 1024 // 64 MiB
+	MinClientVersionHeader       = "X-AGY-Min-Client-Version"
 )
 
 // TokenRefreshResponse matches Control Plane POST /api/v1/broker/token & Gateway /agy-broker/token.
@@ -46,6 +48,9 @@ type HealthResponse struct {
 	TokenExpiresInSec int64  `json:"tokenExpiresInSec"`
 	LastErrorCode     string `json:"lastErrorCode,omitempty"`
 	LastErrorMessage  string `json:"lastErrorMessage,omitempty"`
+	MinClientVersion  string `json:"minClientVersion,omitempty"`
+	UpgradeRequired   bool   `json:"upgradeRequired,omitempty"`
+	UpgradeHint       string `json:"upgradeHint,omitempty"`
 }
 
 // BrokerRefreshError captures actionable broker /token failure classifications.
@@ -94,6 +99,10 @@ type TokenManager struct {
 	lastErrorMessage  string
 	permanentErr      *BrokerRefreshError
 	permanentErrUntil time.Time
+	minClientVersion  string
+	upgradeRequired   bool
+	upgradeHint       string
+	lastLoggedMinVer  string
 }
 
 func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *http.Client) (*TokenManager, error) {
@@ -180,6 +189,50 @@ func (m *TokenManager) SnapshotHealth() HealthResponse {
 		TokenExpiresInSec: rem,
 		LastErrorCode:     m.lastErrorCode,
 		LastErrorMessage:  m.lastErrorMessage,
+		MinClientVersion:  m.minClientVersion,
+		UpgradeRequired:   m.upgradeRequired,
+		UpgradeHint:       m.upgradeHint,
+	}
+}
+
+// RecordMinClientVersion inspects X-AGY-Min-Client-Version (and optional HTTP 426 flag)
+// and updates proxy health/upgrade-hint state + logs an actionable upgrade notice once per min version.
+func (m *TokenManager) RecordMinClientVersion(minVersion string, statusUpgradeRequired bool) {
+	cleaned := strings.TrimSpace(minVersion)
+	if cleaned == "" && !statusUpgradeRequired {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cleaned != "" {
+		m.minClientVersion = cleaned
+	}
+	needsUpgrade := statusUpgradeRequired || (cleaned != "" && compareSemver(Version, cleaned) < 0)
+	if needsUpgrade {
+		m.upgradeRequired = true
+		if cleaned != "" {
+			m.upgradeHint = fmt.Sprintf(
+				"agy-connect %s is below minimum supported version %s — run 'agy-connect update' to upgrade.",
+				Version, cleaned,
+			)
+		} else {
+			m.upgradeHint = fmt.Sprintf(
+				"agy-connect %s is outdated (HTTP 426 Upgrade Required) — run 'agy-connect update' to upgrade.",
+				Version,
+			)
+		}
+		logKey := cleaned
+		if logKey == "" {
+			logKey = "426"
+		}
+		if m.lastLoggedMinVer != logKey {
+			m.lastLoggedMinVer = logKey
+			fmt.Fprintf(os.Stderr, "[WARN] %s\n", m.upgradeHint)
+		}
+	} else if cleaned != "" {
+		m.upgradeRequired = false
+		m.upgradeHint = ""
 	}
 }
 
@@ -364,7 +417,19 @@ func (m *TokenManager) executeTokenRefresh(
 	if err != nil {
 		return nil, fmt.Errorf("read /token response: %w", err)
 	}
+
+	minClientVer := strings.TrimSpace(resp.Header.Get(MinClientVersionHeader))
+	if minClientVer == "" && resp.StatusCode == http.StatusUpgradeRequired {
+		minClientVer = extractMinClientVersionFromBody(respBody)
+	}
+	if minClientVer != "" || resp.StatusCode == http.StatusUpgradeRequired {
+		m.RecordMinClientVersion(minClientVer, resp.StatusCode == http.StatusUpgradeRequired)
+	}
+
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUpgradeRequired {
+			return nil, classifyUpgradeRequiredError(minClientVer, respBody, portalURL)
+		}
 		if classified := classifyBrokerRefreshError(resp.StatusCode, respBody, portalURL); classified != nil {
 			return nil, classified
 		}
@@ -421,6 +486,52 @@ func extractBrokerErrorCodeAndMsg(rawBody []byte) (code string, serverMsg string
 		}
 	}
 	return code, serverMsg
+}
+
+func extractMinClientVersionFromBody(rawBody []byte) string {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return ""
+	}
+	for _, key := range []string{"minClientVersion", "minSupportedVersion", "minimumVersion"} {
+		if v, ok := obj[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func classifyUpgradeRequiredError(minClientVer string, rawBody []byte, portalURL string) *BrokerRefreshError {
+	code, serverMsg := extractBrokerErrorCodeAndMsg(rawBody)
+	if code == "" {
+		code = "CLIENT_UPGRADE_REQUIRED"
+	}
+	var msg string
+	if strings.TrimSpace(minClientVer) != "" {
+		msg = fmt.Sprintf(
+			"Your agy-connect client (v%s) is below the minimum supported version (%s). Run 'agy-connect update' to upgrade.",
+			Version, strings.TrimSpace(minClientVer),
+		)
+	} else if serverMsg != "" {
+		msg = serverMsg + " Run 'agy-connect update' to upgrade."
+	} else {
+		msg = fmt.Sprintf(
+			"Your agy-connect client (v%s) requires an upgrade (HTTP 426). Run 'agy-connect update' to upgrade.",
+			Version,
+		)
+	}
+	return &BrokerRefreshError{
+		HTTPStatus:      http.StatusUpgradeRequired,
+		GRPCStatus:      "FAILED_PRECONDITION",
+		Code:            code,
+		Message:         msg,
+		ControlPlaneURL: portalURL,
+		Permanent:       true,
+	}
 }
 
 func classifyBrokerRefreshError(httpStatus int, rawBody []byte, portalURL string) *BrokerRefreshError {
@@ -710,6 +821,9 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 11. Auto-invalidate RAM token immediately on upstream HTTP 401 so the next request refreshes.
 	if upResp.StatusCode == http.StatusUnauthorized {
 		p.tokens.Invalidate(accessToken)
+	}
+	if minVer := strings.TrimSpace(upResp.Header.Get(MinClientVersionHeader)); minVer != "" || upResp.StatusCode == http.StatusUpgradeRequired {
+		p.tokens.RecordMinClientVersion(minVer, upResp.StatusCode == http.StatusUpgradeRequired)
 	}
 
 	var obs *StreamUsageObserver

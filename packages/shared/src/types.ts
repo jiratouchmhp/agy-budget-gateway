@@ -63,7 +63,8 @@ export type UserRole =
   | 'team_manager'
   | 'bu_admin'
   | 'org_admin'
-  | 'finops_viewer';
+  | 'finops_viewer'
+  | 'security_auditor';
 
 export type UserStatus = 'active' | 'suspended' | 'offboarded';
 
@@ -376,6 +377,18 @@ export interface BudgetPolicy {
   maxParallelRequests?: number | null;
   /** Optional model allowlist for this scope (null/empty = inherit all org-enabled models). */
   allowedModelIds?: string[] | null;
+  /** Optional MCP server allowlist enforced for this scope (null/empty = inherit all). */
+  allowedMcpServers?: string[] | null;
+  /** Optional MCP server blocklist enforced for this scope. */
+  blockedMcpServers?: string[] | null;
+  /** Optional explicit tool name blocklist enforced for this scope. */
+  blockedTools?: string[] | null;
+  /** Optional maximum estimated tokens allowed for declared tool schemas per request. */
+  maxToolSchemaEstTokens?: number | null;
+  /** Optional maximum input tokens permitted per single request. */
+  maxInputTokensPerRequest?: number | null;
+  /** Optional maximum estimated USD cost permitted per single request. */
+  maxCostUsdPerRequest?: number | null;
   updatedBy: string | null;
   updatedAt: string;
 }
@@ -397,8 +410,16 @@ export interface UpsertBudgetPolicyInput {
   rpmLimit?: number | null;
   maxParallelRequests?: number | null;
   allowedModelIds?: string[] | null;
+  allowedMcpServers?: string[] | null;
+  blockedMcpServers?: string[] | null;
+  blockedTools?: string[] | null;
+  maxToolSchemaEstTokens?: number | null;
+  maxInputTokensPerRequest?: number | null;
+  maxCostUsdPerRequest?: number | null;
   updatedBy?: string;
 }
+
+export type UpdateBudgetPolicyInput = UpsertBudgetPolicyInput;
 
 export interface BulkApplyBudgetInput {
   teamId?: string;
@@ -515,6 +536,8 @@ export interface ModelCatalogEntry {
   longContextThreshold: number;
   longContextMultiplier: number;
   downgradeTargetModelId: string | null;
+  /** Optional ordered failover/fallback model IDs tried if this model is unavailable or throttled. */
+  fallbackModelIds?: string[] | null;
   /** True when the live LiteLLM Gateway actively serves this model via `/v1/models` (undefined when offline). */
   servedByGateway?: boolean;
   deploymentBackend?: ModelDeploymentBackend;
@@ -555,6 +578,7 @@ export interface CreateModelCatalogInput {
   longContextThreshold?: number;
   longContextMultiplier?: number;
   downgradeTargetModelId?: string | null;
+  fallbackModelIds?: string[] | null;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
   upstreamModelId?: string | null;
@@ -596,6 +620,7 @@ export interface UpdateModelCatalogInput {
   longContextThreshold?: number;
   longContextMultiplier?: number;
   downgradeTargetModelId?: string | null;
+  fallbackModelIds?: string[] | null;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
   upstreamModelId?: string | null;
@@ -621,6 +646,9 @@ export interface UpdateModelCatalogInput {
   verificationToken?: string;
   complianceAcknowledged?: boolean;
 }
+
+export type CreateModelInput = CreateModelCatalogInput;
+export type UpdateModelInput = UpdateModelCatalogInput;
 
 /** Provider credential vault metadata (NEVER includes raw secret material). */
 export interface ProviderCredential {
@@ -956,6 +984,14 @@ export interface OpsSettings {
   displayCurrency?: DisplayCurrency;
   /** Units of displayCurrency per 1 USD (e.g. 35.0 for THB, 1.0 for USD). */
   exchangeRateToUsd?: number;
+  /** Optional max USD threshold for automatic top-up approval (null/0 = disabled). */
+  topupAutoApproveMaxUsd?: number | null;
+  /** Optional USD threshold above which top-up requests escalate to a BU Admin. */
+  topupBuAdminThresholdUsd?: number | null;
+  /** Optional USD threshold above which top-up requests escalate to an Org Admin. */
+  topupOrgAdminThresholdUsd?: number | null;
+  /** Optional minimum required Antigravity / agy-connect client semver (null = disabled). */
+  minClientVersion?: string | null;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1002,6 +1038,10 @@ export interface UpdateOpsSettingsInput {
   hostedCloudIdeUrl?: string | null;
   displayCurrency?: DisplayCurrency;
   exchangeRateToUsd?: number;
+  topupAutoApproveMaxUsd?: number | null;
+  topupBuAdminThresholdUsd?: number | null;
+  topupOrgAdminThresholdUsd?: number | null;
+  minClientVersion?: string | null;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -1164,6 +1204,12 @@ export interface IdpSourceConfig {
   oidcScopes: string;
   oidcAcrValues: string;
   oidcCitizenIdClaim: string;
+  /** Optional Secret Manager or env-var reference for this IdP source's OIDC client secret. */
+  clientSecretRef?: string | null;
+  /** Whether SCIM 2.0 push provisioning is enabled for this IdP source. */
+  scimEnabled?: boolean;
+  /** Computed flag indicating whether a SCIM bearer token hash is stored (never exposes hash). */
+  scimTokenConfigured?: boolean;
   allowLocalSelfRegistration: boolean;
   unmappedUserPolicy: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
@@ -1201,6 +1247,8 @@ export interface CreateIdpSourceInput {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  clientSecretRef?: string | null;
+  scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
@@ -1228,6 +1276,8 @@ export interface UpdateIdpSourceInput {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  clientSecretRef?: string | null;
+  scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
@@ -1506,6 +1556,8 @@ export interface IdpSourceStatusItem {
   autoOffboardEnabled: boolean;
   syncIntervalMinutes: number;
   unmappedUserPolicy: UnmappedUserPolicy;
+  scimEnabled?: boolean;
+  scimTokenConfigured?: boolean;
 }
 
 export interface IdpStatusSummary {
@@ -1589,6 +1641,8 @@ export interface IdpTestConnectionInput {
   oidcScopes?: string;
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
+  clientSecretRef?: string | null;
+  scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
   autoOffboardEnabled?: boolean;
   syncIntervalMinutes?: number;
@@ -1630,6 +1684,11 @@ export interface AdminAuditEvent {
   summary: string;
   beforeJson?: string | null;
   afterJson?: string | null;
+  clientIp?: string | null;
+  userAgent?: string | null;
+  authSource?: string | null;
+  requestId?: string | null;
+  buId?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1676,6 +1735,125 @@ export interface FinOpsEvent {
   toolSchemaEstTokens?: number | null;
 }
 
+export type SocTriageStatus = 'open' | 'investigating' | 'resolved' | 'false_positive';
+
+export interface SocCaseTriage {
+  auditId: string;
+  triageStatus: SocTriageStatus;
+  assigneeEmail: string | null;
+  resolutionNote: string | null;
+  ticketUrl: string | null;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface UpsertSocCaseTriageInput {
+  triageStatus: SocTriageStatus;
+  assigneeEmail?: string | null;
+  resolutionNote?: string | null;
+  ticketUrl?: string | null;
+  updatedBy?: string;
+}
+
+export type UpsertSocTriageInput = UpsertSocCaseTriageInput;
+
+export type FinOpsAnomalyType = 'daily_spike' | 'hourly_runaway';
+
+export type FinOpsAnomalySeverity = 'warning' | 'critical';
+
+export type FinOpsAnomalyStatus = 'open' | 'acked' | 'resolved' | 'false_positive';
+
+export interface FinOpsAnomaly {
+  anomalyId: string;
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  anomalyType: FinOpsAnomalyType;
+  severity: FinOpsAnomalySeverity;
+  observedUsd: number;
+  baselineUsd: number;
+  zScore: number;
+  status: FinOpsAnomalyStatus;
+  detailJson: string | null;
+  detectedAt: string;
+  updatedBy: string | null;
+  updatedAt: string;
+}
+
+export interface UpsertFinOpsAnomalyInput {
+  anomalyId: string;
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  anomalyType: FinOpsAnomalyType;
+  severity: FinOpsAnomalySeverity;
+  observedUsd: number;
+  baselineUsd: number;
+  zScore: number;
+  status?: FinOpsAnomalyStatus;
+  detailJson?: string | null;
+  detectedAt?: string;
+  updatedBy?: string | null;
+}
+
+export interface UpdateFinOpsAnomalyStatusInput {
+  status: FinOpsAnomalyStatus;
+  updatedBy?: string;
+}
+
+export type ServiceAccountStatus = 'active' | 'revoked';
+
+export interface ServiceAccount {
+  saId: string;
+  name: string;
+  description: string | null;
+  ownerUserId: string | null;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  wifIssuer: string;
+  wifSubjectPattern: string;
+  allowedCidrs: string[];
+  allowedModelIds: string[] | null;
+  monthlyUsdLimit: number;
+  status: ServiceAccountStatus;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateServiceAccountInput {
+  saId?: string;
+  name: string;
+  description?: string | null;
+  ownerUserId?: string | null;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  wifIssuer: string;
+  wifSubjectPattern: string;
+  allowedCidrs?: string[];
+  allowedModelIds?: string[] | null;
+  monthlyUsdLimit: number;
+  expiresAt?: string | null;
+}
+
+export interface UpdateServiceAccountInput {
+  name?: string;
+  description?: string | null;
+  ownerUserId?: string | null;
+  buId?: string;
+  teamId?: string;
+  wifIssuer?: string;
+  wifSubjectPattern?: string;
+  allowedCidrs?: string[];
+  allowedModelIds?: string[] | null;
+  monthlyUsdLimit?: number;
+  status?: ServiceAccountStatus;
+  expiresAt?: string | null;
+}
+
 /** Plane B: SOC prompt & response audit record (CMEK restricted, Model Armor SDP redacted). */
 export interface SocAuditEvent {
   auditId: string;
@@ -1691,6 +1869,7 @@ export interface SocAuditEvent {
   redactedPromptJson: string;
   redactedResponseText: string;
   clientIpHash: string | null;
+  triage?: SocCaseTriage | null;
 }
 
 /** OpenTelemetry waterfall span for gateway request tracing. */
@@ -3916,6 +4095,12 @@ export interface TenantConfigExport {
     rpmLimit?: number | null;
     maxParallelRequests?: number | null;
     allowedModelIds?: string[] | null;
+    allowedMcpServers?: string[] | null;
+    blockedMcpServers?: string[] | null;
+    blockedTools?: string[] | null;
+    maxToolSchemaEstTokens?: number | null;
+    maxInputTokensPerRequest?: number | null;
+    maxCostUsdPerRequest?: number | null;
   }>;
   models: CreateModelCatalogInput[];
   opsSettings?: UpdateOpsSettingsInput;

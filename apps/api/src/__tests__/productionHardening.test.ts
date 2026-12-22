@@ -1586,7 +1586,7 @@ describe('Production Hardening', () => {
         expect(statusAdmin.statusCode).toBe(200);
         const statusBody = statusAdmin.json();
         expect(statusBody.completed).toBe(false);
-        expect(statusBody.rolePermissionsMatrix).toHaveLength(5);
+        expect(statusBody.rolePermissionsMatrix).toHaveLength(6);
         expect(statusBody.hierarchySummary.organization.orgId).toBe('org-enterprise');
 
         // Step 1: Test & save IdP (Standalone Local with allowLocalSelfRegistration enabled)

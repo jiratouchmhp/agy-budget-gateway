@@ -38,6 +38,7 @@ import base64
 import codecs
 import contextlib
 import datetime as dt
+import fnmatch
 import hashlib
 import ipaddress
 import json
@@ -931,6 +932,7 @@ def _extract_auth_method(user_api_key_dict: Any) -> str:
     if auth_phase in (
         "mtls_cert",
         "citizen_dpop",
+        "ci_workload",
         "phase1_portal",
         "phase2_broker",
         "phase2_loopback",
@@ -946,6 +948,8 @@ def _extract_auth_method(user_api_key_dict: Any) -> str:
         return "mtls_cert"
     if api_key_str.startswith("dpop:"):
         return "citizen_dpop"
+    if api_key_str.startswith("sa:"):
+        return "ci_workload"
     if auth_phase:
         return auth_phase
     return "virtual_key"
@@ -1122,12 +1126,23 @@ def _otel_span(
             raise
 
 
-def _extract_client_surface(data: Any) -> str:
-    """Derive a clean FinOps client_surface label from X-AGY-Client-Surface or User-Agent."""
+def _extract_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
+    """Derive a clean FinOps client_surface label from headers, auth metadata, or User-Agent."""
     lower_headers = _collect_request_headers(data)
     explicit = lower_headers.get("x-agy-client-surface", "").strip().lower()
     if explicit:
         return re.sub(r"[^a-z0-9._-]", "-", explicit)[:48]
+
+    if user_api_key_dict is not None:
+        meta = (
+            user_api_key_dict.get("metadata")
+            if isinstance(user_api_key_dict, dict)
+            else getattr(user_api_key_dict, "metadata", None)
+        )
+        if isinstance(meta, dict):
+            auth_surface = str(meta.get("client_surface") or "").strip().lower()
+            if auth_surface:
+                return re.sub(r"[^a-z0-9._-]", "-", auth_surface)[:48]
 
     ua = lower_headers.get("user-agent", "").strip().lower()
     if not ua:
@@ -1258,6 +1273,79 @@ def _normalize_tool_call_id(raw_id: Any) -> Optional[str]:
     return s[:128] or None
 
 
+def extract_tool_declarations(data: Any) -> List[Dict[str, Any]]:
+    """Extract normalized tool declarations `(tool_name, tool_category, mcp_server)` from request `tools`."""
+    declared: List[Dict[str, Any]] = []
+    if not isinstance(data, dict):
+        return declared
+    tools = data.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return declared
+
+    def _normalize_server(raw_srv: Any) -> Optional[str]:
+        s = str(raw_srv or "").strip().lower()
+        if not s:
+            return None
+        cleaned = re.sub(r"[^a-z0-9._-]", "-", s)[:64]
+        return cleaned or None
+
+    for entry in tools:
+        if not isinstance(entry, dict):
+            continue
+        entry_srv = _normalize_server(entry.get("mcp_server") or entry.get("server_label"))
+        fn_decls = entry.get("functionDeclarations") or entry.get("function_declarations")
+        if isinstance(fn_decls, list):
+            for fd in fn_decls:
+                if not isinstance(fd, dict):
+                    continue
+                raw_name = fd.get("name")
+                clean, cat, mcp_srv = _classify_wire_tool(raw_name)
+                explicit_srv = _normalize_server(fd.get("mcp_server") or fd.get("server_label")) or entry_srv
+                if explicit_srv and not mcp_srv:
+                    mcp_srv = explicit_srv
+                    cat = "mcp"
+                declared.append({
+                    "tool_name": clean,
+                    "tool_category": cat,
+                    "mcp_server": mcp_srv,
+                })
+            continue
+        fn_obj = entry.get("function")
+        if isinstance(fn_obj, dict):
+            raw_name = fn_obj.get("name")
+            clean, cat, mcp_srv = _classify_wire_tool(raw_name)
+            explicit_srv = _normalize_server(fn_obj.get("mcp_server")) or entry_srv
+            if explicit_srv and not mcp_srv:
+                mcp_srv = explicit_srv
+                cat = "mcp"
+            declared.append({
+                "tool_name": clean,
+                "tool_category": cat,
+                "mcp_server": mcp_srv,
+            })
+            continue
+        if str(entry.get("type") or "").strip().lower() == "mcp" and entry_srv:
+            raw_name = entry.get("name") or f"mcp:{entry_srv}"
+            clean, _, _ = _classify_wire_tool(raw_name)
+            declared.append({
+                "tool_name": clean or f"mcp:{entry_srv}",
+                "tool_category": "mcp",
+                "mcp_server": entry_srv,
+            })
+            continue
+        if entry.get("name"):
+            clean, cat, mcp_srv = _classify_wire_tool(entry.get("name"))
+            if entry_srv and not mcp_srv:
+                mcp_srv = entry_srv
+                cat = "mcp"
+            declared.append({
+                "tool_name": clean,
+                "tool_category": cat,
+                "mcp_server": mcp_srv,
+            })
+    return declared
+
+
 def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
     """Extract metadata-only tool declarations & trailing tool results from an LLM request.
 
@@ -1267,6 +1355,7 @@ def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
         "declared_tool_count": 0,
         "declared_mcp_tool_count": 0,
         "tool_schema_est_tokens": 0,
+        "declared_tools": [],
         "tool_results": [],
     }
     if not isinstance(data, dict):
@@ -1277,35 +1366,12 @@ def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
     if isinstance(tools, list) and tools:
         _, schema_tokens = _estimate_json_bytes_and_tokens(tools)
         out["tool_schema_est_tokens"] = schema_tokens
-        decl_count = 0
-        mcp_count = 0
-        for entry in tools:
-            if not isinstance(entry, dict):
-                continue
-            fn_decls = entry.get("functionDeclarations") or entry.get("function_declarations")
-            if isinstance(fn_decls, list):
-                for fd in fn_decls:
-                    if not isinstance(fd, dict):
-                        continue
-                    decl_count += 1
-                    _, cat, _ = _classify_wire_tool(fd.get("name"))
-                    if cat == "mcp":
-                        mcp_count += 1
-                continue
-            fn_obj = entry.get("function")
-            if isinstance(fn_obj, dict):
-                decl_count += 1
-                _, cat, _ = _classify_wire_tool(fn_obj.get("name"))
-                if cat == "mcp":
-                    mcp_count += 1
-                continue
-            if entry.get("name"):
-                decl_count += 1
-                _, cat, _ = _classify_wire_tool(entry.get("name"))
-                if cat == "mcp":
-                    mcp_count += 1
-        out["declared_tool_count"] = decl_count
-        out["declared_mcp_tool_count"] = mcp_count
+        declared_tools = extract_tool_declarations(data)
+        out["declared_tools"] = declared_tools
+        out["declared_tool_count"] = len(declared_tools)
+        out["declared_mcp_tool_count"] = sum(
+            1 for item in declared_tools if item.get("tool_category") == "mcp"
+        )
 
     # 2. Trailing GenAI functionResponse parts (ONLY turns after the last model/assistant turn)
     tool_results: List[Dict[str, Any]] = []
@@ -4017,6 +4083,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
 
 _LUA_CHECK_RETURN_SENTINEL = (
+    '  if rate_limit_reason ~= "" then\n'
+    '    return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }\n'
+    '  end\n'
+    '  return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }'
+)
+_LUA_CHECK_RETURN_LEGACY_SENTINEL = (
     '  return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }'
 )
 
@@ -4041,7 +4113,7 @@ _LUA_USER_SNAPSHOT_RETURN_BLOCK = """\
         eff_lim = lim_val + sum_active_topups(policy_key, now_sec)
       end
       local total_m = spend_m + inflight_m
-      if action == "BLOCK" and triggered_scope == ARGV[5 + idx] and eff_lim > 0 then
+      if action == "BLOCK" and rate_limit_reason == "" and triggered_scope == ARGV[5 + idx] and eff_lim > 0 then
         total_m = total_m + est_micro
       end
       return total_m, eff_lim, (is_uncapped and 1 or 0)
@@ -4057,14 +4129,27 @@ _LUA_USER_SNAPSHOT_RETURN_BLOCK = """\
       tostring(ud_uncapped),
     }, "|")
   end
+  if rate_limit_reason ~= "" then
+    return { "BLOCK", triggered_scope, 100, "", user_snap, rate_limit_reason, retry_after }
+  end
   return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap }"""
 
 
 def _augment_budget_lua_with_user_snapshot(raw_lua: str) -> str:
     """Extend CHECK_AND_RESERVE return tuple with atomic user monthly/daily snapshot (zero extra RTTs)."""
-    if raw_lua.count(_LUA_CHECK_RETURN_SENTINEL) != 1:
-        return raw_lua
-    return raw_lua.replace(_LUA_CHECK_RETURN_SENTINEL, _LUA_USER_SNAPSHOT_RETURN_BLOCK, 1)
+    if raw_lua.count(_LUA_CHECK_RETURN_SENTINEL) == 1:
+        return raw_lua.replace(_LUA_CHECK_RETURN_SENTINEL, _LUA_USER_SNAPSHOT_RETURN_BLOCK, 1)
+    if raw_lua.count(_LUA_CHECK_RETURN_LEGACY_SENTINEL) == 1:
+        legacy_block = _LUA_USER_SNAPSHOT_RETURN_BLOCK.replace(
+            ' and rate_limit_reason == ""', ""
+        ).replace(
+            '  if rate_limit_reason ~= "" then\n'
+            '    return { "BLOCK", triggered_scope, 100, "", user_snap, rate_limit_reason, retry_after }\n'
+            '  end\n',
+            "",
+        )
+        return raw_lua.replace(_LUA_CHECK_RETURN_LEGACY_SENTINEL, legacy_block, 1)
+    return raw_lua
 
 
 class HierarchicalBudgetCallback(CustomLogger):
@@ -4109,6 +4194,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._user_cache_ttl_sec: float = float(os.getenv("MTLS_IDENTITY_CACHE_TTL_SEC", "5"))
         self._model_cache: Dict[str, Tuple[float, Optional[Dict[str, str]]]] = {}
         self._allowlist_cache: Dict[str, Tuple[float, Optional[Set[str]]]] = {}
+        self._policy_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}
         self._user_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
         self._ops_cache: Optional[Tuple[float, Dict[str, str]]] = None
         self._bg_tasks: Set[asyncio.Task[Any]] = set()
@@ -4287,6 +4373,46 @@ class HierarchicalBudgetCallback(CustomLogger):
                 total_bytes += nbytes
         return total_bytes
 
+    def _estimate_raw_cost_micro_usd(
+        self,
+        data: Dict[str, Any],
+        requested_model: str,
+        model_cfg: Optional[Dict[str, str]] = None,
+    ) -> int:
+        """Compute unclamped pre-call estimated request cost in micro-USD."""
+        payload_bytes = self._measure_prompt_payload_bytes(data)
+        est_input_tokens = max(64, payload_bytes // 4)
+        est_output_tokens = self._extract_requested_max_output_tokens(data)
+        return self._compute_cost_micro_usd(
+            requested_model,
+            est_input_tokens,
+            est_output_tokens,
+            0,
+            0,
+            pricing_override=model_cfg,
+        )
+
+    @staticmethod
+    def _estimate_request_tokens_for_tpm(
+        data: Dict[str, Any],
+        prompt_est_input_tokens: int,
+    ) -> int:
+        """Estimate request token footprint for pre-call TPM bucket accounting."""
+        explicit_out: Any = None
+        if isinstance(data, dict):
+            for cfg_key in ("generationConfig", "generation_config"):
+                cfg = data.get(cfg_key)
+                if isinstance(cfg, dict):
+                    explicit_out = cfg.get("maxOutputTokens") or cfg.get("max_output_tokens")
+                    if explicit_out is not None:
+                        break
+            if explicit_out is None:
+                explicit_out = data.get("max_completion_tokens") or data.get("max_tokens")
+        parsed_out = _safe_int(explicit_out)
+        clamped_out = min(parsed_out, 4096) if parsed_out > 0 else 0
+        total = max(0, int(prompt_est_input_tokens)) + clamped_out
+        return max(1, total)
+
     def _estimate_reservation_micro_usd(
         self,
         data: Dict[str, Any],
@@ -4331,12 +4457,94 @@ class HierarchicalBudgetCallback(CustomLogger):
                     return normalized
         return None
 
+    @staticmethod
+    def _parse_string_list_field(raw: Any, *, lowercase: bool = True) -> Optional[List[str]]:
+        """Parse a Redis policy hash list field (JSON array or comma-separated string)."""
+        if raw is None:
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        items: List[str] = []
+        if isinstance(raw, list):
+            items = [str(x).strip() for x in raw if str(x or "").strip()]
+        elif isinstance(raw, str):
+            trimmed = raw.strip()
+            if not trimmed or trimmed.lower() in ("null", "none", "[]"):
+                return None
+            if trimmed.startswith("["):
+                try:
+                    parsed = json.loads(trimmed)
+                    if isinstance(parsed, list):
+                        items = [str(x).strip() for x in parsed if str(x or "").strip()]
+                except Exception:
+                    return None
+            else:
+                items = [part.strip() for part in trimmed.split(",") if part.strip()]
+        if not items:
+            return None
+        return [item.lower() for item in items] if lowercase else items
+
+    @staticmethod
+    def _parse_positive_int_field(raw: Any) -> Optional[int]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        s = str(raw).strip()
+        if not s or s.lower() in ("null", "none"):
+            return None
+        try:
+            val = int(float(s))
+            return val if val > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_positive_float_field(raw: Any) -> Optional[float]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        s = str(raw).strip()
+        if not s or s.lower() in ("null", "none"):
+            return None
+        try:
+            val = float(s)
+            return val if (math.isfinite(val) and val > 0.0) else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _matches_blocked_tool_pattern(tool_name: str, patterns: Set[str]) -> Optional[str]:
+        """Match tool name against blocked_tools (exact match or `*` suffix/glob patterns)."""
+        clean = str(tool_name or "").strip().lower()
+        if not clean or not patterns:
+            return None
+        candidates = [clean]
+        if clean.startswith("default_api:"):
+            candidates.append(clean[len("default_api:") :])
+        elif clean.startswith("functions."):
+            candidates.append(clean[len("functions.") :])
+        for pat in sorted(patterns):
+            if not pat:
+                continue
+            for cand in candidates:
+                if pat == cand:
+                    return pat
+                if pat.endswith("*") and "*" not in pat[:-1]:
+                    if cand.startswith(pat[:-1]):
+                        return pat
+                elif "*" in pat or "?" in pat:
+                    if fnmatch.fnmatchcase(cand, pat):
+                        return pat
+        return None
+
     async def _prefetch_precall_config(
         self,
         requested_model: str,
         hierarchy: Dict[str, str],
     ) -> None:
-        """Pipeline cold pre-call model, ops settings, and 4 allowlist lookups in 1 Redis RTT."""
+        """Pipeline cold pre-call model, ops settings, and 4 policy hash lookups in 1 Redis RTT."""
         if self._is_redis_circuit_open():
             return
         now_mono = time.monotonic()
@@ -4351,12 +4559,17 @@ class HierarchicalBudgetCallback(CustomLogger):
             f"agy:policy:team:{hierarchy['team_id']}",
             f"agy:policy:user:{hierarchy['user_id']}",
         ]
-        missing_allowlists = [
+        missing_policies = [
             pk
             for pk in policy_keys
-            if pk not in self._allowlist_cache or now_mono >= self._allowlist_cache[pk][0]
+            if (
+                pk not in self._policy_cache
+                or now_mono >= self._policy_cache[pk][0]
+                or pk not in self._allowlist_cache
+                or now_mono >= self._allowlist_cache[pk][0]
+            )
         ]
-        if not need_model and not need_ops and not missing_allowlists:
+        if not need_model and not need_ops and not missing_policies:
             return
         try:
             r = await self._get_redis()
@@ -4371,9 +4584,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             if need_ops:
                 pipe.hgetall("agy:ops:settings")
                 order.append(("ops", "agy:ops:settings"))
-            for pk in missing_allowlists:
-                pipe.hget(pk, "allowed_models_json")
-                order.append(("allowlist", pk))
+            for pk in missing_policies:
+                pipe.hgetall(pk)
+                order.append(("policy", pk))
             results = await pipe.execute()
             self._close_redis_circuit()
             exp_ts = time.monotonic() + self._config_cache_ttl_sec
@@ -4394,14 +4607,121 @@ class HierarchicalBudgetCallback(CustomLogger):
                         else {}
                     )
                     self._ops_cache = (exp_ts, parsed_o)
-                elif kind == "allowlist":
+                elif kind == "policy":
+                    parsed_p = (
+                        {str(k): str(v) for k, v in raw_res.items()}
+                        if isinstance(raw_res, dict) and len(raw_res) > 0
+                        else {}
+                    )
+                    self._policy_cache[key_id] = (exp_ts, parsed_p)
                     self._allowlist_cache[key_id] = (
                         exp_ts,
-                        self._parse_allowed_models_raw(raw_res),
+                        self._parse_allowed_models_raw(parsed_p.get("allowed_models_json")),
                     )
         except Exception as exc:
             self._trip_redis_circuit(exc)
             logger.debug("Optional pipelined Redis pre-call config prefetch failed: %s", exc)
+
+    async def _get_scope_policy_hash(self, policy_key: str) -> Dict[str, str]:
+        """Read full Redis policy hash `agy:policy:<scope>:<id>` with 15s TTL cache."""
+        now_mono = time.monotonic()
+        cached = self._policy_cache.get(policy_key)
+        if cached is not None and now_mono < cached[0]:
+            return cached[1]
+        if self._is_redis_circuit_open():
+            return cached[1] if cached is not None else {}
+        try:
+            r = await self._get_redis()
+            hgetall_fn = getattr(r, "hgetall", None)
+            if not callable(hgetall_fn):
+                return {}
+            raw = await hgetall_fn(policy_key)
+            parsed = (
+                {str(k): str(v) for k, v in raw.items()}
+                if isinstance(raw, dict) and len(raw) > 0
+                else {}
+            )
+            self._policy_cache[policy_key] = (now_mono + self._config_cache_ttl_sec, parsed)
+            return parsed
+        except Exception as exc:
+            self._trip_redis_circuit(exc)
+            logger.debug("Optional Redis policy hash read failed for %s: %s", policy_key, exc)
+            return cached[1] if cached is not None else {}
+
+    async def _get_effective_governance_policy(self, hierarchy: Dict[str, str]) -> Dict[str, Any]:
+        """Aggregate active MCP/tool governance & per-request caps across org -> bu -> team -> user."""
+        policy_keys = [
+            f"agy:policy:org:{hierarchy['org_id']}",
+            f"agy:policy:bu:{hierarchy['bu_id']}",
+            f"agy:policy:team:{hierarchy['team_id']}",
+            f"agy:policy:user:{hierarchy['user_id']}",
+        ]
+        allowed_mcp: Optional[Set[str]] = None
+        blocked_mcp: Set[str] = set()
+        blocked_tools: Set[str] = set()
+        max_tool_schema_tokens: Optional[int] = None
+        max_input_tokens: Optional[int] = None
+        max_cost_usd: Optional[float] = None
+
+        for pkey in policy_keys:
+            pol = await self._get_scope_policy_hash(pkey)
+            if not pol:
+                continue
+
+            raw_allowed_mcp = pol.get("allowed_mcp_servers")
+            if raw_allowed_mcp is None or str(raw_allowed_mcp).strip() == "":
+                raw_allowed_mcp = pol.get("allowed_mcp_servers_json")
+            scope_allowed_mcp = self._parse_string_list_field(raw_allowed_mcp, lowercase=True)
+            if scope_allowed_mcp is not None:
+                scope_set = set(scope_allowed_mcp)
+                allowed_mcp = scope_set if allowed_mcp is None else (allowed_mcp & scope_set)
+
+            raw_blocked_mcp = pol.get("blocked_mcp_servers")
+            if raw_blocked_mcp is None or str(raw_blocked_mcp).strip() == "":
+                raw_blocked_mcp = pol.get("blocked_mcp_servers_json")
+            scope_blocked_mcp = self._parse_string_list_field(raw_blocked_mcp, lowercase=True)
+            if scope_blocked_mcp:
+                blocked_mcp.update(scope_blocked_mcp)
+
+            raw_blocked_tools = pol.get("blocked_tools")
+            if raw_blocked_tools is None or str(raw_blocked_tools).strip() == "":
+                raw_blocked_tools = pol.get("blocked_tools_json")
+            scope_blocked_tools = self._parse_string_list_field(raw_blocked_tools, lowercase=True)
+            if scope_blocked_tools:
+                blocked_tools.update(scope_blocked_tools)
+
+            s_schema = self._parse_positive_int_field(pol.get("max_tool_schema_est_tokens"))
+            if s_schema is not None:
+                max_tool_schema_tokens = (
+                    s_schema
+                    if max_tool_schema_tokens is None
+                    else min(max_tool_schema_tokens, s_schema)
+                )
+
+            s_input = self._parse_positive_int_field(pol.get("max_input_tokens_per_request"))
+            if s_input is not None:
+                max_input_tokens = (
+                    s_input if max_input_tokens is None else min(max_input_tokens, s_input)
+                )
+
+            s_cost = self._parse_positive_float_field(pol.get("max_cost_usd_per_request"))
+            if s_cost is None:
+                s_cost_micro = self._parse_positive_int_field(
+                    pol.get("max_cost_micro_usd_per_request")
+                )
+                if s_cost_micro is not None:
+                    s_cost = s_cost_micro / MICRO_USD
+            if s_cost is not None:
+                max_cost_usd = s_cost if max_cost_usd is None else min(max_cost_usd, s_cost)
+
+        return {
+            "allowed_mcp_servers": allowed_mcp,
+            "blocked_mcp_servers": blocked_mcp,
+            "blocked_tools": blocked_tools,
+            "max_tool_schema_est_tokens": max_tool_schema_tokens,
+            "max_input_tokens_per_request": max_input_tokens,
+            "max_cost_usd_per_request": max_cost_usd,
+        }
 
     async def _get_scope_allowed_models(self, policy_key: str) -> Optional[Set[str]]:
         """Read `allowed_models_json` from a Redis policy hash (15s TTL). None = inherit all."""
@@ -4525,17 +4845,28 @@ class HierarchicalBudgetCallback(CustomLogger):
         client = await self._get_webhook_client()
         if client is None:
             return
-        summary = (
-            f"[AGY Budget {alert_obj['actionTaken']}] Scope {alert_obj['scopeName']} crossed "
-            f"{alert_obj['thresholdPct']}% ({alert_obj['actualPct']}% used) on "
-            f"{alert_obj['requestedModel']} ({alert_obj.get('userEmail') or 'unknown'})"
-        )
+        if alert_obj.get("alertType") == "hourly_runaway":
+            summary = (
+                f"[AGY Hourly Runaway Alert] User {alert_obj.get('userEmail') or alert_obj.get('scopeId')} "
+                f"spent ${alert_obj.get('hourlySpendUsd', alert_obj.get('spendUsd', 0)):.4f} in hour "
+                f"{alert_obj.get('hourBucket', '')}Z (threshold "
+                f"${alert_obj.get('runawayThresholdUsd', alert_obj.get('effectiveLimitUsd', 0)):.2f}/hr, "
+                f"{alert_obj.get('actualPct', 100)}%) on {alert_obj.get('requestedModel', 'unknown')}"
+            )
+            teams_title = "Antigravity AI Hourly Runaway Burst Alert"
+        else:
+            summary = (
+                f"[AGY Budget {alert_obj['actionTaken']}] Scope {alert_obj['scopeName']} crossed "
+                f"{alert_obj['thresholdPct']}% ({alert_obj['actualPct']}% used) on "
+                f"{alert_obj['requestedModel']} ({alert_obj.get('userEmail') or 'unknown'})"
+            )
+            teams_title = f"Antigravity AI Budget Alert ({alert_obj['thresholdPct']}%)"
         if provider == "teams":
             body: Dict[str, Any] = {
                 "@type": "MessageCard",
                 "@context": "https://schema.org/extensions",
                 "summary": summary,
-                "title": f"Antigravity AI Budget Alert ({alert_obj['thresholdPct']}%)",
+                "title": teams_title,
                 "text": summary,
             }
         else:
@@ -5002,6 +5333,152 @@ class HierarchicalBudgetCallback(CustomLogger):
                 self._schedule_webhook_dispatch("slack", slack_url, alert_obj)
             if teams_url:
                 self._schedule_webhook_dispatch("teams", teams_url, alert_obj)
+
+    async def _check_and_dispatch_hourly_runaway_alert(
+        self,
+        *,
+        hierarchy: Dict[str, str],
+        actual_micro_usd: int,
+        served_model: str,
+        now_utc: Optional[dt.datetime] = None,
+    ) -> bool:
+        """Atomically track hourly user spend (`agy:hourly:<userId>:<YYYYMMDDHH>`) and fire deduplicated runaway alert."""
+        if actual_micro_usd <= 0:
+            return False
+        user_id = str(hierarchy.get("user_id") or "").strip()
+        if not user_id or user_id == "anonymous":
+            return False
+        if self._is_redis_circuit_open():
+            return False
+
+        ts = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+        hour_bucket = ts.astimezone(dt.timezone.utc).strftime("%Y%m%d%H")
+        hourly_key = f"agy:hourly:{user_id}:{hour_bucket}"
+
+        try:
+            r = await self._get_redis()
+        except Exception:
+            return False
+
+        incrby_fn = getattr(r, "incrby", None)
+        if not callable(incrby_fn):
+            return False
+        try:
+            new_hourly_micro = _safe_int(await incrby_fn(hourly_key, int(actual_micro_usd)))
+            expire_fn = getattr(r, "expire", None)
+            if callable(expire_fn):
+                await expire_fn(hourly_key, 7200)
+        except Exception as exc:
+            logger.warning("Non-fatal hourly runaway spend increment failed: %s", exc)
+            return False
+
+        ops_cfg = await self._get_ops_settings()
+        raw_thresh = ops_cfg.get("runaway_hourly_usd_threshold")
+        if raw_thresh is None or str(raw_thresh).strip() == "":
+            raw_thresh = ops_cfg.get("runaway_hourly_usd")
+        threshold_usd = _safe_float(raw_thresh, 0.0)
+        if threshold_usd <= 0.0:
+            return False
+
+        threshold_micro = int(round(threshold_usd * MICRO_USD))
+        if threshold_micro <= 0 or new_hourly_micro < threshold_micro:
+            return False
+
+        dedup_key = f"agy:alerted:hourly:{user_id}:{hour_bucket}"
+        set_fn = getattr(r, "set", None)
+        if not callable(set_fn):
+            return False
+        try:
+            dedup_ok = await set_fn(dedup_key, "1", ex=7200, nx=True)
+        except Exception as exc:
+            logger.warning("Non-fatal hourly runaway dedup SET failed: %s", exc)
+            return False
+        if not dedup_ok:
+            return False
+
+        hourly_spend_usd = round(new_hourly_micro / MICRO_USD, 4)
+        actual_pct = round((new_hourly_micro * 100.0) / threshold_micro, 1)
+        alert_email_recipients = self._parse_alert_email_recipients(ops_cfg)
+
+        alert_obj: Dict[str, Any] = {
+            "alertId": f"alt-gw-hr-{uuid.uuid4().hex[:12]}",
+            "eventTs": ts.isoformat(),
+            "alertType": "hourly_runaway",
+            "scopeType": "hourly_runaway",
+            "scopeId": user_id,
+            "scopeName": f"{hierarchy['user_email']} (Hourly Runaway {hour_bucket}Z)",
+            "thresholdPct": 100,
+            "actualPct": float(actual_pct),
+            "spendUsd": hourly_spend_usd,
+            "effectiveLimitUsd": round(threshold_usd, 4),
+            "hourlySpendUsd": hourly_spend_usd,
+            "runawayThresholdUsd": round(threshold_usd, 4),
+            "hourBucket": hour_bucket,
+            "requestedModel": served_model,
+            "actionTaken": "NOTIFY",
+            "userEmail": hierarchy["user_email"],
+            "alertEmailRecipients": list(alert_email_recipients),
+            "acknowledged": False,
+        }
+
+        _log_structured(
+            "WARNING",
+            f"Hourly runaway burst threshold crossed for {hierarchy['user_email']} "
+            f"(${hourly_spend_usd:.4f} >= ${threshold_usd:.2f}/hr in {hour_bucket}Z)",
+            user_email=hierarchy["user_email"],
+            bu_id=hierarchy["bu_id"],
+            team_id=hierarchy["team_id"],
+            served_model=served_model,
+            alert_type="hourly_runaway",
+            hour_bucket=hour_bucket,
+            hourly_spend_usd=hourly_spend_usd,
+            runaway_threshold_usd=round(threshold_usd, 4),
+        )
+
+        if self._pubsub_client and self._alerts_topic:
+            pubsub_payload = {
+                "event_type": "HOURLY_RUNAWAY_BURST",
+                "alertType": "hourly_runaway",
+                "timestamp": ts.isoformat(),
+                "scope": "hourly_runaway",
+                "hour_bucket": hour_bucket,
+                "hourly_spend_usd": hourly_spend_usd,
+                "runaway_threshold_usd": round(threshold_usd, 4),
+                "actualPct": alert_obj["actualPct"],
+                "actionTaken": "NOTIFY",
+                "spendUsd": hourly_spend_usd,
+                "effectiveLimitUsd": round(threshold_usd, 4),
+                "hierarchy": hierarchy,
+                "requested_model": served_model,
+                "topup_url": self._portal_topup_url(),
+                "alertEmailRecipients": list(alert_email_recipients),
+            }
+            encoded = json.dumps(pubsub_payload).encode("utf-8")
+            self._enqueue_telemetry(
+                lambda data_bytes=encoded: self._pubsub_client.publish(
+                    self._alerts_topic, data_bytes
+                ),
+                label="Pub/Sub hourly runaway burst alert",
+                client=self._pubsub_client,
+            )
+
+        lpush_fn = getattr(r, "lpush", None)
+        ltrim_fn = getattr(r, "ltrim", None)
+        if callable(lpush_fn):
+            try:
+                await lpush_fn("agy:alerts:recent", json.dumps(alert_obj))
+                if callable(ltrim_fn):
+                    await ltrim_fn("agy:alerts:recent", 0, 199)
+            except Exception as exc:
+                logger.warning("Failed to push hourly_runaway alert to agy:alerts:recent: %s", exc)
+
+        slack_url = str(ops_cfg.get("slack_webhook_url") or "").strip()
+        teams_url = str(ops_cfg.get("teams_webhook_url") or "").strip()
+        if slack_url:
+            self._schedule_webhook_dispatch("slack", slack_url, alert_obj)
+        if teams_url:
+            self._schedule_webhook_dispatch("teams", teams_url, alert_obj)
+        return True
 
     async def _resolve_live_downgrade_target(
         self,
@@ -5594,7 +6071,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
         request_id = str(uuid.uuid4())
         trace_id, span_id = _extract_trace_context(data)
-        client_surface = _extract_client_surface(data)
+        client_surface = _extract_client_surface(data, user_api_key_dict)
         client_ip_hash = _extract_client_ip_hash(data)
         auth_method = _extract_auth_method(user_api_key_dict)
         ma_prompt_ms = self._extract_model_armor_ms(data)
@@ -5926,6 +6403,155 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ),
                 )
 
+            # 3b. Active MCP Server & Tool Governance + Per-Request Token/Cost Caps
+            req_tool_meta = _extract_request_tool_metadata(data)
+            governance = await self._get_effective_governance_policy(hierarchy)
+            allowed_mcp_servers: Optional[Set[str]] = governance["allowed_mcp_servers"]
+            blocked_mcp_servers: Set[str] = governance["blocked_mcp_servers"]
+            blocked_tools: Set[str] = governance["blocked_tools"]
+            max_tool_schema_est_tokens: Optional[int] = governance["max_tool_schema_est_tokens"]
+            max_input_tokens_per_request: Optional[int] = governance["max_input_tokens_per_request"]
+            max_cost_usd_per_request: Optional[float] = governance["max_cost_usd_per_request"]
+
+            declared_tools: List[Dict[str, Any]] = list(req_tool_meta.get("declared_tools") or [])
+            tool_schema_est_tokens = int(req_tool_meta.get("tool_schema_est_tokens") or 0)
+
+            for decl in declared_tools:
+                decl_name = str(decl.get("tool_name") or "").strip()
+                decl_mcp = decl.get("mcp_server")
+                if decl_mcp:
+                    mcp_norm = str(decl_mcp).strip().lower()
+                    if mcp_norm in blocked_mcp_servers or (
+                        allowed_mcp_servers is not None and mcp_norm not in allowed_mcp_servers
+                    ):
+                        check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                        reason_detail = (
+                            "blocked by enterprise MCP blocklist"
+                            if mcp_norm in blocked_mcp_servers
+                            else "not permitted by effective MCP server allowlist"
+                        )
+                        if span is not None:
+                            try:
+                                span.set_attribute("agy.error_code", "MCP_SERVER_BLOCKED")
+                                span.set_attribute("agy.budget.action", "BLOCK")
+                                span.set_attribute("agy.mcp_server", mcp_norm)
+                            except Exception:
+                                pass
+                        await self._emit_policy_rejection_telemetry(
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            span_id=span_id,
+                            hierarchy=hierarchy,
+                            requested_model=requested_model,
+                            triggered_scope="mcp_governance",
+                            http_status=403,
+                            error_code="MCP_SERVER_BLOCKED",
+                            client_surface=client_surface,
+                            auth_method=auth_method,
+                            latency_ms=check_ms + (ma_prompt_ms or 0),
+                            budget_check_ms=check_ms,
+                            model_armor_ms=ma_prompt_ms,
+                            message=f"Blocked MCP server '{mcp_norm}' ({reason_detail})",
+                        )
+                        raise HTTPException(
+                            status_code=403,
+                            detail=(
+                                f"MCP_SERVER_BLOCKED: MCP server '{mcp_norm}' "
+                                f"(declared tool '{decl_name}') is {reason_detail}."
+                            ),
+                            headers={
+                                "X-AGY-Error-Code": "MCP_SERVER_BLOCKED",
+                                "X-AGY-Triggered-Scope": "mcp_governance",
+                                "X-AGY-Request-Id": request_id,
+                                "X-AGY-Trace-Id": trace_id,
+                            },
+                        )
+
+                matched_tool_rule = self._matches_blocked_tool_pattern(decl_name, blocked_tools)
+                if matched_tool_rule is not None:
+                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "TOOL_BLOCKED")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                            span.set_attribute("agy.blocked_tool", decl_name)
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="tool_governance",
+                        http_status=403,
+                        error_code="TOOL_BLOCKED",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message=f"Blocked declared tool '{decl_name}' (rule '{matched_tool_rule}')",
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"TOOL_BLOCKED: Declared tool '{decl_name}' is blocked by "
+                            f"enterprise governance policy (matched '{matched_tool_rule}')."
+                        ),
+                        headers={
+                            "X-AGY-Error-Code": "TOOL_BLOCKED",
+                            "X-AGY-Triggered-Scope": "tool_governance",
+                            "X-AGY-Request-Id": request_id,
+                            "X-AGY-Trace-Id": trace_id,
+                        },
+                    )
+
+            if (
+                max_tool_schema_est_tokens is not None
+                and tool_schema_est_tokens > max_tool_schema_est_tokens
+            ):
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "TOOL_SCHEMA_LIMIT_EXCEEDED")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope="tool_governance",
+                    http_status=400,
+                    error_code="TOOL_SCHEMA_LIMIT_EXCEEDED",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message=(
+                        f"Declared tool schemas (~{tool_schema_est_tokens} tokens) exceed "
+                        f"limit ({max_tool_schema_est_tokens})"
+                    ),
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"TOOL_SCHEMA_LIMIT_EXCEEDED: Declared tool schema overhead "
+                        f"(~{tool_schema_est_tokens} est. tokens) exceeds policy ceiling of "
+                        f"{max_tool_schema_est_tokens} tokens."
+                    ),
+                    headers={
+                        "X-AGY-Error-Code": "TOOL_SCHEMA_LIMIT_EXCEEDED",
+                        "X-AGY-Triggered-Scope": "tool_governance",
+                        "X-AGY-Request-Id": request_id,
+                        "X-AGY-Trace-Id": trace_id,
+                    },
+                )
+
             if "fail_closed_on_redis_error" in ops_cfg:
                 fail_closed = (
                     str(ops_cfg["fail_closed_on_redis_error"]).strip().lower() != "false"
@@ -5943,6 +6569,101 @@ class HierarchicalBudgetCallback(CustomLogger):
             est_reservation_micro, prompt_est_input_tokens = self._estimate_reservation_micro_usd(
                 data, requested_model, model_cfg
             )
+            raw_est_cost_micro = self._estimate_raw_cost_micro_usd(
+                data, requested_model, model_cfg
+            )
+            effective_est_cost_micro = max(est_reservation_micro, raw_est_cost_micro)
+
+            if (
+                max_input_tokens_per_request is not None
+                and prompt_est_input_tokens > max_input_tokens_per_request
+            ):
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "REQUEST_TOKEN_LIMIT_EXCEEDED")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope="request_limits",
+                    http_status=400,
+                    error_code="REQUEST_TOKEN_LIMIT_EXCEEDED",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message=(
+                        f"Estimated prompt input (~{prompt_est_input_tokens} tokens) exceeds "
+                        f"per-request cap ({max_input_tokens_per_request})"
+                    ),
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"REQUEST_TOKEN_LIMIT_EXCEEDED: Estimated prompt input "
+                        f"(~{prompt_est_input_tokens} tokens) exceeds per-request cap of "
+                        f"{max_input_tokens_per_request} tokens."
+                    ),
+                    headers={
+                        "X-AGY-Error-Code": "REQUEST_TOKEN_LIMIT_EXCEEDED",
+                        "X-AGY-Triggered-Scope": "request_limits",
+                        "X-AGY-Request-Id": request_id,
+                        "X-AGY-Trace-Id": trace_id,
+                    },
+                )
+
+            if max_cost_usd_per_request is not None:
+                max_cost_micro = int(round(max_cost_usd_per_request * MICRO_USD))
+                if effective_est_cost_micro > max_cost_micro:
+                    check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "REQUEST_COST_LIMIT_EXCEEDED")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="request_limits",
+                        http_status=400,
+                        error_code="REQUEST_COST_LIMIT_EXCEEDED",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message=(
+                            f"Estimated request cost (${effective_est_cost_micro / MICRO_USD:.4f}) "
+                            f"exceeds per-request cap (${max_cost_usd_per_request:.4f})"
+                        ),
+                    )
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"REQUEST_COST_LIMIT_EXCEEDED: Estimated request cost "
+                            f"(${effective_est_cost_micro / MICRO_USD:.4f}) exceeds per-request "
+                            f"cap of ${max_cost_usd_per_request:.4f}."
+                        ),
+                        headers={
+                            "X-AGY-Error-Code": "REQUEST_COST_LIMIT_EXCEEDED",
+                            "X-AGY-Triggered-Scope": "request_limits",
+                            "X-AGY-Request-Id": request_id,
+                            "X-AGY-Trace-Id": trace_id,
+                        },
+                    )
+
+            est_tokens = self._estimate_request_tokens_for_tpm(data, prompt_est_input_tokens)
 
             try:
                 result = await self._eval_lua(
@@ -5956,6 +6677,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         *tags,
                         request_id,
                         str(self._reservation_ttl_sec),
+                        str(est_tokens),
                     ],
                 )
                 action, triggered_scope, highest_pct, alerts_csv = (
@@ -5967,6 +6689,24 @@ class HierarchicalBudgetCallback(CustomLogger):
                 user_snapshot = self._parse_user_budget_snapshot(
                     result[4] if len(result) >= 5 else None
                 )
+                rate_limit_reason = ""
+                rate_limit_retry_after: Optional[int] = None
+                if len(result) >= 6 and str(result[5]) in (
+                    "RATE_LIMIT_RPM",
+                    "RATE_LIMIT_TPM",
+                    "RATE_LIMIT_CONCURRENCY",
+                ):
+                    rate_limit_reason = str(result[5])
+                    if len(result) >= 7:
+                        rate_limit_retry_after = max(1, _safe_int(result[6]))
+                elif alerts_csv in (
+                    "RATE_LIMIT_RPM",
+                    "RATE_LIMIT_TPM",
+                    "RATE_LIMIT_CONCURRENCY",
+                ):
+                    rate_limit_reason = alerts_csv
+                    alerts_csv = ""
+                    rate_limit_retry_after = max(1, highest_pct)
             except Exception as exc:
                 check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
                 logger.exception("Redis hierarchical budget check failed: %s", exc)
@@ -6030,6 +6770,68 @@ class HierarchicalBudgetCallback(CustomLogger):
                     action=action,
                     org_tz=org_tz,
                     reserved_micro_usd=est_reservation_micro,
+                )
+
+            if action == "BLOCK" and rate_limit_reason:
+                retry_after_rl = (
+                    rate_limit_retry_after
+                    if rate_limit_retry_after is not None
+                    else (5 if rate_limit_reason == "RATE_LIMIT_CONCURRENCY" else 60)
+                )
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                        span.set_attribute("agy.budget.triggered_scope", triggered_scope)
+                        span.set_attribute("agy.budget.check_ms", budget_check_ms)
+                        span.set_attribute("agy.error_code", rate_limit_reason)
+                        span.set_attribute("agy.rate_limit.retry_after", retry_after_rl)
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope=triggered_scope,
+                    http_status=429,
+                    error_code=rate_limit_reason,
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=budget_check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    budget_action="BLOCK",
+                    message=(
+                        f"Rate limit '{rate_limit_reason}' exceeded at scope "
+                        f"'{triggered_scope}' (retry after {retry_after_rl}s)"
+                    ),
+                )
+                rl_headers: Dict[str, str] = {
+                    "Retry-After": str(retry_after_rl),
+                    "X-AGY-Rate-Limit-Scope": triggered_scope,
+                    "X-AGY-Rate-Limit-Reason": rate_limit_reason,
+                    "X-AGY-Error-Code": rate_limit_reason,
+                    "X-AGY-Requested-Model": requested_model,
+                    "X-AGY-Served-Model": requested_model,
+                    "X-AGY-Budget-Action": "blocked",
+                    "X-AGY-Triggered-Scope": triggered_scope,
+                    "X-AGY-Request-Id": request_id,
+                    "X-AGY-Trace-Id": trace_id,
+                }
+                self._append_user_budget_headers(rl_headers, user_snapshot)
+                rl_human = {
+                    "RATE_LIMIT_RPM": "Requests-per-minute (RPM) limit exceeded",
+                    "RATE_LIMIT_TPM": "Tokens-per-minute (TPM) limit exceeded",
+                    "RATE_LIMIT_CONCURRENCY": "Maximum parallel concurrent requests limit exceeded",
+                }.get(rate_limit_reason, "Rate limit exceeded")
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"{rate_limit_reason}: {rl_human} at scope '{triggered_scope}'. "
+                        f"Retry after {retry_after_rl}s (request_id={request_id})"
+                    ),
+                    headers=rl_headers,
                 )
 
             if action == "BLOCK":
@@ -6229,11 +7031,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 except Exception:
                     pass
 
-        # Resolve opt-in Secret Manager `agy_secret_ref` if still present (no-op if handled by compat hook)
-        await _resolve_and_inject_external_secret_key(data)
-
         # Attach tracking state in metadata for post-call settlement & headers
-        req_tool_meta = _extract_request_tool_metadata(data)
         ctx = {
             "request_id": request_id,
             "trace_id": trace_id,
@@ -6280,6 +7078,38 @@ class HierarchicalBudgetCallback(CustomLogger):
             "_finops_emitted": False,
         }
         _sync_metadata_key(data, "_agy_ctx", ctx)
+
+        # Resolve opt-in Secret Manager `agy_secret_ref` if still present (no-op if handled by compat hook).
+        # If this rejects after Lua already reserved inflight, release inflight (0) and record Plane A FinOps.
+        try:
+            await _resolve_and_inject_external_secret_key(data)
+        except HTTPException as exc:
+            await self._settle_once(ctx, actual_micro_usd=0)
+            if not ctx.get("_finops_emitted"):
+                ctx["_finops_emitted"] = True
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    served_model=served_model,
+                    triggered_scope="external_secret",
+                    http_status=int(exc.status_code),
+                    error_code=(
+                        "EXTERNAL_SECRET_FORBIDDEN"
+                        if int(exc.status_code) == 403
+                        else "EXTERNAL_SECRET_UNAVAILABLE"
+                    ),
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=budget_check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    budget_action="BLOCK",
+                    message=str(exc.detail or "External provider secret resolution rejected"),
+                )
+            raise
         return data
 
     async def async_post_call_streaming_iterator_hook(
@@ -7015,6 +7845,17 @@ class HierarchicalBudgetCallback(CustomLogger):
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)
         await self._settle_once(ctx, cost_micro)
         ctx["_finops_emitted"] = True
+
+        # Sink 1b: Real-time hourly runaway burst detection & deduplicated alert dispatch
+        if cost_micro > 0 and not ctx.get("fail_open"):
+            try:
+                await self._check_and_dispatch_hourly_runaway_alert(
+                    hierarchy=ctx["hierarchy"],
+                    actual_micro_usd=cost_micro,
+                    served_model=served_model,
+                )
+            except Exception as exc:
+                logger.warning("Non-fatal hourly runaway burst check failed: %s", exc)
 
         latency_ms = max(int(time.time() * 1000) - int(ctx["started_at_ms"]), 0)
         trace_id = (

@@ -22,6 +22,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  ShieldOff,
   User,
   Users,
   X,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-react';
 import {
   applyEmergencyTopUp,
+  cancelOrRevokeTopUp,
   createTopUp,
   decideTopUp,
   getHierarchy,
@@ -105,8 +107,8 @@ export function TopUpsPage({
   const isOrgAdmin = isOrgAdminProp ?? userRole === 'org_admin';
   const isBuAdmin = userRole === 'bu_admin';
   const isTeamManager = userRole === 'team_manager';
-  const isFinopsViewer = userRole === 'finops_viewer';
-  const canRequestTopUp = !isFinopsViewer && userRole !== null;
+  const isReadOnlyViewer = userRole === 'finops_viewer' || userRole === 'security_auditor';
+  const canRequestTopUp = !isReadOnlyViewer && userRole !== null;
   const canIssueEmergency = roleCaps.canIssueEmergencyTopUp;
   const useBuScopedEmergencyPicker = isBuAdmin;
   const { pushToast } = useToast();
@@ -122,6 +124,8 @@ export function TopUpsPage({
   const [pendingTotal, setPendingTotal] = useState(0);
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmCancelOrRevokeId, setConfirmCancelOrRevokeId] = useState<string | null>(null);
+  const [revokeReasonById, setRevokeReasonById] = useState<Record<string, string>>({});
 
   // Create / Emergency drawer (1,000+ user scalable AsyncScopePicker + BU Admin SoD-filtered picker)
   const [drawerMode, setDrawerMode] = useState<'request' | 'emergency' | null>(null);
@@ -294,7 +298,7 @@ export function TopUpsPage({
   }
 
   function openDrawer(mode: 'request' | 'emergency') {
-    if (isFinopsViewer) return;
+    if (isReadOnlyViewer) return;
     if (mode === 'emergency' && !canIssueEmergency) return;
     setDrawerMode(mode);
     setBuEmergencyTab('team');
@@ -315,6 +319,40 @@ export function TopUpsPage({
     setDurationDays('7');
     setJustification('');
     setFormError(null);
+  }
+
+  async function handleCancelOrRevoke(req: TopUpRequest) {
+    const isRevoke = req.status === 'approved';
+    const reason = revokeReasonById[req.requestId]?.trim() || undefined;
+    setBusyId(req.requestId);
+    try {
+      await cancelOrRevokeTopUp(req.requestId, reason);
+      setConfirmCancelOrRevokeId(null);
+      setRevokeReasonById((prev) => {
+        const next = { ...prev };
+        delete next[req.requestId];
+        return next;
+      });
+      pushToast({
+        variant: isRevoke ? 'info' : 'success',
+        title: isRevoke
+          ? `Revoked +${formatCurrency(req.requestedUsd, 0)} grant for ${req.scopeName}`
+          : `Cancelled pending top-up for ${req.scopeName}`,
+        description: isRevoke
+          ? 'Active temporary headroom removed and synced immediately to Gateway Redis.'
+          : 'Pending request withdrawn from the approval queue.',
+      });
+      onDecided?.();
+      await loadData(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: isRevoke ? 'Revoke grant failed' : 'Cancel request failed',
+        description: err instanceof Error ? err.message : 'Unable to update top-up request',
+      });
+    } finally {
+      setBusyId(null);
+    }
   }
 
   async function handleDecide(req: TopUpRequest, decision: 'approved' | 'rejected') {
@@ -537,8 +575,8 @@ export function TopUpsPage({
             }
             description={
               activeTab === 'pending'
-                ? isFinopsViewer
-                  ? 'All budget override requests are clear. FinOps Viewers have read-only visibility into top-up approvals.'
+                ? isReadOnlyViewer
+                  ? 'All budget override requests are clear. Read-only viewers have visibility into top-up approvals without mutating privileges.'
                   : 'All budget override requests are clear. Submit a new quota request or apply an emergency Ops override if a scope reaches 100%.'
                 : 'No quota top-up tickets match this lifecycle filter.'
             }
@@ -563,6 +601,18 @@ export function TopUpsPage({
           {requests.map((req) => {
             const selfRequest = isSelfAuthoredRequest(req) || isSelfTargetRequest(req);
             const canDecide = canDecideRequest(req);
+            const isApprovedActive =
+              req.status === 'approved' &&
+              (!req.expiresAt || Date.parse(req.expiresAt) > Date.now());
+            const canCancelPending =
+              req.status === 'pending' &&
+              !isReadOnlyViewer &&
+              (isSelfAuthoredRequest(req) || isOrgAdmin || isBuAdmin || canDecide);
+            const canRevokeApproved =
+              isApprovedActive &&
+              !isReadOnlyViewer &&
+              (isOrgAdmin || isBuAdmin || roleCaps.canIssueEmergencyTopUp || roleCaps.canApproveTopUps);
+            const isConfirmingCancelOrRevoke = confirmCancelOrRevokeId === req.requestId;
             const pendingAge = req.status === 'pending' ? formatPendingAge(req.createdAt) : null;
             const hasScopeMetrics =
               req.status === 'pending' &&
@@ -681,7 +731,7 @@ export function TopUpsPage({
                 </div>
 
                 {/* Pending Approval Decision / SoD Guardrail Footer */}
-                {req.status === 'pending' && !isFinopsViewer ? (
+                {req.status === 'pending' && !isReadOnlyViewer ? (
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-card px-5 py-3">
                     {canDecide ? (
                       <>
@@ -701,7 +751,39 @@ export function TopUpsPage({
                             className="preline-search-soft py-1.5 text-xs"
                           />
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {canCancelPending ? (
+                            isConfirmingCancelOrRevoke ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid={`topup-confirm-cancel-${req.requestId}`}
+                                  disabled={busyId === req.requestId}
+                                  onClick={() => void handleCancelOrRevoke(req)}
+                                  className="rounded-lg bg-red-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+                                >
+                                  {busyId === req.requestId ? 'Cancelling…' : 'Confirm Cancel'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmCancelOrRevokeId(null)}
+                                  className="ledger-btn-secondary h-8 px-2.5 text-[11.5px]"
+                                >
+                                  Keep
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid={`topup-cancel-${req.requestId}`}
+                                disabled={busyId === req.requestId}
+                                onClick={() => setConfirmCancelOrRevokeId(req.requestId)}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-medium text-muted transition-colors hover:bg-well hover:text-ink"
+                              >
+                                Cancel
+                              </button>
+                            )
+                          ) : null}
                           <button
                             type="button"
                             id={`topup-reject-${req.requestId}`}
@@ -739,20 +821,111 @@ export function TopUpsPage({
                               : 'Segregation of duties: requires approval from a higher-tier administrator.'}
                           </span>
                         </div>
+                        <div className="flex items-center gap-2">
+                          {canCancelPending ? (
+                            isConfirmingCancelOrRevoke ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid={`topup-confirm-cancel-${req.requestId}`}
+                                  disabled={busyId === req.requestId}
+                                  onClick={() => void handleCancelOrRevoke(req)}
+                                  className="rounded-lg bg-red-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+                                >
+                                  {busyId === req.requestId ? 'Cancelling…' : 'Confirm Cancel'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmCancelOrRevokeId(null)}
+                                  className="ledger-btn-secondary h-8 px-2.5 text-[11.5px]"
+                                >
+                                  Keep
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid={`topup-cancel-${req.requestId}`}
+                                disabled={busyId === req.requestId}
+                                onClick={() => setConfirmCancelOrRevokeId(req.requestId)}
+                                className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                              >
+                                Cancel
+                              </button>
+                            )
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled
+                            title={
+                              selfRequest
+                                ? 'Segregation of duties: you cannot approve your own top-up request'
+                                : 'Segregation of duties: higher-tier admin approval required'
+                            }
+                            className="ledger-btn-secondary h-8 cursor-not-allowed px-3 text-[12px] opacity-55"
+                          >
+                            <Lock className="size-3.5" strokeWidth={1.75} />
+                            {selfRequest ? 'Self-approval disabled' : 'Approval restricted'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : canRevokeApproved ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-card px-5 py-2.5">
+                    {isConfirmingCancelOrRevoke ? (
+                      <>
+                        <div className="min-w-[200px] flex-1 sm:max-w-sm">
+                          <input
+                            type="text"
+                            aria-label={`Revocation reason for ${req.scopeName}`}
+                            placeholder="Optional revocation reason…"
+                            value={revokeReasonById[req.requestId] ?? ''}
+                            onChange={(e) =>
+                              setRevokeReasonById((prev) => ({
+                                ...prev,
+                                [req.requestId]: e.target.value,
+                              }))
+                            }
+                            className="preline-search-soft py-1.5 text-xs"
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCancelOrRevokeId(null)}
+                            className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                          >
+                            Keep Grant
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`topup-confirm-revoke-${req.requestId}`}
+                            disabled={busyId === req.requestId}
+                            onClick={() => void handleCancelOrRevoke(req)}
+                            className="rounded-lg bg-red-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+                          >
+                            {busyId === req.requestId ? 'Revoking…' : 'Confirm Revoke Grant'}
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[11.5px] text-muted">
+                          Active temporary grant — revoking immediately removes this headroom from
+                          the effective ceiling.
+                        </span>
                         <button
                           type="button"
-                          disabled
-                          title={
-                            selfRequest
-                              ? 'Segregation of duties: you cannot approve your own top-up request'
-                              : 'Segregation of duties: higher-tier admin approval required'
-                          }
-                          className="ledger-btn-secondary h-8 cursor-not-allowed px-3 text-[12px] opacity-55"
+                          data-testid={`topup-revoke-${req.requestId}`}
+                          disabled={busyId === req.requestId}
+                          onClick={() => setConfirmCancelOrRevokeId(req.requestId)}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-card px-2.5 text-[11.5px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
                         >
-                          <Lock className="size-3.5" strokeWidth={1.75} />
-                          {selfRequest ? 'Self-approval disabled' : 'Approval restricted'}
+                          <ShieldOff className="size-3" strokeWidth={1.75} />
+                          Revoke Grant
                         </button>
-                      </div>
+                      </>
                     )}
                   </div>
                 ) : null}

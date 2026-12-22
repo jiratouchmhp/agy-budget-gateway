@@ -9,14 +9,14 @@ import { getIdpStatus } from '../api/client';
 import { EnrolledDevicesPanel } from '../components/EnrolledDevicesPanel';
 import { cn } from '../utils/cn';
 import { formatIdpProviderLabel } from '../utils/format';
-import { ActiveKeysPage } from './ActiveKeysPage';
+import { ActiveKeysPage, WorkloadIdentitiesPanel } from './ActiveKeysPage';
 import { AuditLogsPage } from './AuditLogsPage';
 import { IdentityPage } from './IdentityPage';
 import { RolesPermissionsPage } from './RolesPermissionsPage';
 
 export type AccessTab = 'identity' | 'roles' | 'keys' | 'audit';
 export type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
-export type KeysSubView = 'devices' | 'keys';
+export type KeysSubView = 'devices' | 'keys' | 'workloads';
 
 const ACCESS_TAB_TITLES: Record<AccessTab, string> = {
   identity: 'Identity & SSO',
@@ -53,7 +53,7 @@ interface AccessWorkspaceProps {
   onAuditPlaneChange?: (plane: AuditPlane) => void;
   initialAuditStatusClass?: '' | FinOpsStatusClass;
   initialKeysView?: KeysSubView;
-  onKeysViewChange?: (view: KeysSubView) => void;
+  onKeysViewChange?: (view: 'devices' | 'keys') => void;
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
   canViewIdentity: boolean;
@@ -123,6 +123,7 @@ export function AccessWorkspace({
   const canViewRoles = userRole !== 'developer';
   const canViewKeys =
     !userRole || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'team_manager';
+  const canManageWorkloads = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
   const canManageIdentity = !userRole || userRole === 'org_admin';
 
   const resolveValidTab = useCallback(
@@ -181,7 +182,9 @@ export function AccessWorkspace({
   function selectKeysSubView(next: KeysSubView) {
     userSelectedKeysSubViewRef.current = true;
     setKeysSubView(next);
-    onKeysViewChange?.(next);
+    if (next === 'devices' || next === 'keys') {
+      onKeysViewChange?.(next);
+    }
   }
 
   const fetchIdpStatus = useCallback(async () => {
@@ -317,16 +320,38 @@ export function AccessWorkspace({
               >
                 Virtual Keys
               </button>
+              {canManageWorkloads ? (
+                <button
+                  type="button"
+                  id="keys-subview-workloads"
+                  data-testid="keys-subview-workloads"
+                  role="tab"
+                  aria-selected={keysSubView === 'workloads'}
+                  onClick={() => selectKeysSubView('workloads')}
+                  className={cn(
+                    'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
+                    keysSubView === 'workloads'
+                      ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                      : 'text-mid hover:text-ink',
+                  )}
+                >
+                  Workload Identities
+                </button>
+              ) : null}
             </div>
             <p className="text-xs text-muted">
               {keysSubView === 'devices'
                 ? 'Hardware-bound RFC 9449 DPoP devices enrolled via agy-connect or ThaID handoff.'
-                : 'Legacy Phase 1 static virtual keys and Phase 2 loopback ephemeral keys.'}
+                : keysSubView === 'keys' || !canManageWorkloads
+                  ? 'Legacy Phase 1 static virtual keys and Phase 2 loopback ephemeral keys.'
+                  : 'Workload Identities (CI/CD) — keyless OIDC Workload Identity Federation service accounts with CIDR and monthly spend caps.'}
             </p>
           </div>
 
           {keysSubView === 'devices' ? (
             <EnrolledDevicesPanel mode="admin" userRole={userRole} />
+          ) : keysSubView === 'workloads' && canManageWorkloads ? (
+            <WorkloadIdentitiesPanel userRole={userRole} />
           ) : (
             <ActiveKeysPage />
           )}

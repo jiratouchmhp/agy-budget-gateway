@@ -17,6 +17,7 @@ import {
 import type { AppConfig } from '../config.js';
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import { extractGroupsFromClaims } from '../services/idpAdapter.js';
+import { resolveIdpClientSecret } from '../services/idpDirectorySync.js';
 import type { FetchImpl } from '../services/litellmClient.js';
 import {
   idpSourceToConfig,
@@ -528,6 +529,21 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       return redirectWithError(reply, 'discovery_failed', clearStateCookie);
     }
 
+    // Resolve per-source OIDC client secret (env:VAR_NAME or GCP Secret Manager with 5m cache),
+    // falling back cleanly to global `services.config.oidcClientSecret`.
+    const allSourcesForToken = await services.repo.listIdpSources();
+    const tokenExchangeSource = stateData.sourceId
+      ? (allSourcesForToken.find((s) => s.sourceId === stateData.sourceId) ?? null)
+      : (allSourcesForToken.find((s) => s.isPrimary && s.provider === stateData.provider) ??
+        allSourcesForToken.find((s) => s.enabled && s.provider === stateData.provider) ??
+        allSourcesForToken.find((s) => s.isPrimary) ??
+        null);
+    const resolvedSecret = await resolveIdpClientSecret(
+      tokenExchangeSource?.clientSecretRef,
+      services.config.oidcClientSecret,
+      { fetchImpl, nodeEnv: services.config.nodeEnv },
+    );
+
     // Exchange authorization code + PKCE code_verifier at token_endpoint
     const form = new URLSearchParams({
       grant_type: 'authorization_code',
@@ -536,8 +552,8 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       client_id: stateData.clientId,
       code_verifier: stateData.codeVerifier,
     });
-    if (services.config.oidcClientSecret) {
-      form.set('client_secret', services.config.oidcClientSecret);
+    if (resolvedSecret.secret) {
+      form.set('client_secret', resolvedSecret.secret);
     }
 
     let idToken = '';

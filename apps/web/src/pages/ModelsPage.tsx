@@ -17,7 +17,9 @@ import type {
 import { computeCostBreakdown } from '@agy/shared';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
   Clock,
   Cloud,
@@ -226,6 +228,7 @@ export function ModelsPage({
   const [longThreshold, setLongThreshold] = useState('1000000');
   const [longMultiplier, setLongMultiplier] = useState('1.0');
   const [downgradeTarget, setDowngradeTarget] = useState('gemini-4-hydrogen');
+  const [fallbackModelIds, setFallbackModelIds] = useState<string[]>([]);
   const [markDeprecated, setMarkDeprecated] = useState(false);
   const [deprecationNotice, setDeprecationNotice] = useState('');
   const [replacementModelId, setReplacementModelId] = useState('');
@@ -405,6 +408,11 @@ export function ModelsPage({
     setLongThreshold(String(m.longContextThreshold));
     setLongMultiplier(String(m.longContextMultiplier));
     setDowngradeTarget(m.downgradeTargetModelId ?? '');
+    setFallbackModelIds(
+      Array.isArray(m.fallbackModelIds)
+        ? m.fallbackModelIds.filter((id) => id !== m.modelId)
+        : [],
+    );
     setMarkDeprecated(lifecycle === 'deprecated');
     setDeprecationNotice(m.deprecationNotice ?? '');
     setReplacementModelId(m.replacementModelId ?? '');
@@ -718,6 +726,7 @@ export function ModelsPage({
         longContextThreshold: Math.round(Number(longThreshold) || 1_000_000),
         longContextMultiplier: Math.max(1, Number(longMultiplier) || 1),
         downgradeTargetModelId: downgradeTarget.trim() || null,
+        fallbackModelIds: fallbackModelIds.length > 0 ? fallbackModelIds : null,
         lifecycleStatus: nextLifecycle,
         deprecationNotice: markDeprecated ? deprecationNotice.trim() || null : null,
         replacementModelId: markDeprecated ? replacementModelId.trim() || null : null,
@@ -2379,6 +2388,145 @@ export function ModelsPage({
                     </option>
                   ))}
               </select>
+            </div>
+
+            {/* Ordered Reliability Fallback Chain (`fallbackModelIds`) */}
+            <div
+              data-testid="model-fallback-chain-editor"
+              className="space-y-2.5 rounded-lg border border-line bg-paper/60 p-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <label htmlFor="model-add-fallback-select" className="ledger-label mb-0">
+                    Fallback Models (Reliability Failover Chain)
+                  </label>
+                  <p className="mt-0.5 text-[11px] text-muted">
+                    Ordered failover models tried automatically if this upstream returns 429/5xx or
+                    times out.
+                  </p>
+                </div>
+                {fallbackModelIds.length > 0 ? (
+                  <span className="rounded-full border border-blue-2 bg-blue-1 px-2 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-blue-5">
+                    {fallbackModelIds.length} hop{fallbackModelIds.length === 1 ? '' : 's'}
+                  </span>
+                ) : null}
+              </div>
+
+              {fallbackModelIds.length > 0 ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-1 rounded-md border border-line bg-card px-2.5 py-1.5 font-mono-tabular text-[11px] text-mid">
+                    <span className="font-semibold text-ink">{editingModel.modelId}</span>
+                    {fallbackModelIds.map((fbId) => (
+                      <React.Fragment key={`chain-${fbId}`}>
+                        <ArrowRight className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+                        <span className="text-plot">{fbId}</span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+
+                  <ol className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-card">
+                    {fallbackModelIds.map((fbId, idx) => {
+                      const entry = models.find((item) => item.modelId === fbId);
+                      return (
+                        <li
+                          key={fbId}
+                          data-testid={`fallback-model-item-${fbId}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-well font-mono-tabular text-[10.5px] font-semibold text-mid">
+                              {idx + 1}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="truncate font-mono-tabular font-medium text-ink">
+                                {fbId}
+                              </p>
+                              {entry ? (
+                                <p className="truncate text-[10.5px] text-muted">
+                                  {entry.displayName} · {formatTierLabel(entry.tier)}
+                                </p>
+                              ) : null}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label={`Move ${fbId} up`}
+                              disabled={idx === 0}
+                              onClick={() => {
+                                if (idx === 0) return;
+                                setFallbackModelIds((prev) => {
+                                  const next = [...prev];
+                                  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                  return next;
+                                });
+                              }}
+                              className="grid size-6 place-items-center rounded border border-line bg-card text-mid transition-colors hover:bg-well hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Move ${fbId} down`}
+                              disabled={idx === fallbackModelIds.length - 1}
+                              onClick={() => {
+                                if (idx === fallbackModelIds.length - 1) return;
+                                setFallbackModelIds((prev) => {
+                                  const next = [...prev];
+                                  [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                  return next;
+                                });
+                              }}
+                              className="grid size-6 place-items-center rounded border border-line bg-card text-mid transition-colors hover:bg-well hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${fbId} from fallback chain`}
+                              onClick={() =>
+                                setFallbackModelIds((prev) => prev.filter((id) => id !== fbId))
+                              }
+                              className="grid size-6 place-items-center rounded border border-line bg-card text-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </>
+              ) : null}
+
+              {fallbackModelIds.length < 16 ? (
+                <select
+                  id="model-add-fallback-select"
+                  data-testid="model-add-fallback-select"
+                  value=""
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    if (!nextId) return;
+                    setFallbackModelIds((prev) =>
+                      prev.includes(nextId) ? prev : [...prev, nextId],
+                    );
+                  }}
+                  className="ledger-input font-mono-tabular text-xs"
+                >
+                  <option value="">+ Add fallback model to chain…</option>
+                  {models
+                    .filter(
+                      (item) =>
+                        item.modelId !== editingModel.modelId &&
+                        !fallbackModelIds.includes(item.modelId),
+                    )
+                    .map((item) => (
+                      <option key={item.modelId} value={item.modelId}>
+                        {item.modelId} — {item.displayName} ({formatTierLabel(item.tier)})
+                      </option>
+                    ))}
+                </select>
+              ) : null}
             </div>
 
             {/* Lifecycle & Deprecation Notice */}

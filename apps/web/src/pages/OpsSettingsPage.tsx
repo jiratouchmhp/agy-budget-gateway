@@ -173,12 +173,17 @@ export function OpsSettingsPage({
   const [activePhase1Count, setActivePhase1Count] = useState<number>(
     capabilities?.activePhase1KeyCount ?? 0,
   );
+  const [minClientVersion, setMinClientVersion] = useState('');
+  const [savingMinClientVersion, setSavingMinClientVersion] = useState(false);
 
   // Telemetry & Alerts form state
   const [seatBenchmarkUsd, setSeatBenchmarkUsd] = useState('30');
   const [cacheTargetPct, setCacheTargetPct] = useState('70');
   const [runawayHourlyUsd, setRunawayHourlyUsd] = useState('15');
   const [runawayHourlyReq, setRunawayHourlyReq] = useState('30');
+  const [topupAutoApproveMaxUsd, setTopupAutoApproveMaxUsd] = useState('');
+  const [topupBuAdminThresholdUsd, setTopupBuAdminThresholdUsd] = useState('');
+  const [topupOrgAdminThresholdUsd, setTopupOrgAdminThresholdUsd] = useState('');
   const [slackWebhookUrl, setSlackWebhookUrl] = useState('');
   const [teamsWebhookUrl, setTeamsWebhookUrl] = useState('');
   const [alertEmailsRaw, setAlertEmailsRaw] = useState('');
@@ -235,6 +240,22 @@ export function OpsSettingsPage({
     setCacheTargetPct(String(s.cacheTargetPct ?? 70));
     setRunawayHourlyUsd(String(s.runawayHourlyUsdThreshold ?? 15));
     setRunawayHourlyReq(String(s.runawayHourlyReqThreshold ?? 30));
+    setTopupAutoApproveMaxUsd(
+      s.topupAutoApproveMaxUsd !== null && s.topupAutoApproveMaxUsd !== undefined
+        ? String(s.topupAutoApproveMaxUsd)
+        : '',
+    );
+    setTopupBuAdminThresholdUsd(
+      s.topupBuAdminThresholdUsd !== null && s.topupBuAdminThresholdUsd !== undefined
+        ? String(s.topupBuAdminThresholdUsd)
+        : '',
+    );
+    setTopupOrgAdminThresholdUsd(
+      s.topupOrgAdminThresholdUsd !== null && s.topupOrgAdminThresholdUsd !== undefined
+        ? String(s.topupOrgAdminThresholdUsd)
+        : '',
+    );
+    setMinClientVersion(s.minClientVersion ?? '');
     setSlackWebhookUrl(s.slackWebhookUrl ?? '');
     setTeamsWebhookUrl(s.teamsWebhookUrl ?? '');
     setAlertEmailsRaw(s.alertEmailRecipients.join(', '));
@@ -385,6 +406,7 @@ export function OpsSettingsPage({
       if (activeSubTab === 'workstation') {
         updated = await updateOpsSettings({
           allowPhase1StaticKeys: effectiveAllowPhase1StaticKeys,
+          minClientVersion: minClientVersion.trim() || null,
           expectedUpdatedAt,
         });
         setEffectiveCloseConfirmText('');
@@ -397,6 +419,26 @@ export function OpsSettingsPage({
         const parsedCacheTarget = Number(cacheTargetPct);
         const parsedRunawayUsd = Number(runawayHourlyUsd);
         const parsedRunawayReq = Number(runawayHourlyReq);
+        const parsedTopupAuto =
+          topupAutoApproveMaxUsd.trim() !== '' ? Number(topupAutoApproveMaxUsd) : null;
+        const parsedTopupBu =
+          topupBuAdminThresholdUsd.trim() !== '' ? Number(topupBuAdminThresholdUsd) : null;
+        const parsedTopupOrg =
+          topupOrgAdminThresholdUsd.trim() !== '' ? Number(topupOrgAdminThresholdUsd) : null;
+
+        if (
+          (parsedTopupAuto !== null && (!Number.isFinite(parsedTopupAuto) || parsedTopupAuto < 0)) ||
+          (parsedTopupBu !== null && (!Number.isFinite(parsedTopupBu) || parsedTopupBu < 0)) ||
+          (parsedTopupOrg !== null && (!Number.isFinite(parsedTopupOrg) || parsedTopupOrg < 0))
+        ) {
+          pushToast({
+            variant: 'error',
+            title: 'Invalid top-up approval threshold',
+            description: 'Top-up policy ceilings must be non-negative USD values (or blank).',
+          });
+          setSaving(false);
+          return;
+        }
 
         updated = await updateOpsSettings({
           seatBenchmarkUsdPerUser:
@@ -415,6 +457,9 @@ export function OpsSettingsPage({
             Number.isFinite(parsedRunawayReq)
               ? Math.max(5, Math.min(1000, Math.round(parsedRunawayReq)))
               : 30,
+          topupAutoApproveMaxUsd: parsedTopupAuto,
+          topupBuAdminThresholdUsd: parsedTopupBu,
+          topupOrgAdminThresholdUsd: parsedTopupOrg,
           slackWebhookUrl: slackWebhookUrl.trim() || null,
           teamsWebhookUrl: teamsWebhookUrl.trim() || null,
           alertEmailRecipients: recipients,
@@ -490,6 +535,37 @@ export function OpsSettingsPage({
       }
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleSaveMinClientVersionInline() {
+    if (readOnly || !settings) return;
+    setSavingMinClientVersion(true);
+    try {
+      const updated = await updateOpsSettings({
+        minClientVersion: minClientVersion.trim() || null,
+        expectedUpdatedAt: settings.updatedAt,
+      });
+      applySettingsUpdate(updated);
+      pushToast({
+        variant: 'success',
+        title: updated.minClientVersion
+          ? `Minimum client version set to v${updated.minClientVersion}`
+          : 'Minimum client version check disabled',
+        description: 'Synced live to Control Plane & Gateway enforcement settings.',
+      });
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
+        await handleStaleSettingsConflict();
+      } else {
+        pushToast({
+          variant: 'error',
+          title: 'Failed to save minimum client version',
+          description: err instanceof Error ? err.message : 'Unable to save setting',
+        });
+      }
+    } finally {
+      setSavingMinClientVersion(false);
     }
   }
 
@@ -730,15 +806,35 @@ export function OpsSettingsPage({
         ? Number(exchangeRateToUsd)
         : 1;
 
+  const minClientVersionDirty = Boolean(
+    settings && minClientVersion.trim() !== (settings.minClientVersion ?? ''),
+  );
+
   const isDirty = Boolean(
     settings &&
       (activeSubTab === 'workstation'
-        ? effectiveAllowPhase1StaticKeys !== (settings.allowPhase1StaticKeys ?? true)
+        ? effectiveAllowPhase1StaticKeys !== (settings.allowPhase1StaticKeys ?? true) ||
+          minClientVersionDirty
         : activeSubTab === 'telemetry'
           ? seatBenchmarkUsd !== String(settings.seatBenchmarkUsdPerUser ?? 30) ||
             cacheTargetPct !== String(settings.cacheTargetPct ?? 70) ||
             runawayHourlyUsd !== String(settings.runawayHourlyUsdThreshold ?? 15) ||
             runawayHourlyReq !== String(settings.runawayHourlyReqThreshold ?? 30) ||
+            topupAutoApproveMaxUsd !==
+              (settings.topupAutoApproveMaxUsd !== null &&
+              settings.topupAutoApproveMaxUsd !== undefined
+                ? String(settings.topupAutoApproveMaxUsd)
+                : '') ||
+            topupBuAdminThresholdUsd !==
+              (settings.topupBuAdminThresholdUsd !== null &&
+              settings.topupBuAdminThresholdUsd !== undefined
+                ? String(settings.topupBuAdminThresholdUsd)
+                : '') ||
+            topupOrgAdminThresholdUsd !==
+              (settings.topupOrgAdminThresholdUsd !== null &&
+              settings.topupOrgAdminThresholdUsd !== undefined
+                ? String(settings.topupOrgAdminThresholdUsd)
+                : '') ||
             slackWebhookUrl.trim() !== (settings.slackWebhookUrl ?? '') ||
             teamsWebhookUrl.trim() !== (settings.teamsWebhookUrl ?? '') ||
             alertEmailsRaw.trim() !== settings.alertEmailRecipients.join(', ') ||
@@ -874,6 +970,52 @@ export function OpsSettingsPage({
             />
           </div>
         ) : null}
+
+        {/* Minimum Client Version Floor (`minClientVersion`) */}
+        <div
+          data-testid="ops-min-client-version-card"
+          className="space-y-2 rounded-lg border border-border bg-paper p-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="ops-min-client-version" className="text-xs font-semibold text-ink-primary">
+              Minimum Client Version (<code className="font-mono-tabular">minClientVersion</code>)
+            </label>
+            {settings.minClientVersion ? (
+              <StatusTag label={`≥ v${settings.minClientVersion}`} tone="cobalt" mono />
+            ) : (
+              <StatusTag label="ANY VERSION" tone="neutral" mono />
+            )}
+          </div>
+          <div className="flex gap-2">
+            <input
+              id="ops-min-client-version"
+              data-testid="ops-min-client-version"
+              type="text"
+              maxLength={64}
+              disabled={readOnly}
+              placeholder="e.g. 1.2.0 (leave blank to allow all)"
+              value={minClientVersion}
+              onChange={(e) => setMinClientVersion(e.target.value)}
+              className="ledger-input font-mono-tabular text-xs"
+            />
+            {embeddedWorkstation && !readOnly && minClientVersionDirty ? (
+              <button
+                type="button"
+                id="btn-save-min-client-version"
+                data-testid="btn-save-min-client-version"
+                disabled={savingMinClientVersion}
+                onClick={() => void handleSaveMinClientVersionInline()}
+                className="ledger-btn-primary shrink-0 px-3 text-xs"
+              >
+                {savingMinClientVersion ? 'Saving…' : 'Save'}
+              </button>
+            ) : null}
+          </div>
+          <p className="text-[11px] leading-relaxed text-ink-secondary">
+            Enforces a minimum semver for <code className="font-mono-tabular">agy-connect</code>{' '}
+            and Antigravity desktop clients. Older clients receive upgrade guidance before renewal.
+          </p>
+        </div>
 
         {/* Preline Admin Danger Zone Row: Close Phase 1 & Revoke Keys */}
         <div
@@ -1635,6 +1777,90 @@ export function OpsSettingsPage({
                   </p>
                   <p className="mt-0.5 text-[11px] text-muted">
                     Read-only infrastructure value enforced by BigQuery CMEK partition TTL.
+                  </p>
+                </div>
+              </div>
+            </section>
+
+            {/* Top-Up Approval Policy */}
+            <section
+              data-testid="ops-topup-approval-policy"
+              className="ledger-surface space-y-4 p-5"
+            >
+              <div className="border-b border-border pb-3">
+                <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                  Top-Up Approval Policy
+                </h2>
+                <p className="mt-0.5 text-xs text-ink-secondary">
+                  Configure automatic low-value approval ceilings and tiered escalation thresholds
+                  for BU Admin and Org Admin review. Leave blank to disable a tier.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="ops-topup-auto-approve" className="ledger-label">
+                    Auto-Approve Ceiling (USD)
+                  </label>
+                  <input
+                    id="ops-topup-auto-approve"
+                    data-testid="ops-topup-auto-approve"
+                    type="number"
+                    min="0"
+                    max="500000"
+                    step="1"
+                    disabled={readOnly}
+                    placeholder="Disabled (blank)"
+                    value={topupAutoApproveMaxUsd}
+                    onChange={(e) => setTopupAutoApproveMaxUsd(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                  <p className="ledger-hint">
+                    Requests at or below this amount auto-approve immediately.
+                  </p>
+                </div>
+
+                <div>
+                  <label htmlFor="ops-topup-bu-threshold" className="ledger-label">
+                    BU Admin Threshold (USD)
+                  </label>
+                  <input
+                    id="ops-topup-bu-threshold"
+                    data-testid="ops-topup-bu-threshold"
+                    type="number"
+                    min="0"
+                    max="500000"
+                    step="1"
+                    disabled={readOnly}
+                    placeholder="e.g. 250"
+                    value={topupBuAdminThresholdUsd}
+                    onChange={(e) => setTopupBuAdminThresholdUsd(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                  <p className="ledger-hint">
+                    Requests above this USD amount escalate to a BU Admin.
+                  </p>
+                </div>
+
+                <div>
+                  <label htmlFor="ops-topup-org-threshold" className="ledger-label">
+                    Org Admin Threshold (USD)
+                  </label>
+                  <input
+                    id="ops-topup-org-threshold"
+                    data-testid="ops-topup-org-threshold"
+                    type="number"
+                    min="0"
+                    max="500000"
+                    step="1"
+                    disabled={readOnly}
+                    placeholder="e.g. 1000"
+                    value={topupOrgAdminThresholdUsd}
+                    onChange={(e) => setTopupOrgAdminThresholdUsd(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                  <p className="ledger-hint">
+                    Requests above this USD amount require Org Admin sign-off.
                   </p>
                 </div>
               </div>

@@ -7,6 +7,7 @@ import {
   type BootstrapConfig,
   type IdpProvider,
   type ModelCatalogEntry,
+  type UserRole,
 } from '@agy/shared';
 import { isLocalAuthMode, type AppConfig } from '../config.js';
 import { hashPassword } from '../services/sessionAuth.js';
@@ -439,7 +440,7 @@ export async function bootstrapProductionData(
           email: string;
           displayName?: string;
           teamId?: string;
-          role: 'developer' | 'team_manager' | 'bu_admin' | 'org_admin' | 'finops_viewer';
+          role: UserRole;
           monthlyUsdLimit: number;
           dailyUsdLimit: number | null;
         }

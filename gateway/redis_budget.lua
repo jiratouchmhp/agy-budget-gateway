@@ -24,10 +24,42 @@
 --   ARGV[10..14] = scope entity IDs + period suffix (e.g. "u123:2026-12-13")
 --   ARGV[15] = optional request_id (UUID) for per-request reservation
 --   ARGV[16] = optional reservation_ttl_seconds (default 3600 to match 60m SSE timeout)
+--   ARGV[17] = optional est_tokens (integer) for O(1) per-minute TPM enforcement
 --
--- Returns array: { action ("ALLOW"|"DOWNGRADE"|"BLOCK"), triggered_scope, max_pct_int, newly_crossed_alerts_csv }
+-- Optional per-scope rate limit fields in policy hash `agy:policy:<scope>:<id>`:
+--   - max_parallel_requests (positive int): O(1) HLEN check on `<inflight_key>:inflight_req`
+--   - rpm_limit (positive int): O(1) minute bucket `agy:rl:rpm:<scope>:<id>:<min>` (EXPIRE 120)
+--   - tpm_limit (positive int): O(1) minute bucket `agy:rl:tpm:<scope>:<id>:<min>` (EXPIRE 120)
+--   Counters are incremented ONLY after all 5 scopes pass both rate-limit and budget checks.
+--
+-- Returns array:
+--   Normal / Budget BLOCK: { action ("ALLOW"|"DOWNGRADE"|"BLOCK"), triggered_scope, max_pct_int, newly_crossed_alerts_csv }
+--   Rate-Limit BLOCK:      { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after_sec }
 
 local MAX_PRUNE_PER_CALL = 100
+
+local function derive_rl_scope_id(policy_key, scope_label, scope_tag)
+  local prefix = "agy:policy:"
+  if type(policy_key) == "string" and string.sub(policy_key, 1, #prefix) == prefix then
+    local rest = string.sub(policy_key, #prefix + 1)
+    if string.find(rest, ":", 1, true) then
+      return rest
+    end
+  end
+  local tag_str = tostring(scope_tag or "")
+  local entity_id = string.match(tag_str, "^(.*):[^:]+$") or tag_str
+  local norm_scope = tostring(scope_label or "")
+  if norm_scope == "user_monthly" then
+    norm_scope = "user"
+  elseif norm_scope == "team_monthly" then
+    norm_scope = "team"
+  elseif norm_scope == "bu_monthly" then
+    norm_scope = "bu"
+  elseif norm_scope == "org_monthly" then
+    norm_scope = "org"
+  end
+  return norm_scope .. ":" .. entity_id
+end
 
 local function sync_inflight_mirror(inflight_key, sum_key, total_micro, key_ttl)
   if total_micro > 0 then
@@ -126,119 +158,227 @@ if mode == "CHECK_AND_RESERVE" then
     reservation_ttl = 60
   end
   local key_ttl = reservation_ttl + 300
+  local est_tokens = tonumber(ARGV[17]) or 0
+  if est_tokens < 0 then
+    est_tokens = 0
+  end
+  est_tokens = math.floor(est_tokens)
+
+  local minute_bucket = math.floor(now_sec / 60)
+  local minute_str = string.format("%.0f", minute_bucket)
+  local seconds_to_next_min = 60 - (now_sec % 60)
+  if seconds_to_next_min < 1 then
+    seconds_to_next_min = 1
+  end
 
   local action = "ALLOW"
   local triggered_scope = ""
   local highest_pct = 0
   local new_alerts = {}
   local pruned_scopes = {}
+  local rate_limit_reason = ""
+  local retry_after = 0
+  local any_concurrency_limit = false
+  local rpm_keys_to_inc = {}
+  local rpm_keys_seen = {}
+  local tpm_keys_to_inc = {}
+  local tpm_keys_seen = {}
 
+  -- Pass 1: O(1) Concurrency, RPM, and TPM checks across all 5 scopes.
+  -- Evaluated before budget alert dedup keys or counter increments so blocked requests
+  -- never mutate minute buckets or emit spurious budget alerts.
   for i = 0, 4 do
     local base = i * 3
-    local spend_key = KEYS[base + 1]
     local inflight_key = KEYS[base + 2]
     local policy_key = KEYS[base + 3]
     local scope_label = ARGV[5 + i]
     local scope_tag = ARGV[10 + i]
 
-    local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
-    local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
-    local limit_val = tonumber(raw_limit)
-    -- Skip scope when no policy row exists (raw_limit == false) or explicitly marked uncapped ("1").
-    -- Explicit limit_micro_usd == 0 (when monthly_uncapped ~= "1") enforces a $0 Hard-Stop freeze.
-    if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
-      local topup_val = sum_active_topups(policy_key, now_sec)
-      local effective_limit = limit_val + topup_val
+    local max_parallel = tonumber(redis.call("HGET", policy_key, "max_parallel_requests"))
+    if max_parallel and max_parallel > 0 then
+      any_concurrency_limit = true
+      if not pruned_scopes[i] then
+        prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+        pruned_scopes[i] = true
+      end
+      local req_key = inflight_key .. ":inflight_req"
+      local active_parallel = tonumber(redis.call("HLEN", req_key)) or 0
+      if active_parallel >= max_parallel then
+        action = "BLOCK"
+        triggered_scope = scope_label
+        rate_limit_reason = "RATE_LIMIT_CONCURRENCY"
+        retry_after = 5
+        break
+      end
+    end
 
-      local alert1_pct = tonumber(redis.call("HGET", policy_key, "alert1_pct")) or 70
-      local alert2_pct = tonumber(redis.call("HGET", policy_key, "alert2_pct")) or 85
-      local downgrade_pct = tonumber(redis.call("HGET", policy_key, "downgrade_pct")) or 90
-      local hard_stop_pct = tonumber(redis.call("HGET", policy_key, "hard_stop_pct")) or 100
+    local rpm_limit = tonumber(redis.call("HGET", policy_key, "rpm_limit"))
+    local tpm_limit = tonumber(redis.call("HGET", policy_key, "tpm_limit"))
+    if (rpm_limit and rpm_limit > 0) or (tpm_limit and tpm_limit > 0) then
+      local rl_scope_id = derive_rl_scope_id(policy_key, scope_label, scope_tag)
 
-      local spend = tonumber(redis.call("GET", spend_key)) or 0
-      local inflight = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
-      pruned_scopes[i] = true
-      local projected = spend + inflight + est_micro
-      local pct = 100
-      if effective_limit > 0 then
-        pct = math.floor((projected * 100) / effective_limit)
+      if rpm_limit and rpm_limit > 0 then
+        local rpm_key = "agy:rl:rpm:" .. rl_scope_id .. ":" .. minute_str
+        local cur_rpm = tonumber(redis.call("GET", rpm_key)) or 0
+        if cur_rpm >= rpm_limit then
+          action = "BLOCK"
+          triggered_scope = scope_label
+          rate_limit_reason = "RATE_LIMIT_RPM"
+          retry_after = seconds_to_next_min
+          break
+        end
+        if not rpm_keys_seen[rpm_key] then
+          rpm_keys_seen[rpm_key] = true
+          table.insert(rpm_keys_to_inc, rpm_key)
+        end
       end
 
-      if pct > highest_pct then
-        highest_pct = pct
+      if tpm_limit and tpm_limit > 0 then
+        local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. minute_str
+        local cur_tpm = tonumber(redis.call("GET", tpm_key)) or 0
+        if (est_tokens > 0 and (cur_tpm + est_tokens) > tpm_limit) or (est_tokens == 0 and cur_tpm >= tpm_limit) then
+          action = "BLOCK"
+          triggered_scope = scope_label
+          rate_limit_reason = "RATE_LIMIT_TPM"
+          retry_after = seconds_to_next_min
+          break
+        end
+        if est_tokens > 0 and not tpm_keys_seen[tpm_key] then
+          tpm_keys_seen[tpm_key] = true
+          table.insert(tpm_keys_to_inc, tpm_key)
+        end
       end
+    end
+  end
 
-      -- Deduplicated threshold alert checks (includes per-scope projected pct)
-      local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
-      for _, th in ipairs(thresholds) do
-        if pct >= th then
-          local dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th)
-          if redis.call("SET", dedup_key, "1", "NX", "EX", 3888000) then
-            table.insert(new_alerts, scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct))
+  -- Pass 2: Hierarchical 5-scope USD budget evaluation (skipped if Pass 1 blocked)
+  if action ~= "BLOCK" then
+    for i = 0, 4 do
+      local base = i * 3
+      local spend_key = KEYS[base + 1]
+      local inflight_key = KEYS[base + 2]
+      local policy_key = KEYS[base + 3]
+      local scope_label = ARGV[5 + i]
+      local scope_tag = ARGV[10 + i]
+
+      local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
+      local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
+      local limit_val = tonumber(raw_limit)
+      -- Skip scope when no policy row exists (raw_limit == false) or explicitly marked uncapped ("1").
+      -- Explicit limit_micro_usd == 0 (when monthly_uncapped ~= "1") enforces a $0 Hard-Stop freeze.
+      if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
+        local topup_val = sum_active_topups(policy_key, now_sec)
+        local effective_limit = limit_val + topup_val
+
+        local alert1_pct = tonumber(redis.call("HGET", policy_key, "alert1_pct")) or 70
+        local alert2_pct = tonumber(redis.call("HGET", policy_key, "alert2_pct")) or 85
+        local downgrade_pct = tonumber(redis.call("HGET", policy_key, "downgrade_pct")) or 90
+        local hard_stop_pct = tonumber(redis.call("HGET", policy_key, "hard_stop_pct")) or 100
+
+        local spend = tonumber(redis.call("GET", spend_key)) or 0
+        local inflight = 0
+        if pruned_scopes[i] then
+          inflight = tonumber(redis.call("GET", inflight_key .. ":inflight_sum")) or 0
+        else
+          inflight = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+          pruned_scopes[i] = true
+        end
+        local projected = spend + inflight + est_micro
+        local pct = 100
+        if effective_limit > 0 then
+          pct = math.floor((projected * 100) / effective_limit)
+        end
+
+        if pct > highest_pct then
+          highest_pct = pct
+        end
+
+        -- Deduplicated threshold alert checks (includes per-scope projected pct)
+        local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
+        for _, th in ipairs(thresholds) do
+          if pct >= th then
+            local dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th)
+            if redis.call("SET", dedup_key, "1", "NX", "EX", 3888000) then
+              table.insert(new_alerts, scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct))
+            end
+          end
+        end
+
+        if effective_limit <= 0 or pct >= hard_stop_pct then
+          action = "BLOCK"
+          triggered_scope = scope_label
+          break
+        elseif pct >= downgrade_pct and action ~= "BLOCK" then
+          action = "DOWNGRADE"
+          if triggered_scope == "" then
+            triggered_scope = scope_label
           end
         end
       end
+    end
+  end
 
-      if effective_limit <= 0 or pct >= hard_stop_pct then
-        action = "BLOCK"
-        triggered_scope = scope_label
-        break
-      elseif pct >= downgrade_pct and action ~= "BLOCK" then
-        action = "DOWNGRADE"
-        if triggered_scope == "" then
-          triggered_scope = scope_label
+  -- Commit phase: reserve inflight and increment RPM/TPM buckets ONLY when ALL 5 scopes pass
+  if action ~= "BLOCK" then
+    if est_micro > 0 or any_concurrency_limit then
+      local expires_at = now_sec + reservation_ttl
+      for i = 0, 4 do
+        local inflight_key = KEYS[(i * 3) + 2]
+        local sum_key = inflight_key .. ":inflight_sum"
+        local req_key = inflight_key .. ":inflight_req"
+        local exp_key = inflight_key .. ":inflight_exp"
+
+        local base_sum = 0
+        if not pruned_scopes[i] then
+          base_sum = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+        else
+          base_sum = tonumber(redis.call("GET", sum_key)) or 0
         end
+
+        local req_member = request_id
+        if req_member == "" then
+          local seq_key = inflight_key .. ":anon_seq"
+          local seq = redis.call("INCR", seq_key)
+          redis.call("EXPIRE", seq_key, key_ttl)
+          req_member = "anon:" .. tostring(now_sec) .. ":" .. tostring(seq)
+        end
+
+        local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
+        local delta = est_micro - prev_amt
+
+        redis.call("HSET", req_key, req_member, est_micro)
+        redis.call("ZADD", exp_key, expires_at, req_member)
+
+        local req_ttl = redis.call("TTL", req_key)
+        if req_ttl < key_ttl then
+          redis.call("EXPIRE", req_key, key_ttl)
+        end
+        local exp_ttl = redis.call("TTL", exp_key)
+        if exp_ttl < key_ttl then
+          redis.call("EXPIRE", exp_key, key_ttl)
+        end
+
+        local new_sum = base_sum + delta
+        if new_sum < 0 then
+          new_sum = 0
+        end
+        sync_inflight_mirror(inflight_key, sum_key, new_sum, key_ttl)
       end
+    end
+
+    for _, rpm_key in ipairs(rpm_keys_to_inc) do
+      redis.call("INCR", rpm_key)
+      redis.call("EXPIRE", rpm_key, 120)
+    end
+    for _, tpm_key in ipairs(tpm_keys_to_inc) do
+      redis.call("INCRBY", tpm_key, est_tokens)
+      redis.call("EXPIRE", tpm_key, 120)
     end
   end
 
-  -- Reserve estimated cost atomically across all 5 scopes in O(1) if admitted
-  if action ~= "BLOCK" and est_micro > 0 then
-    local expires_at = now_sec + reservation_ttl
-    for i = 0, 4 do
-      local inflight_key = KEYS[(i * 3) + 2]
-      local sum_key = inflight_key .. ":inflight_sum"
-      local req_key = inflight_key .. ":inflight_req"
-      local exp_key = inflight_key .. ":inflight_exp"
-
-      local base_sum = 0
-      if not pruned_scopes[i] then
-        base_sum = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
-      else
-        base_sum = tonumber(redis.call("GET", sum_key)) or 0
-      end
-
-      local req_member = request_id
-      if req_member == "" then
-        local seq_key = inflight_key .. ":anon_seq"
-        local seq = redis.call("INCR", seq_key)
-        redis.call("EXPIRE", seq_key, key_ttl)
-        req_member = "anon:" .. tostring(now_sec) .. ":" .. tostring(seq)
-      end
-
-      local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
-      local delta = est_micro - prev_amt
-
-      redis.call("HSET", req_key, req_member, est_micro)
-      redis.call("ZADD", exp_key, expires_at, req_member)
-
-      local req_ttl = redis.call("TTL", req_key)
-      if req_ttl < key_ttl then
-        redis.call("EXPIRE", req_key, key_ttl)
-      end
-      local exp_ttl = redis.call("TTL", exp_key)
-      if exp_ttl < key_ttl then
-        redis.call("EXPIRE", exp_key, key_ttl)
-      end
-
-      local new_sum = base_sum + delta
-      if new_sum < 0 then
-        new_sum = 0
-      end
-      sync_inflight_mirror(inflight_key, sum_key, new_sum, key_ttl)
-    end
+  if rate_limit_reason ~= "" then
+    return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }
   end
-
   return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }
 
 elseif mode == "SETTLE" then

@@ -607,6 +607,111 @@ resource "google_compute_region_network_endpoint_group" "mtls_external_gateway_n
   }
 }
 
+# ------------------------------------------------------------------------------
+# Optional Google Cloud Armor WAF & Per-IP Rate Limiting (Production External ALB)
+# ------------------------------------------------------------------------------
+resource "google_compute_security_policy" "gateway_waf" {
+  count       = var.enable_cloud_armor_waf ? 1 : 0
+  project     = var.project_id
+  name        = "agy-gateway-waf-${var.environment}"
+  description = "Cloud Armor WAF for Antigravity Gateway: OWASP SQLi/XSS rules and per-IP rate limiting on broker and inference paths."
+  type        = "CLOUD_ARMOR"
+
+  rule {
+    action      = "deny(403)"
+    priority    = 1000
+    description = "Block SQL injection attacks (OWASP CRS sqli-v33-stable)"
+    match {
+      expr {
+        expression = "evaluatePreconfiguredWaf('sqli-v33-stable', {'sensitivity': 1})"
+      }
+    }
+  }
+
+  rule {
+    action      = "deny(403)"
+    priority    = 1010
+    description = "Block XSS attacks (OWASP CRS xss-v33-stable)"
+    match {
+      expr {
+        expression = "evaluatePreconfiguredWaf('xss-v33-stable', {'sensitivity': 1})"
+      }
+    }
+  }
+
+  rule {
+    action      = "throttle"
+    priority    = 2000
+    description = "Per-IP rate limit on device enrollment routes (/agy-broker/device/*)"
+    match {
+      expr {
+        expression = "request.path.startsWith('/agy-broker/device/')"
+      }
+    }
+    rate_limit_options {
+      conform_action = "allow"
+      exceed_action  = "deny(429)"
+      enforce_on_key = "IP"
+      rate_limit_threshold {
+        count        = var.cloud_armor_broker_rpm_limit
+        interval_sec = 60
+      }
+    }
+  }
+
+  rule {
+    action      = "throttle"
+    priority    = 2010
+    description = "Per-IP rate limit on broker token refresh endpoint (/agy-broker/token)"
+    match {
+      expr {
+        expression = "request.path == '/agy-broker/token' || request.path.startsWith('/agy-broker/token/')"
+      }
+    }
+    rate_limit_options {
+      conform_action = "allow"
+      exceed_action  = "deny(429)"
+      enforce_on_key = "IP"
+      rate_limit_threshold {
+        count        = var.cloud_armor_broker_rpm_limit
+        interval_sec = 60
+      }
+    }
+  }
+
+  rule {
+    action      = "throttle"
+    priority    = 2020
+    description = "Per-IP burst rate limit on inference routes (/v1beta/*)"
+    match {
+      expr {
+        expression = "request.path.startsWith('/v1beta/')"
+      }
+    }
+    rate_limit_options {
+      conform_action = "allow"
+      exceed_action  = "deny(429)"
+      enforce_on_key = "IP"
+      rate_limit_threshold {
+        count        = var.cloud_armor_broker_rpm_limit * 5
+        interval_sec = 60
+      }
+    }
+  }
+
+  rule {
+    action      = "allow"
+    priority    = 2147483647
+    description = "Default allow rule"
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config {
+        src_ip_ranges = ["*"]
+      }
+    }
+  }
+}
+
 resource "google_compute_backend_service" "mtls_external_gateway_backend" {
   count                  = local.enable_external_mtls ? 1 : 0
   project                = var.project_id
@@ -615,6 +720,7 @@ resource "google_compute_backend_service" "mtls_external_gateway_backend" {
   protocol               = "HTTP"
   timeout_sec            = 3600
   custom_request_headers = local.mtls_custom_request_headers
+  security_policy        = var.enable_cloud_armor_waf ? google_compute_security_policy.gateway_waf[0].id : null
 
   backend {
     group = google_compute_region_network_endpoint_group.mtls_external_gateway_neg[0].id

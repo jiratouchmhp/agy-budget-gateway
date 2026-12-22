@@ -87,3 +87,22 @@ variable "idp_sync_job_name" {
   type        = string
   default     = ""
 }
+
+variable "alert_webhook_channel_url" {
+  description = "Optional HTTPS webhook URL for Cloud Monitoring SRE alert notifications."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "redis_instance_name" {
+  description = "Optional Memorystore Redis instance name override (defaults to agy-budget-redis-<environment>)."
+  type        = string
+  default     = ""
+}
+
+variable "cloud_sql_instance_name" {
+  description = "Optional Cloud SQL PostgreSQL instance name override (defaults to agy-budget-pg-<environment>)."
+  type        = string
+  default     = ""
+}

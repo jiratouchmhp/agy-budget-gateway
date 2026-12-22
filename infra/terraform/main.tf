@@ -83,6 +83,8 @@ module "networking" {
   mtls_trust_anchor_pem            = local.mtls_trust_anchor_pem
   mtls_gateway_domain              = var.mtls_gateway_domain
   mtls_server_ssl_certificate_id   = var.mtls_server_ssl_certificate_id
+  enable_cloud_armor_waf           = var.enable_cloud_armor_waf
+  cloud_armor_broker_rpm_limit     = var.cloud_armor_broker_rpm_limit
 }
 
 # 2. Least-Privilege Service Accounts, IAM, Cloud KMS CMEK & Secret Manager Shells
@@ -131,6 +133,7 @@ module "observability" {
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
   enable_monitoring_alerts        = var.enable_monitoring_alerts
   alert_notification_email        = var.alert_notification_email
+  alert_webhook_channel_url       = var.alert_webhook_channel_url
   gateway_service_name            = local.gateway_service_name
   control_plane_service_name      = local.control_plane_service_name
   idp_sync_job_name               = "agy-idp-directory-sync-job-${var.environment}"

@@ -55,6 +55,7 @@ import {
   type AppServices,
   type IapIdentity,
 } from './routes/context.js';
+import { registerAlertRoutes } from './routes/alerts.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerBrokerRoutes } from './routes/broker.js';
@@ -69,6 +70,8 @@ import { registerOnboardingRoutes } from './routes/onboarding.js';
 import { registerOverviewRoutes } from './routes/overview.js';
 import { registerPartnerAuthRoutes } from './routes/partnerAuth.js';
 import { registerPortalRoutes } from './routes/portal.js';
+import { registerScimRoutes } from './routes/scim.js';
+import { registerServiceAccountRoutes } from './routes/serviceAccounts.js';
 import { registerSetupRoutes } from './routes/setup.js';
 import { registerToolRoutes } from './routes/tools.js';
 import { registerTopUpRoutes } from './routes/topups.js';
@@ -270,9 +273,11 @@ const PUBLIC_API_PATHS = new Set([
   '/api/v1/broker/bootstrap/complete',
   '/api/v1/broker/token',
   '/api/v1/broker/token/refresh',
+  '/api/v1/broker/workload-exchange',
   '/api/v1/broker/revoke',
   '/api/v1/broker/me/usage',
   '/api/v1/broker/me/topups',
+  '/api/v1/internal/alerts/ingest',
   '/api/v1/portal/whoami',
 ]);
 
@@ -295,9 +300,11 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/api/v1/broker/bootstrap/complete',
   '/api/v1/broker/token',
   '/api/v1/broker/token/refresh',
+  '/api/v1/broker/workload-exchange',
   '/api/v1/broker/revoke',
   '/api/v1/broker/me/usage',
   '/api/v1/broker/me/topups',
+  '/api/v1/internal/alerts/ingest',
   '/api/v1/portal/whoami',
 ]);
 
@@ -311,8 +318,10 @@ const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
   '/api/v1/broker/bootstrap/complete',
   '/api/v1/broker/token',
   '/api/v1/broker/token/refresh',
+  '/api/v1/broker/workload-exchange',
   '/api/v1/broker/revoke',
   '/api/v1/broker/me/topups',
+  '/api/v1/internal/alerts/ingest',
 ]);
 
 function hasBrowserSessionOrIapAuth(req: FastifyRequest): boolean {
@@ -472,9 +481,17 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     }
     return ['org_admin'];
   }
-  // Plane B SOC prompt audit requires elevated admin roles
+  // Plane B SOC prompt audit requires elevated admin or security_auditor roles
   if (m === 'GET' && pathname.startsWith('/api/v1/logs/soc')) {
-    return ['org_admin', 'bu_admin'];
+    return ['org_admin', 'bu_admin', 'security_auditor'];
+  }
+  // Plane B SOC prompt audit case triage (org_admin, bu_admin, security_auditor)
+  if ((m === 'PATCH' || m === 'PUT') && /^\/api\/v1\/logs\/soc\/[^/]+\/triage$/.test(pathname)) {
+    return ['org_admin', 'bu_admin', 'security_auditor'];
+  }
+  // Plane B SOC retention purge is strictly org_admin
+  if (m === 'POST' && pathname === '/api/v1/logs/soc/enforce-retention') {
+    return ['org_admin'];
   }
   // Ops guardrail settings (contains webhook URLs) & Identity config/mappings:
   // Read allowed for org_admin/bu_admin; write restricted strictly to org_admin (matches ROLE_PERMISSIONS_MATRIX).
@@ -505,7 +522,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   }
   // SRE System Health & SLO Summary
   if (m === 'GET' && pathname === '/api/v1/ops/health-summary') {
-    return ['org_admin', 'bu_admin', 'finops_viewer'];
+    return ['org_admin', 'bu_admin', 'finops_viewer', 'security_auditor'];
   }
   // Turnkey MDM Bundle Generator (route enforces BU/Team scoping for bu_admin/team_manager)
   if (m === 'GET' && pathname.startsWith('/api/v1/ops/mdm-bundle/')) {
@@ -515,11 +532,28 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if ((m === 'GET' || m === 'DELETE') && (pathname === '/api/v1/keys' || pathname.startsWith('/api/v1/keys/'))) {
     return ['org_admin', 'bu_admin', 'team_manager'];
   }
-  // Admin audit trail requires elevated admin roles
+  // Admin audit trail & SIEM/CSV exports require elevated admin or security_auditor roles
   if (m === 'GET' && pathname.startsWith('/api/v1/logs/admin')) {
+    return ['org_admin', 'bu_admin', 'security_auditor'];
+  }
+  // Workload / Non-Human Service Accounts (read for admins/managers/auditors; write for org_admin/bu_admin)
+  if (
+    pathname === '/api/v1/service-accounts' ||
+    pathname.startsWith('/api/v1/service-accounts/')
+  ) {
+    if (m === 'GET' || m === 'HEAD') {
+      return ['org_admin', 'bu_admin', 'team_manager', 'security_auditor'];
+    }
     return ['org_admin', 'bu_admin'];
   }
-  // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces, Usage Export, Roles Matrix & Org Alerts require Ops/Manager/FinOps roles
+  // FinOps Spend Anomalies read & triage
+  if ((m === 'GET' || m === 'HEAD') && pathname === '/api/v1/analytics/anomalies') {
+    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor'];
+  }
+  if (m === 'PATCH' && /^\/api\/v1\/analytics\/anomalies\/[^/]+$/.test(pathname)) {
+    return ['org_admin', 'bu_admin', 'security_auditor'];
+  }
+  // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces, Usage Export, Roles Matrix & Org Alerts require Ops/Manager/FinOps/Auditor roles
   if (
     (m === 'GET' || m === 'HEAD') &&
     (pathname === '/api/v1/overview' ||
@@ -541,14 +575,14 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       pathname.startsWith('/api/v1/logs/alerts') ||
       pathname.startsWith('/api/v1/logs/traces/'))
   ) {
-    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
+    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor'];
   }
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }
   // Authenticated user self-service local password change (any active role, never unauthenticated)
   if (m === 'POST' && pathname === '/api/v1/auth/change-password') {
-    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'developer'];
+    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor', 'developer'];
   }
   // Platform-wide Identity provider config/sources/policies/live-tests/mappings/sync,
   // multi-IdP identity unlink/conflict resolution, Partner Federation writes/tests, Model Catalog writes,
@@ -607,6 +641,12 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     /^\/api\/v1\/topups\/[^/]+\/decide$/.test(pathname)
   ) {
     return ['org_admin', 'bu_admin', 'team_manager'];
+  }
+  if (
+    (m === 'POST' && pathname === '/api/v1/topups') ||
+    (m === 'DELETE' && /^\/api\/v1\/topups\/[^/]+$/.test(pathname))
+  ) {
+    return ['org_admin', 'bu_admin', 'team_manager', 'developer'];
   }
   if (
     /^\/api\/v1\/logs\/alerts\/[^/]+\/ack$/.test(pathname) ||
@@ -835,7 +875,7 @@ export async function buildApp(
     }
     reply.header('Content-Security-Policy', BROWSER_CSP_POLICY);
 
-    if (pathname.startsWith('/api/')) {
+    if (pathname.startsWith('/api/') || pathname.startsWith('/scim/')) {
       const existingCacheControl = reply.getHeader('cache-control');
       const hasExplicitPublicCache =
         typeof existingCacheControl === 'string' &&
@@ -1512,7 +1552,7 @@ export async function buildApp(
   app.get('/health', handleHealthCheck);
   app.get('/api/v1/health', handleHealthCheck);
 
-  // Register Control Plane REST API + Live Gateway Routes
+  // Register Control Plane REST API + SCIM 2.0 + Service Accounts + Alerts + Live Gateway Routes
   registerAuthRoutes(app, services);
   registerOidcSsoRoutes(app, services);
   registerBrokerRoutes(app, services);
@@ -1529,7 +1569,22 @@ export async function buildApp(
   registerIdentityRoutes(app, services);
   registerPortalRoutes(app, services);
   registerLogRoutes(app, services);
+  registerAlertRoutes(app, services);
+  registerScimRoutes(app, services);
+  registerServiceAccountRoutes(app, services);
   registerLiveGatewayRoutes(app, services);
+
+  // Support RFC 7644 SCIM 2.0 `application/scim+json` payloads if not already registered by scim.ts
+  if (!app.hasContentTypeParser('application/scim+json')) {
+    app.addContentTypeParser('application/scim+json', { parseAs: 'string' }, (req, body, done) => {
+      const raw = typeof body === 'string' ? body : body.toString('utf8');
+      if (req.method.toUpperCase() === 'DELETE' && raw.trim().length === 0) {
+        done(null, undefined);
+        return;
+      }
+      defaultJsonParser(req, raw, done);
+    });
+  }
 
   // Serve built React SPA (`apps/web/dist`) + client-side history fallback when available (LIVE-09)
   const webIndexPath = path.join(config.webDistDir, 'index.html');
@@ -1554,6 +1609,7 @@ export async function buildApp(
       if (
         req.method === 'GET' &&
         !url.startsWith('/api/') &&
+        !url.startsWith('/scim/') &&
         !url.startsWith('/gateway/') &&
         !url.startsWith('/healthz') &&
         !url.startsWith('/livez')

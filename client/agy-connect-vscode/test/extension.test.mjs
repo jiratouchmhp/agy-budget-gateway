@@ -3452,3 +3452,329 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 9. Multi-Profile SecretStorage Switching & Background Update Toast Tests
+// ---------------------------------------------------------------------------
+describe('extension.js multi-profile switching & non-intrusive update toast', () => {
+  it('seamlessly migrates legacy agyConnect.credentials.v1 into default profile, validates profile names, and switches/deletes named profiles via agyConnect.switchProfile', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-profiles-'));
+    const freePort = await allocateFreeLocalPort();
+    const kp1 = dpopCrypto.generateDeviceKeypair();
+    const kp2 = dpopCrypto.generateDeviceKeypair();
+
+    const quickPickHistory = [];
+    const infoToasts = [];
+    const registeredCommands = new Map();
+    const secretMap = new Map();
+    const statusBar = {
+      text: '',
+      tooltip: '',
+      command: '',
+      backgroundColor: undefined,
+      show() {},
+      dispose() {},
+    };
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(val) {
+          this.value = val;
+          this.isTrusted = false;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            return def;
+          },
+        }),
+      },
+      window: {
+        createStatusBarItem: () => statusBar,
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async (msg) => {
+          infoToasts.push(msg);
+          return undefined;
+        },
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async (msg) => {
+          throw new Error(`Unexpected error message: ${msg}`);
+        },
+        showQuickPick: async (items) => {
+          quickPickHistory.push(items);
+          return items.find((i) => i.profileName === 'staging');
+        },
+        showInputBox: async () => undefined,
+      },
+      commands: {
+        registerCommand: (id, cb) => {
+          registeredCommands.set(id, cb);
+          return { dispose() {} };
+        },
+        executeCommand: async () => {},
+      },
+      env: { openExternal: async () => true },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      const mockContext = {
+        subscriptions: [],
+        secrets: {
+          get: async (k) => secretMap.get(k),
+          store: async (k, v) => secretMap.set(k, v),
+          delete: async (k) => secretMap.delete(k),
+        },
+      };
+
+      // Profile name validation matches [a-z0-9_-]{1,32}
+      assert.equal(ext.validateProfileName('default'), 'default');
+      assert.equal(ext.validateProfileName('staging-eu_1'), 'staging-eu_1');
+      for (const bad of ['', 'Prod', 'bad.name', '../x', 'a'.repeat(33)]) {
+        assert.throws(() => ext.validateProfileName(bad));
+      }
+
+      // Seed legacy single-profile credentials ONLY in agyConnect.credentials.v1
+      secretMap.set(
+        ext.CREDENTIALS_SECRET_KEY,
+        JSON.stringify({
+          deviceId: 'dev-legacy-default',
+          privateJwk: kp1.privateJwk,
+          publicJwk: kp1.publicJwk,
+          refreshToken: 'rt_legacy_default_1',
+          brokerUrl: 'https://prod.example.com/agy-broker',
+          gatewayUrl: 'https://prod.example.com',
+          userEmail: 'alice@prod.example.com',
+          teamName: 'Prod Team',
+        }),
+      );
+
+      // Loading profile store seamlessly migrates legacy key into "default"
+      const migrated = await ext.loadProfileStore(mockContext);
+      assert.equal(migrated.migratedFromLegacy, true);
+      assert.equal(migrated.activeProfile, 'default');
+      assert.equal(migrated.profiles.default.deviceId, 'dev-legacy-default');
+      assert.ok(secretMap.has(ext.PROFILES_SECRET_KEY));
+
+      // Store a second named profile ("staging") without switching active yet
+      await ext.saveProfileCredentials(
+        mockContext,
+        'staging',
+        {
+          deviceId: 'dev-staging-2',
+          privateJwk: kp2.privateJwk,
+          publicJwk: kp2.publicJwk,
+          refreshToken: 'rt_staging_2',
+          brokerUrl: 'https://staging.example.com/agy-broker',
+          gatewayUrl: 'https://staging.example.com',
+          userEmail: 'alice@staging.example.com',
+          teamName: 'Staging Team',
+        },
+        { setActive: false },
+      );
+
+      const listedBefore = await ext.listProfiles(mockContext);
+      assert.equal(listedBefore.activeProfile, 'default');
+      assert.deepEqual(
+        listedBefore.profiles.map((p) => p.name),
+        ['default', 'staging'],
+      );
+      assert.equal(listedBefore.profiles[0].active, true);
+      assert.equal(listedBefore.profiles[1].active, false);
+
+      // Activate registers agyConnect.switchProfile command
+      await ext.activate(mockContext);
+      assert.ok(registeredCommands.has('agyConnect.switchProfile'));
+
+      // Interactive switchProfile command picks "staging", switches proxy, and updates tooltip
+      const switchRes = await ext.handleSwitchProfile(mockContext, { homeDir });
+      assert.equal(switchRes.activeProfile, 'staging');
+      assert.equal(switchRes.creds.deviceId, 'dev-staging-2');
+      assert.ok(quickPickHistory.length >= 1);
+      assert.ok(
+        infoToasts.some((m) => m.includes('staging') && m.includes('https://staging.example.com')),
+      );
+      // Legacy key mirrors newly active profile for backward compatibility
+      const mirrored = JSON.parse(secretMap.get(ext.CREDENTIALS_SECRET_KEY));
+      assert.equal(mirrored.deviceId, 'dev-staging-2');
+
+      // Non-default profile name appears cleanly in tooltip without altering default status bar text
+      const stgTooltip =
+        typeof statusBar.tooltip === 'string' ? statusBar.tooltip : statusBar.tooltip.value;
+      assert.ok(stgTooltip.includes('staging'));
+
+      // Deleting active "staging" falls back cleanly to "default" while preserving default creds
+      const delRes = await ext.deleteProfile(mockContext, 'staging', { homeDir });
+      assert.equal(delRes.deleted, true);
+      assert.equal(delRes.activeProfile, 'default');
+      const listedAfter = await ext.listProfiles(mockContext);
+      assert.equal(listedAfter.activeProfile, 'default');
+      assert.deepEqual(
+        listedAfter.profiles.map((p) => p.name),
+        ['default'],
+      );
+      assert.equal(listedAfter.profiles[0].deviceId, 'dev-legacy-default');
+
+      await ext.deactivate();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('compares SemVer accurately and shows calm once-per-session update toast or minSupportedVersion warning', async () => {
+    const infoToasts = [];
+    const warnToasts = [];
+    const openedUrls = [];
+    let manifestHits = 0;
+    let manifestBody = {
+      latestVersion: '1.3.0',
+      minSupportedVersion: '1.0.0',
+      controlPlaneUrl: 'https://portal.example.com',
+      artifacts: [
+        {
+          id: 'extension-vsix',
+          kind: 'vsix',
+          downloadUrl: 'https://portal.example.com/api/v1/setup/extension.vsix',
+        },
+      ],
+    };
+
+    const manifestSrv = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/agy-broker/setup/manifest') {
+        manifestHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(manifestBody));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => manifestSrv.listen(0, '127.0.0.1', resolve));
+    const manifestPort = manifestSrv.address().port;
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+      window: {
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async (msg, ...items) => {
+          infoToasts.push({ msg, items });
+          return items[0]; // simulate clicking "View Update"
+        },
+        showWarningMessage: async (msg, ...items) => {
+          warnToasts.push({ msg, items });
+          return undefined;
+        },
+        showErrorMessage: async () => undefined,
+        showQuickPick: async () => undefined,
+        showInputBox: async () => undefined,
+      },
+      commands: { registerCommand: () => ({ dispose() {} }) },
+      env: {
+        openExternal: async (uri) => {
+          openedUrls.push(uri.toString());
+          return true;
+        },
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      // 1. SemVer comparison unit assertions
+      assert.equal(ext.compareSemver('1.1.0', '1.1.0'), 0);
+      assert.equal(ext.compareSemver('v1.1.0', '1.1.0+build.1'), 0);
+      assert.equal(ext.compareSemver('1.1.0', '1.2.0'), -1);
+      assert.equal(ext.compareSemver('1.10.0', '1.2.0'), 1);
+      assert.equal(ext.compareSemver('1.2.0-rc.1', '1.2.0'), -1);
+      assert.equal(ext.compareSemver('1.2.0-alpha.2', '1.2.0-alpha.10'), -1);
+      assert.equal(ext.compareSemver('2.0.0', '1.99.99'), 1);
+
+      const creds = {
+        gatewayUrl: `http://127.0.0.1:${manifestPort}`,
+      };
+      const mockContext = {
+        subscriptions: [],
+        secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
+      };
+
+      // 2. First check: latestVersion (1.3.0) > EXTENSION_VERSION (1.1.0) -> calm info toast
+      const firstCheck = await ext.checkForUpdatesOnce(mockContext, { creds });
+      assert.equal(firstCheck.skipped, false);
+      assert.equal(firstCheck.status, 'available');
+      assert.equal(firstCheck.updateAvailable, true);
+      assert.equal(firstCheck.belowMinimum, false);
+      assert.equal(manifestHits, 1);
+      assert.equal(infoToasts.length, 1);
+      assert.ok(infoToasts[0].msg.includes('1.3.0'));
+      assert.deepEqual(openedUrls, ['https://portal.example.com/api/v1/setup/extension.vsix']);
+
+      // 3. Second check in same session -> skipped with ZERO extra HTTP hits or toasts!
+      const secondCheck = await ext.checkForUpdatesOnce(mockContext, { creds });
+      assert.equal(secondCheck.skipped, true);
+      assert.equal(secondCheck.reason, 'already_checked');
+      assert.equal(manifestHits, 1);
+      assert.equal(infoToasts.length, 1);
+
+      // 4. Below minSupportedVersion -> warning toast!
+      manifestBody = {
+        latestVersion: '2.1.0',
+        minSupportedVersion: '2.0.0',
+        controlPlaneUrl: 'https://portal.example.com',
+      };
+      const reqCheck = await ext.checkForUpdatesOnce(mockContext, { creds, force: true });
+      assert.equal(reqCheck.status, 'required');
+      assert.equal(reqCheck.belowMinimum, true);
+      assert.equal(warnToasts.length, 1);
+      assert.ok(warnToasts[0].msg.includes('2.0.0') && warnToasts[0].msg.includes('2.1.0'));
+
+      // 5. Up to date -> zero extra toasts!
+      manifestBody = {
+        latestVersion: ext.EXTENSION_VERSION,
+        minSupportedVersion: '1.0.0',
+      };
+      const upToDate = await ext.checkForUpdatesOnce(mockContext, { creds, force: true });
+      assert.equal(upToDate.status, 'up_to_date');
+      assert.equal(infoToasts.length, 1);
+      assert.equal(warnToasts.length, 1);
+
+      await ext.deactivate();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      await new Promise((resolve) => manifestSrv.close(resolve));
+    }
+  });
+});

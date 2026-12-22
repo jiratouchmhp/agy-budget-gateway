@@ -105,42 +105,57 @@ func main() {
 }
 
 func runCLI(args []string) error {
-	if len(args) == 0 {
+	profileFlag, cleanArgs, err := extractGlobalProfileFlag(args)
+	if err != nil {
+		return err
+	}
+	if profileFlag != "" {
+		if err := SetActiveProfileOverride(profileFlag); err != nil {
+			return err
+		}
+		defer func() { _ = SetActiveProfileOverride("") }()
+	}
+
+	if len(cleanArgs) == 0 {
 		printUsage(os.Stdout)
 		return nil
 	}
 
-	if strings.HasPrefix(strings.ToLower(args[0]), "agy-connect:") {
-		return cmdEnrollURI(args)
+	if strings.HasPrefix(strings.ToLower(cleanArgs[0]), "agy-connect:") {
+		return cmdEnrollURI(cleanArgs)
 	}
 
-	switch args[0] {
+	switch cleanArgs[0] {
 	case "login":
-		return cmdLogin(args[1:])
+		return cmdLogin(cleanArgs[1:])
+	case "profile":
+		return cmdProfile(cleanArgs[1:])
+	case "update":
+		return cmdUpdate(cleanArgs[1:])
 	case "enroll-uri":
-		return cmdEnrollURI(args[1:])
+		return cmdEnrollURI(cleanArgs[1:])
 	case "serve":
-		return cmdServe(args[1:])
+		return cmdServe(cleanArgs[1:])
 	case "status":
-		return cmdStatus(args[1:])
+		return cmdStatus(cleanArgs[1:])
 	case "usage", "monitor", "top":
-		return cmdUsage(args[1:])
+		return cmdUsage(cleanArgs[1:])
 	case "topup":
-		return cmdTopUp(args[1:])
+		return cmdTopUp(cleanArgs[1:])
 	case "wrap":
-		return cmdWrap(args[1:])
+		return cmdWrap(cleanArgs[1:])
 	case "shell-init":
-		return cmdShellInit(args[1:])
+		return cmdShellInit(cleanArgs[1:])
 	case "doctor":
-		return cmdDoctor(args[1:])
+		return cmdDoctor(cleanArgs[1:])
 	case "env":
-		return cmdEnv(args[1:])
+		return cmdEnv(cleanArgs[1:])
 	case "revert":
-		return cmdRevert(args[1:], false)
+		return cmdRevert(cleanArgs[1:], false)
 	case "uninstall":
-		return cmdRevert(args[1:], true)
+		return cmdRevert(cleanArgs[1:], true)
 	case "logout":
-		return cmdLogout(args[1:])
+		return cmdLogout(cleanArgs[1:])
 	case "version", "--version", "-v":
 		fmt.Printf("agy-connect %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return nil
@@ -149,25 +164,87 @@ func runCLI(args []string) error {
 		return nil
 	default:
 		printUsage(os.Stderr)
-		return fmt.Errorf("unknown command %q", args[0])
+		return fmt.Errorf("unknown command %q", cleanArgs[0])
 	}
+}
+
+// extractGlobalProfileFlag extracts `--profile <name>` or `--profile=<name>` from args
+// (stopping before `--` or child args of `wrap`), validating the profile name.
+func extractGlobalProfileFlag(args []string) (string, []string, error) {
+	var profile string
+	out := make([]string, 0, len(args))
+	inWrapChild := false
+	seenCmd := ""
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if inWrapChild {
+			out = append(out, arg)
+			continue
+		}
+		if arg == "--profile" || arg == "-profile" {
+			if i+1 >= len(args) {
+				return "", nil, errors.New("--profile requires a profile name argument")
+			}
+			val, err := ValidateProfileName(args[i+1])
+			if err != nil {
+				return "", nil, err
+			}
+			profile = val
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--profile=") {
+			val, err := ValidateProfileName(strings.TrimPrefix(arg, "--profile="))
+			if err != nil {
+				return "", nil, err
+			}
+			profile = val
+			continue
+		}
+		if strings.HasPrefix(arg, "-profile=") {
+			val, err := ValidateProfileName(strings.TrimPrefix(arg, "-profile="))
+			if err != nil {
+				return "", nil, err
+			}
+			profile = val
+			continue
+		}
+
+		if seenCmd == "" && !strings.HasPrefix(arg, "-") {
+			seenCmd = arg
+		} else if seenCmd == "wrap" && !strings.HasPrefix(arg, "-") {
+			inWrapChild = true
+		}
+		out = append(out, arg)
+	}
+	return profile, out, nil
 }
 
 func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `agy-connect %s — Zero-Key-Exposure Antigravity DPoP Device Broker CLI
 
 Usage:
-  agy-connect <command> [options]
+  agy-connect [--profile <name>] <command> [options]
   agy-connect <agy-connect://enroll?...>
 
+Global Flags:
+  --profile <name>  Select a named gateway profile ([a-z0-9_-]{1,32}; overrides
+                    AGY_CONNECT_PROFILE and ~/.config/antigravity/active_profile).
+
 Commands:
-  login       Enroll this workstation via browser SSO or partner bootstrap code,
-              back up existing ~/.gemini/config/config.json, configure local proxy,
-              and start background auto-start service.
+  login       Enroll this workstation via browser SSO, partner bootstrap code, or
+              headless CI/CD OIDC workload exchange (--oidc-token / --oidc-token-env).
+  profile     Manage named gateway profiles (list | use <name> | delete <name>).
+  update      Check for CLI updates or perform a SHA-256 verified self-update (--check, --gateway).
   enroll-uri  Handle an agy-connect://enroll?... deep link with strict HTTPS &
               compile-time pinned host validation, user confirmation, and backup.
   serve       Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
-  status      Show local proxy health, live spend/cap summary, device enrollment, and agy CLI path.
+  status      Show local proxy health, live spend/cap summary, active profile, and agy CLI path.
   usage       Open the live individual usage monitor TUI (aliases: monitor, top; flags: --once, --json, --prompt).
   topup       Request a temporary budget top-up via DPoP (--amount, --reason, --scope user|team|bu, --json).
   wrap        Execute the real 'agy' CLI and print a concise dim 1-line usage footer to stderr.
@@ -188,7 +265,12 @@ func cmdLogin(args []string) error {
 	controlPlaneURL := fs.String("control-plane", "", "Control Plane base URL (e.g. https://ai-portal.example.com)")
 	brokerURLFlag := fs.String("broker-url", "", "Optional Broker API base URL override (e.g. https://gateway.example.com/agy-broker)")
 	gatewayURLFlag := fs.String("gateway-url", "", "Optional Gateway base URL override")
+	gatewayAliasFlag := fs.String("gateway", "", "Alias for --gateway-url (e.g. https://gateway.example.com)")
 	bootstrapCode := fs.String("code", "", "Optional 5-minute Partner Portal bootstrap code for seamless 1-step enrollment")
+	oidcTokenFlag := fs.String("oidc-token", "", "Headless CI/CD OIDC JWT for non-interactive workload token exchange")
+	oidcTokenEnvFlag := fs.String("oidc-token-env", "", "Environment variable holding a CI/CD OIDC JWT (e.g. ACTIONS_ID_TOKEN_REQUEST_TOKEN)")
+	saIDFlag := fs.String("sa-id", "", "Optional CI/CD workload service account ID for --oidc-token workload exchange")
+	asJSON := fs.Bool("json", false, "Output headless workload login summary as JSON")
 	port := fs.Int("port", DefaultListenPort, "Local loopback proxy port (127.0.0.1:<port>)")
 	noBrowser := fs.Bool("no-browser", false, "Do not open the OS browser automatically (print verification URL & code)")
 	noService := fs.Bool("no-service", false, "Do not install or start the user background service")
@@ -202,15 +284,49 @@ func cmdLogin(args []string) error {
 		return err
 	}
 
+	cpURL := strings.TrimRight(strings.TrimSpace(*controlPlaneURL), "/")
+	gwURLFlag := strings.TrimRight(strings.TrimSpace(*gatewayURLFlag), "/")
+	gwAlias := strings.TrimRight(strings.TrimSpace(*gatewayAliasFlag), "/")
+	if gwURLFlag == "" {
+		gwURLFlag = gwAlias
+	} else if gwAlias != "" && gwAlias != gwURLFlag {
+		return errors.New("conflicting values passed to --gateway and --gateway-url")
+	}
+
+	oidcToken := strings.TrimSpace(*oidcTokenFlag)
+	oidcTokenEnv := strings.TrimSpace(*oidcTokenEnvFlag)
+	if oidcToken != "" && oidcTokenEnv != "" {
+		return errors.New("specify only one of --oidc-token or --oidc-token-env")
+	}
+	if oidcToken != "" || oidcTokenEnv != "" {
+		res, err := runWorkloadLogin(context.Background(), workloadLoginOptions{
+			ControlPlaneURL: cpURL,
+			BrokerURL:       strings.TrimSpace(*brokerURLFlag),
+			GatewayURL:      gwURLFlag,
+			OIDCToken:       oidcToken,
+			OIDCTokenEnv:    oidcTokenEnv,
+			SAID:            strings.TrimSpace(*saIDFlag),
+			NoOtel:          *noOtel,
+			AsJSON:          *asJSON,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(res)
+		}
+		return nil
+	}
+
 	if *port < 1 || *port > 65535 {
 		return fmt.Errorf("--port must be between 1 and 65535 (got %d)", *port)
 	}
 
-	cpURL := strings.TrimRight(strings.TrimSpace(*controlPlaneURL), "/")
-	gwURLFlag := strings.TrimRight(strings.TrimSpace(*gatewayURLFlag), "/")
 	brokerURL := resolveBrokerURL(cpURL, strings.TrimSpace(*brokerURLFlag), gwURLFlag)
 	if brokerURL == "" {
-		return errors.New("at least one of --control-plane, --broker-url, or --gateway-url is required")
+		return errors.New("at least one of --control-plane, --broker-url, or --gateway / --gateway-url is required")
 	}
 
 	return runBootstrapEnrollment(enrollmentOptions{
@@ -454,6 +570,9 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	}
 	if err := store.Save(creds); err != nil {
 		return fmt.Errorf("save credentials to %s: %w", store.BackendName(), err)
+	}
+	if activeProfile, pErr := ResolveActiveProfile(homeDir); pErr == nil {
+		_ = RecordProfileMetadata(homeDir, activeProfile, creds)
 	}
 	fmt.Fprintf(stdout, "[OK] Stored device credentials in %s (zero static API keys on disk)\n", store.BackendName())
 
@@ -829,6 +948,7 @@ func cmdStatus(args []string) error {
 
 	type statusReport struct {
 		Version         string              `json:"version"`
+		Profile         string              `json:"profile"`
 		Enrolled        bool                `json:"enrolled"`
 		ServiceHealthy  bool                `json:"serviceHealthy"`
 		ServiceURL      string              `json:"serviceUrl"`
@@ -844,8 +964,14 @@ func cmdStatus(args []string) error {
 		AgyCLIPath      string              `json:"agyCliPath,omitempty"`
 	}
 
+	activeProfile, _ := ResolveActiveProfile(homeDir)
+	if activeProfile == "" {
+		activeProfile = DefaultProfileName
+	}
+
 	rep := statusReport{
 		Version:         Version,
+		Profile:         activeProfile,
 		Enrolled:        loadErr == nil && creds != nil,
 		ServiceHealthy:  healthErr == nil && health != nil && health.Status == "ok",
 		ServiceURL:      fmt.Sprintf("http://127.0.0.1:%d", port),
@@ -932,10 +1058,14 @@ func cmdStatus(args []string) error {
 	}
 
 	fmt.Printf("agy-connect %s\n", rep.Version)
+	fmt.Printf("  Profile:      %s\n", rep.Profile)
 	if rep.ServiceHealthy {
 		fmt.Printf("  Service:      running (%s, RAM token TTL: %ds)\n", rep.ServiceURL, rep.Health.TokenExpiresInSec)
 		if rep.Health.LastErrorCode != "" {
 			fmt.Printf("  Last Error:   %s (%s)\n", rep.Health.LastErrorCode, rep.Health.LastErrorMessage)
+		}
+		if rep.Health.UpgradeHint != "" {
+			fmt.Printf("  Upgrade:      %s\n", rep.Health.UpgradeHint)
 		}
 	} else {
 		fmt.Printf("  Service:      stopped (%s)\n", rep.ServiceURL)
@@ -1303,4 +1433,472 @@ func findAgyCLIPath(homeDir string) string {
 		}
 	}
 	return ""
+}
+
+// -----------------------------------------------------------------------------
+// Multi-Profile Management (`agy-connect profile list | use <name> | delete <name>`)
+// -----------------------------------------------------------------------------
+
+func cmdProfile(args []string) error {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home directory: %w", err)
+	}
+	return runProfileCommand(args, homeDir, os.Stdout, DefaultSecretStoreForProfile)
+}
+
+func runProfileCommand(
+	args []string,
+	homeDir string,
+	stdout io.Writer,
+	storeFactory func(homeDir, profile string) (SecretStore, error),
+) error {
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if storeFactory == nil {
+		storeFactory = DefaultSecretStoreForProfile
+	}
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		fmt.Fprint(stdout, `Usage:
+  agy-connect profile list [--json]
+  agy-connect profile use <name>
+  agy-connect profile delete <name>
+
+Manage named gateway profiles ([a-z0-9_-]{1,32}).
+The "default" profile maps to com.antigravity.connect and ~/.config/antigravity/credentials.enc.
+Named profiles map to com.antigravity.connect.<profile> and ~/.config/antigravity/credentials.<profile>.enc.
+`)
+		return nil
+	}
+
+	switch args[0] {
+	case "list", "ls":
+		fs := flag.NewFlagSet("profile list", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Output profiles as JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		profiles, err := ListProfiles(homeDir)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(profiles)
+		}
+		for _, p := range profiles {
+			marker := " "
+			if p.Active {
+				marker = "*"
+			}
+			status := "not enrolled"
+			if p.Enrolled {
+				if p.UserEmail != "" && p.GatewayURL != "" {
+					status = fmt.Sprintf("%s @ %s", p.UserEmail, p.GatewayURL)
+				} else if p.GatewayURL != "" {
+					status = p.GatewayURL
+				} else {
+					status = "enrolled"
+				}
+			}
+			fmt.Fprintf(stdout, "%s %-16s  %s  (%s)\n", marker, p.Name, status, p.Service)
+		}
+		return nil
+
+	case "use", "switch":
+		if len(args) < 2 {
+			return errors.New("usage: agy-connect profile use <name>")
+		}
+		name, err := ValidateProfileName(args[1])
+		if err != nil {
+			return err
+		}
+		if err := WriteActiveProfile(homeDir, name); err != nil {
+			return fmt.Errorf("persist active profile: %w", err)
+		}
+		store, err := storeFactory(homeDir, name)
+		if err != nil {
+			return err
+		}
+		if creds, loadErr := store.Load(); loadErr == nil && creds != nil {
+			_ = RecordProfileMetadata(homeDir, name, creds)
+			port := creds.Port
+			if port < 1 || port > 65535 {
+				port = DefaultListenPort
+			}
+			if strings.TrimSpace(creds.LocalSecret) != "" {
+				cfgMgr := NewConfigManager(homeDir)
+				_ = cfgMgr.ApplyConfig(ApplyConfigOptions{
+					Port:        port,
+					LocalSecret: creds.LocalSecret,
+				})
+			}
+			fmt.Fprintf(stdout, "[OK] Switched active profile to %q (%s @ %s)\n", name, creds.UserEmail, creds.GatewayURL)
+			fmt.Fprintf(stdout, "     Restart local proxy (`agy-connect serve --port %d`) if running.\n", port)
+		} else {
+			fmt.Fprintf(stdout, "[OK] Switched active profile to %q (not yet enrolled; run `agy-connect login --control-plane <URL>`)\n", name)
+		}
+		return nil
+
+	case "delete", "rm", "remove":
+		if len(args) < 2 {
+			return errors.New("usage: agy-connect profile delete <name>")
+		}
+		name, err := ValidateProfileName(args[1])
+		if err != nil {
+			return err
+		}
+		store, err := storeFactory(homeDir, name)
+		if err != nil {
+			return err
+		}
+		if err := store.Delete(); err != nil {
+			return fmt.Errorf("delete credentials for profile %q: %w", name, err)
+		}
+		_ = RemoveProfileMetadata(homeDir, name)
+
+		currentActive := ReadActiveProfile(homeDir)
+		if currentActive == name && name != DefaultProfileName {
+			if err := WriteActiveProfile(homeDir, DefaultProfileName); err != nil {
+				return fmt.Errorf("reset active profile to default: %w", err)
+			}
+			fmt.Fprintf(stdout, "[OK] Deleted profile %q and reset active profile to %q\n", name, DefaultProfileName)
+		} else {
+			fmt.Fprintf(stdout, "[OK] Deleted profile %q credentials\n", name)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown profile subcommand %q (expected list, use, or delete)", args[0])
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Headless CI/CD OIDC Workload Login (`agy-connect login --oidc-token ...`)
+// -----------------------------------------------------------------------------
+
+type workloadExchangeRequest struct {
+	OIDCToken        string `json:"oidcToken"`
+	SAID             string `json:"saId,omitempty"`
+	ServiceAccountID string `json:"serviceAccountId,omitempty"`
+	ClientVersion    string `json:"clientVersion,omitempty"`
+}
+
+type workloadExchangeResponse struct {
+	AccessToken      string              `json:"accessToken"`
+	Token            string              `json:"token,omitempty"`
+	ExpiresIn        int                 `json:"expiresIn,omitempty"`
+	ExpiresAt        string              `json:"expiresAt,omitempty"`
+	GatewayURL       string              `json:"gatewayUrl,omitempty"`
+	OTLPEndpoint     string              `json:"otlpEndpoint,omitempty"`
+	SAID             string              `json:"saId,omitempty"`
+	ServiceAccountID string              `json:"serviceAccountId,omitempty"`
+	UserEmail        string              `json:"userEmail,omitempty"`
+	Principal        string              `json:"principal,omitempty"`
+	TeamName         string              `json:"teamName,omitempty"`
+	AllowedModels    []AllowedModelEntry `json:"allowedModels,omitempty"`
+}
+
+type workloadLoginOptions struct {
+	ControlPlaneURL string
+	BrokerURL       string
+	GatewayURL      string
+	OIDCToken       string
+	OIDCTokenEnv    string
+	SAID            string
+	NoOtel          bool
+	AsJSON          bool
+
+	// Optional overrides for deterministic unit tests.
+	HomeDir    string
+	HTTPClient *http.Client
+	Stdout     io.Writer
+	EnvLookup  func(string) string
+}
+
+type workloadLoginResult struct {
+	Mode             string `json:"mode"`
+	GatewayURL       string `json:"gatewayUrl"`
+	ExchangeURL      string `json:"exchangeUrl"`
+	ServiceAccountID string `json:"serviceAccountId,omitempty"`
+	Principal        string `json:"principal,omitempty"`
+	TeamName         string `json:"teamName,omitempty"`
+	ExpiresIn        int    `json:"expiresIn,omitempty"`
+	ExpiresAt        string `json:"expiresAt,omitempty"`
+	ConfigPath       string `json:"configPath"`
+	GatewayEnvPath   string `json:"gatewayEnvPath"`
+}
+
+func resolveWorkloadExchangeURL(controlPlaneURL, brokerURL, gatewayURL string) (string, error) {
+	if b := strings.TrimRight(strings.TrimSpace(brokerURL), "/"); b != "" {
+		return b + "/workload-exchange", nil
+	}
+	if g := strings.TrimRight(strings.TrimSpace(gatewayURL), "/"); g != "" {
+		if strings.HasSuffix(strings.ToLower(g), "/agy-broker") {
+			return g + "/workload-exchange", nil
+		}
+		return g + "/agy-broker/workload-exchange", nil
+	}
+	if cp := strings.TrimRight(strings.TrimSpace(controlPlaneURL), "/"); cp != "" {
+		return cp + "/api/v1/broker/workload-exchange", nil
+	}
+	return "", errors.New("--gateway (or --gateway-url / --broker-url) is required for headless OIDC workload login")
+}
+
+func resolveWorkloadOIDCToken(ctx context.Context, client *http.Client, opts workloadLoginOptions, audience string) (string, error) {
+	if tok := strings.TrimSpace(opts.OIDCToken); tok != "" {
+		return tok, nil
+	}
+	envName := strings.TrimSpace(opts.OIDCTokenEnv)
+	if envName == "" {
+		return "", errors.New("either --oidc-token or --oidc-token-env is required")
+	}
+	lookup := opts.EnvLookup
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	rawVal := strings.TrimSpace(lookup(envName))
+	if rawVal == "" {
+		return "", fmt.Errorf("OIDC token environment variable %q is unset or empty", envName)
+	}
+
+	// If the value is already a 3-part JWT, use it directly.
+	if strings.Count(rawVal, ".") == 2 {
+		return rawVal, nil
+	}
+
+	// GitHub Actions native OIDC request-token exchange when ACTIONS_ID_TOKEN_REQUEST_URL is also present.
+	if envName == "ACTIONS_ID_TOKEN_REQUEST_TOKEN" {
+		reqURL := strings.TrimSpace(lookup("ACTIONS_ID_TOKEN_REQUEST_URL"))
+		if reqURL != "" {
+			u, err := url.Parse(reqURL)
+			if err != nil {
+				return "", fmt.Errorf("invalid ACTIONS_ID_TOKEN_REQUEST_URL: %w", err)
+			}
+			if strings.TrimSpace(audience) != "" {
+				q := u.Query()
+				q.Set("audience", strings.TrimSpace(audience))
+				u.RawQuery = q.Encode()
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+			if err != nil {
+				return "", err
+			}
+			req.Header.Set("Authorization", "Bearer "+rawVal)
+			req.Header.Set("Accept", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				return "", fmt.Errorf("request GitHub Actions OIDC JWT: %w", err)
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if readErr != nil {
+				return "", readErr
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return "", fmt.Errorf("GitHub Actions OIDC endpoint returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+			var ghResp struct {
+				Value string `json:"value"`
+			}
+			if err := json.Unmarshal(body, &ghResp); err != nil || strings.TrimSpace(ghResp.Value) == "" {
+				return "", errors.New("GitHub Actions OIDC response missing 'value' JWT")
+			}
+			return strings.TrimSpace(ghResp.Value), nil
+		}
+	}
+
+	return rawVal, nil
+}
+
+func runWorkloadLogin(ctx context.Context, opts workloadLoginOptions) (*workloadLoginResult, error) {
+	exchangeURL, err := resolveWorkloadExchangeURL(opts.ControlPlaneURL, opts.BrokerURL, opts.GatewayURL)
+	if err != nil {
+		return nil, err
+	}
+
+	client := opts.HTTPClient
+	if client == nil {
+		client = newUpstreamHTTPClient()
+		client.Timeout = 30 * time.Second
+	}
+
+	audience := strings.TrimRight(strings.TrimSpace(opts.GatewayURL), "/")
+	if audience == "" {
+		if origin, oErr := extractOrigin(exchangeURL); oErr == nil {
+			audience = origin
+		}
+	}
+
+	oidcJWT, err := resolveWorkloadOIDCToken(ctx, client, opts, audience)
+	if err != nil {
+		return nil, err
+	}
+
+	payload := workloadExchangeRequest{
+		OIDCToken:     oidcJWT,
+		ClientVersion: Version,
+	}
+	if saID := strings.TrimSpace(opts.SAID); saID != "" {
+		payload.SAID = saID
+		payload.ServiceAccountID = saID
+	}
+
+	var resp workloadExchangeResponse
+	if err := postJSON(ctx, client, exchangeURL, payload, "", &resp); err != nil {
+		return nil, fmt.Errorf("workload OIDC exchange failed: %w", err)
+	}
+
+	workloadToken := strings.TrimSpace(resp.AccessToken)
+	if workloadToken == "" {
+		workloadToken = strings.TrimSpace(resp.Token)
+	}
+	if !strings.HasPrefix(workloadToken, BrokerTokenPrefix) {
+		return nil, errors.New("workload exchange returned missing or invalid token (expected agy_bt_ prefix)")
+	}
+
+	finalGatewayURL := strings.TrimRight(strings.TrimSpace(resp.GatewayURL), "/")
+	if finalGatewayURL == "" {
+		finalGatewayURL = strings.TrimRight(strings.TrimSpace(opts.GatewayURL), "/")
+	}
+	if finalGatewayURL == "" {
+		if origin, oErr := extractOrigin(exchangeURL); oErr == nil {
+			finalGatewayURL = origin
+		}
+	}
+	if finalGatewayURL == "" {
+		return nil, errors.New("workload exchange succeeded but gatewayUrl could not be determined")
+	}
+
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		homeDir, err = os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("resolve home directory: %w", err)
+		}
+	}
+	cfgMgr := NewConfigManager(homeDir)
+	if err := writeHeadlessWorkloadConfig(cfgMgr, finalGatewayURL, workloadToken, resp.AllowedModels, opts.NoOtel); err != nil {
+		return nil, err
+	}
+
+	saID := strings.TrimSpace(resp.ServiceAccountID)
+	if saID == "" {
+		saID = strings.TrimSpace(resp.SAID)
+	}
+	if saID == "" {
+		saID = strings.TrimSpace(opts.SAID)
+	}
+	principal := strings.TrimSpace(resp.UserEmail)
+	if principal == "" {
+		principal = strings.TrimSpace(resp.Principal)
+	}
+
+	result := &workloadLoginResult{
+		Mode:             "headless_workload_oidc",
+		GatewayURL:       finalGatewayURL,
+		ExchangeURL:      exchangeURL,
+		ServiceAccountID: saID,
+		Principal:        principal,
+		TeamName:         strings.TrimSpace(resp.TeamName),
+		ExpiresIn:        resp.ExpiresIn,
+		ExpiresAt:        strings.TrimSpace(resp.ExpiresAt),
+		ConfigPath:       cfgMgr.GeminiConfigPath(),
+		GatewayEnvPath:   cfgMgr.GatewayEnvPath(),
+	}
+
+	stdout := opts.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if !opts.AsJSON {
+		fmt.Fprintln(stdout, "[OK] Headless CI/CD workload exchange complete (zero browser prompts)")
+		fmt.Fprintf(stdout, "  Gateway URL:  %s\n", result.GatewayURL)
+		if result.ServiceAccountID != "" {
+			fmt.Fprintf(stdout, "  Service Acct: %s\n", result.ServiceAccountID)
+		}
+		if result.Principal != "" {
+			fmt.Fprintf(stdout, "  Principal:    %s\n", result.Principal)
+		}
+		if result.ExpiresIn > 0 {
+			fmt.Fprintf(stdout, "  Token TTL:    %ds\n", result.ExpiresIn)
+		} else if result.ExpiresAt != "" {
+			fmt.Fprintf(stdout, "  Expires At:   %s\n", result.ExpiresAt)
+		}
+		fmt.Fprintf(stdout, "  Config File:  %s (0600)\n", result.ConfigPath)
+		fmt.Fprintf(stdout, "  Env File:     %s (0600)\n", result.GatewayEnvPath)
+	}
+	return result, nil
+}
+
+func writeHeadlessWorkloadConfig(
+	cfgMgr *ConfigManager,
+	gatewayURL string,
+	workloadToken string,
+	allowedModels []AllowedModelEntry,
+	noOtel bool,
+) error {
+	meta, _, err := cfgMgr.EnsureBackup()
+	if err != nil {
+		return fmt.Errorf("backup existing config before headless workload login: %w", err)
+	}
+
+	existingCfg := map[string]any{}
+	if raw, readErr := os.ReadFile(cfgMgr.GeminiConfigPath()); readErr == nil {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 {
+			var parsed map[string]any
+			if jsonErr := json.Unmarshal(trimmed, &parsed); jsonErr == nil && parsed != nil {
+				existingCfg = parsed
+			}
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("read %s: %w", cfgMgr.GeminiConfigPath(), readErr)
+	}
+
+	existingCfg["gateway"] = map[string]any{
+		"enabled":       true,
+		"url":           gatewayURL,
+		"apiKey":        workloadToken,
+		"wireProtocol":  "genai",
+		"routeWebFetch": false,
+	}
+	if len(allowedModels) > 0 {
+		existingCfg["models"] = buildAntigravityModelsConfig(allowedModels)
+	} else {
+		existingCfg["models"] = defaultAntigravityModelsConfig()
+	}
+
+	encodedCfg, err := json.MarshalIndent(existingCfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal headless config.json: %w", err)
+	}
+	encodedCfg = append(encodedCfg, '\n')
+	if err := writeFileAtomic(cfgMgr.GeminiConfigPath(), encodedCfg, 0o600, 0o700); err != nil {
+		return fmt.Errorf("write %s: %w", cfgMgr.GeminiConfigPath(), err)
+	}
+	if meta != nil {
+		meta.WrittenConfigSHA256 = sha256Hex(encodedCfg)
+		_ = cfgMgr.saveMetadata(meta)
+	}
+
+	var envBuf strings.Builder
+	envBuf.WriteString("# Antigravity Connect — Headless CI/CD Workload Configuration\n")
+	envBuf.WriteString("# Permissions: chmod 600 (short-lived scoped agy_bt_ workload token)\n")
+	fmt.Fprintf(&envBuf, "export AGY_LLM_GATEWAY_URL=%s\n", posixShellQuote(gatewayURL))
+	fmt.Fprintf(&envBuf, "export AGY_LLM_GATEWAY_API_KEY=%s\n", posixShellQuote(workloadToken))
+	envBuf.WriteString("export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'\n")
+	if !noOtel {
+		fmt.Fprintf(&envBuf, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(gatewayURL+"/agy-otel"))
+		envBuf.WriteString("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n")
+	}
+	if err := writeFileAtomic(cfgMgr.GatewayEnvPath(), []byte(envBuf.String()), 0o600, 0o700); err != nil {
+		return fmt.Errorf("write %s: %w", cfgMgr.GatewayEnvPath(), err)
+	}
+	return nil
 }

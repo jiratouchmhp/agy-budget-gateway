@@ -296,14 +296,20 @@ resource "google_pubsub_subscription_iam_member" "dlq_subscriber" {
 }
 
 # ------------------------------------------------------------------------------
-# Cloud Monitoring SRE Alert Policies (Gateway 5xx, Control Plane 5xx, DLQ, IdP Sync)
+# Cloud Monitoring SRE Alert Policies (Gateway 5xx/p99, Control Plane 5xx, Redis, Cloud SQL, DLQ, IdP Sync)
 # ------------------------------------------------------------------------------
 locals {
-  effective_alert_email  = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
-  effective_gateway_svc  = var.gateway_service_name != "" ? var.gateway_service_name : "agy-litellm-gateway-${var.environment}"
-  effective_cp_svc       = var.control_plane_service_name != "" ? var.control_plane_service_name : "agy-control-plane-${var.environment}"
-  effective_idp_sync_job = var.idp_sync_job_name != "" ? var.idp_sync_job_name : "agy-idp-directory-sync-job-${var.environment}"
-  monitoring_channels    = var.enable_monitoring_alerts && local.effective_alert_email != "" ? [google_monitoring_notification_channel.ops_email[0].id] : []
+  effective_alert_email    = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
+  effective_alert_webhook  = trimspace(var.alert_webhook_channel_url)
+  effective_gateway_svc    = var.gateway_service_name != "" ? var.gateway_service_name : "agy-litellm-gateway-${var.environment}"
+  effective_cp_svc         = var.control_plane_service_name != "" ? var.control_plane_service_name : "agy-control-plane-${var.environment}"
+  effective_idp_sync_job   = var.idp_sync_job_name != "" ? var.idp_sync_job_name : "agy-idp-directory-sync-job-${var.environment}"
+  effective_redis_instance = var.redis_instance_name != "" ? var.redis_instance_name : "agy-budget-redis-${var.environment}"
+  effective_sql_instance   = var.cloud_sql_instance_name != "" ? var.cloud_sql_instance_name : "agy-budget-pg-${var.environment}"
+  monitoring_channels = concat(
+    var.enable_monitoring_alerts && local.effective_alert_email != "" ? [google_monitoring_notification_channel.ops_email[0].id] : [],
+    var.enable_monitoring_alerts && local.effective_alert_webhook != "" ? [google_monitoring_notification_channel.webhook[0].id] : [],
+  )
 }
 
 resource "google_monitoring_notification_channel" "ops_email" {
@@ -313,6 +319,16 @@ resource "google_monitoring_notification_channel" "ops_email" {
   type         = "email"
   labels = {
     email_address = local.effective_alert_email
+  }
+}
+
+resource "google_monitoring_notification_channel" "webhook" {
+  count        = var.enable_monitoring_alerts && local.effective_alert_webhook != "" ? 1 : 0
+  project      = var.project_id
+  display_name = "Antigravity Platform Ops Webhook (${var.environment})"
+  type         = "webhook_tokenauth"
+  labels = {
+    url = local.effective_alert_webhook
   }
 }
 
@@ -445,5 +461,137 @@ resource "google_monitoring_alert_policy" "idp_sync_job_failure" {
   documentation {
     mime_type = "text/markdown"
     content   = "Scheduled IdP directory sync job (`${local.effective_idp_sync_job}`) failed. Offboarded users may not be automatically revoked until resolved. Check Cloud Run Job execution logs and Cloud Identity / Entra credentials."
+  }
+}
+
+resource "google_monitoring_alert_policy" "redis_memory_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Memorystore Redis Memory Utilization > 80% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Redis memory usage ratio > 80% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"redis_instance\" AND resource.labels.instance_id = \"projects/${var.project_id}/locations/${var.region}/instances/${local.effective_redis_instance}\" AND metric.type = \"redis.googleapis.com/stats/memory/usage_ratio\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.80
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Memorystore Redis instance (`${local.effective_redis_instance}`) exceeded 80% memory utilization for 5 minutes. Redis backs atomic 5-scope budget Lua reservations (`BUDGET_FAIL_OPEN=false`); scale `redis_memory_size_gb` or audit key TTLs before eviction/OOM occurs."
+  }
+}
+
+resource "google_monitoring_alert_policy" "cloud_sql_cpu_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Cloud SQL CPU Utilization > 80% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Cloud SQL CPU utilization > 80% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${var.project_id}:${local.effective_sql_instance}\" AND metric.type = \"cloudsql.googleapis.com/database/cpu/utilization\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.80
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud SQL PostgreSQL instance (`${local.effective_sql_instance}`) exceeded 80% CPU utilization for 5 minutes. Inspect active queries, connection pool saturation, or scale `pg_tier`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "cloud_sql_disk_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Cloud SQL Disk Utilization > 85% (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Cloud SQL disk utilization > 85% for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${var.project_id}:${local.effective_sql_instance}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/utilization\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud SQL PostgreSQL instance (`${local.effective_sql_instance}`) exceeded 85% disk utilization for 5 minutes. Verify storage auto-increase, WAL retention, and audit log table growth."
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_p99_latency_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Cloud Run p99 Latency High (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway request p99 latency > 15s for 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/request_latencies\""
+      duration        = "300s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 15000
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_PERCENTILE_99"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) Cloud Run p99 request latency exceeded 15,000 ms for 5 minutes. Check upstream Vertex AI / model provider latency, Model Armor inspection latency, and Redis round-trip times in Cloud Trace."
   }
 }

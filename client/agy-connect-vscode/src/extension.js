@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('node:http');
+const https = require('node:https');
 const os = require('node:os');
 const vscode = require('vscode');
 const {
@@ -41,10 +42,15 @@ const {
 
 const EXTENSION_VERSION = '1.1.0';
 const CREDENTIALS_SECRET_KEY = 'agyConnect.credentials.v1';
+const PROFILES_SECRET_KEY = 'agyConnect.profiles.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
+const DEFAULT_PROFILE_NAME = 'default';
+const PROFILE_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 const INITIAL_USAGE_POLL_DELAY_MS = 1500;
 const EXTERNAL_DAEMON_POLL_MAX_MS = 30 * 1000;
 const LIVE_SPEED_RECENCY_MS = 30 * 1000;
+const UPDATE_CHECK_DELAY_MS = 2000;
+const UPDATE_CHECK_TIMEOUT_MS = 8000;
 
 const BROKER_DOMAIN_404_CODES = new Set([
   'DEVICE_NOT_FOUND',
@@ -56,6 +62,7 @@ const BROKER_DOMAIN_404_CODES = new Set([
 let activeProxy = null;
 let activePort = DEFAULT_PORT;
 let activeCreds = null;
+let activeProfileName = DEFAULT_PROFILE_NAME;
 let activeHomeDir = os.homedir();
 let statusBarItem = null;
 let outputChannel = null;
@@ -67,6 +74,8 @@ let usageUnsubscribe = null;
 let externalUsageTimer = null;
 let externalAlertEvaluator = new ThresholdAlertEvaluator();
 let activeExtensionContext = null;
+let updateCheckDoneThisSession = false;
+let updateCheckTimer = null;
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -415,12 +424,33 @@ async function revokeDeviceBestEffort(creds) {
   }
 }
 
-async function loadStoredCredentials(context) {
-  const raw = await context.secrets.get(CREDENTIALS_SECRET_KEY);
-  if (!raw) return null;
+function validateProfileName(rawName) {
+  const cleaned = String(rawName || '').trim();
+  if (!PROFILE_NAME_RE.test(cleaned)) {
+    throw new Error(
+      `Invalid profile name "${rawName}": must be 1-32 characters matching [a-z0-9_-].`,
+    );
+  }
+  return cleaned;
+}
+
+function normalizeProfileName(rawName) {
+  const cleaned = String(rawName || '').trim();
+  if (!cleaned) return DEFAULT_PROFILE_NAME;
+  return validateProfileName(cleaned);
+}
+
+function parseRawCredentialsJson(raw) {
+  if (!raw || typeof raw !== 'string') return null;
   try {
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.deviceId && parsed.privateJwk && parsed.refreshToken) {
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.deviceId &&
+      parsed.privateJwk &&
+      parsed.refreshToken
+    ) {
       return sanitizePersistedCredentials(parsed);
     }
   } catch {
@@ -429,10 +459,504 @@ async function loadStoredCredentials(context) {
   return null;
 }
 
-async function saveStoredCredentials(context, creds) {
+/**
+ * Loads the multi-profile credential store from VS Code SecretStorage, seamlessly migrating
+ * legacy single-profile `agyConnect.credentials.v1` entries into the `"default"` profile.
+ */
+async function loadProfileStore(context) {
+  let rawProfiles = null;
+  if (context && context.secrets && typeof context.secrets.get === 'function') {
+    rawProfiles = await context.secrets.get(PROFILES_SECRET_KEY);
+  }
+  let store = {
+    version: 1,
+    activeProfile: DEFAULT_PROFILE_NAME,
+    profiles: {},
+  };
+  let hadProfileStore = false;
+
+  if (rawProfiles) {
+    try {
+      const parsed = JSON.parse(rawProfiles);
+      if (parsed && typeof parsed === 'object') {
+        hadProfileStore = true;
+        if (typeof parsed.activeProfile === 'string' && PROFILE_NAME_RE.test(parsed.activeProfile.trim())) {
+          store.activeProfile = parsed.activeProfile.trim();
+        }
+        if (parsed.profiles && typeof parsed.profiles === 'object' && !Array.isArray(parsed.profiles)) {
+          for (const [key, val] of Object.entries(parsed.profiles)) {
+            if (!PROFILE_NAME_RE.test(key)) continue;
+            if (val && typeof val === 'object' && val.deviceId && val.privateJwk && val.refreshToken) {
+              store.profiles[key] = sanitizePersistedCredentials(val);
+            }
+          }
+        }
+      }
+    } catch {
+      hadProfileStore = false;
+    }
+  }
+
+  let migratedFromLegacy = false;
+  if (!hadProfileStore && context && context.secrets && typeof context.secrets.get === 'function') {
+    const legacyRaw = await context.secrets.get(CREDENTIALS_SECRET_KEY);
+    const legacyCreds = parseRawCredentialsJson(legacyRaw);
+    if (legacyCreds) {
+      store.activeProfile = DEFAULT_PROFILE_NAME;
+      store.profiles[DEFAULT_PROFILE_NAME] = legacyCreds;
+      migratedFromLegacy = true;
+      await context.secrets.store(PROFILES_SECRET_KEY, JSON.stringify(store));
+    }
+  } else if (
+    store.activeProfile === DEFAULT_PROFILE_NAME &&
+    !store.profiles[DEFAULT_PROFILE_NAME] &&
+    context &&
+    context.secrets &&
+    typeof context.secrets.get === 'function'
+  ) {
+    const legacyRaw = await context.secrets.get(CREDENTIALS_SECRET_KEY);
+    const legacyCreds = parseRawCredentialsJson(legacyRaw);
+    if (legacyCreds) {
+      store.profiles[DEFAULT_PROFILE_NAME] = legacyCreds;
+      migratedFromLegacy = true;
+      await context.secrets.store(PROFILES_SECRET_KEY, JSON.stringify(store));
+    }
+  }
+
+  return {
+    ...store,
+    migratedFromLegacy,
+  };
+}
+
+async function saveProfileStore(context, store) {
+  const normalizedActive = normalizeProfileName(store.activeProfile);
+  const sanitizedProfiles = {};
+  if (store.profiles && typeof store.profiles === 'object') {
+    for (const [k, v] of Object.entries(store.profiles)) {
+      if (!PROFILE_NAME_RE.test(k) || !v) continue;
+      sanitizedProfiles[k] = sanitizePersistedCredentials(v);
+    }
+  }
+  const payload = {
+    version: 1,
+    activeProfile: normalizedActive,
+    profiles: sanitizedProfiles,
+  };
+  await context.secrets.store(PROFILES_SECRET_KEY, JSON.stringify(payload));
+
+  // Mirror active profile into legacy CREDENTIALS_SECRET_KEY for 100% backward compatibility.
+  const activeEntry = sanitizedProfiles[normalizedActive] || null;
+  if (activeEntry) {
+    await context.secrets.store(CREDENTIALS_SECRET_KEY, JSON.stringify(activeEntry));
+  } else {
+    await context.secrets.delete(CREDENTIALS_SECRET_KEY);
+  }
+  return payload;
+}
+
+async function loadStoredCredentials(context, profileName = null) {
+  const store = await loadProfileStore(context);
+  const target = profileName ? normalizeProfileName(profileName) : store.activeProfile;
+  if (!profileName) {
+    activeProfileName = store.activeProfile;
+  }
+  return store.profiles[target] || null;
+}
+
+async function saveStoredCredentials(context, creds, profileName = null) {
+  const store = await loadProfileStore(context);
+  const target = profileName ? normalizeProfileName(profileName) : store.activeProfile;
   const sanitized = sanitizePersistedCredentials(creds);
-  await context.secrets.store(CREDENTIALS_SECRET_KEY, JSON.stringify(sanitized));
+  store.profiles[target] = sanitized;
+  store.activeProfile = target;
+  await saveProfileStore(context, store);
+  activeProfileName = target;
   return sanitized;
+}
+
+async function saveProfileCredentials(context, profileName, creds, { setActive = true } = {}) {
+  const target = validateProfileName(profileName);
+  const store = await loadProfileStore(context);
+  const sanitized = sanitizePersistedCredentials(creds);
+  store.profiles[target] = sanitized;
+  if (setActive) {
+    store.activeProfile = target;
+    activeProfileName = target;
+  }
+  await saveProfileStore(context, store);
+  return sanitized;
+}
+
+async function listProfiles(context) {
+  const store = await loadProfileStore(context);
+  const nameSet = new Set([DEFAULT_PROFILE_NAME, store.activeProfile, ...Object.keys(store.profiles)]);
+  const sortedNames = [...nameSet].sort((a, b) => {
+    if (a === DEFAULT_PROFILE_NAME) return -1;
+    if (b === DEFAULT_PROFILE_NAME) return 1;
+    return a.localeCompare(b);
+  });
+  return {
+    activeProfile: store.activeProfile,
+    migratedFromLegacy: store.migratedFromLegacy,
+    profiles: sortedNames.map((name) => {
+      const entry = store.profiles[name] || null;
+      return {
+        name,
+        active: name === store.activeProfile,
+        enrolled: Boolean(entry),
+        userEmail: entry ? entry.userEmail : '',
+        teamName: entry ? entry.teamName : '',
+        gatewayUrl: entry ? entry.gatewayUrl : '',
+        brokerUrl: entry ? entry.brokerUrl : '',
+        deviceId: entry ? entry.deviceId : '',
+      };
+    }),
+  };
+}
+
+async function switchProfile(context, profileName, options = {}) {
+  const target = validateProfileName(profileName);
+  const store = await loadProfileStore(context);
+  store.activeProfile = target;
+  await saveProfileStore(context, store);
+  activeProfileName = target;
+
+  const targetCreds = store.profiles[target] || null;
+  await stopActiveProxy();
+  lastAuthError = null;
+  latestUsageSnapshot = null;
+  externalAlertEvaluator.reset();
+
+  if (targetCreds) {
+    const started = await ensureLoopbackProxyRunning(context, targetCreds, null, 0, {
+      homeDir: options.homeDir || activeHomeDir || os.homedir(),
+      forceConfigUpdate: true,
+    });
+    return { activeProfile: target, creds: targetCreds, started };
+  }
+
+  activeCreds = null;
+  const cfg = getExtensionConfig();
+  updateStatusBar('disconnected', null, cfg.localPort);
+  if (usageViewProvider) {
+    usageViewProvider.refresh();
+  }
+  return { activeProfile: target, creds: null, started: null };
+}
+
+async function deleteProfile(context, profileName, options = {}) {
+  const target = validateProfileName(profileName);
+  const store = await loadProfileStore(context);
+  const existed = Object.prototype.hasOwnProperty.call(store.profiles, target);
+  delete store.profiles[target];
+
+  const wasActive = store.activeProfile === target;
+  const remainingNames = Object.keys(store.profiles);
+  if (wasActive) {
+    store.activeProfile = remainingNames.includes(DEFAULT_PROFILE_NAME)
+      ? DEFAULT_PROFILE_NAME
+      : remainingNames[0] || DEFAULT_PROFILE_NAME;
+    activeProfileName = store.activeProfile;
+  }
+
+  if (remainingNames.length === 0) {
+    await context.secrets.delete(PROFILES_SECRET_KEY);
+    await context.secrets.delete(CREDENTIALS_SECRET_KEY);
+  } else {
+    await saveProfileStore(context, store);
+  }
+
+  if (wasActive) {
+    const nextCreds = store.profiles[store.activeProfile] || null;
+    await stopActiveProxy();
+    lastAuthError = null;
+    latestUsageSnapshot = null;
+    externalAlertEvaluator.reset();
+    if (nextCreds) {
+      await ensureLoopbackProxyRunning(context, nextCreds, null, 0, {
+        homeDir: options.homeDir || activeHomeDir || os.homedir(),
+        forceConfigUpdate: true,
+      });
+    } else {
+      activeCreds = null;
+      const cfg = getExtensionConfig();
+      updateStatusBar('disconnected', null, cfg.localPort);
+      if (usageViewProvider) {
+        usageViewProvider.refresh();
+      }
+    }
+  }
+
+  return {
+    deleted: existed,
+    activeProfile: store.activeProfile,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// SemVer Comparison & Non-Intrusive Session Update Check
+// ---------------------------------------------------------------------------
+
+function parseSemver(raw) {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return null;
+  const noV = cleaned.startsWith('v') || cleaned.startsWith('V') ? cleaned.slice(1) : cleaned;
+  const noBuild = noV.split('+')[0];
+  const dashIdx = noBuild.indexOf('-');
+  const coreStr = dashIdx >= 0 ? noBuild.slice(0, dashIdx) : noBuild;
+  const preStr = dashIdx >= 0 ? noBuild.slice(dashIdx + 1).trim() : '';
+  const parts = coreStr.split('.');
+  if (parts.length < 1 || parts.length > 3) return null;
+  const nums = [0, 0, 0];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!/^\d+$/.test(parts[i])) return null;
+    nums[i] = Number.parseInt(parts[i], 10);
+  }
+  return {
+    major: nums[0],
+    minor: nums[1],
+    patch: nums[2],
+    prerelease: preStr ? preStr.split('.') : [],
+  };
+}
+
+/**
+ * Compares two SemVer 2.0.0 strings. Returns -1 if a < b, 0 if a === b, +1 if a > b.
+ * @param {string} a
+ * @param {string} b
+ * @returns {-1 | 0 | 1}
+ */
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) {
+    const na = String(a || '').trim().replace(/^[vV]/, '');
+    const nb = String(b || '').trim().replace(/^[vV]/, '');
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  }
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+
+  const maxLen = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i >= pa.prerelease.length) return -1;
+    if (i >= pb.prerelease.length) return 1;
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === ib) continue;
+    const aNum = /^\d+$/.test(ia);
+    const bNum = /^\d+$/.test(ib);
+    if (aNum && bNum) {
+      const diff = Number.parseInt(ia, 10) - Number.parseInt(ib, 10);
+      return diff < 0 ? -1 : 1;
+    }
+    if (aNum && !bNum) return -1;
+    if (!aNum && bNum) return 1;
+    return ia < ib ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Evaluates current extension version against a `/agy-broker/setup/manifest` response.
+ */
+function evaluateUpdateStatus(currentVersion, manifest) {
+  const cur = String(currentVersion || EXTENSION_VERSION).trim();
+  const latestVersion =
+    manifest && typeof manifest.latestVersion === 'string' && manifest.latestVersion.trim()
+      ? manifest.latestVersion.trim()
+      : null;
+  const rawMin =
+    manifest && typeof manifest.minSupportedVersion === 'string' && manifest.minSupportedVersion.trim()
+      ? manifest.minSupportedVersion.trim()
+      : manifest && typeof manifest.minClientVersion === 'string' && manifest.minClientVersion.trim()
+        ? manifest.minClientVersion.trim()
+        : manifest && typeof manifest.minimumVersion === 'string' && manifest.minimumVersion.trim()
+          ? manifest.minimumVersion.trim()
+          : null;
+
+  const belowMinimum = Boolean(rawMin && compareSemver(cur, rawMin) < 0);
+  const updateAvailable = Boolean(latestVersion && compareSemver(cur, latestVersion) < 0);
+
+  let downloadUrl = null;
+  if (manifest && Array.isArray(manifest.artifacts)) {
+    const vsixArt = manifest.artifacts.find(
+      (a) => a && (a.kind === 'vsix' || a.id === 'extension-vsix') && typeof a.downloadUrl === 'string' && a.downloadUrl.trim(),
+    );
+    if (vsixArt) {
+      downloadUrl = vsixArt.downloadUrl.trim();
+    }
+  }
+  if (!downloadUrl && manifest && typeof manifest.controlPlaneUrl === 'string' && manifest.controlPlaneUrl.trim()) {
+    downloadUrl = manifest.controlPlaneUrl.trim();
+  } else if (!downloadUrl && manifest && typeof manifest.gatewayUrl === 'string' && manifest.gatewayUrl.trim()) {
+    downloadUrl = manifest.gatewayUrl.trim();
+  }
+
+  return {
+    status: belowMinimum ? 'required' : updateAvailable ? 'available' : 'up_to_date',
+    currentVersion: cur,
+    latestVersion,
+    minSupportedVersion: rawMin,
+    updateAvailable,
+    belowMinimum,
+    downloadUrl,
+  };
+}
+
+function resolveManifestUrl(creds = null, cfg = null) {
+  const gw = creds && typeof creds.gatewayUrl === 'string' ? creds.gatewayUrl.trim().replace(/\/+$/, '') : '';
+  if (gw) {
+    return `${gw}/agy-broker/setup/manifest`;
+  }
+  const broker = creds && typeof creds.brokerUrl === 'string' ? creds.brokerUrl.trim().replace(/\/+$/, '') : '';
+  if (broker) {
+    if (broker.endsWith('/agy-broker')) return `${broker}/setup/manifest`;
+    if (broker.endsWith('/api/v1/broker')) return `${broker.slice(0, -'/broker'.length)}/setup/manifest`;
+    return `${broker}/setup/manifest`;
+  }
+  const defGw = cfg && typeof cfg.defaultGatewayUrl === 'string' ? cfg.defaultGatewayUrl.trim().replace(/\/+$/, '') : '';
+  if (defGw) {
+    return `${defGw}/agy-broker/setup/manifest`;
+  }
+  const defBroker = cfg && typeof cfg.defaultBrokerUrl === 'string' ? cfg.defaultBrokerUrl.trim().replace(/\/+$/, '') : '';
+  if (defBroker) {
+    if (defBroker.endsWith('/agy-broker')) return `${defBroker}/setup/manifest`;
+    if (defBroker.endsWith('/api/v1/broker')) return `${defBroker.slice(0, -'/broker'.length)}/setup/manifest`;
+    return `${defBroker}/setup/manifest`;
+  }
+  return null;
+}
+
+function getJsonBuiltin(targetUrl, extraHeaders = {}, timeoutMs = UPDATE_CHECK_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-AGY-Client-Version': EXTENSION_VERSION,
+          ...extraHeaders,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        const maxRespBytes = 1024 * 1024;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total <= maxRespBytes) chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const bodyText = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = bodyText.trim() ? JSON.parse(bodyText) : null;
+          } catch {
+            json = null;
+          }
+          resolve({ statusCode: res.statusCode || 0, bodyText, json });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`Manifest check timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/**
+ * Performs a non-intrusive background update check (once per session) against
+ * `/agy-broker/setup/manifest`, showing a calm info toast when a newer version is
+ * available or a warning toast when below `minSupportedVersion`.
+ */
+async function checkForUpdatesOnce(context, options = {}) {
+  if (updateCheckDoneThisSession && !options.force) {
+    return { skipped: true, reason: 'already_checked' };
+  }
+
+  const cfg = getExtensionConfig();
+  const creds = options.creds !== undefined ? options.creds : activeCreds;
+  const manifestUrl = options.manifestUrl || resolveManifestUrl(creds, cfg);
+  if (!manifestUrl) {
+    return { skipped: true, reason: 'no_manifest_url' };
+  }
+
+  updateCheckDoneThisSession = true;
+
+  let manifest = null;
+  try {
+    if (typeof options.fetchManifest === 'function') {
+      manifest = await options.fetchManifest(manifestUrl);
+    } else {
+      const resp = await getJsonBuiltin(manifestUrl, {}, options.timeoutMs || UPDATE_CHECK_TIMEOUT_MS);
+      if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.json && typeof resp.json === 'object') {
+        manifest = resp.json;
+      }
+    }
+  } catch (err) {
+    logMessage('INFO', `Background update check skipped: ${err instanceof Error ? err.message : String(err)}`);
+    return { skipped: true, reason: 'fetch_failed' };
+  }
+
+  if (!manifest || typeof manifest !== 'object') {
+    return { skipped: true, reason: 'empty_manifest' };
+  }
+
+  const evaluation = evaluateUpdateStatus(options.currentVersion || EXTENSION_VERSION, manifest);
+  const openDownload = async () => {
+    if (!evaluation.downloadUrl) return;
+    try {
+      const validated = validateEndpointUrl(evaluation.downloadUrl, 'updateDownloadUrl', {
+        allowInsecureLocalhost: Boolean(options.allowInsecureLocalhost),
+      });
+      if (vscode.env && typeof vscode.env.openExternal === 'function') {
+        await vscode.env.openExternal(vscode.Uri.parse(validated.url));
+      }
+    } catch {
+      // Never throw on invalid update URL
+    }
+  };
+
+  if (evaluation.belowMinimum) {
+    const targetVer = evaluation.latestVersion || evaluation.minSupportedVersion;
+    const msg = `Antigravity Connect v${evaluation.currentVersion} is below the minimum supported version (v${evaluation.minSupportedVersion}). Please update to v${targetVer}.`;
+    const actions = evaluation.downloadUrl ? ['Download Update'] : [];
+    const choice = await vscode.window.showWarningMessage(msg, ...actions);
+    if (choice === 'Download Update') {
+      await openDownload();
+    }
+  } else if (evaluation.updateAvailable) {
+    const msg = `Antigravity Connect v${evaluation.latestVersion} is available (current: v${evaluation.currentVersion}).`;
+    const actions = evaluation.downloadUrl ? ['View Update'] : [];
+    const choice = await vscode.window.showInformationMessage(msg, ...actions);
+    if (choice === 'View Update') {
+      await openDownload();
+    }
+  }
+
+  return { skipped: false, ...evaluation, manifestUrl };
 }
 
 function renderAsciiBar(pct, width = 10) {
@@ -474,6 +998,7 @@ function formatStatusBarPresentation({
   snapshot = null,
   externalDaemon = false,
   format = 'detailed',
+  profileName = DEFAULT_PROFILE_NAME,
   nowMs = Date.now(),
 }) {
   if (state === 'connecting') {
@@ -533,6 +1058,9 @@ function formatStatusBarPresentation({
         'Antigravity Zero-Key Connect (ES256 + DPoP)',
         `User: ${creds.userEmail || 'Unknown'}`,
       ];
+      if (profileName && profileName !== DEFAULT_PROFILE_NAME) {
+        plainLines.push(`Profile: ${profileName}`);
+      }
       if (creds.teamName) plainLines.push(`Team / Cohort: ${creds.teamName}`);
       if (creds.cohortExpiresAt) plainLines.push(`Grant Expires: ${creds.cohortExpiresAt}`);
       plainLines.push(`Device ID: ${creds.deviceId}`);
@@ -653,9 +1181,11 @@ function formatStatusBarPresentation({
     }
 
     // Build rich Markdown tooltip with Daily/Monthly/Team progress bars & cache hit %
+    const profileSuffix =
+      profileName && profileName !== DEFAULT_PROFILE_NAME ? ` · profile: \`${profileName}\`` : '';
     const mdLines = [
       `**Antigravity Usage Monitor**`,
-      `${creds.userEmail || 'Developer'}${creds.teamName ? ` · ${creds.teamName}` : ''}`,
+      `${creds.userEmail || 'Developer'}${creds.teamName ? ` · ${creds.teamName}` : ''}${profileSuffix}`,
       '',
     ];
     if (cloudDaily) {
@@ -732,6 +1262,7 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = n
     snapshot: latestUsageSnapshot,
     externalDaemon: externalDaemonHealthy,
     format: cfg.statusBarFormat,
+    profileName: activeProfileName,
   });
 
   statusBarItem.text = pres.text;
@@ -1179,18 +1710,22 @@ async function performEnrollment(
       .trim()
       .replace(/\/+$/, '') || null;
 
-    const creds = await saveStoredCredentials(context, {
-      deviceId: enrolled.deviceId,
-      privateJwk,
-      publicJwk,
-      refreshToken: enrolled.refreshToken,
-      brokerUrl: finalBrokerUrl,
-      gatewayUrl: finalGatewayUrl,
-      controlPlaneUrl: finalControlPlaneUrl,
-      userEmail: enrolled.userEmail || '',
-      teamName: enrolled.teamName || '',
-      cohortExpiresAt: enrolled.cohortExpiresAt || null,
-    });
+    const creds = await saveStoredCredentials(
+      context,
+      {
+        deviceId: enrolled.deviceId,
+        privateJwk,
+        publicJwk,
+        refreshToken: enrolled.refreshToken,
+        brokerUrl: finalBrokerUrl,
+        gatewayUrl: finalGatewayUrl,
+        controlPlaneUrl: finalControlPlaneUrl,
+        userEmail: enrolled.userEmail || '',
+        teamName: enrolled.teamName || '',
+        cohortExpiresAt: enrolled.cohortExpiresAt || null,
+      },
+      options.profileName || null,
+    );
 
     let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
     if (!localSecret) {
@@ -1383,6 +1918,100 @@ async function handleConnectWithCode(context, options = {}) {
   );
 }
 
+async function handleSwitchProfile(context, options = {}) {
+  const { activeProfile, profiles } = await listProfiles(context);
+  const items = profiles.map((p) => {
+    const icon = p.active ? '$(check)' : '$(layers)';
+    const activeSuffix = p.active ? ' (active)' : '';
+    const desc = p.enrolled
+      ? `${p.userEmail || p.deviceId}${p.gatewayUrl ? ` · ${p.gatewayUrl}` : ''}`
+      : 'Not enrolled';
+    return {
+      label: `${icon} ${p.name}${activeSuffix}`,
+      description: desc,
+      action: 'select',
+      profileName: p.name,
+    };
+  });
+
+  items.push({
+    label: '$(add) Add / Enroll New Profile...',
+    description: 'Create a named gateway profile ([a-z0-9_-]{1,32}) and enroll',
+    action: 'add',
+  });
+
+  const deletable = profiles.filter((p) => p.enrolled);
+  if (deletable.length > 0) {
+    items.push({
+      label: '$(trash) Delete a Profile...',
+      description: 'Remove saved credentials for a profile from SecretStorage',
+      action: 'delete',
+    });
+  }
+
+  const picked = await vscode.window.showQuickPick(items, {
+    title: 'Antigravity Connect: Switch Gateway Profile',
+    placeHolder: `Active profile: ${activeProfile} — choose a profile or create a new one`,
+  });
+  if (!picked) return null;
+
+  if (picked.action === 'select') {
+    const res = await switchProfile(context, picked.profileName, options);
+    if (res.creds) {
+      vscode.window.showInformationMessage(
+        `Antigravity Connect: Switched to profile "${res.activeProfile}" (${res.creds.gatewayUrl}).`,
+      );
+    } else {
+      vscode.window.showInformationMessage(
+        `Antigravity Connect: Active profile set to "${res.activeProfile}". Sign in to enroll this profile.`,
+      );
+    }
+    return res;
+  }
+
+  if (picked.action === 'add') {
+    const newName = await vscode.window.showInputBox({
+      title: 'Antigravity Connect: New Profile Name',
+      prompt: 'Enter a profile name (1-32 lowercase letters, digits, underscores, or hyphens)',
+      placeHolder: 'staging',
+      ignoreFocusOut: true,
+      validateInput: (val) => {
+        try {
+          validateProfileName(val);
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      },
+    });
+    if (!newName) return null;
+    const validated = validateProfileName(newName);
+    return handleConnectWithCode(context, { ...options, profileName: validated });
+  }
+
+  if (picked.action === 'delete') {
+    const target = await vscode.window.showQuickPick(
+      deletable.map((p) => ({
+        label: `$(trash) ${p.name}${p.active ? ' (active)' : ''}`,
+        description: p.gatewayUrl || p.userEmail || '',
+        profileName: p.name,
+      })),
+      {
+        title: 'Antigravity Connect: Delete Profile',
+        placeHolder: 'Select the profile credentials to remove',
+      },
+    );
+    if (!target) return null;
+    const delRes = await deleteProfile(context, target.profileName, options);
+    vscode.window.showInformationMessage(
+      `Antigravity Connect: Removed profile "${target.profileName}" (active: "${delRes.activeProfile}").`,
+    );
+    return delRes;
+  }
+
+  return null;
+}
+
 async function handleConnectMenu(context) {
   const cfg = getExtensionConfig();
   const items = [
@@ -1390,6 +2019,11 @@ async function handleConnectMenu(context) {
       label: '$(key) Connect with Enrollment Link or Code',
       description: 'Paste a full antigravity:// link or 5-minute bootstrap code from your portal',
       action: 'code',
+    },
+    {
+      label: `$(layers) Switch Gateway Profile (active: ${activeProfileName})`,
+      description: 'Store or switch between named Antigravity gateway profiles',
+      action: 'profile',
     },
     {
       label: '$(globe) Open Portal in Browser',
@@ -1411,6 +2045,8 @@ async function handleConnectMenu(context) {
 
   if (picked.action === 'code') {
     await handleConnectWithCode(context);
+  } else if (picked.action === 'profile') {
+    await handleSwitchProfile(context);
   } else if (picked.action === 'portal') {
     let targetUrl = cfg.defaultBrokerUrl;
     if (!targetUrl) {
@@ -1979,6 +2615,11 @@ async function handleStatus(context) {
       action: 'usage',
     });
     items.push({
+      label: `$(layers) Switch Gateway Profile (active: ${activeProfileName})`,
+      description: 'Switch between or enroll named gateway profiles',
+      action: 'profile',
+    });
+    items.push({
       label: `$(account) User: ${creds.userEmail || 'Unknown'}`,
       description: creds.teamName ? `Team: ${creds.teamName}` : undefined,
       action: 'noop',
@@ -2024,6 +2665,11 @@ async function handleStatus(context) {
       description: 'Enroll this workstation with zero static API keys',
       action: 'connect',
     });
+    items.push({
+      label: `$(layers) Switch Gateway Profile (active: ${activeProfileName})`,
+      description: 'Switch between or create named gateway profiles',
+      action: 'profile',
+    });
     if (backup.hasManifest) {
       items.push({
         label: '$(history) Restore Original Config Backup',
@@ -2043,6 +2689,8 @@ async function handleStatus(context) {
 
   if (picked.action === 'usage') {
     await handleOpenUsageMonitor(context);
+  } else if (picked.action === 'profile') {
+    await handleSwitchProfile(context);
   } else if (picked.action === 'revert') {
     await handleRevert(context);
   } else if (picked.action === 'connect') {
@@ -2090,8 +2738,23 @@ async function handleRevert(context, options = {}) {
   externalAlertEvaluator.reset();
   activePort = cfg.localPort;
 
-  // 3. Clear VS Code SecretStorage entries
-  await context.secrets.delete(CREDENTIALS_SECRET_KEY);
+  // 3. Clear VS Code SecretStorage entries for the active profile
+  const profileStore = await loadProfileStore(context);
+  delete profileStore.profiles[profileStore.activeProfile];
+  if (Object.keys(profileStore.profiles).length === 0) {
+    await context.secrets.delete(PROFILES_SECRET_KEY);
+    await context.secrets.delete(CREDENTIALS_SECRET_KEY);
+    activeProfileName = DEFAULT_PROFILE_NAME;
+  } else {
+    profileStore.activeProfile = Object.prototype.hasOwnProperty.call(
+      profileStore.profiles,
+      DEFAULT_PROFILE_NAME,
+    )
+      ? DEFAULT_PROFILE_NAME
+      : Object.keys(profileStore.profiles)[0];
+    activeProfileName = profileStore.activeProfile;
+    await saveProfileStore(context, profileStore);
+  }
   await context.secrets.delete(LOCAL_SECRET_KEY);
 
   // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json
@@ -2232,6 +2895,9 @@ async function activate(context) {
     vscode.commands.registerCommand('agyConnect.connectWithCode', () =>
       handleConnectWithCode(context),
     ),
+    vscode.commands.registerCommand('agyConnect.switchProfile', () =>
+      handleSwitchProfile(context),
+    ),
     vscode.commands.registerCommand('agyConnect.status', () => handleStatus(context)),
     vscode.commands.registerCommand('agyConnect.revert', () => handleRevert(context)),
     vscode.commands.registerCommand('agyConnect.openUsageMonitor', (opts) =>
@@ -2248,8 +2914,10 @@ async function activate(context) {
   // On startup: if credentials exist in SecretStorage, check if standalone agy-connect daemon
   // is already healthy on 127.0.0.1:<port>/healthz with matching deviceId; if not, auto-start
   // in-process loopbackProxy (falling back to an ephemeral port on deviceId conflict).
+  let startupCreds = null;
   try {
     const existingCreds = await loadStoredCredentials(context);
+    startupCreds = existingCreds;
     if (existingCreds) {
       await ensureLoopbackProxyRunning(context, existingCreds);
     }
@@ -2260,9 +2928,30 @@ async function activate(context) {
       `Antigravity Connect could not auto-start local DPoP proxy: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+
+  // Non-intrusive background update check (once per session against /agy-broker/setup/manifest).
+  const manifestUrlCandidate = resolveManifestUrl(startupCreds, getExtensionConfig());
+  if (manifestUrlCandidate && !updateCheckDoneThisSession) {
+    if (updateCheckTimer) {
+      clearTimeout(updateCheckTimer);
+    }
+    updateCheckTimer = setTimeout(() => {
+      updateCheckTimer = null;
+      checkForUpdatesOnce(context, { creds: activeCreds || startupCreds }).catch(() => {});
+    }, UPDATE_CHECK_DELAY_MS);
+    if (typeof updateCheckTimer.unref === 'function') {
+      updateCheckTimer.unref();
+    }
+  }
 }
 
 async function deactivate() {
+  if (updateCheckTimer) {
+    clearTimeout(updateCheckTimer);
+    updateCheckTimer = null;
+  }
+  updateCheckDoneThisSession = false;
+  activeProfileName = DEFAULT_PROFILE_NAME;
   await stopActiveProxy();
   activeCreds = null;
   activeExtensionContext = null;
@@ -2291,7 +2980,22 @@ module.exports = {
   deactivate,
   EXTENSION_VERSION,
   CREDENTIALS_SECRET_KEY,
+  PROFILES_SECRET_KEY,
   LOCAL_SECRET_KEY,
+  DEFAULT_PROFILE_NAME,
+  PROFILE_NAME_RE,
+  validateProfileName,
+  normalizeProfileName,
+  loadProfileStore,
+  saveProfileCredentials,
+  listProfiles,
+  switchProfile,
+  deleteProfile,
+  handleSwitchProfile,
+  compareSemver,
+  evaluateUpdateStatus,
+  resolveManifestUrl,
+  checkForUpdatesOnce,
   sanitizePersistedCredentials,
   buildEnrollmentConfirmation,
   formatStatusBarPresentation,

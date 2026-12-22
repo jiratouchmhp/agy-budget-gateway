@@ -51,6 +51,7 @@ const ROLE_ORDER: UserRole[] = [
   'bu_admin',
   'team_manager',
   'finops_viewer',
+  'security_auditor',
   'developer',
 ];
 
@@ -82,7 +83,9 @@ const CAPABILITY_ROWS: CapabilityRowSpec[] = [
     resolve: (e) => {
       if (!e.canViewOrgAndFinops) return { level: 'none', label: 'None' };
       if (e.role === 'org_admin') return { level: 'full', label: 'Full Org' };
-      if (e.role === 'finops_viewer') return { level: 'readonly', label: 'Read-only' };
+      if (e.role === 'finops_viewer' || e.role === 'security_auditor') {
+        return { level: 'readonly', label: 'Read-only' };
+      }
       if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own BU' };
       return { level: 'scoped', label: 'Own Team' };
     },
@@ -217,12 +220,12 @@ const CAPABILITY_ROWS: CapabilityRowSpec[] = [
     id: 'audit_planes',
     group: 'Audit Planes',
     label: 'Audit Planes (FinOps · SOC · Admin)',
-    description: 'Inspect metadata-only FinOps/tool ledgers, redacted SOC prompt logs, and admin audit.',
+    description: 'Inspect metadata-only FinOps/tool ledgers, redacted SOC prompt logs (with case triage), and admin audit.',
     resolve: (e) => {
       if (e.canViewFinopsAndToolAudit && e.canViewSocPromptAudit && e.canViewAdminAudit) {
-        return e.role === 'org_admin'
-          ? { level: 'full', label: 'All Planes' }
-          : { level: 'scoped', label: 'Own BU · All' };
+        if (e.role === 'org_admin') return { level: 'full', label: 'All Planes' };
+        if (e.role === 'security_auditor') return { level: 'full', label: 'All · SOC Triage' };
+        return { level: 'scoped', label: 'Own BU · All' };
       }
       if (e.canViewFinopsAndToolAudit) {
         return e.role === 'finops_viewer'
@@ -343,7 +346,7 @@ export function RolesPermissionsPage({
               </span>
             </div>
             <p className="mt-0.5 text-xs text-muted">
-              Server-enforced 5-role RBAC capability model and live user distribution across your visible scope.
+              Server-enforced 6-role RBAC capability model and live user distribution across your visible scope.
             </p>
           </div>
 
@@ -441,11 +444,11 @@ export function RolesPermissionsPage({
         </div>
       </section>
 
-      {/* 2. 5 Live Role Cards */}
+      {/* 2. 6 Live Role Cards */}
       <section aria-label="Role summary cards">
         <div
           data-testid="roles-cards-grid"
-          className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5"
+          className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
         >
           {orderedRoles.map((entry) => {
             const isCurrentUserRole = entry.role === effectiveCurrentRole;
@@ -559,7 +562,7 @@ export function RolesPermissionsPage({
         <div className="overflow-x-auto">
           <table
             data-testid="roles-permissions-table"
-            className="w-full min-w-[920px] border-collapse text-left text-xs"
+            className="w-full min-w-[1040px] border-collapse text-left text-xs"
           >
             <thead>
               <tr>

@@ -395,6 +395,30 @@ variable "alert_notification_email" {
   default     = ""
 }
 
+variable "alert_webhook_channel_url" {
+  description = "Optional HTTPS webhook URL (e.g., Slack, PagerDuty, or incident router) for Cloud Monitoring SRE alert notifications."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "enable_cloud_armor_waf" {
+  description = "When true, provisions a Google Cloud Armor WAF security policy (OWASP sqli-v33-stable & xss-v33-stable rules plus per-IP rate limiting on /agy-broker/device/*, /agy-broker/token, and /v1beta/*) and attaches it to the External mTLS Gateway backend service. Defaults to false for zero disruption on private/dev applies; true recommended for production external ALBs."
+  type        = bool
+  default     = false
+}
+
+variable "cloud_armor_broker_rpm_limit" {
+  description = "Per-IP requests-per-minute (RPM) throttle threshold enforced by Cloud Armor on /agy-broker/device/* and /agy-broker/token endpoints when enable_cloud_armor_waf is true."
+  type        = number
+  default     = 120
+
+  validation {
+    condition     = var.cloud_armor_broker_rpm_limit >= 10 && var.cloud_armor_broker_rpm_limit <= 100000
+    error_message = "cloud_armor_broker_rpm_limit must be between 10 and 100000."
+  }
+}
+
 variable "gateway_otel_traces_sampler" {
   description = "OpenTelemetry traces sampler on LiteLLM Gateway (always_on guarantees 100% capture of governance traces including 429 BLOCK and 90% DOWNGRADE)."
   type        = string

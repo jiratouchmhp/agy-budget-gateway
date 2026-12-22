@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   AdminKeysQuerySchema,
@@ -23,6 +24,7 @@ import {
   type UserRole,
 } from '@agy/shared';
 import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
+import type { IdpDirectoryConfig } from '../services/idpDirectorySync.js';
 import {
   buildIdpStatusSummary,
   runIdpLiveConnectionTest,
@@ -148,6 +150,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         priority: created.priority,
         allowedDomains: created.allowedDomains,
         roleManagementMode: created.roleManagementMode ?? 'platform_managed',
+        clientSecretRef: created.clientSecretRef ?? null,
+        scimEnabled: Boolean(created.scimEnabled),
       },
     });
     return reply.code(201).send(created);
@@ -198,6 +202,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           autoOffboardEnabled: existing.autoOffboardEnabled,
           unmappedUserPolicy: existing.unmappedUserPolicy,
           roleManagementMode: existing.roleManagementMode ?? 'platform_managed',
+          clientSecretRef: existing.clientSecretRef ?? null,
+          scimEnabled: Boolean(existing.scimEnabled),
         },
         after: {
           name: updated.name,
@@ -209,9 +215,79 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           autoOffboardEnabled: updated.autoOffboardEnabled,
           unmappedUserPolicy: updated.unmappedUserPolicy,
           roleManagementMode: updated.roleManagementMode ?? 'platform_managed',
+          clientSecretRef: updated.clientSecretRef ?? null,
+          scimEnabled: Boolean(updated.scimEnabled),
         },
       });
       return updated;
+    },
+  );
+
+  // Rotate / Generate Per-Source SCIM 2.0 Bearer Token (org_admin only; raw token returned ONCE)
+  app.post<{ Params: { sourceId: string } }>(
+    '/api/v1/identity/sources/:sourceId/scim-token',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin') {
+        return reply.code(403).send({
+          error: 'Only organization administrators can generate or rotate SCIM 2.0 bearer tokens',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const source = await services.repo.getIdpSource(req.params.sourceId);
+      if (!source) {
+        return reply.code(404).send({
+          error: `Identity provider source '${req.params.sourceId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+
+      const rawToken = `scim_agy_${crypto.randomBytes(32).toString('hex')}`;
+      const tokenHash = crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+      const rotatedAt = new Date().toISOString();
+
+      const updated = await services.repo.setIdpSourceScimTokenHash(source.sourceId, tokenHash);
+      if (!updated) {
+        return reply.code(404).send({
+          error: `Identity provider source '${req.params.sourceId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+
+      const tokenPrefix = `${rawToken.slice(0, 15)}...`;
+      await recordAdminAudit(services, req, {
+        action: 'idp.scim_token_rotated',
+        targetType: 'idp_source',
+        targetId: source.sourceId,
+        summary: `Rotated SCIM 2.0 bearer token for identity source '${source.name}' (${tokenPrefix})`,
+        before: {
+          scimEnabled: Boolean(source.scimEnabled),
+          scimTokenConfigured: Boolean(source.scimTokenConfigured),
+        },
+        after: {
+          sourceId: source.sourceId,
+          scimEnabled: Boolean(updated.scimEnabled),
+          scimTokenConfigured: true,
+          tokenPrefix,
+          rotatedAt,
+        },
+      });
+
+      const opsSettings = await services.repo.getOpsSettings();
+      const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
+        .trim()
+        .replace(/\/+$/, '');
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(201).send({
+        sourceId: source.sourceId,
+        scimToken: rawToken,
+        token: rawToken,
+        tokenPrefix,
+        scimEnabled: Boolean(updated.scimEnabled),
+        scimBaseUrl: `${baseHost}/scim/v2`,
+        rotatedAt,
+      });
     },
   );
 
@@ -278,7 +354,10 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         });
       }
       const baseConfig = await services.repo.getIdpConfig();
-      const sourceConfig = idpSourceToConfig(source, baseConfig);
+      const sourceConfig: IdpDirectoryConfig = {
+        ...idpSourceToConfig(source, baseConfig),
+        clientSecretRef: source.clientSecretRef ?? null,
+      };
       const result = await services.idpDirectorySync.discoverGroups(sourceConfig);
       return {
         sourceId: source.sourceId,
@@ -320,6 +399,9 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         q.forceOffboard !== undefined
           ? String(q.forceOffboard).toLowerCase() === 'true'
           : parsedBody.forceOffboard === true;
+
+      const allSources = await services.repo.listIdpSources();
+      services.idpDirectorySync.registerSourceSecretRefs(allSources);
 
       const result = await services.idpAdapter.runDirectorySync(
         services.repo,
@@ -452,10 +534,16 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     return updated;
   });
 
-  // Canonical 5-role RBAC Capability Matrix, Segregation of Duties & Live Scoped Counts
+  // Canonical 6-role RBAC Capability Matrix, Segregation of Duties & Live Scoped Counts
   app.get('/api/v1/roles/matrix', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
-    const allowedRoles: UserRole[] = ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
+    const allowedRoles: UserRole[] = [
+      'org_admin',
+      'bu_admin',
+      'team_manager',
+      'finops_viewer',
+      'security_auditor',
+    ];
     if (authUser && !allowedRoles.includes(authUser.role)) {
       return reply.code(403).send({
         error: `Insufficient role '${authUser.role}' for GET /api/v1/roles/matrix`,
@@ -645,10 +733,22 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     return { deleted: true, mappingId: req.params.id };
   });
 
-  // Discover live IdP groups (Google Cloud Identity Groups API / Microsoft Entra Graph API)
+  // Discover live IdP groups (Google Cloud Identity Groups API / Microsoft Entra Graph API / Okta)
   app.get('/api/v1/identity/discover-groups', async () => {
-    const idpConfig = await services.repo.getIdpConfig();
-    const result = await services.idpDirectorySync.discoverGroups(idpConfig);
+    const [idpConfig, sources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+    services.idpDirectorySync.registerSourceSecretRefs(sources);
+    const primarySource =
+      sources.find((s) => s.isPrimary) ??
+      sources.find((s) => s.enabled && s.provider === idpConfig.activeProvider) ??
+      null;
+    const effectiveConfig: IdpDirectoryConfig = {
+      ...idpConfig,
+      clientSecretRef: primarySource?.clientSecretRef ?? null,
+    };
+    const result = await services.idpDirectorySync.discoverGroups(effectiveConfig);
     return {
       provider: idpConfig.activeProvider,
       syncMode: result.syncMode,
@@ -700,6 +800,9 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       rawAllSources !== undefined ? String(rawAllSources).toLowerCase() === 'true' : undefined;
     const useAllSources =
       sourceId !== null || hasCandidateOverrides ? false : (explicitAllSources ?? true);
+
+    const allSourcesForSecrets = await services.repo.listIdpSources();
+    services.idpDirectorySync.registerSourceSecretRefs(allSourcesForSecrets);
 
     const result = useAllSources
       ? await services.idpAdapter.runMultiSourceDirectorySync(

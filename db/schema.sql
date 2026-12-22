@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS users (
     bu_id                    TEXT NOT NULL REFERENCES business_units(bu_id),
     team_id                  TEXT NOT NULL REFERENCES teams(team_id),
     role                     TEXT NOT NULL DEFAULT 'developer'
-                             CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer')),
+                             CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer', 'security_auditor')),
     status                   TEXT NOT NULL DEFAULT 'active'
                              CHECK (status IN ('active', 'suspended', 'offboarded')),
     status_source            TEXT NOT NULL DEFAULT 'idp'
@@ -123,6 +123,9 @@ CREATE TABLE IF NOT EXISTS idp_sources (
     oidc_scopes                   TEXT NOT NULL DEFAULT '',
     oidc_acr_values               TEXT NOT NULL DEFAULT '',
     oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
+    client_secret_ref             TEXT,
+    scim_enabled                  BOOLEAN NOT NULL DEFAULT FALSE,
+    scim_token_hash               TEXT,
     allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE,
     unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
     role_management_mode          TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
@@ -199,11 +202,17 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     temp_topup_expires_at     TIMESTAMPTZ,
     active_topup_grants_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
     reset_timezone            TEXT NOT NULL DEFAULT 'UTC',
-    tpm_limit                 INT,          -- Optional LiteLLM OSS native tokens-per-minute limit (team/user)
-    rpm_limit                 INT,          -- Optional LiteLLM OSS native requests-per-minute limit (team/user)
-    max_parallel_requests     INT,          -- Optional LiteLLM OSS native max concurrent requests (team/user)
-    allowed_models_json       JSONB,        -- Optional explicit model allowlist (NULL = inherit all enabled models)
-    updated_by                TEXT,
+    tpm_limit                     INT,          -- Optional LiteLLM OSS native tokens-per-minute limit (team/user)
+    rpm_limit                     INT,          -- Optional LiteLLM OSS native requests-per-minute limit (team/user)
+    max_parallel_requests         INT,          -- Optional LiteLLM OSS native max concurrent requests (team/user)
+    allowed_models_json           JSONB,        -- Optional explicit model allowlist (NULL = inherit all enabled models)
+    allowed_mcp_servers_json      JSONB,        -- Optional explicit MCP server allowlist (NULL = inherit all)
+    blocked_mcp_servers_json      JSONB,        -- Optional explicit MCP server blocklist
+    blocked_tools_json            JSONB,        -- Optional explicit blocked tool names
+    max_tool_schema_est_tokens    INT,          -- Optional max estimated tool-schema tokens per request
+    max_input_tokens_per_request  INT,          -- Optional max input tokens per single request
+    max_cost_usd_per_request      NUMERIC(12, 4), -- Optional max estimated USD cost per single request
+    updated_by                    TEXT,
     updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (scope_type, scope_id)
 );
@@ -245,6 +254,7 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     long_context_threshold     INT NOT NULL DEFAULT 200000,
     long_context_multiplier    NUMERIC(6, 3) NOT NULL DEFAULT 1.0,
     downgrade_target_model_id  TEXT,
+    fallback_model_ids_json    JSONB,
     deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
     wire_protocol              TEXT NOT NULL DEFAULT 'genai',
     upstream_model_id          TEXT,
@@ -312,6 +322,10 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     hosted_cloud_ide_url            TEXT,
     display_currency                TEXT NOT NULL DEFAULT 'USD',
     exchange_rate_to_usd            DOUBLE PRECISION NOT NULL DEFAULT 1,
+    topup_auto_approve_max_usd      NUMERIC(12, 4),
+    topup_bu_admin_threshold_usd    NUMERIC(12, 4),
+    topup_org_admin_threshold_usd   NUMERIC(12, 4),
+    min_client_version              TEXT,
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -534,6 +548,18 @@ CREATE TABLE IF NOT EXISTS soc_audit_events (
     client_ip_hash          TEXT
 );
 
+-- 9b. Plane B: SOC Prompt Audit Case Triage Workflow
+CREATE TABLE IF NOT EXISTS soc_case_triage (
+    audit_id        TEXT PRIMARY KEY,
+    triage_status   TEXT NOT NULL DEFAULT 'open'
+                    CHECK (triage_status IN ('open', 'investigating', 'resolved', 'false_positive')),
+    assignee_email  TEXT,
+    resolution_note TEXT,
+    ticket_url      TEXT,
+    updated_by      TEXT NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 10. OpenTelemetry Waterfall Trace Spans
 CREATE TABLE IF NOT EXISTS trace_spans (
     span_id          TEXT PRIMARY KEY,
@@ -566,6 +592,46 @@ CREATE TABLE IF NOT EXISTS budget_alerts (
     acknowledged         BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+-- 11b. Plane A: Automated FinOps Spend Anomalies (Daily Spikes & Hourly Runaways)
+CREATE TABLE IF NOT EXISTS finops_anomalies (
+    anomaly_id    TEXT PRIMARY KEY,
+    scope_type    TEXT NOT NULL,
+    scope_id      TEXT NOT NULL,
+    scope_name    TEXT NOT NULL,
+    anomaly_type  TEXT NOT NULL CHECK (anomaly_type IN ('daily_spike', 'hourly_runaway')),
+    severity      TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+    observed_usd  NUMERIC(14, 4) NOT NULL,
+    baseline_usd  NUMERIC(14, 4) NOT NULL,
+    z_score       DOUBLE PRECISION NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open'
+                  CHECK (status IN ('open', 'acked', 'resolved', 'false_positive')),
+    detail_json   TEXT,
+    detected_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_by    TEXT,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 11c. Non-Human / Workload Identity Federation (WIF) Service Accounts
+CREATE TABLE IF NOT EXISTS service_accounts (
+    sa_id                  TEXT PRIMARY KEY,
+    name                   TEXT NOT NULL,
+    description            TEXT,
+    owner_user_id          TEXT,
+    org_id                 TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+    bu_id                  TEXT NOT NULL REFERENCES business_units(bu_id) ON DELETE CASCADE,
+    team_id                TEXT NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
+    wif_issuer             TEXT NOT NULL,
+    wif_subject_pattern    TEXT NOT NULL,
+    allowed_cidrs_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    allowed_model_ids_json JSONB,
+    monthly_usd_limit      NUMERIC(12, 4) NOT NULL DEFAULT 0,
+    status                 TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    expires_at             TIMESTAMPTZ,
+    last_used_at           TIMESTAMPTZ,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 12. Append-Only Administrative Audit Trail
 CREATE TABLE IF NOT EXISTS admin_audit_events (
     audit_id      TEXT PRIMARY KEY,
@@ -577,7 +643,12 @@ CREATE TABLE IF NOT EXISTS admin_audit_events (
     target_id     TEXT NOT NULL,
     summary       TEXT NOT NULL,
     before_json   TEXT,
-    after_json    TEXT
+    after_json    TEXT,
+    client_ip     TEXT,
+    user_agent    TEXT,
+    auth_source   TEXT,
+    request_id    TEXT,
+    bu_id         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
@@ -612,3 +683,10 @@ CREATE INDEX IF NOT EXISTS idx_pg_provider_credentials_provider ON provider_cred
 CREATE INDEX IF NOT EXISTS idx_pg_provider_credentials_status ON provider_credentials (status);
 CREATE INDEX IF NOT EXISTS idx_pg_model_catalog_credential ON model_catalog (credential_id);
 CREATE INDEX IF NOT EXISTS idx_pg_model_catalog_lifecycle ON model_catalog (lifecycle_status);
+CREATE INDEX IF NOT EXISTS idx_pg_idp_sources_scim_hash ON idp_sources (scim_token_hash) WHERE scim_token_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_soc_triage_status ON soc_case_triage (triage_status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_anomalies_status_ts ON finops_anomalies (status, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_anomalies_scope ON finops_anomalies (scope_type, scope_id, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_scope ON service_accounts (org_id, bu_id, team_id, status);
+CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_issuer ON service_accounts (wif_issuer, status);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_bu_ts ON admin_audit_events (bu_id, event_ts DESC);

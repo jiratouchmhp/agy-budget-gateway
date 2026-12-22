@@ -1,11 +1,14 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type {
   DisplayCurrency,
+  FinOpsAnomaly,
+  FinOpsAnomalyStatus,
   FinOpsEfficiencyResponse,
   FinOpsRecommendation,
   ScopeType,
 } from '@agy/shared';
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Brain,
@@ -13,15 +16,18 @@ import {
   Flame,
   Gauge,
   Layers,
+  RefreshCw,
   SlidersHorizontal,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
+import { listFinOpsAnomalies, updateFinOpsAnomalyStatus } from '../../api/client';
 import { cn } from '../../utils/cn';
 import {
   formatDateTime,
   formatDisplayCurrency,
   formatPercent,
+  formatScopeLabel,
   formatTokens,
   formatUsdSubtitle,
 } from '../../utils/format';
@@ -31,6 +37,8 @@ import {
   UnitEconomicsTrendPanel,
 } from '../charts/FinOpsCharts';
 import { EmptyState } from '../PageState';
+import { StatusTag } from '../StatusTag';
+import { useToast } from '../ToastProvider';
 import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
 
 interface FinOpsEfficiencyTabProps {
@@ -57,6 +65,23 @@ const REASON_LABELS: Record<string, string> = {
   retry_storm: 'Retry storm',
 };
 
+function anomalyStatusBadge(status: FinOpsAnomalyStatus): {
+  label: string;
+  tone: 'alert' | 'cobalt' | 'healthy' | 'neutral';
+} {
+  switch (status) {
+    case 'acked':
+      return { label: 'Acked', tone: 'cobalt' };
+    case 'resolved':
+      return { label: 'Resolved', tone: 'healthy' };
+    case 'false_positive':
+      return { label: 'False Positive', tone: 'neutral' };
+    case 'open':
+    default:
+      return { label: 'Open', tone: 'alert' };
+  }
+}
+
 export function FinOpsEfficiencyTab({
   data,
   canEditPolicy,
@@ -66,7 +91,104 @@ export function FinOpsEfficiencyTab({
   onOpenScopePolicy,
   onNavigate,
 }: FinOpsEfficiencyTabProps) {
+  const { pushToast } = useToast();
   const [inspectTraceId, setInspectTraceId] = useState<string | null>(null);
+  const [anomalies, setAnomalies] = useState<FinOpsAnomaly[]>([]);
+  const [anomalyFilter, setAnomalyFilter] = useState<'open' | 'all'>('open');
+  const [loadingAnomalies, setLoadingAnomalies] = useState(true);
+  const [checkingAnomalies, setCheckingAnomalies] = useState(false);
+  const [anomalyError, setAnomalyError] = useState<string | null>(null);
+  const [updatingAnomalyId, setUpdatingAnomalyId] = useState<string | null>(null);
+
+  const loadAnomalies = useCallback(
+    async (evaluate = false, signal?: AbortSignal) => {
+      if (evaluate) {
+        setCheckingAnomalies(true);
+      } else {
+        setLoadingAnomalies(true);
+      }
+      setAnomalyError(null);
+      try {
+        const res = await listFinOpsAnomalies(
+          {
+            scopeType: data.scope.scopeType,
+            scopeId: data.scope.scopeId,
+            status: anomalyFilter === 'open' ? 'open' : 'all',
+            evaluate,
+            limit: 50,
+          },
+          { signal },
+        );
+        setAnomalies(res.anomalies);
+        if (evaluate) {
+          const newlyDetected = res.newlyDetectedCount ?? res.newlyDetected ?? 0;
+          const openCount = res.anomalies.filter((a) => a.status === 'open').length;
+          pushToast({
+            variant: newlyDetected > 0 || openCount > 0 ? 'warning' : 'success',
+            title: 'Spend anomaly check completed',
+            description:
+              newlyDetected > 0
+                ? `Detected ${newlyDetected} new spend anomal${newlyDetected === 1 ? 'y' : 'ies'} (${openCount} open in this scope).`
+                : openCount > 0
+                  ? `No new anomalies detected (${openCount} open in this scope).`
+                  : 'No spend anomalies detected against rolling baselines.',
+          });
+        }
+      } catch (err) {
+        if (signal?.aborted) return;
+        const msg = err instanceof Error ? err.message : 'Unable to load spend anomalies';
+        setAnomalyError(msg);
+        if (evaluate) {
+          pushToast({
+            variant: 'error',
+            title: 'Anomaly check failed',
+            description: msg,
+          });
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingAnomalies(false);
+          setCheckingAnomalies(false);
+        }
+      }
+    },
+    [data.scope.scopeType, data.scope.scopeId, anomalyFilter, pushToast],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadAnomalies(false, controller.signal);
+    return () => controller.abort();
+  }, [loadAnomalies]);
+
+  async function handleUpdateAnomalyStatus(
+    anomaly: FinOpsAnomaly,
+    nextStatus: FinOpsAnomalyStatus,
+  ) {
+    setUpdatingAnomalyId(anomaly.anomalyId);
+    try {
+      const updated = await updateFinOpsAnomalyStatus(anomaly.anomalyId, nextStatus);
+      setAnomalies((prev) =>
+        anomalyFilter === 'open' && nextStatus !== 'open'
+          ? prev.filter((a) => a.anomalyId !== anomaly.anomalyId)
+          : prev.map((a) => (a.anomalyId === anomaly.anomalyId ? updated : a)),
+      );
+      pushToast({
+        variant: 'success',
+        title: `Anomaly marked ${anomalyStatusBadge(nextStatus).label}`,
+        description: `${anomaly.scopeName} (${anomaly.anomalyType === 'hourly_runaway' ? 'Hourly runaway' : 'Daily spike'}).`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Anomaly update failed',
+        description: err instanceof Error ? err.message : 'Unable to update anomaly status',
+      });
+    } finally {
+      setUpdatingAnomalyId((curr) => (curr === anomaly.anomalyId ? null : curr));
+    }
+  }
+
   const { kpis, varianceAttribution, runawayBursts, recommendations, thresholds } = data;
   const fmtMoney = (usd: number, decimals?: number) =>
     formatDisplayCurrency(usd, {
@@ -344,7 +466,7 @@ export function FinOpsEfficiencyTab({
             </div>
             <span
               className={cn(
-                'rounded-md px-2 py-0.5 font-mono-tabular text-[11.5px] font-semibold',
+                'shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 font-mono-tabular text-[11.5px] font-semibold',
                 runawayBursts.length > 0
                   ? 'bg-status-alert-bg text-status-alert'
                   : 'bg-positive-soft text-positive',
@@ -418,6 +540,195 @@ export function FinOpsEfficiencyTab({
             </div>
           )}
         </article>
+      </section>
+
+      {/* Band 4B: Detected Spend Anomalies (Server-Persisted Z-Score & Runaway Detection) */}
+      <section className="ledger-surface overflow-hidden" data-testid="finops-anomalies-panel">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Activity className="size-4 text-plot" strokeWidth={1.75} />
+              <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-ink">
+                Detected spend anomalies
+              </h2>
+              <span
+                className={cn(
+                  'rounded-md px-2 py-0.5 font-mono-tabular text-[11px] font-semibold',
+                  anomalies.some((a) => a.status === 'open')
+                    ? 'bg-status-alert-bg text-status-alert'
+                    : 'bg-well text-mid',
+                )}
+              >
+                {anomalies.length} {anomalyFilter === 'open' ? 'open' : 'total'}
+              </span>
+            </div>
+            <p className="mt-0.5 text-[12px] text-muted">
+              Statistical daily spike and hourly runaway anomalies detected across{' '}
+              <span className="font-medium text-ink">{data.scope.scopeName}</span>.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Filter spend anomalies"
+              className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[11.5px]"
+            >
+              <button
+                type="button"
+                data-testid="anomalies-filter-open"
+                onClick={() => setAnomalyFilter('open')}
+                className={cn(
+                  'rounded-md px-2.5 py-1 font-medium transition-colors',
+                  anomalyFilter === 'open'
+                    ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                    : 'text-mid hover:text-ink',
+                )}
+              >
+                Open
+              </button>
+              <button
+                type="button"
+                data-testid="anomalies-filter-all"
+                onClick={() => setAnomalyFilter('all')}
+                className={cn(
+                  'rounded-md px-2.5 py-1 font-medium transition-colors',
+                  anomalyFilter === 'all'
+                    ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                    : 'text-mid hover:text-ink',
+                )}
+              >
+                All
+              </button>
+            </div>
+
+            <button
+              type="button"
+              id="btn-run-anomaly-check"
+              data-testid="btn-run-anomaly-check"
+              disabled={checkingAnomalies}
+              onClick={() => void loadAnomalies(true)}
+              className="ledger-btn-secondary h-8 px-3 text-[12px]"
+            >
+              <RefreshCw
+                className={cn('size-3.5 text-plot', checkingAnomalies && 'animate-spin')}
+                strokeWidth={1.75}
+              />
+              {checkingAnomalies ? 'Checking…' : 'Run Check'}
+            </button>
+          </div>
+        </div>
+
+        {anomalyError ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-4 text-xs text-status-blocked">
+            <span>{anomalyError}</span>
+            <button
+              type="button"
+              onClick={() => void loadAnomalies(false)}
+              className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+            >
+              Retry
+            </button>
+          </div>
+        ) : loadingAnomalies && anomalies.length === 0 ? (
+          <div className="px-6 py-8 text-center text-xs text-muted">
+            Loading detected spend anomalies…
+          </div>
+        ) : anomalies.length === 0 ? (
+          <div className="px-6 py-8 text-center">
+            <p className="text-[13px] font-medium text-ink">
+              {anomalyFilter === 'open'
+                ? 'No open spend anomalies'
+                : 'No spend anomalies recorded'}
+            </p>
+            <p className="mt-1 text-[12px] text-muted">
+              Click <strong className="text-ink">Run Check</strong> to evaluate current daily and
+              hourly spend against rolling baselines.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-line">
+            {anomalies.map((anomaly) => {
+              const badge = anomalyStatusBadge(anomaly.status);
+              const isBusy = updatingAnomalyId === anomaly.anomalyId;
+              const ratio =
+                anomaly.baselineUsd > 0 ? anomaly.observedUsd / anomaly.baselineUsd : null;
+
+              return (
+                <div
+                  key={anomaly.anomalyId}
+                  data-testid={`anomaly-row-${anomaly.anomalyId}`}
+                  className="flex flex-wrap items-center justify-between gap-4 px-6 py-3.5 transition-colors hover:bg-surface-hover"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusTag
+                        label={anomaly.severity === 'critical' ? 'CRITICAL' : 'WARNING'}
+                        tone={anomaly.severity === 'critical' ? 'blocked' : 'alert'}
+                        mono
+                      />
+                      <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid">
+                        {anomaly.anomalyType === 'hourly_runaway'
+                          ? 'Hourly runaway'
+                          : 'Daily spike'}
+                      </span>
+                      <span className="truncate text-[13px] font-semibold text-ink">
+                        {anomaly.scopeName}
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-muted">
+                        {formatScopeLabel(anomaly.scopeType)}
+                      </span>
+                      <StatusTag label={badge.label} tone={badge.tone} />
+                    </div>
+                    <p className="font-mono-tabular text-[11.5px] text-mid">
+                      Observed{' '}
+                      <strong className="text-ink">{fmtMoney(anomaly.observedUsd)}</strong> vs.
+                      baseline <strong className="text-ink">{fmtMoney(anomaly.baselineUsd)}</strong>
+                      {ratio !== null ? ` (${ratio.toFixed(1)}×)` : ''} · z=
+                      {anomaly.zScore.toFixed(1)}σ · {formatDateTime(anomaly.detectedAt)}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {anomaly.status === 'open' ? (
+                      <button
+                        type="button"
+                        data-testid={`anomaly-ack-${anomaly.anomalyId}`}
+                        disabled={isBusy}
+                        onClick={() => void handleUpdateAnomalyStatus(anomaly, 'acked')}
+                        className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                      >
+                        Ack
+                      </button>
+                    ) : null}
+                    {anomaly.status === 'open' || anomaly.status === 'acked' ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid={`anomaly-resolve-${anomaly.anomalyId}`}
+                          disabled={isBusy}
+                          onClick={() => void handleUpdateAnomalyStatus(anomaly, 'resolved')}
+                          className="ledger-btn-secondary h-7 px-2.5 text-[11.5px] text-positive"
+                        >
+                          Resolve
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`anomaly-fp-${anomaly.anomalyId}`}
+                          disabled={isBusy}
+                          onClick={() => void handleUpdateAnomalyStatus(anomaly, 'false_positive')}
+                          className="inline-flex h-7 items-center rounded-lg border border-line bg-card px-2.5 text-[11.5px] font-medium text-muted transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+                        >
+                          False Positive
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Band 5: Deterministic Actionable Optimization Playbook */}

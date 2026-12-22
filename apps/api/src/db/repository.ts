@@ -20,6 +20,7 @@ import {
   type CreateModelCatalogInput,
   type CreateOrgInput,
   type CreatePartnerFederationInput,
+  type CreateServiceAccountInput,
   type CreateTeamInput,
   type CreateUserInput,
   type CrossSourceOffboardPolicy,
@@ -28,6 +29,10 @@ import {
   type EnforcementScope,
   type EnrolledDevice,
   type EnrolledDeviceStatus,
+  type FinOpsAnomaly,
+  type FinOpsAnomalySeverity,
+  type FinOpsAnomalyStatus,
+  type FinOpsAnomalyType,
   type FinOpsEvent,
   type FinOpsStatusClass,
   type HourlyDemandPoint,
@@ -58,7 +63,11 @@ import {
   type ProviderCredentialStatus,
   type ProviderCredentialStorageMode,
   type ScopeType,
+  type ServiceAccount,
+  type ServiceAccountStatus,
   type SocAuditEvent,
+  type SocCaseTriage,
+  type SocTriageStatus,
   type Team,
   type TopUpGrant,
   type TopUpRequest,
@@ -78,10 +87,13 @@ import {
   type UpdateOpsSettingsInput,
   type UpdateOrgInput,
   type UpdatePartnerFederationInput,
+  type UpdateServiceAccountInput,
   type UpdateTeamInput,
   type UpdateUserInput,
   type UnmappedUserPolicy,
   type UpsertBudgetPolicyInput,
+  type UpsertFinOpsAnomalyInput,
+  type UpsertSocCaseTriageInput,
   type User,
   type UserIdentityLink,
   type UserIdentityLinkStatus,
@@ -604,6 +616,15 @@ export interface ControlPlaneRepository {
       expiresAt: string | null;
     },
   ): Promise<TopUpRequest | null>;
+  cancelOrRevokeTopUpRequest(
+    requestId: string,
+    actorEmail: string,
+    reason?: string | null,
+  ): Promise<{
+    topup: TopUpRequest;
+    policy: BudgetPolicy | null;
+    revokedGrantUsd: number;
+  } | null>;
 
   // Identity Config & Mappings
   hasIdpConfig(): Promise<boolean>;
@@ -628,6 +649,11 @@ export interface ControlPlaneRepository {
     sourceId: string,
     patch: UpdateIdpSourcePatch,
   ): Promise<IdpSourceConfig | null>;
+  setIdpSourceScimTokenHash(
+    sourceId: string,
+    tokenHash: string | null,
+  ): Promise<IdpSourceConfig | null>;
+  findIdpSourceByScimTokenHash(tokenHash: string): Promise<IdpSourceConfig | null>;
   deleteIdpSource(sourceId: string): Promise<boolean>;
   listUserIdentities(userId?: string): Promise<UserIdentityLink[]>;
   getUserIdentityByProviderSubject(
@@ -727,9 +753,58 @@ export interface ControlPlaneRepository {
     includeFullBody?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }>;
   getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null>;
+  purgeExpiredSocAuditEvents(retentionDays: number): Promise<number>;
+  getSocTriageMap(auditIds: string[]): Promise<Map<string, SocCaseTriage>>;
+  upsertSocTriage(
+    auditId: string,
+    input: UpsertSocCaseTriageInput & { updatedBy: string },
+  ): Promise<SocCaseTriage>;
+  upsertSocTriage(
+    input: UpsertSocCaseTriageInput & { auditId: string; updatedBy: string },
+  ): Promise<SocCaseTriage>;
+
+  // FinOps Spend Anomalies
+  upsertFinOpsAnomaly(input: UpsertFinOpsAnomalyInput): Promise<FinOpsAnomaly>;
+  listFinOpsAnomalies(filter?: {
+    status?: FinOpsAnomalyStatus;
+    severity?: FinOpsAnomalySeverity;
+    scopeType?: ScopeType;
+    scopeId?: string;
+    anomalyType?: FinOpsAnomalyType;
+    limit?: number;
+    offset?: number;
+  }): Promise<FinOpsAnomaly[]>;
+  updateFinOpsAnomalyStatus(
+    anomalyId: string,
+    status: FinOpsAnomalyStatus,
+    updatedBy: string,
+  ): Promise<FinOpsAnomaly | null>;
+
+  // Non-Human / Workload Identity Federation (WIF) Service Accounts
+  listServiceAccounts(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    status?: ServiceAccountStatus;
+    wifIssuer?: string;
+  }): Promise<ServiceAccount[]>;
+  getServiceAccount(saId: string): Promise<ServiceAccount | null>;
+  createServiceAccount(input: CreateServiceAccountInput): Promise<ServiceAccount>;
+  updateServiceAccount(
+    saId: string,
+    input: UpdateServiceAccountInput,
+  ): Promise<ServiceAccount | null>;
+  revokeServiceAccount(saId: string): Promise<ServiceAccount | null>;
+  touchServiceAccountLastUsed(saId: string, atIso?: string): Promise<void>;
 
   // Append-Only Administrative Audit Events
   recordAdminAuditEvent(
+    event: Omit<AdminAuditEvent, 'auditId' | 'eventTs'> & {
+      auditId?: string;
+      eventTs?: string;
+    },
+  ): Promise<AdminAuditEvent>;
+  insertAdminAuditEvent(
     event: Omit<AdminAuditEvent, 'auditId' | 'eventTs'> & {
       auditId?: string;
       eventTs?: string;
@@ -1007,13 +1082,34 @@ function mapUserRow(r: SqlRow): User {
   };
 }
 
+function normalizeStringList(values?: string[] | null): string[] | null {
+  if (!Array.isArray(values)) return null;
+  const cleaned = Array.from(
+    new Set(
+      values
+        .filter((v) => v !== null && v !== undefined)
+        .map((v) => String(v).trim())
+        .filter(Boolean),
+    ),
+  );
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 function mapPolicyRow(r: SqlRow): BudgetPolicy {
   const grants = parseJson<TopUpGrant[]>(r.active_topup_grants_json, []);
   const rawAllowed = r.allowed_models_json
     ? parseJson<string[] | null>(r.allowed_models_json, null)
     : null;
-  const allowedModelIds =
-    Array.isArray(rawAllowed) && rawAllowed.length > 0 ? rawAllowed : null;
+  const allowedModelIds = normalizeStringList(rawAllowed);
+  const allowedMcpServers = r.allowed_mcp_servers_json
+    ? normalizeStringList(parseJson<string[] | null>(r.allowed_mcp_servers_json, null))
+    : null;
+  const blockedMcpServers = r.blocked_mcp_servers_json
+    ? normalizeStringList(parseJson<string[] | null>(r.blocked_mcp_servers_json, null))
+    : null;
+  const blockedTools = r.blocked_tools_json
+    ? normalizeStringList(parseJson<string[] | null>(r.blocked_tools_json, null))
+    : null;
   return {
     policyId: toStr(r.policy_id),
     scopeType: toStr(r.scope_type) as ScopeType,
@@ -1039,6 +1135,21 @@ function mapPolicyRow(r: SqlRow): BudgetPolicy {
         ? null
         : toNum(r.max_parallel_requests),
     allowedModelIds,
+    allowedMcpServers,
+    blockedMcpServers,
+    blockedTools,
+    maxToolSchemaEstTokens:
+      r.max_tool_schema_est_tokens === null || r.max_tool_schema_est_tokens === undefined
+        ? null
+        : Math.round(toNum(r.max_tool_schema_est_tokens)),
+    maxInputTokensPerRequest:
+      r.max_input_tokens_per_request === null || r.max_input_tokens_per_request === undefined
+        ? null
+        : Math.round(toNum(r.max_input_tokens_per_request)),
+    maxCostUsdPerRequest:
+      r.max_cost_usd_per_request === null || r.max_cost_usd_per_request === undefined
+        ? null
+        : toNum(r.max_cost_usd_per_request),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -1143,6 +1254,9 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
   const pilotTeamIds = Array.isArray(rawPilotTeams)
     ? rawPilotTeams.map((v) => toStr(v).trim()).filter(Boolean)
     : [];
+  const fallbackModelIds = r.fallback_model_ids_json
+    ? normalizeStringList(parseJson<string[] | null>(r.fallback_model_ids_json, null))
+    : null;
   return {
     modelId: toStr(r.model_id),
     displayName: toStr(r.display_name),
@@ -1156,6 +1270,7 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     longContextThreshold: toNum(r.long_context_threshold, 200_000),
     longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
     downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
+    fallbackModelIds,
     deploymentBackend: toModelDeploymentBackend(r.deployment_backend),
     wireProtocol: toModelWireProtocol(r.wire_protocol),
     upstreamModelId: toNullStr(r.upstream_model_id),
@@ -1339,6 +1454,19 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       const rate = toNum(r.exchange_rate_to_usd, 1);
       return rate > 0 ? rate : 1;
     })(),
+    topupAutoApproveMaxUsd:
+      r.topup_auto_approve_max_usd === null || r.topup_auto_approve_max_usd === undefined
+        ? null
+        : toNum(r.topup_auto_approve_max_usd),
+    topupBuAdminThresholdUsd:
+      r.topup_bu_admin_threshold_usd === null || r.topup_bu_admin_threshold_usd === undefined
+        ? null
+        : toNum(r.topup_bu_admin_threshold_usd),
+    topupOrgAdminThresholdUsd:
+      r.topup_org_admin_threshold_usd === null || r.topup_org_admin_threshold_usd === undefined
+        ? null
+        : toNum(r.topup_org_admin_threshold_usd),
+    minClientVersion: toNullStr(r.min_client_version),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -1475,6 +1603,9 @@ function mapIdpSourceRow(r: SqlRow): IdpSourceConfig {
     oidcScopes: toStr(r.oidc_scopes),
     oidcAcrValues: toStr(r.oidc_acr_values),
     oidcCitizenIdClaim: toStr(r.oidc_citizen_id_claim),
+    clientSecretRef: toNullStr(r.client_secret_ref),
+    scimEnabled: toBool(r.scim_enabled),
+    scimTokenConfigured: Boolean(toNullStr(r.scim_token_hash)),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
     unmappedUserPolicy,
     roleManagementMode: toIdpRoleManagementMode(r.role_management_mode),
@@ -1661,6 +1792,86 @@ function mapSocRow(r: SqlRow): SocAuditEvent {
     redactedPromptJson: toStr(r.redacted_prompt_json),
     redactedResponseText: toStr(r.redacted_response_text),
     clientIpHash: toNullStr(r.client_ip_hash),
+  };
+}
+
+function toSocTriageStatus(raw: unknown): SocTriageStatus {
+  const s = toStr(raw);
+  if (s === 'investigating' || s === 'resolved' || s === 'false_positive') return s;
+  return 'open';
+}
+
+function mapSocTriageRow(r: SqlRow): SocCaseTriage {
+  return {
+    auditId: toStr(r.audit_id),
+    triageStatus: toSocTriageStatus(r.triage_status),
+    assigneeEmail: toNullStr(r.assignee_email),
+    resolutionNote: toNullStr(r.resolution_note),
+    ticketUrl: toNullStr(r.ticket_url),
+    updatedBy: toStr(r.updated_by),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function toFinOpsAnomalyType(raw: unknown): FinOpsAnomalyType {
+  return toStr(raw) === 'hourly_runaway' ? 'hourly_runaway' : 'daily_spike';
+}
+
+function toFinOpsAnomalySeverity(raw: unknown): FinOpsAnomalySeverity {
+  return toStr(raw) === 'critical' ? 'critical' : 'warning';
+}
+
+function toFinOpsAnomalyStatus(raw: unknown): FinOpsAnomalyStatus {
+  const s = toStr(raw);
+  if (s === 'acked' || s === 'resolved' || s === 'false_positive') return s;
+  return 'open';
+}
+
+function mapFinOpsAnomalyRow(r: SqlRow): FinOpsAnomaly {
+  return {
+    anomalyId: toStr(r.anomaly_id),
+    scopeType: toStr(r.scope_type) as ScopeType,
+    scopeId: toStr(r.scope_id),
+    scopeName: toStr(r.scope_name),
+    anomalyType: toFinOpsAnomalyType(r.anomaly_type),
+    severity: toFinOpsAnomalySeverity(r.severity),
+    observedUsd: toNum(r.observed_usd),
+    baselineUsd: toNum(r.baseline_usd),
+    zScore: toNum(r.z_score),
+    status: toFinOpsAnomalyStatus(r.status),
+    detailJson: toNullStr(r.detail_json),
+    detectedAt: toStr(r.detected_at),
+    updatedBy: toNullStr(r.updated_by),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapServiceAccountRow(r: SqlRow): ServiceAccount {
+  const rawCidrs = parseJson<unknown>(r.allowed_cidrs_json, []);
+  const allowedCidrs = Array.isArray(rawCidrs)
+    ? Array.from(new Set(rawCidrs.map((v) => toStr(v).trim()).filter(Boolean)))
+    : [];
+  const allowedModelIds = r.allowed_model_ids_json
+    ? normalizeStringList(parseJson<string[] | null>(r.allowed_model_ids_json, null))
+    : null;
+  return {
+    saId: toStr(r.sa_id),
+    name: toStr(r.name),
+    description: toNullStr(r.description),
+    ownerUserId: toNullStr(r.owner_user_id),
+    orgId: toStr(r.org_id),
+    buId: toStr(r.bu_id),
+    teamId: toStr(r.team_id),
+    wifIssuer: toStr(r.wif_issuer),
+    wifSubjectPattern: toStr(r.wif_subject_pattern),
+    allowedCidrs,
+    allowedModelIds,
+    monthlyUsdLimit: toNum(r.monthly_usd_limit),
+    status: (toStr(r.status) === 'revoked' ? 'revoked' : 'active') as ServiceAccountStatus,
+    expiresAt: toNullStr(r.expires_at),
+    lastUsedAt: toNullStr(r.last_used_at),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
   };
 }
 
@@ -1946,6 +2157,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         oidc_scopes                   TEXT NOT NULL DEFAULT '',
         oidc_acr_values               TEXT NOT NULL DEFAULT '',
         oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
+        client_secret_ref             TEXT,
+        scim_enabled                  INTEGER NOT NULL DEFAULT 0,
+        scim_token_hash               TEXT,
         allow_local_self_registration INTEGER NOT NULL DEFAULT 0,
         unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
         role_management_mode          TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
@@ -2009,10 +2223,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         temp_topup_usd         REAL NOT NULL DEFAULT 0,
         temp_topup_expires_at  TEXT,
         reset_timezone         TEXT NOT NULL DEFAULT 'UTC',
-        tpm_limit              INTEGER,
-        rpm_limit              INTEGER,
-        max_parallel_requests  INTEGER,
-        updated_by             TEXT,
+        tpm_limit                     INTEGER,
+        rpm_limit                     INTEGER,
+        max_parallel_requests         INTEGER,
+        allowed_models_json           TEXT,
+        allowed_mcp_servers_json      TEXT,
+        blocked_mcp_servers_json      TEXT,
+        blocked_tools_json            TEXT,
+        max_tool_schema_est_tokens    INTEGER,
+        max_input_tokens_per_request  INTEGER,
+        max_cost_usd_per_request      REAL,
+        updated_by                    TEXT,
         updated_at             TEXT NOT NULL,
         UNIQUE (scope_type, scope_id)
       );
@@ -2052,6 +2273,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         long_context_threshold     INTEGER NOT NULL DEFAULT 200000,
         long_context_multiplier    REAL NOT NULL DEFAULT 1.0,
         downgrade_target_model_id  TEXT,
+        fallback_model_ids_json    TEXT,
         deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
         wire_protocol              TEXT NOT NULL DEFAULT 'genai',
         upstream_model_id          TEXT,
@@ -2112,6 +2334,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         hosted_cloud_ide_url            TEXT,
         display_currency                TEXT NOT NULL DEFAULT 'USD',
         exchange_rate_to_usd            REAL NOT NULL DEFAULT 1,
+        topup_auto_approve_max_usd      REAL,
+        topup_bu_admin_threshold_usd    REAL,
+        topup_org_admin_threshold_usd   REAL,
+        min_client_version              TEXT,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -2310,6 +2536,55 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         acknowledged         INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS soc_case_triage (
+        audit_id        TEXT PRIMARY KEY,
+        triage_status   TEXT NOT NULL DEFAULT 'open'
+                        CHECK (triage_status IN ('open', 'investigating', 'resolved', 'false_positive')),
+        assignee_email  TEXT,
+        resolution_note TEXT,
+        ticket_url      TEXT,
+        updated_by      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS finops_anomalies (
+        anomaly_id    TEXT PRIMARY KEY,
+        scope_type    TEXT NOT NULL,
+        scope_id      TEXT NOT NULL,
+        scope_name    TEXT NOT NULL,
+        anomaly_type  TEXT NOT NULL CHECK (anomaly_type IN ('daily_spike', 'hourly_runaway')),
+        severity      TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+        observed_usd  REAL NOT NULL,
+        baseline_usd  REAL NOT NULL,
+        z_score       REAL NOT NULL,
+        status        TEXT NOT NULL DEFAULT 'open'
+                      CHECK (status IN ('open', 'acked', 'resolved', 'false_positive')),
+        detail_json   TEXT,
+        detected_at   TEXT NOT NULL,
+        updated_by    TEXT,
+        updated_at    TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS service_accounts (
+        sa_id                  TEXT PRIMARY KEY,
+        name                   TEXT NOT NULL,
+        description            TEXT,
+        owner_user_id          TEXT,
+        org_id                 TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+        bu_id                  TEXT NOT NULL REFERENCES business_units(bu_id) ON DELETE CASCADE,
+        team_id                TEXT NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
+        wif_issuer             TEXT NOT NULL,
+        wif_subject_pattern    TEXT NOT NULL,
+        allowed_cidrs_json     TEXT NOT NULL DEFAULT '[]',
+        allowed_model_ids_json TEXT,
+        monthly_usd_limit      REAL NOT NULL DEFAULT 0,
+        status                 TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+        expires_at             TEXT,
+        last_used_at           TEXT,
+        created_at             TEXT NOT NULL,
+        updated_at             TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS admin_audit_events (
         audit_id     TEXT PRIMARY KEY,
         event_ts     TEXT NOT NULL,
@@ -2320,7 +2595,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         target_id    TEXT NOT NULL,
         summary      TEXT NOT NULL,
         before_json  TEXT,
-        after_json   TEXT
+        after_json   TEXT,
+        client_ip    TEXT,
+        user_agent   TEXT,
+        auth_source  TEXT,
+        request_id   TEXT,
+        bu_id        TEXT
       );
 
       CREATE TABLE IF NOT EXISTS tool_usage_events (
@@ -2389,6 +2669,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_user_identities_email ON user_identities (LOWER(external_email));
       CREATE INDEX IF NOT EXISTS idx_provider_credentials_provider ON provider_credentials (provider);
       CREATE INDEX IF NOT EXISTS idx_provider_credentials_status ON provider_credentials (status);
+      CREATE INDEX IF NOT EXISTS idx_soc_triage_status ON soc_case_triage (triage_status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_anomalies_status_ts ON finops_anomalies (status, detected_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_anomalies_scope ON finops_anomalies (scope_type, scope_id, detected_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_service_accounts_scope ON service_accounts (org_id, bu_id, team_id, status);
+      CREATE INDEX IF NOT EXISTS idx_service_accounts_issuer ON service_accounts (wif_issuer, status);
     `);
 
     // Idempotent column migrations for existing local SQLite databases
@@ -2560,6 +2845,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'ALTER TABLE ops_settings ADD COLUMN exchange_rate_to_usd REAL NOT NULL DEFAULT 1;',
       );
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'topup_auto_approve_max_usd')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN topup_auto_approve_max_usd REAL;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'topup_bu_admin_threshold_usd')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN topup_bu_admin_threshold_usd REAL;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'topup_org_admin_threshold_usd')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN topup_org_admin_threshold_usd REAL;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'min_client_version')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN min_client_version TEXT;');
+    }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
     const idpMigrations: Array<[string, string]> = [
@@ -2605,11 +2902,24 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       }
     }
     const idpSourceCols = this.db.prepare('PRAGMA table_info(idp_sources)').all() as SqlRow[];
-    if (!idpSourceCols.some((c) => toStr(c.name) === 'role_management_mode')) {
+    const idpSourceColNames = new Set(idpSourceCols.map((c) => toStr(c.name)));
+    if (!idpSourceColNames.has('role_management_mode')) {
       this.db.exec(
         "ALTER TABLE idp_sources ADD COLUMN role_management_mode TEXT NOT NULL DEFAULT 'platform_managed';",
       );
     }
+    if (!idpSourceColNames.has('client_secret_ref')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN client_secret_ref TEXT;');
+    }
+    if (!idpSourceColNames.has('scim_enabled')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN scim_enabled INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!idpSourceColNames.has('scim_token_hash')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN scim_token_hash TEXT;');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_idp_sources_scim_hash ON idp_sources (scim_token_hash);',
+    );
     const mappingCols = this.db.prepare('PRAGMA table_info(idp_group_mappings)').all() as SqlRow[];
     if (!mappingCols.some((c) => toStr(c.name) === 'source_id')) {
       this.db.exec('ALTER TABLE idp_group_mappings ADD COLUMN source_id TEXT;');
@@ -2626,6 +2936,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['monthly_uncapped', 'ALTER TABLE budget_policies ADD COLUMN monthly_uncapped INTEGER NOT NULL DEFAULT 0;'],
       ['active_topup_grants_json', "ALTER TABLE budget_policies ADD COLUMN active_topup_grants_json TEXT NOT NULL DEFAULT '[]';"],
       ['allowed_models_json', 'ALTER TABLE budget_policies ADD COLUMN allowed_models_json TEXT;'],
+      ['allowed_mcp_servers_json', 'ALTER TABLE budget_policies ADD COLUMN allowed_mcp_servers_json TEXT;'],
+      ['blocked_mcp_servers_json', 'ALTER TABLE budget_policies ADD COLUMN blocked_mcp_servers_json TEXT;'],
+      ['blocked_tools_json', 'ALTER TABLE budget_policies ADD COLUMN blocked_tools_json TEXT;'],
+      ['max_tool_schema_est_tokens', 'ALTER TABLE budget_policies ADD COLUMN max_tool_schema_est_tokens INTEGER;'],
+      ['max_input_tokens_per_request', 'ALTER TABLE budget_policies ADD COLUMN max_input_tokens_per_request INTEGER;'],
+      ['max_cost_usd_per_request', 'ALTER TABLE budget_policies ADD COLUMN max_cost_usd_per_request REAL;'],
     ];
     for (const [colName, alterSql] of policyMigrations) {
       if (!policyColNames.has(colName)) {
@@ -2705,12 +3021,30 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'last_live_test_latency_ms',
         'ALTER TABLE model_catalog ADD COLUMN last_live_test_latency_ms INTEGER;',
       ],
+      ['fallback_model_ids_json', 'ALTER TABLE model_catalog ADD COLUMN fallback_model_ids_json TEXT;'],
     ];
     for (const [colName, alterSql] of modelMigrations) {
       if (!modelColNames.has(colName)) {
         this.db.exec(alterSql);
       }
     }
+    const adminAuditCols = this.db.prepare('PRAGMA table_info(admin_audit_events)').all() as SqlRow[];
+    const adminAuditColNames = new Set(adminAuditCols.map((c) => toStr(c.name)));
+    const adminAuditMigrations: Array<[string, string]> = [
+      ['client_ip', 'ALTER TABLE admin_audit_events ADD COLUMN client_ip TEXT;'],
+      ['user_agent', 'ALTER TABLE admin_audit_events ADD COLUMN user_agent TEXT;'],
+      ['auth_source', 'ALTER TABLE admin_audit_events ADD COLUMN auth_source TEXT;'],
+      ['request_id', 'ALTER TABLE admin_audit_events ADD COLUMN request_id TEXT;'],
+      ['bu_id', 'ALTER TABLE admin_audit_events ADD COLUMN bu_id TEXT;'],
+    ];
+    for (const [colName, alterSql] of adminAuditMigrations) {
+      if (!adminAuditColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_admin_audit_bu_ts ON admin_audit_events (bu_id, event_ts DESC);',
+    );
     this.db.exec(
       "UPDATE model_catalog SET wire_protocol = 'anthropic' WHERE LOWER(provider) = 'anthropic' AND wire_protocol = 'genai';",
     );
@@ -2838,7 +3172,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       // NOTE: `admin_audit_events` is intentionally preserved (append-only audit trail).
       const tables = [
         'budget_alerts',
+        'finops_anomalies',
         'trace_spans',
+        'soc_case_triage',
         'soc_audit_events',
         'tool_usage_events',
         'finops_events',
@@ -2850,6 +3186,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'enrolled_devices',
         'issued_keys',
         'budget_policies',
+        'service_accounts',
         'user_identities',
         'idp_group_mappings',
         'users',
@@ -3566,10 +3903,32 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         : (existing?.maxParallelRequests ?? null);
     const normalizedAllowed =
       input.allowedModelIds !== undefined
-        ? input.allowedModelIds && input.allowedModelIds.length > 0
-          ? Array.from(new Set(input.allowedModelIds.map((m) => m.trim()).filter(Boolean)))
-          : null
+        ? normalizeStringList(input.allowedModelIds)
         : (existing?.allowedModelIds ?? null);
+    const normalizedAllowedMcpServers =
+      input.allowedMcpServers !== undefined
+        ? normalizeStringList(input.allowedMcpServers)
+        : (existing?.allowedMcpServers ?? null);
+    const normalizedBlockedMcpServers =
+      input.blockedMcpServers !== undefined
+        ? normalizeStringList(input.blockedMcpServers)
+        : (existing?.blockedMcpServers ?? null);
+    const normalizedBlockedTools =
+      input.blockedTools !== undefined
+        ? normalizeStringList(input.blockedTools)
+        : (existing?.blockedTools ?? null);
+    const maxToolSchemaEstTokens =
+      input.maxToolSchemaEstTokens !== undefined
+        ? input.maxToolSchemaEstTokens
+        : (existing?.maxToolSchemaEstTokens ?? null);
+    const maxInputTokensPerRequest =
+      input.maxInputTokensPerRequest !== undefined
+        ? input.maxInputTokensPerRequest
+        : (existing?.maxInputTokensPerRequest ?? null);
+    const maxCostUsdPerRequest =
+      input.maxCostUsdPerRequest !== undefined
+        ? input.maxCostUsdPerRequest
+        : (existing?.maxCostUsdPerRequest ?? null);
     const updatedBy = input.updatedBy ?? existing?.updatedBy ?? 'ops-admin';
 
     this.conn()
@@ -3578,8 +3937,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
            alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
            temp_topup_usd, temp_topup_expires_at, active_topup_grants_json, reset_timezone,
-           tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json, updated_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json,
+           allowed_mcp_servers_json, blocked_mcp_servers_json, blocked_tools_json,
+           max_tool_schema_est_tokens, max_input_tokens_per_request, max_cost_usd_per_request,
+           updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_type, scope_id) DO UPDATE SET
            monthly_usd_limit = excluded.monthly_usd_limit,
            monthly_uncapped = excluded.monthly_uncapped,
@@ -3597,6 +3959,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            rpm_limit = excluded.rpm_limit,
            max_parallel_requests = excluded.max_parallel_requests,
            allowed_models_json = excluded.allowed_models_json,
+           allowed_mcp_servers_json = excluded.allowed_mcp_servers_json,
+           blocked_mcp_servers_json = excluded.blocked_mcp_servers_json,
+           blocked_tools_json = excluded.blocked_tools_json,
+           max_tool_schema_est_tokens = excluded.max_tool_schema_est_tokens,
+           max_input_tokens_per_request = excluded.max_input_tokens_per_request,
+           max_cost_usd_per_request = excluded.max_cost_usd_per_request,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -3620,6 +3988,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         rpmLimit,
         maxParallel,
         normalizedAllowed ? JSON.stringify(normalizedAllowed) : null,
+        normalizedAllowedMcpServers ? JSON.stringify(normalizedAllowedMcpServers) : null,
+        normalizedBlockedMcpServers ? JSON.stringify(normalizedBlockedMcpServers) : null,
+        normalizedBlockedTools ? JSON.stringify(normalizedBlockedTools) : null,
+        maxToolSchemaEstTokens,
+        maxInputTokensPerRequest,
+        maxCostUsdPerRequest,
         updatedBy,
         now,
       );
@@ -3733,13 +4107,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const pilotTeamIds = Array.from(
       new Set((input.pilotTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
     );
+    const fallbackModelIds = normalizeStringList(input.fallbackModelIds);
     this.conn()
       .prepare(
         `INSERT INTO model_catalog (
            model_id, display_name, provider, tier, enabled,
            input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
            thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
-           downgrade_target_model_id,
+           downgrade_target_model_id, fallback_model_ids_json,
            deployment_backend, wire_protocol, upstream_model_id,
            vertex_project, vertex_location, vertex_endpoint_id,
            api_base, credential_id, litellm_model_id,
@@ -3752,7 +4127,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
-           ?,
+           ?, ?,
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
@@ -3776,6 +4151,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.longContextThreshold ?? 200_000,
         input.longContextMultiplier ?? 1.0,
         toTrimmedNull(input.downgradeTargetModelId),
+        fallbackModelIds ? JSON.stringify(fallbackModelIds) : null,
         input.deploymentBackend ?? 'vertex_model_garden_maas',
         input.wireProtocol ?? defaultWireProtocolForProvider(input.provider),
         toTrimmedNull(input.upstreamModelId),
@@ -3812,13 +4188,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.pilotTeamIds !== undefined
         ? Array.from(new Set(input.pilotTeamIds.map((id) => id.trim()).filter(Boolean)))
         : (existing.pilotTeamIds ?? []);
+    const nextFallbackModelIds =
+      input.fallbackModelIds !== undefined
+        ? normalizeStringList(input.fallbackModelIds)
+        : (existing.fallbackModelIds ?? null);
     this.conn()
       .prepare(
         `UPDATE model_catalog
          SET display_name = ?, provider = ?, tier = ?, enabled = ?,
              input_usd_per_1m = ?, output_usd_per_1m = ?, cached_input_usd_per_1m = ?,
              thinking_output_usd_per_1m = ?, long_context_threshold = ?,
-             long_context_multiplier = ?, downgrade_target_model_id = ?,
+             long_context_multiplier = ?, downgrade_target_model_id = ?, fallback_model_ids_json = ?,
              deployment_backend = ?, wire_protocol = ?, upstream_model_id = ?,
              vertex_project = ?, vertex_location = ?, vertex_endpoint_id = ?,
              api_base = ?, credential_id = ?, litellm_model_id = ?,
@@ -3843,6 +4223,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.downgradeTargetModelId !== undefined
           ? toTrimmedNull(input.downgradeTargetModelId)
           : existing.downgradeTargetModelId,
+        nextFallbackModelIds ? JSON.stringify(nextFallbackModelIds) : null,
         input.deploymentBackend ?? existing.deploymentBackend ?? 'vertex_model_garden_maas',
         input.wireProtocol ?? existing.wireProtocol ?? 'genai',
         input.upstreamModelId !== undefined
@@ -4179,6 +4560,22 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.exchangeRateToUsd !== undefined && input.exchangeRateToUsd > 0
           ? input.exchangeRateToUsd
           : (current.exchangeRateToUsd ?? 1),
+      topupAutoApproveMaxUsd:
+        input.topupAutoApproveMaxUsd !== undefined
+          ? input.topupAutoApproveMaxUsd
+          : (current.topupAutoApproveMaxUsd ?? null),
+      topupBuAdminThresholdUsd:
+        input.topupBuAdminThresholdUsd !== undefined
+          ? input.topupBuAdminThresholdUsd
+          : (current.topupBuAdminThresholdUsd ?? null),
+      topupOrgAdminThresholdUsd:
+        input.topupOrgAdminThresholdUsd !== undefined
+          ? input.topupOrgAdminThresholdUsd
+          : (current.topupOrgAdminThresholdUsd ?? null),
+      minClientVersion:
+        input.minClientVersion !== undefined
+          ? toTrimmedNull(input.minClientVersion)
+          : (current.minClientVersion ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -4200,8 +4597,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            dist_mdm_kits_enabled, dist_browser_workspace_enabled, allow_pipe_to_shell_installers,
            primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
-           updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
+           min_client_version, updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -4244,6 +4642,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            hosted_cloud_ide_url = excluded.hosted_cloud_ide_url,
            display_currency = excluded.display_currency,
            exchange_rate_to_usd = excluded.exchange_rate_to_usd,
+           topup_auto_approve_max_usd = excluded.topup_auto_approve_max_usd,
+           topup_bu_admin_threshold_usd = excluded.topup_bu_admin_threshold_usd,
+           topup_org_admin_threshold_usd = excluded.topup_org_admin_threshold_usd,
+           min_client_version = excluded.min_client_version,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -4289,6 +4691,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.hostedCloudIdeUrl ?? null,
         next.displayCurrency ?? 'USD',
         next.exchangeRateToUsd ?? 1,
+        next.topupAutoApproveMaxUsd ?? null,
+        next.topupBuAdminThresholdUsd ?? null,
+        next.topupOrgAdminThresholdUsd ?? null,
+        next.minClientVersion ?? null,
         next.updatedBy ?? null,
         next.updatedAt,
       );
@@ -4545,6 +4951,140 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       );
     if (Number(result.changes) === 0) return null;
     return this.getTopUpRequest(requestId);
+  }
+
+  public async cancelOrRevokeTopUpRequest(
+    requestId: string,
+    actorEmail: string,
+    reason?: string | null,
+  ): Promise<{
+    topup: TopUpRequest;
+    policy: BudgetPolicy | null;
+    revokedGrantUsd: number;
+  } | null> {
+    return this.withTransaction(async () => {
+      const existing = await this.getTopUpRequest(requestId);
+      if (!existing || (existing.status !== 'pending' && existing.status !== 'approved')) {
+        return null;
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const cleanReason =
+        reason?.trim() ||
+        (existing.status === 'approved' ? 'Revoked by administrator' : 'Canceled');
+
+      const result = this.conn()
+        .prepare(
+          `UPDATE topup_requests
+           SET status = 'rejected',
+               approver_email = ?,
+               decision_note = ?,
+               decided_at = ?,
+               expires_at = ?
+           WHERE request_id = ? AND status IN ('pending', 'approved')`,
+        )
+        .run(
+          actorEmail,
+          cleanReason,
+          nowIso,
+          existing.status === 'approved' ? nowIso : null,
+          requestId,
+        );
+      if (Number(result.changes) === 0) return null;
+
+      let updatedPolicy: BudgetPolicy | null = null;
+      let revokedGrantUsd = 0;
+
+      if (existing.status === 'approved') {
+        const policy = await this.getBudgetPolicy(existing.scopeType, existing.scopeId);
+        if (policy) {
+          const priorGrants: TopUpGrant[] =
+            Array.isArray(policy.activeTopupGrants) && policy.activeTopupGrants.length > 0
+              ? policy.activeTopupGrants.filter((g) => {
+                  if (!g || g.amountUsd <= 0) return false;
+                  const expMs = Date.parse(g.expiresAt);
+                  return Number.isNaN(expMs) || expMs > nowMs;
+                })
+              : computeActiveTopupUsd(policy) > 0 && policy.tempTopupExpiresAt
+                ? [{ amountUsd: computeActiveTopupUsd(policy), expiresAt: policy.tempTopupExpiresAt }]
+                : [];
+
+          let removedById = false;
+          let nextGrants: TopUpGrant[] = [];
+          for (const g of priorGrants) {
+            if (g.requestId && g.requestId === requestId) {
+              removedById = true;
+              revokedGrantUsd += g.amountUsd;
+            } else {
+              nextGrants.push(g);
+            }
+          }
+
+          if (!removedById && priorGrants.length > 0) {
+            let matchIdx = priorGrants.findIndex(
+              (g) =>
+                !g.requestId &&
+                Math.abs(g.amountUsd - existing.requestedUsd) < 0.0001 &&
+                (!existing.expiresAt || g.expiresAt === existing.expiresAt),
+            );
+            if (matchIdx === -1) {
+              matchIdx = priorGrants.findIndex(
+                (g) => Math.abs(g.amountUsd - existing.requestedUsd) < 0.0001,
+              );
+            }
+            if (matchIdx !== -1) {
+              revokedGrantUsd = priorGrants[matchIdx]!.amountUsd;
+              nextGrants = priorGrants.filter((_, idx) => idx !== matchIdx);
+            } else {
+              // Fallback: subtract requestedUsd from aggregate active top-up if legacy single-grant row
+              const totalPrior = priorGrants.reduce((sum, g) => sum + g.amountUsd, 0);
+              const remainder = Number(Math.max(0, totalPrior - existing.requestedUsd).toFixed(4));
+              revokedGrantUsd = Number(Math.min(totalPrior, existing.requestedUsd).toFixed(4));
+              nextGrants =
+                remainder > 0 && policy.tempTopupExpiresAt
+                  ? [{ amountUsd: remainder, expiresAt: policy.tempTopupExpiresAt }]
+                  : [];
+            }
+          }
+
+          const nextTopup = Number(
+            nextGrants.reduce((sum, g) => sum + g.amountUsd, 0).toFixed(4),
+          );
+          const nextExpiry =
+            nextGrants.length > 0
+              ? nextGrants.reduce(
+                  (maxIso, g) =>
+                    Date.parse(g.expiresAt) > Date.parse(maxIso) ? g.expiresAt : maxIso,
+                  nextGrants[0]!.expiresAt,
+                )
+              : null;
+
+          updatedPolicy = await this.upsertBudgetPolicy(existing.scopeType, existing.scopeId, {
+            monthlyUsdLimit: policy.monthlyUsdLimit,
+            monthlyUncapped: policy.monthlyUncapped,
+            dailyUsdLimit: policy.dailyUsdLimit,
+            alertPct1: policy.alertPct1,
+            alertPct2: policy.alertPct2,
+            downgradePct: policy.downgradePct,
+            hardStopPct: policy.hardStopPct,
+            downgradeMap: policy.downgradeMap,
+            tempTopupUsd: nextTopup,
+            tempTopupExpiresAt: nextExpiry,
+            activeTopupGrants: nextGrants,
+            resetTimezone: policy.resetTimezone,
+            updatedBy: actorEmail,
+          });
+        }
+      }
+
+      const updatedTopup = (await this.getTopUpRequest(requestId))!;
+      return {
+        topup: updatedTopup,
+        policy: updatedPolicy,
+        revokedGrantUsd: Number(revokedGrantUsd.toFixed(4)),
+      };
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -5053,6 +5593,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id, gcp_domain, gcp_customer_id,
            oidc_issuer_url, oidc_client_id, oidc_groups_claim,
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           client_secret_ref, scim_enabled,
            allow_local_self_registration, unmapped_user_policy, role_management_mode, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
            last_live_test_at, last_live_test_status, last_live_test_summary,
@@ -5064,6 +5605,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
+           ?, ?,
            ?, ?, ?, ?,
            ?, ?,
            ?, ?, ?,
@@ -5090,6 +5632,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.oidcScopes ?? '',
         input.oidcAcrValues ?? '',
         input.oidcCitizenIdClaim ?? '',
+        toTrimmedNull(input.clientSecretRef),
+        (input.scimEnabled ?? false) ? 1 : 0,
         (input.allowLocalSelfRegistration ?? false) ? 1 : 0,
         input.unmappedUserPolicy ?? 'deny',
         roleManagementMode,
@@ -5176,6 +5720,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              gcp_client_id = ?, gcp_domain = ?, gcp_customer_id = ?,
              oidc_issuer_url = ?, oidc_client_id = ?, oidc_groups_claim = ?,
              oidc_scopes = ?, oidc_acr_values = ?, oidc_citizen_id_claim = ?,
+             client_secret_ref = ?, scim_enabled = ?,
              allow_local_self_registration = ?, unmapped_user_policy = ?, role_management_mode = ?, default_team_id = ?,
              sync_interval_minutes = ?, auto_offboard_enabled = ?,
              last_live_test_at = ?, last_live_test_status = ?, last_live_test_summary = ?,
@@ -5203,6 +5748,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         patch.oidcScopes ?? existing.oidcScopes,
         patch.oidcAcrValues ?? existing.oidcAcrValues,
         patch.oidcCitizenIdClaim ?? existing.oidcCitizenIdClaim,
+        patch.clientSecretRef !== undefined
+          ? toTrimmedNull(patch.clientSecretRef)
+          : (existing.clientSecretRef ?? null),
+        (patch.scimEnabled ?? existing.scimEnabled ?? false) ? 1 : 0,
         (patch.allowLocalSelfRegistration ?? existing.allowLocalSelfRegistration) ? 1 : 0,
         patch.unmappedUserPolicy ?? existing.unmappedUserPolicy,
         patch.roleManagementMode ?? existing.roleManagementMode ?? 'platform_managed',
@@ -5239,6 +5788,37 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       }
       return updated;
     });
+  }
+
+  public async setIdpSourceScimTokenHash(
+    sourceId: string,
+    tokenHash: string | null,
+  ): Promise<IdpSourceConfig | null> {
+    const now = new Date().toISOString();
+    const normalizedHash = toTrimmedNull(tokenHash);
+    const result = this.conn()
+      .prepare('UPDATE idp_sources SET scim_token_hash = ?, updated_at = ? WHERE source_id = ?')
+      .run(normalizedHash, now, sourceId);
+    if (Number(result.changes) === 0) return null;
+    return this.getIdpSource(sourceId);
+  }
+
+  public async findIdpSourceByScimTokenHash(tokenHash: string): Promise<IdpSourceConfig | null> {
+    const trimmed = tokenHash.trim();
+    if (!trimmed) return null;
+    const row = this.conn()
+      .prepare(
+        'SELECT * FROM idp_sources WHERE scim_token_hash IS NOT NULL AND scim_token_hash = ? LIMIT 1',
+      )
+      .get(trimmed) as SqlRow | undefined;
+    if (!row) return null;
+    const stored = toStr(row.scim_token_hash);
+    const bufA = Buffer.from(trimmed, 'utf8');
+    const bufB = Buffer.from(stored, 'utf8');
+    if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+      return null;
+    }
+    return mapIdpSourceRow(row);
   }
 
   public async deleteIdpSource(sourceId: string): Promise<boolean> {
@@ -6321,6 +6901,370 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return row ? mapSocRow(row) : null;
   }
 
+  public async purgeExpiredSocAuditEvents(retentionDays: number): Promise<number> {
+    if (!Number.isFinite(retentionDays) || retentionDays < 1) return 0;
+    const cutoffIso = new Date(Date.now() - Math.floor(retentionDays) * 86_400_000).toISOString();
+    const result = this.conn()
+      .prepare('DELETE FROM soc_audit_events WHERE event_ts < ?')
+      .run(cutoffIso);
+    return Number(result.changes);
+  }
+
+  public async getSocTriageMap(auditIds: string[]): Promise<Map<string, SocCaseTriage>> {
+    const result = new Map<string, SocCaseTriage>();
+    const uniqueIds = Array.from(new Set(auditIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return result;
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.conn()
+        .prepare(`SELECT * FROM soc_case_triage WHERE audit_id IN (${placeholders})`)
+        .all(...chunk) as SqlRow[];
+      for (const row of rows) {
+        const mapped = mapSocTriageRow(row);
+        result.set(mapped.auditId, mapped);
+      }
+    }
+    return result;
+  }
+
+  public async upsertSocTriage(
+    auditId: string,
+    input: UpsertSocCaseTriageInput & { updatedBy: string },
+  ): Promise<SocCaseTriage>;
+  public async upsertSocTriage(
+    input: UpsertSocCaseTriageInput & { auditId: string; updatedBy: string },
+  ): Promise<SocCaseTriage>;
+  public async upsertSocTriage(
+    auditIdOrInput: string | (UpsertSocCaseTriageInput & { auditId: string; updatedBy: string }),
+    maybeInput?: UpsertSocCaseTriageInput & { updatedBy: string },
+  ): Promise<SocCaseTriage> {
+    const resolved =
+      typeof auditIdOrInput === 'string'
+        ? { ...(maybeInput ?? { triageStatus: 'open' as SocTriageStatus, updatedBy: 'soc-analyst' }), auditId: auditIdOrInput }
+        : auditIdOrInput;
+    const auditId = resolved.auditId.trim();
+    const now = new Date().toISOString();
+    const existingRow = this.conn()
+      .prepare('SELECT * FROM soc_case_triage WHERE audit_id = ?')
+      .get(auditId) as SqlRow | undefined;
+    const existing = existingRow ? mapSocTriageRow(existingRow) : null;
+
+    const assigneeEmail =
+      resolved.assigneeEmail !== undefined
+        ? toTrimmedNull(resolved.assigneeEmail)
+        : (existing?.assigneeEmail ?? null);
+    const resolutionNote =
+      resolved.resolutionNote !== undefined
+        ? toTrimmedNull(resolved.resolutionNote)
+        : (existing?.resolutionNote ?? null);
+    const ticketUrl =
+      resolved.ticketUrl !== undefined
+        ? toTrimmedNull(resolved.ticketUrl)
+        : (existing?.ticketUrl ?? null);
+    const updatedBy = resolved.updatedBy?.trim() || existing?.updatedBy || 'soc-analyst';
+
+    this.conn()
+      .prepare(
+        `INSERT INTO soc_case_triage (
+           audit_id, triage_status, assignee_email, resolution_note, ticket_url, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(audit_id) DO UPDATE SET
+           triage_status = excluded.triage_status,
+           assignee_email = excluded.assignee_email,
+           resolution_note = excluded.resolution_note,
+           ticket_url = excluded.ticket_url,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        auditId,
+        resolved.triageStatus,
+        assigneeEmail,
+        resolutionNote,
+        ticketUrl,
+        updatedBy,
+        now,
+      );
+
+    const saved = this.conn()
+      .prepare('SELECT * FROM soc_case_triage WHERE audit_id = ?')
+      .get(auditId) as SqlRow;
+    return mapSocTriageRow(saved);
+  }
+
+  // -------------------------------------------------------------------------
+  // FinOps Spend Anomalies
+  // -------------------------------------------------------------------------
+
+  public async upsertFinOpsAnomaly(input: UpsertFinOpsAnomalyInput): Promise<FinOpsAnomaly> {
+    const now = new Date().toISOString();
+    const existingRow = this.conn()
+      .prepare('SELECT * FROM finops_anomalies WHERE anomaly_id = ?')
+      .get(input.anomalyId) as SqlRow | undefined;
+    const existing = existingRow ? mapFinOpsAnomalyRow(existingRow) : null;
+    const nextStatus: FinOpsAnomalyStatus =
+      existing && existing.status !== 'open' && (!input.status || input.status === 'open')
+        ? existing.status
+        : (input.status ?? existing?.status ?? 'open');
+    const detectedAt = input.detectedAt ?? existing?.detectedAt ?? now;
+    const detailJson =
+      input.detailJson !== undefined ? input.detailJson : (existing?.detailJson ?? null);
+    const updatedBy =
+      input.updatedBy !== undefined ? toTrimmedNull(input.updatedBy) : (existing?.updatedBy ?? null);
+
+    this.conn()
+      .prepare(
+        `INSERT INTO finops_anomalies (
+           anomaly_id, scope_type, scope_id, scope_name, anomaly_type, severity,
+           observed_usd, baseline_usd, z_score, status, detail_json, detected_at,
+           updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(anomaly_id) DO UPDATE SET
+           scope_type = excluded.scope_type,
+           scope_id = excluded.scope_id,
+           scope_name = excluded.scope_name,
+           anomaly_type = excluded.anomaly_type,
+           severity = excluded.severity,
+           observed_usd = excluded.observed_usd,
+           baseline_usd = excluded.baseline_usd,
+           z_score = excluded.z_score,
+           status = excluded.status,
+           detail_json = excluded.detail_json,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.anomalyId,
+        input.scopeType,
+        input.scopeId,
+        input.scopeName,
+        input.anomalyType,
+        input.severity,
+        input.observedUsd,
+        input.baselineUsd,
+        input.zScore,
+        nextStatus,
+        detailJson,
+        detectedAt,
+        updatedBy,
+        now,
+      );
+
+    const saved = this.conn()
+      .prepare('SELECT * FROM finops_anomalies WHERE anomaly_id = ?')
+      .get(input.anomalyId) as SqlRow;
+    return mapFinOpsAnomalyRow(saved);
+  }
+
+  public async listFinOpsAnomalies(filter?: {
+    status?: FinOpsAnomalyStatus;
+    severity?: FinOpsAnomalySeverity;
+    scopeType?: ScopeType;
+    scopeId?: string;
+    anomalyType?: FinOpsAnomalyType;
+    limit?: number;
+    offset?: number;
+  }): Promise<FinOpsAnomaly[]> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.severity) {
+      clauses.push('severity = ?');
+      params.push(filter.severity);
+    }
+    if (filter?.scopeType) {
+      clauses.push('scope_type = ?');
+      params.push(filter.scopeType);
+    }
+    if (filter?.scopeId) {
+      clauses.push('scope_id = ?');
+      params.push(filter.scopeId);
+    }
+    if (filter?.anomalyType) {
+      clauses.push('anomaly_type = ?');
+      params.push(filter.anomalyType);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filter?.limit ?? 100;
+    const offset = Math.max(0, filter?.offset ?? 0);
+    const rows = this.conn()
+      .prepare(
+        `SELECT * FROM finops_anomalies ${where}
+         ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'acked' THEN 1 ELSE 2 END, detected_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as SqlRow[];
+    return rows.map(mapFinOpsAnomalyRow);
+  }
+
+  public async updateFinOpsAnomalyStatus(
+    anomalyId: string,
+    status: FinOpsAnomalyStatus,
+    updatedBy: string,
+  ): Promise<FinOpsAnomaly | null> {
+    const now = new Date().toISOString();
+    const result = this.conn()
+      .prepare(
+        'UPDATE finops_anomalies SET status = ?, updated_by = ?, updated_at = ? WHERE anomaly_id = ?',
+      )
+      .run(status, updatedBy, now, anomalyId);
+    if (Number(result.changes) === 0) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM finops_anomalies WHERE anomaly_id = ?')
+      .get(anomalyId) as SqlRow | undefined;
+    return row ? mapFinOpsAnomalyRow(row) : null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Non-Human / Workload Identity Federation (WIF) Service Accounts
+  // -------------------------------------------------------------------------
+
+  public async listServiceAccounts(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    status?: ServiceAccountStatus;
+    wifIssuer?: string;
+  }): Promise<ServiceAccount[]> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.orgId) {
+      clauses.push('org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.wifIssuer) {
+      clauses.push('wif_issuer = ?');
+      params.push(filter.wifIssuer);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(`SELECT * FROM service_accounts ${where} ORDER BY created_at DESC`)
+      .all(...params) as SqlRow[];
+    return rows.map(mapServiceAccountRow);
+  }
+
+  public async getServiceAccount(saId: string): Promise<ServiceAccount | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM service_accounts WHERE sa_id = ?')
+      .get(saId) as SqlRow | undefined;
+    return row ? mapServiceAccountRow(row) : null;
+  }
+
+  public async createServiceAccount(input: CreateServiceAccountInput): Promise<ServiceAccount> {
+    const now = new Date().toISOString();
+    const saId = input.saId?.trim() || slugify('sa', input.name);
+    const allowedCidrs = Array.from(
+      new Set((input.allowedCidrs ?? []).map((c) => c.trim()).filter(Boolean)),
+    );
+    const allowedModelIds = normalizeStringList(input.allowedModelIds);
+    this.conn()
+      .prepare(
+        `INSERT INTO service_accounts (
+           sa_id, name, description, owner_user_id, org_id, bu_id, team_id,
+           wif_issuer, wif_subject_pattern, allowed_cidrs_json, allowed_model_ids_json,
+           monthly_usd_limit, status, expires_at, last_used_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?)`,
+      )
+      .run(
+        saId,
+        input.name.trim(),
+        toTrimmedNull(input.description),
+        toTrimmedNull(input.ownerUserId),
+        input.orgId,
+        input.buId,
+        input.teamId,
+        input.wifIssuer.trim(),
+        input.wifSubjectPattern.trim(),
+        JSON.stringify(allowedCidrs),
+        allowedModelIds ? JSON.stringify(allowedModelIds) : null,
+        input.monthlyUsdLimit,
+        toTrimmedNull(input.expiresAt),
+        now,
+        now,
+      );
+    return (await this.getServiceAccount(saId))!;
+  }
+
+  public async updateServiceAccount(
+    saId: string,
+    input: UpdateServiceAccountInput,
+  ): Promise<ServiceAccount | null> {
+    const existing = await this.getServiceAccount(saId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const allowedCidrs =
+      input.allowedCidrs !== undefined
+        ? Array.from(new Set(input.allowedCidrs.map((c) => c.trim()).filter(Boolean)))
+        : existing.allowedCidrs;
+    const allowedModelIds =
+      input.allowedModelIds !== undefined
+        ? normalizeStringList(input.allowedModelIds)
+        : existing.allowedModelIds;
+    this.conn()
+      .prepare(
+        `UPDATE service_accounts
+         SET name = ?, description = ?, owner_user_id = ?, bu_id = ?, team_id = ?,
+             wif_issuer = ?, wif_subject_pattern = ?, allowed_cidrs_json = ?,
+             allowed_model_ids_json = ?, monthly_usd_limit = ?, status = ?,
+             expires_at = ?, updated_at = ?
+         WHERE sa_id = ?`,
+      )
+      .run(
+        input.name !== undefined ? input.name.trim() : existing.name,
+        input.description !== undefined ? toTrimmedNull(input.description) : existing.description,
+        input.ownerUserId !== undefined ? toTrimmedNull(input.ownerUserId) : existing.ownerUserId,
+        input.buId ?? existing.buId,
+        input.teamId ?? existing.teamId,
+        input.wifIssuer !== undefined ? input.wifIssuer.trim() : existing.wifIssuer,
+        input.wifSubjectPattern !== undefined
+          ? input.wifSubjectPattern.trim()
+          : existing.wifSubjectPattern,
+        JSON.stringify(allowedCidrs),
+        allowedModelIds ? JSON.stringify(allowedModelIds) : null,
+        input.monthlyUsdLimit ?? existing.monthlyUsdLimit,
+        input.status ?? existing.status,
+        input.expiresAt !== undefined ? toTrimmedNull(input.expiresAt) : existing.expiresAt,
+        now,
+        saId,
+      );
+    return this.getServiceAccount(saId);
+  }
+
+  public async revokeServiceAccount(saId: string): Promise<ServiceAccount | null> {
+    const now = new Date().toISOString();
+    const result = this.conn()
+      .prepare("UPDATE service_accounts SET status = 'revoked', updated_at = ? WHERE sa_id = ?")
+      .run(now, saId);
+    if (Number(result.changes) === 0) return null;
+    return this.getServiceAccount(saId);
+  }
+
+  public async touchServiceAccountLastUsed(
+    saId: string,
+    atIso = new Date().toISOString(),
+  ): Promise<void> {
+    this.conn()
+      .prepare('UPDATE service_accounts SET last_used_at = ?, updated_at = ? WHERE sa_id = ?')
+      .run(atIso, atIso, saId);
+  }
+
   public async recordAdminAuditEvent(
     event: Omit<AdminAuditEvent, 'auditId' | 'eventTs'> & {
       auditId?: string;
@@ -6329,12 +7273,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<AdminAuditEvent> {
     const auditId = event.auditId ?? `adm-${crypto.randomUUID()}`;
     const eventTs = event.eventTs ?? new Date().toISOString();
+    const clientIp = toTrimmedNull(event.clientIp);
+    const userAgent = toTrimmedNull(event.userAgent);
+    const authSource = toTrimmedNull(event.authSource);
+    const requestId = toTrimmedNull(event.requestId);
+    const buId = toTrimmedNull(event.buId);
     this.conn()
       .prepare(
         `INSERT INTO admin_audit_events (
            audit_id, event_ts, actor_email, actor_role, action,
-           target_type, target_id, summary, before_json, after_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           target_type, target_id, summary, before_json, after_json,
+           client_ip, user_agent, auth_source, request_id, bu_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         auditId,
@@ -6347,6 +7297,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         event.summary,
         event.beforeJson ?? null,
         event.afterJson ?? null,
+        clientIp,
+        userAgent,
+        authSource,
+        requestId,
+        buId,
       );
     return {
       auditId,
@@ -6359,7 +7314,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       summary: event.summary,
       beforeJson: event.beforeJson ?? null,
       afterJson: event.afterJson ?? null,
+      clientIp,
+      userAgent,
+      authSource,
+      requestId,
+      buId,
     };
+  }
+
+  public async insertAdminAuditEvent(
+    event: Omit<AdminAuditEvent, 'auditId' | 'eventTs'> & {
+      auditId?: string;
+      eventTs?: string;
+    },
+  ): Promise<AdminAuditEvent> {
+    return this.recordAdminAuditEvent(event);
   }
 
   public async listAdminAuditEvents(filter?: {
@@ -6386,6 +7355,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const jsonNeedle = `"buId":"${filter.buId}"`;
       clauses.push(
         `(` +
+          `bu_id = ? OR ` +
           `(target_type = 'bu' AND target_id = ?) OR ` +
           `(target_type = 'team' AND target_id IN (SELECT team_id FROM teams WHERE bu_id = ?)) OR ` +
           `(target_type = 'user' AND target_id IN (SELECT user_id FROM users WHERE bu_id = ?)) OR ` +
@@ -6396,6 +7366,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           `)`,
       );
       params.push(
+        filter.buId,
         filter.buId,
         filter.buId,
         filter.buId,
@@ -6441,6 +7412,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         summary: toStr(r.summary),
         beforeJson: toNullStr(r.before_json),
         afterJson: toNullStr(r.after_json),
+        clientIp: toNullStr(r.client_ip),
+        userAgent: toNullStr(r.user_agent),
+        authSource: toNullStr(r.auth_source),
+        requestId: toNullStr(r.request_id),
+        buId: toNullStr(r.bu_id),
       })),
       total: toNum(countRow?.cnt, 0),
     };
