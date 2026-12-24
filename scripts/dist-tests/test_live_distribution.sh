@@ -140,7 +140,7 @@ for art in manifest["artifacts"]:
     sha = str(art.get("sha256") or "").lower()
     url_host = (urlparse(url).netloc or "").lower()
     is_external = "true" if (url_host and gw_host and url_host != gw_host) else "false"
-    rows.append("\t".join([art_id, kind, filename, url, sha, is_external]))
+    rows.append("|".join([art_id, kind, filename, url, sha, is_external]))
 
 with open(out_tsv, "w", encoding="utf-8") as fh:
     for r in rows:
@@ -154,7 +154,7 @@ echo "[PASS] Parsed manifest (pipeToShell=${PIPE_TO_SHELL})"
 
 # 3. Verify every available: true artifact
 AVAILABLE_COUNT=0
-while IFS="$(printf '\t')" read -r ART_ID ART_KIND ART_FILE ART_URL ART_SHA IS_EXTERNAL; do
+while IFS='|' read -r ART_ID ART_KIND ART_FILE ART_URL ART_SHA IS_EXTERNAL; do
   [ -n "${ART_ID}" ] || continue
   AVAILABLE_COUNT=$((AVAILABLE_COUNT + 1))
 
