@@ -1194,10 +1194,9 @@ class TestMdmAdminSettings(unittest.TestCase):
         self.assertEqual(cfg["models"]["defaultModelId"], "gemini-4-hydrogen")
         self.assertEqual({m["modelId"] for m in cfg["models"]["list"]}, self.CALLABLE_MODELS)
         self.assertEqual(cfg["models"]["tiers"], self.EXPECTED_TIERS)
-        self.assertEqual(
-            cfg["gateway"]["customHeaders"]["X-Enterprise-Deployment"],
-            "phase2-loopback-sso",
-        )
+        # Broker/loopback mode must omit gateway.customHeaders so system admin_settings.json
+        # does not clobber the per-user X-AGY-Local-Secret in ~/.gemini/config/config.json.
+        self.assertNotIn("customHeaders", cfg["gateway"])
 
     def test_mdm_model_lists_match_gateway_config(self) -> None:
         gateway_cfg = yaml.safe_load((REPO_ROOT / "gateway" / "config.yaml").read_text(encoding="utf-8"))

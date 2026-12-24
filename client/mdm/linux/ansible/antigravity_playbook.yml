@@ -47,7 +47,7 @@
 
     - name: Resolve normalized Linux binary architecture
       ansible.builtin.set_fact:
-        agy_bin_arch: "{{ agy_arch_map[ansible_architecture] | default('') }}"
+        agy_bin_arch: "{{ agy_arch_map[ansible_facts['architecture']] | default('') }}"
         agy_gateway_url_clean: "{{ agy_gateway_url | regex_replace('/+$', '') }}"
 
     - name: Ensure CPU architecture is supported by agy-connect
@@ -55,7 +55,7 @@
       ansible.builtin.assert:
         that:
           - agy_bin_arch in ['amd64', 'arm64']
-        fail_msg: "Unsupported architecture {{ ansible_architecture }} for agy-connect."
+        fail_msg: "Unsupported architecture {{ ansible_facts['architecture'] }} for agy-connect."
 
   tasks:
     - name: Create /etc/antigravity directory
@@ -100,22 +100,30 @@
       when: agy_mode == 'broker'
       ansible.builtin.set_fact:
         agy_expected_sha256: >-
-          {{
-            (agy_checksums_resp.content.splitlines()
-            | map('trim')
-            | select('match', '^[0-9a-fA-F]{64}\\s+\\*?.*(agy-connect[-_]linux[-_]' ~ agy_bin_arch ~ '|linux/' ~ agy_bin_arch ~ ')$')
-            | list
-            | first
-            | default(''))
-            .split()[0] | default('') | lower
-          }}
+          {%- set targets = [
+            'agy-connect-linux-' ~ agy_bin_arch,
+            'agy-connect_linux_' ~ agy_bin_arch,
+            'linux/' ~ agy_bin_arch,
+            'binary/linux/' ~ agy_bin_arch
+          ] -%}
+          {%- set matches = [] -%}
+          {%- for raw_line in (agy_checksums_resp.content | default('')).splitlines() -%}
+            {%- set parts = raw_line.strip().split() -%}
+            {%- if parts | length >= 2 -%}
+              {%- set fname = parts[1].lstrip('*') -%}
+              {%- if fname in targets or fname.endswith('/agy-connect-linux-' ~ agy_bin_arch) -%}
+                {%- set _ = matches.append(parts[0] | lower) -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ (matches | first | default('')) | trim }}
 
     - name: Assert SHA-256 digest was found in checksums.txt
       when: agy_mode == 'broker'
       ansible.builtin.assert:
         that:
           - agy_expected_sha256 is match('^[0-9a-f]{64}$')
-        fail_msg: "No valid SHA-256 entry for linux/{{ agy_bin_arch }} in {{ agy_gateway_url_clean }}/agy-broker/setup/checksums.txt."
+        fail_msg: "No valid SHA-256 entry for linux/{{ agy_bin_arch }} in {{ agy_gateway_url_clean }}/agy-broker/setup/checksums.txt (got '{{ agy_expected_sha256 }}')."
 
     - name: Download and verify agy-connect binary into /usr/local/bin/agy-connect
       when: agy_mode == 'broker'

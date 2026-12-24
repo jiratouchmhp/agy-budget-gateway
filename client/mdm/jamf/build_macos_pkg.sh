@@ -21,7 +21,7 @@
 #   bash client/mdm/jamf/build_macos_pkg.sh \
 #     --gateway-url "https://agy-gateway.company.com" \
 #     --mode broker \
-#     --version "1.0.0" \
+#     --version "1.1.0" \
 #     [--sign "Developer ID Installer: Example Corp (TEAMID1234)"]
 # ==============================================================================
 set -euo pipefail
@@ -31,7 +31,7 @@ PLIST_TEMPLATE="${SCRIPT_DIR}/com.antigravity.connect.plist"
 
 GATEWAY_URL=""
 MODE="broker"
-PKG_VERSION="1.0.0"
+PKG_VERSION="1.1.0"
 PKG_IDENTIFIER="com.antigravity.enterprise.gateway"
 TARGET_ARCH="universal"
 LOCAL_BINARY=""
@@ -53,7 +53,7 @@ Required:
 
 Options:
   --mode <broker|mtls>         MDM authentication profile (default: broker).
-  --version <SEMVER>           macOS package version (default: 1.0.0).
+  --version <SEMVER>           macOS package version (default: 1.1.0).
   --identifier <BUNDLE_ID>     macOS pkg identifier (default: com.antigravity.enterprise.gateway).
   --arch <universal|arm64|amd64>
                                Target macOS binary architecture in `broker` mode (default: universal).
@@ -229,13 +229,12 @@ download_darwin_binary() {
   local dest="$3"
   local url="${GATEWAY_URL}/agy-broker/setup/binary/darwin/${arch}"
 
-  local curl_extra=()
-  if [[ -n "${CA_CERT_PATH}" ]]; then
-    curl_extra=(--cacert "${CA_CERT_PATH}")
-  fi
-
   echo "==> Downloading agy-connect (darwin/${arch}) from ${url}..."
-  curl -fsSL --max-time 120 "${curl_extra[@]}" "${url}" -o "${dest}"
+  if [[ -n "${CA_CERT_PATH}" ]]; then
+    curl -fsSL --max-time 120 --cacert "${CA_CERT_PATH}" "${url}" -o "${dest}"
+  else
+    curl -fsSL --max-time 120 "${url}" -o "${dest}"
+  fi
 
   local expected_sha=""
   expected_sha="$(awk -v arch="${arch}" '
@@ -276,12 +275,12 @@ if [[ "${MODE}" == "broker" ]]; then
   else
     command -v curl >/dev/null 2>&1 || { echo "ERROR: curl is required to download agy-connect." >&2; exit 1; }
     CHECKSUMS_FILE="${WORK_DIR}/checksums.txt"
-    CURL_CA=()
-    if [[ -n "${CA_CERT_PATH}" ]]; then
-      CURL_CA=(--cacert "${CA_CERT_PATH}")
-    fi
     echo "==> Downloading ${GATEWAY_URL}/agy-broker/setup/checksums.txt..."
-    curl -fsSL --max-time 30 "${CURL_CA[@]}" "${GATEWAY_URL}/agy-broker/setup/checksums.txt" -o "${CHECKSUMS_FILE}"
+    if [[ -n "${CA_CERT_PATH}" ]]; then
+      curl -fsSL --max-time 30 --cacert "${CA_CERT_PATH}" "${GATEWAY_URL}/agy-broker/setup/checksums.txt" -o "${CHECKSUMS_FILE}"
+    else
+      curl -fsSL --max-time 30 "${GATEWAY_URL}/agy-broker/setup/checksums.txt" -o "${CHECKSUMS_FILE}"
+    fi
 
     if [[ "${TARGET_ARCH}" == "universal" ]]; then
       if ! command -v lipo >/dev/null 2>&1; then

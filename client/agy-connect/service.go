@@ -11,12 +11,25 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 const (
 	macOSLaunchAgentLabel = "com.antigravity.connect"
 	windowsTaskName       = "AntigravityConnect"
 	linuxSystemdUnitName  = "agy-connect.service"
+)
+
+// Package-level seams for deterministic cross-OS unit tests without invoking host service managers.
+var (
+	systemMacOSLaunchAgentPath = "/Library/LaunchAgents/" + macOSLaunchAgentLabel + ".plist"
+	systemLinuxSystemdUnitPath = "/etc/systemd/user/" + linuxSystemdUnitName
+	serviceRunCmd              = func(name string, args ...string) ([]byte, error) {
+		return exec.Command(name, args...).CombinedOutput()
+	}
+	serviceLookPath = exec.LookPath
+	serviceStat     = os.Stat
+	serviceGetUID   = os.Getuid
 )
 
 // ServiceInstallResult summarizes background service installation outcome.
@@ -174,12 +187,78 @@ func UninstallUserService(homeDir string) ([]string, error) {
 	}
 }
 
+func systemFileExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := serviceStat(path)
+	if err != nil {
+		return false
+	}
+	return info == nil || !info.IsDir()
+}
+
+func cmdErrDetail(err error, out []byte) string {
+	msg := strings.TrimSpace(string(out))
+	if msg != "" {
+		return msg
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return "unknown error"
+}
+
 func installDarwinLaunchAgent(binaryPath string, port int, homeDir string) (*ServiceInstallResult, error) {
 	plistPath := macOSLaunchAgentPath(homeDir)
 	stdoutLog, _ := serviceLogPaths(homeDir)
 	if err := os.MkdirAll(filepath.Dir(stdoutLog), 0o700); err != nil {
 		return nil, fmt.Errorf("create log dir: %w", err)
 	}
+	domain := fmt.Sprintf("gui/%d", serviceGetUID())
+	serviceTarget := domain + "/" + macOSLaunchAgentLabel
+
+	if systemFileExists(systemMacOSLaunchAgentPath) {
+		res := &ServiceInstallResult{
+			Manager: "launchd-mdm",
+			Target:  systemMacOSLaunchAgentPath,
+		}
+		// Remove any stale duplicate user LaunchAgent so launchd has zero label collision.
+		if plistPath != systemMacOSLaunchAgentPath {
+			if info, err := os.Stat(plistPath); err == nil && !info.IsDir() {
+				_, _ = serviceRunCmd("launchctl", "bootout", domain, plistPath)
+				if rmErr := os.Remove(plistPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("could not remove duplicate user LaunchAgent %s: %v", plistPath, rmErr))
+				}
+			}
+		}
+
+		if kickOut, kickErr := serviceRunCmd("launchctl", "kickstart", "-k", serviceTarget); kickErr == nil {
+			res.Started = true
+			return res, nil
+		} else {
+			if bootOut, bootErr := serviceRunCmd("launchctl", "bootstrap", domain, systemMacOSLaunchAgentPath); bootErr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf(
+					"MDM LaunchAgent %s is installed, but launchctl could not start it in this session (kickstart: %s; bootstrap: %s); log into a GUI session or run `agy-connect serve` manually",
+					systemMacOSLaunchAgentPath,
+					cmdErrDetail(kickErr, kickOut),
+					cmdErrDetail(bootErr, bootOut),
+				))
+				return res, nil
+			}
+			if kickOut2, kickErr2 := serviceRunCmd("launchctl", "kickstart", "-k", serviceTarget); kickErr2 != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf(
+					"bootstrapped MDM LaunchAgent %s, but launchctl kickstart failed (%s); run `agy-connect serve` manually if needed",
+					systemMacOSLaunchAgentPath,
+					cmdErrDetail(kickErr2, kickOut2),
+				))
+				return res, nil
+			}
+			res.Started = true
+			return res, nil
+		}
+	}
+
 	content := RenderLaunchAgentPlist(binaryPath, port, homeDir)
 	if err := writeFileAtomic(plistPath, []byte(content), 0o644, 0o755); err != nil {
 		return nil, fmt.Errorf("write LaunchAgent plist: %w", err)
@@ -189,25 +268,26 @@ func installDarwinLaunchAgent(binaryPath string, port int, homeDir string) (*Ser
 		Manager: "launchd",
 		Target:  plistPath,
 	}
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
-	if out, err := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err != nil {
+	_, _ = serviceRunCmd("launchctl", "bootout", domain, plistPath)
+	if out, err := serviceRunCmd("launchctl", "bootstrap", domain, plistPath); err != nil {
 		// Fallback for older macOS launchctl versions
-		if loadOut, loadErr := exec.Command("launchctl", "load", "-w", plistPath).CombinedOutput(); loadErr != nil {
+		if loadOut, loadErr := serviceRunCmd("launchctl", "load", "-w", plistPath); loadErr != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("launchctl start failed (%v: %s; load: %s)", err, strings.TrimSpace(string(out)), strings.TrimSpace(string(loadOut))))
 			return res, nil
 		}
 	}
-	_ = exec.Command("launchctl", "kickstart", "-k", domain+"/"+macOSLaunchAgentLabel).Run()
+	_, _ = serviceRunCmd("launchctl", "kickstart", "-k", serviceTarget)
 	res.Started = true
 	return res, nil
 }
 
 func uninstallDarwinLaunchAgent(homeDir string) ([]string, error) {
+	// Only ever remove the user-owned plist under ~/Library/LaunchAgents; never touch
+	// the root-owned MDM plist under /Library/LaunchAgents.
 	plistPath := macOSLaunchAgentPath(homeDir)
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
-	_ = exec.Command("launchctl", "unload", "-w", plistPath).Run()
+	domain := fmt.Sprintf("gui/%d", serviceGetUID())
+	_, _ = serviceRunCmd("launchctl", "bootout", domain, plistPath)
+	_, _ = serviceRunCmd("launchctl", "unload", "-w", plistPath)
 	var notes []string
 	if err := os.Remove(plistPath); err == nil {
 		notes = append(notes, "removed LaunchAgent "+plistPath)
@@ -217,7 +297,48 @@ func uninstallDarwinLaunchAgent(homeDir string) ([]string, error) {
 	return notes, nil
 }
 
+func isMDMWindowsTaskOutput(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, `program files\antigravity\agy-connect.exe`) ||
+		strings.Contains(lower, `programdata\antigravity`) ||
+		strings.Contains(lower, `builtin\users`)
+}
+
+func isWindowsAccessError(err error, out []byte) bool {
+	combined := strings.ToLower(string(out))
+	if err != nil {
+		combined += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(combined, "access is denied") ||
+		strings.Contains(combined, "permission") ||
+		strings.Contains(combined, "privilege")
+}
+
+func windowsScheduledTaskExists() bool {
+	_, err := serviceRunCmd("schtasks", "/Query", "/TN", windowsTaskName)
+	return err == nil
+}
+
+func startMDMWindowsScheduledTask() (*ServiceInstallResult, error) {
+	res := &ServiceInstallResult{
+		Manager: "windows-task-scheduler-mdm",
+		Target:  windowsTaskName,
+	}
+	if out, err := serviceRunCmd("schtasks", "/Run", "/TN", windowsTaskName); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("MDM Scheduled Task %s could not be started via schtasks /Run (%s)", windowsTaskName, cmdErrDetail(err, out)))
+		return res, nil
+	}
+	res.Started = true
+	return res, nil
+}
+
 func installWindowsScheduledTask(binaryPath string, port int) (*ServiceInstallResult, error) {
+	queryOut, queryErr := serviceRunCmd("schtasks", "/Query", "/TN", windowsTaskName, "/FO", "LIST", "/V")
+	taskExists := queryErr == nil
+	if taskExists && isMDMWindowsTaskOutput(string(queryOut)) {
+		return startMDMWindowsScheduledTask()
+	}
+
 	res := &ServiceInstallResult{
 		Manager: "windows-task-scheduler",
 		Target:  windowsTaskName,
@@ -241,17 +362,23 @@ func installWindowsScheduledTask(binaryPath string, port int) (*ServiceInstallRe
 		return nil, err
 	}
 
-	if out, err := exec.Command("schtasks", "/Create", "/F", "/TN", windowsTaskName, "/XML", tmpPath).CombinedOutput(); err != nil {
+	if out, err := serviceRunCmd("schtasks", "/Create", "/F", "/TN", windowsTaskName, "/XML", tmpPath); err != nil {
+		if isWindowsAccessError(err, out) && (taskExists || windowsScheduledTaskExists()) {
+			return startMDMWindowsScheduledTask()
+		}
 		// Fallback to direct command-line /Create if XML import is blocked by group policy
 		tr := fmt.Sprintf(`"%s" serve --port %s`, binaryPath, strconv.Itoa(port))
-		if out2, err2 := exec.Command("schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", windowsTaskName, "/TR", tr).CombinedOutput(); err2 != nil {
+		if out2, err2 := serviceRunCmd("schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", windowsTaskName, "/TR", tr); err2 != nil {
+			if (isWindowsAccessError(err, out) || isWindowsAccessError(err2, out2)) && (taskExists || windowsScheduledTaskExists()) {
+				return startMDMWindowsScheduledTask()
+			}
 			return nil, fmt.Errorf("create Scheduled Task %s failed: %w (%s; fallback: %s)",
 				windowsTaskName, err, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
 		}
 	}
 
-	_ = exec.Command("schtasks", "/End", "/TN", windowsTaskName).Run()
-	if out, err := exec.Command("schtasks", "/Run", "/TN", windowsTaskName).CombinedOutput(); err != nil {
+	_, _ = serviceRunCmd("schtasks", "/End", "/TN", windowsTaskName)
+	if out, err := serviceRunCmd("schtasks", "/Run", "/TN", windowsTaskName); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("schtasks /Run warning: %v (%s)", err, strings.TrimSpace(string(out))))
 	} else {
 		res.Started = true
@@ -260,8 +387,8 @@ func installWindowsScheduledTask(binaryPath string, port int) (*ServiceInstallRe
 }
 
 func uninstallWindowsScheduledTask() ([]string, error) {
-	_ = exec.Command("schtasks", "/End", "/TN", windowsTaskName).Run()
-	out, err := exec.Command("schtasks", "/Delete", "/TN", windowsTaskName, "/F").CombinedOutput()
+	_, _ = serviceRunCmd("schtasks", "/End", "/TN", windowsTaskName)
+	out, err := serviceRunCmd("schtasks", "/Delete", "/TN", windowsTaskName, "/F")
 	if err != nil {
 		lower := strings.ToLower(string(out))
 		if strings.Contains(lower, "cannot find") || strings.Contains(lower, "does not exist") {
@@ -274,6 +401,35 @@ func uninstallWindowsScheduledTask() ([]string, error) {
 
 func installLinuxSystemdService(binaryPath string, port int, homeDir string) (*ServiceInstallResult, error) {
 	unitPath := linuxSystemdUnitPath(homeDir)
+	if systemFileExists(systemLinuxSystemdUnitPath) {
+		res := &ServiceInstallResult{
+			Manager: "systemd-user-mdm",
+			Target:  systemLinuxSystemdUnitPath,
+		}
+		// Remove any stale duplicate user unit so the global MDM unit is not shadowed.
+		if unitPath != systemLinuxSystemdUnitPath {
+			if info, err := os.Stat(unitPath); err == nil && !info.IsDir() {
+				if rmErr := os.Remove(unitPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("could not remove duplicate user systemd unit %s: %v", unitPath, rmErr))
+				}
+			}
+		}
+		if _, err := serviceLookPath("systemctl"); err != nil {
+			res.Warnings = append(res.Warnings, "systemctl not found; start the proxy manually with `agy-connect serve`")
+			return res, nil
+		}
+		if out, err := serviceRunCmd("systemctl", "--user", "daemon-reload"); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("systemd user bus unavailable (%s); run `agy-connect serve` manually", cmdErrDetail(err, out)))
+			return res, nil
+		}
+		if out, err := serviceRunCmd("systemctl", "--user", "restart", linuxSystemdUnitName); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl restart warning (%s); run `agy-connect serve` manually", cmdErrDetail(err, out)))
+			return res, nil
+		}
+		res.Started = true
+		return res, nil
+	}
+
 	content := RenderSystemdUnit(binaryPath, port)
 	if err := writeFileAtomic(unitPath, []byte(content), 0o644, 0o755); err != nil {
 		return nil, fmt.Errorf("write systemd user unit: %w", err)
@@ -283,20 +439,20 @@ func installLinuxSystemdService(binaryPath string, port int, homeDir string) (*S
 		Manager: "systemd-user",
 		Target:  unitPath,
 	}
-	if _, err := exec.LookPath("systemctl"); err != nil {
+	if _, err := serviceLookPath("systemctl"); err != nil {
 		res.Warnings = append(res.Warnings, "systemctl not found; start the proxy manually with `agy-connect serve`")
 		return res, nil
 	}
-	if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("systemd user bus unavailable (%s); run `agy-connect serve` manually", strings.TrimSpace(string(out))))
+	if out, err := serviceRunCmd("systemctl", "--user", "daemon-reload"); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemd user bus unavailable (%s); run `agy-connect serve` manually", cmdErrDetail(err, out)))
 		return res, nil
 	}
-	if out, err := exec.Command("systemctl", "--user", "enable", linuxSystemdUnitName).CombinedOutput(); err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl enable warning (%s); run `agy-connect serve` manually", strings.TrimSpace(string(out))))
+	if out, err := serviceRunCmd("systemctl", "--user", "enable", linuxSystemdUnitName); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl enable warning (%s); run `agy-connect serve` manually", cmdErrDetail(err, out)))
 		return res, nil
 	}
-	if out, err := exec.Command("systemctl", "--user", "restart", linuxSystemdUnitName).CombinedOutput(); err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl restart warning (%s); run `agy-connect serve` manually", strings.TrimSpace(string(out))))
+	if out, err := serviceRunCmd("systemctl", "--user", "restart", linuxSystemdUnitName); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl restart warning (%s); run `agy-connect serve` manually", cmdErrDetail(err, out)))
 		return res, nil
 	}
 	res.Started = true
@@ -305,8 +461,8 @@ func installLinuxSystemdService(binaryPath string, port int, homeDir string) (*S
 
 func uninstallLinuxSystemdService(homeDir string) ([]string, error) {
 	unitPath := linuxSystemdUnitPath(homeDir)
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		_ = exec.Command("systemctl", "--user", "disable", "--now", linuxSystemdUnitName).Run()
+	if _, err := serviceLookPath("systemctl"); err == nil {
+		_, _ = serviceRunCmd("systemctl", "--user", "disable", "--now", linuxSystemdUnitName)
 	}
 	var notes []string
 	if err := os.Remove(unitPath); err == nil {
@@ -314,22 +470,20 @@ func uninstallLinuxSystemdService(homeDir string) ([]string, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return notes, fmt.Errorf("remove systemd unit %s: %w", unitPath, err)
 	}
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	if _, err := serviceLookPath("systemctl"); err == nil {
+		_, _ = serviceRunCmd("systemctl", "--user", "daemon-reload")
 	}
 	return notes, nil
 }
 
 func encodeUTF16LEWithBOM(s string) []byte {
-	runes := []rune(s)
-	out := make([]byte, 2+len(runes)*2)
+	units := utf16.Encode([]rune(s))
+	out := make([]byte, 2+len(units)*2)
 	out[0] = 0xFF
 	out[1] = 0xFE
-	idx := 2
-	for _, r := range runes {
-		out[idx] = byte(r)
-		out[idx+1] = byte(r >> 8)
-		idx += 2
+	for i, u := range units {
+		out[2+i*2] = byte(u)
+		out[2+i*2+1] = byte(u >> 8)
 	}
 	return out
 }

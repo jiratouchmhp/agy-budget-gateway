@@ -5,10 +5,7 @@
     "url": "http://127.0.0.1:8787",
     "wireProtocol": "genai",
     "apiKey": "local-loopback-managed-by-agy-auth-helper",
-    "routeWebFetch": false,
-    "customHeaders": {
-      "X-Enterprise-Deployment": "phase2-loopback-sso"
-    }
+    "routeWebFetch": false
   },
   "models": {
     "defaultModelId": "gemini-4-hydrogen",

@@ -5,7 +5,7 @@
 .EXAMPLE
   .\packaging\windows\build_msi.ps1 `
     -BinaryPath .\dist\agy-connect-windows-amd64.exe `
-    -Version 1.0.0 `
+    -Version 1.1.0 `
     -Arch x64 `
     -OutFile .\dist\agy-connect-windows-amd64.msi
 #>
@@ -15,7 +15,7 @@ param(
     [string]$BinaryPath,
 
     [Parameter(Mandatory = $false)]
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.1.0',
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('x64', 'arm64')]

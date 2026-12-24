@@ -6,7 +6,7 @@
 #   ./packaging/macos/build_pkg.sh \
 #     --arm64 ./dist/agy-connect-darwin-arm64 \
 #     --amd64 ./dist/agy-connect-darwin-amd64 \
-#     --version 1.0.0 \
+#     --version 1.1.0 \
 #     --out ./dist/agy-connect-macos-universal.pkg
 #
 # Optional signing & notarization environment variables:
@@ -21,7 +21,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ARM64_BIN=""
 AMD64_BIN=""
 SINGLE_BIN=""
-VERSION="1.0.0"
+VERSION="1.1.0"
 OUT_PKG=""
 
 usage() {

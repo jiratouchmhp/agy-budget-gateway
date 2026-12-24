@@ -11,6 +11,15 @@ import type { LaptopLink } from './useLaptopLink';
 type Choice = ComputerOs | 'jetbrains';
 const JETBRAINS_COMMAND = 'agy-connect env --format jetbrains';
 
+function isExternalDownloadUrl(url: string): boolean {
+  if (!url.startsWith('https://')) return false;
+  try {
+    return typeof window !== 'undefined' && new URL(url).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 /** Connect with an installer or a single program file, or print the settings for JetBrains and Zed. */
 export function DesktopPanel({
   connection,
@@ -79,13 +88,22 @@ export function DesktopPanel({
               <>
                 <p className="text-small text-mid">{hasInstaller ? tp.desktopInstallerDesc : tp.desktopBinaryOnlyDesc}</p>
                 <div className="flex flex-wrap gap-2">
-                  {(hasInstaller ? installers : binaries).map((a) => (
-                    <a key={a.id} href={a.downloadUrl} download={a.filename} data-testid={`btn-download-${hasInstaller ? 'pkg' : 'bin'}-${a.id}`} className="ledger-btn-secondary">
-                      <Download className="size-3.5" aria-hidden="true" />
-                      {artifactName(a)}
-                      {hasInstaller && a.sizeBytes ? ` (${fileSize(a.sizeBytes)})` : ''}
-                    </a>
-                  ))}
+                  {(hasInstaller ? installers : binaries).map((a) => {
+                    const external = isExternalDownloadUrl(a.downloadUrl);
+                    return (
+                      <a
+                        key={a.id}
+                        href={a.downloadUrl}
+                        {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : { download: a.filename })}
+                        data-testid={`btn-download-${hasInstaller ? 'pkg' : 'bin'}-${a.id}`}
+                        className="ledger-btn-secondary"
+                      >
+                        <Download className="size-3.5" aria-hidden="true" />
+                        {artifactName(a)}
+                        {hasInstaller && a.sizeBytes ? ` (${fileSize(a.sizeBytes)})` : ''}
+                      </a>
+                    );
+                  })}
                 </div>
                 {hasInstaller ? null : <Command title={tp.desktopQuickStepsTitle} value={steps} copy={copy} boxTestId="portal-binary-2line-instructions" />}
               </>

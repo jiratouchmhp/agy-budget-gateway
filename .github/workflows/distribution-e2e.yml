@@ -1,0 +1,204 @@
+name: Distribution & MDM E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "client/**"
+      - "packaging/**"
+      - "apps/api/src/routes/setup.ts"
+      - "apps/api/src/routes/context.ts"
+      - "apps/api/Dockerfile"
+      - "gateway/**"
+      - "scripts/dist-tests/**"
+      - ".github/workflows/distribution-e2e.yml"
+      - ".github/workflows/release-client.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "client/**"
+      - "packaging/**"
+      - "apps/api/src/routes/setup.ts"
+      - "apps/api/src/routes/context.ts"
+      - "apps/api/Dockerfile"
+      - "gateway/**"
+      - "scripts/dist-tests/**"
+      - ".github/workflows/distribution-e2e.yml"
+      - ".github/workflows/release-client.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux_deb_mdm_vsix:
+    name: Linux .deb, MDM, Ansible & VSIX E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.6.5
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ansible-core for real Ansible MDM playbook verification
+        run: python3 -m pip install --upgrade pip ansible-core pyyaml
+
+      - name: Install workspace dependencies & build Control Plane
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @agy/shared build
+          pnpm --filter @agy/api build
+
+      - name: Run full Linux root + user-space distribution E2E suite
+        run: bash scripts/dist-tests/test_linux_e2e.sh --mode root
+
+  linux_rpm_rocky9:
+    name: Linux .rpm Real Rocky Linux 9 Container E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build linux/amd64 Go binary and .rpm packages (Node builder + nFPM)
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/rpm-e2e"
+          mkdir -p "${OUT_DIR}/node-pkg" "${OUT_DIR}/nfpm-pkg"
+
+          (
+            cd client/agy-connect
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+              -trimpath \
+              -ldflags "-s -w -X main.Version=1.1.0" \
+              -o "${OUT_DIR}/agy-connect-linux-amd64" .
+          )
+
+          node packaging/linux/build_linux_pkgs.mjs \
+            --binary "${OUT_DIR}/agy-connect-linux-amd64" \
+            --arch amd64 \
+            --version 1.1.0 \
+            --out-dir "${OUT_DIR}/node-pkg"
+
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
+          NFPM_BIN="$(go env GOPATH)/bin/nfpm"
+          export ARCH=amd64 VERSION=1.1.0 BINARY_PATH="${OUT_DIR}/agy-connect-linux-amd64" GPG_KEY_FILE=""
+          python3 -c 'import os, pathlib; pathlib.Path(os.environ["RUNNER_TEMP"] + "/nfpm-rendered.yaml").write_text(os.path.expandvars(pathlib.Path("packaging/linux/nfpm.yaml").read_text()))'
+          "${NFPM_BIN}" package \
+            --config "${RUNNER_TEMP}/nfpm-rendered.yaml" \
+            --packager rpm \
+            --target "${OUT_DIR}/nfpm-pkg/agy-connect-linux-amd64.rpm"
+
+      - name: Verify both .rpm packages inside rockylinux:9 container
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -v "${RUNNER_TEMP}/rpm-e2e:/rpms:ro" \
+            rockylinux:9 \
+            bash /work/scripts/dist-tests/test_rpm_container.sh \
+              --rpm-node /rpms/node-pkg/agy-connect-linux-amd64.rpm \
+              --rpm-nfpm /rpms/nfpm-pkg/agy-connect-linux-amd64.rpm
+
+  macos_pkg_jamf:
+    name: macOS Universal .pkg, Jamf MDM & Bash 3.2 E2E
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.6.5
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Install workspace dependencies & build Control Plane
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @agy/shared build
+          pnpm --filter @agy/api build
+
+      - name: Run full macOS distribution E2E suite under stock /bin/bash (Bash 3.2)
+        run: /bin/bash scripts/dist-tests/test_macos_e2e.sh
+
+  windows_msi_intune:
+    name: Windows WiX v4 .msi, DPAPI, Intune & Non-Admin User E2E
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.6.5
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML and WiX v4 CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --upgrade pip pyyaml
+          dotnet tool install --global wix --version 4.0.5
+          $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
+          Add-Content -Path $env:GITHUB_PATH -Value $toolsDir
+          & (Join-Path $toolsDir 'wix.exe') --version
+
+      - name: Install workspace dependencies & build Control Plane
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
+          pnpm --filter @agy/shared build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm @agy/shared build failed" }
+          pnpm --filter @agy/api build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm @agy/api build failed" }
+
+      - name: Run full Windows distribution E2E suite
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/dist-tests/test_windows_e2e.ps1

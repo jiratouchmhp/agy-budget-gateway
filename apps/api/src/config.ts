@@ -114,6 +114,8 @@ export interface AppConfig {
   citizenIdPepper: string;
   /** Directory containing cross-OS `agy-connect` binaries and checksums (`CLIENT_DOWNLOADS_DIR`) */
   clientDownloadsDir: string;
+  /** Optional HTTPS base URL for externally hosted installer releases (`CLIENT_RELEASE_BASE_URL`) */
+  clientReleaseBaseUrl: string;
   /** Optional JSON map of partner HMAC secrets (`PARTNER_HMAC_SECRETS_JSON`) so HS256 secrets stay out of DB */
   partnerHmacSecretsJson: string;
   /** Optional GCP project ID for reCAPTCHA Enterprise assessment (`RECAPTCHA_PROJECT_ID`) */
@@ -155,6 +157,18 @@ function parseCsvList(val: string | undefined): string[] {
     .split(',')
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
+}
+
+function parseHttpsBaseUrl(val: string | undefined): string {
+  const trimmed = val?.trim().replace(/\/+$/, '') ?? '';
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
 }
 
 export function parseServiceAccountRoles(
@@ -318,6 +332,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     (fs.existsSync(defaultContainerDownloadsDir)
       ? defaultContainerDownloadsDir
       : path.join(repoRoot, 'client-downloads'));
+  const clientReleaseBaseUrl =
+    overrides.clientReleaseBaseUrl !== undefined
+      ? parseHttpsBaseUrl(overrides.clientReleaseBaseUrl)
+      : parseHttpsBaseUrl(env.CLIENT_RELEASE_BASE_URL);
 
   const legacyAllowedSas =
     overrides.oidcAllowedServiceAccounts ??
@@ -422,6 +440,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     brokerSigningPrivateKeyPem: normalizeMultilinePem(env.BROKER_SIGNING_PRIVATE_KEY_PEM),
     citizenIdPepper,
     clientDownloadsDir,
+    clientReleaseBaseUrl,
     partnerHmacSecretsJson: env.PARTNER_HMAC_SECRETS_JSON?.trim() ?? '',
     recaptchaProjectId:
       env.RECAPTCHA_PROJECT_ID?.trim() || env.RECAPTCHA_ENTERPRISE_PROJECT_ID?.trim() || '',
@@ -433,6 +452,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     ...base,
     ...overrides,
+    clientReleaseBaseUrl,
     oidcAllowedServiceAccounts,
     oidcServiceAccountRoles,
   };

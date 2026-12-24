@@ -1095,6 +1095,7 @@ _SAFE_RELAY_RESPONSE_HEADERS = (
     "content-disposition",
     "content-length",
     "etag",
+    "location",
     "x-content-type-options",
 )
 # The relay signs in to the Control Plane with its own credential in `Authorization`, so a caller's
@@ -1490,7 +1491,14 @@ class BrokerRelayProxy:
                 except (TypeError, ValueError):
                     pass
                 built_req = client.build_request(method.upper(), target_url, **build_kwargs)
-                resp = await client.send(built_req, stream=True)
+                send_kwargs: Dict[str, Any] = {"stream": True}
+                try:
+                    send_sig = inspect.signature(client.send)
+                    if "follow_redirects" in send_sig.parameters:
+                        send_kwargs["follow_redirects"] = False
+                except (TypeError, ValueError):
+                    pass
+                resp = await client.send(built_req, **send_kwargs)
             except HTTPException:
                 raise
             except Exception as exc:
@@ -1506,7 +1514,9 @@ class BrokerRelayProxy:
             }
             raw_ct = resp_headers_lower.get("content-type", "")
             media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else None
-            out_headers = _relay_response_headers(resp_headers_lower)
+            out_headers = _relay_response_headers(
+                resp_headers_lower, (*_SAFE_RELAY_RESPONSE_HEADERS, *extra_response_headers)
+            )
 
             status_code = int(getattr(resp, "status_code", 200) or 200)
 
@@ -1515,7 +1525,7 @@ class BrokerRelayProxy:
                 if callable(aclose):
                     await aclose()
 
-            if status_code >= 400:
+            if status_code >= 300:
                 try:
                     aread = getattr(resp, "aread", None)
                     if callable(aread):
@@ -1580,12 +1590,22 @@ class BrokerRelayProxy:
                 headers=out_headers,
             )
 
+        request_kwargs: Dict[str, Any] = {
+            "headers": upstream_headers,
+            "content": raw_body,
+        }
+        try:
+            req_sig = inspect.signature(client.request)
+            if "follow_redirects" in req_sig.parameters:
+                request_kwargs["follow_redirects"] = False
+        except (TypeError, ValueError):
+            pass
+
         try:
             resp = await client.request(
                 method.upper(),
                 target_url,
-                headers=upstream_headers,
-                content=raw_body,
+                **request_kwargs,
             )
         except HTTPException:
             raise
@@ -1689,6 +1709,7 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             method="GET",
             upstream_path=f"/api/v1/setup/package/{pkg_format}",
             stream_binary=True,
+            extra_response_headers=("location",),
         )
 
     @router.get("/setup/binary/{os_name}/{arch}")

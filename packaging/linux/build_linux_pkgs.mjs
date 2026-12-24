@@ -4,13 +4,13 @@
  *
  * Produces:
  *   - <out-dir>/agy-connect-linux-<arch>.deb (ar + control.tar.gz + data.tar.gz)
- *   - <out-dir>/agy-connect-linux-<arch>.rpm (RPM v3.0 lead + signature header + metadata header + gzipped newc CPIO)
+ *   - <out-dir>/agy-connect-linux-<arch>.rpm (RPM v4 compatible: v3.0 lead + immutable signature header + immutable metadata header + gzipped newc CPIO)
  *
  * Usage:
  *   node packaging/linux/build_linux_pkgs.mjs \
  *     --binary /path/to/agy-connect-linux-amd64 \
  *     --arch amd64 \
- *     --version 1.0.0 \
+ *     --version 1.1.0 \
  *     --out-dir /path/to/out
  */
 
@@ -23,6 +23,8 @@ import zlib from 'node:zlib';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_NAME = 'agy-connect';
 const PKG_RELEASE = '1';
+const PKG_VENDOR = 'Antigravity Enterprise Platform';
+const PKG_HOMEPAGE = 'https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway';
 const PKG_MAINTAINER = 'Antigravity Enterprise Platform <antigravity-platform@example.org>';
 const PKG_SUMMARY = 'Antigravity Connect zero-key-exposure DPoP broker';
 const PKG_DESCRIPTION =
@@ -35,7 +37,7 @@ function parseArgs(argv) {
   const opts = {
     binary: '',
     arch: '',
-    version: '1.0.0',
+    version: '1.1.0',
     outDir: '',
     desktop: path.join(SCRIPT_DIR, 'agy-connect-url-handler.desktop'),
     postinst: path.join(SCRIPT_DIR, 'postinstall.sh'),
@@ -46,7 +48,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node build_linux_pkgs.mjs --binary <path> --arch <amd64|arm64> --version <1.0.0> --out-dir <dir>',
+        'Usage: node build_linux_pkgs.mjs --binary <path> --arch <amd64|arm64> --version <1.1.0> --out-dir <dir>',
       );
       process.exit(0);
     }
@@ -187,6 +189,7 @@ function buildDebPackage({ binaryData, desktopData, postinstData, prermData, arc
     `Version: ${version}`,
     `Architecture: ${arch}`,
     `Maintainer: ${PKG_MAINTAINER}`,
+    `Homepage: ${PKG_HOMEPAGE}`,
     `Installed-Size: ${installedKiB}`,
     'Section: utils',
     'Priority: optional',
@@ -237,17 +240,27 @@ function buildDebPackage({ binaryData, desktopData, postinstData, prermData, arc
 }
 
 // ---------------------------------------------------------------------------
-// RPM v3.0 Binary Builder (Lead + Signature Header + Metadata Header + newc CPIO)
+// RPM v4 Compatible Binary Builder
+// (v3.0 Lead + Immutable Signature Header + Immutable Main Header + newc CPIO)
 // ---------------------------------------------------------------------------
 
 const RPM_TYPE = {
   INT16: 3,
   INT32: 4,
+  INT64: 5,
   STRING: 6,
   BIN: 7,
   STRING_ARRAY: 8,
   I18NSTRING: 9,
 };
+
+const RPM_REGION_TAG = {
+  HEADERSIGNATURES: 62,
+  HEADERIMMUTABLE: 63,
+};
+
+const RPM_HASH_SHA256 = 8;
+const RPMVERIFY_ALL = 0xffffffff;
 
 function alignUp(value, alignment) {
   const rem = value % alignment;
@@ -255,11 +268,20 @@ function alignUp(value, alignment) {
 }
 
 /**
- * Serialize an RPM header structure with strict ascending tag sorting and data alignment.
+ * Serialize an RPM header structure with strict ascending tag sorting, data alignment,
+ * and optional RPM v4 immutable region tag + 16-byte negative-offset region trailer
+ * (RPMTAG_HEADERSIGNATURES = 62 or RPMTAG_HEADERIMMUTABLE = 63).
+ *
  * @param {Array<{tag: number, type: number, value: any}>} entries
+ * @param {number | null} [regionTag=null]
  */
-function encodeRpmHeader(entries) {
+function encodeRpmHeader(entries, regionTag = null) {
   const sorted = [...entries].sort((a, b) => a.tag - b.tag);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].tag === sorted[i - 1].tag) {
+      throw new Error(`Duplicate RPM header tag: ${sorted[i].tag}`);
+    }
+  }
   const indexParts = [];
   const dataParts = [];
   let dataOffset = 0;
@@ -297,6 +319,16 @@ function encodeRpmHeader(entries) {
         }
         break;
       }
+      case RPM_TYPE.INT64: {
+        pushPadding(8);
+        const vals = Array.isArray(item.value) ? item.value : [item.value];
+        count = vals.length;
+        payloadBuf = Buffer.alloc(count * 8);
+        for (let i = 0; i < count; i++) {
+          payloadBuf.writeBigUInt64BE(BigInt(vals[i]), i * 8);
+        }
+        break;
+      }
       case RPM_TYPE.STRING: {
         count = 1;
         payloadBuf = Buffer.concat([Buffer.from(String(item.value), 'utf8'), Buffer.from([0])]);
@@ -331,13 +363,36 @@ function encodeRpmHeader(entries) {
     dataOffset += payloadBuf.length;
   }
 
+  let totalEntries = sorted.length;
+  if (regionTag !== null) {
+    // RPM v4 immutable region: region tag entry is entry 0 (62/63 < 100),
+    // pointing to a 16-byte trailer appended immediately after the last regular
+    // entry's data with NO extra padding (hdrblobImport checks rdlen + 16 == dl).
+    totalEntries = sorted.length + 1;
+
+    const regionIdx = Buffer.alloc(16);
+    regionIdx.writeUInt32BE(regionTag, 0);
+    regionIdx.writeUInt32BE(RPM_TYPE.BIN, 4);
+    regionIdx.writeUInt32BE(dataOffset, 8);
+    regionIdx.writeUInt32BE(16, 12);
+    indexParts.unshift(regionIdx);
+
+    const regionTrailer = Buffer.alloc(16);
+    regionTrailer.writeUInt32BE(regionTag, 0);
+    regionTrailer.writeUInt32BE(RPM_TYPE.BIN, 4);
+    regionTrailer.writeInt32BE(-(totalEntries * 16), 8);
+    regionTrailer.writeUInt32BE(16, 12);
+    dataParts.push(regionTrailer);
+    dataOffset += 16;
+  }
+
   const intro = Buffer.alloc(16);
   intro[0] = 0x8e;
   intro[1] = 0xad;
   intro[2] = 0xe8;
   intro[3] = 0x01; // header version 1
   intro.writeUInt32BE(0, 4); // reserved
-  intro.writeUInt32BE(sorted.length, 8);
+  intro.writeUInt32BE(totalEntries, 8);
   intro.writeUInt32BE(dataOffset, 12);
 
   return Buffer.concat([intro, ...indexParts, ...dataParts]);
@@ -426,6 +481,20 @@ function buildRpmLead(pkgFullName, rpmArch) {
   return lead;
 }
 
+function detectElfColor(data) {
+  if (
+    data.length >= 5 &&
+    data[0] === 0x7f &&
+    data[1] === 0x45 &&
+    data[2] === 0x4c &&
+    data[3] === 0x46
+  ) {
+    if (data[4] === 2) return 2; // 64-bit ELF
+    if (data[4] === 1) return 1; // 32-bit ELF
+  }
+  return 0;
+}
+
 function buildRpmPackage({ binaryData, desktopData, postinstData, prermData, arch, version, mtime }) {
   const rpmArch = arch === 'arm64' ? 'aarch64' : 'x86_64';
   const rpmVersion = version.replace(/-/g, '~');
@@ -438,6 +507,7 @@ function buildRpmPackage({ binaryData, desktopData, postinstData, prermData, arc
       mode: 0o100755,
       ino: 1,
       mtime,
+      color: detectElfColor(binaryData),
       data: binaryData,
       sha256: crypto.createHash('sha256').update(binaryData).digest('hex'),
     },
@@ -448,6 +518,7 @@ function buildRpmPackage({ binaryData, desktopData, postinstData, prermData, arc
       mode: 0o100644,
       ino: 2,
       mtime,
+      color: 0,
       data: desktopData,
       sha256: crypto.createHash('sha256').update(desktopData).digest('hex'),
     },
@@ -456,65 +527,82 @@ function buildRpmPackage({ binaryData, desktopData, postinstData, prermData, arc
   const cpioPayload = createNewcCpio(files);
   const compressedPayload = zlib.gzipSync(cpioPayload, { level: 9 });
   const installedSize = files.reduce((acc, f) => acc + f.data.length, 0);
+  const payloadSha256 = crypto.createHash('sha256').update(compressedPayload).digest('hex');
+  const payloadAltSha256 = crypto.createHash('sha256').update(cpioPayload).digest('hex');
 
-  const mainHeader = encodeRpmHeader([
-    { tag: 100, type: RPM_TYPE.STRING_ARRAY, value: ['C'] }, // RPMTAG_HEADERI18NTABLE
-    { tag: 1000, type: RPM_TYPE.STRING, value: PKG_NAME }, // RPMTAG_NAME
-    { tag: 1001, type: RPM_TYPE.STRING, value: rpmVersion }, // RPMTAG_VERSION
-    { tag: 1002, type: RPM_TYPE.STRING, value: PKG_RELEASE }, // RPMTAG_RELEASE
-    { tag: 1004, type: RPM_TYPE.I18NSTRING, value: [PKG_SUMMARY] }, // RPMTAG_SUMMARY
-    { tag: 1005, type: RPM_TYPE.I18NSTRING, value: [PKG_DESCRIPTION] }, // RPMTAG_DESCRIPTION
-    { tag: 1006, type: RPM_TYPE.INT32, value: [mtime] }, // RPMTAG_BUILDTIME
-    { tag: 1007, type: RPM_TYPE.STRING, value: 'build.antigravity.local' }, // RPMTAG_BUILDHOST
-    { tag: 1009, type: RPM_TYPE.INT32, value: [installedSize] }, // RPMTAG_SIZE
-    { tag: 1014, type: RPM_TYPE.STRING, value: PKG_LICENSE }, // RPMTAG_LICENSE
-    { tag: 1016, type: RPM_TYPE.I18NSTRING, value: ['Applications/System'] }, // RPMTAG_GROUP
-    { tag: 1021, type: RPM_TYPE.STRING, value: 'linux' }, // RPMTAG_OS
-    { tag: 1022, type: RPM_TYPE.STRING, value: rpmArch }, // RPMTAG_ARCH
-    { tag: 1024, type: RPM_TYPE.STRING, value: postinstData.toString('utf8') }, // RPMTAG_POSTIN
-    { tag: 1025, type: RPM_TYPE.STRING, value: prermData.toString('utf8') }, // RPMTAG_PREUN
-    { tag: 1028, type: RPM_TYPE.INT32, value: files.map((f) => f.data.length) }, // RPMTAG_FILESIZES
-    { tag: 1030, type: RPM_TYPE.INT16, value: files.map((f) => f.mode) }, // RPMTAG_FILEMODES
-    { tag: 1033, type: RPM_TYPE.INT16, value: files.map(() => 0) }, // RPMTAG_FILERDEVS
-    { tag: 1034, type: RPM_TYPE.INT32, value: files.map((f) => f.mtime) }, // RPMTAG_FILEMTIMES
-    { tag: 1035, type: RPM_TYPE.STRING_ARRAY, value: files.map((f) => f.sha256) }, // RPMTAG_FILEDIGESTS
-    { tag: 1036, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => '') }, // RPMTAG_FILELINKTOS
-    { tag: 1037, type: RPM_TYPE.INT32, value: files.map(() => 0) }, // RPMTAG_FILEFLAGS
-    { tag: 1039, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => 'root') }, // RPMTAG_FILEUSERNAME
-    { tag: 1040, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => 'root') }, // RPMTAG_FILEGROUPNAME
-    { tag: 1047, type: RPM_TYPE.STRING_ARRAY, value: [PKG_NAME] }, // RPMTAG_PROVIDENAME
-    { tag: 1048, type: RPM_TYPE.INT32, value: [0] }, // RPMTAG_REQUIREFLAGS
-    { tag: 1049, type: RPM_TYPE.STRING_ARRAY, value: ['/bin/sh'] }, // RPMTAG_REQUIRENAME
-    { tag: 1050, type: RPM_TYPE.STRING_ARRAY, value: [''] }, // RPMTAG_REQUIREVERSION
-    { tag: 1085, type: RPM_TYPE.STRING, value: '/bin/sh' }, // RPMTAG_POSTINPROG
-    { tag: 1086, type: RPM_TYPE.STRING, value: '/bin/sh' }, // RPMTAG_PREUNPROG
-    { tag: 1095, type: RPM_TYPE.INT32, value: files.map(() => 1) }, // RPMTAG_FILEDEVICES
-    { tag: 1096, type: RPM_TYPE.INT32, value: files.map((f) => f.ino) }, // RPMTAG_FILEINODES
-    { tag: 1097, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => '') }, // RPMTAG_FILELANGS
-    { tag: 1112, type: RPM_TYPE.INT32, value: [8] }, // RPMTAG_PROVIDEFLAGS (RPMSENSE_EQUAL)
-    { tag: 1113, type: RPM_TYPE.STRING_ARRAY, value: [`${rpmVersion}-${PKG_RELEASE}`] }, // RPMTAG_PROVIDEVERSION
-    { tag: 1116, type: RPM_TYPE.INT32, value: files.map((f) => f.dirIndex) }, // RPMTAG_DIRINDEXES
-    { tag: 1117, type: RPM_TYPE.STRING_ARRAY, value: files.map((f) => f.basename) }, // RPMTAG_BASENAMES
-    { tag: 1118, type: RPM_TYPE.STRING_ARRAY, value: ['/usr/bin/', '/usr/share/applications/'] }, // RPMTAG_DIRNAMES
-    { tag: 1124, type: RPM_TYPE.STRING, value: 'cpio' }, // RPMTAG_PAYLOADFORMAT
-    { tag: 1125, type: RPM_TYPE.STRING, value: 'gzip' }, // RPMTAG_PAYLOADCOMPRESSOR
-    { tag: 1126, type: RPM_TYPE.STRING, value: '9' }, // RPMTAG_PAYLOADFLAGS
-    { tag: 5011, type: RPM_TYPE.INT32, value: [8] }, // RPMTAG_FILEDIGESTALGO (8 = SHA256)
-    { tag: 5092, type: RPM_TYPE.STRING, value: 'utf-8' }, // RPMTAG_ENCODING
-  ]);
+  const mainHeader = encodeRpmHeader(
+    [
+      { tag: 100, type: RPM_TYPE.STRING_ARRAY, value: ['C'] }, // RPMTAG_HEADERI18NTABLE
+      { tag: 1000, type: RPM_TYPE.STRING, value: PKG_NAME }, // RPMTAG_NAME
+      { tag: 1001, type: RPM_TYPE.STRING, value: rpmVersion }, // RPMTAG_VERSION
+      { tag: 1002, type: RPM_TYPE.STRING, value: PKG_RELEASE }, // RPMTAG_RELEASE
+      { tag: 1004, type: RPM_TYPE.I18NSTRING, value: [PKG_SUMMARY] }, // RPMTAG_SUMMARY
+      { tag: 1005, type: RPM_TYPE.I18NSTRING, value: [PKG_DESCRIPTION] }, // RPMTAG_DESCRIPTION
+      { tag: 1006, type: RPM_TYPE.INT32, value: [mtime] }, // RPMTAG_BUILDTIME
+      { tag: 1007, type: RPM_TYPE.STRING, value: 'build.antigravity.local' }, // RPMTAG_BUILDHOST
+      { tag: 1009, type: RPM_TYPE.INT32, value: [installedSize] }, // RPMTAG_SIZE
+      { tag: 1011, type: RPM_TYPE.STRING, value: PKG_VENDOR }, // RPMTAG_VENDOR
+      { tag: 1014, type: RPM_TYPE.STRING, value: PKG_LICENSE }, // RPMTAG_LICENSE
+      { tag: 1015, type: RPM_TYPE.STRING, value: PKG_MAINTAINER }, // RPMTAG_PACKAGER
+      { tag: 1016, type: RPM_TYPE.I18NSTRING, value: ['Applications/System'] }, // RPMTAG_GROUP
+      { tag: 1020, type: RPM_TYPE.STRING, value: PKG_HOMEPAGE }, // RPMTAG_URL
+      { tag: 1021, type: RPM_TYPE.STRING, value: 'linux' }, // RPMTAG_OS
+      { tag: 1022, type: RPM_TYPE.STRING, value: rpmArch }, // RPMTAG_ARCH
+      { tag: 1024, type: RPM_TYPE.STRING, value: postinstData.toString('utf8') }, // RPMTAG_POSTIN
+      { tag: 1025, type: RPM_TYPE.STRING, value: prermData.toString('utf8') }, // RPMTAG_PREUN
+      { tag: 1028, type: RPM_TYPE.INT32, value: files.map((f) => f.data.length) }, // RPMTAG_FILESIZES
+      { tag: 1030, type: RPM_TYPE.INT16, value: files.map((f) => f.mode) }, // RPMTAG_FILEMODES
+      { tag: 1033, type: RPM_TYPE.INT16, value: files.map(() => 0) }, // RPMTAG_FILERDEVS
+      { tag: 1034, type: RPM_TYPE.INT32, value: files.map((f) => f.mtime) }, // RPMTAG_FILEMTIMES
+      { tag: 1035, type: RPM_TYPE.STRING_ARRAY, value: files.map((f) => f.sha256) }, // RPMTAG_FILEDIGESTS
+      { tag: 1036, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => '') }, // RPMTAG_FILELINKTOS
+      { tag: 1037, type: RPM_TYPE.INT32, value: files.map(() => 0) }, // RPMTAG_FILEFLAGS
+      { tag: 1039, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => 'root') }, // RPMTAG_FILEUSERNAME
+      { tag: 1040, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => 'root') }, // RPMTAG_FILEGROUPNAME
+      { tag: 1044, type: RPM_TYPE.STRING, value: '(none)' }, // RPMTAG_SOURCERPM
+      { tag: 1045, type: RPM_TYPE.INT32, value: files.map(() => RPMVERIFY_ALL) }, // RPMTAG_FILEVERIFYFLAGS
+      { tag: 1047, type: RPM_TYPE.STRING_ARRAY, value: [PKG_NAME] }, // RPMTAG_PROVIDENAME
+      { tag: 1048, type: RPM_TYPE.INT32, value: [0] }, // RPMTAG_REQUIREFLAGS
+      { tag: 1049, type: RPM_TYPE.STRING_ARRAY, value: ['/bin/sh'] }, // RPMTAG_REQUIRENAME
+      { tag: 1050, type: RPM_TYPE.STRING_ARRAY, value: [''] }, // RPMTAG_REQUIREVERSION
+      { tag: 1086, type: RPM_TYPE.STRING_ARRAY, value: ['/bin/sh'] }, // RPMTAG_POSTINPROG
+      { tag: 1087, type: RPM_TYPE.STRING_ARRAY, value: ['/bin/sh'] }, // RPMTAG_PREUNPROG
+      { tag: 1095, type: RPM_TYPE.INT32, value: files.map(() => 1) }, // RPMTAG_FILEDEVICES
+      { tag: 1096, type: RPM_TYPE.INT32, value: files.map((f) => f.ino) }, // RPMTAG_FILEINODES
+      { tag: 1097, type: RPM_TYPE.STRING_ARRAY, value: files.map(() => '') }, // RPMTAG_FILELANGS
+      { tag: 1112, type: RPM_TYPE.INT32, value: [8] }, // RPMTAG_PROVIDEFLAGS (RPMSENSE_EQUAL)
+      { tag: 1113, type: RPM_TYPE.STRING_ARRAY, value: [`${rpmVersion}-${PKG_RELEASE}`] }, // RPMTAG_PROVIDEVERSION
+      { tag: 1116, type: RPM_TYPE.INT32, value: files.map((f) => f.dirIndex) }, // RPMTAG_DIRINDEXES
+      { tag: 1117, type: RPM_TYPE.STRING_ARRAY, value: files.map((f) => f.basename) }, // RPMTAG_BASENAMES
+      { tag: 1118, type: RPM_TYPE.STRING_ARRAY, value: ['/usr/bin/', '/usr/share/applications/'] }, // RPMTAG_DIRNAMES
+      { tag: 1124, type: RPM_TYPE.STRING, value: 'cpio' }, // RPMTAG_PAYLOADFORMAT
+      { tag: 1125, type: RPM_TYPE.STRING, value: 'gzip' }, // RPMTAG_PAYLOADCOMPRESSOR
+      { tag: 1126, type: RPM_TYPE.STRING, value: '9' }, // RPMTAG_PAYLOADFLAGS
+      { tag: 1140, type: RPM_TYPE.INT32, value: files.map((f) => f.color) }, // RPMTAG_FILECOLORS
+      { tag: 5011, type: RPM_TYPE.INT32, value: [RPM_HASH_SHA256] }, // RPMTAG_FILEDIGESTALGO (8 = SHA256)
+      { tag: 5062, type: RPM_TYPE.STRING, value: 'utf-8' }, // RPMTAG_ENCODING
+      { tag: 5092, type: RPM_TYPE.STRING_ARRAY, value: [payloadSha256] }, // RPMTAG_PAYLOADDIGEST (compressed)
+      { tag: 5093, type: RPM_TYPE.INT32, value: [RPM_HASH_SHA256] }, // RPMTAG_PAYLOADDIGESTALGO (8 = SHA256)
+      { tag: 5097, type: RPM_TYPE.STRING_ARRAY, value: [payloadAltSha256] }, // RPMTAG_PAYLOADDIGESTALT (uncompressed)
+    ],
+    RPM_REGION_TAG.HEADERIMMUTABLE,
+  );
 
   const headerAndPayload = Buffer.concat([mainHeader, compressedPayload]);
   const headerSha1 = crypto.createHash('sha1').update(mainHeader).digest('hex');
   const headerSha256 = crypto.createHash('sha256').update(mainHeader).digest('hex');
   const combinedMd5 = crypto.createHash('md5').update(headerAndPayload).digest();
 
-  const sigHeaderRaw = encodeRpmHeader([
-    { tag: 269, type: RPM_TYPE.STRING, value: headerSha1 }, // RPMSIGTAG_SHA1
-    { tag: 273, type: RPM_TYPE.STRING, value: headerSha256 }, // RPMSIGTAG_SHA256
-    { tag: 1000, type: RPM_TYPE.INT32, value: [headerAndPayload.length] }, // RPMSIGTAG_SIZE
-    { tag: 1004, type: RPM_TYPE.BIN, value: combinedMd5 }, // RPMSIGTAG_MD5
-    { tag: 1007, type: RPM_TYPE.INT32, value: [cpioPayload.length] }, // RPMSIGTAG_PAYLOADSIZE
-  ]);
+  const sigHeaderRaw = encodeRpmHeader(
+    [
+      { tag: 269, type: RPM_TYPE.STRING, value: headerSha1 }, // RPMSIGTAG_SHA1
+      { tag: 273, type: RPM_TYPE.STRING, value: headerSha256 }, // RPMSIGTAG_SHA256
+      { tag: 1000, type: RPM_TYPE.INT32, value: [headerAndPayload.length] }, // RPMSIGTAG_SIZE
+      { tag: 1004, type: RPM_TYPE.BIN, value: combinedMd5 }, // RPMSIGTAG_MD5
+      { tag: 1007, type: RPM_TYPE.INT32, value: [cpioPayload.length] }, // RPMSIGTAG_PAYLOADSIZE
+    ],
+    RPM_REGION_TAG.HEADERSIGNATURES,
+  );
 
   // RPM v3.0 requires Signature Header to be padded to an 8-byte boundary.
   const sigPadLen = (8 - (sigHeaderRaw.length % 8)) % 8;

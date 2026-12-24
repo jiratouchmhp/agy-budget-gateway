@@ -73,6 +73,7 @@ export interface ResolvedPublicEndpoints {
   gatewayPublicHost: string;
   brokerPublicUrl: string;
   setupBaseUrl: string;
+  externalReleaseBaseUrl: string | null;
   otlpEndpoint: string;
 }
 
@@ -99,18 +100,36 @@ export function isCohortExpired(
 
 export const DEFAULT_EXTENSION_PUBLISHER_ID = 'gov-agy.agy-connect';
 
+function normalizeHttpsReleaseBaseUrl(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolves public Control Plane, Gateway, Broker, Setup, and OTLP URLs.
  * When Cloud Run IAP sits in front of the Control Plane (`trustIapHeaders` or `authMode=gcp_identity`),
  * unauthenticated CLI/installer traffic routes through the Gateway's allowlisted `/agy-broker` relay.
- * When `opsSettings.officialDownloadDomain` is set, setup downloads prefer that branded https:// base.
+ * When `opsSettings.officialDownloadDomain` is a bare origin or ends with a setup API path
+ * (`/setup`, `/api/v1/setup`, `/agy-broker/setup`), setup endpoints prefer that branded https:// base.
+ * When `opsSettings.officialDownloadDomain` has a non-API static path (e.g. GitHub Releases or GCS),
+ * `setupBaseUrl` stays on the working API while `externalReleaseBaseUrl` exposes the static mirror.
  */
 export function resolvePublicEndpoints(
   opsSettings: Pick<
     OpsSettings,
     'controlPlaneHost' | 'gatewayPublicHost' | 'officialDownloadDomain'
   >,
-  config: Pick<AppConfig, 'controlPlaneHost' | 'gatewayPublicHost' | 'trustIapHeaders' | 'authMode'>,
+  config: Pick<
+    AppConfig,
+    'controlPlaneHost' | 'gatewayPublicHost' | 'trustIapHeaders' | 'authMode'
+  > & { clientReleaseBaseUrl?: string },
   forceRelay = false,
 ): ResolvedPublicEndpoints {
   const controlPlaneHost = (opsSettings.controlPlaneHost || config.controlPlaneHost || '')
@@ -127,18 +146,32 @@ export function resolvePublicEndpoints(
   let setupBaseUrl = useGatewayRelay
     ? `${gatewayPublicHost}/agy-broker/setup`
     : `${controlPlaneHost}/api/v1/setup`;
+  let externalReleaseBaseUrl: string | null = normalizeHttpsReleaseBaseUrl(
+    config.clientReleaseBaseUrl,
+  );
   const rawOfficialDownload = (opsSettings.officialDownloadDomain ?? '')
     .trim()
     .replace(/\/+$/, '');
   if (rawOfficialDownload) {
     try {
       const parsed = new URL(rawOfficialDownload);
-      const hasExplicitPath = Boolean(parsed.pathname && parsed.pathname !== '/');
-      setupBaseUrl = hasExplicitPath
-        ? rawOfficialDownload
-        : useGatewayRelay
+      const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+      const lowerPath = normalizedPath.toLowerCase();
+      const isBareOrigin = parsed.pathname === '/' || normalizedPath === '';
+      const isSetupApiPath =
+        lowerPath === '/setup' ||
+        lowerPath === '/api/v1/setup' ||
+        lowerPath === '/agy-broker/setup' ||
+        lowerPath.endsWith('/setup');
+      if (isBareOrigin) {
+        setupBaseUrl = useGatewayRelay
           ? `${rawOfficialDownload}/agy-broker/setup`
           : `${rawOfficialDownload}/api/v1/setup`;
+      } else if (isSetupApiPath) {
+        setupBaseUrl = rawOfficialDownload;
+      } else if (parsed.protocol === 'https:') {
+        externalReleaseBaseUrl = rawOfficialDownload;
+      }
     } catch {
       // Ignore malformed officialDownloadDomain and keep computed default setupBaseUrl
     }
@@ -149,6 +182,7 @@ export function resolvePublicEndpoints(
     gatewayPublicHost,
     brokerPublicUrl,
     setupBaseUrl,
+    externalReleaseBaseUrl,
     otlpEndpoint,
   };
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
@@ -32,6 +33,10 @@ const (
 
 	DefaultProfileName = "default"
 	ProfileEnvVar      = "AGY_CONNECT_PROFILE"
+
+	// Bound OS keychain CLI calls so headless SSH / locked keychain environments
+	// never hang indefinitely waiting on an interactive GUI unlock dialog.
+	keychainCmdTimeout = 5 * time.Second
 )
 
 var profileNameRE = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
@@ -492,19 +497,25 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 		encoded := base64.StdEncoding.EncodeToString(raw)
 		stdinCmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
 			s.serviceName, keychainAccountName, encoded)
-		cmd := exec.Command("/usr/bin/security", "-i")
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
 		cmd.Stdin = strings.NewReader(stdinCmd)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("macOS Keychain save failed (%s): %w (%s)", s.serviceName, err, strings.TrimSpace(stderr.String()))
+		if err := cmd.Run(); err == nil {
+			_ = s.fallback.Delete()
+			_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
+			return nil
 		}
-		_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
-		return nil
+		// Headless SSH, locked keychain, or isolated HOME without a login keychain:
+		// fall back cleanly to 0600 AES-256-GCM encrypted file store instead of hanging.
 	case "linux":
 		if s.hasLinuxSecretTool() {
 			encoded := base64.StdEncoding.EncodeToString(raw)
-			cmd := exec.Command("secret-tool", "store",
+			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "secret-tool", "store",
 				fmt.Sprintf("--label=Antigravity Connect Credentials (%s)", s.profile),
 				"application", s.serviceName,
 				"account", keychainAccountName,
@@ -527,7 +538,9 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 	switch runtime.GOOS {
 	case "darwin":
-		cmd := exec.Command("/usr/bin/security", "find-generic-password",
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password",
 			"-s", s.serviceName,
 			"-a", keychainAccountName,
 			"-w",
@@ -536,15 +549,11 @@ func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
-			var exitErr *exec.ExitError
-			if (errors.As(err, &exitErr) && exitErr.ExitCode() == 44) || strings.Contains(stderr.String(), "could not be found") {
-				return s.fallback.Load()
-			}
-			return nil, fmt.Errorf("macOS Keychain load failed (%s): %w (%s)", s.serviceName, err, strings.TrimSpace(stderr.String()))
+			return s.fallback.Load()
 		}
 		payload := strings.TrimSpace(stdout.String())
 		if payload == "" {
-			return nil, ErrCredentialsNotFound
+			return s.fallback.Load()
 		}
 		if strings.HasPrefix(payload, "{") {
 			return unmarshalCredentials([]byte(payload))
@@ -556,7 +565,9 @@ func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 		return unmarshalCredentials(decoded)
 	case "linux":
 		if s.hasLinuxSecretTool() {
-			cmd := exec.Command("secret-tool", "lookup",
+			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "secret-tool", "lookup",
 				"application", s.serviceName,
 				"account", keychainAccountName,
 			)
@@ -583,21 +594,17 @@ func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 func (s *namedProfileSecretStore) Delete() error {
 	switch runtime.GOOS {
 	case "darwin":
-		cmd := exec.Command("/usr/bin/security", "delete-generic-password",
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "/usr/bin/security", "delete-generic-password",
 			"-s", s.serviceName,
 			"-a", keychainAccountName,
-		)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			var exitErr *exec.ExitError
-			if !((errors.As(err, &exitErr) && exitErr.ExitCode() == 44) || strings.Contains(stderr.String(), "could not be found")) {
-				return fmt.Errorf("macOS Keychain delete failed (%s): %w (%s)", s.serviceName, err, strings.TrimSpace(stderr.String()))
-			}
-		}
+		).Run()
 	case "linux":
 		if s.hasLinuxSecretTool() {
-			_ = exec.Command("secret-tool", "clear",
+			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+			defer cancel()
+			_ = exec.CommandContext(ctx, "secret-tool", "clear",
 				"application", s.serviceName,
 				"account", keychainAccountName,
 			).Run()

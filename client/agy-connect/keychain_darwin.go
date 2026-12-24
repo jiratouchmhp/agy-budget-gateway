@@ -4,21 +4,41 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
-type darwinKeychainStore struct{}
+type darwinKeychainStore struct {
+	homeDir  string
+	fallback *EncryptedFileStore
+}
 
-func newPlatformSecretStore(_ string) SecretStore {
-	return &darwinKeychainStore{}
+func newPlatformSecretStore(homeDir string) SecretStore {
+	return &darwinKeychainStore{
+		homeDir:  homeDir,
+		fallback: NewEncryptedFileStore(homeDir),
+	}
+}
+
+func (s *darwinKeychainStore) hasKeychainDir() bool {
+	if strings.TrimSpace(s.homeDir) == "" {
+		return true
+	}
+	info, err := os.Stat(filepath.Join(s.homeDir, "Library", "Keychains"))
+	return err == nil && info.IsDir()
 }
 
 func (s *darwinKeychainStore) BackendName() string {
-	return "macos-keychain"
+	if s.hasKeychainDir() {
+		return "macos-keychain"
+	}
+	return s.fallback.BackendName()
 }
 
 func (s *darwinKeychainStore) Save(creds *StoredCredentials) error {
@@ -26,72 +46,70 @@ func (s *darwinKeychainStore) Save(creds *StoredCredentials) error {
 	if err != nil {
 		return err
 	}
-	// Base64-encode JSON to pure ASCII [A-Za-z0-9+/=] and pass via `security -i` stdin
-	// so secret material never appears in OS process arguments (`ps`).
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	stdinCmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
-		keychainServiceName, keychainAccountName, encoded)
+	if s.hasKeychainDir() {
+		// Base64-encode JSON to pure ASCII [A-Za-z0-9+/=] and pass via `security -i` stdin
+		// so secret material never appears in OS process arguments (`ps`).
+		encoded := base64.StdEncoding.EncodeToString(raw)
+		stdinCmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
+			keychainServiceName, keychainAccountName, encoded)
 
-	cmd := exec.Command("/usr/bin/security", "-i")
-	cmd.Stdin = strings.NewReader(stdinCmd)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("macOS Keychain save failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
+		cmd.Stdin = strings.NewReader(stdinCmd)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err == nil {
+			_ = s.fallback.Delete()
+			return nil
+		}
+		// Locked keychain, headless SSH session, or timeout: fall back cleanly to
+		// 0600 AES-256-GCM encrypted file store instead of hanging or failing login.
 	}
-	return nil
+	return s.fallback.Save(creds)
 }
 
 func (s *darwinKeychainStore) Load() (*StoredCredentials, error) {
-	cmd := exec.Command("/usr/bin/security", "find-generic-password",
-		"-s", keychainServiceName,
-		"-a", keychainAccountName,
-		"-w",
-	)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
-			return nil, ErrCredentialsNotFound
+	if s.hasKeychainDir() {
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password",
+			"-s", keychainServiceName,
+			"-a", keychainAccountName,
+			"-w",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err == nil {
+			payload := strings.TrimSpace(stdout.String())
+			if payload != "" {
+				if strings.HasPrefix(payload, "{") {
+					return unmarshalCredentials([]byte(payload))
+				}
+				decoded, decErr := base64.StdEncoding.DecodeString(payload)
+				if decErr != nil {
+					return nil, fmt.Errorf("decode macOS Keychain payload: %w", decErr)
+				}
+				return unmarshalCredentials(decoded)
+			}
 		}
-		if strings.Contains(stderr.String(), "could not be found") {
-			return nil, ErrCredentialsNotFound
-		}
-		return nil, fmt.Errorf("macOS Keychain load failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
-
-	payload := strings.TrimSpace(stdout.String())
-	if payload == "" {
-		return nil, ErrCredentialsNotFound
-	}
-	if strings.HasPrefix(payload, "{") {
-		return unmarshalCredentials([]byte(payload))
-	}
-	decoded, err := base64.StdEncoding.DecodeString(payload)
-	if err != nil {
-		return nil, fmt.Errorf("decode macOS Keychain payload: %w", err)
-	}
-	return unmarshalCredentials(decoded)
+	return s.fallback.Load()
 }
 
 func (s *darwinKeychainStore) Delete() error {
-	cmd := exec.Command("/usr/bin/security", "delete-generic-password",
-		"-s", keychainServiceName,
-		"-a", keychainAccountName,
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
-			return nil
-		}
-		if strings.Contains(stderr.String(), "could not be found") {
-			return nil
-		}
-		return fmt.Errorf("macOS Keychain delete failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	if s.hasKeychainDir() {
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "/usr/bin/security", "delete-generic-password",
+			"-s", keychainServiceName,
+			"-a", keychainAccountName,
+		).Run()
 	}
-	return nil
+	err := s.fallback.Delete()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }

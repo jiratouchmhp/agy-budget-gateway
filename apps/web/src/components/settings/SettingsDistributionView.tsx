@@ -24,19 +24,35 @@ function formatSize(bytes: number | null | undefined): string {
   return bytes >= 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${bytes} B`;
 }
 
+function isExternalDownloadUrl(url: string): boolean {
+  if (!url.startsWith('https://')) return false;
+  try {
+    return typeof window !== 'undefined' && new URL(url).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 /** The files this server can hand out itself. */
 function Files({ files }: { files: readonly SetupManifestArtifact[] }) {
   return (
     <ul className="divide-y divide-line">
-      {files.map((f) => (
-        <li key={f.id} className="flex items-center gap-3 py-2 first:pt-0 last:pb-0">
-          <a href={f.downloadUrl} download className="flex min-w-0 items-center gap-2 text-small font-medium text-plot hover:underline">
-            <Download className="size-3.5 shrink-0" aria-hidden="true" />
-            <span className="break-all">{f.filename}</span>
-          </a>
-          <span className="ml-auto shrink-0 font-mono-tabular text-caption text-muted">{formatSize(f.sizeBytes)}</span>
-        </li>
-      ))}
+      {files.map((f) => {
+        const external = isExternalDownloadUrl(f.downloadUrl);
+        return (
+          <li key={f.id} className="flex items-center gap-3 py-2 first:pt-0 last:pb-0">
+            <a
+              href={f.downloadUrl}
+              {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : { download: true })}
+              className="flex min-w-0 items-center gap-2 text-small font-medium text-plot hover:underline"
+            >
+              <Download className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="break-all">{f.filename}</span>
+            </a>
+            <span className="ml-auto shrink-0 font-mono-tabular text-caption text-muted">{formatSize(f.sizeBytes)}</span>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -253,9 +269,23 @@ function ChannelCard({
   );
 }
 
-function UrlField({ id, label, value, onChange, placeholder }: { id: string; label: string; value: string; onChange: (v: string) => void; placeholder: string }) {
+function UrlField({
+  id,
+  label,
+  value,
+  onChange,
+  placeholder,
+  hint,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  placeholder: string;
+  hint?: string;
+}) {
   return (
-    <Field label={label} htmlFor={id}>
+    <Field label={label} htmlFor={id} hint={hint}>
       <input
         id={id}
         data-testid={id}
@@ -348,14 +378,15 @@ export function SettingsDistributionView() {
           switchId="toggle-dist-desktop-installer"
           switchName="Enable desktop installer"
           finding={installers.length > 0 ? `**${installers.length}** ready` : 'No files'}
-          info="Installers for macOS, Windows and Linux. Nobody has to open a terminal. Set a download address if you host the files elsewhere."
+          info="Installers for macOS, Windows and Linux. Nobody has to open a terminal. Set a custom download domain or a release URL (such as GitHub Releases) if you host the files elsewhere."
           texts={{ domain: settings.officialDownloadDomain ?? '' }}
           facts={[{ label: 'Download address', value: settings.officialDownloadDomain ? <Code>{settings.officialDownloadDomain}</Code> : 'This server' }]}
           form={(v, set) => (
             <UrlField
               id="ops-official-download-domain"
               label="Download address (optional)"
-              placeholder="https://downloads.example.com"
+              placeholder="https://downloads.example.com or https://github.com/org/repo/releases/download/v1.1.0"
+              hint="Accepts a custom download domain or a static release URL (such as GitHub Releases)."
               value={v.domain}
               onChange={(domain) => set({ domain })}
             />

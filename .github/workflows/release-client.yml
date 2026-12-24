@@ -49,7 +49,7 @@ jobs:
       winget_package_id: ${{ steps.meta.outputs.winget_package_id }}
       winget_publisher: ${{ steps.meta.outputs.winget_publisher }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve and validate release inputs
         id: meta
@@ -135,9 +135,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.24"
           cache: false
@@ -221,13 +221,31 @@ jobs:
             --version "${RELEASE_VERSION}" \
             --out "${OUT_DIR}/agy-connect-macos-universal.pkg"
 
+      - name: Smoke-test universal macOS .pkg install, lipo, version & clean uninstall
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/macos-out"
+          plutil -lint packaging/macos/Info.plist
+          sudo installer -pkg "${OUT_DIR}/agy-connect-macos-universal.pkg" -target /
+          LIPO_OUT="$(lipo -info /Applications/AgyConnect.app/Contents/MacOS/agy-connect)"
+          echo "${LIPO_OUT}"
+          printf '%s\n' "${LIPO_OUT}" | grep -Fq 'arm64'
+          printf '%s\n' "${LIPO_OUT}" | grep -Fq 'x86_64'
+          /usr/local/bin/agy-connect version | grep -Fq "${RELEASE_VERSION}"
+          sudo /bin/bash "/Library/Application Support/Antigravity/uninstall-agy-connect.sh"
+          test ! -e "/Applications/AgyConnect.app"
+          test ! -e "/usr/local/bin/agy-connect"
+          echo "[OK] Verified universal macOS .pkg install/uninstall smoke test"
+
       - name: Clean up ephemeral Apple signing material
         if: always()
         run: |
           security delete-keychain "${RUNNER_TEMP}/agy-signing.keychain-db" >/dev/null 2>&1 || true
           rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/developer-id.p12"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-artifacts
           if-no-files-found: error
@@ -243,9 +261,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.24"
           cache: false
@@ -328,6 +346,41 @@ jobs:
             -Arch arm64 `
             -OutFile (Join-Path $outDir 'agy-connect-windows-arm64.msi')
 
+      - name: Smoke-test Windows x64 .msi install, HKCU protocol registry, version & uninstall
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'windows-out'
+          $msiPath = Join-Path $outDir 'agy-connect-windows-amd64.msi'
+          $instLog = Join-Path $env:RUNNER_TEMP 'release-msi-install.log'
+          $uninstLog = Join-Path $env:RUNNER_TEMP 'release-msi-uninstall.log'
+
+          $p1 = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath, '/qn', '/l*v', $instLog) -Wait -PassThru
+          if ($p1.ExitCode -ne 0) {
+            Get-Content -LiteralPath $instLog -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+            throw "msiexec /i failed with exit code $($p1.ExitCode)"
+          }
+
+          $exePath = Join-Path $env:LOCALAPPDATA 'Antigravity\bin\agy-connect.exe'
+          if (-not (Test-Path -LiteralPath $exePath)) { throw "Expected $exePath after MSI install" }
+          $protoKey = 'HKCU:\Software\Classes\agy-connect\shell\open\command'
+          if (-not (Test-Path -LiteralPath $protoKey)) { throw "Missing HKCU agy-connect protocol key" }
+          $verOut = (& $exePath version | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $verOut -notmatch [regex]::Escape($env:RELEASE_VERSION)) {
+            throw "Unexpected agy-connect.exe version output: $verOut"
+          }
+
+          $p2 = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/x', $msiPath, '/qn', '/l*v', $uninstLog) -Wait -PassThru
+          if ($p2.ExitCode -ne 0) {
+            Get-Content -LiteralPath $uninstLog -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+            throw "msiexec /x failed with exit code $($p2.ExitCode)"
+          }
+          if (Test-Path -LiteralPath $exePath) { throw "$exePath still present after MSI uninstall" }
+          if (Test-Path -LiteralPath 'HKCU:\Software\Classes\agy-connect') { throw "HKCU agy-connect registry key still present after MSI uninstall" }
+          Write-Host "[OK] Verified Windows x64 MSI install/uninstall smoke test"
+
       - name: Clean up ephemeral Windows signing certificate
         if: always()
         shell: pwsh
@@ -337,7 +390,7 @@ jobs:
             Remove-Item -LiteralPath $pfxPath -Force
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-artifacts
           if-no-files-found: error
@@ -355,31 +408,31 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.24"
           cache: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos-artifacts
           path: ${{ runner.temp }}/release-dist
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-artifacts
           path: ${{ runner.temp }}/release-dist
@@ -424,28 +477,62 @@ jobs:
 
           for ARCH in amd64 arm64; do
             BIN_PATH="${DIST_DIR}/agy-connect-linux-${ARCH}"
+            NFPM_CFG="${RUNNER_TEMP}/nfpm-${ARCH}.yaml"
             ARCH="${ARCH}" \
             VERSION="${RELEASE_VERSION}" \
             BINARY_PATH="${BIN_PATH}" \
             GPG_KEY_FILE="${GPG_KEY_FILE}" \
-            GPG_KEY_PASSPHRASE="${LINUX_GPG_PASSPHRASE}" \
+              python3 -c 'import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(os.path.expandvars(pathlib.Path("packaging/linux/nfpm.yaml").read_text()))' "${NFPM_CFG}"
+
+            NFPM_PASSPHRASE="${LINUX_GPG_PASSPHRASE}" \
               "${NFPM_BIN}" package \
-                --config packaging/linux/nfpm.yaml \
+                --config "${NFPM_CFG}" \
                 --packager deb \
                 --target "${DIST_DIR}/agy-connect-linux-${ARCH}.deb"
 
-            ARCH="${ARCH}" \
-            VERSION="${RELEASE_VERSION}" \
-            BINARY_PATH="${BIN_PATH}" \
-            GPG_KEY_FILE="${GPG_KEY_FILE}" \
-            GPG_KEY_PASSPHRASE="${LINUX_GPG_PASSPHRASE}" \
+            NFPM_PASSPHRASE="${LINUX_GPG_PASSPHRASE}" \
               "${NFPM_BIN}" package \
-                --config packaging/linux/nfpm.yaml \
+                --config "${NFPM_CFG}" \
                 --packager rpm \
                 --target "${DIST_DIR}/agy-connect-linux-${ARCH}.rpm"
 
             dpkg-deb -I "${DIST_DIR}/agy-connect-linux-${ARCH}.deb"
           done
+
+      - name: Smoke-test Linux .deb (dpkg) and .rpm (Rocky Linux 9 container)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+
+          echo "==> Smoke-testing .deb via sudo dpkg -i / dpkg -r..."
+          sudo dpkg -i "${DIST_DIR}/agy-connect-linux-amd64.deb"
+          /usr/bin/agy-connect version | grep -Fq "${RELEASE_VERSION}"
+          sudo dpkg -r agy-connect
+          test ! -e /usr/bin/agy-connect
+
+          echo "==> Smoke-testing .rpm inside rockylinux:9 container..."
+          docker run --rm \
+            -e "RELEASE_VERSION=${RELEASE_VERSION}" \
+            -v "${DIST_DIR}:/rpms:ro" \
+            rockylinux:9 \
+            bash -euo pipefail -c '
+              KV_OUT="$(rpm -Kv /rpms/agy-connect-linux-amd64.rpm 2>&1)" || KV_RC=$?
+              printf "%s\n" "${KV_OUT}"
+              if printf "%s\n" "${KV_OUT}" | grep -Eq "BAD|NOT OK|FAILED"; then
+                exit 1
+              fi
+              if [ "${KV_RC:-0}" -ne 0 ] && ! printf "%s\n" "${KV_OUT}" | grep -Fq "NOKEY"; then
+                exit 1
+              fi
+              rpm --nosignature -Kv /rpms/agy-connect-linux-amd64.rpm
+              rpm -ivh /rpms/agy-connect-linux-amd64.rpm
+              /usr/bin/agy-connect version | grep -Fq "${RELEASE_VERSION}"
+              rpm -e agy-connect
+              test ! -e /usr/bin/agy-connect
+            '
+          echo "[OK] Verified Linux .deb and .rpm install/uninstall smoke tests"
 
       - name: Clean up ephemeral Linux GPG key
         if: always()
@@ -577,7 +664,7 @@ jobs:
           npx --yes ovsx publish "${RUNNER_TEMP}/release-dist/agy-connect.vsix" -p "${OVSX_PAT}"
 
       - name: Upload signed release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: citizen-client-release-${{ needs.prepare.outputs.tag }}
           if-no-files-found: error

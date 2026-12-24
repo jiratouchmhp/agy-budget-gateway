@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -44,7 +45,9 @@ func (s *linuxSecretStore) Save(creds *StoredCredentials) error {
 	}
 	if hasSecretTool() {
 		encoded := base64.StdEncoding.EncodeToString(raw)
-		cmd := exec.Command("secret-tool", "store",
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "secret-tool", "store",
 			"--label=Antigravity Connect Credentials",
 			"application", keychainServiceName,
 			"account", keychainAccountName,
@@ -63,7 +66,9 @@ func (s *linuxSecretStore) Save(creds *StoredCredentials) error {
 
 func (s *linuxSecretStore) Load() (*StoredCredentials, error) {
 	if hasSecretTool() {
-		cmd := exec.Command("secret-tool", "lookup",
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "secret-tool", "lookup",
 			"application", keychainServiceName,
 			"account", keychainAccountName,
 		)
@@ -88,7 +93,9 @@ func (s *linuxSecretStore) Load() (*StoredCredentials, error) {
 
 func (s *linuxSecretStore) Delete() error {
 	if hasSecretTool() {
-		_ = exec.Command("secret-tool", "clear",
+		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "secret-tool", "clear",
 			"application", keychainServiceName,
 			"account", keychainAccountName,
 		).Run()

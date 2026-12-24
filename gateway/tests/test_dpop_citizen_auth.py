@@ -1131,6 +1131,136 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx_over.exception.status_code, 502)
         self.assertTrue(fake_client.responses[-1].closed)
 
+    async def test_relay_setup_package_preserves_302_redirect_and_location_header(self) -> None:
+        mirror_url = (
+            "https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/"
+            "releases/download/v1.1.0/agy-connect-macos-universal.pkg"
+        )
+
+        class _RedirectStreamResponse:
+            def __init__(self) -> None:
+                self.status_code = 302
+                self.headers = {
+                    "Location": mirror_url,
+                    "Cache-Control": "no-store",
+                }
+                self.closed = False
+
+            async def aread(self) -> bytes:
+                return b""
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class _RedirectStreamingClient:
+            def __init__(self) -> None:
+                self.calls: List[Dict[str, Any]] = []
+                self.responses: List[_RedirectStreamResponse] = []
+                self.is_closed = False
+
+            def build_request(
+                self,
+                method: str,
+                url: str,
+                *,
+                headers: Optional[Dict[str, str]] = None,
+                content: Optional[bytes] = None,
+                timeout: Optional[float] = None,
+            ) -> Dict[str, Any]:
+                return {
+                    "method": method,
+                    "url": url,
+                    "headers": dict(headers or {}),
+                    "content": content,
+                    "timeout": timeout,
+                }
+
+            async def send(
+                self,
+                req: Dict[str, Any],
+                *,
+                stream: bool = False,
+                follow_redirects: bool = True,
+            ) -> _RedirectStreamResponse:
+                self.calls.append({**req, "stream": stream, "follow_redirects": follow_redirects})
+                resp = _RedirectStreamResponse()
+                self.responses.append(resp)
+                return resp
+
+        stream_client = _RedirectStreamingClient()
+        proxy_stream = otel_ingest.BrokerRelayProxy(
+            http_client=stream_client,
+            base_url="https://control-plane.internal",
+            iam_audience="",
+        )
+        router_stream = otel_ingest.build_broker_relay_router(proxy=proxy_stream)
+        pkg_handler = next(
+            r.endpoint for r in router_stream.routes if r.path == "/agy-broker/setup/package/{pkg_format}"
+        )
+
+        resp = await pkg_handler(
+            "macos-pkg",
+            _FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/package/macos-pkg"),
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.headers.get("location"), mirror_url)
+        self.assertEqual(resp.headers.get("cache-control"), "no-store")
+        self.assertEqual(
+            stream_client.calls[-1]["url"],
+            "https://control-plane.internal/api/v1/setup/package/macos-pkg",
+        )
+        self.assertFalse(stream_client.calls[-1]["follow_redirects"])
+        self.assertTrue(stream_client.responses[-1].closed)
+
+        # Also verify non-streaming fallback client passes follow_redirects=False and preserves Location
+        class _RedirectRequestOnlyClient:
+            def __init__(self) -> None:
+                self.calls: List[Dict[str, Any]] = []
+                self.is_closed = False
+
+            async def request(
+                self,
+                method: str,
+                url: str,
+                *,
+                headers: Optional[Dict[str, str]] = None,
+                content: Optional[bytes] = None,
+                follow_redirects: bool = True,
+            ) -> Any:
+                self.calls.append(
+                    {
+                        "method": method,
+                        "url": url,
+                        "headers": dict(headers or {}),
+                        "content": content,
+                        "follow_redirects": follow_redirects,
+                    }
+                )
+                return SimpleNamespace(
+                    status_code=302,
+                    content=b"",
+                    headers={"Location": mirror_url, "Cache-Control": "no-store"},
+                )
+
+        req_client = _RedirectRequestOnlyClient()
+        proxy_req = otel_ingest.BrokerRelayProxy(
+            http_client=req_client,
+            base_url="https://control-plane.internal",
+            iam_audience="",
+        )
+        router_req = otel_ingest.build_broker_relay_router(proxy=proxy_req)
+        pkg_handler_req = next(
+            r.endpoint for r in router_req.routes if r.path == "/agy-broker/setup/package/{pkg_format}"
+        )
+        resp_req = await pkg_handler_req(
+            "macos-pkg",
+            _FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/package/macos-pkg"),
+        )
+        self.assertEqual(resp_req.status_code, 302)
+        self.assertEqual(resp_req.headers.get("location"), mirror_url)
+        self.assertEqual(resp_req.headers.get("cache-control"), "no-store")
+        self.assertFalse(req_client.calls[-1]["follow_redirects"])
+
     async def test_try_register_routes_mounts_both_otel_and_broker_routers(self) -> None:
         included: List[Any] = []
 

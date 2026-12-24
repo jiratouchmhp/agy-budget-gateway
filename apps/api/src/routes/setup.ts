@@ -375,12 +375,7 @@ export PATH="\${INSTALL_DIR}:\${PATH}"
 echo "[OK] Verified and installed agy-connect to \${INSTALL_PATH}"
 
 if ! command -v agy >/dev/null 2>&1; then
-  if command -v npm >/dev/null 2>&1; then
-    echo "==> Installing Antigravity CLI (agy)..."
-    npm install -g @google/antigravity || echo "[WARN] Could not auto-install agy CLI via npm; install it manually if needed." >&2
-  else
-    echo "[INFO] 'agy' CLI not detected in PATH. Install Antigravity App or CLI to start coding."
-  fi
+  echo "[INFO] 'agy' CLI not detected in PATH. Install Antigravity App or CLI before running prompts."
 fi
 
 echo "==> Starting zero-key-exposure device enrollment..."
@@ -510,7 +505,7 @@ fi
 PLIST_PATH="\${HOME}/Library/LaunchAgents/com.antigravity.connect.plist"
 if [ -f "\${PLIST_PATH}" ]; then
   if command -v launchctl >/dev/null 2>&1; then
-    launchctl unload "\${PLIST_PATH}" >/dev/null 2>&1 || true
+    launchctl bootout "gui/$(id -u)" "\${PLIST_PATH}" >/dev/null 2>&1 || launchctl unload "\${PLIST_PATH}" >/dev/null 2>&1 || true
   fi
   rm -f "\${PLIST_PATH}"
   echo "[OK] Removed macOS LaunchAgent \${PLIST_PATH}"
@@ -525,12 +520,22 @@ if [ -f "\${SYSTEMD_UNIT}" ]; then
   echo "[OK] Removed systemd user unit \${SYSTEMD_UNIT}"
 fi
 
-# Restore latest backup of ~/.gemini/config/config.json or strip gateway/models cleanly
+# Restore original backup of ~/.gemini/config/config.json or strip gateway/models cleanly
 BACKUP_DIR="\${HOME}/.config/antigravity/backups"
 USER_CONFIG="\${HOME}/.gemini/config/config.json"
 RESTORED="false"
 
-if [ -d "\${BACKUP_DIR}" ]; then
+if [ -f "\${BACKUP_DIR}/original-config.json" ]; then
+  mkdir -p "\${HOME}/.gemini/config"
+  cp "\${BACKUP_DIR}/original-config.json" "\${USER_CONFIG}"
+  chmod 600 "\${USER_CONFIG}"
+  RESTORED="true"
+  echo "[OK] Restored previous Antigravity config from \${BACKUP_DIR}/original-config.json"
+elif [ -f "\${BACKUP_DIR}/original-config.absent" ]; then
+  rm -f "\${USER_CONFIG}"
+  RESTORED="true"
+  echo "[OK] Removed \${USER_CONFIG} (no config existed prior to install)"
+elif [ -d "\${BACKUP_DIR}" ]; then
   LATEST_BACKUP="$(ls -1t "\${BACKUP_DIR}"/config.json.* 2>/dev/null | head -n 1 || true)"
   if [ -n "\${LATEST_BACKUP}" ] && [ -f "\${LATEST_BACKUP}" ]; then
     mkdir -p "\${HOME}/.gemini/config"
@@ -568,7 +573,14 @@ PYEOF
   fi
 fi
 
-rm -f "\${HOME}/.config/antigravity/gateway.env" "\${HOME}/.config/antigravity/device.json" "\${HOME}/.local/bin/agy-connect"
+rm -f \\
+  "\${HOME}/.config/antigravity/gateway.env" \\
+  "\${HOME}/.config/antigravity/credentials.enc" \\
+  "\${HOME}/.config/antigravity"/credentials.*.enc \\
+  "\${HOME}/.config/antigravity/profiles.json" \\
+  "\${HOME}/.config/antigravity/active_profile" \\
+  "\${HOME}/.config/antigravity/device.json" \\
+  "\${HOME}/.local/bin/agy-connect"
 echo "[OK] Antigravity Enterprise Gateway configuration reverted cleanly."
 `;
 }
@@ -586,25 +598,57 @@ if ($BinPath) {
     try { & $BinPath revert --yes } catch { }
 }
 
-Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+try {
+    Stop-ScheduledTask -TaskName 'AntigravityConnect' -ErrorAction SilentlyContinue
+} catch { }
 try {
     Unregister-ScheduledTask -TaskName 'AntigravityConnect' -Confirm:$false -ErrorAction SilentlyContinue
 } catch { }
+Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
 
-$BackupDir  = Join-Path (Join-Path $env:USERPROFILE '.config\\antigravity') 'backups'
+$ConfigDir  = Join-Path $env:USERPROFILE '.config\\antigravity'
+$BackupDirs = @(
+    (Join-Path $ConfigDir 'backups'),
+    (Join-Path (Join-Path $env:LOCALAPPDATA 'Antigravity') 'backups')
+)
 $UserConfig = Join-Path (Join-Path $env:USERPROFILE '.gemini\\config') 'config.json'
 $Restored   = $false
 
-if (Test-Path -LiteralPath $BackupDir) {
-    $Latest = Get-ChildItem -LiteralPath $BackupDir -Filter 'config.json.*' -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
-    if ($Latest) {
+foreach ($BackupDir in $BackupDirs) {
+    $OrigConfig = Join-Path $BackupDir 'original-config.json'
+    $OrigAbsent = Join-Path $BackupDir 'original-config.absent'
+    if (Test-Path -LiteralPath $OrigConfig) {
         $CfgDir = Split-Path -Parent $UserConfig
         New-Item -ItemType Directory -Path $CfgDir -Force | Out-Null
-        Copy-Item -LiteralPath $Latest.FullName -Destination $UserConfig -Force
+        Copy-Item -LiteralPath $OrigConfig -Destination $UserConfig -Force
         $Restored = $true
-        Write-Host "[OK] Restored previous Antigravity config from $($Latest.FullName)" -ForegroundColor Green
+        Write-Host "[OK] Restored previous Antigravity config from $OrigConfig" -ForegroundColor Green
+        break
+    }
+    if (Test-Path -LiteralPath $OrigAbsent) {
+        Remove-Item -LiteralPath $UserConfig -Force -ErrorAction SilentlyContinue
+        $Restored = $true
+        Write-Host "[OK] Removed $UserConfig (no config existed prior to install)" -ForegroundColor Green
+        break
+    }
+}
+
+if (-not $Restored) {
+    foreach ($BackupDir in $BackupDirs) {
+        if (Test-Path -LiteralPath $BackupDir) {
+            $Latest = Get-ChildItem -LiteralPath $BackupDir -Filter 'config.json.*' -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+            if ($Latest) {
+                $CfgDir = Split-Path -Parent $UserConfig
+                New-Item -ItemType Directory -Path $CfgDir -Force | Out-Null
+                Copy-Item -LiteralPath $Latest.FullName -Destination $UserConfig -Force
+                $Restored = $true
+                Write-Host "[OK] Restored previous Antigravity config from $($Latest.FullName)" -ForegroundColor Green
+                break
+            }
+        }
     }
 }
 
@@ -629,6 +673,7 @@ if (-not $Restored -and (Test-Path -LiteralPath $UserConfig)) {
 $EnvNames = @(
     'AGY_LLM_GATEWAY_URL',
     'AGY_LLM_GATEWAY_API_KEY',
+    'AGY_LLM_GATEWAY_HEADERS',
     'AGY_LLM_GATEWAY_WIRE_PROTOCOL',
     'AGY_LLM_GATEWAY_MODELS',
     'AGY_LLM_GATEWAY_TIER_FLASH_LITE',
@@ -643,7 +688,15 @@ foreach ($name in $EnvNames) {
     Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
 }
 
-Remove-Item -LiteralPath (Join-Path (Join-Path $env:USERPROFILE '.config\\antigravity') 'device.json') -Force -ErrorAction SilentlyContinue
+foreach ($fileName in @('gateway.env', 'credentials.enc', 'profiles.json', 'active_profile', 'device.json')) {
+    Remove-Item -LiteralPath (Join-Path $ConfigDir $fileName) -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath $ConfigDir) {
+    Get-ChildItem -LiteralPath $ConfigDir -Filter 'credentials.*.enc' -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+$DpapiCreds = Join-Path (Join-Path $env:LOCALAPPDATA 'Antigravity\\agy-connect') 'credentials.dpapi'
+Remove-Item -LiteralPath $DpapiCreds -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $LocalBin -Force -ErrorAction SilentlyContinue
 Write-Host "[OK] Antigravity Enterprise Gateway configuration reverted cleanly." -ForegroundColor Green
 `;
@@ -725,9 +778,22 @@ fi
 
 mkdir -p /usr/local/bin /Library/LaunchAgents
 install -o root -g wheel -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" /usr/local/bin/agy-connect
+PLIST_PATH="/Library/LaunchAgents/com.antigravity.connect.plist"
 printf '%s' '${plistB64}' | base64 -D > "\${TMP_DIR}/com.antigravity.connect.plist"
-install -o root -g wheel -m 0644 "\${TMP_DIR}/com.antigravity.connect.plist" /Library/LaunchAgents/com.antigravity.connect.plist
-echo "[OK] Verified SHA-256, installed /usr/local/bin/agy-connect, and deployed /Library/LaunchAgents/com.antigravity.connect.plist."
+install -o root -g wheel -m 0644 "\${TMP_DIR}/com.antigravity.connect.plist" "\${PLIST_PATH}"
+
+# Bootstrap & kickstart LaunchAgent for the active console user (non-fatal on headless/loginwindow installs)
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
+  CONSOLE_UID="$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
+  if [ -n "\${CONSOLE_UID}" ] && launchctl print "gui/\${CONSOLE_UID}" >/dev/null 2>&1; then
+    launchctl bootout "gui/\${CONSOLE_UID}" "\${PLIST_PATH}" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/\${CONSOLE_UID}" "\${PLIST_PATH}" >/dev/null 2>&1 || true
+    launchctl kickstart -k "gui/\${CONSOLE_UID}/com.antigravity.connect" >/dev/null 2>&1 || true
+  fi
+fi
+
+echo "[OK] Verified SHA-256, installed /usr/local/bin/agy-connect, and deployed \${PLIST_PATH}."
 `
       : ''
 }
@@ -793,6 +859,7 @@ function renderWindowsMdmBundle(params: {
 }): Omit<MdmBundleResponse, 'generatedAt'> {
   const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
   const targetPath = MTLS_DEFAULT_PATHS.windows.adminSettingsPath;
+  const safeClientVersion = CLIENT_LATEST_VERSION.replace(/'/g, '');
 
   const installScriptContent = `# Microsoft Intune Win32 Install Script — Antigravity MDM (${params.mode} mode, Windows)
 $ErrorActionPreference = 'Stop'
@@ -814,11 +881,11 @@ New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
 `
     : params.mode === 'broker'
       ? `
-$ArchName    = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
-$BinFilename = "agy-connect-windows-$ArchName.exe"
-$BinDir      = Join-Path $TargetDir 'bin'
-$BinPath     = Join-Path $BinDir 'agy-connect.exe'
-$TempDir     = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-mdm-" + [System.Guid]::NewGuid().ToString('N'))
+$ArchName      = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+$BinFilename   = "agy-connect-windows-$ArchName.exe"
+$InstallBinDir = Join-Path $env:ProgramFiles 'Antigravity'
+$BinPath       = Join-Path $InstallBinDir 'agy-connect.exe'
+$TempDir       = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-mdm-" + [System.Guid]::NewGuid().ToString('N'))
 
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 try {
@@ -847,15 +914,16 @@ try {
         throw "SHA-256 verification failed for $BinFilename (expected $ExpectedHash, got $ActualHash)"
     }
 
-    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+    Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $InstallBinDir -Force | Out-Null
     Copy-Item -LiteralPath $TempBin -Destination $BinPath -Force
     & icacls $BinPath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
 
-    # Add C:\\ProgramData\\Antigravity\\bin to Machine PATH so all interactive users can run agy-connect.exe
+    # Add %ProgramFiles%\\Antigravity to Machine PATH so all interactive users can run agy-connect.exe
     $MachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $PathParts = if ([string]::IsNullOrWhiteSpace($MachinePath)) { @() } else { $MachinePath.Split(';') }
-    if ($PathParts -notcontains $BinDir) {
-        $UpdatedPath = if ([string]::IsNullOrWhiteSpace($MachinePath)) { $BinDir } else { "$MachinePath;$BinDir" }
+    if ($PathParts -notcontains $InstallBinDir) {
+        $UpdatedPath = if ([string]::IsNullOrWhiteSpace($MachinePath)) { $InstallBinDir } else { "$MachinePath;$InstallBinDir" }
         [Environment]::SetEnvironmentVariable('Path', $UpdatedPath, 'Machine')
     }
 
@@ -876,16 +944,78 @@ finally {
 `
       : ''
 }
+$StatePath = Join-Path $TargetDir 'install-state.json'
+$StateObj  = [ordered]@{
+    version     = '${safeClientVersion}'
+    mode        = '${params.mode}'
+    gatewayUrl  = '${params.gatewayUrl}'
+    port        = 8787
+    installedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($StatePath, (($StateObj | ConvertTo-Json -Depth 5) + "\`n"), $Utf8NoBom)
+& icacls $StatePath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+
 Write-Host "[OK] Deployed $TargetFile (${params.mode})"
 `;
 
-  const detectScript = `# Microsoft Intune Win32 Detection Script — Antigravity (${params.mode})
-$TargetFile = '${targetPath}'
-if (Test-Path -LiteralPath $TargetFile) {
-    Write-Output "Detected: $TargetFile"
+  const detectScript =
+    params.mode === 'broker'
+      ? `# Microsoft Intune Win32 Detection Script — Antigravity (broker)
+$ErrorActionPreference = 'Stop'
+$TargetFile   = '${targetPath}'
+$InstalledExe = Join-Path (Join-Path $env:ProgramFiles 'Antigravity') 'agy-connect.exe'
+$TaskName     = 'AntigravityConnect'
+try {
+    if (-not (Test-Path -LiteralPath $TargetFile)) { exit 1 }
+    $settings = (Get-Content -LiteralPath $TargetFile -Raw -Encoding UTF8) | ConvertFrom-Json
+    if ($null -eq $settings -or $null -eq $settings.gateway -or $settings.gateway.enabled -ne $true) { exit 1 }
+    $gwUrl = [string]$settings.gateway.url
+    if ($gwUrl -notmatch '^http://127\\.0\\.0\\.1(:[0-9]+)?(/|$)') { exit 1 }
+    if (-not (Test-Path -LiteralPath $InstalledExe)) { exit 1 }
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -eq $task) { exit 1 }
+    Write-Output "Detected: $TargetFile (mode=broker, exe=$InstalledExe, task=$TaskName)"
     exit 0
+} catch {
+    exit 1
 }
-exit 1
+`
+      : params.mode === 'mtls'
+        ? `# Microsoft Intune Win32 Detection Script — Antigravity (mtls)
+$ErrorActionPreference = 'Stop'
+$TargetFile = '${targetPath}'
+try {
+    if (-not (Test-Path -LiteralPath $TargetFile)) { exit 1 }
+    $settings = (Get-Content -LiteralPath $TargetFile -Raw -Encoding UTF8) | ConvertFrom-Json
+    if ($null -eq $settings -or $null -eq $settings.gateway -or $settings.gateway.enabled -ne $true) { exit 1 }
+    $certPath = [string]$settings.gateway.clientCertPath
+    $keyPath  = [string]$settings.gateway.clientKeyPath
+    if ([string]::IsNullOrWhiteSpace($certPath) -or [string]::IsNullOrWhiteSpace($keyPath)) { exit 1 }
+    if (-not (Test-Path -LiteralPath $certPath) -or -not (Test-Path -LiteralPath $keyPath)) { exit 1 }
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($certPath)
+    $now = Get-Date
+    if (-not ($cert.NotBefore -le $now -and $cert.NotAfter -gt $now)) { exit 1 }
+    Write-Output "Detected: $TargetFile (mode=mtls, certExpires=$($cert.NotAfter.ToString('yyyy-MM-dd')))"
+    exit 0
+} catch {
+    exit 1
+}
+`
+        : `# Microsoft Intune Win32 Detection Script — Antigravity (direct_paygo)
+$ErrorActionPreference = 'Stop'
+$TargetFile = '${targetPath}'
+try {
+    if (-not (Test-Path -LiteralPath $TargetFile)) { exit 1 }
+    $settings = (Get-Content -LiteralPath $TargetFile -Raw -Encoding UTF8) | ConvertFrom-Json
+    if ($null -eq $settings -or $null -eq $settings.gateway -or $settings.gateway.enabled -ne $false) { exit 1 }
+    if ($null -eq $settings.authControls -or $settings.authControls.licenseType -ne 'paygo') { exit 1 }
+    if ([string]::IsNullOrWhiteSpace([string]$settings.authControls.gcpProjectId)) { exit 1 }
+    Write-Output "Detected: $TargetFile (mode=direct_paygo, project=$($settings.authControls.gcpProjectId))"
+    exit 0
+} catch {
+    exit 1
+}
 `;
 
   return {
@@ -906,7 +1036,7 @@ exit 1
         : params.mode === 'broker'
           ? [
               'Deploys C:\\ProgramData\\Antigravity\\admin_settings.json pointing Antigravity to the local agy-connect DPoP broker at 127.0.0.1:8787 (omitting gateway.customHeaders so user-level X-AGY-Local-Secret is preserved).',
-              'Verifies agy-connect.exe against /api/v1/setup/checksums.txt via `Get-FileHash -Algorithm SHA256` (failing closed on mismatch), installs it to C:\\ProgramData\\Antigravity\\bin\\agy-connect.exe, appends that directory to Machine PATH, and registers the AtLogon `AntigravityConnect` Scheduled Task.',
+              'Verifies agy-connect.exe against /api/v1/setup/checksums.txt via `Get-FileHash -Algorithm SHA256` (failing closed on mismatch), installs it to %ProgramFiles%\\Antigravity\\agy-connect.exe, appends that directory to Machine PATH, writes C:\\ProgramData\\Antigravity\\install-state.json, and registers the AtLogon `AntigravityConnect` Scheduled Task.',
               `Users enroll once (opening a new terminal so Machine PATH applies) via \`agy-connect.exe login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\` to bind their Windows DPAPI P-256 key.`,
             ]
           : [
@@ -1161,17 +1291,43 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     // Signed OS Desktop Installers (.pkg, .msi, .deb, .rpm)
     for (const [formatKey, spec] of Object.entries(PACKAGE_ALLOWLIST)) {
       const meta = inspectDownloadArtifact(downloadsDir, spec.filename, checksumsIndex);
-      artifacts.push({
-        id: formatKey,
-        kind: 'installer',
-        os: spec.os,
-        arch: spec.arch,
-        filename: spec.filename,
-        available: meta.available,
-        sizeBytes: meta.sizeBytes,
-        sha256: meta.sha256,
-        downloadUrl: `${endpoints.setupBaseUrl}/package/${formatKey}`,
-      });
+      if (meta.available) {
+        artifacts.push({
+          id: formatKey,
+          kind: 'installer',
+          os: spec.os,
+          arch: spec.arch,
+          filename: spec.filename,
+          available: true,
+          sizeBytes: meta.sizeBytes,
+          sha256: meta.sha256,
+          downloadUrl: `${endpoints.setupBaseUrl}/package/${formatKey}`,
+        });
+      } else if (endpoints.externalReleaseBaseUrl) {
+        artifacts.push({
+          id: formatKey,
+          kind: 'installer',
+          os: spec.os,
+          arch: spec.arch,
+          filename: spec.filename,
+          available: true,
+          sizeBytes: null,
+          sha256: checksumsIndex.get(spec.filename) ?? null,
+          downloadUrl: `${endpoints.externalReleaseBaseUrl}/${spec.filename}`,
+        });
+      } else {
+        artifacts.push({
+          id: formatKey,
+          kind: 'installer',
+          os: spec.os,
+          arch: spec.arch,
+          filename: spec.filename,
+          available: false,
+          sizeBytes: null,
+          sha256: null,
+          downloadUrl: `${endpoints.setupBaseUrl}/package/${formatKey}`,
+        });
+      }
     }
 
     // Standalone Cross-OS agy-connect Binaries
@@ -1275,19 +1431,24 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         });
       }
 
-      if (!fs.existsSync(filePath)) {
+      const hasLocalFile = fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+      if (!hasLocalFile) {
+        const opsSettings = await services.repo.getOpsSettings();
+        const endpoints = resolvePublicEndpoints(
+          opsSettings,
+          services.config,
+          isRelayRequest(req),
+        );
+        if (endpoints.externalReleaseBaseUrl) {
+          reply.header('Cache-Control', 'no-store');
+          return reply.code(302).redirect(`${endpoints.externalReleaseBaseUrl}/${spec.filename}`);
+        }
         return reply.code(404).send({
           error: `Installer package '${spec.filename}' is not installed on this server`,
           code: 'PACKAGE_NOT_FOUND',
         });
       }
       const stat = fs.statSync(filePath);
-      if (!stat.isFile()) {
-        return reply.code(404).send({
-          error: `Installer package '${spec.filename}' is not installed on this server`,
-          code: 'PACKAGE_NOT_FOUND',
-        });
-      }
 
       reply.header('Content-Disposition', `attachment; filename="${spec.filename}"`);
       reply.header('Content-Length', String(stat.size));

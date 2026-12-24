@@ -24,7 +24,7 @@
 
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 `
-      -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.0.0"
+      -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"
 
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Uninstall
@@ -39,7 +39,7 @@ param(
     [string]$GatewayUrl = "",
 
     [Parameter(Mandatory = $false)]
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 65535)]
@@ -107,6 +107,14 @@ function Set-ManagedReadAcl {
     }
 }
 
+function Set-ManagedExecAcl {
+    param([string]$TargetPath)
+    & icacls $TargetPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(RX)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed (exit $LASTEXITCODE) setting execute ACL on $TargetPath"
+    }
+}
+
 function Get-WindowsArch {
     $arch = $env:PROCESSOR_ARCHITECTURE
     if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
@@ -135,7 +143,7 @@ function Install-VerifiedBinary {
             throw "Local -BinaryPath not found: $LocalBin"
         }
         Copy-Item -LiteralPath $LocalBin -Destination $DestExe -Force
-        Set-ManagedReadAcl -TargetPath $DestExe
+        Set-ManagedExecAcl -TargetPath $DestExe
         Write-Log "INFO" "Installed bundled agy-connect.exe from $LocalBin to $DestExe"
         return
     }
@@ -189,7 +197,7 @@ function Install-VerifiedBinary {
         Write-Log "INFO" "Verified agy-connect.exe SHA-256 ($actualSha)"
 
         Copy-Item -LiteralPath $binaryTmp -Destination $DestExe -Force
-        Set-ManagedReadAcl -TargetPath $DestExe
+        Set-ManagedExecAcl -TargetPath $DestExe
         Write-Log "INFO" "Installed verified agy-connect.exe to $DestExe"
     }
     finally {

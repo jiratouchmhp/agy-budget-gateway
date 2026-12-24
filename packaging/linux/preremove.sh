@@ -94,7 +94,7 @@ fi
 
 # 3. Best-effort stop for any standalone agy-connect serve daemon before binary removal.
 if command -v pkill >/dev/null 2>&1; then
-  pkill -TERM -f '/usr/bin/agy-connect serve' >/dev/null 2>&1 || true
+  pkill -TERM -f 'agy-connect[[:space:]]+serve' >/dev/null 2>&1 || true
 fi
 
 exit 0

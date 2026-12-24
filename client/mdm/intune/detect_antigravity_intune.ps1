@@ -37,12 +37,7 @@ try {
 
     $rawSettings = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8
     $settings = $rawSettings | ConvertFrom-Json
-    if ($null -eq $settings -or $null -eq $settings.gateway -or $settings.gateway.enabled -ne $true) {
-        exit 1
-    }
-
-    $gwUrl = [string]$settings.gateway.url
-    if ([string]::IsNullOrWhiteSpace($gwUrl)) {
+    if ($null -eq $settings -or $null -eq $settings.gateway) {
         exit 1
     }
 
@@ -70,6 +65,26 @@ try {
         }
     }
     elseif (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
+        exit 1
+    }
+
+    # Direct Google Cloud PAYGO mode (gateway.enabled = false with paygo license + GCP project)
+    if ($settings.gateway.enabled -is [bool] -and $settings.gateway.enabled -eq $false) {
+        if ($null -ne $settings.authControls -and
+            $settings.authControls.licenseType -eq "paygo" -and
+            -not [string]::IsNullOrWhiteSpace([string]$settings.authControls.gcpProjectId)) {
+            Write-Output "Detected Antigravity Enterprise Gateway (mode=direct_paygo, version=$installedVersion, project=$($settings.authControls.gcpProjectId))"
+            exit 0
+        }
+        exit 1
+    }
+
+    if (-not ($settings.gateway.enabled -is [bool] -and $settings.gateway.enabled -eq $true)) {
+        exit 1
+    }
+
+    $gwUrl = [string]$settings.gateway.url
+    if ([string]::IsNullOrWhiteSpace($gwUrl)) {
         exit 1
     }
 

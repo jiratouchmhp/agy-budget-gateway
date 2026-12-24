@@ -138,11 +138,11 @@ Review **Settings → Installers** (`/settings/distribution`) before sharing **M
 | `allowPipeToShellInstallers` | `false` | Server-side kill switch for `install.sh`, `install.ps1`, `uninstall.sh`, and `uninstall.ps1` (returns `HTTP 403 PIPE_TO_SHELL_DISABLED` when `false`). |
 | `extensionPublisherId` | `gov-agy.agy-connect` | Publisher and extension ID (`<publisher>.<name>`) used to build `antigravity://<publisherId>/enroll?...` links. |
 | `extensionMarketplaceUrl` | `null` | Optional Open VSX listing URL shown beside the direct `.vsix` download. |
-| `officialDownloadDomain` | `null` | Optional branded `https://` download origin replacing the default host in manifests and portal links. |
+| `officialDownloadDomain` | `null` | Optional `https://` download origin (fronting `/agy-broker/setup` or `/api/v1/setup`) OR static release mirror URL with path (for example `https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v1.1.0`) serving macOS `.pkg` and Windows `.msi` artifacts. |
 | `hostedCloudIdeUrl` | `null` | Required `https://` URL when `distBrowserWorkspaceEnabled` is `true`. |
 | `allowManagedVaultApiKeys` | `true` | Allows storing external model keys in LiteLLM's encrypted vault (**Guardrails & Models**). Set `false` to enforce GCP Secret Manager (`agy-ext-*`) only. |
 
-Use **Artifact Availability** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm packaged files. Every Control Plane image bundles `agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` packages in `/app/client-downloads`; signed macOS `.pkg` and Windows `.msi` packages come from `.github/workflows/release-client.yml`.
+Use **Artifact Availability** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm packaged files. Every Control Plane image bundles `agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` packages in `/app/client-downloads`. Signed or unsigned macOS `.pkg` and Windows `.msi` installers are built and smoke-tested on native runners by `.github/workflows/release-client.yml`; point **Settings → Installers → Download address** (`officialDownloadDomain`) or `CLIENT_RELEASE_BASE_URL` at your GitHub Release or static CDN URL so `/manifest` advertises them and `/package/:format` redirects cleanly.
 
 ### 5. Adding Models and External Provider Keys (`Models`)
 
@@ -230,7 +230,7 @@ Use **Manual Self-Serve** for BYOD laptops and fast pilots (no admin elevation).
 | **Pre-install backup** (`0600`) | `~/.config/antigravity/backups/original-config.json` (+ `metadata.json`) | `%USERPROFILE%\.config\antigravity\backups\original-config.json` (`agy-connect`/IDE) & `%LOCALAPPDATA%\Antigravity\backups\original-config.json` (PS1) | `~/.config/antigravity/backups/original-config.json` (+ `metadata.json`) |
 | **Shell / env config** | `~/.config/antigravity/gateway.env` (`0600`, sourced by `~/.zshrc`) | User env vars (`AGY_LLM_GATEWAY_*`, `ANTIGRAVITY_OTEL_*`) | `~/.config/antigravity/gateway.env` (`0600`, sourced by `~/.bashrc`) |
 | **Signed desktop pkg** | `/Applications/AgyConnect.app` + `/usr/local/bin/agy-connect` | `%LOCALAPPDATA%\Antigravity\bin\agy-connect.exe` + `HKCU\Software\Classes\agy-connect` | `/usr/bin/agy-connect` + `/usr/share/applications/agy-connect-url-handler.desktop` |
-| **MDM binary** | `/usr/local/bin/agy-connect` (`0755`) | `%ProgramFiles%\Antigravity\agy-connect.exe` (Intune) or `C:\ProgramData\Antigravity\bin\agy-connect.exe` (API bundle) | `/usr/local/bin/agy-connect` (`0755`) |
+| **MDM binary** | `/usr/local/bin/agy-connect` (`0755`) | `%ProgramFiles%\Antigravity\agy-connect.exe` (`SYSTEM:F`, `Administrators:F`, `Users:RX`) | `/usr/local/bin/agy-connect` (`0755`) |
 | **OS Credential Store** | macOS Keychain (`com.antigravity.connect`) or `SecretStorage` | Windows CurrentUser DPAPI (`%LOCALAPPDATA%\Antigravity\agy-connect\credentials.dpapi`) or `SecretStorage` | `libsecret`, `SecretStorage`, or AES-256-GCM fallback (`~/.config/antigravity/credentials.enc` `0600`) |
 | **Auto-start service** | `~/Library/LaunchAgents/com.antigravity.connect.plist` (or `/Library/LaunchAgents/...` Jamf) | Scheduled Task `AntigravityConnect` (on logon, `PT0S`) | `~/.config/systemd/user/agy-connect.service` (or `/etc/systemd/user/...` MDM) |
 | **System MDM config** | `/Library/Application Support/Antigravity/admin_settings.json` (`root:wheel`, `0644`) | `C:\ProgramData\Antigravity\admin_settings.json` (`SYSTEM:F`, `Administrators:F`, `Users:R`) | `/etc/antigravity/admin_settings.json` (`root:root`, `0644`) |
@@ -410,6 +410,25 @@ Antigravity merges config field-by-field in strict order: **(1) OS MDM `admin_se
 - **`admin_settings.json` permissions:** Antigravity skips `admin_settings.json` if permissions are `0600` or writable by non-admins. Always set `sudo install -m 0644` (Unix) or `icacls ... /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(R)"` (Windows), and omit `caCertPath` on public HTTPS endpoints.
 - **App prompts for "Continue with Google Cloud" or "Select Billing Model":** Antigravity did not find `gateway.url`. Run `agy-connect doctor`, verify `config.json` has `"gateway": { "enabled": true, "url": "..." }` and MDM mode is `0644` / `Users:(R)`, then restart the app.
 - **Legacy Python helper (`client/loopback_helper/agy_auth_helper.py`):** Superseded by `agy-connect`. Keep it only for existing environments wired to `POST /api/v1/auth/exchange` (`AGY_REMOTE_GATEWAY_URL`, `AGY_CONTROL_PLANE_URL`, `OIDC_AUTH_ENDPOINT`, `OIDC_TOKEN_ENDPOINT`, `OIDC_CLIENT_ID`).
+
+### 7. Real-OS Verification Matrix
+
+Every change touching `client/`, `packaging/`, `apps/api/src/routes/setup.ts`, `gateway/`, or release workflows runs end-to-end on real operating systems in `.github/workflows/distribution-e2e.yml` (and `.github/workflows/release-client.yml` gates artifact uploads with native install/uninstall smoke tests):
+
+| Target OS & Runner | Real Install, Enroll, Coexistence & Revert Coverage |
+| :--- | :--- |
+| **Debian / Ubuntu (`ubuntu-latest`)** | Real `sudo dpkg -i` → `agy-connect enroll-uri` → DPoP inference → `status`/`doctor`/`usage` → `sudo dpkg -r` exact `config.json` restore; `install_antigravity_linux.sh` (`broker` + MDM systemd coexistence + `mtls` `0600` key + `--uninstall`); `ansible-playbook` (`broker` x2 `changed=0` idempotency + `mtls`); all 3 server-generated Linux MDM bundles; `setup_laptop_unix.sh`; hosted `install.sh` + post-delete `uninstall.sh` fallback; `.vsix` + `uninstallHook.js`. |
+| **RHEL / Rocky Linux 9 (`rockylinux:9` container)** | Real `rpm -Kv`, `rpm -qpi`, `rpm -qpl`, `rpm -ivh`, `/usr/bin/agy-connect version`, and `rpm -e` (with `preremove.sh` restore) for **both** the zero-dependency Node RPM v4 builder (`packaging/linux/build_linux_pkgs.mjs`) and `nfpm`. |
+| **macOS (`macos-latest`, stock Bash 3.2)** | Universal `arm64` + `x86_64` `.pkg` build (`osacompile` + `lipo` + `pkgbuild` + `productbuild`), `plutil -lint`, `sudo installer -pkg ... -target /`, `agy-connect enroll-uri`, `uninstall-agy-connect.sh` restore; Jamf `.pkg` (`broker` + `mtls`) with verified MDM LaunchAgent coexistence (no duplicate user plist); all 3 server-generated macOS MDM bundles; stock `/bin/bash` 3.2 `setup_laptop_unix.sh` + hosted `install.sh`/`uninstall.sh`; Homebrew formula syntax check. |
+| **Windows (`windows-latest`)** | WiX v4 `x64` + `arm64` `.msi` build, `msiexec /i /qn`, HKCU `agy-connect://` protocol check, real Windows CurrentUser DPAPI enroll + `doctor`, `msiexec /x /qn` (`RunAgyConnectRevertOnUninstall` exact restore); Intune `install_antigravity_intune.ps1` + `icacls` `BUILTIN\Users:(RX)` + `detect_antigravity_intune.ps1` + real non-admin standard Windows user execution and login coexistence; real Windows Certificate Store SCEP cert export (`-ExportScepCert`) + `-Uninstall`; all 3 server-generated Windows MDM bundles; `setup_laptop_windows.ps1` + hosted `install.ps1`/`uninstall.ps1`; Winget YAML check. |
+
+You can run the same live verification against any deployed gateway and control plane:
+
+```bash
+bash scripts/dist-tests/test_live_distribution.sh --gateway-url "https://agy-gateway.company.com"
+```
+
+**What still requires customer infrastructure during pilot:** Apple Developer ID notarization (unmanaged personal Macs; Jamf MDM bypasses Gatekeeper), Windows Authenticode / Azure Trusted Signing reputation (unmanaged personal PCs; Intune SYSTEM install bypasses SmartScreen), live Jamf Pro / Microsoft Intune cloud console delivery, and interactive desktop IDE GUI clicks on the `.vsix` sidebar.
 
 ## Related Guides
 
