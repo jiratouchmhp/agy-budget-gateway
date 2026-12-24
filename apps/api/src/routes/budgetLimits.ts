@@ -62,8 +62,9 @@ async function countPeopleByUsedPct(
 ): Promise<Pick<BudgetLimitsResponse, 'peopleByUsedPct' | 'peopleWithoutCap'>> {
   const now = new Date();
   const settings = await services.repo.getOpsSettings();
+  const timeZone = normalizeTimeZone(settings.defaultResetTimezone);
   const cycleStart = normalizeBillingCycleStartDay(settings.billingCycleStartDay);
-  const { monthStartIso, dayStartIso } = getPeriodKeys(now, normalizeTimeZone(settings.defaultResetTimezone), cycleStart);
+  const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, cycleStart);
   const [stored, exported] = await Promise.all([
     services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
     services.bqTelemetry.isFinOpsEnabled
@@ -84,7 +85,13 @@ async function countPeopleByUsedPct(
       policy,
       agg: (agg?.spendMicroUsd ?? 0) >= (other?.spendMicroUsd ?? 0) ? agg : other,
       dailyMicroUsd: Math.max(stored.dailyByUser.get(userId) ?? 0, exported?.dailyByUser.get(userId) ?? 0),
-      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', userId, now, cycleStart),
+      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd(
+        'user_monthly',
+        userId,
+        now,
+        cycleStart,
+        timeZone,
+      ),
       now,
     });
     const used = Math.max(policy.monthlyUncapped ? 0 : utilizationPct, dailyUtilizationPct ?? 0);

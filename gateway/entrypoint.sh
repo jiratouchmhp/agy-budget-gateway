@@ -52,8 +52,10 @@ elif [[ -n "${REDIS_CA_CERT_PATH:-}" && -z "${REDIS_SSL_CA_CERTS:-}" ]]; then
   export REDIS_SSL_CERT_REQS="${REDIS_SSL_CERT_REQS:-required}"
 fi
 
-# Default Model Armor guardrail region to GCP_REGION or asia-southeast1.
-export MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-${GCP_REGION:-asia-southeast1}}"
+# Default Model Armor guardrail region to GCP_REGION when set (no hardcoded regional fallback).
+export MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-${GCP_REGION:-}}"
+# Default Vertex AI model location when VERTEX_DEFAULT_LOCATION is not explicitly configured.
+export VERTEX_DEFAULT_LOCATION="${VERTEX_DEFAULT_LOCATION:-global}"
 
 # Single-process idempotent Prisma schema pre-flight before spawning multi-worker
 # LiteLLM processes (avoids cold-start schema race conditions across workers).

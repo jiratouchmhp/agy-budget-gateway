@@ -128,7 +128,7 @@ export async function evaluateAuthPostureReadiness(
         persisted?.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed',
       sourceMappingsCount: sourceMappings.length,
       unmappedUserPolicy: persisted?.unmappedUserPolicy ?? idpConfig.unmappedUserPolicy,
-      explicitlyPlatformManaged: isExplicitPlatformManagedMode(
+      explicitlyPlatformManaged: await isExplicitPlatformManagedMode(
         services.repo,
         persisted?.sourceId ?? null,
       ),
@@ -280,9 +280,15 @@ export async function validateIdpConfigPostureSafety(
     nextSamlMetadataUrl !== (beforeConfig.samlMetadataUrl ?? null);
 
   const nextBootstrapAdminRetired =
-    patch.localAuthEnabled !== undefined
-      ? !patch.localAuthEnabled
-      : (patch.bootstrapAdminRetired ?? beforeConfig.bootstrapAdminRetired);
+    patch.localAuthEnabled !== undefined && patch.bootstrapAdminRetired !== undefined
+      ? patch.localAuthEnabled === !patch.bootstrapAdminRetired
+        ? patch.bootstrapAdminRetired
+        : patch.bootstrapAdminRetired !== beforeConfig.bootstrapAdminRetired
+          ? patch.bootstrapAdminRetired
+          : !patch.localAuthEnabled
+      : patch.localAuthEnabled !== undefined
+        ? !patch.localAuthEnabled
+        : (patch.bootstrapAdminRetired ?? beforeConfig.bootstrapAdminRetired);
   const beforeLocalAuthEnabled = isLocalAuthEnabledForDeployment(services.config, beforeConfig);
   const nextLocalAuthEnabled = isLocalAuthEnabledForDeployment(services.config, {
     bootstrapAdminRetired: nextBootstrapAdminRetired,
@@ -464,8 +470,16 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     }
 
     let revokedLocalSessionsCount = 0;
+    let revokedLocalDevicesCount = 0;
     if (disablingLocalAuth) {
       revokedLocalSessionsCount = await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
+      const revokedDevices = await services.repo.revokeEnrolledDevicesForUnlinkedLocalUsers(
+        'idp_only_cutover',
+      );
+      revokedLocalDevicesCount = revokedDevices.length;
+      for (const dev of revokedDevices) {
+        await services.budgetEngine.revokeDeviceInRedis(dev.deviceId);
+      }
     }
 
     const updated = await services.repo.upsertIdpConfig({
@@ -490,7 +504,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       action: 'auth.posture_changed',
       targetType: 'idp_config',
       targetId: 'auth_posture',
-      summary: `Updated sign-in posture from '${readinessBefore.currentPosture}' to '${readinessAfter.currentPosture}' (localAuthEnabled=${readinessAfter.localAuthEnabled}, autoRedirectSso=${readinessAfter.autoRedirectSso}, revokedLocalSessions=${revokedLocalSessionsCount})`,
+      summary: `Updated sign-in posture from '${readinessBefore.currentPosture}' to '${readinessAfter.currentPosture}' (localAuthEnabled=${readinessAfter.localAuthEnabled}, autoRedirectSso=${readinessAfter.autoRedirectSso}, revokedLocalSessions=${revokedLocalSessionsCount}, revokedLocalDevices=${revokedLocalDevicesCount})`,
       before: {
         authPosture: readinessBefore.currentPosture,
         localAuthEnabled: readinessBefore.localAuthEnabled,
@@ -503,9 +517,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         autoRedirectSso: readinessAfter.autoRedirectSso,
         requireAdminMfa: Boolean(updated.requireAdminMfa),
         revokedLocalSessionsCount,
-        revokedLocalDevicesCount: disablingLocalAuth
-          ? readinessBefore.unlinkedLocalDeviceCount
-          : 0,
+        revokedLocalDevicesCount,
       },
     });
 
@@ -517,9 +529,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       autoRedirectSso: readinessAfter.autoRedirectSso,
       requireAdminMfa: Boolean(updated.requireAdminMfa),
       revokedLocalSessionsCount,
-      revokedLocalDevicesCount: disablingLocalAuth
-        ? readinessBefore.unlinkedLocalDeviceCount
-        : 0,
+      revokedLocalDevicesCount,
     };
   });
 
@@ -614,7 +624,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
     const created = await services.repo.createIdpSource(input);
     if (input.roleManagementMode !== undefined) {
-      markExplicitRoleManagementMode(services.repo, input.roleManagementMode, created.sourceId);
+      await markExplicitRoleManagementMode(services.repo, input.roleManagementMode, created.sourceId);
     }
     const [postCreateConfig, postCreateSources] = await Promise.all([
       services.repo.getIdpConfig(),
@@ -722,7 +732,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         return reply.code(404).send({ error: 'Identity provider source not found', code: 'NOT_FOUND' });
       }
       if (input.roleManagementMode !== undefined) {
-        markExplicitRoleManagementMode(services.repo, input.roleManagementMode, updated.sourceId);
+        await markExplicitRoleManagementMode(services.repo, input.roleManagementMode, updated.sourceId);
       }
       if (currentIdpConfig.autoRedirectSso) {
         const latestSources = await services.repo.listIdpSources();
@@ -902,6 +912,23 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       if (!deleted) {
         return reply.code(404).send({ error: 'Identity provider source not found', code: 'NOT_FOUND' });
       }
+      if (currentIdpConfig.autoRedirectSso) {
+        const [latestCfg, latestSources] = await Promise.all([
+          services.repo.getIdpConfig(),
+          services.repo.listIdpSources(),
+        ]);
+        const enabledExternalCount = latestSources.filter(
+          (s) => s.enabled && isExternalIdpProvider(s.provider),
+        ).length;
+        const enabledSsoCount = resolveEnabledSsoLoginProviders(
+          latestCfg,
+          latestSources,
+          services.config,
+        ).length;
+        if (enabledExternalCount !== 1 || enabledSsoCount !== 1) {
+          await services.repo.upsertIdpConfig({ autoRedirectSso: false });
+        }
+      }
       await recordAdminAudit(services, req, {
         action: 'idp.source_delete',
         targetType: 'idp_source',
@@ -1058,8 +1085,16 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     }
 
     let revokedLocalSessionsCount = 0;
+    let revokedLocalDevicesCount = 0;
     if (wantsDisableLocalAuth) {
       revokedLocalSessionsCount = await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
+      const revokedDevices = await services.repo.revokeEnrolledDevicesForUnlinkedLocalUsers(
+        'idp_only_cutover',
+      );
+      revokedLocalDevicesCount = revokedDevices.length;
+      for (const dev of revokedDevices) {
+        await services.budgetEngine.revokeDeviceInRedis(dev.deviceId);
+      }
     }
 
     if (input.autoRedirectSso === true) {
@@ -1098,7 +1133,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
     const updated = await services.repo.upsertIdpConfig(normalizedPatch);
     if (input.roleManagementMode !== undefined) {
-      markExplicitRoleManagementMode(services.repo, input.roleManagementMode);
+      await markExplicitRoleManagementMode(services.repo, input.roleManagementMode);
     }
     await recordAdminAudit(services, req, {
       action: 'idp.config_update',
@@ -1123,6 +1158,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         roleManagementMode: updated.roleManagementMode ?? 'platform_managed',
         bootstrapAdminRetired: updated.bootstrapAdminRetired,
         ...(revokedLocalSessionsCount > 0 ? { revokedLocalSessionsCount } : {}),
+        ...(revokedLocalDevicesCount > 0 ? { revokedLocalDevicesCount } : {}),
       },
     });
     return updated;
@@ -1746,6 +1782,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         status: nextStatus,
         statusSource: 'admin',
       });
+      await services.repo.bumpUserSessionVersion(user.userId);
       await services.budgetEngine.revokeUserInRedis(
         user.userId,
         revokedDevices.map((d) => d.deviceId),
@@ -1755,31 +1792,44 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       }
 
       let firstDeleteError: unknown = null;
-      for (const key of revokedKeys) {
-        try {
-          await services.litellmClient.deleteKey(key.litellmKeyHash);
-        } catch (err) {
-          if (!firstDeleteError) firstDeleteError = err;
+      try {
+        for (const key of revokedKeys) {
+          try {
+            await services.litellmClient.deleteKey(key.litellmKeyHash);
+          } catch (err) {
+            if (!firstDeleteError) firstDeleteError = err;
+          }
         }
+      } finally {
+        await recordAdminAudit(services, req, {
+          action: input.offboard ? 'user.offboard' : 'user.suspend',
+          targetType: 'user',
+          targetId: user.userId,
+          summary: firstDeleteError
+            ? `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s) (${input.reason}; partialFailure during LiteLLM key deletion)`
+            : `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s) (${input.reason})`,
+          before: { status: user.status, statusSource: user.statusSource ?? 'idp' },
+          after: {
+            status: updatedUser?.status ?? nextStatus,
+            statusSource: 'admin',
+            revokedKeysCount: revokedKeys.length,
+            revokedDevicesCount: revokedDevices.length,
+            reason: input.reason,
+            ...(firstDeleteError
+              ? {
+                  partialFailure: true,
+                  litellmDeleteError:
+                    firstDeleteError instanceof Error
+                      ? firstDeleteError.message
+                      : String(firstDeleteError),
+                }
+              : {}),
+          },
+        });
       }
       if (firstDeleteError) {
         throw firstDeleteError;
       }
-
-      await recordAdminAudit(services, req, {
-        action: input.offboard ? 'user.offboard' : 'user.suspend',
-        targetType: 'user',
-        targetId: user.userId,
-        summary: `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s) (${input.reason})`,
-        before: { status: user.status, statusSource: user.statusSource ?? 'idp' },
-        after: {
-          status: updatedUser?.status ?? nextStatus,
-          statusSource: 'admin',
-          revokedKeysCount: revokedKeys.length,
-          revokedDevicesCount: revokedDevices.length,
-          reason: input.reason,
-        },
-      });
 
       const response: RevokeUserResponse = {
         userId: user.userId,
@@ -1931,7 +1981,13 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       }
       const owner = await services.repo.getUser(target.userId);
       const authUser = getAuthenticatedUser(req);
-      if (owner && authUser?.role === 'bu_admin') {
+      if (authUser?.role === 'bu_admin') {
+        if (!owner) {
+          return reply.code(403).send({
+            error: 'Cannot verify key ownership; only organization administrators may revoke orphaned keys',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
         if (owner.buId !== authUser.buId) {
           return reply.code(403).send({
             error: 'BU admins can only revoke keys for users in their own business unit',
@@ -1945,7 +2001,13 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           });
         }
       }
-      if (owner && authUser?.role === 'team_manager') {
+      if (authUser?.role === 'team_manager') {
+        if (!owner) {
+          return reply.code(403).send({
+            error: 'Cannot verify key ownership; only organization administrators may revoke orphaned keys',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
         if (owner.teamId !== authUser.teamId) {
           return reply.code(403).send({
             error: 'Team managers can only revoke keys for users in their own team',

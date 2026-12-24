@@ -231,8 +231,13 @@ class _GatewayTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class FallbackSelectionTests(_GatewayTestCase):
+    def _seed_active(self, *model_ids: str) -> None:
+        for mid in model_ids:
+            self.redis.hashes.setdefault(f"agy:model:{mid}", {"enabled": "true"})
+
     async def test_saved_chain_replaces_the_fixed_list_and_keeps_its_order(self) -> None:
         self.redis.hashes["agy:model:gemini-4-argon"] = _saved("gemini-4-hydrogen", "gemini-4-carbon")
+        self._seed_active("gemini-4-hydrogen", "gemini-4-carbon")
         for call_type in ("agenerate_content", "agenerate_content_stream", "acompletion"):
             with self.subTest(call_type=call_type):
                 data = await self._ask(call_type=call_type)
@@ -256,6 +261,8 @@ class FallbackSelectionTests(_GatewayTestCase):
                     "lifecycle_status": "pilot",
                     "pilot_team_ids": '["team-pilot"]',
                 },
+                "agy:model:gemini-4-hydrogen": {"enabled": "true"},
+                "agy:model:claude-haiku-5-5": {"enabled": "true"},
             }
         )
         data = await self._ask()
@@ -271,6 +278,9 @@ class FallbackSelectionTests(_GatewayTestCase):
             with self.subTest(scope=scope):
                 self.redis.hashes = {
                     "agy:model:gemini-4-argon": _saved(*chain),
+                    "agy:model:gemini-4-carbon": {"enabled": "true"},
+                    "agy:model:gemini-4-neon": {"enabled": "true"},
+                    "agy:model:gemini-4-hydrogen": {"enabled": "true"},
                     f"agy:policy:{scope}": {
                         "allowed_models_json": '["gemini-4-argon","gemini-4-neon"]'
                     },
@@ -279,6 +289,7 @@ class FallbackSelectionTests(_GatewayTestCase):
 
     async def test_fixed_list_applies_without_a_saved_chain_under_the_same_rules(self) -> None:
         self.redis.hashes["agy:model:gemini-4-argon"] = _saved()
+        self._seed_active("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen")
         data = await self._ask()
         self.assertEqual(
             data["fallbacks"], ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
@@ -309,6 +320,7 @@ class FallbackSelectionTests(_GatewayTestCase):
                     "downgrade_target_model_id": "gemini-4-neon",
                 },
                 "agy:model:gemini-4-neon": _saved("claude-haiku-5-5"),
+                "agy:model:claude-haiku-5-5": {"enabled": "true"},
             }
         )
         data = await self._ask()
@@ -316,6 +328,7 @@ class FallbackSelectionTests(_GatewayTestCase):
 
     async def test_a_fallback_may_not_exceed_the_cost_limit_for_one_request(self) -> None:
         self.redis.hashes["agy:model:gemini-4-hydrogen"] = _saved("gemini-4-argon", "gemini-4-neon")
+        self._seed_active("gemini-4-argon", "gemini-4-neon")
         self.redis.hashes["agy:policy:team:team-a"] = {"max_cost_usd_per_request": "0.07"}
         # 4,096 output tokens cost $0.031 on hydrogen, $0.061 on neon and $0.082 on argon.
         data = await self._ask("gemini-4-hydrogen", generationConfig={"maxOutputTokens": 4096})
@@ -373,17 +386,22 @@ class FallbackSelectionTests(_GatewayTestCase):
         self.assertEqual(log.call_args.args[1], "Fallback models are not used on this route")
         self.assertEqual(data["metadata"]["_agy_ctx"]["fallback_models"], [])
 
-    async def test_a_key_over_its_own_limit_is_not_tried_on_other_models(self) -> None:
-        # LiteLLM calls the hook again for each model on the fixed list while it handles its refusal.
-        refusal = RuntimeError("Rate limit exceeded")
-        refusal.status_code = 429  # type: ignore[attr-defined]
-        with self.assertRaises(RuntimeError) as err:
-            try:
-                raise refusal
-            except RuntimeError:
-                await self._ask("gemini-4-carbon")
-        self.assertIs(err.exception, refusal)
-        self.assertEqual(self.redis.evals, [])  # so no budget was reserved for that try
+    async def test_reentry_does_not_double_reserve_and_unrelated_exc_info_does_not_poison_precall(
+        self,
+    ) -> None:
+        # Unrelated caught 429 in sys.exc_info() must NOT poison a fresh async_pre_call_hook call
+        unrelated = RuntimeError("Unrelated 429")
+        unrelated.status_code = 429  # type: ignore[attr-defined]
+        try:
+            raise unrelated
+        except RuntimeError:
+            first = await self._ask("gemini-4-carbon")
+        self.assertEqual(len(self.redis.evals), 1)
+
+        # Re-entering async_pre_call_hook on a request that already has _agy_ctx must NOT reserve twice
+        second = await self.gateway.async_pre_call_hook(_user(), None, first, "agenerate_content")
+        self.assertIs(second, first)
+        self.assertEqual(len(self.redis.evals), 1)
 
 
 class FallbackBillingTests(_GatewayTestCase):

@@ -35,7 +35,7 @@ import {
   type User,
   type UserRole,
 } from '@agy/shared';
-import type { ModelSpendAggregateRow, UsageAnalyticsBucketRow } from '../db/repository.js';
+import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
   getLocalMidnightIsoInTz,
   getMonthKey,
@@ -265,6 +265,107 @@ export interface CommitmentsUtilizationResult {
   };
 }
 
+class RebalanceInsufficientHeadroomError extends Error {
+  public readonly availableHeadroomUsd: number;
+  public readonly fromMonthlyUsdLimit: number;
+  public readonly fromSpendUsd: number;
+  constructor(params: {
+    message: string;
+    availableHeadroomUsd: number;
+    fromMonthlyUsdLimit: number;
+    fromSpendUsd: number;
+  }) {
+    super(params.message);
+    this.name = 'RebalanceInsufficientHeadroomError';
+    this.availableHeadroomUsd = params.availableHeadroomUsd;
+    this.fromMonthlyUsdLimit = params.fromMonthlyUsdLimit;
+    this.fromSpendUsd = params.fromSpendUsd;
+  }
+}
+
+class RebalancePreconditionError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'RebalancePreconditionError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+let rebalanceLockChain: Promise<unknown> = Promise.resolve();
+async function withRebalanceLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = rebalanceLockChain;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  rebalanceLockChain = prev.then(() => gate);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+function emptyCommitmentsUtilizationResult(billingMonth: string): CommitmentsUtilizationResult {
+  return {
+    billingMonth,
+    commitments: [],
+    summary: {
+      activePoolsCount: 0,
+      totalMonthlyCommitmentUsd: 0,
+      totalRealizedSpendUsd: 0,
+      totalIdleWasteUsd: 0,
+      totalEstimatedDiscountSavingsUsd: 0,
+      overallUtilizationPct: 0,
+    },
+  };
+}
+
+function poolMatchesBucket(
+  pool: CommitmentPool,
+  bucket: { usageDate: string; modelId: string; provider: ModelProvider; displayName: string },
+): boolean {
+  const fromDate = String(pool.effectiveFrom ?? '').slice(0, 10);
+  if (fromDate && bucket.usageDate < fromDate) return false;
+  const toDate = pool.effectiveTo ? String(pool.effectiveTo).slice(0, 10) : '';
+  if (toDate && bucket.usageDate > toDate) return false;
+
+  const normPoolProvider = normalizeProviderForCommitment(pool.provider);
+  const normModelProvider = normalizeProviderForCommitment(bucket.provider);
+  if (normPoolProvider !== 'all' && normPoolProvider !== normModelProvider) {
+    return false;
+  }
+  const familyLower = pool.modelFamily?.trim().toLowerCase() ?? '';
+  if (familyLower) {
+    if (
+      !bucket.modelId.toLowerCase().includes(familyLower) &&
+      !bucket.displayName.toLowerCase().includes(familyLower)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function compareCommitmentPoolPriority(a: CommitmentPool, b: CommitmentPool): number {
+  const aHasFamily = Boolean(a.modelFamily?.trim());
+  const bHasFamily = Boolean(b.modelFamily?.trim());
+  if (aHasFamily !== bHasFamily) return aHasFamily ? -1 : 1;
+
+  const aSpecificProvider = normalizeProviderForCommitment(a.provider) !== 'all';
+  const bSpecificProvider = normalizeProviderForCommitment(b.provider) !== 'all';
+  if (aSpecificProvider !== bSpecificProvider) return aSpecificProvider ? -1 : 1;
+
+  const discDiff = (b.discountPct ?? 0) - (a.discountPct ?? 0);
+  if (Math.abs(discDiff) > 1e-9) return discDiff;
+
+  return a.commitmentId.localeCompare(b.commitmentId);
+}
+
 async function computeCommitmentsUtilization(
   services: AppServices,
   opsSettings: OpsSettings,
@@ -276,57 +377,114 @@ async function computeCommitmentsUtilization(
     opsSettings.billingCycleStartDay ?? 1,
   );
   const { monthKey, monthStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+  const { startDate: monthStartDate, nextStartDate } = getBillingMonthBounds(
+    monthKey,
+    billingCycleStartDay,
+  );
+  const monthEndDate = addDaysToDateKey(nextStartDate, -1);
+  const nextMonthStartIso = getLocalMidnightIsoInTz(nextStartDate, timeZone);
 
-  const [pools, catalog, sqlModelRows, bqModelRows] = await Promise.all([
+  const [allPools, catalog, orgs, allUsers] = await Promise.all([
     services.repo.listCommitmentPools(filter),
     services.repo.listModels(),
-    services.repo.getModelSpendBreakdown(monthStartIso),
-    services.bqTelemetry.isFinOpsEnabled
-      ? services.bqTelemetry.getModelSpendBreakdown(monthStartIso).catch(() => [] as ModelSpendAggregateRow[])
-      : Promise.resolve([] as ModelSpendAggregateRow[]),
+    services.repo.listOrganizations(),
+    services.repo.listUsers(),
   ]);
+  const primaryOrgId = orgs[0]?.orgId ?? '';
+
+  const dayKeys: string[] = [];
+  for (let d = monthStartDate; d <= monthEndDate; d = addDaysToDateKey(d, 1)) {
+    dayKeys.push(d);
+  }
+
+  // Fetch unified telemetry (Gateway SQL/BQ + Direct Vertex PAYG) for the exact billing month
+  const unified = await fetchUnifiedTelemetry({
+    services,
+    opsSettings,
+    users: allUsers,
+    catalog,
+    primaryOrgId,
+    source: 'all',
+    windowKeys: dayKeys,
+    fetchSinceIso: monthStartIso,
+    fetchUntilIso: nextMonthStartIso,
+    includeHeatmap: false,
+    includeHourly: false,
+    hourlySinceIso: monthStartIso,
+    hourlyUntilIso: nextMonthStartIso,
+    filter: {},
+    providerFilter: 'all',
+    allowOrgWideLitellm: false,
+    now,
+  });
 
   const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
 
-  // Merge SQL & BigQuery model spend (taking max per canonical modelId to never under-report or double-count)
-  const spendByCanonicalModel = new Map<string, number>();
-  const accumulateRows = (rows: readonly ModelSpendAggregateRow[]) => {
-    const localMap = new Map<string, number>();
-    for (const r of rows) {
-      const lower = (r.modelId || '').trim().toLowerCase();
-      if (!lower || lower.startsWith('__agy_probe_')) continue;
-      const canonical = resolveModelAlias(r.modelId);
-      const usd = microUsdToUsd(r.costMicroUsd);
-      localMap.set(canonical, (localMap.get(canonical) ?? 0) + usd);
+  // Aggregate non-probe spend by (usageDate, canonicalModelId) across Gateway + Direct Vertex
+  const datedModelSpend = new Map<
+    string,
+    { usageDate: string; modelId: string; provider: ModelProvider; displayName: string; usd: number }
+  >();
+  for (const b of unified.activeBuckets) {
+    if (isInternalProbeBucket(b)) continue;
+    if (b.usageDate < monthStartDate || b.usageDate > monthEndDate) continue;
+    const cost = computeUsageCost(b, catalogById);
+    if (cost.totalUsd <= 0) continue;
+    const key = `${b.usageDate}|${cost.resolvedModel}`;
+    const existing = datedModelSpend.get(key);
+    if (existing) {
+      existing.usd += cost.totalUsd;
+    } else {
+      datedModelSpend.set(key, {
+        usageDate: b.usageDate,
+        modelId: cost.resolvedModel,
+        provider: inferModelProvider(cost.resolvedModel, catalogById),
+        displayName: catalogById.get(cost.resolvedModel)?.displayName ?? cost.resolvedModel,
+        usd: cost.totalUsd,
+      });
     }
-    for (const [mId, usd] of localMap.entries()) {
-      spendByCanonicalModel.set(mId, Math.max(spendByCanonicalModel.get(mId) ?? 0, usd));
-    }
-  };
-  accumulateRows(sqlModelRows);
-  accumulateRows(bqModelRows);
+  }
 
-  const enriched: EnrichedCommitmentPool[] = pools.map((pool) => {
-    const normPoolProvider = normalizeProviderForCommitment(pool.provider);
-    const familyLower = pool.modelFamily?.trim().toLowerCase() ?? '';
-    let realizedSpendUsd = 0;
-    const matchedModelIds: string[] = [];
+  // Attribute each (usageDate, modelId) bucket to AT MOST ONE winning active pool
+  // (most specific modelFamily -> specific provider -> highest discount -> commitmentId),
+  // eliminating double-counting across overlapping active commitment pools.
+  const activePoolList = allPools
+    .filter((p) => p.status === 'active')
+    .sort(compareCommitmentPoolPriority);
+  const inactivePoolList = allPools
+    .filter((p) => p.status !== 'active')
+    .sort(compareCommitmentPoolPriority);
 
-    for (const [modelId, usd] of spendByCanonicalModel.entries()) {
-      const provider = inferModelProvider(modelId, catalogById);
-      const normModelProvider = normalizeProviderForCommitment(provider);
-      if (normPoolProvider !== 'all' && normPoolProvider !== normModelProvider) {
-        continue;
-      }
-      if (familyLower) {
-        const displayName = (catalogById.get(modelId)?.displayName ?? '').toLowerCase();
-        if (!modelId.toLowerCase().includes(familyLower) && !displayName.includes(familyLower)) {
-          continue;
-        }
-      }
-      realizedSpendUsd += usd;
-      matchedModelIds.push(modelId);
+  const realizedByPoolId = new Map<string, number>();
+  const matchedModelsByPoolId = new Map<string, Set<string>>();
+  for (const pool of allPools) {
+    realizedByPoolId.set(pool.commitmentId, 0);
+    matchedModelsByPoolId.set(pool.commitmentId, new Set<string>());
+  }
+
+  for (const bucket of datedModelSpend.values()) {
+    const winningActive = activePoolList.find((pool) => poolMatchesBucket(pool, bucket));
+    if (winningActive) {
+      realizedByPoolId.set(
+        winningActive.commitmentId,
+        (realizedByPoolId.get(winningActive.commitmentId) ?? 0) + bucket.usd,
+      );
+      matchedModelsByPoolId.get(winningActive.commitmentId)!.add(bucket.modelId);
+      continue;
     }
+    const winningInactive = inactivePoolList.find((pool) => poolMatchesBucket(pool, bucket));
+    if (winningInactive) {
+      realizedByPoolId.set(
+        winningInactive.commitmentId,
+        (realizedByPoolId.get(winningInactive.commitmentId) ?? 0) + bucket.usd,
+      );
+      matchedModelsByPoolId.get(winningInactive.commitmentId)!.add(bucket.modelId);
+    }
+  }
+
+  const enriched: EnrichedCommitmentPool[] = allPools.map((pool) => {
+    const realizedSpendUsd = realizedByPoolId.get(pool.commitmentId) ?? 0;
+    const matchedModelIds = Array.from(matchedModelsByPoolId.get(pool.commitmentId) ?? []).sort();
 
     const commitUsd = Math.max(0, pool.monthlyCommitmentUsd);
     const realizedRounded = Number(realizedSpendUsd.toFixed(4));
@@ -349,11 +507,19 @@ async function computeCommitmentsUtilization(
       idleWasteUsd,
       overageUsd,
       estimatedDiscountSavingsUsd,
-      matchedModelIds: matchedModelIds.sort(),
+      matchedModelIds,
     };
   });
 
-  const activePools = enriched.filter((p) => p.status === 'active');
+  // Only count active pools whose effective date range overlaps the current billing month
+  const activePools = enriched.filter((p) => {
+    if (p.status !== 'active') return false;
+    const fromDate = String(p.effectiveFrom ?? '').slice(0, 10);
+    const toDate = p.effectiveTo ? String(p.effectiveTo).slice(0, 10) : '';
+    if (fromDate && fromDate > monthEndDate) return false;
+    if (toDate && toDate < monthStartDate) return false;
+    return true;
+  });
   const totalMonthlyCommitmentUsd = Number(
     activePools.reduce((sum, p) => sum + Math.max(0, p.monthlyCommitmentUsd), 0).toFixed(2),
   );
@@ -447,23 +613,44 @@ async function computePeriodChargebackSnapshot(
     normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
   );
   const periodEnd = addDaysToDateKey(nextStartDate, -1);
-  const filter = {
-    buId: scopeFilter?.buId,
-    sinceIso: getLocalMidnightIsoInTz(periodStart, timeZone),
-  };
+  const sinceIso = getLocalMidnightIsoInTz(periodStart, timeZone);
+  const untilIso = getLocalMidnightIsoInTz(nextStartDate, timeZone);
+  const windowKeys: string[] = [];
+  for (let d = periodStart; d <= periodEnd; d = addDaysToDateKey(d, 1)) {
+    windowKeys.push(d);
+  }
 
-  const [tree, catalog, rawBuckets] = await Promise.all([
+  const [tree, catalog, allUsers] = await Promise.all([
     buildHierarchyTree(services, { includeUsers: false }),
     services.repo.listModels(),
-    services.bqTelemetry.isFinOpsEnabled
-      ? services.bqTelemetry
-          .getUsageAnalyticsBuckets(filter, timeZone)
-          .catch(() => services.repo.getUsageAnalyticsBuckets(filter, timeZone))
-      : services.repo.getUsageAnalyticsBuckets(filter, timeZone),
+    services.repo.listUsers(scopeFilter?.buId ? { buId: scopeFilter.buId } : undefined),
   ]);
 
-  const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
   const primaryOrg = tree.organizations[0];
+  const unified = await fetchUnifiedTelemetry({
+    services,
+    opsSettings,
+    users: allUsers,
+    catalog,
+    primaryOrgId: primaryOrg?.orgId ?? '',
+    source: 'all',
+    windowKeys,
+    fetchSinceIso: sinceIso,
+    fetchUntilIso: untilIso,
+    includeHeatmap: false,
+    includeHourly: false,
+    hourlySinceIso: sinceIso,
+    hourlyUntilIso: untilIso,
+    filter: {
+      buId: scopeFilter?.buId,
+    },
+    providerFilter: 'all',
+    allowOrgWideLitellm: false,
+    now: new Date(),
+  });
+  const rawBuckets = unified.activeBuckets;
+
+  const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
   const visibleBus = (primaryOrg?.businessUnits ?? []).filter((b) =>
     scopeFilter?.buId ? b.buId === scopeFilter.buId : true,
   );
@@ -960,6 +1147,29 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     const input = parseOrReply(CreateModelPricingHistoryInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
+    // Reject backdated rate-card mutations that would retroactively alter any locked billing period.
+    const [closures, opsSettings] = await Promise.all([
+      services.repo.listBillingPeriodClosures(),
+      services.repo.getOpsSettings(),
+    ]);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(
+      opsSettings.billingCycleStartDay ?? 1,
+    );
+    const effectiveFromDate = String(input.effectiveFrom ?? '').slice(0, 10);
+    const conflictingLock = closures.find((c) => {
+      if (c.status !== 'locked') return false;
+      const { nextStartDate } = getBillingMonthBounds(c.billingMonth, billingCycleStartDay);
+      const periodEnd = addDaysToDateKey(nextStartDate, -1);
+      return effectiveFromDate <= periodEnd;
+    });
+    if (conflictingLock) {
+      return reply.code(409).send({
+        error: `Cannot create rate card effective '${effectiveFromDate}' because billing period '${conflictingLock.billingMonth}' is locked. Unlock the period first or choose an effective date after the locked period.`,
+        code: 'PERIOD_LOCKED',
+        billingMonth: conflictingLock.billingMonth,
+      });
+    }
+
     const actorEmail = resolveActorEmail(req, 'ops-admin');
     const created = await services.repo.insertModelPricingHistory({
       ...input,
@@ -1296,6 +1506,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
             scopeId,
             now,
             billingCycleStartDay,
+            timeZone,
           ),
         );
         return microUsdToUsd(micro + inflight);
@@ -1313,6 +1524,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
             scopeId,
             now,
             billingCycleStartDay,
+            timeZone,
           ),
         );
         return microUsdToUsd(micro + inflight);
@@ -1330,6 +1542,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
             scopeId,
             now,
             billingCycleStartDay,
+            timeZone,
           ),
         );
         return microUsdToUsd(micro + inflight);
@@ -1346,6 +1559,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
           scopeId,
           now,
           billingCycleStartDay,
+          timeZone,
         ),
       );
       return microUsdToUsd(micro + inflight);
@@ -1398,19 +1612,147 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     }
 
     const actorEmail = resolveActorEmail(req, 'ops-admin');
-    const { updatedFrom, updatedTo } = await services.repo.withTransaction(async () => {
-      const nextFrom = await services.repo.upsertBudgetPolicy(
-        input.fromScopeType,
-        input.fromScopeId,
-        buildPreservedPolicyPatch(fromPolicy, fromNewLimitUsd, actorEmail),
+    const enforcementScopeFor = (scopeType: ScopeType) =>
+      scopeType === 'org'
+        ? ('org_monthly' as const)
+        : scopeType === 'bu'
+          ? ('bu_monthly' as const)
+          : scopeType === 'team'
+            ? ('team_monthly' as const)
+            : ('user_monthly' as const);
+
+    let txResult: {
+      previousFromPolicy: BudgetPolicy;
+      previousToPolicy: BudgetPolicy;
+      updatedFrom: BudgetPolicy;
+      updatedTo: BudgetPolicy;
+      verifiedFromSpendUsd: number;
+      verifiedAvailableHeadroomUsd: number;
+    };
+    try {
+      txResult = await withRebalanceLock(async () =>
+        services.repo.withTransaction(async () => {
+          const freshFromPolicy = await services.repo.getBudgetPolicy(
+            input.fromScopeType,
+            input.fromScopeId,
+          );
+          const freshToPolicy = await services.repo.getBudgetPolicy(
+            input.toScopeType,
+            input.toScopeId,
+          );
+          if (!freshFromPolicy) {
+            throw new RebalancePreconditionError(
+              404,
+              'POLICY_NOT_FOUND',
+              `No budget policy exists for source scope ${input.fromScopeType}:${input.fromScopeId}`,
+            );
+          }
+          if (!freshToPolicy) {
+            throw new RebalancePreconditionError(
+              404,
+              'POLICY_NOT_FOUND',
+              `No budget policy exists for destination scope ${input.toScopeType}:${input.toScopeId}`,
+            );
+          }
+          if (freshFromPolicy.monthlyUncapped) {
+            throw new RebalancePreconditionError(
+              400,
+              'SOURCE_SCOPE_UNCAPPED',
+              `Cannot rebalance cap from uncapped source scope ${input.fromScopeType}:${input.fromScopeId}`,
+            );
+          }
+          if (freshToPolicy.monthlyUncapped) {
+            throw new RebalancePreconditionError(
+              400,
+              'TARGET_SCOPE_UNCAPPED',
+              `Cannot rebalance cap into uncapped destination scope ${input.toScopeType}:${input.toScopeId}`,
+            );
+          }
+
+          const freshSqlSpendMicro = await services.repo.getSingleScopeSpendMicroUsd(
+            enforcementScopeFor(input.fromScopeType),
+            input.fromScopeId,
+            monthStartIso,
+          );
+          const freshInflightMicro = services.budgetEngine.getLocalInflightMicroUsd(
+            enforcementScopeFor(input.fromScopeType),
+            input.fromScopeId,
+            now,
+            billingCycleStartDay,
+            timeZone,
+          );
+          const verifiedFromSpendUsd = Math.max(
+            fromSpendUsd,
+            microUsdToUsd(freshSqlSpendMicro + freshInflightMicro),
+          );
+          const verifiedAvailableHeadroomUsd = Number(
+            Math.max(0, freshFromPolicy.monthlyUsdLimit - verifiedFromSpendUsd).toFixed(4),
+          );
+
+          if (input.amountUsd > verifiedAvailableHeadroomUsd + 1e-6) {
+            throw new RebalanceInsufficientHeadroomError({
+              message: `Insufficient unspent headroom in source scope '${fromEntity.name}': requested $${input.amountUsd.toFixed(2)}, available headroom is $${verifiedAvailableHeadroomUsd.toFixed(2)} (cap $${freshFromPolicy.monthlyUsdLimit.toFixed(2)}, spent $${verifiedFromSpendUsd.toFixed(2)})`,
+              availableHeadroomUsd: verifiedAvailableHeadroomUsd,
+              fromMonthlyUsdLimit: freshFromPolicy.monthlyUsdLimit,
+              fromSpendUsd: Number(verifiedFromSpendUsd.toFixed(4)),
+            });
+          }
+
+          const txFromNewLimitUsd = Number(
+            Math.max(0, freshFromPolicy.monthlyUsdLimit - input.amountUsd).toFixed(4),
+          );
+          const txToNewLimitUsd = Number(
+            (freshToPolicy.monthlyUsdLimit + input.amountUsd).toFixed(4),
+          );
+
+          const nextFrom = await services.repo.upsertBudgetPolicy(
+            input.fromScopeType,
+            input.fromScopeId,
+            buildPreservedPolicyPatch(freshFromPolicy, txFromNewLimitUsd, actorEmail),
+          );
+          const nextTo = await services.repo.upsertBudgetPolicy(
+            input.toScopeType,
+            input.toScopeId,
+            buildPreservedPolicyPatch(freshToPolicy, txToNewLimitUsd, actorEmail),
+          );
+          return {
+            previousFromPolicy: freshFromPolicy,
+            previousToPolicy: freshToPolicy,
+            updatedFrom: nextFrom,
+            updatedTo: nextTo,
+            verifiedFromSpendUsd,
+            verifiedAvailableHeadroomUsd,
+          };
+        }),
       );
-      const nextTo = await services.repo.upsertBudgetPolicy(
-        input.toScopeType,
-        input.toScopeId,
-        buildPreservedPolicyPatch(toPolicy, toNewLimitUsd, actorEmail),
-      );
-      return { updatedFrom: nextFrom, updatedTo: nextTo };
-    });
+    } catch (err) {
+      if (err instanceof RebalanceInsufficientHeadroomError) {
+        return reply.code(400).send({
+          error: err.message,
+          code: 'INSUFFICIENT_HEADROOM',
+          availableHeadroomUsd: err.availableHeadroomUsd,
+          requestedAmountUsd: input.amountUsd,
+          fromMonthlyUsdLimit: err.fromMonthlyUsdLimit,
+          fromSpendUsd: err.fromSpendUsd,
+        });
+      }
+      if (err instanceof RebalancePreconditionError) {
+        return reply.code(err.statusCode).send({
+          error: err.message,
+          code: err.code,
+        });
+      }
+      throw err;
+    }
+
+    const {
+      previousFromPolicy,
+      previousToPolicy,
+      updatedFrom,
+      updatedTo,
+      verifiedFromSpendUsd,
+      verifiedAvailableHeadroomUsd,
+    } = txResult;
 
     await Promise.all([
       services.budgetEngine.syncPolicyToRedis(updatedFrom),
@@ -1421,17 +1763,17 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
       action: 'budget.rebalanced',
       targetType: 'budget_rebalance',
       targetId: `${input.fromScopeType}:${input.fromScopeId}->${input.toScopeType}:${input.toScopeId}`,
-      summary: `Rebalanced $${input.amountUsd.toFixed(2)} from ${fromEntity.name} ($${fromPolicy.monthlyUsdLimit} -> $${updatedFrom.monthlyUsdLimit}) to ${toEntity.name} ($${toPolicy.monthlyUsdLimit} -> $${updatedTo.monthlyUsdLimit}): ${input.reason}`,
+      summary: `Rebalanced $${input.amountUsd.toFixed(2)} from ${fromEntity.name} ($${previousFromPolicy.monthlyUsdLimit} -> $${updatedFrom.monthlyUsdLimit}) to ${toEntity.name} ($${previousToPolicy.monthlyUsdLimit} -> $${updatedTo.monthlyUsdLimit}): ${input.reason}`,
       before: {
         from: {
           scopeType: input.fromScopeType,
           scopeId: input.fromScopeId,
-          monthlyUsdLimit: fromPolicy.monthlyUsdLimit,
+          monthlyUsdLimit: previousFromPolicy.monthlyUsdLimit,
         },
         to: {
           scopeType: input.toScopeType,
           scopeId: input.toScopeId,
-          monthlyUsdLimit: toPolicy.monthlyUsdLimit,
+          monthlyUsdLimit: previousToPolicy.monthlyUsdLimit,
         },
       },
       after: {
@@ -1460,9 +1802,9 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
         scopeType: input.fromScopeType,
         scopeId: input.fromScopeId,
         scopeName: fromEntity.name,
-        currentSpendUsd: Number(fromSpendUsd.toFixed(4)),
-        availableHeadroomUsd,
-        previousMonthlyUsdLimit: fromPolicy.monthlyUsdLimit,
+        currentSpendUsd: Number(verifiedFromSpendUsd.toFixed(4)),
+        availableHeadroomUsd: verifiedAvailableHeadroomUsd,
+        previousMonthlyUsdLimit: previousFromPolicy.monthlyUsdLimit,
         newMonthlyUsdLimit: updatedFrom.monthlyUsdLimit,
         policy: updatedFrom,
       },
@@ -1471,7 +1813,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
         scopeId: input.toScopeId,
         scopeName: toEntity.name,
         currentSpendUsd: Number(toSpendUsd.toFixed(4)),
-        previousMonthlyUsdLimit: toPolicy.monthlyUsdLimit,
+        previousMonthlyUsdLimit: previousToPolicy.monthlyUsdLimit,
         newMonthlyUsdLimit: updatedTo.monthlyUsdLimit,
         policy: updatedTo,
       },
@@ -1500,12 +1842,8 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
       billingCycleStartDay,
     );
 
-    const { todayKey, sinceIso, dayKeys, rangeStartDate, rangeEndDate } = resolveUsageWindow(
-      query,
-      now,
-      timeZone,
-      billingCycleStartDay,
-    );
+    const { todayKey, sinceIso, untilIso, dayKeys, rangeStartDate, rangeEndDate } =
+      resolveUsageWindow(query, now, timeZone, billingCycleStartDay);
     const targetBillingMonth =
       query.month ??
       getMonthKey(new Date(`${rangeEndDate}T00:00:00Z`), 'UTC', billingCycleStartDay);
@@ -1513,7 +1851,11 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
       addDaysToDateKey(todayKey, -FORECAST_HISTORY_DAYS),
       timeZone,
     );
-    const fetchSinceIso = [sinceIso, monthStartIso, forecastSinceIso].sort()[0];
+    const isHistoricalWindow = rangeEndDate < todayKey;
+    const fetchSinceIso = isHistoricalWindow
+      ? sinceIso
+      : [sinceIso, monthStartIso, forecastSinceIso].sort()[0];
+    const fetchUntilIso = isHistoricalWindow ? untilIso : undefined;
 
     const [tree, catalog, allOrgUsers, existingClosure] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser: auth.authUser }),
@@ -1581,17 +1923,22 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     const scopedUsers = scopedAllUsers.filter((u) => u.status === 'active');
     const scopedUserIds = new Set(scopedUsers.map((u) => u.userId));
 
+    const omitOrgCommitments =
+      auth.authUser?.role === 'bu_admin' || auth.authUser?.role === 'team_manager';
+
     const [unified, commitmentsRes, periodSnapshot] = await Promise.all([
       fetchUnifiedTelemetry({
         services,
         opsSettings,
         users: scopedAllUsers,
         catalog,
-        primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+        primaryOrgId: primaryOrg?.orgId ?? '',
         source: 'all',
         windowKeys: dayKeys,
         fetchSinceIso,
+        fetchUntilIso,
         hourlySinceIso: sinceIso,
+        hourlyUntilIso: untilIso,
         filter: {
           orgId: scopeType === 'org' ? scopeId : undefined,
           buId: scopeType === 'bu' ? scopeId : undefined,
@@ -1601,7 +1948,9 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
         allowOrgWideLitellm: false,
         now,
       }),
-      computeCommitmentsUtilization(services, opsSettings, { status: 'active' }, now),
+      omitOrgCommitments
+        ? Promise.resolve(emptyCommitmentsUtilizationResult(targetBillingMonth))
+        : computeCommitmentsUtilization(services, opsSettings, { status: 'active' }, now),
       computePeriodChargebackSnapshot(
         services,
         targetBillingMonth,

@@ -817,7 +817,7 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     });
     expect(badVerifyRes.statusCode).toBe(401);
 
-    const validCode = generateTotpCode(secretBase32);
+    const validCode = generateTotpCode(secretBase32, Date.now(), { stepOffset: -1 });
     const verifyRes = await built.app.inject({
       method: 'POST',
       url: '/api/v1/auth/mfa/verify',
@@ -840,29 +840,29 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     });
     expect(extractSessionCookie(loginNeedMfa.headers['set-cookie'])).toBe('');
 
-    // 4. Login with valid TOTP (testing ±1 step window compatibility) -> 200 + session cookie
-    const prevStepCode = generateTotpCode(secretBase32, Date.now(), { stepOffset: -1 });
+    // 4. Login with valid TOTP (testing fresh step after enrollment stepOffset=-1) -> 200 + session cookie
+    const nextStepCode = generateTotpCode(secretBase32, Date.now(), { stepOffset: 0 });
     const loginWithMfa = await built.app.inject({
       method: 'POST',
       url: '/api/v1/auth/login',
       payload: {
         email: localUser.email,
         password: localPassword,
-        totpCode: prevStepCode,
+        totpCode: nextStepCode,
       },
     });
     expect(loginWithMfa.statusCode).toBe(200);
     const mfaCookie = extractSessionCookie(loginWithMfa.headers['set-cookie']);
     expect(mfaCookie).toContain(`${SESSION_COOKIE_NAME}=`);
 
-    // 5. Disable MFA (requires currentPassword + valid TOTP)
+    // 5. Disable MFA (requires currentPassword + valid next-step TOTP)
     const disableRes = await built.app.inject({
       method: 'POST',
       url: '/api/v1/auth/mfa/disable',
       headers: { cookie: mfaCookie },
       payload: {
         currentPassword: localPassword,
-        totpCode: generateTotpCode(secretBase32),
+        totpCode: generateTotpCode(secretBase32, Date.now(), { stepOffset: 1 }),
       },
     });
     expect(disableRes.statusCode).toBe(200);

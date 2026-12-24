@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -95,6 +96,7 @@ export interface RequestAuthContext {
   tokenId?: string;
   role?: UserRole;
   buId?: string | null;
+  teamId?: string | null;
   scopes?: string[];
 }
 
@@ -381,7 +383,11 @@ function checkMustChangePassword(
   if (MUST_CHANGE_PASSWORD_EXEMPT_PATHS.has(pathname)) {
     return null;
   }
-  if (authUser.mustChangePassword === true && getRequestAuthMethod(req) === 'password') {
+  const authMethod = getRequestAuthMethod(req);
+  if (
+    authUser.mustChangePassword === true &&
+    (authMethod === 'password' || authMethod === 'break_glass')
+  ) {
     return reply.code(403).send({
       error: 'PASSWORD_CHANGE_REQUIRED',
       code: 'PASSWORD_CHANGE_REQUIRED',
@@ -806,6 +812,183 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   return null;
 }
 
+const PAT_SCOPE_ALWAYS_ALLOWED_PATHS = new Set([
+  '/api/v1/health',
+  '/api/v1/portal/whoami',
+  '/api/v1/ops/capabilities',
+]);
+
+const PAT_SCOPE_ROUTE_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  budgets: ['/api/v1/budgets', '/api/v1/topups', '/api/v1/gateway/simulate'],
+  models: ['/api/v1/models', '/api/v1/model-credentials'],
+  analytics: ['/api/v1/analytics', '/api/v1/overview', '/api/v1/home', '/api/v1/series'],
+  finops: [
+    '/api/v1/finops',
+    '/api/v1/analytics',
+    '/api/v1/overview',
+    '/api/v1/home',
+    '/api/v1/series',
+  ],
+  logs: ['/api/v1/logs', '/api/v1/inbox'],
+  identity: [
+    '/api/v1/identity',
+    '/api/v1/service-accounts',
+    '/api/v1/access-reviews',
+    '/api/v1/keys',
+    '/api/v1/broker/devices',
+    '/api/v1/auth/api-tokens',
+    '/api/v1/roles/matrix',
+  ],
+  users: [
+    '/api/v1/users',
+    '/api/v1/hierarchy/users',
+    '/api/v1/keys',
+    '/api/v1/broker/devices',
+    '/api/v1/portal',
+  ],
+  hierarchy: ['/api/v1/hierarchy', '/api/v1/users'],
+  ops: ['/api/v1/ops', '/api/v1/onboarding', '/api/v1/health', '/api/v1/setup'],
+};
+
+function pathnameMatchesPrefix(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+/**
+ * Evaluates whether a Personal Access Token's granular `scopes` permit `method` on `pathname`.
+ * Supports wildcard scopes (`*`, `admin:*`), action-prefixed (`read:users`, `write:budgets`),
+ * and domain-prefixed (`budgets:write`, `finops:read`, `models:*`) formats.
+ * An empty `scopes` array inherits the token's RBAC role without additional domain narrowing.
+ */
+export function isRouteAllowedByPatScopes(
+  scopes: readonly string[],
+  method: string,
+  pathname: string,
+): boolean {
+  if (scopes.length === 0) {
+    return true;
+  }
+  const m = method.toUpperCase();
+  const isReadMethod = m === 'GET' || m === 'HEAD';
+  if (isReadMethod && PAT_SCOPE_ALWAYS_ALLOWED_PATHS.has(pathname)) {
+    return true;
+  }
+
+  for (const rawScope of scopes) {
+    const scope = rawScope.trim().toLowerCase();
+    if (!scope) continue;
+
+    if (scope === '*' || scope === '*:*' || scope === 'admin:*' || scope === 'admin:write' || scope === 'admin') {
+      return true;
+    }
+    if (scope === 'admin:read' || scope === 'read:*' || scope === 'read:all' || scope === 'read') {
+      if (isReadMethod) return true;
+      continue;
+    }
+    if (scope === 'write:*' || scope === 'write:all' || scope === 'write') {
+      return true;
+    }
+
+    let domain = '';
+    let access: 'read' | 'write' | '*' = 'read';
+    const sepIdx = scope.search(/[:_-]/);
+    if (sepIdx > 0) {
+      const left = scope.slice(0, sepIdx);
+      const right = scope.slice(sepIdx + 1);
+      if (left === 'read' || left === 'write') {
+        access = left;
+        domain = right;
+      } else if (right === 'read' || right === 'write' || right === '*') {
+        domain = left;
+        access = right;
+      } else {
+        domain = left;
+        access = '*';
+      }
+    } else {
+      domain = scope;
+      access = '*';
+    }
+
+    if (domain === 'admin' || domain === '*') {
+      if (access === 'read' ? isReadMethod : true) {
+        return true;
+      }
+      continue;
+    }
+
+    const allowedPrefixes = PAT_SCOPE_ROUTE_PREFIXES[domain];
+    if (!allowedPrefixes) continue;
+    if (!allowedPrefixes.some((prefix) => pathnameMatchesPrefix(pathname, prefix))) {
+      continue;
+    }
+    if (access === 'read' && !isReadMethod) {
+      continue;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function timingSafeSecretMatch(presented: string, expected: string): boolean {
+  if (!presented || !expected) return false;
+  const hashA = crypto.createHash('sha256').update(presented, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+async function isAuthenticatedBrokerRelay(
+  req: FastifyRequest,
+  services: AppServices,
+  config: AppConfig,
+): Promise<boolean> {
+  const rawRelay = req.headers['x-agy-broker-relay'];
+  const relayVal = (Array.isArray(rawRelay) ? rawRelay[0] : rawRelay)?.trim().toLowerCase();
+  if (relayVal !== 'true' && relayVal !== '1') {
+    return false;
+  }
+
+  // 1. Authenticated via shared HMAC relay secret (`X-AGY-Relay-Secret`)
+  const rawSecretHeader = req.headers['x-agy-relay-secret'];
+  const presentedSecret = (Array.isArray(rawSecretHeader) ? rawSecretHeader[0] : rawSecretHeader)?.trim() ?? '';
+  if (config.brokerRelaySecret && presentedSecret) {
+    if (timingSafeSecretMatch(presentedSecret, config.brokerRelaySecret)) {
+      return true;
+    }
+  }
+
+  // 2. Or authenticated via verified Google IAM / OIDC service account Bearer token
+  const bearer = extractBearerToken(req);
+  if (bearer && !bearer.startsWith('agy_bt_') && !bearer.startsWith(ADMIN_API_TOKEN_PREFIX)) {
+    try {
+      const [idpConfig, idpSources] = await Promise.all([
+        services.repo.getIdpConfig(),
+        services.repo.listIdpSources(),
+      ]);
+      const claims = await services.idpAdapter.verifyOidcToken(
+        bearer,
+        idpConfig,
+        undefined,
+        idpSources,
+      );
+      const saUser = resolveAllowlistedServiceAccountUser(services, {
+        email: claims.email,
+        subject: claims.subject,
+        provider: claims.provider,
+        displayName: claims.displayName,
+      });
+      if (saUser) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 async function authenticateAdminApiToken(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -851,7 +1034,7 @@ async function authenticateAdminApiToken(
     displayName: apiToken.name,
     orgId: resolvedOrgId,
     buId: apiToken.buId ?? 'system',
-    teamId: 'system',
+    teamId: apiToken.teamId ?? 'system',
     role: apiToken.role,
     status: 'active',
     lastIdpSyncAt: nowIso,
@@ -865,6 +1048,7 @@ async function authenticateAdminApiToken(
     tokenId: apiToken.tokenId,
     role: apiToken.role,
     buId: apiToken.buId,
+    teamId: apiToken.teamId ?? null,
     scopes: apiToken.scopes,
   };
   setAuthenticatedUser(req, syntheticUser, 'oidc');
@@ -872,12 +1056,7 @@ async function authenticateAdminApiToken(
   await services.repo.touchAdminApiTokenLastUsed(apiToken.tokenId).catch(() => {});
 
   const m = req.method.toUpperCase();
-  if (
-    m !== 'GET' &&
-    m !== 'HEAD' &&
-    apiToken.scopes.length > 0 &&
-    apiToken.scopes.every((s) => /^(read[:_-]|.+:read$)/i.test(s))
-  ) {
+  if (!isRouteAllowedByPatScopes(apiToken.scopes, m, pathname)) {
     return {
       replied: reply.code(403).send({
         error: `Admin API token scopes [${apiToken.scopes.join(', ')}] do not permit ${m} ${pathname}`,
@@ -1265,12 +1444,10 @@ export async function buildApp(
   app.addHook('onRequest', async (req, reply) => {
     const method = req.method.toUpperCase();
     const pathname = (req.url || '').split('?')[0];
-    const clientIp = extractClientIp(req);
+    const clientIp = extractClientIp(req, config.trustedProxyHops);
 
     if (method === 'GET' && pathname === '/api/v1/broker/me/usage') {
-      const rawRelay = req.headers['x-agy-broker-relay'];
-      const relayVal = (Array.isArray(rawRelay) ? rawRelay[0] : rawRelay)?.trim().toLowerCase();
-      const isRelay = relayVal === 'true' || relayVal === '1';
+      const isRelay = await isAuthenticatedBrokerRelay(req, services, config);
       const limit = isRelay ? 1000 : 120;
       const res = await rateLimiter.consume(`broker-me-usage-ip:${clientIp}`, limit, 60);
       if (!res.allowed) {
@@ -1349,9 +1526,7 @@ export async function buildApp(
         );
       }
     } else if (pathname === '/api/v1/broker/me/topups') {
-      const rawRelay = req.headers['x-agy-broker-relay'];
-      const relayVal = (Array.isArray(rawRelay) ? rawRelay[0] : rawRelay)?.trim().toLowerCase();
-      const isRelay = relayVal === 'true' || relayVal === '1';
+      const isRelay = await isAuthenticatedBrokerRelay(req, services, config);
       const limit = isRelay ? 300 : 30;
       const res = await rateLimiter.consume(`broker-me-topups-ip:${clientIp}`, limit, 60);
       if (!res.allowed) {
@@ -1390,13 +1565,13 @@ export async function buildApp(
         const user = await services.repo.getUser(claims.userId);
         if (user) {
           const currentSessionVersion = user.sessionVersion ?? 1;
-          if (claims.sv !== currentSessionVersion) {
+          if (user.status !== 'active') {
+            inactiveSessionUsers.set(req, user);
+          } else if (claims.sv !== currentSessionVersion) {
             revokedSessionRequests.set(req, true);
-          } else if (user.status === 'active') {
+          } else {
             setAuthenticatedUser(req, user, 'session');
             setRequestAuthMethod(req, claims.am, 'session');
-          } else {
-            inactiveSessionUsers.set(req, user);
           }
         }
       }

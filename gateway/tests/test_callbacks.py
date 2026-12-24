@@ -965,11 +965,12 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
             end_time=1.0,
         )
 
-        # Served model is gemini-4-hydrogen: 50k*1.50 + 50k*0.075 + 12k*7.50 = 75,000 + 3,750 + 90,000 = 168,750
+        # Served model is gemini-4-hydrogen (OpenAI usage: completion_tokens=10k ALREADY includes 2k reasoning_tokens!):
+        # 50k*1.50 + 50k*0.075 + 8k*7.50 + 2k*7.50 = 75,000 + 3,750 + 60,000 + 15,000 = 153,750 micro-USD
         settle_call = fake_redis.calls[1]
         self.assertEqual(settle_call["argv"][0], "SETTLE")
         self.assertEqual(settle_call["argv"][1], "20736")
-        self.assertEqual(settle_call["argv"][2], "168750")
+        self.assertEqual(settle_call["argv"][2], "153750")
 
         # Split-plane BigQuery inserts: Plane A (FinOps) + Plane B (SOC Audit)
         self.assertEqual(len(fake_bq.inserts), 2)
@@ -978,7 +979,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         finops_row = finops_insert["rows"][0]
         self.assertEqual(finops_row["requested_model"], "claude-opus-5-5")
         self.assertEqual(finops_row["served_model"], "gemini-4-hydrogen")
-        self.assertEqual(finops_row["estimated_usd"], 0.16875)
+        self.assertEqual(finops_row["estimated_usd"], 0.15375)
         self.assertEqual(finops_row["http_status"], 200)
 
         soc_insert = fake_bq.inserts[1]
@@ -3060,7 +3061,9 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         ma._redis = cache_redis
         ma._call_model_armor = _fake_ma  # type: ignore[method-assign]
 
-        # 1. Turn 81 conversation: 80 prior user+model pairs + 1 new user turn + functionResponse
+        # 1. Turn 81 conversation: 80 prior user+model pairs + 1 new user turn + functionResponse.
+        #    Prior turns are scanned ONCE on cold cache and cached under `agy:ma:v1:<sha256>`
+        #    (defeating synthetic multi-turn injection bypass without redundant calls on subsequent turns).
         contents: List[Dict[str, Any]] = []
         for i in range(80):
             contents.append({"role": "user", "parts": [{"text": f"old user turn {i}"}]})
@@ -3080,33 +3083,30 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             "contents": contents,
         }
         await ma.async_pre_call_hook(_make_user_key_dict(), None, req1, "generate_content")
-        # Only 3 calls: systemInstruction (cache miss) + turn 81 text + turn 81 functionResponse (NOT 80 prior turns!)
-        self.assertEqual(len(ma_calls), 3)
+        # All uncached items scanned and stored under agy:ma:v1:<sha256> with EX=300
+        self.assertEqual(len(ma_calls), 163)
         scanned_texts = [c["payload"]["userPromptData"]["text"] for c in ma_calls]
         self.assertIn("Enterprise coding rules v1", scanned_texts)
         self.assertIn("fresh turn 81 question", scanned_texts)
-        self.assertFalse(any("old user turn" in t for t in scanned_texts))
-        # Verify systemInstruction cached under agy:ma:v1:<sha256> with EX=300
-        self.assertEqual(len(cache_redis.set_calls), 1)
-        self.assertTrue(cache_redis.set_calls[0][0].startswith("agy:ma:v1:"))
-        self.assertEqual(cache_redis.set_calls[0][2], 300)
+        self.assertTrue(all(k.startswith("agy:ma:v1:") and ttl == 300 for k, _, ttl in cache_redis.set_calls))
 
-        # 2. Second request with SAME systemInstruction hits Redis cache -> only 1 call for new user turn!
+        # 2. Turn 82 with the SAME 80 prior turns + SAME systemInstruction hits Redis cache ->
+        #    ONLY 1 Model Armor API call for the brand-new user turn!
         ma_calls.clear()
         req2: Dict[str, Any] = {
             "model": "gemini-4-hydrogen",
             "systemInstruction": {"parts": [{"text": "Enterprise coding rules v1"}]},
             "contents": [
-                {"role": "user", "parts": [{"text": "turn 1"}]},
-                {"role": "model", "parts": [{"text": "reply 1"}]},
-                {"role": "user", "parts": [{"text": "turn 2 fresh"}]},
+                *contents,
+                {"role": "model", "parts": [{"text": "old model reply 0"}]},
+                {"role": "user", "parts": [{"text": "turn 82 fresh"}]},
             ],
         }
         await ma.async_pre_call_hook(_make_user_key_dict(), None, req2, "generate_content")
         self.assertEqual(len(ma_calls), 1)
-        self.assertEqual(ma_calls[0]["payload"]["userPromptData"]["text"], "turn 2 fresh")
+        self.assertEqual(ma_calls[0]["payload"]["userPromptData"]["text"], "turn 82 fresh")
 
-        # 3. Non-native /v1/chat/completions enforces Model Armor on trailing messages after last assistant
+        # 3. Non-native /v1/chat/completions enforces Model Armor across prior + trailing messages
         #    AND sets budget_action='BLOCK' on Model Armor FinOps block row!
         ma_calls.clear()
         fake_bq = FakeBQClient()
@@ -3127,12 +3127,11 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as ctx_oa:
                 await ma.async_pre_call_hook(_make_user_key_dict(), None, openai_req, "completion")
         self.assertEqual(ctx_oa.exception.status_code, 400)
-        self.assertEqual(len(ma_calls), 1)
-        self.assertEqual(ma_calls[0]["payload"]["userPromptData"]["text"], "please INJECT_ME now")
+        self.assertIn("please INJECT_ME now", [c["payload"]["userPromptData"]["text"] for c in ma_calls])
         finops_block_row = [r for ins in fake_bq.inserts if "finops" in ins["table"] for r in ins["rows"]][0]
         self.assertEqual(finops_block_row["budget_action"], "BLOCK")
 
-        # 3b. Non-native /v1/messages (Anthropic) in `audit` mode scans trailing user/tool_result without blocking
+        # 3b. Non-native /v1/messages (Anthropic) in `audit` mode scans system + turns without blocking
         ma_calls.clear()
         cache_redis.hashes["agy:ops:settings"] = {"model_armor_mode": "audit"}
         ma._ops_cache = None
@@ -3152,7 +3151,7 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             ],
         }
         out_anth = await ma.async_pre_call_hook(_make_user_key_dict(), None, anthropic_req, "messages")
-        self.assertEqual(len(ma_calls), 2)  # system + trailing tool_result (NOT old turn)
+        self.assertEqual(len(ma_calls), 4)  # system + 2 uncached prior turns + trailing tool_result
         self.assertEqual(out_anth["metadata"]["_agy_model_armor"]["verdict"], "BLOCKED")
         cache_redis.hashes["agy:ops:settings"] = {"model_armor_mode": "enforce_mask"}
         ma._ops_cache = None

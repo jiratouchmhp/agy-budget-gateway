@@ -38,10 +38,14 @@ export async function runIdpSyncJob(
   try {
     await repo.init();
     await budgetEngine.init();
-    const idpConfig = await repo.getIdpConfig();
-    const idpAdapter = new IdpAdapter(config);
+    const [idpConfig, allSources] = await Promise.all([
+      repo.getIdpConfig(),
+      repo.listIdpSources(),
+    ]);
+    const idpAdapter = new IdpAdapter(config, repo);
     const litellmClient = new LiteLlmClient(config);
     const directorySyncService = new IdpDirectorySyncService(config, syncOptions);
+    directorySyncService.registerSourceSecretRefs(allSources);
     const result = await idpAdapter.runDirectorySync(
       repo,
       litellmClient,

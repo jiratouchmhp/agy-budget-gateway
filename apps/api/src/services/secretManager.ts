@@ -18,7 +18,9 @@ const METADATA_TIMEOUT_MS = 2_500;
 const API_TIMEOUT_MS = 10_000;
 export const SECRET_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute TTL cache
 
-const SAFE_ENV_SECRET_REF_RE = /^(?:env:)?([A-Z][A-Z0-9_]{1,127})$/;
+const SAFE_ENV_SECRET_REF_RE =
+  /^(?:env:)?((?:AGY_IDP_|AGY_OIDC_|OIDC_CLIENT_SECRET|ENTRA_CLIENT_SECRET|OKTA_API_TOKEN)[A-Z0-9_]*)$/;
+const ANY_ENV_SECRET_REF_RE = /^(?:env:)?([A-Z][A-Z0-9_]{1,127})$/;
 const SAFE_GCP_FULL_SECRET_REF_RE =
   /^(?:(?:gcp-secret|sm):)?projects\/([a-zA-Z0-9._-]+)\/secrets\/([a-zA-Z0-9._-]+)(?:\/versions\/(latest|[0-9]+))?$/;
 const SAFE_SHORT_IDP_SECRET_ID_RE =
@@ -173,8 +175,8 @@ export async function resolveSecretRef(
     return fallbackOrNone();
   }
 
-  // 1. Environment variable reference (`env:VAR_NAME` or `VAR_NAME`)
-  const envMatch = SAFE_ENV_SECRET_REF_RE.exec(ref);
+  // 1. Environment variable reference (strictly allowlisted IdP secret prefixes only)
+  const envMatch = ref.length <= 132 ? SAFE_ENV_SECRET_REF_RE.exec(ref) : null;
   if (envMatch) {
     const varName = envMatch[1];
     const rawEnvVal = process.env[varName]?.trim() ?? '';
@@ -191,6 +193,15 @@ export async function resolveSecretRef(
       ? `Environment variable '${varName}' referenced by '${ref}' still contains a placeholder value`
       : `Environment variable '${varName}' referenced by '${ref}' is not set`;
     return fallbackOrNone(errMsg);
+  }
+  if (ANY_ENV_SECRET_REF_RE.test(ref)) {
+    return {
+      secret: '',
+      source: 'none',
+      ref,
+      resolvedFromRef: false,
+      error: `Environment variable reference '${ref}' is disallowed; only IdP secret prefixes (AGY_IDP_*, AGY_OIDC_*, OIDC_CLIENT_SECRET*, ENTRA_CLIENT_SECRET*, OKTA_API_TOKEN*) are permitted`,
+    };
   }
 
   // 2. Full GCP Secret Manager path or short `agy-oidc-client-secret-*` / `agy-idp-*` secret ID

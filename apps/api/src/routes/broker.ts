@@ -40,9 +40,16 @@ import {
   type BrokerAccessTokenClaims,
   type VerifiedDpopProof,
 } from '../services/brokerCrypto.js';
+import {
+  getMonthStartIsoInTz,
+  normalizeBillingCycleStartDay,
+  normalizeTimeZone,
+} from '../services/budgetEngine.js';
+import { readCallerBearer } from '../services/googleOidc.js';
 import type { FetchImpl } from '../services/litellmClient.js';
 import { buildBrokerPersonalUsage } from '../services/personalUsageService.js';
 import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
+import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
 import {
   buildEnrollmentDeepLinks,
   getAuthenticatedUser,
@@ -71,6 +78,7 @@ const BrokerWorkloadExchangeInputSchema = z.object({
 export type WorkloadOidcVerifier = (params: {
   oidcToken: string;
   expectedIssuer: string;
+  expectedAudience?: string;
   sa: ServiceAccount;
   fetchImpl: FetchImpl;
 }) => Promise<JWTPayload>;
@@ -188,24 +196,64 @@ function normalizeIssuerUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, '');
 }
 
+function resolveControlPlaneOriginForWif(
+  opsSettings: Pick<OpsSettings, 'controlPlaneHost'>,
+  configuredHost: string,
+): string {
+  const raw = (opsSettings.controlPlaneHost || configuredHost || '').trim();
+  if (raw) {
+    try {
+      return new URL(raw).origin;
+    } catch {
+      return raw.replace(/\/+$/, '');
+    }
+  }
+  return 'https://ai-portal.example.com';
+}
+
+function claimAudMatchesExpected(aud: JWTPayload['aud'], expectedAudience: string): boolean {
+  if (typeof aud === 'string') {
+    return aud.trim() === expectedAudience;
+  }
+  if (Array.isArray(aud)) {
+    return aud.some((entry) => typeof entry === 'string' && entry.trim() === expectedAudience);
+  }
+  return false;
+}
+
 async function verifyWorkloadUpstreamOidcJwt(params: {
   oidcToken: string;
   sa: ServiceAccount;
+  expectedAudience: string;
   fetchImpl: FetchImpl;
+  skipDnsLookup?: boolean;
 }): Promise<JWTPayload> {
   const expectedIssuer = normalizeIssuerUrl(params.sa.wifIssuer);
   if (workloadOidcVerifierOverride) {
-    return workloadOidcVerifierOverride({
+    const payload = await workloadOidcVerifierOverride({
       oidcToken: params.oidcToken,
       expectedIssuer,
+      expectedAudience: params.expectedAudience,
       sa: params.sa,
       fetchImpl: params.fetchImpl,
     });
+    if (params.sa.wifAudience?.trim() && !claimAudMatchesExpected(payload.aud, params.expectedAudience)) {
+      throw new BrokerCryptoError(
+        `OIDC token audience does not match expected WIF audience '${params.expectedAudience}'`,
+        'WIF_AUDIENCE_MISMATCH',
+        401,
+      );
+    }
+    return payload;
   }
 
-  if (!isSafeHttpsIssuerUrl(expectedIssuer)) {
+  const issuerCheck = await assertSafePublicHttpsUrlWithDns(expectedIssuer, {
+    skipDnsLookup: params.skipDnsLookup,
+    label: 'WIF issuer URL',
+  });
+  if (!issuerCheck.ok) {
     throw new BrokerCryptoError(
-      'Configured service account WIF issuer URL is not a safe public https:// URL',
+      issuerCheck.error,
       'INVALID_WIF_ISSUER',
       400,
     );
@@ -228,9 +276,15 @@ async function verifyWorkloadUpstreamOidcJwt(params: {
     }
     const discDoc = (await discRes.json()) as { issuer?: string; jwks_uri?: string };
     const jwksUri = discDoc.jwks_uri?.trim() ?? '';
-    if (!jwksUri || !isSafeHttpsIssuerUrl(jwksUri)) {
+    const jwksCheck = await assertSafePublicHttpsUrlWithDns(jwksUri, {
+      skipDnsLookup: params.skipDnsLookup,
+      label: 'WIF JWKS URL',
+    });
+    if (!jwksUri || !jwksCheck.ok) {
       throw new BrokerCryptoError(
-        'WIF OIDC discovery document missing a safe public https:// jwks_uri',
+        jwksCheck.ok
+          ? 'WIF OIDC discovery document missing a safe public https:// jwks_uri'
+          : jwksCheck.error,
         'WIF_DISCOVERY_INVALID',
         401,
       );
@@ -258,6 +312,7 @@ async function verifyWorkloadUpstreamOidcJwt(params: {
 
   const { payload } = await jwtVerify(params.oidcToken, cached.jwks, {
     issuer: [expectedIssuer, `${expectedIssuer}/`, cached.issuer],
+    audience: params.expectedAudience,
   });
   return payload;
 }
@@ -518,8 +573,16 @@ async function resolveRequestAuthenticatedUser(
   const bearer = extractBearerToken(req);
   if (bearer && !bearer.startsWith('agy_bt_')) {
     try {
-      const idpConfig = await services.repo.getIdpConfig();
-      const claims = await services.idpAdapter.verifyOidcToken(bearer, idpConfig);
+      const [idpConfig, idpSources] = await Promise.all([
+        services.repo.getIdpConfig(),
+        services.repo.listIdpSources(),
+      ]);
+      const claims = await services.idpAdapter.verifyOidcToken(
+        bearer,
+        idpConfig,
+        undefined,
+        idpSources,
+      );
       const sa = resolveAllowlistedServiceAccountUser(services, {
         email: claims.email,
         subject: claims.subject,
@@ -527,6 +590,14 @@ async function resolveRequestAuthenticatedUser(
         displayName: claims.displayName,
       });
       if (sa) return sa;
+      const identityLink = await services.repo.getUserIdentityByProviderSubject(
+        claims.provider,
+        claims.subject,
+      );
+      if (identityLink && identityLink.status === 'active') {
+        const linked = await services.repo.getUser(identityLink.userId);
+        if (linked) return linked;
+      }
       const bySub = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
       if (bySub) return bySub;
       if (claims.email) {
@@ -1336,6 +1407,13 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     if (device.status !== 'active' || Date.parse(device.refreshExpiresAt) <= Date.now()) {
+      if (device.revokeReason === 'idp_only_cutover') {
+        return reply.code(403).send({
+          error:
+            'Platform password auth has been disabled. Please run `agy-connect login` to sign in with corporate SSO.',
+          code: 'LOCAL_AUTH_DISABLED',
+        });
+      }
       return reply.code(401).send({
         error: 'Device enrollment has been revoked or expired. Re-authenticate with agy-connect login.',
         code: 'DEVICE_REVOKED',
@@ -1489,7 +1567,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
-    const oidcToken = input.oidcToken?.trim() || extractBearerToken(req);
+    const oidcToken = input.oidcToken?.trim() || readCallerBearer(req.headers);
     if (!oidcToken) {
       return reply.code(401).send({
         error: 'Upstream OIDC JWT is required in body.oidcToken or Authorization: Bearer header',
@@ -1531,12 +1609,18 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const expectedAudience =
+      sa.wifAudience?.trim() ||
+      resolveControlPlaneOriginForWif(opsSettings, services.config.controlPlaneHost);
+
     let claims: JWTPayload;
     try {
       claims = await verifyWorkloadUpstreamOidcJwt({
         oidcToken,
         sa,
+        expectedAudience,
         fetchImpl: services.oidcFetchImpl ?? fetch,
+        skipDnsLookup: services.config.nodeEnv === 'test',
       });
     } catch (err) {
       if (err instanceof BrokerCryptoError) {
@@ -1864,9 +1948,9 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     if (!authCtx) return;
 
     const { user, device } = authCtx;
-    if (user.role === 'finops_viewer') {
+    if (user.role === 'finops_viewer' || user.role === 'security_auditor') {
       return reply.code(403).send({
-        error: 'FinOps viewers have read-only access and cannot submit budget top-up requests',
+        error: 'Read-only roles cannot submit budget top-up requests',
         code: 'FORBIDDEN_ROLE',
       });
     }
@@ -1953,6 +2037,105 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         error: `Budget policy for ${scopeType}:${scopeId} not found`,
         code: 'SCOPE_NOT_FOUND',
       });
+    }
+
+    // Policy-driven Auto-Approve parity with POST /api/v1/topups
+    const opsSettings = await services.repo.getOpsSettings();
+    const autoApproveMaxUsd = opsSettings.topupAutoApproveMaxUsd ?? 0;
+    if (
+      autoApproveMaxUsd > 0 &&
+      scopeType === 'user' &&
+      input.requestedUsd <= autoApproveMaxUsd
+    ) {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const monthStartIso = getMonthStartIsoInTz(
+        now,
+        normalizeTimeZone(opsSettings.defaultResetTimezone),
+        normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
+      );
+      const autoResult = await services.repo.withTransaction(async () => {
+        const priorRequests = await services.repo.listTopUpRequests({
+          requesterUserId: user.userId,
+          scopeType: 'user',
+        });
+        const alreadyAutoApprovedThisMonth = priorRequests.some(
+          (r) =>
+            (r.approverEmail === 'policy:auto_approve' ||
+              (r.decisionNote ?? '').includes('policy:auto_approve')) &&
+            (r.decidedAt ?? r.createdAt) >= monthStartIso,
+        );
+        if (alreadyAutoApprovedThisMonth) {
+          return null;
+        }
+        const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
+        const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
+        const autoCreated = await services.repo.createTopUpRequest({
+          requesterUserId: user.userId,
+          scopeType,
+          scopeId,
+          requestedUsd: input.requestedUsd,
+          durationDays: input.durationDays,
+          justification: input.justification,
+          status: 'approved',
+          approverEmail: 'policy:auto_approve',
+          decisionNote: autoDecisionNote,
+          decidedAt: nowIso,
+          expiresAt,
+          createdAt: nowIso,
+        });
+        const creditedPolicy = await services.repo.applyTopUpToPolicy(
+          scopeType,
+          scopeId,
+          input.requestedUsd,
+          expiresAt,
+          'policy:auto_approve',
+          autoCreated.requestId,
+        );
+        return { created: autoCreated, updatedPolicy: creditedPolicy };
+      });
+
+      if (autoResult) {
+        if (autoResult.updatedPolicy) {
+          await services.budgetEngine.syncPolicyToRedis(autoResult.updatedPolicy);
+        }
+        setAuthenticatedUser(req, user, 'oidc');
+        await recordAdminAudit(services, req, {
+          action: 'topup.auto_approved',
+          targetType: autoResult.created.scopeType,
+          targetId: autoResult.created.scopeId,
+          summary: `Auto-approved $${autoResult.created.requestedUsd} user top-up (${autoResult.created.requestId}) via broker device '${device.deviceName}' under $${autoApproveMaxUsd.toFixed(2)} policy ceiling`,
+          after: {
+            requestId: autoResult.created.requestId,
+            deviceId: device.deviceId,
+            requestedUsd: autoResult.created.requestedUsd,
+            durationDays: autoResult.created.durationDays,
+            decidedBy: 'policy:auto_approve',
+            expiresAt: autoResult.created.expiresAt,
+            topupAutoApproveMaxUsd: autoApproveMaxUsd,
+          },
+        });
+        void dispatchTopUpWebhookNotification({
+          services,
+          log: req.log,
+          event: 'auto_approved',
+          scopeLabel: `${autoResult.created.scopeType}:${autoResult.created.scopeName || autoResult.created.scopeId}`,
+          amountUsd: autoResult.created.requestedUsd,
+          durationDays: autoResult.created.durationDays,
+          actorLabel: 'policy:auto_approve',
+          requesterLabel: `${user.displayName} (${user.email})`,
+          note: autoResult.created.justification,
+          expiresAt: autoResult.created.expiresAt,
+          requestId: autoResult.created.requestId,
+        });
+        reply.header('Cache-Control', 'no-store');
+        return reply.code(201).send({
+          ...autoResult.created,
+          decidedBy: 'policy:auto_approve',
+          autoApproved: true,
+          policy: autoResult.updatedPolicy,
+        });
+      }
     }
 
     const created = await services.repo.createTopUpRequest({

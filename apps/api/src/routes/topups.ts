@@ -357,6 +357,27 @@ export function canDecideTopUp(
 /** Undoes an approval when there is no budget left to add the amount to. */
 class MissingBudgetError extends Error {}
 
+const autoApproveTargetLocks = new Map<string, Promise<unknown>>();
+
+async function withAutoApproveTargetLock<T>(targetKey: string, fn: () => Promise<T>): Promise<T> {
+  const previous = autoApproveTargetLocks.get(targetKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => gate);
+  autoApproveTargetLocks.set(targetKey, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (autoApproveTargetLocks.get(targetKey) === chained) {
+      autoApproveTargetLocks.delete(targetKey);
+    }
+  }
+}
+
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
   // List Top-Up requests with role-scoped visibility, server-computed `canDecide`, and pagination
   app.get('/api/v1/topups', async (req, reply) => {
@@ -630,7 +651,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     }
 
     // Policy-driven Auto-Approve: when topupAutoApproveMaxUsd > 0, user-scope request <= cap,
-    // and requester has not already auto-approved in the current calendar month.
+    // and the target `(scopeType, scopeId)` has not already auto-approved in the current billing month.
+    // Serialized per target inside `withTransaction` so concurrent requests cannot double-approve.
     const opsSettings = await services.repo.getOpsSettings();
     const autoApproveMaxUsd = opsSettings.topupAutoApproveMaxUsd ?? 0;
     if (
@@ -645,22 +667,26 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         normalizeTimeZone(opsSettings.defaultResetTimezone),
         normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
       );
-      const priorRequests = await services.repo.listTopUpRequests({
-        requesterUserId,
-        scopeType: 'user',
-      });
-      const alreadyAutoApprovedThisMonth = priorRequests.some(
-        (r) =>
-          (r.approverEmail === 'policy:auto_approve' ||
-            (r.decisionNote ?? '').includes('policy:auto_approve')) &&
-          (r.decidedAt ?? r.createdAt) >= monthStartIso,
-      );
+      const targetLockKey = `${input.scopeType}:${input.scopeId}`;
+      const autoResult = await withAutoApproveTargetLock(targetLockKey, async () =>
+        services.repo.withTransaction(async () => {
+          const priorRequests = await services.repo.listTopUpRequests({
+            scopeType: input.scopeType,
+          });
+          const alreadyAutoApprovedThisMonth = priorRequests.some(
+            (r) =>
+              r.scopeType === input.scopeType &&
+              r.scopeId === input.scopeId &&
+              (r.approverEmail === 'policy:auto_approve' ||
+                (r.decisionNote ?? '').includes('policy:auto_approve')) &&
+              (r.decidedAt ?? r.createdAt) >= monthStartIso,
+          );
+          if (alreadyAutoApprovedThisMonth) {
+            return null;
+          }
 
-      if (!alreadyAutoApprovedThisMonth) {
-        const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
-        const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
-
-        const { created, updatedPolicy } = await services.repo.withTransaction(async () => {
+          const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
+          const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
           const autoCreated = await services.repo.createTopUpRequest({
             requesterUserId,
             scopeType: input.scopeType,
@@ -684,8 +710,11 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             autoCreated.requestId,
           );
           return { created: autoCreated, updatedPolicy: creditedPolicy };
-        });
+        }),
+      );
 
+      if (autoResult) {
+        const { created, updatedPolicy } = autoResult;
         if (updatedPolicy) {
           await services.budgetEngine.syncPolicyToRedis(updatedPolicy);
         }
@@ -1050,26 +1079,16 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
     const operatorEmail = resolveActorEmail(req, 'ops-oncall@enterprise.local', input.operatorEmail);
 
-    const updatedPolicy = await services.repo.applyTopUpToPolicy(
-      input.scopeType,
-      input.scopeId,
-      input.amountUsd,
-      expiresAt,
-      operatorEmail,
-      `emg-${now.getTime().toString(36)}`,
-    );
-    if (!updatedPolicy) {
+    const existingPolicy = await services.repo.getBudgetPolicy(input.scopeType, input.scopeId);
+    if (!existingPolicy) {
       return reply.code(404).send({
         error: `Budget policy for ${input.scopeType}:${input.scopeId} not found`,
         code: 'SCOPE_NOT_FOUND',
       });
     }
-    await services.budgetEngine.syncPolicyToRedis(updatedPolicy);
 
-    // Record an auto-approved audit entry for user/team/bu scopes
-    let auditRecord = null;
+    let requesterUserId: string | undefined;
     if (input.scopeType !== 'org') {
-      let requesterUserId: string | undefined;
       if (input.scopeType === 'user') {
         requesterUserId = input.scopeId;
       } else {
@@ -1077,8 +1096,14 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         const users = opUser ? [opUser] : await services.repo.listUsers();
         requesterUserId = users[0]?.userId;
       }
-      if (requesterUserId) {
-        auditRecord = await services.repo.createTopUpRequest({
+    }
+
+    // Create the audit topup_requests row FIRST inside withTransaction so the exact
+    // `auditRecord.requestId` is stored as the policy grantId and revoking works reliably.
+    const { updatedPolicy, auditRecord } = await services.repo.withTransaction(async () => {
+      let createdAudit = null;
+      if (input.scopeType !== 'org' && requesterUserId) {
+        createdAudit = await services.repo.createTopUpRequest({
           requesterUserId,
           scopeType: input.scopeType,
           scopeId: input.scopeId,
@@ -1093,7 +1118,24 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           createdAt: nowIso,
         });
       }
+      const grantId = createdAudit?.requestId ?? `emg-${now.getTime().toString(36)}`;
+      const credited = await services.repo.applyTopUpToPolicy(
+        input.scopeType,
+        input.scopeId,
+        input.amountUsd,
+        expiresAt,
+        operatorEmail,
+        grantId,
+      );
+      return { updatedPolicy: credited, auditRecord: createdAudit };
+    });
+    if (!updatedPolicy) {
+      return reply.code(404).send({
+        error: `Budget policy for ${input.scopeType}:${input.scopeId} not found`,
+        code: 'SCOPE_NOT_FOUND',
+      });
     }
+    await services.budgetEngine.syncPolicyToRedis(updatedPolicy);
 
     await recordAdminAudit(services, req, {
       action: 'topup.emergency',

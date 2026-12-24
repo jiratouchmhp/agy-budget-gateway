@@ -9,12 +9,13 @@
 
 import { formatDisplayCurrency } from './currency.js';
 import {
-  DEFAULT_MODEL_PRICING_MAP,
+  DEFAULT_1P_MODEL_CATALOG,
   computeCostBreakdown,
   computeDowngradeSavingsMicroUsd,
   computeUtilizationPct,
   getDefaultModelPricing,
   microUsdToUsd,
+  pickCheapestEconomyModel,
   resolveModelAlias,
 } from './pricing.js';
 import type {
@@ -105,6 +106,8 @@ export interface UsageCost {
   totalUsd: number;
   cacheSavingsUsd: number;
   downgradeSavingsUsd: number;
+  /** True when the row carried no settled cost and fell back to default estimated pricing rates. */
+  hasFallbackPricing?: boolean;
 }
 
 /**
@@ -137,7 +140,8 @@ export function computeUsageCost(
     thinkingTokens: row.thinkingTokens,
     pricingEntry: catalogById?.get(resolvedModel),
   });
-  const totalUsd = recordedCostUsd(row) ?? listPrice.costUsd;
+  const recorded = recordedCostUsd(row);
+  const totalUsd = recorded ?? listPrice.costUsd;
 
   // Split the recorded cost over the four parts in proportion to list price, so they add up to it.
   // A recorded cost without any priced tokens stays whole on the input part.
@@ -177,6 +181,7 @@ export function computeUsageCost(
     totalUsd,
     cacheSavingsUsd: charged ? listPrice.cacheSavingsUsd : 0,
     downgradeSavingsUsd,
+    hasFallbackPricing: recorded === null && Boolean(listPrice.hasFallbackPricing),
   };
 }
 
@@ -580,6 +585,32 @@ export interface RecommendationContext {
   idlePhase1KeysCount: number;
   displayCurrency?: DisplayCurrency;
   exchangeRateToUsd?: number;
+  /** Live model catalog used to resolve the cheapest enabled active economy target dynamically. */
+  models?: readonly ModelCatalogEntry[];
+  /** Optional org-configured default downgrade/economy model ID (takes precedence when enabled, active, and cheaper than source). */
+  defaultDowngradeModelId?: string | null;
+}
+
+function resolveDynamicEconomyTarget(
+  models: readonly ModelCatalogEntry[] | undefined,
+  sourceModel?: { modelId?: string; outputUsdPer1m?: number; inputUsdPer1m?: number } | null,
+  preferredModelId?: string | null,
+): ModelCatalogEntry | null {
+  const hasLiveCatalog = Array.isArray(models) && models.length > 0;
+  const pool = hasLiveCatalog ? models : DEFAULT_1P_MODEL_CATALOG;
+
+  if (preferredModelId) {
+    const resolvedPref = resolveModelAlias(preferredModelId);
+    const preferredEntry = pool.find(
+      (m) => m.modelId === preferredModelId || resolveModelAlias(m.modelId) === resolvedPref,
+    );
+    if (preferredEntry) {
+      const validated = pickCheapestEconomyModel([preferredEntry], sourceModel);
+      if (validated) return validated;
+    }
+  }
+
+  return pickCheapestEconomyModel(pool, sourceModel);
 }
 
 function formatRecommendationMoney(
@@ -618,28 +649,45 @@ export function generateFinOpsRecommendations(
       (m.spendToVolumeRatio >= 1.6 || m.tier === 'frontier'),
   );
   if (heavyFrontier && ctx.totalUsd > 0) {
-    // Switching 40% of heavy frontier/pro traffic to gemini-4-hydrogen saves ~62% of shifted spend
-    const workhorse = DEFAULT_MODEL_PRICING_MAP['gemini-4-hydrogen'];
-    const currentPricing = getDefaultModelPricing(heavyFrontier.modelId);
-    const rateRatio =
-      currentPricing && currentPricing.outputUsdPer1m > 0
-        ? Math.max(0.25, 1 - workhorse.outputUsdPer1m / currentPricing.outputUsdPer1m)
-        : 0.55;
-    const estMonthly = Number((heavyFrontier.totalUsd * 0.4 * rateRatio * mult).toFixed(2));
-    if (estMonthly >= 1) {
-      recs.push({
-        id: `rec-model-routing-${heavyFrontier.modelId}`,
-        category: 'model_routing',
-        severity: estMonthly >= 50 || heavyFrontier.spendSharePct >= 60 ? 'high' : 'medium',
-        title: `Right-size ${heavyFrontier.displayName} routing (${heavyFrontier.spendSharePct.toFixed(0)}% of spend)`,
-        detail: `${heavyFrontier.displayName} drives ${heavyFrontier.spendSharePct.toFixed(0)}% of spend from ${heavyFrontier.requestSharePct.toFixed(0)}% of requests (${heavyFrontier.spendToVolumeRatio.toFixed(1)}× spend-to-volume ratio). Steering 40% of routine tasks to Gemini 4 Hydrogen via per-scope allowlists or MDM defaults saves ~${fmtMoney(estMonthly, 0)}/mo.`,
-        estimatedMonthlySavingsUsd: estMonthly,
-        scopeType: ctx.scopeType,
-        scopeId: ctx.scopeId,
-        scopeName: ctx.scopeName,
-        actionLabel: 'Plan a change',
-        actionTarget: 'simulator',
-      });
+    // Switching 40% of heavy frontier/pro traffic to the cheapest enabled active economy target
+    const resolvedHeavyId = resolveModelAlias(heavyFrontier.modelId);
+    const currentPricing =
+      ctx.models?.find(
+        (m) => m.modelId === heavyFrontier.modelId || resolveModelAlias(m.modelId) === resolvedHeavyId,
+      ) ?? getDefaultModelPricing(heavyFrontier.modelId);
+    const workhorse = resolveDynamicEconomyTarget(
+      ctx.models,
+      currentPricing
+        ? {
+            modelId: heavyFrontier.modelId,
+            outputUsdPer1m: currentPricing.outputUsdPer1m,
+            inputUsdPer1m: currentPricing.inputUsdPer1m,
+          }
+        : { modelId: heavyFrontier.modelId },
+      ctx.defaultDowngradeModelId,
+    );
+    if (workhorse) {
+      const rateRatio =
+        currentPricing && currentPricing.outputUsdPer1m > 0
+          ? Math.max(0.25, 1 - workhorse.outputUsdPer1m / currentPricing.outputUsdPer1m)
+          : 0.55;
+      const estMonthly = Number((heavyFrontier.totalUsd * 0.4 * rateRatio * mult).toFixed(2));
+      if (estMonthly >= 1) {
+        recs.push({
+          id: `rec-model-routing-${heavyFrontier.modelId}`,
+          category: 'model_routing',
+          severity: estMonthly >= 50 || heavyFrontier.spendSharePct >= 60 ? 'high' : 'medium',
+          title: `Right-size ${heavyFrontier.displayName} routing (${heavyFrontier.spendSharePct.toFixed(0)}% of spend)`,
+          detail: `${heavyFrontier.displayName} drives ${heavyFrontier.spendSharePct.toFixed(0)}% of spend from ${heavyFrontier.requestSharePct.toFixed(0)}% of requests (${heavyFrontier.spendToVolumeRatio.toFixed(1)}× spend-to-volume ratio). Steering 40% of routine tasks to ${workhorse.displayName} via per-scope allowlists or MDM defaults saves ~${fmtMoney(estMonthly, 0)}/mo.`,
+          estimatedMonthlySavingsUsd: estMonthly,
+          assumptionLabel: '40% of frontier',
+          scopeType: ctx.scopeType,
+          scopeId: ctx.scopeId,
+          scopeName: ctx.scopeName,
+          actionLabel: 'Plan a change',
+          actionTarget: 'simulator',
+        });
+      }
     }
   }
 
@@ -705,8 +753,13 @@ export function generateFinOpsRecommendations(
   // Rule 5: Runaway agentic loop bursts detected
   if (ctx.runawayBursts.length > 0) {
     const topBurst = ctx.runawayBursts[0];
+    const resolvedBurstModelId = resolveModelAlias(topBurst.topModel);
     const burstModelName =
-      getDefaultModelPricing(topBurst.topModel)?.displayName ?? topBurst.topModel;
+      ctx.models?.find(
+        (m) => m.modelId === topBurst.topModel || resolveModelAlias(m.modelId) === resolvedBurstModelId,
+      )?.displayName ??
+      getDefaultModelPricing(topBurst.topModel)?.displayName ??
+      topBurst.topModel;
     const avgTokens = Math.max(0, Math.round(topBurst.avgInputTokens));
     const formattedAvgTokens =
       avgTokens >= 1_000_000
@@ -799,6 +852,7 @@ export function generateFinOpsRecommendations(
 export function simulateWhatIfScenario(
   baseline: WhatIfBaseline,
   input: WhatIfScenarioInput,
+  models?: readonly ModelCatalogEntry[],
 ): WhatIfScenarioResult {
   const mult = Math.max(1, baseline.monthlyMultiplier);
   const shiftFrac = Math.max(0, Math.min(0.8, (input.frontierShiftPct || 0) / 100));
@@ -806,16 +860,33 @@ export function simulateWhatIfScenario(
   const thinkingCutFrac = Math.max(0, Math.min(0.6, (input.thinkingReductionPct || 0) / 100));
   const downgradeFrac = Math.max(0.5, Math.min(1, (input.downgradePct ?? 90) / 100));
 
-  const targetModel =
+  const sortedBaselineTargets = [...baseline.targetEconomyModels].sort(
+    (a, b) => a.outputUsdPer1m - b.outputUsdPer1m || a.inputUsdPer1m - b.inputUsdPer1m,
+  );
+  const matchedBaselineTarget =
     baseline.targetEconomyModels.find((m) => m.modelId === input.targetEconomyModelId) ??
-    baseline.targetEconomyModels[0] ?? {
-      modelId: 'gemini-4-hydrogen',
-      displayName: 'Gemini 4 Hydrogen',
-      inputUsdPer1m: 1.5,
-      cachedInputUsdPer1m: 0.075,
-      outputUsdPer1m: 7.5,
-      thinkingOutputUsdPer1m: 7.5,
-    };
+    sortedBaselineTargets[0] ??
+    null;
+
+  const fallbackCatalogTarget = matchedBaselineTarget
+    ? null
+    : resolveDynamicEconomyTarget(models, null, input.targetEconomyModelId || null);
+
+  const targetModel =
+    matchedBaselineTarget ??
+    (fallbackCatalogTarget
+      ? {
+          modelId: fallbackCatalogTarget.modelId,
+          displayName: fallbackCatalogTarget.displayName,
+          inputUsdPer1m: fallbackCatalogTarget.inputUsdPer1m,
+          cachedInputUsdPer1m: fallbackCatalogTarget.cachedInputUsdPer1m,
+          outputUsdPer1m: fallbackCatalogTarget.outputUsdPer1m,
+          thinkingOutputUsdPer1m:
+            fallbackCatalogTarget.thinkingOutputUsdPer1m > 0
+              ? fallbackCatalogTarget.thinkingOutputUsdPer1m
+              : fallbackCatalogTarget.outputUsdPer1m,
+        }
+      : null);
 
   let modelRoutingSavingsMonthly = 0;
   let promptCacheSavingsMonthly = 0;
@@ -823,12 +894,14 @@ export function simulateWhatIfScenario(
 
   for (const m of baseline.models) {
     const isShiftCandidate =
-      (m.tier === 'frontier' || m.tier === 'pro') && m.modelId !== targetModel.modelId;
+      targetModel !== null &&
+      (m.tier === 'frontier' || m.tier === 'pro') &&
+      m.modelId !== targetModel.modelId;
     const effectiveShift = isShiftCandidate ? shiftFrac : 0;
 
     // 1. Model routing lever (re-price shifted fraction at targetEconomyModel rates)
     let shiftedSave = 0;
-    if (effectiveShift > 0) {
+    if (effectiveShift > 0 && targetModel !== null) {
       const shiftedOrigUsd = m.totalUsd * effectiveShift;
       const shiftedTargetUsd =
         ((m.uncachedInputTokens * effectiveShift * targetModel.inputUsdPer1m) +
@@ -842,11 +915,12 @@ export function simulateWhatIfScenario(
 
     // Remaining fraction stays on original model; shifted fraction uses target model rates
     const stayFrac = 1 - effectiveShift;
-    const blendedInRate = m.inputUsdPer1m * stayFrac + targetModel.inputUsdPer1m * effectiveShift;
-    const blendedCacheRate =
-      m.cachedInputUsdPer1m * stayFrac + targetModel.cachedInputUsdPer1m * effectiveShift;
-    const blendedThinkRate =
-      m.thinkingOutputUsdPer1m * stayFrac + targetModel.thinkingOutputUsdPer1m * effectiveShift;
+    const targetInRate = targetModel ? targetModel.inputUsdPer1m : m.inputUsdPer1m;
+    const targetCacheRate = targetModel ? targetModel.cachedInputUsdPer1m : m.cachedInputUsdPer1m;
+    const targetThinkRate = targetModel ? targetModel.thinkingOutputUsdPer1m : m.thinkingOutputUsdPer1m;
+    const blendedInRate = m.inputUsdPer1m * stayFrac + targetInRate * effectiveShift;
+    const blendedCacheRate = m.cachedInputUsdPer1m * stayFrac + targetCacheRate * effectiveShift;
+    const blendedThinkRate = m.thinkingOutputUsdPer1m * stayFrac + targetThinkRate * effectiveShift;
 
     // 2. Prompt cache lift lever (applied cleanly after model shift so savings never double-count)
     const totalInput = m.uncachedInputTokens + m.cachedInputTokens;
@@ -984,6 +1058,10 @@ export function buildDeveloperCoachingSummary(params: {
   dailyHistory?: readonly DailySpend[];
   dailyBurn14d: Array<{ date: string; spendUsd: number; requests: number }>;
   topModels: DeveloperCoachingSummary['topModels'];
+  /** Optional live model catalog for dynamic economy model recommendations. */
+  models?: readonly ModelCatalogEntry[];
+  /** Optional org-configured default downgrade/economy model ID. */
+  defaultDowngradeModelId?: string | null;
 }): DeveloperCoachingSummary {
   const monthStartDate = addDaysToDateKey(
     params.todayKey,
@@ -1030,13 +1108,21 @@ export function buildDeveloperCoachingSummary(params: {
       });
     }
 
+    const topModel = params.topModels[0];
+    const economyTarget = resolveDynamicEconomyTarget(
+      params.models,
+      topModel ? { modelId: topModel.modelId } : null,
+      params.defaultDowngradeModelId,
+    );
+
     if (params.thinkingCostSharePct >= 45) {
       tips.push({
         id: 'tip-thinking-high',
         severity: 'warning',
         title: `${params.thinkingCostSharePct.toFixed(0)}% of your output spend is hidden reasoning tokens`,
-        detail:
-          'Use medium reasoning effort or Gemini 4 Hydrogen for routine edits, saving high/xhigh effort for architecture or complex debugging.',
+        detail: economyTarget
+          ? `Use medium reasoning effort or ${economyTarget.displayName} for routine edits, saving high/xhigh effort for architecture or complex debugging.`
+          : 'Use medium reasoning effort for routine edits, saving high/xhigh effort for architecture or complex debugging.',
       });
     }
 
@@ -1046,17 +1132,16 @@ export function buildDeveloperCoachingSummary(params: {
         severity: 'warning',
         title: `${params.longContextRequests} request${params.longContextRequests === 1 ? '' : 's'} crossed long-context pricing cliffs`,
         detail:
-          'Large multi-file prompts on 3P models trigger 2×–5× multipliers. Start a fresh thread when switching tasks or use Gemini 4 (1M flat tier).',
+          'Large multi-file prompts on 3P models trigger 2×–5× multipliers. Start a fresh thread when switching tasks or use a flat long-context tier.',
       });
     }
 
-    const topModel = params.topModels[0];
-    if (topModel && topModel.spendSharePct >= 65 && topModel.requestSharePct <= 40) {
+    if (topModel && economyTarget && topModel.spendSharePct >= 65 && topModel.requestSharePct <= 40) {
       tips.push({
         id: 'tip-frontier-heavy',
         severity: 'info',
         title: `${topModel.displayName} accounts for ${topModel.spendSharePct.toFixed(0)}% of your spend`,
-        detail: `Only ${topModel.requestSharePct.toFixed(0)}% of your requests used ${topModel.displayName}. Switching routine prompts to Gemini 4 Hydrogen extends your monthly quota significantly.`,
+        detail: `Only ${topModel.requestSharePct.toFixed(0)}% of your requests used ${topModel.displayName}. Switching routine prompts to ${economyTarget.displayName} extends your monthly quota significantly.`,
       });
     }
   }
@@ -1512,7 +1597,12 @@ export interface SavingsPart {
  * Shared by `/api/v1/home` and `/savings` so both views always report the exact same total.
  */
 export function computeCombinedMonthlySavings(
-  params: { whatIfBaseline: WhatIfBaseline; cacheTargetPct: number },
+  params: {
+    whatIfBaseline: WhatIfBaseline;
+    cacheTargetPct: number;
+    models?: readonly ModelCatalogEntry[];
+    defaultDowngradeModelId?: string | null;
+  },
   activeRecommendations: readonly FinOpsRecommendation[],
 ): {
   combinedMonthlyUsd: number;
@@ -1545,19 +1635,40 @@ export function computeCombinedMonthlySavings(
     .filter((r) => r.category === 'long_context')
     .reduce((s, r) => s + (r.estimatedMonthlySavingsUsd ?? 0), 0);
 
+  const sortedBaselineTargets = [...params.whatIfBaseline.targetEconomyModels].sort(
+    (a, b) => a.outputUsdPer1m - b.outputUsdPer1m || a.inputUsdPer1m - b.inputUsdPer1m,
+  );
+  const preferredBaselineTarget = params.defaultDowngradeModelId
+    ? params.whatIfBaseline.targetEconomyModels.find(
+        (m) => m.modelId === params.defaultDowngradeModelId,
+      )?.modelId
+    : undefined;
+  const liveCatalogTarget =
+    params.models && params.models.length > 0
+      ? resolveDynamicEconomyTarget(params.models, null, params.defaultDowngradeModelId)?.modelId
+      : undefined;
+  const liveTargetInBaseline = liveCatalogTarget
+    ? params.whatIfBaseline.targetEconomyModels.find((m) => m.modelId === liveCatalogTarget)?.modelId
+    : undefined;
   const defaultTarget =
-    params.whatIfBaseline.targetEconomyModels.find((m) => m.modelId === 'gemini-4-hydrogen')
-      ?.modelId ??
-    params.whatIfBaseline.targetEconomyModels[0]?.modelId ??
-    'gemini-4-hydrogen';
+    preferredBaselineTarget ??
+    liveTargetInBaseline ??
+    sortedBaselineTargets[0]?.modelId ??
+    liveCatalogTarget ??
+    pickCheapestEconomyModel(DEFAULT_1P_MODEL_CATALOG)?.modelId ??
+    '';
 
-  const sim = simulateWhatIfScenario(params.whatIfBaseline, {
-    frontierShiftPct: hasRouting ? 40 : 0,
-    targetEconomyModelId: defaultTarget,
-    targetCacheHitPct: hasCache ? params.cacheTargetPct : 0,
-    thinkingReductionPct: hasThinking ? 35 : 0,
-    simulatedUserMonthlyCapUsd: null,
-  });
+  const sim = simulateWhatIfScenario(
+    params.whatIfBaseline,
+    {
+      frontierShiftPct: hasRouting ? 40 : 0,
+      targetEconomyModelId: defaultTarget,
+      targetCacheHitPct: hasCache ? params.cacheTargetPct : 0,
+      thinkingReductionPct: hasThinking ? 35 : 0,
+      simulatedUserMonthlyCapUsd: null,
+    },
+    params.models,
+  );
 
   // Scale long-context surcharge savings by the remaining non-shifted share so we never double-count.
   const remainingShare =

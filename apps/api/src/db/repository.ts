@@ -796,6 +796,7 @@ export interface CreateAdminApiTokenRecordInput {
   tokenHash: string;
   role: UserRole;
   buId?: string | null;
+  teamId?: string | null;
   scopes?: string[];
   ownerUserId?: string | null;
   expiresAt?: string | null;
@@ -918,7 +919,16 @@ export interface ControlPlaneRepository {
     sampleLimit?: number,
   ): Promise<UnlinkedLocalUsersAndDevicesSummary>;
   bumpSessionVersionForUnlinkedLocalUsers(): Promise<number>;
+  revokeEnrolledDevicesForUnlinkedLocalUsers(
+    reason: string,
+    revokedAt?: string,
+  ): Promise<Array<{ deviceId: string; userId: string }>>;
   isUserUnlinkedLocalOnly(userId: string): Promise<boolean>;
+  getExplicitRoleManagementMode(sourceId?: string | null): Promise<boolean>;
+  setExplicitRoleManagementMode(
+    mode: IdpRoleManagementMode,
+    sourceId?: string | null,
+  ): Promise<void>;
 
   // Budget Policies
   listBudgetPolicies(): Promise<BudgetPolicy[]>;
@@ -1511,6 +1521,7 @@ export class CredentialInUseError extends Error {
 export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
   return {
     ...DEFAULT_OPS_SETTINGS,
+    defaultDowngradeModelId: DEFAULT_OPS_SETTINGS.defaultDowngradeModelId ?? null,
     allowManagedVaultApiKeys: DEFAULT_OPS_SETTINGS.allowManagedVaultApiKeys ?? true,
     allowPrivateVpcEndpoints: DEFAULT_OPS_SETTINGS.allowPrivateVpcEndpoints ?? false,
     allowedPrivateEndpointHosts: [...(DEFAULT_OPS_SETTINGS.allowedPrivateEndpointHosts ?? [])],
@@ -1984,6 +1995,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     controlPlaneHost: toStr(r.control_plane_host),
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
+    defaultDowngradeModelId: toNullStr(r.default_downgrade_model_id),
     allowPhase1StaticKeys:
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
@@ -2536,6 +2548,7 @@ function mapServiceAccountRow(r: SqlRow): ServiceAccount {
     teamId: toStr(r.team_id),
     wifIssuer: toStr(r.wif_issuer),
     wifSubjectPattern: toStr(r.wif_subject_pattern),
+    wifAudience: toNullStr(r.wif_audience),
     allowedCidrs,
     allowedModelIds,
     monthlyUsdLimit: toNum(r.monthly_usd_limit),
@@ -2753,6 +2766,7 @@ function mapAdminApiTokenRow(r: SqlRow): AdminApiToken {
     tokenPrefix: toStr(r.token_prefix),
     role: toStr(r.role) as UserRole,
     buId: toNullStr(r.bu_id),
+    teamId: toNullStr(r.team_id),
     scopes,
     ownerUserId: toNullStr(r.owner_user_id),
     expiresAt: toNullStr(r.expires_at),
@@ -2949,6 +2963,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         saml_allow_idp_initiated       INTEGER NOT NULL DEFAULT 0,
         unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
         role_management_mode           TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
+        explicit_role_management_mode  INTEGER NOT NULL DEFAULT 0,
         default_team_id                TEXT,
         allow_local_self_registration  INTEGER NOT NULL DEFAULT 0,
         bootstrap_admin_retired        INTEGER NOT NULL DEFAULT 0,
@@ -3003,6 +3018,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         allow_local_self_registration INTEGER NOT NULL DEFAULT 0,
         unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
         role_management_mode          TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
+        explicit_role_management_mode INTEGER NOT NULL DEFAULT 0,
         default_team_id               TEXT,
         sync_interval_minutes         INTEGER NOT NULL DEFAULT 15,
         auto_offboard_enabled         INTEGER NOT NULL DEFAULT 0,
@@ -3163,6 +3179,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         control_plane_host                  TEXT NOT NULL,
         prompt_audit_retention_days         INTEGER NOT NULL DEFAULT 90,
         auto_downgrade_enabled              INTEGER NOT NULL DEFAULT 1,
+        default_downgrade_model_id          TEXT,
         allow_phase1_static_keys            INTEGER NOT NULL DEFAULT 1,
         allow_managed_vault_api_keys        INTEGER NOT NULL DEFAULT 1,
         allow_private_vpc_endpoints         INTEGER NOT NULL DEFAULT 0,
@@ -3440,6 +3457,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         team_id                TEXT NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
         wif_issuer             TEXT NOT NULL,
         wif_subject_pattern    TEXT NOT NULL,
+        wif_audience           TEXT,
         allowed_cidrs_json     TEXT NOT NULL DEFAULT '[]',
         allowed_model_ids_json TEXT,
         monthly_usd_limit      REAL NOT NULL DEFAULT 0,
@@ -3557,6 +3575,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         token_hash     TEXT NOT NULL UNIQUE,
         role           TEXT NOT NULL,
         bu_id          TEXT,
+        team_id        TEXT,
         scopes_json    TEXT NOT NULL DEFAULT '[]',
         owner_user_id  TEXT,
         expires_at     TEXT,
@@ -3856,6 +3875,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'ALTER TABLE ops_settings ADD COLUMN billing_cycle_start_day INTEGER NOT NULL DEFAULT 1;',
       );
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'default_downgrade_model_id')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN default_downgrade_model_id TEXT;');
+    }
+    const saCols = this.db.prepare('PRAGMA table_info(service_accounts)').all() as SqlRow[];
+    if (!saCols.some((c) => toStr(c.name) === 'wif_audience')) {
+      this.db.exec('ALTER TABLE service_accounts ADD COLUMN wif_audience TEXT;');
+    }
+    const adminTokenCols = this.db.prepare('PRAGMA table_info(admin_api_tokens)').all() as SqlRow[];
+    if (!adminTokenCols.some((c) => toStr(c.name) === 'team_id')) {
+      this.db.exec('ALTER TABLE admin_api_tokens ADD COLUMN team_id TEXT;');
+    }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
     const idpMigrations: Array<[string, string]> = [
@@ -3911,6 +3941,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'ALTER TABLE idp_config ADD COLUMN saml_allow_idp_initiated INTEGER NOT NULL DEFAULT 0;',
       ],
       ['last_verified_sso_at', 'ALTER TABLE idp_config ADD COLUMN last_verified_sso_at TEXT;'],
+      [
+        'explicit_role_management_mode',
+        'ALTER TABLE idp_config ADD COLUMN explicit_role_management_mode INTEGER NOT NULL DEFAULT 0;',
+      ],
     ];
     for (const [colName, alterSql] of idpMigrations) {
       if (!idpColNames.has(colName)) {
@@ -3958,6 +3992,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!idpSourceColNames.has('last_verified_admin_sso_email')) {
       this.db.exec('ALTER TABLE idp_sources ADD COLUMN last_verified_admin_sso_email TEXT;');
+    }
+    if (!idpSourceColNames.has('explicit_role_management_mode')) {
+      this.db.exec(
+        'ALTER TABLE idp_sources ADD COLUMN explicit_role_management_mode INTEGER NOT NULL DEFAULT 0;',
+      );
     }
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_idp_sources_scim_hash ON idp_sources (scim_token_hash);',
@@ -4784,74 +4823,76 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async createUser(
     input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
   ): Promise<User> {
-    const now = new Date().toISOString();
-    const userId = input.userId ?? crypto.randomUUID();
-    const provider: IdpProvider = input.idpProvider ?? 'entra_id';
-    const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
-    const normalizedEmail = input.email.toLowerCase();
-    const citizenIdHash = input.citizenIdHash?.trim() || null;
-    const authoritativeSourceId = input.authoritativeSourceId?.trim() || null;
-    const identityConflict = Boolean(input.identityConflict);
-    const identityConflictDetail = input.identityConflictDetail?.trim() || null;
-    const statusSource: UserStatusSource = input.statusSource ?? 'idp';
-    const mustChangePassword = Boolean(input.mustChangePassword);
-    const lastIdpSyncAt = input.lastIdpSyncAt ?? now;
-    this.conn()
-      .prepare(
-        `INSERT INTO users (
-           user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
-           authoritative_source_id, identity_conflict, identity_conflict_detail,
-           must_change_password,
-           org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        userId,
-        provider,
-        subject,
-        normalizedEmail,
-        input.displayName,
-        citizenIdHash,
-        authoritativeSourceId,
-        identityConflict ? 1 : 0,
-        identityConflictDetail,
-        mustChangePassword ? 1 : 0,
-        input.orgId,
-        input.buId,
-        input.teamId,
-        input.role ?? 'developer',
-        input.status ?? 'active',
-        statusSource,
-        lastIdpSyncAt,
-        now,
-        now,
-      );
-    const identitySourceId =
-      authoritativeSourceId ?? this.findDefaultSourceIdForProvider(provider);
-    this.conn()
-      .prepare(
-        `INSERT OR IGNORE INTO user_identities (
-           identity_id, user_id, source_id, idp_provider, idp_subject,
-           external_email, email_verified, is_authoritative, status,
-           last_groups_json, last_seen_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        userId,
-        identitySourceId,
-        provider,
-        subject,
-        normalizedEmail,
-        1,
-        1,
-        'active',
-        '[]',
-        lastIdpSyncAt,
-        now,
-        now,
-      );
-    return (await this.getUser(userId))!;
+    return this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      const userId = input.userId ?? crypto.randomUUID();
+      const provider: IdpProvider = input.idpProvider ?? 'entra_id';
+      const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
+      const normalizedEmail = input.email.toLowerCase();
+      const citizenIdHash = input.citizenIdHash?.trim() || null;
+      const authoritativeSourceId = input.authoritativeSourceId?.trim() || null;
+      const identityConflict = Boolean(input.identityConflict);
+      const identityConflictDetail = input.identityConflictDetail?.trim() || null;
+      const statusSource: UserStatusSource = input.statusSource ?? 'idp';
+      const mustChangePassword = Boolean(input.mustChangePassword);
+      const lastIdpSyncAt = input.lastIdpSyncAt ?? now;
+      this.conn()
+        .prepare(
+          `INSERT INTO users (
+             user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
+             authoritative_source_id, identity_conflict, identity_conflict_detail,
+             must_change_password,
+             org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          userId,
+          provider,
+          subject,
+          normalizedEmail,
+          input.displayName,
+          citizenIdHash,
+          authoritativeSourceId,
+          identityConflict ? 1 : 0,
+          identityConflictDetail,
+          mustChangePassword ? 1 : 0,
+          input.orgId,
+          input.buId,
+          input.teamId,
+          input.role ?? 'developer',
+          input.status ?? 'active',
+          statusSource,
+          lastIdpSyncAt,
+          now,
+          now,
+        );
+      const identitySourceId =
+        authoritativeSourceId ?? this.findDefaultSourceIdForProvider(provider);
+      this.conn()
+        .prepare(
+          `INSERT OR IGNORE INTO user_identities (
+             identity_id, user_id, source_id, idp_provider, idp_subject,
+             external_email, email_verified, is_authoritative, status,
+             last_groups_json, last_seen_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          crypto.randomUUID(),
+          userId,
+          identitySourceId,
+          provider,
+          subject,
+          normalizedEmail,
+          1,
+          1,
+          'active',
+          '[]',
+          lastIdpSyncAt,
+          now,
+          now,
+        );
+      return (await this.getUser(userId))!;
+    });
   }
 
   public async updateUser(
@@ -5167,6 +5208,45 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return Number(result.changes);
   }
 
+  public async revokeEnrolledDevicesForUnlinkedLocalUsers(
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<Array<{ deviceId: string; userId: string }>> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const rows = db
+        .prepare(
+          `SELECT d.device_id, d.user_id
+           FROM enrolled_devices d
+           INNER JOIN users u ON u.user_id = d.user_id
+           WHERE d.status = 'active'
+             AND u.idp_provider IN ('standalone_local', 'self_serve')
+             AND NOT EXISTS (
+               SELECT 1
+               FROM user_identities ui
+               WHERE ui.user_id = u.user_id
+                 AND ui.status = 'active'
+                 AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+             )`,
+        )
+        .all() as SqlRow[];
+      if (rows.length === 0) return [];
+      const devices = rows.map((r) => ({
+        deviceId: toStr(r.device_id),
+        userId: toStr(r.user_id),
+      }));
+      const stmt = db.prepare(
+        `UPDATE enrolled_devices
+         SET status = 'revoked', revoked_at = ?, revoke_reason = ?
+         WHERE device_id = ? AND status = 'active'`,
+      );
+      for (const dev of devices) {
+        stmt.run(revokedAt, reason, dev.deviceId);
+      }
+      return devices;
+    });
+  }
+
   public async isUserUnlinkedLocalOnly(userId: string): Promise<boolean> {
     const row = this.conn()
       .prepare(
@@ -5185,6 +5265,48 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .get(userId) as SqlRow | undefined;
     return Boolean(row);
+  }
+
+  public async getExplicitRoleManagementMode(sourceId?: string | null): Promise<boolean> {
+    const db = this.conn();
+    const cfgRow = db
+      .prepare("SELECT explicit_role_management_mode FROM idp_config WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    if (cfgRow && toBool(cfgRow.explicit_role_management_mode)) {
+      return true;
+    }
+    const trimmedSourceId = sourceId?.trim();
+    if (trimmedSourceId) {
+      const srcRow = db
+        .prepare('SELECT explicit_role_management_mode FROM idp_sources WHERE source_id = ?')
+        .get(trimmedSourceId) as SqlRow | undefined;
+      if (srcRow && toBool(srcRow.explicit_role_management_mode)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public async setExplicitRoleManagementMode(
+    mode: IdpRoleManagementMode,
+    sourceId?: string | null,
+  ): Promise<void> {
+    const flag = mode === 'platform_managed' ? 1 : 0;
+    const trimmedSourceId = sourceId?.trim();
+    const db = this.conn();
+    if (trimmedSourceId) {
+      db.prepare(
+        'UPDATE idp_sources SET explicit_role_management_mode = ? WHERE source_id = ?',
+      ).run(flag, trimmedSourceId);
+      return;
+    }
+    await this.getIdpConfig();
+    db.prepare("UPDATE idp_config SET explicit_role_management_mode = ? WHERE id = 'default'").run(
+      flag,
+    );
+    if (flag === 0) {
+      db.prepare('UPDATE idp_sources SET explicit_role_management_mode = 0').run();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -5873,6 +5995,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       promptAuditRetentionDays:
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
+      defaultDowngradeModelId:
+        input.defaultDowngradeModelId !== undefined
+          ? toTrimmedNull(input.defaultDowngradeModelId)
+          : (current.defaultDowngradeModelId ?? null),
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       allowManagedVaultApiKeys:
         input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
@@ -5997,7 +6123,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            id, model_armor_mode, model_armor_template_id, fail_closed_on_redis_error,
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
-           prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
+           prompt_audit_retention_days, auto_downgrade_enabled, default_downgrade_model_id, allow_phase1_static_keys,
            allow_managed_vault_api_keys,
            allow_private_vpc_endpoints, allowed_private_endpoint_hosts_json,
            default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
@@ -6011,7 +6137,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
            min_client_version, billing_cycle_start_day, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -6024,6 +6150,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            control_plane_host = excluded.control_plane_host,
            prompt_audit_retention_days = excluded.prompt_audit_retention_days,
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
+           default_downgrade_model_id = excluded.default_downgrade_model_id,
            allow_phase1_static_keys = excluded.allow_phase1_static_keys,
            allow_managed_vault_api_keys = excluded.allow_managed_vault_api_keys,
            allow_private_vpc_endpoints = excluded.allow_private_vpc_endpoints,
@@ -6077,6 +6204,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.controlPlaneHost,
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled ? 1 : 0,
+        next.defaultDowngradeModelId ?? null,
         next.allowPhase1StaticKeys ? 1 : 0,
         (next.allowManagedVaultApiKeys ?? true) ? 1 : 0,
         (next.allowPrivateVpcEndpoints ?? false) ? 1 : 0,
@@ -7008,9 +7136,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           nextSamlMetadataUrl !== (current.samlMetadataUrl ?? null));
 
       const nextBootstrapAdminRetired =
-        input.localAuthEnabled !== undefined
-          ? !input.localAuthEnabled
-          : (input.bootstrapAdminRetired ?? current.bootstrapAdminRetired);
+        input.localAuthEnabled !== undefined && input.bootstrapAdminRetired !== undefined
+          ? input.localAuthEnabled === !input.bootstrapAdminRetired
+            ? input.bootstrapAdminRetired
+            : input.bootstrapAdminRetired !== current.bootstrapAdminRetired
+              ? input.bootstrapAdminRetired
+              : !input.localAuthEnabled
+          : input.localAuthEnabled !== undefined
+            ? !input.localAuthEnabled
+            : (input.bootstrapAdminRetired ?? current.bootstrapAdminRetired);
 
       const nextLastVerifiedSsoAt =
         routingOrCertChanged && input.lastVerifiedSsoAt === undefined
@@ -9329,9 +9463,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(
         `INSERT INTO service_accounts (
            sa_id, name, description, owner_user_id, org_id, bu_id, team_id,
-           wif_issuer, wif_subject_pattern, allowed_cidrs_json, allowed_model_ids_json,
+           wif_issuer, wif_subject_pattern, wif_audience, allowed_cidrs_json, allowed_model_ids_json,
            monthly_usd_limit, status, expires_at, last_used_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?)`,
       )
       .run(
         saId,
@@ -9343,6 +9477,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.teamId,
         input.wifIssuer.trim(),
         input.wifSubjectPattern.trim(),
+        toTrimmedNull(input.wifAudience),
         JSON.stringify(allowedCidrs),
         allowedModelIds ? JSON.stringify(allowedModelIds) : null,
         input.monthlyUsdLimit,
@@ -9372,7 +9507,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(
         `UPDATE service_accounts
          SET name = ?, description = ?, owner_user_id = ?, bu_id = ?, team_id = ?,
-             wif_issuer = ?, wif_subject_pattern = ?, allowed_cidrs_json = ?,
+             wif_issuer = ?, wif_subject_pattern = ?, wif_audience = ?, allowed_cidrs_json = ?,
              allowed_model_ids_json = ?, monthly_usd_limit = ?, status = ?,
              expires_at = ?, updated_at = ?
          WHERE sa_id = ?`,
@@ -9387,6 +9522,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.wifSubjectPattern !== undefined
           ? input.wifSubjectPattern.trim()
           : existing.wifSubjectPattern,
+        input.wifAudience !== undefined
+          ? toTrimmedNull(input.wifAudience)
+          : (existing.wifAudience ?? null),
         JSON.stringify(allowedCidrs),
         allowedModelIds ? JSON.stringify(allowedModelIds) : null,
         input.monthlyUsdLimit ?? existing.monthlyUsdLimit,
@@ -10698,9 +10836,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare(
         `INSERT INTO admin_api_tokens (
-           token_id, name, token_prefix, token_hash, role, bu_id,
+           token_id, name, token_prefix, token_hash, role, bu_id, team_id,
            scopes_json, owner_user_id, expires_at, last_used_at, status, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
       )
       .run(
         tokenId,
@@ -10709,6 +10847,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.tokenHash.trim(),
         input.role,
         toTrimmedNull(input.buId),
+        toTrimmedNull(input.teamId),
         JSON.stringify(scopes),
         toTrimmedNull(input.ownerUserId),
         toTrimmedNull(input.expiresAt),
@@ -11018,20 +11157,51 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
       const now = new Date().toISOString();
       const reviewId = toStr(existing.review_id);
+      const campaignRow = db
+        .prepare('SELECT status FROM access_reviews WHERE review_id = ?')
+        .get(reviewId) as SqlRow | undefined;
+      const campaignStatus = toStr(campaignRow?.status);
+      if (campaignStatus === 'completed' || campaignStatus === 'canceled') {
+        const conflictErr = new Error(
+          `Access review campaign '${reviewId}' is already '${campaignStatus}' and cannot be modified`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'ACCESS_REVIEW_CLOSED';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
+      if (toStr(existing.decision, 'pending') !== 'pending') {
+        const conflictErr = new Error(
+          `Access review item '${itemId}' has already been decided ('${toStr(existing.decision)}')`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'ACCESS_REVIEW_ITEM_ALREADY_DECIDED';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
+
       const newRole = input.decision === 'downgrade' ? (input.newRole ?? null) : null;
 
-      db.prepare(
-        `UPDATE access_review_items
-         SET decision = ?, new_role = ?, reviewer_email = ?, decision_note = ?, decided_at = ?
-         WHERE item_id = ?`,
-      ).run(
-        input.decision,
-        newRole,
-        toTrimmedNull(input.reviewerEmail),
-        toTrimmedNull(input.decisionNote),
-        now,
-        itemId,
-      );
+      const updateRes = db
+        .prepare(
+          `UPDATE access_review_items
+           SET decision = ?, new_role = ?, reviewer_email = ?, decision_note = ?, decided_at = ?
+           WHERE item_id = ? AND decision = 'pending'`,
+        )
+        .run(
+          input.decision,
+          newRole,
+          toTrimmedNull(input.reviewerEmail),
+          toTrimmedNull(input.decisionNote),
+          now,
+          itemId,
+        );
+      if (Number(updateRes.changes) === 0) {
+        const conflictErr = new Error(
+          `Access review item '${itemId}' has already been decided`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'ACCESS_REVIEW_ITEM_ALREADY_DECIDED';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
 
       const pendingRow = db
         .prepare(

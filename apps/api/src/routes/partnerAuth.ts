@@ -24,6 +24,7 @@ import type { AppConfig } from '../config.js';
 import { BrokerCryptoError, generateOpaqueToken } from '../services/brokerCrypto.js';
 import { runPartnerLiveConnectionTest } from '../services/idpLiveTest.js';
 import { buildSessionCookieHeader, createSessionToken } from '../services/sessionAuth.js';
+import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
 import {
   buildEnrollmentDeepLinks,
   isCohortExpired,
@@ -222,9 +223,15 @@ export async function verifyPartnerAssertion(
   let payload: JWTPayload;
   try {
     if (partner.verificationMethod === 'jwks_url') {
-      if (!partner.jwksUrl || !isSafeHttpsIssuerUrl(partner.jwksUrl)) {
+      const jwksCheck = partner.jwksUrl
+        ? await assertSafePublicHttpsUrlWithDns(partner.jwksUrl, {
+            skipDnsLookup: services.config.nodeEnv === 'test',
+            label: 'Partner JWKS URL',
+          })
+        : { ok: false as const, error: 'Partner jwksUrl must be a safe public https:// URL' };
+      if (!partner.jwksUrl || !jwksCheck.ok) {
         throw new PartnerAuthError(
-          'Partner jwksUrl must be a safe public https:// URL',
+          jwksCheck.ok ? 'Partner jwksUrl must be a safe public https:// URL' : jwksCheck.error,
           'INVALID_PARTNER_CONFIG',
           500,
         );

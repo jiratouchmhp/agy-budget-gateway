@@ -87,41 +87,26 @@ export function idpSourceToConfig(source: IdpSourceConfig, baseConfig: IdpConfig
   };
 }
 
-const explicitPlatformManagedByRepo = new WeakMap<ControlPlaneRepository, Set<string>>();
-
 /**
- * Records when an administrator explicitly selected `roleManagementMode` via API
- * routes so `platform_managed` is always honored even when legacy group mappings exist.
+ * Persists when an administrator explicitly selected `roleManagementMode` via API
+ * routes into `idp_config` / `idp_sources` so `platform_managed` is always honored across
+ * restarts, Cloud Run instances, and standalone `idpSyncJob` runs even when legacy group
+ * mappings exist.
  */
-export function markExplicitRoleManagementMode(
+export async function markExplicitRoleManagementMode(
   repo: ControlPlaneRepository,
   mode: IdpRoleManagementMode | undefined,
   sourceId?: string | null,
-): void {
+): Promise<void> {
   if (!mode) return;
-  let bucket = explicitPlatformManagedByRepo.get(repo);
-  if (!bucket) {
-    bucket = new Set<string>();
-    explicitPlatformManagedByRepo.set(repo, bucket);
-  }
-  const key = sourceId?.trim() || '__global__';
-  if (mode === 'platform_managed') {
-    bucket.add(key);
-  } else {
-    bucket.delete(key);
-    if (!sourceId) {
-      bucket.clear();
-    }
-  }
+  await repo.setExplicitRoleManagementMode(mode, sourceId ?? null);
 }
 
-export function isExplicitPlatformManagedMode(
+export async function isExplicitPlatformManagedMode(
   repo: ControlPlaneRepository,
   sourceId?: string | null,
-): boolean {
-  const bucket = explicitPlatformManagedByRepo.get(repo);
-  if (!bucket) return false;
-  return bucket.has('__global__') || (Boolean(sourceId) && bucket.has(sourceId!));
+): Promise<boolean> {
+  return repo.getExplicitRoleManagementMode(sourceId ?? null);
 }
 
 /**

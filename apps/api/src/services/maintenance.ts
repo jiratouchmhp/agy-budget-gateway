@@ -1,8 +1,13 @@
 import { Redis } from 'ioredis';
-import { resolveModelAlias, type ComponentHealthCheck } from '@agy/shared';
+import { resolveModelAlias, type ComponentHealthCheck, type ModelCatalogEntry } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
 import { evaluateAndPersistSeasonalAnomalies } from './anomalyDetector.js';
 import { buildRedisOptions } from './budgetEngine.js';
+import {
+  buildLiteLlmModelPayload,
+  resolveDefaultGcpRegion,
+  resolveDeploymentGcpProjectId,
+} from './modelOnboardingService.js';
 
 /**
  * The checks that must happen without anyone pressing a button: unusual spend, old prompt records,
@@ -33,6 +38,10 @@ export interface MaintenanceTaskResult {
   /** New spend anomalies, prompt records removed, or top-ups closed. */
   count: number;
   error?: string;
+  /** Optional reconciliation metadata (pruned orphaned routes / re-synced / remaining drifted). */
+  prunedModelIds?: string[];
+  resyncedModelIds?: string[];
+  driftedModelIds?: string[];
 }
 
 export interface MaintenanceRun {
@@ -57,77 +66,278 @@ async function runTask(
   }
 }
 
-async function reconcileModelsAndGateway(services: MaintenanceServices): Promise<number> {
+async function reconcileModelsAndGateway(
+  services: MaintenanceServices,
+): Promise<MaintenanceTaskResult> {
   let reapedProbes = 0;
-  let driftCount = 0;
+  const prunedModelIds: string[] = [];
+  const unresolvedReverseDriftIds: string[] = [];
+  const resyncedModelIds: string[] = [];
+  const remainingDriftedModelIds: string[] = [];
 
-  if (services.litellmClient?.isRemote) {
-    const detailedModels = await services.litellmClient.listDetailedModels();
-    if (detailedModels) {
-      // 1. Reap any orphaned ephemeral `__agy_probe_*` deployments from legacy/interrupted probes
-      for (const item of detailedModels) {
-        if (item.modelName.startsWith('__agy_probe_') && item.litellmModelId) {
+  try {
+    if (services.litellmClient?.isRemote) {
+      const detailedModels = await services.litellmClient.listDetailedModels();
+      if (detailedModels) {
+        const [catalogModels, opsSettings] = await Promise.all([
+          services.repo.listModels(),
+          services.repo.getOpsSettings(),
+        ]);
+
+        const catalogByLitellmId = new Map<string, ModelCatalogEntry>();
+        const catalogByModelId = new Map<string, ModelCatalogEntry>();
+        for (const m of catalogModels) {
+          if (m.litellmModelId) {
+            catalogByLitellmId.set(m.litellmModelId, m);
+          }
+          catalogByModelId.set(m.modelId, m);
+          catalogByModelId.set(resolveModelAlias(m.modelId), m);
+        }
+
+        // 1. Reap orphaned ephemeral `__agy_probe_*` deployments AND detect/prune reverse drift
+        // (DB-backed LiteLLM routes whose catalog row is disabled, draft, or deleted).
+        for (const item of detailedModels) {
+          if (item.modelName.startsWith('__agy_probe_') && item.litellmModelId) {
+            try {
+              await services.litellmClient.deleteRegisteredModel(item.litellmModelId);
+              reapedProbes += 1;
+            } catch (err) {
+              console.warn(
+                JSON.stringify({
+                  severity: 'WARNING',
+                  event: 'maintenance_probe_reap_failed',
+                  modelName: item.modelName,
+                  litellmModelId: item.litellmModelId,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              );
+            }
+            continue;
+          }
+
+          if (!item.isDbModel || !item.litellmModelId) continue;
+
+          const matchedCatalog =
+            catalogByLitellmId.get(item.litellmModelId) ??
+            catalogByModelId.get(item.modelName) ??
+            catalogByModelId.get(resolveModelAlias(item.modelName));
+
+          const isOrphanOrDisabled =
+            !matchedCatalog ||
+            !matchedCatalog.enabled ||
+            (matchedCatalog.lifecycleStatus ?? 'active') === 'draft';
+
+          if (isOrphanOrDisabled) {
+            try {
+              await services.litellmClient.deleteRegisteredModel(item.litellmModelId);
+              prunedModelIds.push(item.modelName);
+              if (matchedCatalog && matchedCatalog.litellmModelId === item.litellmModelId) {
+                await services.repo
+                  .updateModel(matchedCatalog.modelId, { litellmModelId: null })
+                  .catch(() => {});
+              }
+            } catch (err) {
+              unresolvedReverseDriftIds.push(item.modelName);
+              console.warn(
+                JSON.stringify({
+                  severity: 'WARNING',
+                  event: 'maintenance_reverse_drift_prune_failed',
+                  modelName: item.modelName,
+                  litellmModelId: item.litellmModelId,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              );
+            }
+          }
+        }
+
+        // 2. Detect forward drift (enabled non-draft catalog models missing from live Gateway)
+        // and actively attempt re-registration via LiteLLM `/model/new`.
+        const activeDetailed = detailedModels.filter(
+          (d) =>
+            !d.modelName.startsWith('__agy_probe_') &&
+            !prunedModelIds.includes(d.modelName),
+        );
+        const servedById = new Set(
+          activeDetailed.map((d) => d.litellmModelId).filter((id): id is string => Boolean(id)),
+        );
+        const servedByName = new Set<string>();
+        for (const d of activeDetailed) {
+          servedByName.add(d.modelName);
+          servedByName.add(resolveModelAlias(d.modelName));
+        }
+
+        const defaultProjectId = resolveDeploymentGcpProjectId({
+          config: services.config,
+          bqTelemetry: services.bqTelemetry,
+        } as AppServices);
+        const defaultLocation = resolveDefaultGcpRegion();
+
+        for (const model of catalogModels) {
+          if (!model.enabled || (model.lifecycleStatus ?? 'active') === 'draft') continue;
+          const matched =
+            (model.litellmModelId && servedById.has(model.litellmModelId)) ||
+            servedByName.has(model.modelId) ||
+            servedByName.has(resolveModelAlias(model.modelId));
+          if (matched) continue;
+
           try {
-            await services.litellmClient.deleteRegisteredModel(item.litellmModelId);
-            reapedProbes += 1;
+            const boundCred = model.credentialId
+              ? await services.repo.getProviderCredential(model.credentialId)
+              : null;
+            const payload = buildLiteLlmModelPayload(
+              {
+                modelId: model.modelId,
+                provider: model.provider,
+                publisherId: model.publisherId ?? null,
+                deploymentBackend: model.deploymentBackend ?? 'vertex_model_garden_maas',
+                wireProtocol: model.wireProtocol ?? 'genai',
+                upstreamModelId: model.upstreamModelId ?? null,
+                vertexProject: model.vertexProject ?? null,
+                vertexLocation: model.vertexLocation ?? null,
+                vertexEndpointId: model.vertexEndpointId ?? null,
+                apiBase: model.apiBase ?? boundCred?.apiBase ?? null,
+                apiVersion: model.apiVersion ?? boundCred?.apiVersion ?? null,
+                awsRegion: model.awsRegion ?? null,
+                extraHeaders: model.extraHeaders ?? null,
+                authHeaderName: model.authHeaderName ?? null,
+                authHeaderPrefix: model.authHeaderPrefix ?? null,
+                allowKeylessAuth: Boolean(model.allowKeylessAuth),
+                enabled: model.enabled,
+                lifecycleStatus: model.lifecycleStatus ?? 'active',
+                inputUsdPer1m: model.inputUsdPer1m,
+                outputUsdPer1m: model.outputUsdPer1m,
+                cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+                longContextThreshold: model.longContextThreshold,
+                longContextMultiplier: model.longContextMultiplier,
+              },
+              {
+                defaultProjectId,
+                defaultLocation,
+                secretManagerRef:
+                  boundCred?.storageMode === 'gcp_secret_manager'
+                    ? boundCred.secretManagerRef
+                    : null,
+                litellmCredentialName:
+                  boundCred?.storageMode === 'litellm_encrypted_vault'
+                    ? boundCred.litellmCredentialName
+                    : null,
+                apiVersion: model.apiVersion ?? boundCred?.apiVersion ?? null,
+                allowPrivateVpc: Boolean(opsSettings.allowPrivateVpcEndpoints),
+                allowedPrivateHosts: opsSettings.allowedPrivateEndpointHosts ?? [],
+              },
+            );
+            const registered = await services.litellmClient.registerModel(payload);
+            await services.repo
+              .updateModel(model.modelId, { litellmModelId: registered.litellmModelId })
+              .catch(() => {});
+            resyncedModelIds.push(model.modelId);
           } catch (err) {
+            remainingDriftedModelIds.push(model.modelId);
             console.warn(
               JSON.stringify({
                 severity: 'WARNING',
-                event: 'maintenance_probe_reap_failed',
-                modelName: item.modelName,
-                litellmModelId: item.litellmModelId,
+                event: 'maintenance_model_resync_failed',
+                modelId: model.modelId,
                 error: err instanceof Error ? err.message : String(err),
               }),
             );
           }
         }
-      }
 
-      // 2. Measure drift between enabled non-draft catalog models and live Gateway routes
-      const catalogModels = await services.repo.listModels();
-      const servedById = new Set(
-        detailedModels.map((d) => d.litellmModelId).filter((id): id is string => Boolean(id)),
-      );
-      const servedByName = new Set<string>();
-      for (const d of detailedModels) {
-        servedByName.add(d.modelName);
-        servedByName.add(resolveModelAlias(d.modelName));
-      }
+        if (
+          reapedProbes > 0 ||
+          prunedModelIds.length > 0 ||
+          resyncedModelIds.length > 0
+        ) {
+          await services.litellmClient
+            .invalidateGatewayCache({ reloadRouter: true })
+            .catch(() => {});
+        }
 
-      const driftedModelIds: string[] = [];
-      for (const model of catalogModels) {
-        if (!model.enabled || (model.lifecycleStatus ?? 'active') === 'draft') continue;
-        const matched =
-          (model.litellmModelId && servedById.has(model.litellmModelId)) ||
-          servedByName.has(model.modelId) ||
-          servedByName.has(resolveModelAlias(model.modelId));
-        if (!matched) {
-          driftedModelIds.push(model.modelId);
+        if (
+          reapedProbes > 0 ||
+          prunedModelIds.length > 0 ||
+          resyncedModelIds.length > 0 ||
+          remainingDriftedModelIds.length > 0 ||
+          unresolvedReverseDriftIds.length > 0
+        ) {
+          console.warn(
+            JSON.stringify({
+              severity:
+                remainingDriftedModelIds.length > 0 || unresolvedReverseDriftIds.length > 0
+                  ? 'WARNING'
+                  : 'INFO',
+              event: 'maintenance_model_reconciliation',
+              reapedProbes,
+              prunedModelIds,
+              resyncedModelIds,
+              driftCount: remainingDriftedModelIds.length,
+              driftedModelIds: remainingDriftedModelIds,
+              unresolvedReverseDriftIds,
+            }),
+          );
         }
       }
-      driftCount = driftedModelIds.length;
-
-      if (reapedProbes > 0 || driftCount > 0) {
-        console.warn(
-          JSON.stringify({
-            severity: driftCount > 0 ? 'WARNING' : 'INFO',
-            event: 'maintenance_model_reconciliation',
-            reapedProbes,
-            driftCount,
-            driftedModelIds,
-          }),
-        );
-      }
     }
-  }
 
-  // 3. Refresh Redis `agy:model:*` parity from durable catalog
-  if (services.budgetEngine) {
-    await services.budgetEngine.syncAllModelsToRedis();
-  }
+    // 3. Refresh Redis `agy:model:*` parity from durable catalog
+    if (services.budgetEngine) {
+      await services.budgetEngine.syncAllModelsToRedis();
+    }
 
-  return reapedProbes + driftCount;
+    const totalActionCount =
+      reapedProbes +
+      prunedModelIds.length +
+      resyncedModelIds.length +
+      remainingDriftedModelIds.length +
+      unresolvedReverseDriftIds.length;
+
+    if (remainingDriftedModelIds.length > 0 || unresolvedReverseDriftIds.length > 0) {
+      const problems: string[] = [];
+      if (remainingDriftedModelIds.length > 0) {
+        problems.push(`missing gateway routes: ${remainingDriftedModelIds.join(', ')}`);
+      }
+      if (unresolvedReverseDriftIds.length > 0) {
+        problems.push(`unpruned orphaned routes: ${unresolvedReverseDriftIds.join(', ')}`);
+      }
+      return {
+        id: 'model_reconciliation',
+        ok: false,
+        count: totalActionCount,
+        error: `Unresolved gateway route drift (${problems.join('; ')})`,
+        ...(prunedModelIds.length > 0 ? { prunedModelIds } : {}),
+        ...(resyncedModelIds.length > 0 ? { resyncedModelIds } : {}),
+        ...(remainingDriftedModelIds.length > 0 ? { driftedModelIds: remainingDriftedModelIds } : {}),
+      };
+    }
+
+    return {
+      id: 'model_reconciliation',
+      ok: true,
+      count: totalActionCount,
+      ...(prunedModelIds.length > 0 ? { prunedModelIds } : {}),
+      ...(resyncedModelIds.length > 0 ? { resyncedModelIds } : {}),
+    };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    console.error(
+      JSON.stringify({
+        severity: 'ERROR',
+        event: 'maintenance_task_failed',
+        task: 'model_reconciliation',
+        error,
+      }),
+    );
+    return {
+      id: 'model_reconciliation',
+      ok: false,
+      count: reapedProbes + prunedModelIds.length + resyncedModelIds.length,
+      error,
+      ...(prunedModelIds.length > 0 ? { prunedModelIds } : {}),
+      ...(resyncedModelIds.length > 0 ? { resyncedModelIds } : {}),
+    };
+  }
 }
 
 /**
@@ -148,10 +358,25 @@ export async function runMaintenance(
     }),
     await runTask('prompt_retention', async () => {
       const { promptAuditRetentionDays } = await services.repo.getOpsSettings();
-      return services.repo.purgeExpiredSocAuditEvents(promptAuditRetentionDays);
+      const deployedRetentionDays =
+        typeof services.config.deployedPromptAuditRetentionDays === 'number' &&
+        services.config.deployedPromptAuditRetentionDays > 0
+          ? services.config.deployedPromptAuditRetentionDays
+          : Infinity;
+      const effectiveRetentionDays = Math.max(
+        1,
+        Math.min(promptAuditRetentionDays, deployedRetentionDays),
+      );
+      return services.repo.purgeExpiredSocAuditEvents(effectiveRetentionDays);
     }),
-    await runTask('topup_expiry', () => services.repo.expireApprovedTopUps(now)),
-    await runTask('model_reconciliation', () => reconcileModelsAndGateway(services)),
+    await runTask('topup_expiry', async () => {
+      const expired = await services.repo.expireApprovedTopUps(now);
+      if (expired > 0 && services.budgetEngine) {
+        await services.budgetEngine.syncAllPoliciesToRedis().catch(() => {});
+      }
+      return expired;
+    }),
+    await reconcileModelsAndGateway(services),
   ];
 
   const run: MaintenanceRun = {

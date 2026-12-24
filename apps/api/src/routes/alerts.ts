@@ -185,11 +185,12 @@ function resolveScopeIdFromHierarchy(
   enforcementScope: EnforcementScope,
   hierarchy: Record<string, unknown>,
   explicitScopeId: string,
+  primaryOrgId?: string,
 ): string {
   if (explicitScopeId) return explicitScopeId;
   switch (enforcementScope) {
     case 'org_monthly':
-      return asString(hierarchy.org_id) || 'org-default';
+      return asString(hierarchy.org_id) || primaryOrgId || '';
     case 'bu_monthly':
       return asString(hierarchy.bu_id) || 'bu-unassigned';
     case 'team_monthly':
@@ -386,10 +387,16 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       envelope.message.publishTime,
     );
     const enforcementScope = normalizeEnforcementScope(rawScope);
+    const explicitScopeId = asString(payload.scopeId || payload.scope_id);
+    const primaryOrgId =
+      !explicitScopeId && enforcementScope === 'org_monthly' && !asString(hierarchy.org_id)
+        ? (await services.repo.listOrganizations())[0]?.orgId ?? ''
+        : undefined;
     const scopeId = resolveScopeIdFromHierarchy(
       enforcementScope,
       hierarchy,
-      asString(payload.scopeId || payload.scope_id),
+      explicitScopeId,
+      primaryOrgId,
     );
     const userEmail =
       asString(payload.userEmail || payload.user_email || hierarchy.user_email) || null;

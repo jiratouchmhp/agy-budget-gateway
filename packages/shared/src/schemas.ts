@@ -1057,6 +1057,34 @@ const CidrEntrySchema = z
   .max(64)
   .regex(/^[0-9a-fA-F:.]+(?:\/[0-9]{1,3})?$/, 'Must be a valid IP or CIDR block');
 
+/** Safe OIDC WIF `aud` URI or identifier (max 256 chars, zero whitespace/control/env-interpolation/unsafe schemes). */
+export const WifAudienceSchema = z
+  .string()
+  .trim()
+  .min(1, 'WIF audience must not be empty')
+  .max(256, 'WIF audience must be 256 characters or fewer')
+  .refine((v) => !/[\s\r\n\0]/.test(v), 'WIF audience must not contain whitespace or control characters')
+  .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+  .refine(
+    (v) => !/^(?:javascript|data|file|vbscript):/i.test(v),
+    'WIF audience must not use an unsafe URI scheme',
+  )
+  .refine((v) => {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(v)) {
+      try {
+        const u = new URL(v);
+        return u.username === '' && u.password === '';
+      } catch {
+        return false;
+      }
+    }
+    return /^[A-Za-z0-9._:/@+-]+$/.test(v);
+  }, 'WIF audience must be a safe URI or audience identifier');
+
+const OptionalNullableWifAudienceSchema = z
+  .union([z.literal(''), z.null(), WifAudienceSchema])
+  .transform((val) => (val === '' ? null : val));
+
 const OptionalNullableSafeApiBaseSchema = z
   .union([
     z.literal(''),
@@ -2484,6 +2512,7 @@ export const OpsSettingsSchema = z.object({
   controlPlaneHost: z.string().trim().min(1).max(256),
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
+  defaultDowngradeModelId: z.string().nullable().optional().default(null),
   allowPhase1StaticKeys: z.boolean().default(true),
   allowManagedVaultApiKeys: z.boolean().optional().default(true),
   allowPrivateVpcEndpoints: z.boolean().optional().default(false),
@@ -2538,6 +2567,10 @@ export const UpdateOpsSettingsInputSchema = z.object({
   controlPlaneHost: z.string().trim().min(1).max(256).optional(),
   promptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   autoDowngradeEnabled: z.boolean().optional(),
+  defaultDowngradeModelId: z
+    .union([z.literal(''), z.null(), CanonicalModelIdSchema])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
   allowManagedVaultApiKeys: z.boolean().optional(),
   allowPrivateVpcEndpoints: z.boolean().optional(),
@@ -3390,6 +3423,7 @@ export const FinOpsEventSchema = z.object({
   projectTag: z.string().nullable().optional(),
   workflowType: FinOpsWorkflowTypeSchema.nullable().optional(),
   conversationId: z.string().nullable().optional(),
+  hasFallbackPricing: z.boolean().optional(),
 });
 
 export const SocTriageStatusSchema = z.enum([
@@ -3479,6 +3513,7 @@ export const ServiceAccountSchema = z.object({
   teamId: z.string().min(1),
   wifIssuer: z.string().min(1),
   wifSubjectPattern: z.string().min(1),
+  wifAudience: z.string().max(256).nullable().optional(),
   allowedCidrs: z.array(z.string()),
   allowedModelIds: z.array(z.string()).nullable(),
   monthlyUsdLimit: z.number().min(0),
@@ -3512,6 +3547,7 @@ export const CreateServiceAccountInputSchema = z.object({
       'WIF issuer must be an https:// URL targeting a non-private, non-metadata host',
     ),
   wifSubjectPattern: z.string().trim().min(1).max(512),
+  wifAudience: OptionalNullableWifAudienceSchema.optional(),
   allowedCidrs: z
     .array(CidrEntrySchema)
     .max(50)
@@ -3552,6 +3588,7 @@ export const UpdateServiceAccountInputSchema = z.object({
     )
     .optional(),
   wifSubjectPattern: z.string().trim().min(1).max(512).optional(),
+  wifAudience: OptionalNullableWifAudienceSchema.optional(),
   allowedCidrs: z
     .array(CidrEntrySchema)
     .max(50)
@@ -3686,6 +3723,7 @@ export const OverviewStatsSchema = z.object({
   reconciliationRows: z.array(BillingReconciliationRowSchema),
   recentAlerts: z.array(BudgetAlertEventSchema),
   pendingTopups: z.array(TopUpRequestSchema),
+  hasFallbackPricing: z.boolean().optional(),
 });
 
 export const ScopeCheckSnapshotSchema = z.object({
@@ -5219,6 +5257,7 @@ export const AdminApiTokenSchema = z.object({
   tokenPrefix: z.string().min(4),
   role: UserRoleSchema,
   buId: z.string().nullable(),
+  teamId: z.string().nullable().optional(),
   scopes: z.array(z.string()),
   ownerUserId: z.string().nullable(),
   expiresAt: z.string().nullable(),
@@ -5231,6 +5270,10 @@ export const CreateAdminApiTokenInputSchema = z.object({
   name: z.string().trim().min(2).max(120),
   role: UserRoleSchema,
   buId: z
+    .union([z.literal(''), z.null(), z.string().trim().max(128)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  teamId: z
     .union([z.literal(''), z.null(), z.string().trim().max(128)])
     .transform((val) => (val === '' ? null : val))
     .optional(),

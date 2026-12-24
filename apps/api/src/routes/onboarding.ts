@@ -24,14 +24,19 @@ import {
   type TenantConfigImportResult,
   type User,
 } from '@agy/shared';
-import { isExternalIdpProvider } from '../config.js';
+import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
 import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
-import { classifyModelBoundaries } from '../services/modelOnboardingService.js';
+import {
+  assertSafeModelApiBaseWithDns,
+  classifyModelBoundaries,
+} from '../services/modelOnboardingService.js';
+import { markExplicitRoleManagementMode } from '../services/multiIdpUserResolver.js';
 import {
   buildSessionCookieHeader,
   createSessionToken,
   hashPassword,
 } from '../services/sessionAuth.js';
+import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
 import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
   getAuthenticatedUser,
@@ -41,7 +46,7 @@ import {
   type AppServices,
 } from './context.js';
 import { evaluateAuthPostureReadiness, validateIdpConfigPostureSafety } from './identity.js';
-import { buildOpsCapabilities } from './models.js';
+import { buildOpsCapabilities, isLocalAuthEnabledForDeployment } from './models.js';
 
 const OnboardingSaveIdpExtendedSchema = OnboardingSaveIdpInputSchema.extend({
   deploymentProfile: DeploymentProfileSchema.optional(),
@@ -205,7 +210,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
 
     const samlCert =
       input.samlCertificatePem !== undefined ? input.samlCertificatePem : input.samlCertPem;
-    const idpConfig = await services.repo.upsertIdpConfig({
+    const idpPatch = {
       activeProvider: input.activeProvider,
       entraTenantId: input.entraTenantId,
       entraClientId: input.entraClientId,
@@ -234,7 +239,27 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       defaultTeamId: input.defaultTeamId,
       syncIntervalMinutes: input.syncIntervalMinutes,
       autoOffboardEnabled: input.autoOffboardEnabled,
-    });
+    };
+
+    const beforeIdpConfig = await services.repo.getIdpConfig();
+    const safetyCheck = await validateIdpConfigPostureSafety(
+      services,
+      req,
+      beforeIdpConfig,
+      idpPatch,
+    );
+    if (!safetyCheck.ok) {
+      return reply.code(safetyCheck.statusCode).send({
+        error: safetyCheck.error,
+        code: safetyCheck.code,
+        ...(safetyCheck.blockers ? { blockers: safetyCheck.blockers } : {}),
+      });
+    }
+
+    const idpConfig = await services.repo.upsertIdpConfig(idpPatch);
+    if (input.roleManagementMode !== undefined) {
+      await markExplicitRoleManagementMode(services.repo, input.roleManagementMode);
+    }
 
     let opsSettings: OpsSettings | undefined;
     if (input.deploymentProfile !== undefined) {
@@ -620,6 +645,39 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     }
 
     const idpConfig = await services.repo.getIdpConfig();
+    const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+
+    // Pre-validate local-auth posture, standalone provider policy, and password strength before mutating
+    for (const item of input.users) {
+      const existingCheck = await services.repo.getUserByEmail(item.email);
+      const effectiveProvider = existingCheck?.idpProvider ?? idpConfig.activeProvider;
+      const hasPassword = Boolean(item.tempPassword && item.tempPassword.trim().length > 0);
+
+      if (!localAuthEnabled && (hasPassword || isStandaloneIdpProvider(effectiveProvider))) {
+        return reply.code(403).send({
+          error:
+            'Platform password authentication is disabled. Provision corporate SSO accounts through your enterprise identity provider instead.',
+          code: 'LOCAL_AUTH_DISABLED',
+        });
+      }
+      if (hasPassword && !isStandaloneIdpProvider(effectiveProvider)) {
+        return reply.code(400).send({
+          error:
+            'Local temporary passwords are only permitted for standalone_local or self_serve accounts. External IdP users authenticate via SSO.',
+          code: 'PASSWORD_NOT_ALLOWED_FOR_IDP_USER',
+        });
+      }
+      if (hasPassword && item.tempPassword) {
+        const passwordError = validateLocalPasswordStrength(item.tempPassword);
+        if (passwordError) {
+          return reply.code(400).send({
+            error: passwordError,
+            code: 'WEAK_PASSWORD',
+          });
+        }
+      }
+    }
+
     const processedUsers: User[] = [];
     const reactivatedUserIds: string[] = [];
     const policiesToSync: BudgetPolicy[] = [];
@@ -781,6 +839,12 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       }
 
       await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
+      const revokedDevices = await services.repo.revokeEnrolledDevicesForUnlinkedLocalUsers(
+        'idp_only_cutover',
+      );
+      for (const dev of revokedDevices) {
+        await services.budgetEngine.revokeDeviceInRedis(dev.deviceId);
+      }
       idpConfig = await services.repo.upsertIdpConfig({
         bootstrapAdminRetired: true,
         localAuthEnabled: false,
@@ -890,7 +954,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
   app.get('/api/v1/ops/export-config', async (req, reply) => {
     if (!assertOrgAdmin(req, reply)) return;
 
-    const [orgs, bus, teams, policies, models, opsSettings, idpConfig, mappings, partners] =
+    const [orgs, bus, teams, policies, models, opsSettings, idpConfig, idpSources, mappings, partners] =
       await Promise.all([
         services.repo.listOrganizations(),
         services.repo.listBusinessUnits(),
@@ -899,6 +963,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         services.repo.listModels(),
         services.repo.getOpsSettings(),
         services.repo.getIdpConfig(),
+        services.repo.listIdpSources(),
         services.repo.listIdpGroupMappings(),
         services.repo.listPartnerConfigs(),
       ]);
@@ -1015,7 +1080,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         displayCurrency: opsSettings.displayCurrency ?? 'USD',
         exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
       },
-      // Strictly omit secrets & ephemeral sync timestamps from IdP export
+      // Strictly omit secrets & ephemeral sync timestamps from IdP export (preserve SAML & posture fields)
       idpConfig: {
         activeProvider: idpConfig.activeProvider,
         entraTenantId: idpConfig.entraTenantId,
@@ -1030,10 +1095,21 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         oidcScopes: idpConfig.oidcScopes ?? '',
         oidcAcrValues: idpConfig.oidcAcrValues ?? '',
         oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
+        samlEntityId: idpConfig.samlEntityId ?? null,
+        samlSsoUrl: idpConfig.samlSsoUrl ?? null,
+        samlCertificatePem: idpConfig.samlCertificatePem ?? idpConfig.samlCertPem ?? null,
+        samlMetadataUrl: idpConfig.samlMetadataUrl ?? null,
+        samlAllowIdpInitiated: Boolean(idpConfig.samlAllowIdpInitiated),
         unmappedUserPolicy: idpConfig.unmappedUserPolicy,
         roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
         defaultTeamId: idpConfig.defaultTeamId,
         allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
+        bootstrapAdminRetired: Boolean(idpConfig.bootstrapAdminRetired),
+        autoRedirectSso: Boolean(idpConfig.autoRedirectSso),
+        requireAdminMfa: Boolean(idpConfig.requireAdminMfa),
+        accountLinkingPolicy: idpConfig.accountLinkingPolicy ?? 'verified_email',
+        multiIdpConflictPolicy: idpConfig.multiIdpConflictPolicy ?? 'source_priority',
+        crossSourceOffboardPolicy: idpConfig.crossSourceOffboardPolicy ?? 'primary_authoritative',
         syncIntervalMinutes: idpConfig.syncIntervalMinutes,
         autoOffboardEnabled: idpConfig.autoOffboardEnabled,
       },
@@ -1068,15 +1144,68 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       })),
     };
 
+    const sanitizedIdpSources = idpSources.map((s) => ({
+      sourceId: s.sourceId,
+      name: s.name,
+      provider: s.provider,
+      enabled: s.enabled,
+      isPrimary: s.isPrimary,
+      priority: s.priority,
+      allowedDomains: [...(s.allowedDomains ?? [])],
+      entraTenantId: s.entraTenantId,
+      entraClientId: s.entraClientId,
+      entraIssuerUrl: s.entraIssuerUrl,
+      gcpClientId: s.gcpClientId,
+      gcpDomain: s.gcpDomain,
+      gcpCustomerId: s.gcpCustomerId,
+      oidcIssuerUrl: s.oidcIssuerUrl,
+      oidcClientId: s.oidcClientId,
+      oidcGroupsClaim: s.oidcGroupsClaim,
+      oidcScopes: s.oidcScopes,
+      oidcAcrValues: s.oidcAcrValues,
+      oidcCitizenIdClaim: s.oidcCitizenIdClaim,
+      samlEntityId: s.samlEntityId ?? null,
+      samlSsoUrl: s.samlSsoUrl ?? null,
+      samlCertificatePem: s.samlCertificatePem ?? s.samlCertPem ?? null,
+      samlMetadataUrl: s.samlMetadataUrl ?? null,
+      samlAllowIdpInitiated: Boolean(s.samlAllowIdpInitiated),
+      scimEnabled: Boolean(s.scimEnabled),
+      scimTokenConfigured: Boolean(s.scimTokenConfigured),
+      allowLocalSelfRegistration: s.allowLocalSelfRegistration,
+      unmappedUserPolicy: s.unmappedUserPolicy,
+      roleManagementMode: s.roleManagementMode ?? 'platform_managed',
+      defaultTeamId: s.defaultTeamId,
+      syncIntervalMinutes: s.syncIntervalMinutes,
+      autoOffboardEnabled: s.autoOffboardEnabled,
+    }));
+
+    const authPosture = {
+      localAuthEnabled: !idpConfig.bootstrapAdminRetired,
+      bootstrapAdminRetired: Boolean(idpConfig.bootstrapAdminRetired),
+      autoRedirectSso: Boolean(idpConfig.autoRedirectSso),
+      requireAdminMfa: Boolean(idpConfig.requireAdminMfa),
+    };
+
+    const alertChannels = {
+      slackConfigured: Boolean(opsSettings.slackWebhookUrl),
+      teamsConfigured: Boolean(opsSettings.teamsWebhookUrl),
+      emailRecipientsCount: opsSettings.alertEmailRecipients.length,
+    };
+
     await recordAdminAudit(services, req, {
       action: 'ops.config_export',
       targetType: 'tenant_config',
       targetId: exported.schemaVersion,
-      summary: `Exported sanitized tenant config (${exported.organizations.length} org, ${exported.businessUnits.length} BUs, ${exported.teams.length} teams, ${exported.models.length} models)`,
+      summary: `Exported sanitized tenant config (${exported.organizations.length} org, ${exported.businessUnits.length} BUs, ${exported.teams.length} teams, ${exported.models.length} models, ${sanitizedIdpSources.length} IdP sources)`,
     });
 
     reply.header('Cache-Control', 'no-store');
-    return exported;
+    return {
+      ...exported,
+      idpSources: sanitizedIdpSources,
+      authPosture,
+      alertChannels,
+    };
   });
 
   app.post<{ Querystring: { dryRun?: string; prune?: string } }>(
@@ -1324,6 +1453,68 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       );
     }
 
+      // DNS-validating SSRF guard on all external URLs carried inside import-config
+      const currentOpsForImport = await services.repo.getOpsSettings();
+      const effectiveAllowPrivateVpc =
+        cfg.opsSettings?.allowPrivateVpcEndpoints ??
+        currentOpsForImport.allowPrivateVpcEndpoints ??
+        false;
+      const effectiveAllowedPrivateHosts =
+        cfg.opsSettings?.allowedPrivateEndpointHosts ??
+        currentOpsForImport.allowedPrivateEndpointHosts ??
+        [];
+      const skipDnsForImport = services.config.nodeEnv === 'test';
+
+      for (const m of cfg.models) {
+        if (m.apiBase && m.apiBase.trim().length > 0) {
+          const check = effectiveAllowPrivateVpc
+            ? await assertSafeModelApiBaseWithDns(m.apiBase, {
+                allowPrivateVpc: true,
+                allowedPrivateHosts: effectiveAllowedPrivateHosts,
+                skipDnsLookup: skipDnsForImport,
+              })
+            : await assertSafePublicHttpsUrlWithDns(m.apiBase, {
+                skipDnsLookup: skipDnsForImport,
+                label: `Model '${m.modelId}' apiBase`,
+              });
+          if (!check.ok) {
+            return reply.code(400).send({
+              error: check.error,
+              code: 'UNSAFE_IMPORT_URL',
+            });
+          }
+        }
+      }
+
+      const publicUrlsToValidate: Array<{ label: string; url: string | null | undefined }> = [
+        { label: 'opsSettings.slackWebhookUrl', url: cfg.opsSettings?.slackWebhookUrl },
+        { label: 'opsSettings.teamsWebhookUrl', url: cfg.opsSettings?.teamsWebhookUrl },
+        { label: 'opsSettings.extensionMarketplaceUrl', url: cfg.opsSettings?.extensionMarketplaceUrl },
+        { label: 'opsSettings.hostedCloudIdeUrl', url: cfg.opsSettings?.hostedCloudIdeUrl },
+        { label: 'idpConfig.entraIssuerUrl', url: cfg.idpConfig?.entraIssuerUrl },
+        { label: 'idpConfig.oidcIssuerUrl', url: cfg.idpConfig?.oidcIssuerUrl },
+        { label: 'idpConfig.samlSsoUrl', url: cfg.idpConfig?.samlSsoUrl },
+        { label: 'idpConfig.samlMetadataUrl', url: cfg.idpConfig?.samlMetadataUrl },
+        ...(cfg.partnerConfigs ?? []).map((p) => ({
+          label: `partnerConfigs[${p.partnerId ?? p.name}].jwksUrl`,
+          url: p.jwksUrl,
+        })),
+      ];
+      for (const entry of publicUrlsToValidate) {
+        const trimmed = entry.url?.trim();
+        if (!trimmed) continue;
+        const check = await assertSafePublicHttpsUrlWithDns(trimmed, {
+          skipDnsLookup: skipDnsForImport,
+          label: entry.label,
+        });
+        if (!check.ok) {
+          return reply.code(400).send({
+            error: check.error,
+            code: 'UNSAFE_IMPORT_URL',
+          });
+        }
+      }
+
       // Anti-lockout guard on tenant config import: NEVER allow config import to retire
       // Platform Auth without passing post-patch verified org_admin SSO checks, and NEVER allow
       // deconfiguring the last active external IdP while Platform Auth is already disabled.
@@ -1346,6 +1537,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
 
       if (!dryRun) {
       const policiesToSync: BudgetPolicy[] = [];
+      let revokedDevicesOnImport: Array<{ deviceId: string; userId: string }> = [];
 
       const updatedOpsSettings = await services.repo.withTransaction(async () => {
         let savedOpsSettings: OpsSettings | null = null;
@@ -1560,6 +1752,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
           });
           if (disablingOnImport) {
             await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
+            revokedDevicesOnImport =
+              await services.repo.revokeEnrolledDevicesForUnlinkedLocalUsers('idp_only_cutover');
           }
         }
 
@@ -1629,6 +1823,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         return savedOpsSettings;
       });
 
+      for (const dev of revokedDevicesOnImport) {
+        await services.budgetEngine.revokeDeviceInRedis(dev.deviceId);
+      }
       for (const pol of policiesToSync) {
         await services.budgetEngine.syncPolicyToRedis(pol);
       }

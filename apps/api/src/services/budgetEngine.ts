@@ -259,8 +259,31 @@ function parseRedisMicroUsd(raw: string | null | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-const FALLBACK_LUA_SCRIPT = `
+export const FALLBACK_LUA_SCRIPT = `
 local MAX_PRUNE_PER_CALL = 100
+
+local function derive_rl_scope_id(policy_key, scope_label, scope_tag)
+  local prefix = "agy:policy:"
+  if type(policy_key) == "string" and string.sub(policy_key, 1, #prefix) == prefix then
+    local rest = string.sub(policy_key, #prefix + 1)
+    if string.find(rest, ":", 1, true) then
+      return rest
+    end
+  end
+  local tag_str = tostring(scope_tag or "")
+  local entity_id = string.match(tag_str, "^(.*):[^:]+$") or tag_str
+  local norm_scope = tostring(scope_label or "")
+  if norm_scope == "user_monthly" then
+    norm_scope = "user"
+  elseif norm_scope == "team_monthly" then
+    norm_scope = "team"
+  elseif norm_scope == "bu_monthly" then
+    norm_scope = "bu"
+  elseif norm_scope == "org_monthly" then
+    norm_scope = "org"
+  end
+  return norm_scope .. ":" .. entity_id
+end
 
 local function sync_inflight_mirror(inflight_key, sum_key, total_micro, key_ttl)
   if total_micro > 0 then
@@ -359,121 +382,272 @@ if mode == "CHECK_AND_RESERVE" then
     reservation_ttl = 60
   end
   local key_ttl = reservation_ttl + 300
+  local est_tokens = tonumber(ARGV[17]) or 0
+  if est_tokens < 0 then
+    est_tokens = 0
+  end
+  est_tokens = math.floor(est_tokens)
+
+  local minute_bucket = math.floor(now_sec / 60)
+  local minute_str = string.format("%.0f", minute_bucket)
+  local seconds_to_next_min = 60 - (now_sec % 60)
+  if seconds_to_next_min < 1 then
+    seconds_to_next_min = 1
+  end
 
   local action = "ALLOW"
   local triggered_scope = ""
   local highest_pct = 0
+  local shadow_action = ""
+  local shadow_scope = ""
   local new_alerts = {}
+  local pending_alerts = {}
   local pruned_scopes = {}
+  local rate_limit_reason = ""
+  local retry_after = 0
+  local any_concurrency_limit = false
+  local rpm_keys_to_inc = {}
+  local rpm_keys_seen = {}
+  local tpm_keys_to_inc = {}
+  local tpm_keys_seen = {}
 
+  -- Pass 1: O(1) Concurrency, RPM, and TPM checks across all 5 scopes (never bypassed by shadow mode)
   for i = 0, 4 do
     local base = i * 3
-    local spend_key = KEYS[base + 1]
     local inflight_key = KEYS[base + 2]
     local policy_key = KEYS[base + 3]
     local scope_label = ARGV[5 + i]
     local scope_tag = ARGV[10 + i]
 
-    local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
-    local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
-    local limit_val = tonumber(raw_limit)
-    if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
-      local topup_val = sum_active_topups(policy_key, now_sec)
-      local effective_limit = limit_val + topup_val
+    local max_parallel = tonumber(redis.call("HGET", policy_key, "max_parallel_requests"))
+    if max_parallel and max_parallel > 0 then
+      any_concurrency_limit = true
+      if not pruned_scopes[i] then
+        prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+        pruned_scopes[i] = true
+      end
+      local req_key = inflight_key .. ":inflight_req"
+      local active_parallel = tonumber(redis.call("HLEN", req_key)) or 0
+      if active_parallel >= max_parallel then
+        action = "BLOCK"
+        triggered_scope = scope_label
+        rate_limit_reason = "RATE_LIMIT_CONCURRENCY"
+        retry_after = 5
+        break
+      end
+    end
 
-      local alert1_pct = tonumber(redis.call("HGET", policy_key, "alert1_pct")) or 70
-      local alert2_pct = tonumber(redis.call("HGET", policy_key, "alert2_pct")) or 85
-      local downgrade_pct = tonumber(redis.call("HGET", policy_key, "downgrade_pct")) or 90
-      local hard_stop_pct = tonumber(redis.call("HGET", policy_key, "hard_stop_pct")) or 100
+    local rpm_limit = tonumber(redis.call("HGET", policy_key, "rpm_limit"))
+    local tpm_limit = tonumber(redis.call("HGET", policy_key, "tpm_limit"))
+    if (rpm_limit and rpm_limit > 0) or (tpm_limit and tpm_limit > 0) then
+      local rl_scope_id = derive_rl_scope_id(policy_key, scope_label, scope_tag)
 
-      local spend = tonumber(redis.call("GET", spend_key)) or 0
-      local inflight = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
-      pruned_scopes[i] = true
-      local projected = spend + inflight + est_micro
-      local pct = 100
-      if effective_limit > 0 then
-        pct = math.floor((projected * 100) / effective_limit)
+      if rpm_limit and rpm_limit > 0 then
+        local rpm_key = "agy:rl:rpm:" .. rl_scope_id .. ":" .. minute_str
+        local cur_rpm = tonumber(redis.call("GET", rpm_key)) or 0
+        if cur_rpm >= rpm_limit then
+          action = "BLOCK"
+          triggered_scope = scope_label
+          rate_limit_reason = "RATE_LIMIT_RPM"
+          retry_after = seconds_to_next_min
+          break
+        end
+        if not rpm_keys_seen[rpm_key] then
+          rpm_keys_seen[rpm_key] = true
+          table.insert(rpm_keys_to_inc, rpm_key)
+        end
       end
 
-      if pct > highest_pct then
-        highest_pct = pct
+      if tpm_limit and tpm_limit > 0 then
+        local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. minute_str
+        local cur_tpm = tonumber(redis.call("GET", tpm_key)) or 0
+        if (est_tokens > 0 and (cur_tpm + est_tokens) > tpm_limit) or (est_tokens == 0 and cur_tpm >= tpm_limit) then
+          action = "BLOCK"
+          triggered_scope = scope_label
+          rate_limit_reason = "RATE_LIMIT_TPM"
+          retry_after = seconds_to_next_min
+          break
+        end
+        if est_tokens > 0 and not tpm_keys_seen[tpm_key] then
+          tpm_keys_seen[tpm_key] = true
+          table.insert(tpm_keys_to_inc, tpm_key)
+        end
       end
+    end
+  end
 
-      local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
-      for _, th in ipairs(thresholds) do
-        if pct >= th then
-          local dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th)
-          if redis.call("SET", dedup_key, "1", "NX", "EX", 3888000) then
-            table.insert(new_alerts, scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct))
+  -- Pass 2: Hierarchical 5-scope USD budget evaluation with per-scope enforcement_mode.
+  -- Lower-scope shadow policies NEVER break out or bypass higher-scope enforce hard-stops.
+  if action ~= "BLOCK" then
+    for i = 0, 4 do
+      local base = i * 3
+      local spend_key = KEYS[base + 1]
+      local inflight_key = KEYS[base + 2]
+      local policy_key = KEYS[base + 3]
+      local scope_label = ARGV[5 + i]
+      local scope_tag = ARGV[10 + i]
+
+      local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
+      local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
+      local limit_val = tonumber(raw_limit)
+      if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
+        local topup_val = sum_active_topups(policy_key, now_sec)
+        local effective_limit = limit_val + topup_val
+
+        local alert1_pct = tonumber(redis.call("HGET", policy_key, "alert1_pct")) or 70
+        local alert2_pct = tonumber(redis.call("HGET", policy_key, "alert2_pct")) or 85
+        local downgrade_pct = tonumber(redis.call("HGET", policy_key, "downgrade_pct")) or 90
+        local hard_stop_pct = tonumber(redis.call("HGET", policy_key, "hard_stop_pct")) or 100
+
+        local raw_enf = redis.call("HGET", policy_key, "enforcement_mode")
+        local enf_mode = (raw_enf and string.lower(tostring(raw_enf)) == "shadow") and "shadow" or "enforce"
+
+        local spend = tonumber(redis.call("GET", spend_key)) or 0
+        local inflight = 0
+        if pruned_scopes[i] then
+          inflight = tonumber(redis.call("GET", inflight_key .. ":inflight_sum")) or 0
+        else
+          inflight = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+          pruned_scopes[i] = true
+        end
+        local projected = spend + inflight + est_micro
+        local pct = math.max(100, hard_stop_pct)
+        if effective_limit > 0 then
+          pct = math.floor((projected * 100) / effective_limit)
+        end
+
+        if pct > highest_pct then
+          highest_pct = pct
+        end
+
+        -- Defer threshold alert dedup writes until after the 5-scope loop completes
+        -- so blocked requests never write dedup keys for lower uncommitted scopes.
+        local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
+        for _, th in ipairs(thresholds) do
+          if pct >= th then
+            table.insert(pending_alerts, {
+              scope_label = scope_label,
+              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th),
+              entry = scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct),
+              is_hard_stop = (th == hard_stop_pct),
+            })
+          end
+        end
+
+        if effective_limit <= 0 or pct >= hard_stop_pct then
+          if enf_mode == "shadow" then
+            if shadow_action ~= "SHADOW_BLOCK" then
+              shadow_action = "SHADOW_BLOCK"
+              shadow_scope = scope_label
+            end
+          else
+            action = "BLOCK"
+            triggered_scope = scope_label
+            break
+          end
+        elseif pct >= downgrade_pct then
+          if enf_mode == "shadow" then
+            if shadow_action == "" then
+              shadow_action = "SHADOW_DOWNGRADE"
+              shadow_scope = scope_label
+            end
+          elseif action == "ALLOW" then
+            action = "DOWNGRADE"
+            triggered_scope = scope_label
           end
         end
       end
+    end
+  end
 
-      if effective_limit <= 0 or pct >= hard_stop_pct then
-        action = "BLOCK"
-        triggered_scope = scope_label
-        break
-      elseif pct >= downgrade_pct and action ~= "BLOCK" then
-        action = "DOWNGRADE"
-        if triggered_scope == "" then
-          triggered_scope = scope_label
+  -- Deferred alert dedup emission:
+  --   - When committed (action ~= "BLOCK"): emit all newly crossed thresholds across evaluated scopes.
+  --   - When blocked by budget (action == "BLOCK"): emit ONLY the triggering scope's hard-stop alert,
+  --     never mutating 45-day dedup keys for lower uncommitted scopes.
+  if rate_limit_reason == "" and #pending_alerts > 0 then
+    for _, item in ipairs(pending_alerts) do
+      local should_emit = (action ~= "BLOCK") or (item.scope_label == triggered_scope and item.is_hard_stop)
+      if should_emit then
+        if redis.call("SET", item.dedup_key, "1", "NX", "EX", 3888000) then
+          table.insert(new_alerts, item.entry)
         end
       end
     end
   end
 
-  if action ~= "BLOCK" and est_micro > 0 then
-    local expires_at = now_sec + reservation_ttl
-    for i = 0, 4 do
-      local inflight_key = KEYS[(i * 3) + 2]
-      local sum_key = inflight_key .. ":inflight_sum"
-      local req_key = inflight_key .. ":inflight_req"
-      local exp_key = inflight_key .. ":inflight_exp"
+  if action ~= "BLOCK" then
+    if est_micro > 0 or any_concurrency_limit then
+      local expires_at = now_sec + reservation_ttl
+      for i = 0, 4 do
+        local inflight_key = KEYS[(i * 3) + 2]
+        local sum_key = inflight_key .. ":inflight_sum"
+        local req_key = inflight_key .. ":inflight_req"
+        local exp_key = inflight_key .. ":inflight_exp"
 
-      local base_sum = 0
-      if not pruned_scopes[i] then
-        base_sum = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
-      else
-        base_sum = tonumber(redis.call("GET", sum_key)) or 0
+        local base_sum = 0
+        if not pruned_scopes[i] then
+          base_sum = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+        else
+          base_sum = tonumber(redis.call("GET", sum_key)) or 0
+        end
+
+        local req_member = request_id
+        if req_member == "" then
+          local seq_key = inflight_key .. ":anon_seq"
+          local seq = redis.call("INCR", seq_key)
+          redis.call("EXPIRE", seq_key, key_ttl)
+          req_member = "anon:" .. tostring(now_sec) .. ":" .. tostring(seq)
+        end
+
+        local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
+        local delta = est_micro - prev_amt
+
+        redis.call("HSET", req_key, req_member, est_micro)
+        redis.call("ZADD", exp_key, expires_at, req_member)
+
+        local req_ttl = redis.call("TTL", req_key)
+        if req_ttl < key_ttl then
+          redis.call("EXPIRE", req_key, key_ttl)
+        end
+        local exp_ttl = redis.call("TTL", exp_key)
+        if exp_ttl < key_ttl then
+          redis.call("EXPIRE", exp_key, key_ttl)
+        end
+
+        local new_sum = base_sum + delta
+        if new_sum < 0 then
+          new_sum = 0
+        end
+        sync_inflight_mirror(inflight_key, sum_key, new_sum, key_ttl)
       end
+    end
 
-      local req_member = request_id
-      if req_member == "" then
-        local seq_key = inflight_key .. ":anon_seq"
-        local seq = redis.call("INCR", seq_key)
-        redis.call("EXPIRE", seq_key, key_ttl)
-        req_member = "anon:" .. tostring(now_sec) .. ":" .. tostring(seq)
-      end
-
-      local prev_amt = tonumber(redis.call("HGET", req_key, req_member)) or 0
-      local delta = est_micro - prev_amt
-
-      redis.call("HSET", req_key, req_member, est_micro)
-      redis.call("ZADD", exp_key, expires_at, req_member)
-
-      local req_ttl = redis.call("TTL", req_key)
-      if req_ttl < key_ttl then
-        redis.call("EXPIRE", req_key, key_ttl)
-      end
-      local exp_ttl = redis.call("TTL", exp_key)
-      if exp_ttl < key_ttl then
-        redis.call("EXPIRE", exp_key, key_ttl)
-      end
-
-      local new_sum = base_sum + delta
-      if new_sum < 0 then
-        new_sum = 0
-      end
-      sync_inflight_mirror(inflight_key, sum_key, new_sum, key_ttl)
+    for _, rpm_key in ipairs(rpm_keys_to_inc) do
+      redis.call("INCR", rpm_key)
+      redis.call("EXPIRE", rpm_key, 120)
+    end
+    for _, tpm_key in ipairs(tpm_keys_to_inc) do
+      redis.call("INCRBY", tpm_key, est_tokens)
+      redis.call("EXPIRE", tpm_key, 120)
     end
   end
 
+  if rate_limit_reason ~= "" then
+    return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }
+  end
+  if shadow_action ~= "" then
+    return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }
+  end
   return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }
 
 elseif mode == "SETTLE" then
   local reserved = tonumber(ARGV[2]) or 0
   local actual = tonumber(ARGV[3]) or 0
   local request_id = ARGV[9] or ""
+  local key_ttl = tonumber(ARGV[10]) or 3900
+  if key_ttl < 60 then
+    key_ttl = 60
+  end
 
   for i = 0, 4 do
     local spend_key = KEYS[(i * 2) + 1]
@@ -528,7 +702,7 @@ elseif mode == "SETTLE" then
         redis.call("DEL", req_key, exp_key)
       end
 
-      sync_inflight_mirror(inflight_key, sum_key, remaining_inflight, 3900)
+      sync_inflight_mirror(inflight_key, sum_key, remaining_inflight, key_ttl)
     end
   end
 
@@ -546,6 +720,7 @@ interface ScopeDescriptor {
   period: string;
   sinceIso: string;
   policy: BudgetPolicy | null;
+  isUncapped: boolean;
   limitUsd: number;
   limitMicroUsd: number;
 }
@@ -590,6 +765,7 @@ export class BudgetEngine {
   private _policiesSynced = false;
   private _lastRedisError: string | null = null;
   private _resyncInFlight: Promise<void> | null = null;
+  private lastOrgTimeZone = 'UTC';
 
   constructor(
     private readonly repo: ControlPlaneRepository,
@@ -775,9 +951,13 @@ export class BudgetEngine {
     scopeId: string,
     now: Date = new Date(),
     billingCycleStartDay = 1,
+    timeZone?: string | null,
   ): number {
+    const tz = normalizeTimeZone(timeZone ?? this.lastOrgTimeZone);
     const period =
-      scope === 'user_daily' ? getUtcDateKey(now) : getMonthKey(now, 'UTC', billingCycleStartDay);
+      scope === 'user_daily'
+        ? getDateKeyInTz(now, tz)
+        : getMonthKey(now, tz, billingCycleStartDay);
     return this.localInflight.get(this.inflightKey(scope, scopeId, period)) ?? 0;
   }
 
@@ -1010,6 +1190,8 @@ export class BudgetEngine {
     const lifecycleStatus = model.lifecycleStatus ?? 'active';
     return {
       enabled: model.enabled ? 'true' : 'false',
+      display_name: model.displayName,
+      provider: model.provider,
       input_usd_per_1m: String(model.inputUsdPer1m),
       output_usd_per_1m: String(model.outputUsdPer1m),
       cached_input_usd_per_1m: String(model.cachedInputUsdPer1m),
@@ -1150,6 +1332,7 @@ export class BudgetEngine {
       model_armor_template_id: settings.modelArmorTemplateId ?? '',
       default_reset_timezone: normalizeTimeZone(settings.defaultResetTimezone),
       auto_downgrade_enabled: settings.autoDowngradeEnabled ? 'true' : 'false',
+      default_downgrade_model_id: settings.defaultDowngradeModelId ?? '',
       allow_phase1_static_keys: settings.allowPhase1StaticKeys ? 'true' : 'false',
       fail_closed_on_redis_error: settings.failClosedOnRedisError ? 'true' : 'false',
       slack_webhook_url: settings.slackWebhookUrl ?? '',
@@ -1774,8 +1957,10 @@ export class BudgetEngine {
   }> {
     try {
       const ops = await this.repo.getOpsSettings();
+      const timeZone = normalizeTimeZone(ops.defaultResetTimezone);
+      this.lastOrgTimeZone = timeZone;
       return {
-        timeZone: normalizeTimeZone(ops.defaultResetTimezone),
+        timeZone,
         billingCycleStartDay: normalizeBillingCycleStartDay(ops.billingCycleStartDay ?? 1),
       };
     } catch {
@@ -1978,6 +2163,7 @@ export class BudgetEngine {
     requestedModel: string,
     triggeredPolicy: BudgetPolicy | null,
     catalog: ModelCatalogEntry[],
+    defaultDowngradeModelId?: string | null,
   ): string | null {
     const resolved = resolveModelAlias(requestedModel);
     const policyMap = triggeredPolicy?.downgradeMap;
@@ -2007,7 +2193,13 @@ export class BudgetEngine {
         : null;
     }
 
-    // 3. Fallback to policy map or static default map (only if selectable)
+    // 3. Honor org-configured defaultDowngradeModelId before policy map / static default map
+    const orgDefault = defaultDowngradeModelId?.trim() || null;
+    if (orgDefault) {
+      return isSelectableTarget(orgDefault) ? orgDefault : null;
+    }
+
+    // 4. Fallback to policy map or static default map (only if selectable)
     const fallback = policyMap?.[resolved] ?? defaultTarget ?? null;
     return isSelectableTarget(fallback) ? fallback : null;
   }
@@ -2043,10 +2235,13 @@ export class BudgetEngine {
     ]);
 
     const activeUserTopup = userPolicy ? computeActiveTopupUsd(userPolicy, now) : 0;
-    const userDailyLimit =
-      userPolicy?.dailyUsdLimit !== null && userPolicy?.dailyUsdLimit !== undefined && userPolicy.dailyUsdLimit >= 0
-        ? Number((userPolicy.dailyUsdLimit + activeUserTopup).toFixed(6))
-        : 0;
+    const hasExplicitDailyCap =
+      userPolicy?.dailyUsdLimit !== null &&
+      userPolicy?.dailyUsdLimit !== undefined &&
+      userPolicy.dailyUsdLimit >= 0;
+    const userDailyLimit = hasExplicitDailyCap
+      ? Number((userPolicy!.dailyUsdLimit! + activeUserTopup).toFixed(6))
+      : 0;
     const userMonthlyLimit = userPolicy ? computeEffectiveLimitUsd(userPolicy, now) : 0;
     const teamMonthlyLimit = teamPolicy ? computeEffectiveLimitUsd(teamPolicy, now) : 0;
     const buMonthlyLimit = buPolicy ? computeEffectiveLimitUsd(buPolicy, now) : 0;
@@ -2061,6 +2256,7 @@ export class BudgetEngine {
         period: dayKey,
         sinceIso: dayStartIso,
         policy: userPolicy,
+        isUncapped: !hasExplicitDailyCap,
         limitUsd: userDailyLimit,
         limitMicroUsd: usdToMicroUsd(userDailyLimit),
       },
@@ -2072,6 +2268,7 @@ export class BudgetEngine {
         period: monthKey,
         sinceIso: monthStartIso,
         policy: userPolicy,
+        isUncapped: !userPolicy || Boolean(userPolicy.monthlyUncapped),
         limitUsd: userMonthlyLimit,
         limitMicroUsd: usdToMicroUsd(userMonthlyLimit),
       },
@@ -2083,6 +2280,7 @@ export class BudgetEngine {
         period: monthKey,
         sinceIso: monthStartIso,
         policy: teamPolicy,
+        isUncapped: !teamPolicy || Boolean(teamPolicy.monthlyUncapped),
         limitUsd: teamMonthlyLimit,
         limitMicroUsd: usdToMicroUsd(teamMonthlyLimit),
       },
@@ -2094,6 +2292,7 @@ export class BudgetEngine {
         period: monthKey,
         sinceIso: monthStartIso,
         policy: buPolicy,
+        isUncapped: !buPolicy || Boolean(buPolicy.monthlyUncapped),
         limitUsd: buMonthlyLimit,
         limitMicroUsd: usdToMicroUsd(buMonthlyLimit),
       },
@@ -2105,6 +2304,7 @@ export class BudgetEngine {
         period: monthKey,
         sinceIso: monthStartIso,
         policy: orgPolicy,
+        isUncapped: !orgPolicy || Boolean(orgPolicy.monthlyUncapped),
         limitUsd: orgMonthlyLimit,
         limitMicroUsd: usdToMicroUsd(orgMonthlyLimit),
       },
@@ -2272,7 +2472,18 @@ export class BudgetEngine {
           highestPct = Number(luaRes[2] ?? 0);
           const descMatch = descriptors.find((d) => d.scope === triggeredScope);
           triggeredPolicy = descMatch?.policy ?? null;
-          if (triggeredPolicy?.enforcementMode === 'shadow' && (action === 'BLOCK' || action === 'DOWNGRADE')) {
+          const luaRateLimitReason =
+            luaRes.length >= 6 &&
+            ['RATE_LIMIT_RPM', 'RATE_LIMIT_TPM', 'RATE_LIMIT_CONCURRENCY'].includes(
+              String(luaRes[5] ?? ''),
+            )
+              ? String(luaRes[5])
+              : '';
+          if (
+            !luaRateLimitReason &&
+            triggeredPolicy?.enforcementMode === 'shadow' &&
+            (action === 'BLOCK' || action === 'DOWNGRADE')
+          ) {
             action = 'ALLOW';
           }
 
@@ -2282,9 +2493,9 @@ export class BudgetEngine {
             const redisSpendMicro = redisSpendByScope.get(d.scope) ?? 0;
             const spendMicro = Math.max(sqlSpendMicro, redisSpendMicro);
             const spendUsd = microUsdToUsd(spendMicro);
-            const pctBefore = computeUtilizationPct(spendUsd, d.limitUsd);
+            const pctBefore = computeUtilizationPct(spendUsd, d.limitUsd, d.isUncapped);
             const projectedUsd = microUsdToUsd(spendMicro + estMicro);
-            const pctProjected = computeUtilizationPct(projectedUsd, d.limitUsd);
+            const pctProjected = computeUtilizationPct(projectedUsd, d.limitUsd, d.isUncapped);
             scopesBefore.push({
               scope: d.scope,
               scopeId: d.scopeId,
@@ -2294,9 +2505,12 @@ export class BudgetEngine {
               effectiveLimitUsd: d.limitUsd,
               pctBefore,
               pctAfter: pctBefore,
-              status: computeBudgetStatus(pctBefore, d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
+              status: computeBudgetStatus(pctBefore, {
+                ...(d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
+                monthlyUncapped: d.isUncapped,
+              }),
             });
-            if (d.limitMicroUsd > 0) {
+            if (!d.isUncapped && d.limitMicroUsd > 0 && (action !== 'BLOCK' || d.scope === triggeredScope)) {
               const newlyEmitted = await this.emitAlertsForScope({
                 desc: d,
                 pct: pctProjected,
@@ -2321,11 +2535,16 @@ export class BudgetEngine {
 
       if (!usedRedis) {
         // Local atomic 5-scope check matching redis_budget.lua semantics
+        const deferredLocalAlerts: Array<{
+          desc: ScopeDescriptor;
+          pct: number;
+          spendUsd: number;
+        }> = [];
         for (const d of descriptors) {
           const spendMicro = spendByScope.get(d.scope) ?? 0;
           const inflightMicro = this.localInflight.get(this.inflightKey(d.scope, d.scopeId, d.period)) ?? 0;
           const spendUsd = microUsdToUsd(spendMicro);
-          const pctBefore = computeUtilizationPct(spendUsd, d.limitUsd);
+          const pctBefore = computeUtilizationPct(spendUsd, d.limitUsd, d.isUncapped);
 
           scopesBefore.push({
             scope: d.scope,
@@ -2336,8 +2555,15 @@ export class BudgetEngine {
             effectiveLimitUsd: d.limitUsd,
             pctBefore,
             pctAfter: pctBefore,
-            status: computeBudgetStatus(pctBefore, d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
+            status: computeBudgetStatus(pctBefore, {
+              ...(d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
+              monthlyUncapped: d.isUncapped,
+            }),
           });
+
+          if (d.isUncapped) {
+            continue;
+          }
 
           const isExplicitDailyZero =
             d.scope === 'user_daily' &&
@@ -2366,15 +2592,11 @@ export class BudgetEngine {
           const downgradePct = policy?.downgradePct ?? DEFAULT_BUDGET_THRESHOLDS.downgradePct;
           const hardStopPct = policy?.hardStopPct ?? DEFAULT_BUDGET_THRESHOLDS.hardStopPct;
 
-          const newlyEmitted = await this.emitAlertsForScope({
+          deferredLocalAlerts.push({
             desc: d,
             pct: pctProjected,
             spendUsd: microUsdToUsd(projectedMicro),
-            requestedModel: resolvedModel,
-            userEmail: input.user.email,
-            nowIso,
           });
-          alertsEmitted.push(...newlyEmitted);
 
           const isShadowMode = policy?.enforcementMode === 'shadow';
           if (!isShadowMode) {
@@ -2388,6 +2610,21 @@ export class BudgetEngine {
               triggeredPolicy = policy;
             }
           }
+        }
+
+        for (const candidate of deferredLocalAlerts) {
+          if (action === 'BLOCK' && candidate.desc.scope !== triggeredScope) {
+            continue;
+          }
+          const newlyEmitted = await this.emitAlertsForScope({
+            desc: candidate.desc,
+            pct: candidate.pct,
+            spendUsd: candidate.spendUsd,
+            requestedModel: resolvedModel,
+            userEmail: input.user.email,
+            nowIso,
+          });
+          alertsEmitted.push(...newlyEmitted);
         }
 
         // Reserve estimated cost atomically across all 5 inflight counters if admitted
@@ -2410,6 +2647,7 @@ export class BudgetEngine {
             resolvedModel,
             triggeredPolicy,
             catalog,
+            opsSettings.defaultDowngradeModelId ?? null,
           );
           if (downgradeTarget) {
             servedModel = downgradeTarget;
@@ -2484,6 +2722,8 @@ export class BudgetEngine {
           '3888000',
           '3888000',
           '3888000',
+          '',
+          '3900',
         ]).catch((err) => {
           console.error(
             '[BudgetEngine] Redis SETTLE failed:',
@@ -2530,7 +2770,7 @@ export class BudgetEngine {
         );
         const spendAfterMicro = Math.max(sqlAfterMicro, redisSpendByScope.get(d.scope) ?? 0);
         const spendAfterUsd = microUsdToUsd(spendAfterMicro);
-        const pctAfter = computeUtilizationPct(spendAfterUsd, d.limitUsd);
+        const pctAfter = computeUtilizationPct(spendAfterUsd, d.limitUsd, d.isUncapped);
 
         scopesAfter.push({
           scope: d.scope,
@@ -2541,10 +2781,13 @@ export class BudgetEngine {
           effectiveLimitUsd: d.limitUsd,
           pctBefore: before?.pctBefore ?? pctAfter,
           pctAfter,
-          status: computeBudgetStatus(pctAfter, d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
+          status: computeBudgetStatus(pctAfter, {
+            ...(d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
+            monthlyUncapped: d.isUncapped,
+          }),
         });
 
-        if (d.limitMicroUsd > 0 && actualMicro > 0) {
+        if (!d.isUncapped && d.limitMicroUsd > 0 && actualMicro > 0) {
           const emitted = await this.emitAlertsForScope({
             desc: d,
             pct: pctAfter,

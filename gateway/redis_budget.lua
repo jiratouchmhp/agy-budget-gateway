@@ -34,6 +34,7 @@
 --
 -- Returns array:
 --   Normal / Budget BLOCK: { action ("ALLOW"|"DOWNGRADE"|"BLOCK"), triggered_scope, max_pct_int, newly_crossed_alerts_csv }
+--   With shadow decision:  { action, triggered_scope, max_pct_int, newly_crossed_alerts_csv, "", "", 0, shadow_action, shadow_scope }
 --   Rate-Limit BLOCK:      { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after_sec }
 
 local MAX_PRUNE_PER_CALL = 100
@@ -174,7 +175,10 @@ if mode == "CHECK_AND_RESERVE" then
   local action = "ALLOW"
   local triggered_scope = ""
   local highest_pct = 0
+  local shadow_action = ""
+  local shadow_scope = ""
   local new_alerts = {}
+  local pending_alerts = {}
   local pruned_scopes = {}
   local rate_limit_reason = ""
   local retry_after = 0
@@ -275,6 +279,9 @@ if mode == "CHECK_AND_RESERVE" then
         local downgrade_pct = tonumber(redis.call("HGET", policy_key, "downgrade_pct")) or 90
         local hard_stop_pct = tonumber(redis.call("HGET", policy_key, "hard_stop_pct")) or 100
 
+        local raw_enf = redis.call("HGET", policy_key, "enforcement_mode")
+        local enf_mode = (raw_enf and string.lower(tostring(raw_enf)) == "shadow") and "shadow" or "enforce"
+
         local spend = tonumber(redis.call("GET", spend_key)) or 0
         local inflight = 0
         if pruned_scopes[i] then
@@ -284,7 +291,7 @@ if mode == "CHECK_AND_RESERVE" then
           pruned_scopes[i] = true
         end
         local projected = spend + inflight + est_micro
-        local pct = 100
+        local pct = math.max(100, hard_stop_pct)
         if effective_limit > 0 then
           pct = math.floor((projected * 100) / effective_limit)
         end
@@ -293,26 +300,56 @@ if mode == "CHECK_AND_RESERVE" then
           highest_pct = pct
         end
 
-        -- Deduplicated threshold alert checks (includes per-scope projected pct)
+        -- Defer threshold alert dedup writes until after the 5-scope loop completes
+        -- so blocked requests never write dedup keys for lower uncommitted scopes.
         local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
         for _, th in ipairs(thresholds) do
           if pct >= th then
-            local dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th)
-            if redis.call("SET", dedup_key, "1", "NX", "EX", 3888000) then
-              table.insert(new_alerts, scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct))
-            end
+            table.insert(pending_alerts, {
+              scope_label = scope_label,
+              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th),
+              entry = scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct),
+              is_hard_stop = (th == hard_stop_pct),
+            })
           end
         end
 
         if effective_limit <= 0 or pct >= hard_stop_pct then
-          action = "BLOCK"
-          triggered_scope = scope_label
-          break
-        elseif pct >= downgrade_pct and action ~= "BLOCK" then
-          action = "DOWNGRADE"
-          if triggered_scope == "" then
+          if enf_mode == "shadow" then
+            if shadow_action ~= "SHADOW_BLOCK" then
+              shadow_action = "SHADOW_BLOCK"
+              shadow_scope = scope_label
+            end
+          else
+            action = "BLOCK"
+            triggered_scope = scope_label
+            break
+          end
+        elseif pct >= downgrade_pct then
+          if enf_mode == "shadow" then
+            if shadow_action == "" then
+              shadow_action = "SHADOW_DOWNGRADE"
+              shadow_scope = scope_label
+            end
+          elseif action == "ALLOW" then
+            action = "DOWNGRADE"
             triggered_scope = scope_label
           end
+        end
+      end
+    end
+  end
+
+  -- Deferred alert dedup emission:
+  --   - When committed (action ~= "BLOCK"): emit all newly crossed thresholds across evaluated scopes.
+  --   - When blocked by budget (action == "BLOCK"): emit ONLY the triggering scope's hard-stop alert,
+  --     never mutating 45-day dedup keys for lower uncommitted scopes.
+  if rate_limit_reason == "" and #pending_alerts > 0 then
+    for _, item in ipairs(pending_alerts) do
+      local should_emit = (action ~= "BLOCK") or (item.scope_label == triggered_scope and item.is_hard_stop)
+      if should_emit then
+        if redis.call("SET", item.dedup_key, "1", "NX", "EX", 3888000) then
+          table.insert(new_alerts, item.entry)
         end
       end
     end
@@ -379,6 +416,9 @@ if mode == "CHECK_AND_RESERVE" then
   if rate_limit_reason ~= "" then
     return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }
   end
+  if shadow_action ~= "" then
+    return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }
+  end
   return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }
 
 elseif mode == "SETTLE" then
@@ -387,9 +427,14 @@ elseif mode == "SETTLE" then
   -- ARGV[3] = actual_cost_micro_usd to charge
   -- ARGV[4..8] = TTL seconds per spend key (172800 for daily, 3888000 for monthly)
   -- ARGV[9] = optional request_id matching CHECK_AND_RESERVE entry
+  -- ARGV[10] = optional inflight key_ttl seconds (default 3900; pass reservation_ttl + 300)
   local reserved = tonumber(ARGV[2]) or 0
   local actual = tonumber(ARGV[3]) or 0
   local request_id = ARGV[9] or ""
+  local key_ttl = tonumber(ARGV[10]) or 3900
+  if key_ttl < 60 then
+    key_ttl = 60
+  end
 
   for i = 0, 4 do
     local spend_key = KEYS[(i * 2) + 1]
@@ -445,7 +490,7 @@ elseif mode == "SETTLE" then
         redis.call("DEL", req_key, exp_key)
       end
 
-      sync_inflight_mirror(inflight_key, sum_key, remaining_inflight, 3900)
+      sync_inflight_mirror(inflight_key, sum_key, remaining_inflight, key_ttl)
     end
   end
 

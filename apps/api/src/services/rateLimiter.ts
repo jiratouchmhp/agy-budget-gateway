@@ -292,10 +292,16 @@ export function getAppRateLimiter(
   return appRateLimiters.get(app);
 }
 
-export function extractClientIp(req: FastifyRequest): string {
+export function extractClientIp(req: FastifyRequest, trustedProxyHops = 1): string {
   const rawFwd = req.headers['x-forwarded-for'];
-  const firstFwd = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd)?.split(',')[0]?.trim();
-  const ip = (firstFwd || req.ip || 'unknown').trim();
+  const headerVal = Array.isArray(rawFwd) ? rawFwd.join(',') : (rawFwd ?? '');
+  const parts = headerVal
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const hops = Math.max(1, Math.floor(trustedProxyHops));
+  const selectedFwd = parts.length > 0 ? parts[Math.max(0, parts.length - hops)] : '';
+  const ip = (selectedFwd || req.ip || 'unknown').trim();
   return ip.startsWith('::ffff:') ? ip.slice(7) : ip;
 }
 

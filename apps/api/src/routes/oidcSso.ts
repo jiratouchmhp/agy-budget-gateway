@@ -37,6 +37,7 @@ import {
   createSessionToken,
   parseCookieHeader,
 } from '../services/sessionAuth.js';
+import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
 import {
   getAuthenticatedUser,
   getIapIdentity,
@@ -316,10 +317,27 @@ function synthesizeFallbackPrimarySource(
   };
 }
 
+const DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS = new Set([
+  'ai-portal.corp.internal',
+  'ai-portal.example.com',
+]);
+
 function deriveControlPlaneOrigin(
   req: FastifyRequest,
   configuredControlPlaneHost: string,
 ): string {
+  const trimmedConfigured = configuredControlPlaneHost.trim();
+  if (trimmedConfigured) {
+    try {
+      const parsedConfigured = new URL(trimmedConfigured);
+      if (!DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS.has(parsedConfigured.hostname.toLowerCase())) {
+        return parsedConfigured.origin;
+      }
+    } catch {
+      // Fall through to header / fallback handling
+    }
+  }
+
   const rawFwdHost = req.headers['x-forwarded-host'];
   const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost)?.split(',')[0]?.trim();
   const rawHost = req.headers.host;
@@ -349,9 +367,14 @@ function deriveControlPlaneOrigin(
 async function fetchDiscoveryDocument(
   issuer: string,
   fetchImpl: FetchImpl,
+  skipDnsLookup = false,
 ): Promise<OidcDiscoveryDoc> {
-  if (!isSafeHttpsIssuerUrl(issuer)) {
-    throw new Error('OIDC issuer URL must be a safe public https:// URL');
+  const issuerCheck = await assertSafePublicHttpsUrlWithDns(issuer, {
+    skipDnsLookup,
+    label: 'OIDC issuer URL',
+  });
+  if (!issuerCheck.ok) {
+    throw new Error(issuerCheck.error);
   }
   const discoveryUrl = `${issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
   const res = await fetchImpl(discoveryUrl, {
@@ -484,16 +507,21 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           code: 'OIDC_NOT_CONFIGURED',
         });
       }
-      if (!isSafeHttpsIssuerUrl(resolved.issuer)) {
+      const skipDns = services.config.nodeEnv === 'test';
+      const issuerCheck = await assertSafePublicHttpsUrlWithDns(resolved.issuer, {
+        skipDnsLookup: skipDns,
+        label: 'OIDC issuer URL',
+      });
+      if (!issuerCheck.ok) {
         return reply.code(400).send({
-          error: 'Configured OIDC issuer URL failed HTTPS/SSRF safety validation',
+          error: issuerCheck.error,
           code: 'INVALID_ISSUER_URL',
         });
       }
 
       let doc: OidcDiscoveryDoc;
       try {
-        doc = await fetchDiscoveryDocument(resolved.issuer, getFetch());
+        doc = await fetchDiscoveryDocument(resolved.issuer, getFetch(), skipDns);
       } catch (err) {
         return reply.code(502).send({
           error: err instanceof Error ? err.message : 'Failed to fetch OIDC discovery document',
@@ -501,13 +529,25 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         });
       }
 
-      if (!doc.authorization_endpoint || !isSafeHttpsIssuerUrl(doc.authorization_endpoint)) {
+      const authEndpointCheck = doc.authorization_endpoint
+        ? await assertSafePublicHttpsUrlWithDns(doc.authorization_endpoint, {
+            skipDnsLookup: skipDns,
+            label: 'OIDC authorization_endpoint',
+          })
+        : { ok: false as const, error: 'Missing authorization_endpoint' };
+      if (!doc.authorization_endpoint || !authEndpointCheck.ok) {
         return reply.code(502).send({
           error: 'OIDC discovery document missing a safe HTTPS authorization_endpoint',
           code: 'OIDC_DISCOVERY_INVALID',
         });
       }
-      if (!doc.token_endpoint || !isSafeHttpsIssuerUrl(doc.token_endpoint)) {
+      const tokenEndpointCheck = doc.token_endpoint
+        ? await assertSafePublicHttpsUrlWithDns(doc.token_endpoint, {
+            skipDnsLookup: skipDns,
+            label: 'OIDC token_endpoint',
+          })
+        : { ok: false as const, error: 'Missing token_endpoint' };
+      if (!doc.token_endpoint || !tokenEndpointCheck.ok) {
         return reply.code(502).send({
           error: 'OIDC discovery document missing a safe HTTPS token_endpoint',
           code: 'OIDC_DISCOVERY_INVALID',
@@ -669,19 +709,30 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     }
 
     const fetchImpl = getFetch();
+    const skipDns = services.config.nodeEnv === 'test';
     let doc: OidcDiscoveryDoc;
     try {
-      doc = await fetchDiscoveryDocument(stateData.issuer, fetchImpl);
+      doc = await fetchDiscoveryDocument(stateData.issuer, fetchImpl, skipDns);
     } catch {
       return failCallback('discovery_failed');
     }
 
-    if (
-      !doc.token_endpoint ||
-      !isSafeHttpsIssuerUrl(doc.token_endpoint) ||
-      !doc.jwks_uri ||
-      !isSafeHttpsIssuerUrl(doc.jwks_uri)
-    ) {
+    const [cbTokenCheck, cbJwksCheck] = await Promise.all([
+      doc.token_endpoint
+        ? assertSafePublicHttpsUrlWithDns(doc.token_endpoint, {
+            skipDnsLookup: skipDns,
+            label: 'OIDC token_endpoint',
+          })
+        : Promise.resolve({ ok: false as const, error: 'Missing token_endpoint' }),
+      doc.jwks_uri
+        ? assertSafePublicHttpsUrlWithDns(doc.jwks_uri, {
+            skipDnsLookup: skipDns,
+            label: 'OIDC jwks_uri',
+          })
+        : Promise.resolve({ ok: false as const, error: 'Missing jwks_uri' }),
+    ]);
+
+    if (!doc.token_endpoint || !cbTokenCheck.ok || !doc.jwks_uri || !cbJwksCheck.ok) {
       return failCallback('discovery_failed');
     }
 
@@ -813,11 +864,16 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
 
     // Fallback 1: query OIDC userinfo_endpoint when ID token omits groups or citizen ID claim
     let userInfoDoc: Record<string, unknown> | null = null;
-    const needsUserInfo =
+    const userInfoCheck =
       (groups.length === 0 || (Boolean(citizenIdClaim) && !rawCitizenId)) &&
       Boolean(accessToken) &&
-      Boolean(doc.userinfo_endpoint) &&
-      isSafeHttpsIssuerUrl(doc.userinfo_endpoint ?? '');
+      Boolean(doc.userinfo_endpoint)
+        ? await assertSafePublicHttpsUrlWithDns(doc.userinfo_endpoint!, {
+            skipDnsLookup: skipDns,
+            label: 'OIDC userinfo_endpoint',
+          })
+        : { ok: false as const, error: 'skipped' };
+    const needsUserInfo = userInfoCheck.ok;
 
     if (needsUserInfo && doc.userinfo_endpoint) {
       try {
@@ -938,7 +994,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         'platform_managed',
       sourceMappingsCount: sourceMappings.length,
       unmappedUserPolicy: effectiveIdpConfig.unmappedUserPolicy,
-      explicitlyPlatformManaged: isExplicitPlatformManagedMode(
+      explicitlyPlatformManaged: await isExplicitPlatformManagedMode(
         services.repo,
         effectiveSource.sourceId,
       ),
@@ -974,17 +1030,29 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     const nowIso = new Date().toISOString();
 
     let defaultPolicy = {
-      monthlyUsdLimit: 100,
-      dailyUsdLimit: 25 as number | null,
+      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
+      dailyUsdLimit:
+        opsSettings.defaultUserDailyUsdLimit !== undefined
+          ? opsSettings.defaultUserDailyUsdLimit
+          : (25 as number | null),
       alertPct1: 70,
       alertPct2: 85,
       downgradePct: 90,
       hardStopPct: 100,
     };
     try {
-      defaultPolicy = loadStarterBootstrapConfig(services.config).defaultUserPolicy;
+      const starterDefault = loadStarterBootstrapConfig(services.config).defaultUserPolicy;
+      defaultPolicy = {
+        ...starterDefault,
+        monthlyUsdLimit:
+          opsSettings.defaultUserMonthlyUsdLimit ?? starterDefault.monthlyUsdLimit,
+        dailyUsdLimit:
+          opsSettings.defaultUserDailyUsdLimit !== undefined
+            ? opsSettings.defaultUserDailyUsdLimit
+            : starterDefault.dailyUsdLimit,
+      };
     } catch {
-      // Fallback to built-in default user policy
+      // Fallback to live opsSettings defaults
     }
 
     // Strict 1-Citizen = 1-Grant deduplication guard when requireCitizenIdDedup is enabled

@@ -32,6 +32,7 @@ import {
   resolveEffectiveRoleManagementMode,
   resolveMultiSourceMembershipChange,
 } from './multiIdpUserResolver.js';
+import { assertSafePublicHttpsUrlWithDns } from './ssrfGuard.js';
 
 export type { IdpSyncPlannedAction };
 
@@ -297,16 +298,23 @@ export class IdpAdapter {
     issuerUrl: string,
     allowConfigJwksOverride = true,
   ): Promise<string> {
+    const skipDns = this.config.nodeEnv === 'test';
     if (allowConfigJwksOverride && this.config.oidcJwksUri) {
-      if (!isSafeHttpsIssuerUrl(this.config.oidcJwksUri)) {
-        throw new Error('Configured OIDC_JWKS_URI must be a safe https:// URL');
+      const overrideCheck = await assertSafePublicHttpsUrlWithDns(this.config.oidcJwksUri, {
+        skipDnsLookup: skipDns,
+        label: 'OIDC_JWKS_URI',
+      });
+      if (!overrideCheck.ok) {
+        throw new Error(`Configured OIDC_JWKS_URI rejected: ${overrideCheck.error}`);
       }
       return this.config.oidcJwksUri;
     }
-    if (!isSafeHttpsIssuerUrl(issuerUrl)) {
-      throw new Error(
-        `Unsafe OIDC issuer URL rejected (must be https:// on a non-private, non-metadata host): ${issuerUrl}`,
-      );
+    const issuerCheck = await assertSafePublicHttpsUrlWithDns(issuerUrl, {
+      skipDnsLookup: skipDns,
+      label: 'OIDC issuer URL',
+    });
+    if (!issuerCheck.ok) {
+      throw new Error(`Unsafe OIDC issuer URL rejected: ${issuerCheck.error}`);
     }
     const cleanIssuer = issuerUrl.replace(/\/+$/, '');
     const discoveryUrl = `${cleanIssuer}/.well-known/openid-configuration`;
@@ -318,8 +326,12 @@ export class IdpAdapter {
     if (!doc.jwks_uri) {
       throw new Error(`OIDC discovery document missing jwks_uri at ${discoveryUrl}`);
     }
-    if (!isSafeHttpsIssuerUrl(doc.jwks_uri)) {
-      throw new Error(`Unsafe jwks_uri rejected in OIDC discovery document: ${doc.jwks_uri}`);
+    const jwksCheck = await assertSafePublicHttpsUrlWithDns(doc.jwks_uri, {
+      skipDnsLookup: skipDns,
+      label: 'OIDC discovery jwks_uri',
+    });
+    if (!jwksCheck.ok) {
+      throw new Error(`Unsafe jwks_uri rejected in OIDC discovery document: ${jwksCheck.error}`);
     }
     return doc.jwks_uri;
   }
@@ -565,6 +577,10 @@ export class IdpAdapter {
           } else if (candidate.provider === 'entra_id') {
             if (payload.email_verified === false) {
               throw new Error('Microsoft Entra ID OIDC token email is marked unverified');
+            }
+          } else if (candidate.provider === 'generic_oidc') {
+            if (payload.email_verified === false) {
+              throw new Error('Generic OIDC token email is marked unverified');
             }
           }
 
@@ -914,7 +930,7 @@ export class IdpAdapter {
       'platform_managed';
     const explicitlyPlatformManaged =
       effectiveCandidateConfig?.roleManagementMode === 'platform_managed' ||
-      isExplicitPlatformManagedMode(repo, effectiveSource.sourceId);
+      (await isExplicitPlatformManagedMode(repo, effectiveSource.sourceId));
     const roleManagementMode = resolveEffectiveRoleManagementMode({
       configuredMode: configuredRoleMode,
       sourceMappingsCount: sourceMappings.length,
@@ -1111,6 +1127,7 @@ export class IdpAdapter {
                     statusSource: 'idp',
                     lastIdpSyncAt: syncedAt,
                   })) ?? { ...existing, status: 'offboarded', statusSource: 'idp' as const };
+                await repo.bumpUserSessionVersion(existing.userId);
                 await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
                 activeOrgAdminIds.delete(existing.userId);
                 const userKeysRevoked = await this.revokeUserVirtualKeys(
@@ -1956,6 +1973,7 @@ export class IdpAdapter {
                       statusSource: 'idp',
                       lastIdpSyncAt: syncedAt,
                     })) ?? { ...user, status: 'offboarded', statusSource: 'idp' as const };
+                  await repo.bumpUserSessionVersion(user.userId);
                   await markSourceIdentitiesStatus(user.userId, 'unlinked');
                   activeOrgAdminIds.delete(user.userId);
                   const userKeysRevoked = await this.revokeUserVirtualKeys(

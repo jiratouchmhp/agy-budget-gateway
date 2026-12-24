@@ -48,6 +48,7 @@ import os
 import pathlib
 import random
 import re
+import secrets
 import sys
 import tempfile
 import threading
@@ -142,10 +143,91 @@ _SSE_MODEL_ARMOR_BLOCKED_FRAME = (
     'data: {"error":{"code":"MODEL_ARMOR_RESPONSE_BLOCKED",'
     '"message":"Response blocked by Model Armor policy"}}'
 )
+_SSE_MODEL_ARMOR_UNAVAILABLE_FRAME = (
+    'data: {"error":{"code":"MODEL_ARMOR_UNAVAILABLE",'
+    '"message":"Model Armor guardrail temporarily unavailable"}}'
+)
 REDIS_CIRCUIT_BREAKER_SEC = float(os.getenv("REDIS_CIRCUIT_BREAKER_SEC", "5.0"))
 TELEMETRY_QUEUE_MAXSIZE = int(os.getenv("TELEMETRY_QUEUE_MAXSIZE", "1000"))
+MAX_CACHE_ENTRIES = 4096
 _DEFAULT_CLIENT_IP_HASH_SALT = "agy-soc-v1"
-_SENTENCE_BOUNDARY_RE = re.compile(r'(?:[.!?]["\')\]]*\s*$|\n\s*$)')
+_EPHEMERAL_PROD_IP_SALT = secrets.token_hex(32)
+# Require non-digit boundaries around periods and reject IPs, emails, URLs, and JWTs
+# via `_is_sentence_boundary` so mid-token dots never cause premature SSE flushes.
+_SENTENCE_BOUNDARY_RE = re.compile(r'(?:(?:(?<!\d)\.(?!\d)|[!?])["\')\]]*\s*$|\n\s*$)')
+_JWT_OR_B64_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{12,}$")
+
+
+def _is_sentence_boundary(text: str) -> bool:
+    """Return True when `text` ends at a real sentence/line boundary, ignoring IPs/emails/URLs/JWTs."""
+    if not text or not _SENTENCE_BOUNDARY_RE.search(text):
+        return False
+    if text.rstrip(" \t").endswith("\n"):
+        return True
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+    if stripped[-1] in ("!", "?"):
+        return True
+    # Period ending: inspect the trailing whitespace-delimited token before the closing dot/quotes
+    trimmed = stripped.rstrip("\"' )]")
+    if not trimmed.endswith("."):
+        return True
+    token = trimmed.rsplit(None, 1)[-1][:-1]  # strip trailing '.'
+    if not token:
+        return False
+    if token[-1].isdigit():
+        return False
+    lower_tok = token.lower()
+    if "@" in token or "://" in lower_tok or lower_tok.startswith("www."):
+        return False
+    # Reject multi-segment dotted technical identifiers (domains, IPs, JWTs)
+    if "." in token:
+        return False
+    if _JWT_OR_B64_TOKEN_RE.match(token) and any(ch.isdigit() for ch in token):
+        return False
+    return True
+_MA_TEMPLATE_LOCATION_RE = re.compile(r"^projects/[^/]+/locations/([^/]+)/templates/[^/]+$")
+_KNOWN_SDP_GUARDRAIL_TOKENS = (
+    "model_armor",
+    "model-armor",
+    "modelarmor",
+    "cloud_dlp",
+    "cloud-dlp",
+    "google_dlp",
+    "google-dlp",
+)
+
+
+def _bounded_cache_get(
+    cache: Dict[str, Tuple[float, Any]],
+    key: str,
+    now_mono: float,
+) -> Tuple[bool, Any]:
+    """Return `(hit, value)` from a TTL cache while promoting hits for LRU eviction."""
+    entry = cache.get(key)
+    if entry is not None and now_mono < entry[0]:
+        cache.pop(key, None)
+        cache[key] = entry
+        return True, entry[1]
+    return False, None
+
+
+def _bounded_cache_set(
+    cache: Dict[str, Tuple[float, Any]],
+    key: str,
+    exp_ts: float,
+    value: Any,
+    max_size: int = MAX_CACHE_ENTRIES,
+) -> None:
+    """Insert into a bounded LRU dict cache, evicting oldest entries above `max_size`."""
+    if key in cache:
+        cache.pop(key, None)
+    elif len(cache) >= max_size:
+        overflow = len(cache) - max_size + 1
+        for stale_key in list(cache.keys())[:overflow]:
+            cache.pop(stale_key, None)
+    cache[key] = (exp_ts, value)
 
 ALLOWED_WORKFLOW_TYPES = frozenset({
     "interactive_ide",
@@ -726,26 +808,80 @@ async def _resolve_and_inject_external_secret_key(
     return True
 
 
+def _usage_obj_to_dict(raw: Any) -> Optional[Dict[str, Any]]:
+    """Convert a dict or SDK usage object into a plain dict for safe stream merging."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw) if raw else None
+    for dump_attr in ("model_dump", "to_dict", "dict"):
+        dump_fn = getattr(raw, dump_attr, None)
+        if callable(dump_fn):
+            try:
+                dumped = dump_fn()
+                if isinstance(dumped, dict) and dumped:
+                    return dict(dumped)
+            except Exception:
+                pass
+    extracted: Dict[str, Any] = {}
+    for field in (
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "prompt_tokens_details",
+        "completion_tokens_details",
+        "promptTokenCount",
+        "prompt_token_count",
+        "candidatesTokenCount",
+        "candidates_token_count",
+        "cachedContentTokenCount",
+        "cached_content_token_count",
+        "thoughtsTokenCount",
+        "thoughts_token_count",
+    ):
+        val = getattr(raw, field, None)
+        if val is not None:
+            extracted[field] = val
+    return extracted or None
+
+
 def _merge_stream_usage(request_data: Dict[str, Any], frame: Any) -> None:
-    """Capture and merge stream usage across GenAI, OpenAI, and Anthropic SSE frames."""
-    if not isinstance(frame, dict):
+    """Capture and merge stream usage across GenAI, OpenAI, and Anthropic SSE/object frames."""
+    if frame is None:
         return
     usage_meta: Optional[Dict[str, Any]] = None
     for key in ("usageMetadata", "usage_metadata", "usage"):
-        candidate = frame.get(key)
-        if isinstance(candidate, dict) and candidate:
+        candidate = _usage_obj_to_dict(_safe_field(frame, key))
+        if candidate:
             usage_meta = candidate
             break
     if usage_meta is None:
-        msg = frame.get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict) and msg["usage"]:
-            usage_meta = msg["usage"]
+        msg = _safe_field(frame, "message")
+        if msg is not None:
+            candidate = _usage_obj_to_dict(_safe_field(msg, "usage"))
+            if candidate:
+                usage_meta = candidate
     if not usage_meta:
         return
-    existing = _lookup_metadata_key(request_data, "_agy_stream_usage")
-    if isinstance(existing, dict) and existing:
+    existing = _usage_obj_to_dict(_lookup_metadata_key(request_data, "_agy_stream_usage"))
+    if existing:
         merged = dict(existing)
-        merged.update(usage_meta)
+        for k, v in usage_meta.items():
+            if v is None:
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+                prev = merged.get(k)
+                if isinstance(prev, (int, float)) and not isinstance(prev, bool) and prev > 0:
+                    continue
+            if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                sub = dict(merged[k])
+                sub.update({sk: sv for sk, sv in v.items() if sv is not None})
+                merged[k] = sub
+            else:
+                merged[k] = v
     else:
         merged = dict(usage_meta)
     _sync_metadata_key(request_data, "_agy_stream_usage", merged)
@@ -879,7 +1015,7 @@ def _extract_model_from_proxy_request(data: Dict[str, Any]) -> str:
     return ""
 
 
-def _extract_requested_model(data: Dict[str, Any], default: str = "gemini-4-hydrogen") -> str:
+def _extract_requested_model(data: Dict[str, Any], default: str = "unknown") -> str:
     """Resolve and normalize requested model from data['model'] or native GenAI URL path."""
     raw_model = data.get("model")
     if not raw_model or not str(raw_model).strip():
@@ -1133,19 +1269,23 @@ def _select_untrusted_xff_ip(xff_header: str) -> str:
     return candidates[-1]
 
 
-def _warn_if_default_ip_salt() -> bool:
-    """Warn loudly at startup if CLIENT_IP_HASH_SALT is unset or default in production."""
-    salt = (os.getenv("CLIENT_IP_HASH_SALT") or "").strip()
-    is_prod = bool((os.getenv("K_SERVICE") or "").strip()) or (
+def _is_production_env() -> bool:
+    return bool((os.getenv("K_SERVICE") or "").strip()) or (
         (os.getenv("ENVIRONMENT") or os.getenv("ENV") or os.getenv("NODE_ENV") or "")
         .strip()
         .lower()
         in ("prod", "production")
     )
-    if is_prod and (not salt or salt == _DEFAULT_CLIENT_IP_HASH_SALT):
+
+
+def _warn_if_default_ip_salt() -> bool:
+    """Warn loudly at startup if CLIENT_IP_HASH_SALT is unset or default in production."""
+    salt = (os.getenv("CLIENT_IP_HASH_SALT") or "").strip()
+    if _is_production_env() and (not salt or salt == _DEFAULT_CLIENT_IP_HASH_SALT):
         logger.warning(
             "SECURITY WARNING: CLIENT_IP_HASH_SALT is unset or using the default salt '%s' in "
-            "production. Configure a dedicated Secret Manager salt via CLIENT_IP_HASH_SALT.",
+            "production; using an ephemeral per-process salt until a dedicated Secret Manager "
+            "salt is configured via CLIENT_IP_HASH_SALT.",
             _DEFAULT_CLIENT_IP_HASH_SALT,
         )
         return True
@@ -1176,7 +1316,13 @@ def _extract_client_ip_hash(data: Any) -> Optional[str]:
                 raw_ip = _strip_ip_port(str(client_val["host"]))
     if not raw_ip:
         return None
-    salt = (os.getenv("CLIENT_IP_HASH_SALT") or "").strip() or _DEFAULT_CLIENT_IP_HASH_SALT
+    env_salt = (os.getenv("CLIENT_IP_HASH_SALT") or "").strip()
+    if env_salt and env_salt != _DEFAULT_CLIENT_IP_HASH_SALT:
+        salt = env_salt
+    elif _is_production_env():
+        salt = _EPHEMERAL_PROD_IP_SALT
+    else:
+        salt = env_salt or _DEFAULT_CLIENT_IP_HASH_SALT
     digest = hashlib.sha256(f"{salt}:{raw_ip}".encode("utf-8")).hexdigest()[:32]
     return f"sha256:{digest}"
 
@@ -1979,9 +2125,7 @@ def _scan_sse_payload_for_tools(
     """Inspect a parsed JSON SSE chunk or structured chunk for tool calls & usageMetadata."""
     if frame is None:
         return
-    usage_meta = _safe_field(frame, "usageMetadata") or _safe_field(frame, "usage_metadata")
-    if usage_meta is not None:
-        _sync_metadata_key(request_data, "_agy_stream_usage", usage_meta)
+    _merge_stream_usage(request_data, frame)
 
     candidates = _safe_field(frame, "candidates")
     if isinstance(candidates, list):
@@ -2275,7 +2419,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         super().__init__()
         self._project_id = os.getenv("GCP_PROJECT_ID", "").strip()
         self._location = (
-            os.getenv("MODEL_ARMOR_LOCATION") or os.getenv("GCP_REGION") or "asia-southeast1"
+            os.getenv("MODEL_ARMOR_LOCATION") or os.getenv("GCP_REGION") or ""
         ).strip()
         self._template_id = os.getenv("MODEL_ARMOR_TEMPLATE_ID", "").strip()
         self._enabled = os.getenv("MODEL_ARMOR_ENABLED", "true").strip().lower() not in (
@@ -2302,6 +2446,22 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         self._redis: Any = None
         self._ops_cache: Optional[Tuple[float, Dict[str, str]]] = None
         self._config_cache_ttl_sec: float = DEFAULT_CONFIG_CACHE_TTL_SEC
+        self._known_enabled: bool = bool(
+            self._enabled and self._template_id and (self._project_id or self._template_id.startswith("projects/"))
+        )
+        self._last_known_template_id: str = self._template_id
+
+    async def shutdown(self) -> None:
+        """Close the Model Armor httpx.AsyncClient cleanly on worker shutdown."""
+        client = self._http_client
+        self._http_client = None
+        if client is not None and not getattr(client, "is_closed", False):
+            aclose = getattr(client, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
     def _get_cache_redis(self) -> Any:
         """Return an already-available Redis handle for best-effort verdict caching without stalling."""
@@ -2314,8 +2474,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return getattr(budget_cb, "_redis", None)
         return None
 
+    def _record_live_ops_state(self, ops: Dict[str, str]) -> None:
+        raw_mode = str(ops.get("model_armor_mode", "") or "").strip().lower()
+        live_tpl = str(ops.get("model_armor_template_id", "") or "").strip()
+        if raw_mode in ("disabled", "off", "none"):
+            self._known_enabled = False
+            return
+        eff_tpl = live_tpl or self._template_id
+        if self._enabled and eff_tpl:
+            self._known_enabled = True
+            self._last_known_template_id = eff_tpl
+
     async def _get_live_ops_settings(self) -> Dict[str, str]:
-        """Read live `agy:ops:settings` hash from Redis (15s TTL cache)."""
+        """Read live `agy:ops:settings` hash from Redis (15s TTL cache, fail-closed when previously enabled)."""
         ops: Dict[str, str] = {}
         if self._redis is not None:
             now_mono = time.monotonic()
@@ -2328,8 +2499,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         raw = await hgetall_fn("agy:ops:settings")
                         ops = {str(k): str(v) for k, v in (raw or {}).items()} if isinstance(raw, dict) else {}
                         self._ops_cache = (now_mono + self._config_cache_ttl_sec, ops)
+                        self._record_live_ops_state(ops)
                     except Exception as exc:
                         logger.warning("Failed to read agy:ops:settings from Redis: %s", exc)
+                        if self._known_enabled and self._fail_on_error:
+                            raise HTTPException(
+                                status_code=503,
+                                detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
+                            ) from exc
                         ops = self._ops_cache[1] if self._ops_cache is not None else {}
         else:
             budget_cb = globals().get("hierarchical_budget")
@@ -2337,7 +2514,28 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 getattr(budget_cb, "_redis", None) is not None
                 or bool(os.getenv("REDIS_HOST", "").strip())
             ):
+                if (
+                    callable(getattr(budget_cb, "_is_redis_circuit_open", None))
+                    and budget_cb._is_redis_circuit_open()
+                ):
+                    if self._known_enabled and self._fail_on_error:
+                        raise HTTPException(
+                            status_code=503,
+                            detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
+                        )
                 ops = await budget_cb._get_ops_settings()
+                if (
+                    callable(getattr(budget_cb, "_is_redis_circuit_open", None))
+                    and budget_cb._is_redis_circuit_open()
+                    and self._known_enabled
+                    and self._fail_on_error
+                ):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
+                    )
+                if ops:
+                    self._record_live_ops_state(ops)
         return ops
 
     async def _get_model_armor_mode(self) -> str:
@@ -2358,13 +2556,32 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         live_tpl = str(ops.get("model_armor_template_id", "") or "").strip()
         return live_tpl or self._template_id
 
+    @staticmethod
+    def _extract_location_from_template(tpl: str) -> str:
+        m = _MA_TEMPLATE_LOCATION_RE.match((tpl or "").strip())
+        return m.group(1).strip() if m else ""
+
+    def _resolve_location(self, tpl: str) -> str:
+        if tpl.startswith("projects/"):
+            parsed_loc = self._extract_location_from_template(tpl)
+            if parsed_loc:
+                return parsed_loc
+        if self._location:
+            return self._location
+        env_loc = (os.getenv("MODEL_ARMOR_LOCATION") or os.getenv("GCP_REGION") or "").strip()
+        return env_loc or "global"
+
     def _is_configured(self, template_override: Optional[str] = None) -> bool:
         tpl = (template_override if template_override is not None else self._template_id).strip()
-        return bool(self._enabled and self._project_id and tpl)
+        if not self._enabled or not tpl:
+            return False
+        if tpl.startswith("projects/"):
+            return True
+        return bool(self._project_id)
 
     def _endpoint_url(self, method: str, template_override: Optional[str] = None) -> str:
-        loc = self._location or "asia-southeast1"
         tpl = (template_override if template_override is not None else self._template_id).strip()
+        loc = self._resolve_location(tpl)
         if loc == "global":
             host = "https://modelarmor.googleapis.com"
         else:
@@ -2705,7 +2922,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             span_id = str(ctx.get("span_id") or extracted_span_id)
             requested_model = str(
                 ctx.get("requested_model")
-                or _extract_requested_model(data, default="gemini-4-hydrogen")
+                or _extract_requested_model(data, default="unknown")
             )
             served_model = str(ctx.get("served_model") or requested_model)
             started_ms = int(ctx.get("started_at_ms") or int(time.time() * 1000))
@@ -2729,7 +2946,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             request_id = str(uuid.uuid4())
             trace_id = extracted_trace_id
             span_id = extracted_span_id
-            requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
+            requested_model = _extract_requested_model(data, default="unknown")
             served_model = requested_model
             latency_ms = model_armor_ms or 0
             auth_method = _extract_auth_method(user_api_key_dict)
@@ -2858,8 +3075,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         stage: str,
         matched_filters: List[str],
         sanitized_prompt: List[Dict[str, str]],
+        response_obj: Any = None,
+        streamed_output_chars: int = 0,
     ) -> None:
-        """Persist Plane A (400 metadata) and Plane B (SOC BLOCKED) rows when Model Armor blocks a call."""
+        """Persist Plane A (400 metadata) and Plane B (SOC BLOCKED) rows when Model Armor blocks a call.
+
+        On `stage="response"` blocks, the upstream LLM already generated tokens, so actual
+        consumed token cost is settled in Redis and recorded in `inference_usage_events`.
+        """
         budget_cb = globals().get("hierarchical_budget")
         ctx = _lookup_metadata_key(data, "_agy_ctx")
         ma_state = _lookup_metadata_key(data, "_agy_model_armor")
@@ -2871,6 +3094,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if total_ma > 0:
                 model_armor_ms = int(round(total_ma))
 
+        actual_micro_usd = 0
+        actual_tokens: Tuple[int, int, int, int] = (0, 0, 0, 0)
         extracted_trace_id, extracted_span_id = _extract_trace_context(data)
         if isinstance(ctx, dict) and ctx.get("hierarchy"):
             hierarchy = ctx["hierarchy"]
@@ -2878,7 +3103,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             trace_id = _normalize_trace_id(ctx.get("trace_id")) or extracted_trace_id
             span_id = str(ctx.get("span_id") or extracted_span_id)
             requested_model = str(
-                ctx.get("requested_model") or _extract_requested_model(data, default="gemini-4-hydrogen")
+                ctx.get("requested_model") or _extract_requested_model(data, default="unknown")
             )
             served_model = str(ctx.get("served_model") or requested_model)
             started_ms = int(ctx.get("started_at_ms") or int(time.time() * 1000))
@@ -2888,26 +3113,87 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             budget_check_ms = ctx.get("budget_check_ms")
             ttft_ms = ctx.get("ttft_ms")
             ctx["_finops_emitted"] = True
-            # Release inflight reservation if Model Armor blocked after budget reserve (e.g. prompt or response stage)
+
+            if stage == "response":
+                stream_usage = _lookup_metadata_key(data, "_agy_stream_usage")
+                usage_info = HierarchicalBudgetCallback._extract_usage_details(
+                    response_obj, stream_usage=stream_usage
+                )
+                in_t = usage_info["input_tokens"]
+                out_t = usage_info["output_tokens"]
+                cache_t = usage_info["cached_tokens"]
+                think_t = usage_info["thinking_tokens"]
+                cache_create_t = usage_info["cache_creation_tokens"]
+                usage_fmt = usage_info["usage_format"]
+                if not (in_t or out_t or cache_t or think_t or cache_create_t):
+                    in_t = int(ctx.get("prompt_est_input_tokens") or 0)
+                    est_chars = max(
+                        int(streamed_output_chars or 0),
+                        len(str((ma_state or {}).get("sanitized_response") or "")),
+                    )
+                    out_t = est_chars // 4
+                    usage_fmt = "genai"
+                if in_t or out_t or cache_t or think_t or cache_create_t:
+                    pricing_ovr = None
+                    if budget_cb is not None:
+                        for cand in _model_lookup_candidates(served_model):
+                            cached_m = budget_cb._model_cache.get(cand)
+                            if cached_m is not None and cached_m[1] is not None:
+                                pricing_ovr = cached_m[1]
+                                break
+                    actual_micro_usd = HierarchicalBudgetCallback._compute_cost_micro_usd(
+                        served_model,
+                        in_t,
+                        out_t,
+                        cache_t,
+                        think_t,
+                        pricing_override=pricing_ovr,
+                        usage_format=usage_fmt,
+                        cache_creation_tokens=cache_create_t,
+                    )
+                    actual_tokens = (in_t, cache_t, out_t, think_t)
+
+            # Settle reservation: $0 on prompt block (LLM never called), actual consumed cost on response block
             if budget_cb is not None:
                 try:
-                    await budget_cb._settle_once(ctx, actual_micro_usd=0)
+                    await budget_cb._settle_once(ctx, actual_micro_usd=actual_micro_usd)
                 except Exception as exc:
                     logger.warning(
-                        "Failed to release budget reservation after Model Armor block: %s", exc
+                        "Failed to settle budget reservation after Model Armor block: %s", exc
                     )
         else:
             hierarchy = HierarchicalBudgetCallback._extract_hierarchy(user_api_key_dict)
             request_id = str(uuid.uuid4())
             trace_id = extracted_trace_id
             span_id = extracted_span_id
-            requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
+            requested_model = _extract_requested_model(data, default="unknown")
             served_model = requested_model
             latency_ms = model_armor_ms or 0
             auth_method = _extract_auth_method(user_api_key_dict)
             client_ip_hash = _extract_client_ip_hash(data)
             budget_check_ms = None
             ttft_ms = None
+            if stage == "response":
+                stream_usage = _lookup_metadata_key(data, "_agy_stream_usage")
+                usage_info = HierarchicalBudgetCallback._extract_usage_details(
+                    response_obj, stream_usage=stream_usage
+                )
+                in_t = usage_info["input_tokens"]
+                out_t = usage_info["output_tokens"]
+                cache_t = usage_info["cached_tokens"]
+                think_t = usage_info["thinking_tokens"]
+                cache_create_t = usage_info["cache_creation_tokens"]
+                if in_t or out_t or cache_t or think_t or cache_create_t:
+                    actual_micro_usd = HierarchicalBudgetCallback._compute_cost_micro_usd(
+                        served_model,
+                        in_t,
+                        out_t,
+                        cache_t,
+                        think_t,
+                        usage_format=usage_info["usage_format"],
+                        cache_creation_tokens=cache_create_t,
+                    )
+                    actual_tokens = (in_t, cache_t, out_t, think_t)
 
         error_code = f"MODEL_ARMOR_{stage.upper()}_BLOCKED"
         filter_label = ",".join(matched_filters) if matched_filters else "policy"
@@ -2938,6 +3224,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             workflow_type = fallback_attr["workflow_type"]
             conversation_id = fallback_attr["conversation_id"]
 
+        in_logged, cache_logged, out_logged, think_logged = actual_tokens
+        cost_usd_logged = actual_micro_usd / MICRO_USD
+
         _log_structured(
             "WARNING",
             f"Model Armor blocked {stage}",
@@ -2960,6 +3249,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             error_code=error_code,
             model_armor_verdict="BLOCKED",
             detected_findings=list(matched_filters),
+            input_tokens=in_logged or None,
+            cached_input_tokens=cache_logged or None,
+            output_tokens=out_logged or None,
+            thinking_tokens=think_logged or None,
+            estimated_usd=round(cost_usd_logged, 6) if cost_usd_logged > 0 else None,
             latency_ms=latency_ms,
             model_armor_ms=model_armor_ms,
             budget_check_ms=budget_check_ms,
@@ -2977,8 +3271,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 served_model=served_model,
                 budget_action="BLOCK",
                 triggered_scope=f"model_armor_{stage}",
-                tokens=(0, 0, 0, 0),
-                cost_usd=0.0,
+                tokens=actual_tokens,
+                cost_usd=cost_usd_logged,
                 latency_ms=latency_ms,
                 http_status=400,
                 client_surface=client_surface,
@@ -3013,7 +3307,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
     @staticmethod
     def _extract_prompt_scan_items(data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Collect system prompts (cacheable) and incremental turns after the last model/assistant turn."""
+        """Collect system prompts, prior turns (cacheable via agy:ma:v1:<sha256>), and fresh turns."""
         items: List[Dict[str, Any]] = []
 
         # 1. Native GenAI systemInstruction / system_instruction (cached via agy:ma:v1:<sha256>)
@@ -3025,10 +3319,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "role": "system",
                         "text": part["text"],
                         "is_system": True,
+                        "is_prior_turn": False,
                         "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
                     })
 
-        # 2. Native GenAI contents: scan ONLY turns AFTER the last `model`/`assistant` turn
+        # 2. Native GenAI contents: scan ALL turns; prior turns (<= last model turn) use
+        #    Redis verdict cache `agy:ma:v1:<sha256>` so synthetic multi-turn injection cannot bypass
+        #    scanning while legitimate conversation history remains O(1) cache hits.
         contents = data.get("contents")
         if isinstance(contents, list):
             last_model_idx = -1
@@ -3038,9 +3335,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     and str(turn.get("role") or "").strip().lower() in ("model", "assistant")
                 ):
                     last_model_idx = idx
-            for turn in contents[last_model_idx + 1 :]:
+            for idx, turn in enumerate(contents):
                 if not isinstance(turn, dict):
                     continue
+                is_prior = idx <= last_model_idx
                 role = str(turn.get("role") or "user")
                 for part in turn.get("parts") or []:
                     if not isinstance(part, dict):
@@ -3050,6 +3348,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             "role": role,
                             "text": part["text"],
                             "is_system": False,
+                            "is_prior_turn": is_prior,
                             "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
                         })
                         continue
@@ -3061,6 +3360,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "role": "tool",
                                 "text": resp_val,
                                 "is_system": False,
+                                "is_prior_turn": is_prior,
                                 "apply_mask": lambda masked, f=fr: f.__setitem__("response", masked),
                             })
                         elif isinstance(resp_val, dict) and resp_val:
@@ -3077,6 +3377,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "role": "tool",
                                 "text": serialized,
                                 "is_system": False,
+                                "is_prior_turn": is_prior,
                                 "apply_mask": _apply_fr_dict,
                             })
             return items
@@ -3088,6 +3389,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 "role": "system",
                 "text": raw_sys,
                 "is_system": True,
+                "is_prior_turn": False,
                 "apply_mask": lambda masked, d=data: d.__setitem__("system", masked),
             })
         elif isinstance(raw_sys, list):
@@ -3097,19 +3399,27 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "role": "system",
                         "text": block["text"],
                         "is_system": True,
+                        "is_prior_turn": False,
                         "apply_mask": lambda masked, b=block: b.__setitem__("text", masked),
                     })
 
         # 4. Non-native OpenAI / Anthropic `messages`
         messages = data.get("messages")
         if isinstance(messages, list):
-            def _append_msg_content(msg_obj: Dict[str, Any], role_lbl: str, *, is_sys: bool) -> None:
+            def _append_msg_content(
+                msg_obj: Dict[str, Any],
+                role_lbl: str,
+                *,
+                is_sys: bool,
+                is_prior: bool = False,
+            ) -> None:
                 content = msg_obj.get("content")
                 if isinstance(content, str) and content:
                     items.append({
                         "role": role_lbl,
                         "text": content,
                         "is_system": is_sys,
+                        "is_prior_turn": is_prior,
                         "apply_mask": lambda masked, m=msg_obj: m.__setitem__("content", masked),
                     })
                 elif isinstance(content, list):
@@ -3121,6 +3431,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "role": role_lbl,
                                 "text": block["text"],
                                 "is_system": is_sys,
+                                "is_prior_turn": is_prior,
                                 "apply_mask": lambda masked, b=block: b.__setitem__("text", masked),
                             })
                         elif block.get("type") == "tool_result":
@@ -3130,6 +3441,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                     "role": "tool",
                                     "text": tr_content,
                                     "is_system": False,
+                                    "is_prior_turn": is_prior,
                                     "apply_mask": lambda masked, b=block: b.__setitem__("content", masked),
                                 })
                             elif isinstance(tr_content, list):
@@ -3139,6 +3451,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                             "role": "tool",
                                             "text": sub["text"],
                                             "is_system": False,
+                                            "is_prior_turn": is_prior,
                                             "apply_mask": lambda masked, s=sub: s.__setitem__("text", masked),
                                         })
 
@@ -3148,20 +3461,24 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     continue
                 role = str(msg.get("role") or "").strip().lower()
                 if role in ("system", "developer"):
-                    _append_msg_content(msg, "system", is_sys=True)
+                    _append_msg_content(msg, "system", is_sys=True, is_prior=False)
 
-            # Incremental user / tool turns ONLY AFTER the last `assistant` message
+            # Prior turns (<= last assistant message) are scanned with Redis cache backing;
+            # trailing user / tool turns are always scanned live and cached for future turns.
             last_assistant_idx = -1
             for idx, msg in enumerate(messages):
                 if isinstance(msg, dict) and str(msg.get("role") or "").strip().lower() == "assistant":
                     last_assistant_idx = idx
-            for msg in messages[last_assistant_idx + 1 :]:
+            for idx, msg in enumerate(messages):
                 if not isinstance(msg, dict):
                     continue
                 role = str(msg.get("role") or "user").strip().lower()
-                if role in ("system", "developer", "assistant"):
+                if role in ("system", "developer"):
                     continue
-                _append_msg_content(msg, role or "user", is_sys=False)
+                is_prior = idx <= last_assistant_idx
+                if role == "assistant" and not is_prior:
+                    continue
+                _append_msg_content(msg, role or "user", is_sys=False, is_prior=is_prior)
 
         return items
 
@@ -3175,11 +3492,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
     ) -> Dict[str, Any]:
         if not self._is_scannable_request(data, call_type):
             return data
-        effective_tpl = await self._get_effective_template_id()
-        if not self._is_configured(effective_tpl):
-            return data
-
-        mode = await self._get_model_armor_mode()
+        try:
+            effective_tpl = await self._get_effective_template_id()
+            if not self._is_configured(effective_tpl):
+                return data
+            mode = await self._get_model_armor_mode()
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                await self._handle_model_armor_unavailable(
+                    user_api_key_dict=user_api_key_dict,
+                    data=data,
+                    stage="prompt",
+                )
+            raise
         if mode == "disabled":
             return data
         observe_only = mode == "observe_only"
@@ -3196,16 +3521,16 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             data,
             {
                 "agy.model_armor.mode": mode,
-                "agy.requested_model": _extract_requested_model(data, default="gemini-4-hydrogen"),
+                "agy.requested_model": _extract_requested_model(data, default="unknown"),
                 "agy.model_armor.parts_count": len(scan_items),
             },
         ) as span:
             try:
-                # Resolve Redis verdict cache for system instructions BEFORE launching concurrent scans
+                # Resolve Redis verdict cache (`agy:ma:v1:<sha256>`) for system prompts and prior turns
                 resolved: List[Optional[Tuple[str, str, List[str]]]] = [None] * len(scan_items)
                 uncached_indices: List[int] = []
                 for idx, item in enumerate(scan_items):
-                    if item["is_system"]:
+                    if item["is_system"] or item.get("is_prior_turn"):
                         cached = await self._get_cached_system_verdict(effective_tpl, item["text"])
                         if cached is not None:
                             resolved[idx] = cached
@@ -3225,10 +3550,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 request_data=data,
                                 user_api_key_dict=user_api_key_dict,
                             )
-                        if item["is_system"]:
-                            await self._set_cached_system_verdict(
-                                effective_tpl, item["text"], res[0], res[1], res[2]
-                            )
+                        # Cache verdict under agy:ma:v1:<sha256> so future turns hit O(1) cache
+                        await self._set_cached_system_verdict(
+                            effective_tpl, item["text"], res[0], res[1], res[2]
+                        )
                         return target_idx, res
 
                     gathered = await asyncio.gather(*(_scan_one(i) for i in uncached_indices))
@@ -3802,6 +4127,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         stage="response",
                         matched_filters=list(ma_state.get("matched_filters") or []),
                         sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+                        response_obj=response,
                     )
                 elif exc.status_code == 503:
                     await self._handle_model_armor_unavailable(
@@ -4224,28 +4550,75 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        overlap_state: Optional[Dict[str, str]] = None,
     ) -> List[str]:
-        """Scan accumulated streamed tool-call argument deltas preserving valid JSON on MASKED."""
+        """Scan accumulated streamed tool-call argument deltas preserving valid JSON on MASKED,
+        with sliding tail overlap when large tool arguments span multiple windows (>=1,024 chars)."""
         if not pending_tool_events:
             return []
 
         combined_json = "".join(ev["text"] for ev in pending_tool_events)
-        box = [combined_json]
-        mutated, texts = await self._sanitize_tool_args_value(
-            combined_json,
-            lambda val: box.__setitem__(0, str(val)),
-            ma_state,
-            observe_only=observe_only,
-            request_data=request_data,
-            user_api_key_dict=user_api_key_dict,
+        overlap_prefix = (
+            str(overlap_state.get("tail") or "")
+            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0
+            else ""
         )
-        if texts:
-            ma_state["sanitized_response_chunks"].extend(texts)
-            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
-        if not mutated or observe_only:
-            return [ev["raw"] for ev in pending_tool_events]
+        # If combined_json parses as complete JSON with no prior overlap, sanitize JSON leaves directly;
+        # when streaming across window boundaries (overlap_prefix present or partial JSON fragment),
+        # include sliding overlap so secrets split across 1,024-char boundaries cannot evade detection.
+        use_overlap = bool(overlap_prefix)
+        if not use_overlap and isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
+            try:
+                parsed_full = json.loads(combined_json)
+                use_overlap = not isinstance(parsed_full, (dict, list))
+            except Exception:
+                use_overlap = True
 
-        masked_payload = box[0]
+        if use_overlap:
+            scan_text = f"{overlap_prefix}{combined_json}" if overlap_prefix else combined_json
+            box = [scan_text]
+            mutated, texts = await self._sanitize_tool_args_value(
+                scan_text,
+                lambda val: box.__setitem__(0, str(val)),
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
+                tail_src = scan_text if (observe_only or not mutated) else box[0]
+                overlap_state["tail"] = tail_src[-self._sse_overlap_chars:]
+            stripped = self._strip_overlap_prefix(overlap_prefix, box[0]) if overlap_prefix else box[0]
+            if texts:
+                ma_state["sanitized_response_chunks"].append(
+                    self._strip_overlap_prefix(overlap_prefix, "".join(texts))
+                    if overlap_prefix
+                    else "".join(texts)
+                )
+                ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+            if not mutated or observe_only:
+                return [ev["raw"] for ev in pending_tool_events]
+            masked_payload = stripped
+        else:
+            box = [combined_json]
+            mutated, texts = await self._sanitize_tool_args_value(
+                combined_json,
+                lambda val: box.__setitem__(0, str(val)),
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
+                tail_src = combined_json if (observe_only or not mutated) else box[0]
+                overlap_state["tail"] = tail_src[-self._sse_overlap_chars:]
+            if texts:
+                ma_state["sanitized_response_chunks"].extend(texts)
+                ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+            if not mutated or observe_only:
+                return [ev["raw"] for ev in pending_tool_events]
+            masked_payload = box[0]
+
         out_events: List[str] = []
         placed = False
         for ev in pending_tool_events:
@@ -4459,7 +4832,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         pending_tool_chars = 0
         pending_tool_index: Optional[int] = None
         overlap_state: Dict[str, str] = {"tail": ""}
+        tool_overlap_state: Dict[str, str] = {"tail": ""}
         streamed_content_started = False
+        streamed_raw_chars = 0
 
         def _encode_out(event_text: str) -> Any:
             out_frame = f"{event_text}\n\n"
@@ -4481,9 +4856,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             pending_chars = 0
             return [_encode_out(ev_str) for ev_str in flushed]
 
-        async def _flush_tool_pending() -> List[Any]:
+        async def _flush_tool_pending(*, reset_overlap: bool = False) -> List[Any]:
             nonlocal pending_tool_chars, pending_tool_index
             if not pending_tool_events:
+                if reset_overlap:
+                    tool_overlap_state["tail"] = ""
+                    pending_tool_index = None
                 return []
             flushed = await self._flush_buffered_tool_sse_window(
                 pending_tool_events,
@@ -4491,14 +4869,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 observe_only=observe_only,
                 request_data=req_data,
                 user_api_key_dict=user_api_key_dict,
+                overlap_state=tool_overlap_state,
             )
             pending_tool_events.clear()
             pending_tool_chars = 0
-            pending_tool_index = None
+            if reset_overlap:
+                tool_overlap_state["tail"] = ""
+                pending_tool_index = None
             return [_encode_out(ev_str) for ev_str in flushed]
 
         async def _handle_sse_event(event_body: str) -> List[Tuple[bool, Any]]:
-            nonlocal pending_chars, pending_tool_chars, pending_tool_index
+            nonlocal pending_chars, pending_tool_chars, pending_tool_index, streamed_raw_chars
             out_chunks: List[Tuple[bool, Any]] = []
             ch = self._parse_sse_frame_channels(event_body, req_data)
             frame = ch["frame"]
@@ -4512,11 +4893,16 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             is_terminal = ch["is_terminal"]
             is_block_stop = ch["is_block_stop"]
 
+            if text:
+                streamed_raw_chars += len(text)
+            if tool_delta_text:
+                streamed_raw_chars += len(tool_delta_text)
+
             effective_raw = event_body
             if frame is not None and has_structured_tools:
                 # Flush any prior buffered text/tool deltas before emitting this structured tool frame
                 out_chunks.extend((True, item) for item in await _flush_text_pending())
-                out_chunks.extend((True, item) for item in await _flush_tool_pending())
+                out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
                 tool_mutated = await self._sanitize_sse_structured_tools(
                     frame,
                     ma_state,
@@ -4537,7 +4923,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     and tool_delta_idx is not None
                     and tool_delta_idx != pending_tool_index
                 ):
-                    out_chunks.extend((True, item) for item in await _flush_tool_pending())
+                    out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
                 pending_tool_events.append({
                     "raw": effective_raw,
                     "frame": frame,
@@ -4549,9 +4935,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if tool_delta_idx is not None:
                     pending_tool_index = tool_delta_idx
                 if pending_tool_chars >= self._sse_scan_window_chars or is_terminal:
-                    out_chunks.extend((True, item) for item in await _flush_tool_pending())
+                    out_chunks.extend(
+                        (True, item) for item in await _flush_tool_pending(reset_overlap=is_terminal)
+                    )
             elif frame is not None and text:
-                out_chunks.extend((True, item) for item in await _flush_tool_pending())
+                out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
                 pending_events.append({
                     "raw": effective_raw,
                     "frame": frame,
@@ -4563,16 +4951,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 should_flush = (
                     pending_chars >= self._sse_scan_window_chars
                     or is_terminal
-                    or bool(_SENTENCE_BOUNDARY_RE.search(text))
+                    or _is_sentence_boundary(text)
                 )
                 if should_flush:
                     out_chunks.extend((True, item) for item in await _flush_text_pending())
             else:
                 out_chunks.extend((True, item) for item in await _flush_text_pending())
-                out_chunks.extend((True, item) for item in await _flush_tool_pending())
+                out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
                 out_chunks.append((bool(has_structured_tools), _encode_out(effective_raw)))
                 if is_block_stop:
                     pending_tool_index = None
+                    tool_overlap_state["tail"] = ""
             return out_chunks
 
         try:
@@ -4586,13 +4975,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     buffer += chunk
                 else:
                     # Non-SSE structured chunk (dict or GenerateContentResponse / ModelResponseStream)
-                    usage_meta = (
-                        _safe_field(chunk, "usageMetadata")
-                        or _safe_field(chunk, "usage_metadata")
-                        or _safe_field(chunk, "usage")
-                    )
-                    if usage_meta is not None:
-                        _sync_metadata_key(req_data, "_agy_stream_usage", usage_meta)
+                    _merge_stream_usage(req_data, chunk)
                     if _safe_field(chunk, "candidates") is not None:
                         _, texts = await self._sanitize_genai_candidates(
                             chunk,
@@ -4602,6 +4985,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             user_api_key_dict=user_api_key_dict,
                         )
                         if texts:
+                            streamed_raw_chars += sum(len(t) for t in texts)
                             ma_state["sanitized_response_chunks"].extend(texts)
                             ma_state["sanitized_response"] = "".join(
                                 ma_state["sanitized_response_chunks"]
@@ -4620,6 +5004,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             user_api_key_dict=user_api_key_dict,
                         )
                         if texts:
+                            streamed_raw_chars += sum(len(t) for t in texts)
                             ma_state["sanitized_response_chunks"].extend(texts)
                             ma_state["sanitized_response"] = "".join(
                                 ma_state["sanitized_response_chunks"]
@@ -4655,7 +5040,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             for out_chunk in await _flush_text_pending():
                 yield out_chunk
                 streamed_content_started = True
-            for out_chunk in await _flush_tool_pending():
+            for out_chunk in await _flush_tool_pending(reset_overlap=True):
                 yield out_chunk
                 streamed_content_started = True
         except HTTPException as exc:
@@ -4666,6 +5051,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     stage="response",
                     matched_filters=list(ma_state.get("matched_filters") or []),
                     sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+                    streamed_output_chars=streamed_raw_chars,
                 )
                 if emit_bytes is not None and streamed_content_started:
                     yield _encode_out(_SSE_MODEL_ARMOR_BLOCKED_FRAME)
@@ -4676,6 +5062,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     data=req_data,
                     stage="response",
                 )
+                if emit_bytes is not None and streamed_content_started:
+                    yield _encode_out(_SSE_MODEL_ARMOR_UNAVAILABLE_FRAME)
+                    return
             raise
         finally:
             if ma_state.get("sanitized_response_chunks"):
@@ -4701,6 +5090,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 _LUA_CHECK_RETURN_SENTINEL = (
     '  if rate_limit_reason ~= "" then\n'
     '    return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }\n'
+    '  end\n'
+    '  if shadow_action ~= "" then\n'
+    '    return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }\n'
     '  end\n'
     '  return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }'
 )
@@ -4748,6 +5140,9 @@ _LUA_USER_SNAPSHOT_RETURN_BLOCK = """\
   if rate_limit_reason ~= "" then
     return { "BLOCK", triggered_scope, 100, "", user_snap, rate_limit_reason, retry_after }
   end
+  if shadow_action ~= "" then
+    return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap, "", 0, shadow_action, shadow_scope }
+  end
   return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap }"""
 
 
@@ -4783,7 +5178,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             )
         )
         self._fail_open = os.getenv("BUDGET_FAIL_OPEN", "false").lower() == "true"
-        self._portal_url = os.getenv("CONTROL_PLANE_PORTAL_URL", "https://ai-portal.corp.internal")
+        self._portal_url = (os.getenv("CONTROL_PLANE_PORTAL_URL") or "").strip()
         self._alerts_topic = os.getenv("BUDGET_ALERTS_TOPIC", "")
         self._bq_finops_table = os.getenv("BQ_FINOPS_TABLE", "")
         self._bq_soc_table = os.getenv("BQ_SOC_AUDIT_TABLE", "")
@@ -4952,6 +5347,56 @@ class HierarchicalBudgetCallback(CustomLogger):
             await asyncio.wait_for(self._telemetry_queue.join(), timeout=timeout)
         except asyncio.TimeoutError:
             logger.warning("Timed out waiting for telemetry queue flush")
+
+    async def shutdown(self, timeout: float = 5.0) -> None:
+        """Gracefully flush telemetry, close httpx/Redis clients, and remove temporary CA files."""
+        await self.flush_telemetry(timeout=timeout)
+
+        worker = self._telemetry_worker
+        self._telemetry_worker = None
+        if worker is not None and not worker.done():
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await worker
+
+        if self._bg_tasks:
+            pending = [t for t in list(self._bg_tasks) if not t.done()]
+            if pending:
+                done, still_pending = await asyncio.wait(pending, timeout=min(timeout, 2.0))
+                for t in still_pending:
+                    t.cancel()
+                for t in still_pending:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await t
+                for t in done:
+                    with contextlib.suppress(Exception):
+                        t.result()
+            self._bg_tasks.clear()
+
+        wh_client = self._webhook_client
+        self._webhook_client = None
+        if wh_client is not None and not getattr(wh_client, "is_closed", False):
+            aclose = getattr(wh_client, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(Exception):
+                    await aclose()
+
+        ma_cb = globals().get("native_model_armor")
+        if ma_cb is not None and callable(getattr(ma_cb, "shutdown", None)):
+            with contextlib.suppress(Exception):
+                await ma_cb.shutdown()
+
+        redis_client = self._redis
+        self._redis = None
+        self._lua_sha = None
+        if redis_client is not None:
+            await self._close_redis_client(redis_client)
+
+        ca_path = self._temp_ca_path
+        self._temp_ca_path = None
+        if ca_path and os.path.isfile(ca_path):
+            with contextlib.suppress(OSError):
+                os.unlink(ca_path)
 
     @staticmethod
     def _extract_requested_max_output_tokens(data: Dict[str, Any]) -> int:
@@ -5221,7 +5666,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         if isinstance(raw_res, dict) and len(raw_res) > 0
                         else None
                     )
-                    self._model_cache[key_id] = (exp_ts, parsed_m)
+                    _bounded_cache_set(self._model_cache, key_id, exp_ts, parsed_m)
                 elif kind == "ops":
                     parsed_o = (
                         {str(k): str(v) for k, v in raw_res.items()}
@@ -5235,8 +5680,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         if isinstance(raw_res, dict) and len(raw_res) > 0
                         else {}
                     )
-                    self._policy_cache[key_id] = (exp_ts, parsed_p)
-                    self._allowlist_cache[key_id] = (
+                    _bounded_cache_set(self._policy_cache, key_id, exp_ts, parsed_p)
+                    _bounded_cache_set(
+                        self._allowlist_cache,
+                        key_id,
                         exp_ts,
                         self._parse_allowed_models_raw(parsed_p.get("allowed_models_json")),
                     )
@@ -5247,9 +5694,10 @@ class HierarchicalBudgetCallback(CustomLogger):
     async def _get_scope_policy_hash(self, policy_key: str) -> Dict[str, str]:
         """Read full Redis policy hash `agy:policy:<scope>:<id>` with 15s TTL cache."""
         now_mono = time.monotonic()
+        hit, cached_val = _bounded_cache_get(self._policy_cache, policy_key, now_mono)
+        if hit:
+            return cached_val
         cached = self._policy_cache.get(policy_key)
-        if cached is not None and now_mono < cached[0]:
-            return cached[1]
         if self._is_redis_circuit_open():
             return cached[1] if cached is not None else {}
         try:
@@ -5263,7 +5711,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 if isinstance(raw, dict) and len(raw) > 0
                 else {}
             )
-            self._policy_cache[policy_key] = (now_mono + self._config_cache_ttl_sec, parsed)
+            _bounded_cache_set(
+                self._policy_cache, policy_key, now_mono + self._config_cache_ttl_sec, parsed
+            )
             return parsed
         except Exception as exc:
             self._trip_redis_circuit(exc)
@@ -5348,9 +5798,10 @@ class HierarchicalBudgetCallback(CustomLogger):
     async def _get_scope_allowed_models(self, policy_key: str) -> Optional[Set[str]]:
         """Read `allowed_models_json` from a Redis policy hash (15s TTL). None = inherit all."""
         now_mono = time.monotonic()
+        hit, cached_val = _bounded_cache_get(self._allowlist_cache, policy_key, now_mono)
+        if hit:
+            return cached_val
         cached = self._allowlist_cache.get(policy_key)
-        if cached is not None and now_mono < cached[0]:
-            return cached[1]
         if self._is_redis_circuit_open():
             return cached[1] if cached is not None else None
         try:
@@ -5360,7 +5811,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return None
             raw = await hget_fn(policy_key, "allowed_models_json")
             allowed = self._parse_allowed_models_raw(raw)
-            self._allowlist_cache[policy_key] = (now_mono + self._config_cache_ttl_sec, allowed)
+            _bounded_cache_set(
+                self._allowlist_cache, policy_key, now_mono + self._config_cache_ttl_sec, allowed
+            )
             return allowed
         except Exception as exc:
             self._trip_redis_circuit(exc)
@@ -5408,11 +5861,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         r: Any = None
         hgetall_fn: Any = None
         for cand in candidates:
-            cached = self._model_cache.get(cand)
-            if cached is not None and now_mono < cached[0]:
-                if cached[1] is not None:
-                    return cached[1]
+            hit, cached_val = _bounded_cache_get(self._model_cache, cand, now_mono)
+            if hit:
+                if cached_val is not None:
+                    return cached_val
                 continue
+            cached = self._model_cache.get(cand)
             if self._is_redis_circuit_open():
                 if cached is not None and cached[1] is not None:
                     return cached[1]
@@ -5429,7 +5883,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if isinstance(raw, dict) and len(raw) > 0
                     else None
                 )
-                self._model_cache[cand] = (now_mono + self._config_cache_ttl_sec, data)
+                _bounded_cache_set(
+                    self._model_cache, cand, now_mono + self._config_cache_ttl_sec, data
+                )
                 if data is not None:
                     return data
             except Exception as exc:
@@ -5707,9 +6163,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return True, None
 
             now_mono = time.monotonic()
-            cached = self._user_cache.get(uid)
-            if cached is not None and now_mono < cached[0]:
-                return False, cached[1]
+            hit, cached_val = _bounded_cache_get(self._user_cache, uid, now_mono)
+            if hit:
+                return False, cached_val
 
             raw = await get_fn(f"agy:user_id:{uid}")
             if isinstance(raw, bytes):
@@ -5724,7 +6180,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     record = None
             elif isinstance(raw, dict):
                 record = raw
-            self._user_cache[uid] = (now_mono + self._user_cache_ttl_sec, record)
+            _bounded_cache_set(
+                self._user_cache, uid, now_mono + self._user_cache_ttl_sec, record
+            )
             return False, record
         except Exception as exc:
             self._trip_redis_circuit(exc)
@@ -6184,6 +6642,107 @@ class HierarchicalBudgetCallback(CustomLogger):
         )
         return True
 
+    @staticmethod
+    def _is_wire_protocol_compatible(
+        req_proto: Optional[str],
+        target_proto: Optional[str],
+    ) -> bool:
+        """Verify downgrade wire-protocol compatibility (`genai` vs `openai`/`anthropic`).
+
+        Native Google GenAI (`/v1beta/models/*:generateContent`) requires a `genai` target;
+        native Anthropic (`/v1/messages`) requires an `anthropic` target; OpenAI `/v1/chat/completions`
+        is translated across providers by LiteLLM.
+        """
+        rp = str(req_proto or "").strip().lower()
+        tp = str(target_proto or "").strip().lower()
+        if not rp or not tp or rp == tp:
+            return True
+        if rp == "openai":
+            return True
+        if rp == "genai":
+            return tp == "genai"
+        if rp == "anthropic":
+            return tp == "anthropic"
+        return rp == tp
+
+    @staticmethod
+    def _infer_request_wire_protocol(
+        data: Mapping[str, Any],
+        call_type: str,
+        model_cfg: Optional[Mapping[str, Any]],
+    ) -> Optional[str]:
+        if isinstance(data, Mapping):
+            proxy_req = data.get("proxy_server_request")
+            url = (
+                str(proxy_req.get("url") or proxy_req.get("path") or "").lower()
+                if isinstance(proxy_req, Mapping)
+                else ""
+            )
+            if "/v1beta/models/" in url or ":generatecontent" in url or ":streamgeneratecontent" in url:
+                return "genai"
+            if "/v1/messages" in url or url.endswith("/messages"):
+                return "anthropic"
+            if "/chat/completions" in url:
+                return "openai"
+            if isinstance(data.get("contents"), list):
+                return "genai"
+            if isinstance(data.get("messages"), list):
+                ct_l = str(call_type or "").lower()
+                if "anthropic" in ct_l or ct_l == "messages":
+                    return "anthropic"
+                return "openai"
+        ct = str(call_type or "").lower()
+        if "generate_content" in ct or "google_genai" in ct:
+            return "genai"
+        if "anthropic" in ct or ct == "messages":
+            return "anthropic"
+        if ct in ("completion", "acompletion"):
+            return "openai"
+        if isinstance(model_cfg, Mapping):
+            raw_proto = str(model_cfg.get("wire_protocol") or "").strip().lower()
+            if raw_proto:
+                return raw_proto
+        return None
+
+    async def _has_redis_model_catalog(
+        self,
+        model_cfg: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Return True when the Control Plane has synced `agy:model:*` catalog hashes into Redis."""
+        if isinstance(model_cfg, Mapping) and bool(model_cfg):
+            return True
+        if any(entry[1] is not None for entry in self._model_cache.values()):
+            return True
+        if self._is_redis_circuit_open():
+            return False
+        try:
+            r = await self._get_redis()
+            scan_iter = getattr(r, "scan_iter", None)
+            if callable(scan_iter):
+                it = scan_iter(match="agy:model:*", count=10)
+                if hasattr(it, "__aiter__"):
+                    async for _ in it:
+                        return True
+                else:
+                    for _ in it:
+                        return True
+                return False
+            keys_fn = getattr(r, "keys", None)
+            if callable(keys_fn):
+                res = keys_fn("agy:model:*")
+                if asyncio.iscoroutine(res):
+                    res = await res
+                return bool(res)
+            hashes_attr = getattr(r, "hashes", None)
+            if isinstance(hashes_attr, Mapping):
+                return any(
+                    isinstance(k, str) and k.startswith("agy:model:") and bool(v)
+                    for k, v in hashes_attr.items()
+                )
+        except Exception:
+            pass
+        return False
+
     async def _resolve_live_downgrade_target(
         self,
         *,
@@ -6192,11 +6751,22 @@ class HierarchicalBudgetCallback(CustomLogger):
         hierarchy: Dict[str, str],
         model_cfg: Optional[Dict[str, str]],
         effective_allowed: Optional[Set[str]] = None,
+        ops_cfg: Optional[Mapping[str, Any]] = None,
+        req_wire_protocol: Optional[str] = None,
     ) -> Optional[str]:
-        """Resolve 90% downgrade target honoring policy map override, live Redis model config, fallback map, and scope allowlist.
+        """Resolve 90% downgrade target honoring policy map override, live Redis model config,
+        org default downgrade model, fallback map, scope allowlist, live health, and wire protocol.
 
-        Enforces enabled == 'true', lifecycle_status != 'draft', and pilot_team_ids match on ALL 3 tiers.
+        Enforces enabled == 'true', lifecycle_status != 'draft', last_live_test_status != 'failed',
+        catalog presence (when Redis catalog is loaded), pilot_team_ids, and wire-protocol compatibility.
         """
+        catalog_loaded = await self._has_redis_model_catalog(model_cfg)
+        effective_req_proto = req_wire_protocol or (
+            str(model_cfg.get("wire_protocol") or "").strip().lower()
+            if isinstance(model_cfg, Mapping)
+            else ""
+        ) or None
+
         async def _resolve_candidate_id(raw_candidate: Any) -> Optional[str]:
             if not raw_candidate or not str(raw_candidate).strip():
                 return None
@@ -6214,17 +6784,26 @@ class HierarchicalBudgetCallback(CustomLogger):
             if effective_allowed is not None and candidate not in effective_allowed:
                 return False
             target_cfg = await self._get_model_config(candidate)
-            if target_cfg is not None:
-                if str(target_cfg.get("enabled", "true")).strip().lower() != "true":
+            if target_cfg is None:
+                if catalog_loaded:
                     return False
-                if str(target_cfg.get("lifecycle_status") or "").strip().lower() == "draft":
-                    return False
-                pilot_teams = self._parse_pilot_team_ids(target_cfg)
-                if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
-                    return False
+                return True
+            if str(target_cfg.get("enabled", "true")).strip().lower() != "true":
+                return False
+            if str(target_cfg.get("lifecycle_status") or "").strip().lower() == "draft":
+                return False
+            if str(target_cfg.get("last_live_test_status") or "").strip().lower() == "failed":
+                return False
+            pilot_teams = self._parse_pilot_team_ids(target_cfg)
+            if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
+                return False
+            target_proto = str(target_cfg.get("wire_protocol") or "").strip().lower() or None
+            if not self._is_wire_protocol_compatible(effective_req_proto, target_proto):
+                return False
             return True
 
         # 1. Check triggered scope policy hash for an explicit downgrade_map_json override
+        #    (honored even when equal to the static default map target)
         policy_suffix_map = {
             "user_daily": f"user:{hierarchy['user_id']}",
             "user_monthly": f"user:{hierarchy['user_id']}",
@@ -6243,8 +6822,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         parsed_map = json.loads(raw_map)
                         if isinstance(parsed_map, dict) and requested_model in parsed_map:
                             candidate = await _resolve_candidate_id(parsed_map[requested_model])
-                            default_target = DEFAULT_DOWNGRADE_MAP.get(requested_model)
-                            if candidate != default_target and await _is_usable_target(candidate):
+                            if await _is_usable_target(candidate):
                                 return candidate
             except Exception:
                 pass
@@ -6259,7 +6837,20 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return target
             return None
 
-        # 3. Fallback static downgrade map
+        # 3. Honor org-configured `default_downgrade_model_id` (Redis `agy:ops:settings` or env var)
+        effective_ops = ops_cfg if isinstance(ops_cfg, Mapping) else await self._get_ops_settings()
+        org_default_raw = (
+            str(effective_ops.get("default_downgrade_model_id") or "").strip()
+            if isinstance(effective_ops, Mapping)
+            else ""
+        ) or (os.getenv("DEFAULT_DOWNGRADE_MODEL_ID") or "").strip()
+        if org_default_raw:
+            org_candidate = await _resolve_candidate_id(org_default_raw)
+            if await _is_usable_target(org_candidate):
+                return org_candidate
+            return None
+
+        # 4. Fallback static downgrade map
         fallback = DEFAULT_DOWNGRADE_MAP.get(requested_model)
         if await _is_usable_target(fallback):
             return fallback
@@ -6303,6 +6894,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             )
             or self._fixed_fallback_models(served_model)
         )
+        catalog_loaded = await self._has_redis_model_catalog(served_model_cfg)
         usable: List[str] = []
         seen = {served_model}
         for name in chain:
@@ -6321,13 +6913,19 @@ class HierarchicalBudgetCallback(CustomLogger):
             seen.add(model_id)
             if effective_allowed is not None and model_id not in effective_allowed:
                 continue
-            if cfg is not None and str(cfg.get("enabled", "true")).strip().lower() != "true":
-                continue
-            if cfg is not None and str(cfg.get("lifecycle_status") or "").strip().lower() == "draft":
-                continue
-            pilot_teams = self._parse_pilot_team_ids(cfg)
-            if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
-                continue
+            if cfg is None:
+                if catalog_loaded:
+                    continue
+            else:
+                if str(cfg.get("enabled", "true")).strip().lower() != "true":
+                    continue
+                if str(cfg.get("lifecycle_status") or "").strip().lower() == "draft":
+                    continue
+                if str(cfg.get("last_live_test_status") or "").strip().lower() == "failed":
+                    continue
+                pilot_teams = self._parse_pilot_team_ids(cfg)
+                if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
+                    continue
             if max_cost_usd is not None and (
                 self._estimate_raw_cost_micro_usd(data, model_id, cfg) > max_cost_usd * MICRO_USD
             ):
@@ -6367,11 +6965,14 @@ class HierarchicalBudgetCallback(CustomLogger):
     def _may_still_be_answered(ctx: Mapping[str, Any], kwargs: Any) -> bool:
         """Return True while LiteLLM can still retry the model or move to a fallback.
 
-        LiteLLM reports the first failed attempt at once, before it retries or falls back. If the
-        request then fails for good, it calls `async_post_call_failure_hook`.
+        Tracks `attempted_fallbacks` against `len(ctx["fallback_models"])` so once all
+        fallbacks have been exhausted (and retries are spent), failure settlement runs promptly.
         """
-        if ctx.get("fallback_models"):
-            return True
+        fallback_models = ctx.get("fallback_models") or []
+        if fallback_models:
+            attempted_fb = _safe_int(_lookup_metadata_key(kwargs, "attempted_fallbacks"))
+            if attempted_fb < len(fallback_models):
+                return True
         tried = _lookup_metadata_key(kwargs, "attempted_retries")
         allowed = _lookup_metadata_key(kwargs, "max_retries")
         return isinstance(tried, int) and isinstance(allowed, int) and tried < allowed
@@ -6569,7 +7170,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         return keys, labels, tags
 
     def _portal_topup_url(self, scope: Optional[str] = None) -> str:
-        base = f"{self._portal_url.rstrip('/')}/?mode=portal&action=topup"
+        portal = str(self._portal_url or "").strip()
+        if not portal:
+            return ""
+        base = f"{portal.rstrip('/')}/?mode=portal&action=topup"
         clean_scope = str(scope or "").strip()
         if clean_scope:
             return f"{base}&scope={quote(clean_scope, safe='')}"
@@ -6919,22 +7523,20 @@ class HierarchicalBudgetCallback(CustomLogger):
         call_type: str,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        # When LiteLLM's own per-key rate limit refuses a request, LiteLLM calls this hook again for
-        # each model on its fixed list while it handles that error. The limit covers every model, so
-        # these tries are refused too, and each would leave budget reserved that nobody releases.
-        refusal = sys.exc_info()[1]
-        if getattr(refusal, "status_code", None) == 429:
-            raise refusal
-
         # Strip any untrusted client-supplied `agy_secret_ref` immediately without resolving it.
         _strip_untrusted_client_secret_ref(data)
+
+        # Prevent accidental double-reservation if LiteLLM re-invokes pre_call on the same request
+        existing_ctx = _lookup_metadata_key(data, "_agy_ctx")
+        if isinstance(existing_ctx, _RequestState):
+            return data
 
         hierarchy = self._extract_hierarchy(user_api_key_dict)
         now_utc = dt.datetime.now(dt.timezone.utc)
         raw_requested_model = data.get("model")
         if not raw_requested_model or not str(raw_requested_model).strip():
             raw_requested_model = _extract_model_from_proxy_request(data)
-        requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
+        requested_model = _extract_requested_model(data, default="")
         request_id = str(uuid.uuid4())
         trace_id, span_id = _extract_trace_context(data)
         client_surface = _extract_client_surface(data, user_api_key_dict)
@@ -6949,6 +7551,36 @@ class HierarchicalBudgetCallback(CustomLogger):
         auth_method = _extract_auth_method(user_api_key_dict)
         ma_prompt_ms = self._extract_model_armor_ms(data)
         budget_t0 = time.monotonic()
+
+        if not requested_model:
+            if call_type in _ROUTES_WITHOUT_FALLBACK:
+                requested_model = "unknown"
+            else:
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model="unknown",
+                    triggered_scope="request_validation",
+                    http_status=400,
+                    error_code="MODEL_REQUIRED",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message="Rejected request missing target model identifier",
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail="MODEL_REQUIRED: Request must specify a target model.",
+                )
 
         with _otel_span(
             "agy.budget.check",
@@ -7680,6 +8312,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                 )
                 rate_limit_reason = ""
                 rate_limit_retry_after: Optional[int] = None
+                lua_shadow_action = ""
+                lua_shadow_scope = ""
                 if len(result) >= 6 and str(result[5]) in (
                     "RATE_LIMIT_RPM",
                     "RATE_LIMIT_TPM",
@@ -7696,6 +8330,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     rate_limit_reason = alerts_csv
                     alerts_csv = ""
                     rate_limit_retry_after = max(1, highest_pct)
+                if len(result) >= 9 and str(result[7]) in ("SHADOW_BLOCK", "SHADOW_DOWNGRADE"):
+                    lua_shadow_action = str(result[7])
+                    lua_shadow_scope = str(result[8])
             except Exception as exc:
                 check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
                 logger.exception("Redis hierarchical budget check failed: %s", exc)
@@ -7729,7 +8366,6 @@ class HierarchicalBudgetCallback(CustomLogger):
                         status_code=503,
                         detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
                     ) from exc
-                await _resolve_and_inject_external_secret_key(data)
                 fail_open_ctx = self._build_fail_open_ctx(
                     data=data,
                     request_id=request_id,
@@ -7769,29 +8405,17 @@ class HierarchicalBudgetCallback(CustomLogger):
                     billing_cycle_start_day=billing_cycle_start_day,
                 )
 
-            # Check triggering scope's enforcement_mode ('enforce' | 'shadow', default 'enforce')
+            # Evaluate rate limits strictly BEFORE shadow budget mode conversion so RPM/TPM/concurrency
+            # DoS protections are ALWAYS enforced even when a scope's USD budget is in shadow mode.
             scope_enforcement_mode = (
                 await self._get_scope_enforcement_mode(triggered_scope, hierarchy)
-                if action in ("BLOCK", "DOWNGRADE") and triggered_scope
+                if action in ("BLOCK", "DOWNGRADE") and triggered_scope and not rate_limit_reason
                 else "enforce"
             )
             shadow_decision: Optional[str] = None
             effective_reserved_micro = est_reservation_micro
 
-            if action == "BLOCK" and scope_enforcement_mode == "shadow":
-                shadow_decision = "SHADOW_BLOCK"
-                effective_action = "SHADOW_BLOCK"
-                served_model = requested_model
-                downgraded = False
-                effective_reserved_micro = 0
-                logger.info(
-                    "Shadow mode active on scope '%s'; suppressing BLOCK -> SHADOW_BLOCK for %s on %s (%d%%)",
-                    triggered_scope,
-                    hierarchy["user_email"],
-                    requested_model,
-                    highest_pct,
-                )
-            elif action == "BLOCK" and rate_limit_reason:
+            if action == "BLOCK" and rate_limit_reason:
                 retry_after_rl = (
                     rate_limit_retry_after
                     if rate_limit_retry_after is not None
@@ -7855,6 +8479,19 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"Retry after {retry_after_rl}s (request_id={request_id})"
                     ),
                     headers=rl_headers,
+                )
+            elif action == "BLOCK" and scope_enforcement_mode == "shadow":
+                shadow_decision = "SHADOW_BLOCK"
+                effective_action = "SHADOW_BLOCK"
+                served_model = requested_model
+                downgraded = False
+                effective_reserved_micro = 0
+                logger.info(
+                    "Shadow mode active on scope '%s'; suppressing BLOCK -> SHADOW_BLOCK for %s on %s (%d%%)",
+                    triggered_scope,
+                    hierarchy["user_email"],
+                    requested_model,
+                    highest_pct,
                 )
             elif action == "BLOCK":
                 if span is not None:
@@ -7964,12 +8601,17 @@ class HierarchicalBudgetCallback(CustomLogger):
                         else 100.0
                     )
                 self._append_user_budget_headers(block_headers, block_ctx)
+                topup_hint = (
+                    f"Request a temporary top-up at {topup_url} "
+                    if topup_url
+                    else "Contact your administrator to request a temporary top-up "
+                )
                 raise HTTPException(
                     status_code=429,
                     detail=(
                         f"{scope_label_human} exhausted at scope '{triggered_scope}' "
                         f"({usage_summary}; resets {reset_cadence} in {org_tz_name}). "
-                        f"Request a temporary top-up at {topup_url} "
+                        f"{topup_hint}"
                         f"(request_id={request_id})"
                     ),
                     headers=block_headers,
@@ -7978,7 +8620,19 @@ class HierarchicalBudgetCallback(CustomLogger):
                 served_model = requested_model
                 effective_action = action
                 downgraded = False
-                if action == "DOWNGRADE":
+                if action == "ALLOW" and lua_shadow_action in ("SHADOW_BLOCK", "SHADOW_DOWNGRADE"):
+                    shadow_decision = lua_shadow_action
+                    effective_action = lua_shadow_action
+                    triggered_scope = lua_shadow_scope or triggered_scope
+                    logger.info(
+                        "Shadow mode active on scope '%s'; recorded %s while higher enforce scopes passed for %s on %s (%d%%)",
+                        triggered_scope,
+                        shadow_decision,
+                        hierarchy["user_email"],
+                        requested_model,
+                        highest_pct,
+                    )
+                elif action == "DOWNGRADE":
                     if scope_enforcement_mode == "shadow":
                         shadow_decision = "SHADOW_DOWNGRADE"
                         effective_action = "SHADOW_DOWNGRADE"
@@ -7994,6 +8648,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     elif not auto_downgrade_enabled:
                         effective_action = "ALLOW"
                         downgraded = False
+                        if lua_shadow_action in ("SHADOW_BLOCK", "SHADOW_DOWNGRADE"):
+                            shadow_decision = lua_shadow_action
+                            effective_action = lua_shadow_action
+                            triggered_scope = lua_shadow_scope or triggered_scope
                         logger.info(
                             "Auto-downgrade disabled via agy:ops:settings; allowing %s for %s (%s=%d%%)",
                             requested_model,
@@ -8002,12 +8660,17 @@ class HierarchicalBudgetCallback(CustomLogger):
                             highest_pct,
                         )
                     else:
+                        if lua_shadow_action in ("SHADOW_BLOCK", "SHADOW_DOWNGRADE"):
+                            shadow_decision = lua_shadow_action
+                        req_proto = self._infer_request_wire_protocol(data, call_type, model_cfg)
                         downgrade_target = await self._resolve_live_downgrade_target(
                             requested_model=requested_model,
                             triggered_scope=triggered_scope,
                             hierarchy=hierarchy,
                             model_cfg=model_cfg,
                             effective_allowed=effective_allowed,
+                            ops_cfg=ops_cfg,
+                            req_wire_protocol=req_proto,
                         )
                         if downgrade_target and downgrade_target != requested_model:
                             served_model = downgrade_target
@@ -8160,28 +8823,37 @@ class HierarchicalBudgetCallback(CustomLogger):
         openai_stream_tools: Dict[int, Dict[str, Any]] = {}
 
         def _count_frame_text_chars(frame: Any) -> int:
-            if not isinstance(frame, dict):
+            if frame is None:
                 return 0
             chars = 0
-            cands = frame.get("candidates")
+            cands = _safe_field(frame, "candidates")
             if isinstance(cands, list):
                 for cand in cands:
-                    parts = (cand.get("content") or {}).get("parts") if isinstance(cand, dict) else None
+                    content = _safe_field(cand, "content")
+                    parts = _safe_field(content, "parts")
                     if isinstance(parts, list):
                         for part in parts:
-                            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                                chars += len(part["text"])
-            choices = frame.get("choices")
+                            txt = _safe_field(part, "text")
+                            if isinstance(txt, str):
+                                chars += len(txt)
+            choices = _safe_field(frame, "choices")
             if isinstance(choices, list):
                 for ch in choices:
-                    if isinstance(ch, dict):
-                        delta = ch.get("delta") or ch.get("message")
-                        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
-                            chars += len(delta["content"])
-            if frame.get("type") == "content_block_delta":
-                delta = frame.get("delta")
-                if isinstance(delta, dict) and isinstance(delta.get("text"), str):
-                    chars += len(delta["text"])
+                    delta = _safe_field(ch, "delta") or _safe_field(ch, "message")
+                    txt = _safe_field(delta, "content")
+                    if isinstance(txt, str):
+                        chars += len(txt)
+            if _safe_field(frame, "type") == "content_block_delta":
+                delta = _safe_field(frame, "delta")
+                txt = _safe_field(delta, "text")
+                if isinstance(txt, str):
+                    chars += len(txt)
+            content_blocks = _safe_field(frame, "content")
+            if isinstance(content_blocks, list):
+                for blk in content_blocks:
+                    txt = _safe_field(blk, "text")
+                    if isinstance(txt, str):
+                        chars += len(txt)
             return chars
 
         def _flush_sse_event(raw_ev: str) -> None:
@@ -8224,6 +8896,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                         if ev.strip():
                             _flush_sse_event(ev)
                 else:
+                    streamed_output_chars += _count_frame_text_chars(chunk)
+                    _merge_stream_usage(req_data, chunk)
                     _scan_sse_payload_for_tools(chunk, genai_stream_tools, openai_stream_tools, req_data)
                 yield chunk
             if saw_bytes:
@@ -8262,16 +8936,23 @@ class HierarchicalBudgetCallback(CustomLogger):
                         served_model = str(
                             ctx_now.get("served_model")
                             or ctx_now.get("requested_model")
-                            or "gemini-4-hydrogen"
+                            or "unknown"
                         )
                         stream_usage = _lookup_metadata_key(req_data, "_agy_stream_usage")
-                        in_t, out_t, cache_t, think_t = self._extract_usage_tokens(
+                        usage_info = self._extract_usage_details(
                             None, stream_usage=stream_usage
                         )
-                        if not (in_t or out_t or cache_t or think_t):
+                        in_t = usage_info["input_tokens"]
+                        out_t = usage_info["output_tokens"]
+                        cache_t = usage_info["cached_tokens"]
+                        think_t = usage_info["thinking_tokens"]
+                        cache_create_t = usage_info["cache_creation_tokens"]
+                        usage_fmt = usage_info["usage_format"]
+                        if not (in_t or out_t or cache_t or think_t or cache_create_t):
                             in_t = int(ctx_now.get("prompt_est_input_tokens") or 0)
                             out_t = streamed_output_chars // 4
-                        if in_t or out_t or cache_t or think_t:
+                            usage_fmt = "genai"
+                        if in_t or out_t or cache_t or think_t or cache_create_t:
                             pricing_ovr = None
                             for cand in _model_lookup_candidates(served_model):
                                 cached_m = self._model_cache.get(cand)
@@ -8285,6 +8966,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 cache_t,
                                 think_t,
                                 pricing_override=pricing_ovr,
+                                usage_format=usage_fmt,
+                                cache_creation_tokens=cache_create_t,
                             )
                             partial_tokens = (in_t, cache_t, out_t, think_t)
                     if not ctx_now.get("_settled"):
@@ -8292,7 +8975,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             await asyncio.shield(
                                 self._settle_once(ctx_now, actual_micro_usd=partial_cost_micro)
                             )
-                        except Exception:
+                        except BaseException:
                             pass
                     if is_client_disconnect and not ctx_now.get("_finops_emitted"):
                         ctx_now["_finops_emitted"] = True
@@ -8333,7 +9016,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                                     conversation_id=ctx_now.get("conversation_id"),
                                 )
                             )
-                        except Exception:
+                        except BaseException:
                             pass
 
     async def async_post_call_response_headers_hook(
@@ -8399,23 +9082,87 @@ class HierarchicalBudgetCallback(CustomLogger):
         return None
 
     @staticmethod
+    def _lookup_litellm_model_cost(norm_model: str) -> Optional[Tuple[float, float, float]]:
+        """Look up per-1M token (input, output, cached_input) pricing from `litellm.model_cost`."""
+        if not norm_model:
+            return None
+        try:
+            litellm_mod = sys.modules.get("litellm")
+            if litellm_mod is None:
+                import litellm as litellm_mod  # type: ignore[import-not-found,no-redef]
+            cost_map = getattr(litellm_mod, "model_cost", None)
+        except Exception:
+            cost_map = None
+        if not isinstance(cost_map, Mapping) or not cost_map:
+            return None
+        for key in (
+            f"vertex_ai/{norm_model}",
+            f"vertex_ai/global/{norm_model}",
+            norm_model,
+        ):
+            entry = cost_map.get(key)
+            if not isinstance(entry, Mapping):
+                continue
+            in_tok = entry.get("input_cost_per_token")
+            out_tok = entry.get("output_cost_per_token")
+            if isinstance(in_tok, (int, float)) and isinstance(out_tok, (int, float)):
+                in_1m = round(float(in_tok) * 1_000_000.0, 6)
+                out_1m = round(float(out_tok) * 1_000_000.0, 6)
+                raw_cache = entry.get("cache_read_input_token_cost")
+                if raw_cache is None:
+                    raw_cache = entry.get("input_cost_per_cached_token")
+                cache_1m = (
+                    round(float(raw_cache) * 1_000_000.0, 6)
+                    if isinstance(raw_cache, (int, float))
+                    else round(in_1m * 0.1, 6)
+                )
+                return in_1m, out_1m, cache_1m
+        return None
+
+    @classmethod
     def _compute_cost_micro_usd(
+        cls,
         model_id: str,
         input_tokens: int,
         output_tokens: int,
         cached_tokens: int,
         thinking_tokens: int,
         pricing_override: Optional[Dict[str, Any]] = None,
+        *,
+        usage_format: str = "genai",
+        cache_creation_tokens: int = 0,
     ) -> int:
         norm_model = _normalize_model_id(model_id)
-        default_in, default_out, default_cache = FALLBACK_PRICING_PER_1M.get(
-            norm_model, (2.00, 10.00, 0.20)
-        )
+        has_override = isinstance(pricing_override, dict) and bool(pricing_override)
+        static_rates = FALLBACK_PRICING_PER_1M.get(norm_model)
+        if static_rates is not None:
+            default_in, default_out, default_cache = static_rates
+        else:
+            litellm_rates = cls._lookup_litellm_model_cost(norm_model)
+            if litellm_rates is not None:
+                default_in, default_out, default_cache = litellm_rates
+            else:
+                default_in = _safe_float(os.getenv("FALLBACK_INPUT_USD_PER_1M"), 2.00)
+                default_out = _safe_float(os.getenv("FALLBACK_OUTPUT_USD_PER_1M"), 10.00)
+                default_cache = _safe_float(
+                    os.getenv("FALLBACK_CACHED_INPUT_USD_PER_1M"), 0.20
+                )
+                if not has_override and norm_model:
+                    logger.warning(
+                        "Model '%s' not found in Redis or litellm.model_cost; using fallback pricing "
+                        "(in=$%.2f/1M, out=$%.2f/1M, cached=$%.2f/1M)",
+                        norm_model,
+                        default_in,
+                        default_out,
+                        default_cache,
+                    )
+
         default_lc_thresh, default_lc_mult = FALLBACK_LONG_CONTEXT_RULES.get(
             norm_model, (1_000_000, 1.0)
         )
 
-        if isinstance(pricing_override, dict) and pricing_override:
+        if has_override:
+            assert isinstance(pricing_override, dict)
             in_rate = _safe_float(pricing_override.get("input_usd_per_1m"), default_in)
             out_rate = _safe_float(pricing_override.get("output_usd_per_1m"), default_out)
             cache_rate = _safe_float(
@@ -8426,6 +9173,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             )
             if think_rate <= 0:
                 think_rate = out_rate
+            cache_create_rate = _safe_float(
+                pricing_override.get("cache_creation_input_usd_per_1m"), in_rate * 1.25
+            )
             lc_thresh = _safe_int_default(
                 pricing_override.get("long_context_threshold"), default_lc_thresh
             )
@@ -8435,21 +9185,46 @@ class HierarchicalBudgetCallback(CustomLogger):
         else:
             in_rate, out_rate, cache_rate = default_in, default_out, default_cache
             think_rate = out_rate
+            cache_create_rate = in_rate * 1.25
             lc_thresh, lc_mult = default_lc_thresh, default_lc_mult
 
         safe_in = max(0, int(input_tokens or 0))
         safe_out = max(0, int(output_tokens or 0))
-        safe_cached = min(safe_in, max(0, int(cached_tokens or 0)))
         safe_think = max(0, int(thinking_tokens or 0))
-        billable_input = max(safe_in - safe_cached, 0)
+        safe_cache_create = max(0, int(cache_creation_tokens or 0))
+        fmt = str(usage_format or "genai").strip().lower()
+
+        if fmt == "anthropic":
+            # Anthropic `input_tokens` excludes `cache_read_input_tokens` and `cache_creation_input_tokens`
+            billable_input = safe_in
+            safe_cached = max(0, int(cached_tokens or 0))
+            non_thinking_out = safe_out
+            context_input_total = safe_in + safe_cached + safe_cache_create
+        elif fmt == "openai":
+            # OpenAI `prompt_tokens` includes `cached_tokens` and `completion_tokens` includes `reasoning_tokens`
+            safe_cached = min(safe_in, max(0, int(cached_tokens or 0)))
+            billable_input = max(safe_in - safe_cached, 0)
+            non_thinking_out = max(safe_out - safe_think, 0)
+            context_input_total = safe_in
+            safe_cache_create = 0
+        else:
+            # Google GenAI `promptTokenCount` includes `cachedContentTokenCount`; `candidatesTokenCount` excludes `thoughtsTokenCount`
+            safe_cached = min(safe_in, max(0, int(cached_tokens or 0)))
+            billable_input = max(safe_in - safe_cached, 0)
+            non_thinking_out = safe_out
+            context_input_total = safe_in
+            safe_cache_create = 0
 
         multiplier = (
-            lc_mult if (lc_thresh > 0 and safe_in > lc_thresh and lc_mult > 1.0) else 1.0
+            lc_mult
+            if (lc_thresh > 0 and context_input_total > lc_thresh and lc_mult > 1.0)
+            else 1.0
         )
         cost_micro = (
             (billable_input * in_rate * multiplier)
             + (safe_cached * cache_rate * multiplier)
-            + (safe_out * out_rate * multiplier)
+            + (safe_cache_create * cache_create_rate * multiplier)
+            + (non_thinking_out * out_rate * multiplier)
             + (safe_think * think_rate * multiplier)
         )
         return int(round(cost_micro))
@@ -8485,6 +9260,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             ),
         ]
         keys = [k for pair in pairs for k in pair]
+        inflight_key_ttl = max(60, int(self._reservation_ttl_sec)) + 300
         await self._eval_lua(
             keys,
             [
@@ -8497,6 +9273,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "3888000",  # 45d TTL for bu_monthly
                 "3888000",  # 45d TTL for org_monthly
                 str(ctx.get("request_id", "")),
+                str(inflight_key_ttl),
             ],
         )
 
@@ -8766,36 +9543,74 @@ class HierarchicalBudgetCallback(CustomLogger):
         return _safe_field(obj, key, default)
 
     @classmethod
-    def _extract_usage_tokens(
+    def _extract_usage_details(
         cls,
         response_obj: Any,
         stream_usage: Any = None,
-    ) -> Tuple[int, int, int, int]:
-        """Extract (input, output, cached, thinking) tokens from OpenAI or native GenAI shapes."""
+    ) -> Dict[str, Any]:
+        """Extract token counts plus detected wire usage shape (`openai` | `anthropic` | `genai`)."""
         # 1. OpenAI or Anthropic-shaped usage object (on response_obj or captured stream_usage)
         for usage in (_safe_field(response_obj, "usage"), stream_usage):
             if usage is None:
                 continue
-            in_tok = _safe_int(
-                _safe_field(usage, "prompt_tokens")
-                if _safe_field(usage, "prompt_tokens") is not None
-                else _safe_field(usage, "input_tokens")
+            has_openai = (
+                _safe_field(usage, "prompt_tokens") is not None
+                or _safe_field(usage, "completion_tokens") is not None
+                or _safe_field(usage, "prompt_tokens_details") is not None
+                or _safe_field(usage, "completion_tokens_details") is not None
             )
-            out_tok = _safe_int(
-                _safe_field(usage, "completion_tokens")
-                if _safe_field(usage, "completion_tokens") is not None
-                else _safe_field(usage, "output_tokens")
+            has_anthropic = (
+                _safe_field(usage, "input_tokens") is not None
+                or _safe_field(usage, "output_tokens") is not None
+                or _safe_field(usage, "cache_creation_input_tokens") is not None
+                or _safe_field(usage, "cache_read_input_tokens") is not None
             )
-            prompt_details = _safe_field(usage, "prompt_tokens_details")
-            cache_tok = _safe_int(
-                _safe_field(prompt_details, "cached_tokens")
-                if _safe_field(prompt_details, "cached_tokens") is not None
-                else _safe_field(usage, "cache_read_input_tokens")
-            )
-            comp_details = _safe_field(usage, "completion_tokens_details")
-            think_tok = _safe_int(_safe_field(comp_details, "reasoning_tokens"))
-            if in_tok or out_tok or cache_tok or think_tok:
-                return in_tok, out_tok, cache_tok, think_tok
+            if not has_openai and not has_anthropic:
+                continue
+            if has_openai:
+                in_tok = _safe_int(
+                    _safe_field(usage, "prompt_tokens")
+                    if _safe_field(usage, "prompt_tokens") is not None
+                    else _safe_field(usage, "input_tokens")
+                )
+                out_tok = _safe_int(
+                    _safe_field(usage, "completion_tokens")
+                    if _safe_field(usage, "completion_tokens") is not None
+                    else _safe_field(usage, "output_tokens")
+                )
+                prompt_details = _safe_field(usage, "prompt_tokens_details")
+                cache_tok = _safe_int(
+                    _safe_field(prompt_details, "cached_tokens")
+                    if _safe_field(prompt_details, "cached_tokens") is not None
+                    else _safe_field(usage, "cache_read_input_tokens")
+                )
+                comp_details = _safe_field(usage, "completion_tokens_details")
+                think_tok = _safe_int(_safe_field(comp_details, "reasoning_tokens"))
+                cache_create_tok = _safe_int(_safe_field(usage, "cache_creation_input_tokens"))
+                if in_tok or out_tok or cache_tok or think_tok or cache_create_tok:
+                    return {
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "cached_tokens": cache_tok,
+                        "thinking_tokens": think_tok,
+                        "cache_creation_tokens": cache_create_tok,
+                        "usage_format": "openai",
+                    }
+            else:
+                in_tok = _safe_int(_safe_field(usage, "input_tokens"))
+                out_tok = _safe_int(_safe_field(usage, "output_tokens"))
+                cache_tok = _safe_int(_safe_field(usage, "cache_read_input_tokens"))
+                cache_create_tok = _safe_int(_safe_field(usage, "cache_creation_input_tokens"))
+                think_tok = _safe_int(_safe_field(usage, "thinking_tokens"))
+                if in_tok or out_tok or cache_tok or think_tok or cache_create_tok:
+                    return {
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "cached_tokens": cache_tok,
+                        "thinking_tokens": think_tok,
+                        "cache_creation_tokens": cache_create_tok,
+                        "usage_format": "anthropic",
+                    }
 
         # 2. Native Google GenAI usageMetadata (camelCase) or usage_metadata (snake_case),
         #    falling back to stream usage captured during SSE iteration.
@@ -8827,9 +9642,38 @@ class HierarchicalBudgetCallback(CustomLogger):
                 else _safe_field(um, "thoughts_token_count")
             )
             if in_tok or out_tok or cache_tok or think_tok:
-                return in_tok, out_tok, cache_tok, think_tok
+                return {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "cached_tokens": cache_tok,
+                    "thinking_tokens": think_tok,
+                    "cache_creation_tokens": 0,
+                    "usage_format": "genai",
+                }
 
-        return 0, 0, 0, 0
+        return {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_tokens": 0,
+            "thinking_tokens": 0,
+            "cache_creation_tokens": 0,
+            "usage_format": "genai",
+        }
+
+    @classmethod
+    def _extract_usage_tokens(
+        cls,
+        response_obj: Any,
+        stream_usage: Any = None,
+    ) -> Tuple[int, int, int, int]:
+        """Extract (input, output, cached, thinking) tokens from OpenAI, Anthropic, or native GenAI shapes."""
+        details = cls._extract_usage_details(response_obj, stream_usage=stream_usage)
+        return (
+            details["input_tokens"],
+            details["output_tokens"],
+            details["cached_tokens"],
+            details["thinking_tokens"],
+        )
 
     @staticmethod
     def _extract_response_text(response_obj: Any) -> str:
@@ -8876,9 +9720,13 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         stream_usage = _lookup_metadata_key(kwargs, "_agy_stream_usage")
         stream_tool_calls = _lookup_metadata_key(kwargs, "_agy_stream_tool_calls")
-        in_tok, out_tok, cache_tok, think_tok = self._extract_usage_tokens(
-            response_obj, stream_usage=stream_usage
-        )
+        usage_details = self._extract_usage_details(response_obj, stream_usage=stream_usage)
+        in_tok = usage_details["input_tokens"]
+        out_tok = usage_details["output_tokens"]
+        cache_tok = usage_details["cached_tokens"]
+        think_tok = usage_details["thinking_tokens"]
+        cache_create_tok = usage_details["cache_creation_tokens"]
+        usage_format = usage_details["usage_format"]
         proposed_tools = _extract_response_tool_calls(
             response_obj, stream_tool_calls=stream_tool_calls
         )
@@ -8902,6 +9750,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             cache_tok,
             think_tok,
             pricing_override=model_cfg,
+            usage_format=usage_format,
+            cache_creation_tokens=cache_create_tok,
         )
 
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)
@@ -9000,23 +9850,28 @@ class HierarchicalBudgetCallback(CustomLogger):
             except Exception as exc:
                 logger.warning("BigQuery gateway_wire tool telemetry insert failed: %s", exc)
 
-        # Sink 3: Plane B — SDP-sanitized SOC Prompt Audit record (NEVER store unredacted raw prompts)
+        # Sink 3: Plane B — SDP-sanitized SOC Prompt Audit record (NEVER store unredacted raw prompts/responses)
         ma_state = _lookup_metadata_key(kwargs, "_agy_model_armor")
         detected_findings: List[str] = []
         if isinstance(ma_state, dict):
             verdict = str(ma_state.get("verdict") or "SKIPPED")
+            has_explicit_resp_verdict = "response_verdict" in ma_state
+            resp_verdict = str(ma_state.get("response_verdict") or "").strip().upper()
             detected_findings = [str(f) for f in (ma_state.get("matched_filters") or []) if str(f).strip()]
             sanitized_messages = ma_state.get("sanitized_prompt") or []
-            sanitized_text = str(ma_state.get("sanitized_response") or "")
-            if not sanitized_text:
-                sanitized_text = (
-                    self._extract_response_text(response_obj)
-                    if verdict != "SKIPPED"
-                    else "[MODEL_ARMOR_SKIPPED — raw response not logged]"
-                )
+            if (has_explicit_resp_verdict and resp_verdict == "SKIPPED") or verdict == "SKIPPED":
+                sanitized_text = "[MODEL_ARMOR_RESPONSE_SKIPPED — raw response not logged]"
+            else:
+                sanitized_text = str(ma_state.get("sanitized_response") or "")
+                if not sanitized_text:
+                    sanitized_text = "[MODEL_ARMOR_EMPTY_RESPONSE]"
         else:
             guardrail_info = _lookup_metadata_key(kwargs, "applied_guardrails") or []
-            if guardrail_info:
+            has_known_sdp_guardrail = isinstance(guardrail_info, list) and any(
+                any(tok in str(g).lower() for tok in _KNOWN_SDP_GUARDRAIL_TOKENS)
+                for g in guardrail_info
+            )
+            if has_known_sdp_guardrail:
                 verdict = "MASKED"
                 raw_prompt = kwargs.get("messages") or kwargs.get("contents") or []
                 sanitized_messages = [] if raw_prompt == "redacted-by-litellm" else raw_prompt

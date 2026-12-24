@@ -6,8 +6,13 @@ import {
   UsageAnalyticsQuerySchema,
   buildToolsExportCsv,
   coalesceToolUsageEvents,
+  computeCostBreakdown,
   computeToolAnalytics,
+  getDefaultModelPricing,
+  pickCheapestEconomyModel,
+  resolveModelAlias,
   type McpServerUsageRow,
+  type ModelCatalogEntry,
   type PaginatedToolLogsResponse,
   type ScopeType,
   type ToolCategoryMixRow,
@@ -35,6 +40,70 @@ const ToolAnalyticsRouteQuerySchema = ToolAnalyticsQuerySchema.extend({
 function roundToolMetric(val: number, decimals = 4): number {
   const f = 10 ** decimals;
   return Math.round(val * f) / f;
+}
+
+function computeCatalogBlendedInputUsdPer1m(
+  observedModels: ReadonlyArray<{ modelId: string; inputTokens: number }>,
+  catalog: readonly ModelCatalogEntry[],
+): { blendedInputUsdPer1m: number; hasFallbackPricing: boolean } {
+  const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
+  let weightedRateSum = 0;
+  let totalObservedInputTokens = 0;
+  let hasFallbackPricing = false;
+
+  for (const row of observedModels) {
+    const tokens = Number.isFinite(row.inputTokens) ? Math.max(0, row.inputTokens) : 0;
+    if (tokens <= 0) continue;
+    const resolved = resolveModelAlias(row.modelId);
+    const known = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+    let rateUsdPer1m: number;
+    if (known) {
+      rateUsdPer1m = known.inputUsdPer1m;
+    } else {
+      hasFallbackPricing = true;
+      rateUsdPer1m = computeCostBreakdown({
+        modelId: resolved,
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+      }).inputCostUsd;
+    }
+    weightedRateSum += tokens * rateUsdPer1m;
+    totalObservedInputTokens += tokens;
+  }
+
+  if (totalObservedInputTokens > 0) {
+    return {
+      blendedInputUsdPer1m: Number((weightedRateSum / totalObservedInputTokens).toFixed(6)),
+      hasFallbackPricing,
+    };
+  }
+
+  const enabledCatalog = catalog.filter(
+    (m) => m.enabled && (m.lifecycleStatus ?? 'active') !== 'draft',
+  );
+  if (enabledCatalog.length > 0) {
+    const avgInput =
+      enabledCatalog.reduce((sum, m) => sum + Math.max(0, m.inputUsdPer1m), 0) /
+      enabledCatalog.length;
+    return {
+      blendedInputUsdPer1m: Number(avgInput.toFixed(6)),
+      hasFallbackPricing: false,
+    };
+  }
+
+  const economy = pickCheapestEconomyModel(catalog);
+  if (economy) {
+    return { blendedInputUsdPer1m: economy.inputUsdPer1m, hasFallbackPricing: false };
+  }
+
+  return {
+    blendedInputUsdPer1m: computeCostBreakdown({
+      modelId: 'unknown',
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+    }).inputCostUsd,
+    hasFallbackPricing: true,
+  };
 }
 
 function buildToolAnalyticsFromPushDown(params: {
@@ -293,18 +362,19 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
     if (!query) return null;
 
     const authUser = getAuthenticatedUser(req);
-    const [opsSettings, orgs, bus, teams, users] = await Promise.all([
+    const [opsSettings, orgs, bus, teams, users, catalog] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listOrganizations(),
       services.repo.listBusinessUnits(),
       services.repo.listTeams(),
       services.repo.listUsers(),
+      services.repo.listModels(),
     ]);
 
     const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
     const primaryOrg = orgs[0];
     let scopeType: ScopeType = query.scopeType ?? 'org';
-    let scopeId = query.scopeId ?? primaryOrg?.orgId ?? 'org-default';
+    let scopeId = query.scopeId ?? primaryOrg?.orgId ?? '';
 
     // Strict RBAC scope isolation for BU admins and team managers
     if (authUser?.role === 'team_manager') {
@@ -438,6 +508,43 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
           untilIso: win.untilIso,
         });
 
+    const observedModelRatesPromise: Promise<Array<{ modelId: string; inputTokens: number }>> =
+      services.bqTelemetry.isFinOpsEnabled
+        ? services.bqTelemetry
+            .getUsageAnalyticsBuckets(
+              { ...scopeFilter, sinceIso: win.sinceIso, untilIso: win.untilIso },
+              tz,
+            )
+            .then((buckets) =>
+              buckets.map((b) => ({
+                modelId: b.servedModel,
+                inputTokens: Math.max(0, b.inputTokens - b.cachedInputTokens),
+              })),
+            )
+            .catch(() =>
+              services.bqTelemetry
+                .getModelSpendBreakdown(win.sinceIso)
+                .then((rows) =>
+                  rows.map((r) => ({
+                    modelId: r.modelId,
+                    inputTokens: Math.max(0, r.inputTokens - r.cachedTokens),
+                  })),
+                )
+                .catch(() => []),
+            )
+        : services.repo
+            .getUsageAnalyticsBuckets(
+              { ...scopeFilter, sinceIso: win.sinceIso, untilIso: win.untilIso },
+              tz,
+            )
+            .then((buckets) =>
+              buckets.map((b) => ({
+                modelId: b.servedModel,
+                inputTokens: Math.max(0, b.inputTokens - b.cachedInputTokens),
+              })),
+            )
+            .catch(() => []);
+
     const gwHost = (opsSettings.gatewayPublicHost || services.config.gatewayPublicHost || '').replace(/\/+$/, '');
     const otlpEndpointUrl = `${gwHost}/agy-otel`;
 
@@ -462,11 +569,14 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
     }
 
     if (pushDownRollup) {
-      const infTotals = await infTotalsPromise;
-      const blendedInputUsdPer1m =
-        infTotals.totalInputTokens > 0 && infTotals.totalEstimatedUsd > 0
-          ? Math.min(20, Math.max(0.25, (infTotals.totalEstimatedUsd / infTotals.totalInputTokens) * 1_000_000 * 0.55))
-          : 2.0;
+      const [infTotals, observedModels] = await Promise.all([
+        infTotalsPromise,
+        observedModelRatesPromise,
+      ]);
+      const { blendedInputUsdPer1m, hasFallbackPricing } = computeCatalogBlendedInputUsdPer1m(
+        observedModels,
+        catalog,
+      );
       const computed = buildToolAnalyticsFromPushDown({
         rollup: pushDownRollup,
         dayKeys: win.dayKeys,
@@ -498,7 +608,10 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
           ...computed.coverage,
           truncated: false,
         },
-        summary: computed.summary,
+        summary: {
+          ...computed.summary,
+          ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
+        },
         dailyTrend: computed.dailyTrend,
         categoryMix: computed.categoryMix,
         topTools: computed.topTools,
@@ -507,11 +620,12 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
         clientFleet: computed.clientFleet,
         byScope: computed.byScope,
         tablePagination: computed.tablePagination,
+        ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
       };
       return { response, allTools: computed.allTools };
     }
 
-    const [currentEvents, prevEvents, infTotals] = await Promise.all([
+    const [currentEvents, prevEvents, infTotals, observedModels] = await Promise.all([
       useBq
         ? services.bqTelemetry.listToolUsageEventsForRange(currentFilter)
         : services.repo.listToolUsageEvents(currentFilter).then((r) => r.events),
@@ -519,15 +633,16 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
         ? services.bqTelemetry.listToolUsageEventsForRange(prevFilter)
         : services.repo.listToolUsageEvents(prevFilter).then((r) => r.events),
       infTotalsPromise,
+      observedModelRatesPromise,
     ]);
 
     const prevCoalesced = coalesceToolUsageEvents(prevEvents).events.filter(
       (e) => e.eventKind === 'tool_execution',
     );
-    const blendedInputUsdPer1m =
-      infTotals.totalInputTokens > 0 && infTotals.totalEstimatedUsd > 0
-        ? Math.min(20, Math.max(0.25, (infTotals.totalEstimatedUsd / infTotals.totalInputTokens) * 1_000_000 * 0.55))
-        : 2.0;
+    const { blendedInputUsdPer1m, hasFallbackPricing } = computeCatalogBlendedInputUsdPer1m(
+      observedModels,
+      catalog,
+    );
 
     const computed = computeToolAnalytics({
       rawEvents: currentEvents,
@@ -563,7 +678,10 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
         ...computed.coverage,
         truncated,
       },
-      summary: computed.summary,
+      summary: {
+        ...computed.summary,
+        ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
+      },
       dailyTrend: computed.dailyTrend,
       categoryMix: computed.categoryMix,
       topTools: computed.topTools,
@@ -572,6 +690,7 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       clientFleet: computed.clientFleet,
       byScope: computed.byScope,
       tablePagination: computed.tablePagination,
+      ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
     return { response, allTools: computed.allTools };

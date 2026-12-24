@@ -29,6 +29,12 @@ export const DEFAULT_BUDGET_THRESHOLDS = {
   hardStopPct: 100,
 } as const;
 
+/** Canonical default hourly single-user USD threshold that flags a runaway agentic loop. */
+export const DEFAULT_RUNAWAY_HOURLY_USD_THRESHOLD = 15;
+
+/** Canonical default hourly single-user request count threshold that flags a runaway agentic loop. */
+export const DEFAULT_RUNAWAY_HOURLY_REQ_THRESHOLD = 30;
+
 /** Default 90% auto-downgrade map (matches `db/schema.sql` & `gateway/callbacks.py`). */
 export const DEFAULT_DOWNGRADE_MAP: Record<string, string> = {
   'gemini-4-argon': 'gemini-4-hydrogen',
@@ -343,12 +349,13 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   failClosedOnRedisError: true,
   slackWebhookUrl: null,
   teamsWebhookUrl: null,
-  alertEmailRecipients: ['finops-alerts@acme-enterprise.internal', 'soc-ai@acme-enterprise.internal'],
+  alertEmailRecipients: [],
   defaultResetTimezone: 'UTC',
-  gatewayPublicHost: 'https://agy-gateway.corp.internal',
-  controlPlaneHost: 'https://ai-portal.corp.internal',
+  gatewayPublicHost: 'https://gateway.example.com',
+  controlPlaneHost: 'https://portal.example.com',
   promptAuditRetentionDays: 90,
   autoDowngradeEnabled: true,
+  defaultDowngradeModelId: null,
   allowPhase1StaticKeys: true,
   allowManagedVaultApiKeys: true,
   allowPrivateVpcEndpoints: false,
@@ -357,8 +364,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   defaultUserDailyUsdLimit: 25,
   seatBenchmarkUsdPerUser: 30,
   cacheTargetPct: 70,
-  runawayHourlyUsdThreshold: 15,
-  runawayHourlyReqThreshold: 30,
+  runawayHourlyUsdThreshold: DEFAULT_RUNAWAY_HOURLY_USD_THRESHOLD,
+  runawayHourlyReqThreshold: DEFAULT_RUNAWAY_HOURLY_REQ_THRESHOLD,
   bqBillingExportTable: null,
   bqAgyVertexDirectTable: null,
   bqAgyVertexAuditTable: null,
@@ -416,6 +423,95 @@ export function isFirstPartyModel(modelIdOrProvider: string): boolean {
   return lower.includes('gemini');
 }
 
+const MODEL_TIER_RANK: Record<ModelCatalogEntry['tier'], number> = {
+  flash_lite: 0,
+  flash: 1,
+  pro: 2,
+  frontier: 3,
+};
+
+/**
+ * Dynamically picks the cheapest enabled, active (`!draft`, `!pilot`, `!deprecated`,
+ * not failed/drifted) `flash_lite`/`flash` model from `models` that is strictly cheaper
+ * than `sourceModel`. Falls back to the cheapest enabled active model of any tier strictly
+ * cheaper than `sourceModel`, or `null` if no eligible cheaper target exists.
+ */
+export function pickCheapestEconomyModel(
+  models: readonly ModelCatalogEntry[],
+  sourceModel?: { modelId?: string; outputUsdPer1m?: number; inputUsdPer1m?: number } | null,
+): ModelCatalogEntry | null {
+  if (!Array.isArray(models) || models.length === 0) return null;
+
+  const sourceModelId = sourceModel?.modelId?.trim() || undefined;
+  const resolvedSourceId = sourceModelId ? resolveModelAlias(sourceModelId) : undefined;
+  const catalogSource = resolvedSourceId
+    ? models.find(
+        (m) => m.modelId === sourceModelId || resolveModelAlias(m.modelId) === resolvedSourceId,
+      )
+    : undefined;
+  const defaultSource =
+    !catalogSource && resolvedSourceId ? getDefaultModelPricing(resolvedSourceId) : undefined;
+
+  const srcOutput =
+    typeof sourceModel?.outputUsdPer1m === 'number' && Number.isFinite(sourceModel.outputUsdPer1m)
+      ? sourceModel.outputUsdPer1m
+      : catalogSource?.outputUsdPer1m ?? defaultSource?.outputUsdPer1m;
+  const srcInput =
+    typeof sourceModel?.inputUsdPer1m === 'number' && Number.isFinite(sourceModel.inputUsdPer1m)
+      ? sourceModel.inputUsdPer1m
+      : catalogSource?.inputUsdPer1m ?? defaultSource?.inputUsdPer1m;
+
+  const hasSrcOutput = typeof srcOutput === 'number' && Number.isFinite(srcOutput);
+  const hasSrcInput = typeof srcInput === 'number' && Number.isFinite(srcInput);
+
+  const eligible = models.filter((m) => {
+    if (!m.enabled) return false;
+    if ((m.lifecycleStatus ?? 'active') !== 'active') return false;
+    if (m.lastLiveTestStatus === 'failed') return false;
+    if (
+      m.routeSyncStatus === 'drift_missing_in_gateway' ||
+      m.routeSyncStatus === 'draft_not_routed'
+    ) {
+      return false;
+    }
+    if (resolvedSourceId) {
+      if (m.modelId === sourceModelId || resolveModelAlias(m.modelId) === resolvedSourceId) {
+        return false;
+      }
+    }
+    if (hasSrcOutput && hasSrcInput) {
+      const cheaperPrimary =
+        m.outputUsdPer1m < srcOutput ||
+        (m.outputUsdPer1m === srcOutput && m.inputUsdPer1m < srcInput);
+      const cheaperTotal = m.outputUsdPer1m + m.inputUsdPer1m < srcOutput + srcInput;
+      return cheaperPrimary && cheaperTotal;
+    }
+    if (hasSrcOutput) {
+      return m.outputUsdPer1m < srcOutput;
+    }
+    if (hasSrcInput) {
+      return m.inputUsdPer1m < srcInput;
+    }
+    return true;
+  });
+
+  if (eligible.length === 0) return null;
+
+  const compareCheapest = (a: ModelCatalogEntry, b: ModelCatalogEntry): number => {
+    if (a.outputUsdPer1m !== b.outputUsdPer1m) return a.outputUsdPer1m - b.outputUsdPer1m;
+    if (a.inputUsdPer1m !== b.inputUsdPer1m) return a.inputUsdPer1m - b.inputUsdPer1m;
+    const tierDiff = MODEL_TIER_RANK[a.tier] - MODEL_TIER_RANK[b.tier];
+    if (tierDiff !== 0) return tierDiff;
+    return a.modelId.localeCompare(b.modelId);
+  };
+
+  const economyTier = eligible.filter((m) => m.tier === 'flash_lite' || m.tier === 'flash');
+  if (economyTier.length > 0) {
+    return [...economyTier].sort(compareCheapest)[0];
+  }
+  return [...eligible].sort(compareCheapest)[0];
+}
+
 export function resolveDowngradeModel(
   modelId: string,
   customDowngradeMap?: Record<string, string>,
@@ -448,7 +544,9 @@ export function resolveDowngradeModel(
  */
 export function computeCostBreakdown(input: CostCalculationInput): CostBreakdown {
   const resolvedModelId = resolveModelAlias(input.modelId);
-  const pricing = input.pricingEntry ?? DEFAULT_MODEL_PRICING_MAP[resolvedModelId] ?? FALLBACK_PRICING;
+  const catalogPricing = input.pricingEntry ?? DEFAULT_MODEL_PRICING_MAP[resolvedModelId];
+  const hasFallbackPricing = !catalogPricing;
+  const pricing = catalogPricing ?? FALLBACK_PRICING;
 
   const inputTokens = Math.max(0, Math.floor(input.inputTokens || 0));
   const outputTokens = Math.max(0, Math.floor(input.outputTokens || 0));
@@ -497,6 +595,7 @@ export function computeCostBreakdown(input: CostCalculationInput): CostBreakdown
     cacheSavingsUsd: microUsdToUsd(cacheSavingsMicroUsd),
     longContextApplied,
     multiplier,
+    hasFallbackPricing,
   };
 }
 

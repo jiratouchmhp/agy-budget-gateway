@@ -602,6 +602,8 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const res = services.bqTelemetry.isSocEnabled
       ? await services.bqTelemetry.listSocAuditEvents({
           ...effectiveFilter,
+          maxLimit: MAX_LOG_EXPORT_ROWS,
+          exportMode: true,
           triage: await readTriageIds(services, query.triageStatus, effectiveFilter.fromIso),
         })
       : await services.repo.listSocAuditEvents(effectiveFilter);
@@ -668,6 +670,8 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const res = services.bqTelemetry.isSocEnabled
       ? await services.bqTelemetry.listSocAuditEvents({
           ...effectiveFilter,
+          maxLimit: MAX_LOG_EXPORT_ROWS,
+          exportMode: true,
           triage: await readTriageIds(services, query.triageStatus, effectiveFilter.fromIso),
         })
       : await services.repo.listSocAuditEvents(effectiveFilter);
@@ -729,18 +733,67 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     }
 
     const opsSettings = await services.repo.getOpsSettings();
-    const retentionDays = opsSettings.promptAuditRetentionDays;
+    const deployedRetentionDays =
+      typeof services.config.deployedPromptAuditRetentionDays === 'number' &&
+      services.config.deployedPromptAuditRetentionDays > 0
+        ? services.config.deployedPromptAuditRetentionDays
+        : Infinity;
+    const retentionDays = Math.max(
+      1,
+      Math.min(opsSettings.promptAuditRetentionDays, deployedRetentionDays),
+    );
     const deletedRows = await services.repo.purgeExpiredSocAuditEvents(retentionDays);
+
+    let bigqueryRetention:
+      | {
+          enabled: boolean;
+          tableFqn: string;
+          partitionExpirationDays: number | null;
+          purged: boolean;
+          note: string;
+        }
+      | undefined;
+
+    if (services.bqTelemetry.isSocEnabled) {
+      const [partitionExpirationDays, purgeRes] = await Promise.all([
+        services.bqTelemetry.getSocPartitionExpirationDays(),
+        services.bqTelemetry.purgeExpiredSocAuditEvents(retentionDays),
+      ]);
+      const note = purgeRes.purged
+        ? `Executed BigQuery retention purge (${retentionDays}d)${partitionExpirationDays !== null ? `; table partition expiration TTL is ${partitionExpirationDays}d` : ''}.`
+        : partitionExpirationDays !== null
+          ? `BigQuery table partition expiration TTL is ${partitionExpirationDays}d (DML purge skipped: ${purgeRes.error ?? 'managed by partition TTL'}).`
+          : `BigQuery DML purge did not run (${purgeRes.error ?? 'unavailable'}); verify table partition expiration TTL.`;
+      bigqueryRetention = {
+        enabled: true,
+        tableFqn: services.bqTelemetry.socTableFqn,
+        partitionExpirationDays,
+        purged: purgeRes.purged,
+        note,
+      };
+    }
 
     await recordAdminAudit(services, req, {
       action: 'soc.enforce_retention',
       targetType: 'soc_audit_log',
       targetId: 'org',
-      summary: `Enforced SOC prompt audit retention (${retentionDays}d): purged ${deletedRows} expired record(s)`,
-      after: { retentionDays, deletedRows },
+      summary: `Enforced SOC prompt audit retention (${retentionDays}d): purged ${deletedRows} SQL record(s)${bigqueryRetention ? ` (${bigqueryRetention.note})` : ''}`,
+      after: {
+        retentionDays,
+        configuredRetentionDays: opsSettings.promptAuditRetentionDays,
+        deployedRetentionDays: Number.isFinite(deployedRetentionDays) ? deployedRetentionDays : null,
+        deletedRows,
+        ...(bigqueryRetention ? { bigquery: bigqueryRetention } : {}),
+      },
     });
 
-    return { deletedRows, retentionDays };
+    return {
+      deletedRows,
+      retentionDays,
+      configuredRetentionDays: opsSettings.promptAuditRetentionDays,
+      deployedRetentionDays: Number.isFinite(deployedRetentionDays) ? deployedRetentionDays : null,
+      ...(bigqueryRetention ? { bigquery: bigqueryRetention } : {}),
+    };
   });
 
   // Plane B detail: Load full redacted prompt/response + joined triage for a single SOC record
@@ -1019,15 +1072,15 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     if (trace) {
       if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
         const authSpan = trace.spans.find((s) => s.attributes?.['agy.team_id'] || s.attributes?.['agy.bu_id']);
-        const spanTeamId = authSpan ? String(authSpan.attributes?.['agy.team_id'] ?? '') : '';
-        const spanBuId = authSpan ? String(authSpan.attributes?.['agy.bu_id'] ?? '') : '';
-        if (authUser.role === 'team_manager' && spanTeamId && spanTeamId !== authUser.teamId) {
+        const spanTeamId = authSpan ? String(authSpan.attributes?.['agy.team_id'] ?? '').trim() : '';
+        const spanBuId = authSpan ? String(authSpan.attributes?.['agy.bu_id'] ?? '').trim() : '';
+        if (authUser.role === 'team_manager' && (!spanTeamId || spanTeamId !== authUser.teamId)) {
           return reply.code(403).send({
             error: 'Team managers can only inspect traces for their own team',
             code: 'FORBIDDEN_TEAM_SCOPE',
           });
         }
-        if (authUser.role === 'bu_admin' && spanBuId && spanBuId !== authUser.buId) {
+        if (authUser.role === 'bu_admin' && (!spanBuId || spanBuId !== authUser.buId)) {
           return reply.code(403).send({
             error: 'BU admins can only inspect traces for their own business unit',
             code: 'FORBIDDEN_BU_SCOPE',

@@ -75,6 +75,7 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
     if (!input) return;
 
     let effectiveBuId: string | null = input.buId ?? null;
+    const effectiveTeamId: string | null = input.teamId ?? null;
 
     if (auth.authUser?.role === 'bu_admin') {
       if (!BU_ADMIN_ALLOWED_TOKEN_ROLES.has(input.role)) {
@@ -97,6 +98,36 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
         error: 'buId is required when minting a bu_admin API token',
         code: 'VALIDATION_ERROR',
       });
+    }
+
+    if ((input.role === 'team_manager' || input.role === 'developer') && !effectiveTeamId) {
+      return reply.code(400).send({
+        error: `teamId is required when minting a ${input.role} API token`,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    if (effectiveTeamId) {
+      const team = await services.repo.getTeam(effectiveTeamId);
+      if (!team) {
+        return reply.code(404).send({
+          error: `Team '${effectiveTeamId}' not found`,
+          code: 'TEAM_NOT_FOUND',
+        });
+      }
+      if (auth.authUser?.role === 'bu_admin' && team.buId !== auth.authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only mint API tokens for teams within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (effectiveBuId && effectiveBuId !== team.buId) {
+        return reply.code(400).send({
+          error: `Team '${team.teamId}' belongs to BU '${team.buId}', which does not match buId '${effectiveBuId}'`,
+          code: 'HIERARCHY_MISMATCH',
+        });
+      }
+      effectiveBuId = team.buId;
     }
 
     if (effectiveBuId) {
@@ -133,6 +164,7 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
       tokenHash,
       role: input.role,
       buId: effectiveBuId,
+      teamId: effectiveTeamId,
       scopes: input.scopes ?? [],
       ownerUserId:
         auth.authUser && !auth.authUser.userId.startsWith('sa:') && !auth.authUser.userId.startsWith('pat:')
@@ -146,13 +178,14 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
       targetType: 'admin_api_token',
       targetId: created.tokenId,
       buId: created.buId,
-      summary: `Minted scoped admin API token '${created.name}' (role=${created.role}${created.buId ? `, bu=${created.buId}` : ''}, prefix=${created.tokenPrefix}...)`,
+      summary: `Minted scoped admin API token '${created.name}' (role=${created.role}${created.buId ? `, bu=${created.buId}` : ''}${created.teamId ? `, team=${created.teamId}` : ''}, prefix=${created.tokenPrefix}...)`,
       after: {
         tokenId: created.tokenId,
         name: created.name,
         tokenPrefix: created.tokenPrefix,
         role: created.role,
         buId: created.buId,
+        teamId: created.teamId ?? null,
         scopes: created.scopes,
         expiresAt: created.expiresAt,
       },

@@ -566,12 +566,12 @@ class DpopCitizenAuthTests(unittest.IsolatedAsyncioTestCase):
         dpop = self._mint_dpop(token, jti=fixed_jti)
         req = _FakeRequest(headers={"DPoP": dpop})
 
-        # First call succeeds and records agy:dpop:jti:<sha256hex> with TTL 180
+        # First call succeeds and records agy:dpop:jti:<sha256hex> with TTL 300 (> 2 * clock_skew)
         auth = await custom_auth.user_api_key_auth(req, token)
         self.assertEqual(auth.user_id, "user-citizen-001")
         expected_key = f"agy:dpop:jti:{hashlib.sha256(fixed_jti.encode('utf-8')).hexdigest()}"
         self.assertEqual(self.fake_redis.kv.get(expected_key), "1")
-        self.assertEqual(self.fake_redis.ttls.get(expected_key), 180)
+        self.assertEqual(self.fake_redis.ttls.get(expected_key), 300)
 
         # Immediate replay of exact same DPoP proof fails closed with 401
         with self.assertRaises(custom_auth.ProxyException) as ctx:
@@ -841,7 +841,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             iam_audience="https://control-plane.internal",
         )
         router = otel_ingest.build_broker_relay_router(proxy=proxy)
-        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+        route_map = {(r.path, m): r.endpoint for r in router.routes for m in r.methods}
 
         expected_mappings = [
             ("/agy-broker/setup/install.sh", "GET", "/api/v1/setup/install.sh"),
@@ -918,7 +918,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             iam_audience="",
         )
         router = otel_ingest.build_broker_relay_router(proxy=proxy)
-        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+        route_map = {(r.path, m): r.endpoint for r in router.routes for m in r.methods}
 
         # Strict regex rejects traversal / unknown os / unknown arch
         bin_handler = route_map[("/agy-broker/setup/binary/{os_name}/{arch}", "GET")]
@@ -1061,7 +1061,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             iam_audience="",
         )
         router = otel_ingest.build_broker_relay_router(proxy=proxy)
-        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+        route_map = {(r.path, m): r.endpoint for r in router.routes for m in r.methods}
 
         # 1. GET /agy-broker/setup/manifest -> /api/v1/setup/manifest
         manifest_handler = route_map[("/agy-broker/setup/manifest", "GET")]
@@ -1311,7 +1311,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             iam_audience="",
         )
         router = otel_ingest.build_broker_relay_router(proxy=proxy)
-        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+        route_map = {(r.path, m): r.endpoint for r in router.routes for m in r.methods}
         self.assertIn(("/agy-broker/.well-known/jwks.json", "GET"), route_map)
 
         handler = route_map[("/agy-broker/.well-known/jwks.json", "GET")]
@@ -1411,7 +1411,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             iam_audience="https://control-plane.internal/*",
         )
         router = otel_ingest.build_broker_relay_router(proxy=proxy)
-        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+        route_map = {(r.path, m): r.endpoint for r in router.routes for m in r.methods}
         self.assertIn(("/agy-broker/me/usage", "GET"), route_map)
         usage_handler = route_map[("/agy-broker/me/usage", "GET")]
 

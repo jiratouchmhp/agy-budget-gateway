@@ -82,6 +82,20 @@ const BQ_MAX_POLL_ATTEMPTS = 12;
 const BQ_MAX_RESULT_PAGES = 200;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
 const BQ_SOC_FINDINGS_CACHE_TTL_MS = 60_000;
+const BQ_BILLING_RECON_CACHE_TTL_MS = 5 * 60 * 1000;
+const BQ_CACHE_MAX_ENTRIES = 256;
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries = BQ_CACHE_MAX_ENTRIES): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
 
 export interface GroupedSocFindingRecord {
   auditId: string;
@@ -474,6 +488,10 @@ export class BigQueryTelemetryService {
     { expiresAtMs: number; value: GroupedSocFindingBucket[] }
   >();
   private readonly socFindingsInflight = new Map<string, Promise<GroupedSocFindingBucket[]>>();
+  private readonly billingReconCache = new Map<
+    string,
+    { expiresAtMs: number; value: Map<string, number> }
+  >();
 
   constructor(
     private readonly config: Pick<
@@ -602,6 +620,7 @@ export class BigQueryTelemetryService {
     this.attributionOutcomesCache.clear();
     this.socFindingsCache.clear();
     this.seriesCache.clear();
+    this.billingReconCache.clear();
   }
 
   private async getAccessToken(): Promise<string> {
@@ -792,6 +811,7 @@ export class BigQueryTelemetryService {
           COUNT(*) AS req_count
         FROM \`${this.finopsTable}\`
         WHERE event_ts >= @sinceTs
+          AND ${EXCLUDE_MODEL_CHECKS_CLAUSES.join('\n          AND ')}
         GROUP BY 1, 2
         ORDER BY 1 ASC
       `;
@@ -873,6 +893,7 @@ export class BigQueryTelemetryService {
         SUM(COALESCE(estimated_usd, 0)) AS total_usd
       FROM \`${this.finopsTable}\`
       WHERE event_ts >= @monthStartTs
+        AND ${EXCLUDE_MODEL_CHECKS_CLAUSES.join('\n        AND ')}
       GROUP BY 1
       ORDER BY total_usd DESC
     `;
@@ -1252,6 +1273,7 @@ export class BigQueryTelemetryService {
     dailyModelBuckets: UsageAnalyticsBucketRow[];
     childSpend: Array<{ period: 'current' | 'previous'; childId: string; usd: number }>;
     dailyActiveUsers: Map<string, number>;
+    dailyActiveUserIds: Map<string, Set<string>>;
     userSummary: Array<{ userId: string; monthSpendUsd: number; hadMonthEvent: boolean; had7dEvent: boolean }>;
   }> {
     if (!this.finopsTable) {
@@ -1259,6 +1281,7 @@ export class BigQueryTelemetryService {
         dailyModelBuckets: [],
         childSpend: [],
         dailyActiveUsers: new Map(),
+        dailyActiveUserIds: new Map(),
         userSummary: [],
       };
     }
@@ -1364,7 +1387,8 @@ export class BigQueryTelemetryService {
     const dailyUsersSql = `
       SELECT
         FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
-        COUNT(DISTINCT NULLIF(user_id, '')) AS active_users
+        COUNT(DISTINCT NULLIF(user_id, '')) AS active_users,
+        ARRAY_AGG(DISTINCT NULLIF(user_id, '') IGNORE NULLS LIMIT 10000) AS active_user_ids
       FROM \`${this.finopsTable}\`
       WHERE ${userWindow.where}
       GROUP BY 1
@@ -1435,9 +1459,25 @@ export class BigQueryTelemetryService {
       }));
 
     const dailyActiveUsers = new Map<string, number>();
+    const dailyActiveUserIds = new Map<string, Set<string>>();
     for (const r of dailyUserRows) {
       const date = toStr(r.usage_date);
-      if (date) dailyActiveUsers.set(date, Math.round(toNum(r.active_users)));
+      if (!date) continue;
+      dailyActiveUsers.set(date, Math.round(toNum(r.active_users)));
+      const rawIds = r.active_user_ids;
+      if (Array.isArray(rawIds)) {
+        const idSet = new Set<string>();
+        for (const item of rawIds) {
+          const val =
+            item && typeof item === 'object' && 'v' in (item as Record<string, unknown>)
+              ? toStr((item as Record<string, unknown>).v)
+              : toStr(item);
+          if (val) idSet.add(val);
+        }
+        if (idSet.size > 0) {
+          dailyActiveUserIds.set(date, idSet);
+        }
+      }
     }
 
     const userSummary = userRows.map((r) => ({
@@ -1447,7 +1487,7 @@ export class BigQueryTelemetryService {
       had7dEvent: !params.isPastMonth && toNum(r.had_7d_event) > 0,
     }));
 
-    return { dailyModelBuckets, childSpend, dailyActiveUsers, userSummary };
+    return { dailyModelBuckets, childSpend, dailyActiveUsers, dailyActiveUserIds, userSummary };
   }
 
   /**
@@ -2643,6 +2683,8 @@ export class BigQueryTelemetryService {
     fromIso?: string;
     toIso?: string;
     limit?: number;
+    maxLimit?: number;
+    exportMode?: boolean;
     offset?: number;
     includeFullBody?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }> {
@@ -2703,7 +2745,12 @@ export class BigQueryTelemetryService {
       });
     }
 
-    const limit = Math.min(500, Math.max(1, filter?.limit ?? 100));
+    const maxCap = filter?.exportMode
+      ? 25_000
+      : typeof filter?.maxLimit === 'number' && Number.isFinite(filter.maxLimit)
+        ? Math.min(25_000, Math.max(1, Math.floor(filter.maxLimit)))
+        : 500;
+    const limit = Math.min(maxCap, Math.max(1, filter?.limit ?? 100));
     const offset = Math.max(0, filter?.offset ?? 0);
     const includeFullBody = filter?.includeFullBody === true;
     params.push({
@@ -3320,7 +3367,7 @@ export class BigQueryTelemetryService {
 
     const projectId = this.finopsTable.split('.')[0];
     const limit = Math.max(1, Math.min(50, Math.floor(thresholds.limit ?? 20)));
-    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
@@ -3426,12 +3473,15 @@ export class BigQueryTelemetryService {
   }
 
   /**
-   * Queries real GCP Cloud Billing Export daily Vertex AI net USD when configured.
-   * Returns `null` when no billing export table is configured.
+   * Queries real GCP Cloud Billing Export daily Vertex AI & Partner AI net USD when configured.
+   * Supports multi-project reconciliation across FinOps + distinct catalog `vertexProject` IDs,
+   * includes Cloud Marketplace / Partner AI SKUs (Anthropic / Claude / Model Garden), and caches
+   * results for 5 minutes. Returns `null` when no billing export table is configured.
    */
   public async getBillingReconciliation(
     sinceDate: string,
     overrideTableFqn?: string | null,
+    options?: { projectIds?: readonly string[] },
   ): Promise<Map<string, number> | null> {
     const candidate = (overrideTableFqn ?? this.defaultBillingTable ?? '').trim();
     if (!candidate) return null;
@@ -3442,9 +3492,27 @@ export class BigQueryTelemetryService {
     const queryProjectId = this.finopsTable
       ? this.finopsTable.split('.')[0]
       : candidate.split('.')[0];
-    const targetProjectId = this.finopsTable
+    const defaultTargetProjectId = this.finopsTable
       ? this.finopsTable.split('.')[0]
       : candidate.split('.')[0];
+    const projectIdSet = new Set<string>();
+    if (defaultTargetProjectId) {
+      projectIdSet.add(defaultTargetProjectId);
+    }
+    for (const rawPid of options?.projectIds ?? []) {
+      const cleaned = typeof rawPid === 'string' ? rawPid.trim() : '';
+      if (cleaned) {
+        projectIdSet.add(cleaned);
+      }
+    }
+    const reconciledProjectIds = Array.from(projectIdSet).sort();
+
+    const cacheKey = `${candidate}|${sinceDate}|${reconciledProjectIds.join(',')}`;
+    const nowMs = this.now();
+    const cached = this.billingReconCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      return new Map(cached.value);
+    }
 
     const sql = `
       SELECT
@@ -3452,8 +3520,14 @@ export class BigQueryTelemetryService {
         ROUND(SUM(cost + IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 4) AS gcp_billed_net_usd
       FROM \`${candidate}\`
       WHERE DATE(usage_start_time, 'UTC') >= @sinceDate
-        AND project.id = @projectId
-        AND service.description LIKE '%Vertex AI%'
+        AND project.id IN UNNEST(SPLIT(@projectIdsCsv, ','))
+        AND (
+          service.description LIKE '%Vertex AI%'
+          OR LOWER(COALESCE(service.description, '')) LIKE '%anthropic%'
+          OR LOWER(COALESCE(sku.description, '')) LIKE '%vertex%'
+          OR LOWER(COALESCE(sku.description, '')) LIKE '%claude%'
+          OR LOWER(COALESCE(sku.description, '')) LIKE '%model garden%'
+        )
       GROUP BY 1
       ORDER BY 1 ASC
     `;
@@ -3465,9 +3539,9 @@ export class BigQueryTelemetryService {
         parameterValue: { value: sinceDate },
       },
       {
-        name: 'projectId',
+        name: 'projectIdsCsv',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: targetProjectId },
+        parameterValue: { value: reconciledProjectIds.join(',') },
       },
     ]);
 
@@ -3478,7 +3552,76 @@ export class BigQueryTelemetryService {
         billedByDate.set(date, toNum(r.gcp_billed_net_usd));
       }
     }
+    setBoundedCache(this.billingReconCache, cacheKey, {
+      expiresAtMs: this.now() + BQ_BILLING_RECON_CACHE_TTL_MS,
+      value: new Map(billedByDate),
+    });
     return billedByDate;
+  }
+
+  /**
+   * Reads BigQuery Plane B SOC table `timePartitioning.expirationMs` (in days) when available.
+   */
+  public async getSocPartitionExpirationDays(): Promise<number | null> {
+    if (!this.socTable) return null;
+    const [projectId, datasetId, tableId] = this.socTable.split('.');
+    if (!projectId || !datasetId || !tableId) return null;
+    try {
+      const token = await this.getAccessToken();
+      const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(projectId)}/datasets/${encodeURIComponent(datasetId)}/tables/${encodeURIComponent(tableId)}`;
+      const res = await this.fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(BQ_QUERY_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        await res.text().catch(() => '');
+        return null;
+      }
+      const meta = (await res.json().catch(() => ({}))) as {
+        timePartitioning?: { expirationMs?: string | number };
+      };
+      const rawMs = Number(meta.timePartitioning?.expirationMs ?? 0);
+      if (!Number.isFinite(rawMs) || rawMs <= 0) return null;
+      return Math.max(1, Math.round(rawMs / 86_400_000));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Executes a parameterized BigQuery DML purge for Plane B SOC rows older than `retentionDays`.
+   * Returns `{ purged, error }` so callers can cleanly surface partition-TTL-only or buffer notes.
+   */
+  public async purgeExpiredSocAuditEvents(
+    retentionDays: number,
+  ): Promise<{ purged: boolean; error?: string }> {
+    if (!this.socTable) return { purged: false };
+    const safeDays = Math.max(1, Math.floor(retentionDays));
+    const projectId = this.socTable.split('.')[0];
+    const sql = `
+      DELETE FROM \`${this.socTable}\`
+      WHERE event_ts < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @retentionDays DAY)
+    `;
+    try {
+      await this.runQuery(projectId, sql, [
+        {
+          name: 'retentionDays',
+          parameterType: { type: 'INT64' },
+          parameterValue: { value: String(safeDays) },
+        },
+      ]);
+      this.socFindingsCache.clear();
+      return { purged: true };
+    } catch (err) {
+      return {
+        purged: false,
+        error: err instanceof Error ? err.message : 'BigQuery SOC retention purge failed',
+      };
+    }
   }
 
   /**
@@ -3845,19 +3988,32 @@ export class BigQueryTelemetryService {
     `;
 
     const mcpSql = `
+      WITH per_server AS (
+        SELECT
+          mcp_server,
+          COUNT(DISTINCT COALESCE(tool_name, 'unknown_tool')) AS tool_count,
+          APPROX_TOP_COUNT(COALESCE(tool_name, 'unknown_tool'), 3) AS top_tools_arr,
+          COUNT(*) AS invocations,
+          COUNTIF(status IN ('ERROR', 'DENIED')) AS error_count,
+          APPROX_QUANTILES(IF(duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_duration_ms,
+          COALESCE(SUM(GREATEST(COALESCE(attributed_usd, 0), 0)), 0) AS attributed_usd,
+          COALESCE(SUM(GREATEST(COALESCE(result_est_tokens, 0), 0)), 0) AS result_est_tokens,
+          COUNT(DISTINCT user_email) AS unique_users
+        FROM \`${viewFqn}\`
+        ${unifiedMcpFilter.where}
+        GROUP BY 1
+      )
       SELECT
         mcp_server,
-        COUNT(DISTINCT COALESCE(tool_name, 'unknown_tool')) AS tool_count,
-        ARRAY_TO_STRING(ARRAY(SELECT x.value FROM UNNEST(APPROX_TOP_COUNT(COALESCE(tool_name, 'unknown_tool'), 3)) AS x), ',') AS top_tools_csv,
-        COUNT(*) AS invocations,
-        COUNTIF(status IN ('ERROR', 'DENIED')) AS error_count,
-        APPROX_QUANTILES(IF(duration_ms IS NOT NULL AND duration_ms >= 0, duration_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_duration_ms,
-        COALESCE(SUM(GREATEST(COALESCE(attributed_usd, 0), 0)), 0) AS attributed_usd,
-        COALESCE(SUM(GREATEST(COALESCE(result_est_tokens, 0), 0)), 0) AS result_est_tokens,
-        COUNT(DISTINCT user_email) AS unique_users
-      FROM \`${viewFqn}\`
-      ${unifiedMcpFilter.where}
-      GROUP BY 1
+        tool_count,
+        ARRAY_TO_STRING(ARRAY(SELECT x.value FROM UNNEST(top_tools_arr) AS x), ',') AS top_tools_csv,
+        invocations,
+        error_count,
+        p95_duration_ms,
+        attributed_usd,
+        result_est_tokens,
+        unique_users
+      FROM per_server
       ORDER BY invocations DESC
     `;
 

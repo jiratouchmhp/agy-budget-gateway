@@ -314,7 +314,7 @@ bash scripts/verify.sh --config environments/prod/deploy.env --prod-safe --pat "
 | Gate | `--prod-safe` | What It Verifies |
 | :---: | :---: | :--- |
 | 1 | Yes | Unauthenticated requests are blocked on the Control Plane (IAP redirect/401/403 or HTTP `401` on protected APIs) and Gateway (HTTP `401`). LiteLLM `/ui` returns HTTP `404` (`DISABLE_ADMIN_UI=true`). |
-| 2 | Yes | Control Plane reports healthy PostgreSQL, Redis, and LiteLLM, emits browser security headers (`CSP`, `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`), and reports `seedMode=bootstrap`, `telemetrySource=bigquery`, zero mock rows, and the 11-model catalog. |
+| 2 | Yes | Control Plane reports healthy PostgreSQL, Redis, and LiteLLM, emits browser security headers (`CSP`, `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`), and reports `seedMode=bootstrap`, `telemetrySource=bigquery`, zero mock rows, and the 4 active 1P Gemini 4 models (plus any admin-activated MaaS models). |
 | 3 | Yes | Live Vertex AI probe via `POST /api/v1/models/gemini-4-hydrogen/test` returns HTTP `200` in `live_gateway` mode. |
 | 4 | Skipped | Ephemeral virtual key minting, direct HTTPS Gateway inference, and `agy` CLI (when installed) return `GATEWAY_VERIFY_OK`. |
 | 5 | Skipped | A 90% cap triggers `X-AGY-Budget-Action: downgraded` (`gemini-4-neon` to `gemini-4-hydrogen`). A 100% cap returns HTTP `429` with a `/?mode=portal&action=topup` link; approving a top-up clears the block. |

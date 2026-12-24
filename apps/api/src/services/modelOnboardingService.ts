@@ -2564,8 +2564,7 @@ export async function discoverModelGardenCatalog(
 
     const requiresDataSharingProvider: ModelGardenDataSharingProvider | null =
       pubLower === 'anthropic' &&
-      (slugLower.includes('fable') ||
-        merged.launchStage === 'PUBLIC_PREVIEW' ||
+      (merged.launchStage === 'PUBLIC_PREVIEW' ||
         merged.launchStage === 'PRIVATE_PREVIEW' ||
         merged.launchStage === 'EXPERIMENTAL')
         ? 'ANTHROPIC'
@@ -2779,7 +2778,13 @@ async function fetchSinglePublisherModelMeta(params: {
   projectId: string;
   token: string;
   fetchFn: FetchImpl;
-}): Promise<{ partnerServiceName: string | null; consoleEnableUrl: string; hasRequestAccess: boolean } | null> {
+}): Promise<{
+  partnerServiceName: string | null;
+  consoleEnableUrl: string;
+  hasRequestAccess: boolean;
+  launchStage: string | null;
+  requiresDataSharingProvider: ModelGardenDataSharingProvider | null;
+} | null> {
   const url = `${params.host}/v1beta1/publishers/${encodeURIComponent(params.publisher)}/models/${encodeURIComponent(params.modelSlug)}`;
   try {
     const res = await params.fetchFn(url, {
@@ -2801,7 +2806,28 @@ async function fetchSinglePublisherModelMeta(params: {
       item.supportedActions && typeof item.supportedActions === 'object'
         ? (item.supportedActions as Record<string, unknown>)
         : null;
-    return extractRequestAccessMetadata(sa, params.publisher, params.modelSlug, params.projectId);
+    const base = extractRequestAccessMetadata(sa, params.publisher, params.modelSlug, params.projectId);
+    const launchStage =
+      typeof item.launchStage === 'string' && item.launchStage.trim()
+        ? item.launchStage.trim().toUpperCase()
+        : null;
+    const rawDataSharing =
+      item.requiresDataSharingProvider ??
+      item.dataSharingEnabledProvider ??
+      (sa && 'setPublisherModelConfig' in sa ? (params.publisher.toLowerCase() === 'anthropic' ? 'ANTHROPIC' : null) : null);
+    const requiresDataSharingProvider: ModelGardenDataSharingProvider | null =
+      rawDataSharing === 'ANTHROPIC' ||
+      (params.publisher.toLowerCase() === 'anthropic' &&
+        (launchStage === 'PUBLIC_PREVIEW' ||
+          launchStage === 'PRIVATE_PREVIEW' ||
+          launchStage === 'EXPERIMENTAL'))
+        ? 'ANTHROPIC'
+        : null;
+    return {
+      ...base,
+      launchStage,
+      requiresDataSharingProvider,
+    };
   } catch {
     return null;
   }
@@ -3054,7 +3080,11 @@ export async function checkModelGardenModelStatus(
       }
     })(),
     // 2. PublisherModelConfig fetch (dataSharingEnabledProvider)
-    (async (): Promise<{ found: boolean; dataSharingEnabledProvider: string | null }> => {
+    (async (): Promise<{
+      found: boolean;
+      notFound: boolean;
+      dataSharingEnabledProvider: string | null;
+    }> => {
       const url = `${host}/v1beta1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/${encodeURIComponent(publisher)}/models/${encodeURIComponent(modelSlug)}:fetchPublisherModelConfig`;
       try {
         const res = await fetchFn(url, {
@@ -3064,11 +3094,11 @@ export async function checkModelGardenModelStatus(
         });
         if (res.status === 404) {
           await res.text().catch(() => '');
-          return { found: false, dataSharingEnabledProvider: null };
+          return { found: false, notFound: true, dataSharingEnabledProvider: null };
         }
         if (!res.ok) {
           await res.text().catch(() => '');
-          return { found: false, dataSharingEnabledProvider: null };
+          return { found: false, notFound: false, dataSharingEnabledProvider: null };
         }
         const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         const nested =
@@ -3084,9 +3114,9 @@ export async function checkModelGardenModelStatus(
           typeof rawProvider === 'string' && rawProvider.trim() && rawProvider.trim() !== 'PROVIDER_UNSPECIFIED'
             ? rawProvider.trim()
             : null;
-        return { found: true, dataSharingEnabledProvider: normalized };
+        return { found: true, notFound: false, dataSharingEnabledProvider: normalized };
       } catch {
-        return { found: false, dataSharingEnabledProvider: null };
+        return { found: false, notFound: false, dataSharingEnabledProvider: null };
       }
     })(),
     // 3. Direct Service Usage check if partnerServiceName provided
@@ -3118,15 +3148,27 @@ export async function checkModelGardenModelStatus(
   }
 
   const dataSharingEnabledProvider = configRes.dataSharingEnabledProvider;
-  const likelyNeedsAnthropicDataSharing =
-    publisherLower === 'anthropic' && !dataSharingEnabledProvider;
+  const metadataRequiresDataSharing = Boolean(
+    singleModelMeta?.requiresDataSharingProvider ||
+      (publisherLower === 'anthropic' &&
+        (singleModelMeta?.launchStage === 'PUBLIC_PREVIEW' ||
+          singleModelMeta?.launchStage === 'PRIVATE_PREVIEW' ||
+          singleModelMeta?.launchStage === 'EXPERIMENTAL')),
+  );
+  const publisherConfigMissingDataSharing =
+    publisherLower === 'anthropic' &&
+    !dataSharingEnabledProvider &&
+    (configRes.found || configRes.notFound || metadataRequiresDataSharing);
 
   let gcpEnablementStatus: ModelGardenEnablementStatus;
   if (partnerServiceEnabled === false) {
     gcpEnablementStatus = 'needs_partner_service';
   } else if (eulaRes === false) {
     gcpEnablementStatus = 'needs_eula';
-  } else if (likelyNeedsAnthropicDataSharing && modelSlug.toLowerCase().includes('fable')) {
+  } else if (
+    publisherConfigMissingDataSharing ||
+    (metadataRequiresDataSharing && !dataSharingEnabledProvider)
+  ) {
     gcpEnablementStatus = 'needs_data_sharing';
   } else if (
     partnerServiceEnabled === true ||

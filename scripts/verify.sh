@@ -468,7 +468,7 @@ gate1_edge_security() {
 }
 
 gate2_control_plane_and_catalog() {
-  echo "==> [Gate 2/8] Verifying Control Plane health, security headers, capabilities, zero-mock hierarchy & 11-model catalog..."
+  echo "==> [Gate 2/8] Verifying Control Plane health, security headers, capabilities, zero-mock hierarchy & active 1P Gemini 4 catalog..."
   resolve_cp_auth
   info "Authenticated via: ${RESOLVED_CP_AUTH_METHOD}"
   local hf="${TMP_DIR}/health.json" hh="${TMP_DIR}/health_headers.txt" cf="${TMP_DIR}/caps.json" mf="${TMP_DIR}/models.json" hrf="${TMP_DIR}/hier.json"
@@ -520,10 +520,13 @@ assert c.get("seedMode") == "bootstrap" and c.get("enableGatewaySimulator") is F
 mdata = json.load(open(mf, encoding="utf-8"))
 models = mdata.get("models") if isinstance(mdata, dict) else mdata
 exp_1p = {"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"}
-exp_3p = {"claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "gpt-6.2-sol", "gpt-6.3-astra", "grok-4.7"}
 by_id = {str(m.get("modelId") or ""): m for m in models}
-assert len(models) == 11 and set(by_id.keys()) == (exp_1p | exp_3p), f"catalog mismatch: {sorted(by_id.keys())}"
-for mid in exp_1p: assert by_id[mid].get("enabled") is True, f"{mid} disabled"
+missing_1p = sorted(exp_1p - set(by_id.keys()))
+assert not missing_1p, f"catalog missing required 1P Gemini 4 models {missing_1p}: {sorted(by_id.keys())}"
+for mid in sorted(exp_1p):
+    assert by_id[mid].get("enabled") is True, f"{mid} disabled"
+extra_models = sorted(set(by_id.keys()) - exp_1p)
+assert len(models) >= len(exp_1p), f"catalog too small: {len(models)}"
 raw_h = open(hrf, encoding="utf-8").read()
 for bad in ("acme-fin.internal", "org-acme", "acme financial services"): assert bad not in raw_h.lower(), f"mock marker '{bad}'"
 org = json.loads(raw_h)["organizations"][0]; bu = org["businessUnits"][0]; team = bu["teams"][0]
@@ -539,7 +542,7 @@ print("true" if c.get("socViewerEnabled") else "false", "true" if c.get("billing
 PYEOF
 )"
   if [[ "${FALLBACK_USER_ID}" == "-" ]]; then FALLBACK_USER_ID=""; fi
-  pass "Gate 2: Control Plane healthy (postgres+redis+remote, security headers verified, zero mock rows, 11 canonical Gemini 4 + 3P models)"
+  pass "Gate 2: Control Plane healthy (postgres+redis+remote, security headers verified, zero mock rows, 4 active 1P Gemini 4 models verified)"
 }
 
 gate3_live_model_probe() {

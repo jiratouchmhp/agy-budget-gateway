@@ -126,15 +126,17 @@ _INTERNAL_PROXY_NETWORKS = (
 
 DPOP_HEADER = "dpop"
 DPOP_CLOCK_SKEW_SEC = 120
-DPOP_JTI_TTL_SEC = 180
+DPOP_JTI_TTL_SEC = 300
 TOKEN_EXP_CLOCK_SKEW_SEC = 10
-MAX_TOKEN_LIFETIME_SEC = 3660
+MAX_TOKEN_LIFETIME_SEC = 3600
+MAX_IDENTITY_CACHE_ENTRIES = 4096
 
 ANTIGRAVITY_ALLOWED_PATH_PREFIXES: Tuple[str, ...] = (
     "/v1beta/",
     "/v1beta1/",
     "/v1internal:",
     "/agy-otel/",
+    "/v1/models",
     "/models",
 )
 ANTIGRAVITY_CLIENT_INDICATORS: Tuple[str, ...] = (
@@ -168,6 +170,7 @@ _OPS_SETTINGS_CACHE_TTL_SEC = float(os.getenv("BROKER_OPS_SETTINGS_CACHE_TTL_SEC
 _identity_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
 _jwks_cache: Optional[Tuple[float, Dict[str, Any]]] = None
 _enforce_client_cache: Optional[Tuple[float, bool]] = None
+_broker_enabled_cache: Optional[Tuple[float, bool]] = None
 _redis_client: Any = None
 _redis_lock = asyncio.Lock()
 _temp_ca_path: Optional[str] = None
@@ -175,11 +178,41 @@ _temp_ca_path: Optional[str] = None
 
 def _reset_caches_for_tests(redis_override: Any = None) -> None:
     """Reset module caches (and optionally inject a mock async Redis client) for unit tests."""
-    global _redis_client, _jwks_cache, _enforce_client_cache
+    global _redis_client, _jwks_cache, _enforce_client_cache, _broker_enabled_cache
     _identity_cache.clear()
     _jwks_cache = None
     _enforce_client_cache = None
+    _broker_enabled_cache = None
     _redis_client = redis_override
+
+
+def _cleanup_temp_ca() -> None:
+    """Remove any temporary inline Redis CA PEM file created by this module."""
+    global _temp_ca_path
+    path = _temp_ca_path
+    _temp_ca_path = None
+    if path and os.path.isfile(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+async def shutdown() -> None:
+    """Cleanly close the module Redis client and delete temporary CA files on shutdown."""
+    global _redis_client
+    client = _redis_client
+    _redis_client = None
+    if client is not None:
+        close_fn = getattr(client, "aclose", None) or getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                pass
+    _cleanup_temp_ca()
 
 
 def _normalize_headers(request: Any) -> Dict[str, str]:
@@ -347,6 +380,9 @@ async def _lookup_redis_user_json(redis_key: str) -> Optional[Dict[str, Any]]:
     now = time.monotonic()
     cached = _identity_cache.get(redis_key)
     if cached is not None and (now - cached[0]) < _IDENTITY_CACHE_TTL_SEC:
+        # Promote entry for LRU eviction ordering
+        _identity_cache.pop(redis_key, None)
+        _identity_cache[redis_key] = cached
         return cached[1]
 
     r = await _get_redis()
@@ -361,6 +397,12 @@ async def _lookup_redis_user_json(redis_key: str) -> Optional[Dict[str, Any]]:
     elif isinstance(raw, dict):
         record = raw
 
+    if redis_key in _identity_cache:
+        _identity_cache.pop(redis_key, None)
+    elif len(_identity_cache) >= MAX_IDENTITY_CACHE_ENTRIES:
+        overflow = len(_identity_cache) - MAX_IDENTITY_CACHE_ENTRIES + 1
+        for stale_key in list(_identity_cache.keys())[:overflow]:
+            _identity_cache.pop(stale_key, None)
     _identity_cache[redis_key] = (now, record)
     return record
 
@@ -653,7 +695,7 @@ def _extract_request_path(request: Any) -> Optional[str]:
 
 
 async def _is_strict_antigravity_client_enforced(r: Any) -> bool:
-    """Read `agy:ops:settings.enforce_antigravity_client_only` from Redis (15s TTL cache)."""
+    """Read `agy:ops:settings.enforce_antigravity_client_only` from Redis (15s TTL cache, fail-closed)."""
     global _enforce_client_cache
     now_mono = time.monotonic()
     if (
@@ -670,11 +712,171 @@ async def _is_strict_antigravity_client_enforced(r: Any) -> bool:
                 raw_val = raw_val.decode("utf-8", errors="replace")
             enforced = str(raw_val or "").strip().lower() == "true"
         except Exception as exc:
-            logger.warning("Failed to read agy:ops:settings.enforce_antigravity_client_only: %s", exc)
-            enforced = False
+            logger.exception(
+                "Failed to read agy:ops:settings.enforce_antigravity_client_only (fail-closed): %s",
+                exc,
+            )
+            raise ProxyException(
+                message="Enterprise policy store is temporarily unavailable (fail-closed).",
+                type="service_unavailable",
+                param=None,
+                code=503,
+            ) from exc
 
     _enforce_client_cache = (now_mono, enforced)
     return enforced
+
+
+async def _is_zero_exposure_broker_enabled(r: Any) -> bool:
+    """Read `agy:ops:settings.zero_exposure_broker_enabled` from Redis (15s TTL cache, fail-closed)."""
+    global _broker_enabled_cache
+    now_mono = time.monotonic()
+    if (
+        _broker_enabled_cache is not None
+        and (now_mono - _broker_enabled_cache[0]) < _OPS_SETTINGS_CACHE_TTL_SEC
+    ):
+        return _broker_enabled_cache[1]
+
+    enabled = True
+    if hasattr(r, "hget"):
+        try:
+            raw_val = await r.hget("agy:ops:settings", "zero_exposure_broker_enabled")
+            if isinstance(raw_val, bytes):
+                raw_val = raw_val.decode("utf-8", errors="replace")
+            cleaned = str(raw_val or "").strip().lower()
+            if cleaned in ("false", "0", "no", "off"):
+                enabled = False
+        except Exception as exc:
+            logger.exception(
+                "Failed to read agy:ops:settings.zero_exposure_broker_enabled (fail-closed): %s",
+                exc,
+            )
+            raise ProxyException(
+                message="Enterprise policy store is temporarily unavailable (fail-closed).",
+                type="service_unavailable",
+                param=None,
+                code=503,
+            ) from exc
+
+    _broker_enabled_cache = (now_mono, enabled)
+    return enabled
+
+
+def _normalize_scheme_and_netloc(scheme: str, netloc: str) -> Tuple[str, str]:
+    s = (scheme or "").strip().lower()
+    nl = (netloc or "").strip().lower()
+    if s == "https" and nl.endswith(":443"):
+        nl = nl[:-4]
+    elif s == "http" and nl.endswith(":80"):
+        nl = nl[:-3]
+    return s, nl
+
+
+def _is_loopback_netloc(netloc: str) -> bool:
+    host = (netloc or "").strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        host = host[1:end] if end > 1 else host
+    elif ":" in host:
+        host = host.rsplit(":", 1)[0]
+    return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+def _validate_dpop_htu_origin(
+    parsed_htu: Any,
+    request: Any,
+    headers: Mapping[str, str],
+) -> None:
+    """Validate RFC 9449 `htu` scheme, host (`netloc`), and absence of query/fragment."""
+    if parsed_htu.query or parsed_htu.fragment:
+        raise ProxyException(
+            message="DPoP htu must not include query parameters or fragments.",
+            type="auth_error",
+            param="dpop",
+            code=401,
+        )
+
+    htu_scheme, htu_netloc = _normalize_scheme_and_netloc(parsed_htu.scheme, parsed_htu.netloc)
+    public_host_env = (os.getenv("GATEWAY_PUBLIC_HOST") or "").strip()
+    if public_host_env:
+        candidate = public_host_env if "://" in public_host_env else f"https://{public_host_env}"
+        parsed_pub = urlparse(candidate)
+        exp_scheme, exp_netloc = _normalize_scheme_and_netloc(
+            parsed_pub.scheme or "https", parsed_pub.netloc
+        )
+        if not exp_netloc or htu_netloc != exp_netloc or htu_scheme != exp_scheme:
+            raise ProxyException(
+                message="DPoP htu scheme or host does not match GATEWAY_PUBLIC_HOST.",
+                type="auth_error",
+                param="dpop",
+                code=401,
+            )
+        return
+
+    xfh = str(headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    host_hdr = str(headers.get("host") or "").strip()
+    req_host = xfh or host_hdr
+    xfp = str(headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+
+    raw_url = getattr(request, "url", None)
+    url_scheme = ""
+    url_netloc = ""
+    if raw_url is not None:
+        raw_url_str = str(raw_url).strip()
+        if raw_url_str and "://" in raw_url_str:
+            parsed_req_url = urlparse(raw_url_str)
+            url_scheme, url_netloc = _normalize_scheme_and_netloc(
+                parsed_req_url.scheme, parsed_req_url.netloc
+            )
+
+    if req_host:
+        exp_scheme = xfp if xfp in ("http", "https") else (
+            url_scheme if (url_scheme in ("http", "https") and not _is_loopback_netloc(url_netloc)) else htu_scheme
+        )
+        norm_exp_scheme, norm_exp_netloc = _normalize_scheme_and_netloc(exp_scheme, req_host)
+        if htu_netloc != norm_exp_netloc:
+            raise ProxyException(
+                message="DPoP htu host does not match request Host/X-Forwarded-Host.",
+                type="auth_error",
+                param="dpop",
+                code=401,
+            )
+        if xfp in ("http", "https") and htu_scheme != xfp:
+            raise ProxyException(
+                message="DPoP htu scheme does not match X-Forwarded-Proto.",
+                type="auth_error",
+                param="dpop",
+                code=401,
+            )
+        if (
+            not xfp
+            and url_scheme in ("http", "https")
+            and not _is_loopback_netloc(url_netloc)
+            and htu_scheme != norm_exp_scheme
+        ):
+            raise ProxyException(
+                message="DPoP htu scheme does not match request URL scheme.",
+                type="auth_error",
+                param="dpop",
+                code=401,
+            )
+        return
+
+    if url_netloc and not _is_loopback_netloc(url_netloc):
+        if htu_netloc != url_netloc or htu_scheme != url_scheme:
+            raise ProxyException(
+                message="DPoP htu scheme or host does not match request URL.",
+                type="auth_error",
+                param="dpop",
+                code=401,
+            )
+    elif xfp in ("http", "https") and htu_scheme != xfp:
+        raise ProxyException(
+            message="DPoP htu scheme does not match X-Forwarded-Proto.",
+            type="auth_error",
+            param="dpop",
+            code=401,
+        )
 
 
 async def _check_user_revoked_in_redis(
@@ -983,22 +1185,22 @@ async def _authenticate_workload_broker_token(
         )
 
     aud = tok_payload.get("aud")
-    if aud is not None:
-        valid_aud = aud == BROKER_TOKEN_AUDIENCE or (
-            isinstance(aud, list) and BROKER_TOKEN_AUDIENCE in aud
-        )
-        if not valid_aud:
-            raise ProxyException(
-                message="Invalid workload broker token audience.",
-                type="auth_error",
-                param="authorization",
-                code=401,
-            )
-
-    exp = tok_payload.get("exp")
-    if not _is_numeric_timestamp(exp):
+    valid_aud = aud == BROKER_TOKEN_AUDIENCE or (
+        isinstance(aud, list) and BROKER_TOKEN_AUDIENCE in aud
+    )
+    if not valid_aud:
         raise ProxyException(
-            message="Workload broker token missing valid exp timestamp.",
+            message="Invalid or missing workload broker token audience.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+    iat = tok_payload.get("iat")
+    exp = tok_payload.get("exp")
+    if not _is_numeric_timestamp(iat) or not _is_numeric_timestamp(exp):
+        raise ProxyException(
+            message="Workload broker token missing valid iat/exp timestamps.",
             type="auth_error",
             param="authorization",
             code=401,
@@ -1011,21 +1213,23 @@ async def _authenticate_workload_broker_token(
             param="authorization",
             code=401,
         )
-    iat = tok_payload.get("iat")
-    if iat is not None:
-        if not _is_numeric_timestamp(iat):
+    if float(exp) <= float(iat) or (float(exp) - float(iat)) > MAX_TOKEN_LIFETIME_SEC:
+        raise ProxyException(
+            message="Workload broker token lifetime exceeds maximum allowed duration.",
+            type="auth_error",
+            param="authorization",
+            code=401,
+        )
+
+    raw_cohort_exp = tok_payload.get("cohort_exp")
+    if raw_cohort_exp is not None:
+        parsed_cohort_exp = _parse_cohort_expiry_epoch(raw_cohort_exp)
+        if parsed_cohort_exp is None or now > parsed_cohort_exp:
             raise ProxyException(
-                message="Workload broker token has invalid iat timestamp.",
+                message="COHORT_EXPIRED: Workload team cohort access period has expired.",
                 type="auth_error",
                 param="authorization",
-                code=401,
-            )
-        if float(exp) <= float(iat) or (float(exp) - float(iat)) > MAX_TOKEN_LIFETIME_SEC:
-            raise ProxyException(
-                message="Workload broker token lifetime exceeds maximum allowed duration.",
-                type="auth_error",
-                param="authorization",
-                code=401,
+                code=403,
             )
 
     sa_id = str(tok_payload.get("sa_id") or "").strip()
@@ -1072,6 +1276,15 @@ async def _authenticate_workload_broker_token(
             code=503,
         ) from exc
 
+    # Enforce org-wide zero_exposure_broker_enabled kill-switch (fail-closed)
+    if not await _is_zero_exposure_broker_enabled(r):
+        raise ProxyException(
+            message="ZERO_EXPOSURE_BROKER_DISABLED: Zero-key-exposure token broker is disabled by organization policy.",
+            type="auth_error",
+            param="authorization",
+            code=403,
+        )
+
     # Instant service-account revocation check (`agy:revoked:sa:<sa_id>`)
     try:
         revoked_sa = await r.get(f"agy:revoked:sa:{sa_id}")
@@ -1094,6 +1307,81 @@ async def _authenticate_workload_broker_token(
         )
 
     await _check_user_revoked_in_redis(r, mapped_user_id, param="authorization")
+
+    # Verify team active status and cohort expiration from Redis when published
+    try:
+        revoked_team = await r.get(f"agy:revoked:team:{team_id}")
+        if isinstance(revoked_team, bytes):
+            revoked_team = revoked_team.decode("utf-8", errors="replace")
+        if revoked_team is not None and str(revoked_team).strip().lower() not in ("", "0", "false"):
+            raise ProxyException(
+                message=f"TEAM_INACTIVE: Team '{team_id}' has been deactivated.",
+                type="auth_error",
+                param="authorization",
+                code=403,
+            )
+        if hasattr(r, "hgetall"):
+            team_pol = await r.hgetall(f"agy:policy:team:{team_id}")
+            if isinstance(team_pol, Mapping) and team_pol:
+                raw_ta = team_pol.get("team_active")
+                if isinstance(raw_ta, bytes):
+                    raw_ta = raw_ta.decode("utf-8", errors="replace")
+                raw_ts = team_pol.get("status")
+                if isinstance(raw_ts, bytes):
+                    raw_ts = raw_ts.decode("utf-8", errors="replace")
+                if str(raw_ta or "").strip().lower() == "false" or str(raw_ts or "").strip().lower() in (
+                    "inactive",
+                    "suspended",
+                    "disabled",
+                ):
+                    raise ProxyException(
+                        message=f"TEAM_INACTIVE: Team '{team_id}' is inactive.",
+                        type="auth_error",
+                        param="authorization",
+                        code=403,
+                    )
+                raw_team_exp = team_pol.get("cohort_expires_at") or team_pol.get("expires_at")
+                if isinstance(raw_team_exp, bytes):
+                    raw_team_exp = raw_team_exp.decode("utf-8", errors="replace")
+                if raw_team_exp is not None and str(raw_team_exp).strip():
+                    parsed_team_exp = _parse_cohort_expiry_epoch(raw_team_exp)
+                    if parsed_team_exp is None or now > parsed_team_exp:
+                        raise ProxyException(
+                            message="COHORT_EXPIRED: Workload team cohort access period has expired.",
+                            type="auth_error",
+                            param="authorization",
+                            code=403,
+                        )
+        sa_record = await _lookup_user_by_id(mapped_user_id)
+        if isinstance(sa_record, Mapping):
+            sa_status = str(sa_record.get("status") or "active").strip().lower()
+            if sa_status != "active" or sa_record.get("team_active") is False:
+                raise ProxyException(
+                    message=f"TEAM_INACTIVE: Workload '{sa_id}' or team '{team_id}' is inactive.",
+                    type="auth_error",
+                    param="authorization",
+                    code=403,
+                )
+            sa_cohort_exp = sa_record.get("cohort_expires_at")
+            if sa_cohort_exp is not None and str(sa_cohort_exp).strip() != "":
+                parsed_sa_exp = _parse_cohort_expiry_epoch(sa_cohort_exp)
+                if parsed_sa_exp is None or now > parsed_sa_exp:
+                    raise ProxyException(
+                        message="COHORT_EXPIRED: Workload cohort access period has expired.",
+                        type="auth_error",
+                        param="authorization",
+                        code=403,
+                    )
+    except ProxyException:
+        raise
+    except Exception as exc:
+        logger.exception("Redis team/cohort check failed for workload SA '%s': %s", sa_id, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
 
     tpm_limit = _opt_positive_int(tok_payload.get("tpm_limit"))
     rpm_limit = _opt_positive_int(tok_payload.get("rpm_limit"))
@@ -1375,6 +1663,7 @@ async def _authenticate_dpop_broker_token(
             param="dpop",
             code=401,
         )
+    _validate_dpop_htu_origin(parsed_htu, request, headers)
     htu_path = _normalize_url_path(parsed_htu.path)
     req_path = _extract_request_path(request)
     if req_path is not None and htu_path != req_path:
@@ -1417,6 +1706,15 @@ async def _authenticate_dpop_broker_token(
             param=None,
             code=503,
         ) from exc
+
+    # 0. Enforce org-wide zero_exposure_broker_enabled kill-switch (fail-closed)
+    if not await _is_zero_exposure_broker_enabled(r):
+        raise ProxyException(
+            message="ZERO_EXPOSURE_BROKER_DISABLED: Zero-key-exposure token broker is disabled by organization policy.",
+            type="auth_error",
+            param="authorization",
+            code=403,
+        )
 
     # 1. Instant device revocation check
     try:
@@ -1485,33 +1783,40 @@ async def _authenticate_dpop_broker_token(
     effective_team_id = team_id
     effective_email = email
 
-    if record is not None:
-        user_status = str(record.get("status") or "active").strip().lower()
-        if user_status != "active":
+    if record is None:
+        raise ProxyException(
+            message=f"USER_NOT_FOUND: User account '{effective_email}' is not enrolled or has been deleted.",
+            type="auth_error",
+            param="authorization",
+            code=403,
+        )
+
+    user_status = str(record.get("status") or "active").strip().lower()
+    if user_status != "active" or record.get("team_active") is False:
+        raise ProxyException(
+            message=f"Access denied: user '{effective_email}' is '{user_status}'.",
+            type="auth_error",
+            param="authorization",
+            code=403,
+        )
+    rec_cohort_exp = record.get("cohort_expires_at")
+    if rec_cohort_exp is not None and str(rec_cohort_exp).strip() != "":
+        parsed_rec_exp = _parse_cohort_expiry_epoch(rec_cohort_exp)
+        if parsed_rec_exp is None or now > parsed_rec_exp:
             raise ProxyException(
-                message=f"Access denied: user '{effective_email}' is '{user_status}'.",
+                message="COHORT_EXPIRED: Your cohort access period has expired.",
                 type="auth_error",
                 param="authorization",
                 code=403,
             )
-        rec_cohort_exp = record.get("cohort_expires_at")
-        if rec_cohort_exp is not None and str(rec_cohort_exp).strip() != "":
-            parsed_rec_exp = _parse_cohort_expiry_epoch(rec_cohort_exp)
-            if parsed_rec_exp is None or now > parsed_rec_exp:
-                raise ProxyException(
-                    message="COHORT_EXPIRED: Your cohort access period has expired.",
-                    type="auth_error",
-                    param="authorization",
-                    code=403,
-                )
-        tpm_limit = _opt_positive_int(record.get("tpm_limit"))
-        rpm_limit = _opt_positive_int(record.get("rpm_limit"))
-        max_parallel_requests = _opt_positive_int(record.get("max_parallel_requests"))
-        effective_org_id = str(record.get("org_id") or effective_org_id)
-        effective_bu_id = str(record.get("bu_id") or effective_bu_id)
-        effective_team_id = str(record.get("team_id") or effective_team_id)
-        if record.get("user_email"):
-            effective_email = str(record["user_email"]).strip().lower()
+    tpm_limit = _opt_positive_int(record.get("tpm_limit"))
+    rpm_limit = _opt_positive_int(record.get("rpm_limit"))
+    max_parallel_requests = _opt_positive_int(record.get("max_parallel_requests"))
+    effective_org_id = str(record.get("org_id") or effective_org_id)
+    effective_bu_id = str(record.get("bu_id") or effective_bu_id)
+    effective_team_id = str(record.get("team_id") or effective_team_id)
+    if record.get("user_email"):
+        effective_email = str(record["user_email"]).strip().lower()
 
     # 4. Optional strict Antigravity client enforcement
     effective_path = req_path if req_path is not None else htu_path

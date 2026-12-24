@@ -49,6 +49,7 @@ import type { IdpAdapter } from '../services/idpAdapter.js';
 import type { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
 import type { FetchImpl, LiteLlmClient } from '../services/litellmClient.js';
 import {
+  idpSourceToConfig,
   isEmailDomainAllowedForSource,
   isExplicitPlatformManagedMode,
   resolveEffectiveRoleManagementMode,
@@ -318,7 +319,7 @@ export async function tryAutoProvisionIapUser(
     primaryGcpSource?.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed';
   const effectiveUnmappedPolicy =
     primaryGcpSource?.unmappedUserPolicy ?? idpConfig.unmappedUserPolicy;
-  const explicitlyPlatformManaged = isExplicitPlatformManagedMode(
+  const explicitlyPlatformManaged = await isExplicitPlatformManagedMode(
     services.repo,
     primaryGcpSource?.sourceId ?? null,
   );
@@ -418,7 +419,22 @@ export async function tryAutoProvisionIapUser(
     return null;
   }
 
-  const groupResult = await services.idpDirectorySync.lookupUserGroups(idpConfig, emailLower);
+  const groupDomainCheckSource = {
+    allowedDomains: primaryGcpSource?.allowedDomains ?? [],
+    gcpDomain: primaryGcpSource?.gcpDomain || idpConfig.gcpDomain || '',
+    provider: 'gcp_cloud_identity' as const,
+  };
+  if (!isEmailDomainAllowedForSource(emailLower, groupDomainCheckSource)) {
+    return null;
+  }
+
+  const effectiveGroupIdpConfig = primaryGcpSource
+    ? idpSourceToConfig(primaryGcpSource, idpConfig)
+    : idpConfig;
+  const groupResult = await services.idpDirectorySync.lookupUserGroups(
+    effectiveGroupIdpConfig,
+    emailLower,
+  );
   if (groupResult.groups.length === 0) {
     return null;
   }
@@ -427,16 +443,19 @@ export async function tryAutoProvisionIapUser(
     'gcp_cloud_identity',
     groupResult.groups,
     gcpMappings,
+    primaryGcpSource?.sourceId ?? null,
   );
   if (!matched) {
     return null;
   }
 
   const targetTeam = await services.repo.getTeam(matched.teamId);
-  if (!targetTeam || !targetTeam.active) {
+  if (!targetTeam || !targetTeam.active || isCohortExpired(targetTeam.expiresAt)) {
     return null;
   }
 
+  const nowIso = new Date().toISOString();
+  const idpSubject = `iap:${iapIdentity.subject || emailLower}`;
   let created: User;
   try {
     created = await services.repo.createUser({
@@ -449,12 +468,27 @@ export async function tryAutoProvisionIapUser(
       status: 'active',
       statusSource: 'idp',
       idpProvider: 'gcp_cloud_identity',
-      idpSubject: `iap:${iapIdentity.subject || emailLower}`,
+      idpSubject,
+      authoritativeSourceId: primaryGcpSource?.sourceId ?? null,
+      lastIdpSyncAt: nowIso,
     });
   } catch {
     const raced = await services.repo.getUserByEmail(emailLower);
     return raced;
   }
+
+  await services.repo.upsertUserIdentity({
+    userId: created.userId,
+    sourceId: primaryGcpSource?.sourceId ?? null,
+    idpProvider: 'gcp_cloud_identity',
+    idpSubject,
+    externalEmail: emailLower,
+    emailVerified: true,
+    isAuthoritative: true,
+    status: 'active',
+    lastGroups: groupResult.groups,
+    lastSeenAt: nowIso,
+  });
 
   const opsSettings = await services.repo.getOpsSettings();
   const policy = await services.repo.upsertBudgetPolicy('user', created.userId, {

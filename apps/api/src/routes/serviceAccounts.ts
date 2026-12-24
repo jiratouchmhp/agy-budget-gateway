@@ -140,6 +140,28 @@ async function findDraftModelsInAllowlist(
   );
 }
 
+const SERVICE_ACCOUNT_READ_ROLES = new Set([
+  'org_admin',
+  'bu_admin',
+  'team_manager',
+  'security_auditor',
+]);
+
+function enforceServiceAccountReadRole(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): { allowed: true; authUser: User | undefined } | { allowed: false } {
+  const authUser = getAuthenticatedUser(req);
+  if (authUser && !SERVICE_ACCOUNT_READ_ROLES.has(authUser.role)) {
+    reply.code(403).send({
+      error: `Insufficient role '${authUser.role}' to view workload service accounts`,
+      code: 'FORBIDDEN_ROLE',
+    });
+    return { allowed: false };
+  }
+  return { allowed: true, authUser };
+}
+
 function enforceServiceAccountAdminRole(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -159,19 +181,23 @@ export function registerServiceAccountRoutes(
   app: FastifyInstance,
   services: AppServices,
 ): void {
-  // 1. List Workload Service Accounts (org_admin org-wide; bu_admin strictly BU-scoped)
+  // 1. List Workload Service Accounts (org_admin/security_auditor org-wide; bu_admin BU-scoped; team_manager team-scoped)
   app.get('/api/v1/service-accounts', async (req, reply) => {
-    const auth = enforceServiceAccountAdminRole(req, reply);
+    const auth = enforceServiceAccountReadRole(req, reply);
     if (!auth.allowed) return;
 
     const query = parseOrReply(ListServiceAccountsQuerySchema, req.query ?? {}, reply);
     if (!query) return;
 
     const effectiveBuId =
-      auth.authUser?.role === 'bu_admin' ? auth.authUser.buId : query.buId;
+      auth.authUser?.role === 'bu_admin' || auth.authUser?.role === 'team_manager'
+        ? auth.authUser.buId
+        : query.buId;
+    const effectiveTeamId =
+      auth.authUser?.role === 'team_manager' ? auth.authUser.teamId : query.teamId;
     const items = await services.repo.listServiceAccounts({
       buId: effectiveBuId,
-      teamId: query.teamId,
+      teamId: effectiveTeamId,
       status: query.status,
     });
 
@@ -184,7 +210,7 @@ export function registerServiceAccountRoutes(
 
   // 1b. Get Single Workload Service Account
   app.get<{ Params: { saId: string } }>('/api/v1/service-accounts/:saId', async (req, reply) => {
-    const auth = enforceServiceAccountAdminRole(req, reply);
+    const auth = enforceServiceAccountReadRole(req, reply);
     if (!auth.allowed) return;
 
     const sa = await services.repo.getServiceAccount(req.params.saId);
@@ -198,6 +224,12 @@ export function registerServiceAccountRoutes(
       return reply.code(403).send({
         error: 'BU admins can only inspect service accounts within their own business unit',
         code: 'FORBIDDEN_BU_SCOPE',
+      });
+    }
+    if (auth.authUser?.role === 'team_manager' && sa.teamId !== auth.authUser.teamId) {
+      return reply.code(403).send({
+        error: 'Team managers can only inspect service accounts within their own team',
+        code: 'FORBIDDEN_TEAM_SCOPE',
       });
     }
     return sa;

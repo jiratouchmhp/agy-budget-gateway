@@ -27,6 +27,7 @@ import {
   type TokenCostBreakdown,
 } from '@agy/shared';
 import {
+  getDateKeyInTz,
   getLocalMidnightIsoInTz,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
@@ -56,6 +57,24 @@ function inferModelProvider(
   if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
   if (lower.includes('grok')) return 'xai';
   return 'google';
+}
+
+function isGcpBillingReconciledModel(
+  modelId: string,
+  catalogById: Map<string, ModelCatalogEntry>,
+): boolean {
+  const resolved = resolveModelAlias(modelId);
+  const entry = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+  if (entry?.billingReconciliation) {
+    return entry.billingReconciliation === 'gcp_billing_export';
+  }
+  if (entry?.deploymentBackend) {
+    return (
+      entry.deploymentBackend === 'vertex_model_garden_maas' ||
+      entry.deploymentBackend === 'vertex_dedicated_endpoint'
+    );
+  }
+  return true;
 }
 
 const SPEND_BUCKET_DEFS: Array<{ id: string; label: string; minUsd: number; maxUsd: number | null }> = [
@@ -94,8 +113,14 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       sinceIso: currentStartIso,
       previousSinceIso: previousStartIso,
     } = resolveUsageWindow(query, now, timeZone, billingCycleStartDay);
-    const sevenDaysAgoDate = addDaysToDateKey(todayKey, -6);
-    const yesterdayKey = addDaysToDateKey(todayKey, -1);
+    const utcTodayKey = getDateKeyInTz(now, 'UTC');
+    const utcYesterdayKey = addDaysToDateKey(utcTodayKey, -1);
+    const utc7DayKeys: string[] = [];
+    for (let offset = 6; offset >= 0; offset -= 1) {
+      utc7DayKeys.push(addDaysToDateKey(utcTodayKey, -offset));
+    }
+    const utc7StartDate = utc7DayKeys[0];
+    const utc7SinceIso = `${utc7StartDate}T00:00:00.000Z`;
 
     let effectiveScopeType = query.scopeType ?? 'org';
     let effectiveScopeId = query.scopeId;
@@ -152,7 +177,6 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       catalog,
       alertsRes,
       pendingTopups,
-      billingMap,
     ] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser }),
       services.repo.listUsers({
@@ -180,9 +204,24 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       services.repo.listModels(),
       listMergedBudgetAlerts(services, { limit: 20, authUser }),
       services.repo.listTopUpRequests({ status: 'pending' }),
-      billingExportTable && effectiveScopeType === 'org'
+    ]);
+
+    const primaryOrg = tree.organizations[0];
+    const activeScopedUsers = scopedUsers.filter((u) => u.status === 'active');
+    const reconciledProjectIds = Array.from(
+      new Set(
+        catalog
+          .map((m) => (m.vertexProject ?? '').trim())
+          .filter((p) => p.length > 0),
+      ),
+    );
+    const shouldQueryGcpBilling = Boolean(billingExportTable && effectiveScopeType === 'org');
+    const [billingMap, reconUtcBuckets, liveRedisSnap] = await Promise.all([
+      shouldQueryGcpBilling
         ? services.bqTelemetry
-            .getBillingReconciliation(sevenDaysAgoDate, billingExportTable)
+            .getBillingReconciliation(utc7StartDate, billingExportTable, {
+              projectIds: reconciledProjectIds,
+            })
             .catch((err) => {
               billingQueryError =
                 err instanceof Error ? err.message : 'BigQuery Cloud Billing reconciliation failed';
@@ -193,15 +232,36 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
               return null;
             })
         : Promise.resolve(null),
+      shouldQueryGcpBilling && timeZone !== 'UTC'
+        ? (useBigQueryFinOps
+            ? services.bqTelemetry
+                .getUsageAnalyticsBuckets(
+                  { orgId: primaryOrg?.orgId, sinceIso: utc7SinceIso },
+                  'UTC',
+                )
+                .catch(() => [])
+            : services.repo.getUsageAnalyticsBuckets({
+                orgId: primaryOrg?.orgId,
+                sinceIso: utc7SinceIso,
+              }))
+        : Promise.resolve(null),
+      services.budgetEngine.getLiveRedisSpendSnapshot(
+        {
+          orgIds: [],
+          buIds: [],
+          teamIds: [],
+          userIds: activeScopedUsers.map((u) => u.userId),
+        },
+        now,
+      ),
     ]);
 
-    const primaryOrg = tree.organizations[0];
     const unified = await fetchUnifiedTelemetry({
       services,
       opsSettings,
       users: scopedUsers,
       catalog,
-      primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+      primaryOrgId: primaryOrg?.orgId ?? '',
       source: query.source,
       windowKeys: currentKeys,
       fetchSinceIso,
@@ -215,8 +275,8 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const usageBuckets = unified.activeBuckets;
     const hourlySeries = unified.hourlySeries;
     let scopeMonthlySpendUsd = primaryOrg?.monthlySpendUsd ?? 0;
-    let scopeMonthlyLimitUsd = primaryOrg?.effectiveLimitUsd ?? 5_000;
-    let scopeMonthlyUncapped = Boolean(primaryOrg?.policy.monthlyUncapped);
+    let scopeMonthlyLimitUsd = primaryOrg?.effectiveLimitUsd ?? 0;
+    let scopeMonthlyUncapped = primaryOrg ? Boolean(primaryOrg.policy.monthlyUncapped) : true;
     let scopeDowngradePct = primaryOrg?.policy.downgradePct ?? 90;
     let scopeHardStopPct = primaryOrg?.policy.hardStopPct ?? 100;
     if (effectiveScopeType === 'bu' && effectiveScopeId) {
@@ -310,8 +370,8 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const currentCacheUsers = new Set<string>();
     const currentGuardrailedUsers = new Set<string>();
     const prevActiveUsers = new Set<string>();
-    const activeScopedUsers = scopedUsers.filter((u) => u.status === 'active');
     const scopedUserIdSet = new Set(activeScopedUsers.map((u) => u.userId));
+    let hasFallbackPricing = false;
     let prevSpendUsd = 0;
     let prevRequestCount = 0;
     let prevCacheSavingsUsd = 0;
@@ -324,6 +384,9 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
 
     for (const b of usageBuckets) {
       const cost = computeUsageCost(b, catalogById);
+      if (cost.hasFallbackPricing) {
+        hasFallbackPricing = true;
+      }
       const { resolvedModel, totalUsd } = cost;
       const provider = inferModelProvider(resolvedModel, catalogById);
       spendByDay.set(b.usageDate, (spendByDay.get(b.usageDate) ?? 0) + totalUsd);
@@ -474,6 +537,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       const mtdMicro = Math.max(
         sqlRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
         bqRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
+        liveRedisSnap.monthlyByUser.get(u.userId) ?? 0,
       );
       const uSpend = microUsdToUsd(mtdMicro);
       if (uSpend > 0) {
@@ -550,10 +614,15 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       .map((u) => {
         const sqlAgg = sqlRollup.monthlyByUser.get(u.userId);
         const bqAgg = bqRollup.monthlyByUser.get(u.userId);
-        const mtdMicro = Math.max(sqlAgg?.spendMicroUsd ?? 0, bqAgg?.spendMicroUsd ?? 0);
+        const mtdMicro = Math.max(
+          sqlAgg?.spendMicroUsd ?? 0,
+          bqAgg?.spendMicroUsd ?? 0,
+          liveRedisSnap.monthlyByUser.get(u.userId) ?? 0,
+        );
         const dailyMicro = Math.max(
           sqlRollup.dailyByUser.get(u.userId) ?? 0,
           bqRollup.dailyByUser.get(u.userId) ?? 0,
+          liveRedisSnap.dailyByUser.get(u.userId) ?? 0,
         );
         const mtdUsd = microUsdToUsd(mtdMicro);
         const winUsd = userWindowSpend.get(u.userId)?.spendUsd ?? 0;
@@ -561,7 +630,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         const userMetrics = buildMetrics({
           policy: pol,
           agg:
-            sqlAgg || bqAgg
+            sqlAgg || bqAgg || mtdMicro > 0
               ? {
                   spendMicroUsd: mtdMicro,
                   requestCount: Math.max(sqlAgg?.requestCount ?? 0, bqAgg?.requestCount ?? 0),
@@ -570,11 +639,15 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
                 }
               : undefined,
           dailyMicroUsd: dailyMicro,
-          inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd(
-            'user_monthly',
-            u.userId,
-            now,
-            billingCycleStartDay,
+          inflightMicroUsd: Math.max(
+            liveRedisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+            services.budgetEngine.getLocalInflightMicroUsd(
+              'user_monthly',
+              u.userId,
+              now,
+              billingCycleStartDay,
+              timeZone,
+            ),
           ),
           now,
         });
@@ -748,8 +821,23 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         ? Number(((totalCachedTokensMtd / totalInputTokensMtd) * 100).toFixed(1))
         : 0;
 
-    // Honest 7-day Cloud Billing Reconciliation (org-wide only; surfaces QUERY_FAILED distinctly from NOT_CONFIGURED)
-    const last7 = dailySeries.slice(-7).reverse();
+    // Honest UTC 7-day Cloud Billing Reconciliation (org-wide only; aligns strictly with analytics.ts & GCP Billing Export UTC dates)
+    const reconSourceBuckets = reconUtcBuckets ?? usageBuckets;
+    const gcpUtcDailyEstMap = new Map<string, number>();
+    for (const dk of utc7DayKeys) {
+      gcpUtcDailyEstMap.set(dk, 0);
+    }
+    for (const b of reconSourceBuckets) {
+      if (b.usageDate < utc7StartDate || b.usageDate > utcTodayKey) continue;
+      if (isGcpBillingReconciledModel(b.servedModel, catalogById)) {
+        const calc = computeUsageCost(b, catalogById);
+        gcpUtcDailyEstMap.set(b.usageDate, (gcpUtcDailyEstMap.get(b.usageDate) ?? 0) + calc.totalUsd);
+      }
+    }
+    const utcLast7 = [...utc7DayKeys].reverse().map((date) => ({
+      date,
+      totalUsd: gcpUtcDailyEstMap.get(date) ?? 0,
+    }));
 
     let reconciliationStatus: ReconciliationStatus;
     let avgAbsDriftPct = 0;
@@ -761,7 +849,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       reconciliationRows = [];
     } else if (billingQueryError) {
       reconciliationStatus = 'QUERY_FAILED';
-      reconciliationRows = last7.map((pt) => ({
+      reconciliationRows = utcLast7.map((pt) => ({
         usageDate: pt.date,
         gatewayEstimatedUsd: Number(pt.totalUsd.toFixed(2)),
         gcpBilledNetUsd: null,
@@ -771,7 +859,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       }));
     } else if (!billingExportTable || !billingMap) {
       reconciliationStatus = 'NOT_CONFIGURED';
-      reconciliationRows = last7.map((pt) => ({
+      reconciliationRows = utcLast7.map((pt) => ({
         usageDate: pt.date,
         gatewayEstimatedUsd: Number(pt.totalUsd.toFixed(2)),
         gcpBilledNetUsd: null,
@@ -780,12 +868,12 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         status: 'PENDING_BILLING_EXPORT',
       }));
     } else {
-      reconciliationRows = last7.map((pt) => {
+      reconciliationRows = utcLast7.map((pt) => {
         const estimated = Number(pt.totalUsd.toFixed(4));
         const billedRaw = billingMap.get(pt.date);
 
         if (billedRaw === undefined) {
-          const isRecentLag = pt.date === todayKey || pt.date === yesterdayKey;
+          const isRecentLag = pt.date === utcTodayKey || pt.date === utcYesterdayKey;
           return {
             usageDate: pt.date,
             gatewayEstimatedUsd: Number(estimated.toFixed(2)),
@@ -871,7 +959,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       hardStopPct: scopeHardStopPct,
     });
 
-    const resolvedScopeId = effectiveScopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
+    const resolvedScopeId = effectiveScopeId ?? primaryOrg?.orgId ?? '';
     const resolvedScopeName =
       effectiveScopeType === 'team'
         ? (primaryOrg?.businessUnits
@@ -949,6 +1037,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       engagement: unified.engagement,
       dailyLedger: unified.dailyLedger,
       authMethodBreakdown: unified.authMethodBreakdown,
+      ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
     return response;

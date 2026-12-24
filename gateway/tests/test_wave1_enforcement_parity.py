@@ -315,12 +315,13 @@ class ModelArmorToolCallScanningTests(unittest.IsolatedAsyncioTestCase):
                 await ma.async_post_call_success_hook(req_data, _make_user_key(), response)
         self.assertEqual(cm.exception.status_code, 400)
         self.assertIn("MODEL_ARMOR_RESPONSE_BLOCKED", str(cm.exception.detail))
-        # Reservation settled to 0 and FinOps + SOC rows emitted
+        # Reservation settled with actual consumed LLM cost (non-zero on response stage!) and FinOps + SOC rows emitted
         settle_calls = [c for c in fake_redis.eval_calls if c["argv"][0] == "SETTLE"]
         self.assertEqual(len(settle_calls), 1)
-        self.assertEqual(settle_calls[0]["argv"][2], "0")
+        self.assertGreater(int(settle_calls[0]["argv"][2]), 0)
         finops_rows = [r for ins in fake_bq.inserts if "finops.usage_events" in ins["table"] for r in ins["rows"]]
         self.assertEqual(finops_rows[0]["error_code"], "MODEL_ARMOR_RESPONSE_BLOCKED")
+        self.assertGreater(finops_rows[0]["estimated_usd"], 0.0)
 
     async def test_openai_tool_calls_arguments_json_string_masked_and_blocked(self) -> None:
         # 1. JSON string arguments MASKED (including quotes inside replacement) -> remains valid JSON!

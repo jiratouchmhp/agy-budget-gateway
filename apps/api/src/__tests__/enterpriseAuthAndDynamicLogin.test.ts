@@ -563,7 +563,7 @@ describe('Enterprise Platform-Auth-First, IdP Lifecycle, SAML Security & Dynamic
       method: 'POST',
       url: '/api/v1/auth/mfa/verify',
       headers: { cookie: devCookie },
-      payload: { totpCode: generateTotpCode(secretBase32) },
+      payload: { totpCode: generateTotpCode(secretBase32, Date.now(), { stepOffset: -1 }) },
     });
     expect(verifyRes.statusCode).toBe(200);
     const { mfaEnabled, recoveryCodes } = verifyRes.json() as {

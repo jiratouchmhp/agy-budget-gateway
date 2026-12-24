@@ -690,17 +690,18 @@ class ShadowEnforcementModeTests(unittest.IsolatedAsyncioTestCase):
         hdrs_daily = await cb_daily.async_post_call_response_headers_hook(out_daily, user, None)
         self.assertEqual(hdrs_daily["X-AGY-Shadow-Decision"], "SHADOW_BLOCK")
 
-        # 2. Rate-limit BLOCK on a shadow scope also allows call with SHADOW_BLOCK
+        # 2. Rate-limit BLOCK is ALWAYS enforced with HTTP 429 even when the scope is in shadow mode
         fake_redis_rl = _Wave3FakeRedis(
             check_result=["BLOCK", "team_monthly", 100, "", "", "RATE_LIMIT_RPM", 25],
             hashes={"agy:policy:team:team-platform": {"enforcement_mode": "shadow"}},
         )
         cb_rl = _make_budget_cb(fake_redis_rl)
-        out_rl = await cb_rl.async_pre_call_hook(
-            user, None, {"model": "gemini-4-neon"}, "generate_content"
-        )
-        self.assertEqual(out_rl["metadata"]["_agy_ctx"]["shadow_decision"], "SHADOW_BLOCK")
-        self.assertEqual(out_rl["metadata"]["_agy_ctx"]["budget_action"], "SHADOW_BLOCK")
+        with self.assertRaises(HTTPException) as cm_rl:
+            await cb_rl.async_pre_call_hook(
+                user, None, {"model": "gemini-4-neon"}, "generate_content"
+            )
+        self.assertEqual(cm_rl.exception.status_code, 429)
+        self.assertIn("RATE_LIMIT_RPM", str(cm_rl.exception.detail))
 
 
 # ---------------------------------------------------------------------------

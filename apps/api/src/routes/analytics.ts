@@ -549,7 +549,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         .then((all) => all.filter((p) => p.scopeType === 'user')),
       shouldQueryGcpBilling
         ? services.bqTelemetry
-            .getBillingReconciliation(utc7StartDate, billingExportTable)
+            .getBillingReconciliation(utc7StartDate, billingExportTable, {
+              projectIds: Array.from(
+                new Set(
+                  catalog
+                    .map((m) => (m.vertexProject ?? '').trim())
+                    .filter((p) => p.length > 0),
+                ),
+              ),
+            })
             .catch((err) => {
               billingQueryError =
                 err instanceof Error ? err.message : 'BigQuery Cloud Billing reconciliation failed';
@@ -666,9 +674,13 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
             : 'surface';
 
     const appSpelling = groupAppSpellings(filteredBuckets);
+    let hasFallbackPricing = false;
 
     for (const b of filteredBuckets) {
       const calc = computeUsageCost(b, catalogById);
+      if (calc.hasFallbackPricing) {
+        hasFallbackPricing = true;
+      }
 
       if (b.usageDate >= monthStartDate && b.usageDate <= todayDate) {
         mtdSpendUsd += calc.totalUsd;
@@ -1224,6 +1236,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     // include the effect of a team, unit or organization cap. Separately, everyone past the first
     // alert level of their own cap, which includes people whom that cap has already stopped.
     const userPolicyById = new Map(userPolicies.map((p) => [p.scopeId, p]));
+    const liveRedisUserSnap = await services.budgetEngine.getLiveRedisSpendSnapshot(
+      {
+        orgIds: [],
+        buIds: [],
+        teamIds: [],
+        userIds: scopedActiveUsers.map((u) => u.userId),
+      },
+      now,
+    );
     let activeUsersBlockedCount = 0;
     let activeUsersDowngradedCount = 0;
     let nearCapPeopleCount = 0;
@@ -1231,15 +1252,20 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       const pol = userPolicyById.get(u.userId) ?? makeFallbackPolicy('user', u.userId);
       const sqlAgg = sqlRollup.monthlyByUser.get(u.userId);
       const bqAgg = bqRollup.monthlyByUser.get(u.userId);
-      const spendMicroUsd = Math.max(sqlAgg?.spendMicroUsd ?? 0, bqAgg?.spendMicroUsd ?? 0);
+      const spendMicroUsd = Math.max(
+        sqlAgg?.spendMicroUsd ?? 0,
+        bqAgg?.spendMicroUsd ?? 0,
+        liveRedisUserSnap.monthlyByUser.get(u.userId) ?? 0,
+      );
       const dailyMicroUsd = Math.max(
         sqlRollup.dailyByUser.get(u.userId) ?? 0,
         bqRollup.dailyByUser.get(u.userId) ?? 0,
+        liveRedisUserSnap.dailyByUser.get(u.userId) ?? 0,
       );
       const userMetrics = buildMetrics({
         policy: pol,
         agg:
-          sqlAgg || bqAgg
+          sqlAgg || bqAgg || spendMicroUsd > 0
             ? {
                 spendMicroUsd,
                 requestCount: Math.max(sqlAgg?.requestCount ?? 0, bqAgg?.requestCount ?? 0),
@@ -1248,11 +1274,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
               }
             : undefined,
         dailyMicroUsd,
-        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd(
-          'user_monthly',
-          u.userId,
-          now,
-          billingCycleStartDay,
+        inflightMicroUsd: Math.max(
+          liveRedisUserSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+          services.budgetEngine.getLocalInflightMicroUsd(
+            'user_monthly',
+            u.userId,
+            now,
+            billingCycleStartDay,
+            timeZone,
+          ),
         ),
         now,
       });
@@ -1766,6 +1796,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       engagement: unified.engagement,
       dailyLedger: unified.dailyLedger,
       authMethodBreakdown: unified.authMethodBreakdown,
+      ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
     return response;

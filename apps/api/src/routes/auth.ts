@@ -799,11 +799,21 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
+    const latestUser = await services.repo.getUser(authUser.userId);
+    const mfaState = await services.repo.getUserMfaState(authUser.userId);
+    if (authUser.mfaEnabled === true || latestUser?.mfaEnabled === true || mfaState?.enabled) {
+      return reply.code(409).send({
+        error:
+          'TOTP MFA is already enabled on this account. Disable MFA before re-verifying or regenerating recovery codes.',
+        code: 'MFA_ALREADY_ENABLED',
+      });
+    }
+
     const input = parseOrReply(MfaVerifyInputSchema, req.body, reply);
     if (!input) return;
     const totpCode = (input.totpCode ?? input.code ?? '').trim();
 
-    const encSecret = await services.repo.getUserMfaSecret(authUser.userId);
+    const encSecret = mfaState?.secretEnc ?? (await services.repo.getUserMfaSecret(authUser.userId));
     if (!encSecret) {
       return reply.code(400).send({
         error: 'No pending MFA enrollment found. Call POST /api/v1/auth/mfa/enroll first.',
@@ -821,11 +831,30 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         code: 'MFA_SECRET_INVALID',
       });
     }
-    const verification = verifyTotpCodeWithStep(secretBase32, totpCode);
-    if (!verification.valid) {
+    const verification = verifyTotpCodeWithStep(secretBase32, totpCode, {
+      lastUsedStep: mfaState?.lastUsedStep ?? null,
+    });
+    if (verification.replayed) {
+      return reply.code(401).send({
+        error: 'This TOTP verification code was already used. Wait for the next 30-second code.',
+        code: 'TOTP_CODE_REPLAYED',
+      });
+    }
+    if (!verification.valid || verification.matchedStep === null) {
       return reply.code(401).send({
         error: 'Invalid or expired TOTP verification code',
         code: 'INVALID_TOTP_CODE',
+      });
+    }
+
+    const stepRecorded = await services.repo.recordUserMfaUsedStep(
+      authUser.userId,
+      verification.matchedStep,
+    );
+    if (!stepRecorded) {
+      return reply.code(401).send({
+        error: 'This TOTP verification code was already used. Wait for the next 30-second code.',
+        code: 'TOTP_CODE_REPLAYED',
       });
     }
 

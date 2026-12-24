@@ -315,6 +315,7 @@ export async function bootstrapProductionData(
       }
 
       // 2. Ensure clean ops_settings (zero fake acme-enterprise.internal emails)
+      //    and reconcile promptAuditRetentionDays with deployed BigQuery TTL on startup.
       if (!(await repo.hasOpsSettings())) {
         await repo.upsertOpsSettings({
           modelArmorMode: 'enforce_mask',
@@ -332,6 +333,18 @@ export async function bootstrapProductionData(
           bqBillingExportTable: config.bqBillingExportTable || null,
           updatedBy: 'system-bootstrap',
         });
+      } else {
+        const currentOps = await repo.getOpsSettings();
+        const envExplicitRetention = Boolean(process.env.PROMPT_AUDIT_RETENTION_DAYS?.trim());
+        const targetRetention = envExplicitRetention
+          ? config.deployedPromptAuditRetentionDays
+          : Math.min(currentOps.promptAuditRetentionDays, config.deployedPromptAuditRetentionDays);
+        if (targetRetention !== currentOps.promptAuditRetentionDays) {
+          await repo.upsertOpsSettings({
+            promptAuditRetentionDays: targetRetention,
+            updatedBy: 'system-bootstrap-retention-sync',
+          });
+        }
       }
 
       // 3. Ensure clean idp_config from starter.idp merged with env vars

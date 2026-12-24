@@ -12,6 +12,7 @@ import {
   type TestEmailResponse,
 } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
+import { assertSafeModelApiBaseWithDns } from './modelOnboardingService.js';
 
 export type AlertCategory =
   | 'budget_threshold'
@@ -828,6 +829,19 @@ async function postJsonWebhook(params: {
       'Alert webhook blocked by SSRF URL policy (must be public HTTPS)',
     );
     return { channel: params.channel, status: 'skipped', reason: 'unsafe_webhook_url' };
+  }
+  const dnsSafe = await assertSafeModelApiBaseWithDns(params.url, {
+    allowPrivateVpc: false,
+    allowedPrivateHosts: [],
+    skipDnsLookup: process.env.NODE_ENV === 'test',
+  });
+  if (!dnsSafe.ok) {
+    logWarn(
+      params.log,
+      { channel: params.channel, category: params.category, err: dnsSafe.error },
+      'Alert webhook blocked by SSRF DNS resolution policy',
+    );
+    return { channel: params.channel, status: 'skipped', reason: 'unsafe_webhook_dns' };
   }
   try {
     const res = await params.fetchImpl(params.url, {

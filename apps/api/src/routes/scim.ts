@@ -442,6 +442,7 @@ async function applyScimUserStateUpdate(params: {
   }
 
   let currentUser = user;
+  const previousEmail = currentUser.email.trim().toLowerCase();
 
   // Apply profile edits (displayName, email) if provided
   const profilePatch: {
@@ -450,12 +451,22 @@ async function applyScimUserStateUpdate(params: {
     lastIdpSyncAt: string;
   } = { lastIdpSyncAt: nowIso };
   let hasProfileChange = false;
+  let emailChanged = false;
   if (displayName && displayName.trim().length > 0 && displayName.trim() !== currentUser.displayName) {
     profilePatch.displayName = displayName.trim().slice(0, 120);
     hasProfileChange = true;
   }
-  if (email && SIMPLE_EMAIL_RE.test(email) && email.toLowerCase() !== currentUser.email.toLowerCase()) {
+  if (email && SIMPLE_EMAIL_RE.test(email) && email.toLowerCase() !== previousEmail) {
     const normalizedEmail = email.toLowerCase();
+    if (!isEmailDomainAllowedForSource(normalizedEmail, source)) {
+      sendScimError(
+        reply,
+        400,
+        `Email domain for '${normalizedEmail}' is not allowed for identity source '${source.name}'`,
+        'invalidValue',
+      );
+      return null;
+    }
     const conflict = await services.repo.getUserByEmail(normalizedEmail);
     if (conflict && conflict.userId !== currentUser.userId) {
       sendScimError(reply, 409, `Email '${normalizedEmail}' is already assigned to another user`, 'uniqueness');
@@ -463,10 +474,25 @@ async function applyScimUserStateUpdate(params: {
     }
     profilePatch.email = normalizedEmail;
     hasProfileChange = true;
+    emailChanged = true;
   }
 
   if (hasProfileChange) {
     currentUser = (await services.repo.updateUser(currentUser.userId, profilePatch)) ?? currentUser;
+    if (emailChanged) {
+      const redis = (
+        services.budgetEngine as unknown as {
+          redis?: { del?: (key: string) => Promise<unknown> } | null;
+        }
+      ).redis;
+      if (redis && typeof redis.del === 'function') {
+        try {
+          await redis.del(`agy:user_email:${previousEmail}`);
+        } catch {
+          // Best-effort cleanup of stale email lookup key
+        }
+      }
+    }
   }
 
   if (externalId && externalId.trim().length > 0) {

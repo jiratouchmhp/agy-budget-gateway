@@ -1537,6 +1537,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     await syncTeamToLiteLlm(services, updated.teamId);
     const refreshed = (await services.repo.getTeam(updated.teamId)) ?? updated;
     let keysRevokedOnDeactivate = 0;
+    let devicesRevokedOnDeactivate = 0;
     if (
       before.buId !== refreshed.buId ||
       (before.expiresAt ?? null) !== (refreshed.expiresAt ?? null) ||
@@ -1553,6 +1554,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (before.active && !refreshed.active) {
         const revokedAt = new Date().toISOString();
         for (const member of teamUsers) {
+          const revokedDevices = await services.repo.revokeAllDevicesForUser(
+            member.userId,
+            'team_deactivated',
+            revokedAt,
+          );
+          devicesRevokedOnDeactivate += revokedDevices.length;
+          for (const d of revokedDevices) {
+            await services.budgetEngine.revokeDeviceInRedis(d.deviceId);
+          }
           const revokedKeys = await services.repo.revokeAllUserKeys(
             member.userId,
             'team_deactivated',
@@ -1582,13 +1592,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       targetType: 'team',
       targetId: updated.teamId,
       summary:
-        keysRevokedOnDeactivate > 0
-          ? `Updated team '${refreshed.name}' (deactivated; revoked ${keysRevokedOnDeactivate} virtual ${keysRevokedOnDeactivate === 1 ? 'key' : 'keys'})`
+        keysRevokedOnDeactivate > 0 || devicesRevokedOnDeactivate > 0
+          ? `Updated team '${refreshed.name}' (deactivated; revoked ${keysRevokedOnDeactivate} virtual ${keysRevokedOnDeactivate === 1 ? 'key' : 'keys'} & ${devicesRevokedOnDeactivate} ${devicesRevokedOnDeactivate === 1 ? 'device' : 'devices'})`
           : `Updated team '${refreshed.name}'`,
       before,
       after: {
         ...refreshed,
         ...(keysRevokedOnDeactivate > 0 ? { keysRevoked: keysRevokedOnDeactivate } : {}),
+        ...(devicesRevokedOnDeactivate > 0 ? { devicesRevoked: devicesRevokedOnDeactivate } : {}),
       },
     });
     return refreshed;
@@ -2128,37 +2139,56 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       await syncUserKeyLimitsToLiteLlm(services, updated.userId, userPolicy);
     }
 
-    // Immediately revoke all active virtual keys and DPoP enrolled devices on offboarding OR suspension
-    if (patch.status === 'offboarded' || patch.status === 'suspended') {
-      const reason =
-        patch.status === 'offboarded' ? 'user_status_offboarded' : 'user_status_suspended';
-      const revokedDevices = await services.repo.revokeAllDevicesForUser(updated.userId, reason);
-      await services.budgetEngine.revokeUserInRedis(
-        updated.userId,
-        revokedDevices.map((d) => d.deviceId),
-      );
-      const revoked = await services.repo.revokeAllUserKeys(updated.userId, reason);
-      let firstDeleteError: unknown = null;
-      for (const k of revoked) {
-        try {
-          await services.litellmClient.deleteKey(k.litellmKeyHash);
-        } catch (err) {
-          if (!firstDeleteError) firstDeleteError = err;
+    // Immediately revoke all active virtual keys, browser sessions, and DPoP enrolled devices on offboarding OR suspension
+    let firstDeleteError: unknown = null;
+    try {
+      if (patch.status === 'offboarded' || patch.status === 'suspended') {
+        const reason =
+          patch.status === 'offboarded' ? 'user_status_offboarded' : 'user_status_suspended';
+        await services.repo.bumpUserSessionVersion(updated.userId);
+        const revokedDevices = await services.repo.revokeAllDevicesForUser(updated.userId, reason);
+        await services.budgetEngine.revokeUserInRedis(
+          updated.userId,
+          revokedDevices.map((d) => d.deviceId),
+        );
+        const revoked = await services.repo.revokeAllUserKeys(updated.userId, reason);
+        for (const k of revoked) {
+          try {
+            await services.litellmClient.deleteKey(k.litellmKeyHash);
+          } catch (err) {
+            if (!firstDeleteError) firstDeleteError = err;
+          }
         }
       }
-      if (firstDeleteError) {
-        throw firstDeleteError;
-      }
+    } finally {
+      await recordAdminAudit(services, req, {
+        action: 'user.update',
+        targetType: 'user',
+        targetId: updated.userId,
+        summary: firstDeleteError
+          ? `Updated user '${updated.email}' (role=${updated.role}, status=${updated.status}; partialFailure during LiteLLM key deletion)`
+          : `Updated user '${updated.email}' (role=${updated.role}, status=${updated.status})`,
+        before: { role: existing.role, status: existing.status, teamId: existing.teamId, buId: existing.buId },
+        after: {
+          role: updated.role,
+          status: updated.status,
+          teamId: updated.teamId,
+          buId: updated.buId,
+          ...(firstDeleteError
+            ? {
+                partialFailure: true,
+                litellmDeleteError:
+                  firstDeleteError instanceof Error
+                    ? firstDeleteError.message
+                    : String(firstDeleteError),
+              }
+            : {}),
+        },
+      });
     }
-
-    await recordAdminAudit(services, req, {
-      action: 'user.update',
-      targetType: 'user',
-      targetId: updated.userId,
-      summary: `Updated user '${updated.email}' (role=${updated.role}, status=${updated.status})`,
-      before: { role: existing.role, status: existing.status, teamId: existing.teamId, buId: existing.buId },
-      after: { role: updated.role, status: updated.status, teamId: updated.teamId, buId: updated.buId },
-    });
+    if (firstDeleteError) {
+      throw firstDeleteError;
+    }
 
     return updated;
   });
@@ -2455,6 +2485,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded') {
         const reason =
           input.targetStatus === 'offboarded' ? 'user_bulk_offboarded' : 'user_bulk_suspended';
+        await services.repo.bumpUserSessionVersion(updated.userId);
         const revokedDevices = await services.repo.revokeAllDevicesForUser(
           updated.userId,
           reason,

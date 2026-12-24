@@ -62,12 +62,16 @@ except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
             self.routes: List[Any] = []
 
         def _add_route(self, method: str, path: str) -> Any:
+            return self.api_route(path, methods=[method])
+
+        def api_route(self, path: str, methods: Optional[List[str]] = None, **kwargs: Any):
             full_path = f"{self.prefix}{path}"
+            method_set = {str(m).upper() for m in (methods or ["GET"])}
 
             def decorator(fn: Any) -> Any:
                 from types import SimpleNamespace
 
-                self.routes.append(SimpleNamespace(path=full_path, methods={method}, endpoint=fn))
+                self.routes.append(SimpleNamespace(path=full_path, methods=method_set, endpoint=fn))
                 return fn
 
             return decorator
@@ -509,18 +513,19 @@ class _BytesIO:
         return chunk
 
 
-def parse_otlp_logs_payload(
+def parse_otlp_logs_payload_with_stats(
     raw_body: bytes,
     content_type: str,
     content_encoding: str = "",
-) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
-    """Parse OTLP ExportLogsServiceRequest (JSON or Protobuf) into `[(resource_attrs, record_dict)]`."""
+) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], int]:
+    """Parse OTLP ExportLogsServiceRequest into `([(resource_attrs, record_dict)], truncated_count)`."""
     body = _decompress_and_bound(raw_body, content_encoding)
     if not body:
-        return []
+        return [], 0
 
     ct = (content_type or "").split(";", 1)[0].strip().lower()
     records: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    truncated_count = 0
 
     if ct == "application/x-protobuf" or (not ct and body[:1] not in (b"{", b"[")):
         if logs_service_pb2 is None:
@@ -538,7 +543,8 @@ def parse_otlp_logs_payload(
             for sl in rl.scope_logs:
                 for lr in sl.log_records:
                     if len(records) >= MAX_RECORDS_PER_BATCH:
-                        return records
+                        truncated_count += 1
+                        continue
                     rec_attrs = _attrs_from_proto_list(lr.attributes)
                     body_val = _decode_proto_any_value(lr.body) if lr.HasField("body") else None
                     records.append(
@@ -555,7 +561,7 @@ def parse_otlp_logs_payload(
                             },
                         )
                     )
-        return records
+        return records, truncated_count
 
     # Default: application/json
     try:
@@ -576,7 +582,8 @@ def parse_otlp_logs_payload(
                 if not isinstance(lr, dict):
                     continue
                 if len(records) >= MAX_RECORDS_PER_BATCH:
-                    return records
+                    truncated_count += 1
+                    continue
                 rec_attrs = _attrs_from_json_list(lr.get("attributes"))
                 body_val = _decode_json_any_value(lr.get("body"))
                 records.append(
@@ -593,6 +600,16 @@ def parse_otlp_logs_payload(
                         },
                     )
                 )
+    return records, truncated_count
+
+
+def parse_otlp_logs_payload(
+    raw_body: bytes,
+    content_type: str,
+    content_encoding: str = "",
+) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Parse OTLP ExportLogsServiceRequest (JSON or Protobuf) into `[(resource_attrs, record_dict)]`."""
+    records, _ = parse_otlp_logs_payload_with_stats(raw_body, content_type, content_encoding)
     return records
 
 
@@ -902,22 +919,39 @@ async def _authenticate_otel_request(request: Request) -> Tuple[Dict[str, str], 
         meta = key_obj.get("metadata") or {}
     auth_phase = str(meta.get("auth_phase") or meta.get("auth_method") or "virtual_key").strip().lower()
 
-    # Respect live Phase 1 kill-switch (`agy:ops:settings.allow_phase1_static_keys`)
-    if auth_phase == "phase1_portal":
+    # Respect live Phase 1 kill-switch (`agy:ops:settings.allow_phase1_static_keys`) fail-closed
+    cb_mod = sys.modules.get("callbacks")
+    hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
+    redis_configured = bool(
+        (hb is not None and getattr(hb, "_redis", None) is not None)
+        or (custom_auth is not None and getattr(custom_auth, "_redis_client", None) is not None)
+        or (os.getenv("REDIS_HOST") or "").strip()
+    )
+
+    if auth_phase == "phase1_portal" and redis_configured:
         try:
-            cb_mod = sys.modules.get("callbacks")
-            hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
-            if hb is not None:
+            r = await _resolve_shared_redis_client()
+            raw_p1: Any = None
+            if hasattr(r, "hget"):
+                raw_p1 = await r.hget("agy:ops:settings", "allow_phase1_static_keys")
+            elif hb is not None:
                 ops_cfg = await hb._get_ops_settings()
-                if str(ops_cfg.get("allow_phase1_static_keys", "true")).strip().lower() == "false":
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Phase 1 static API keys are disabled by organization policy.",
-                    )
+                raw_p1 = ops_cfg.get("allow_phase1_static_keys")
+            if isinstance(raw_p1, bytes):
+                raw_p1 = raw_p1.decode("utf-8", errors="replace")
+            if str(raw_p1 if raw_p1 is not None else "true").strip().lower() == "false":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Phase 1 static API keys are disabled by organization policy.",
+                )
         except HTTPException:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.exception("Redis Phase 1 policy lookup failed on /agy-otel/* (fail-closed): %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Enterprise policy store is temporarily unavailable (fail-closed).",
+            ) from exc
 
     hierarchy = {
         "org_id": str(meta.get("org_id", "org-default")),
@@ -926,6 +960,63 @@ async def _authenticate_otel_request(request: Request) -> Tuple[Dict[str, str], 
         "user_id": str(meta.get("user_id", getattr(key_obj, "user_id", "anonymous") or "anonymous")),
         "user_email": str(meta.get("user_email", "unknown@corp.internal")),
     }
+
+    # Enforce instant user revocation, active status, team_active, and cohort expiry fail-closed
+    uid = hierarchy["user_id"]
+    if uid and uid != "anonymous" and redis_configured:
+        try:
+            r = await _resolve_shared_redis_client()
+            rev_raw = await r.get(f"agy:revoked:user:{uid}")
+            if isinstance(rev_raw, bytes):
+                rev_raw = rev_raw.decode("utf-8", errors="replace")
+            if rev_raw is not None and str(rev_raw).strip().lower() not in ("", "0", "false"):
+                raise HTTPException(
+                    status_code=401,
+                    detail="USER_REVOKED: This user account has been revoked.",
+                )
+            raw_user = await r.get(f"agy:user_id:{uid}")
+            if isinstance(raw_user, bytes):
+                raw_user = raw_user.decode("utf-8", errors="replace")
+            user_rec: Optional[Dict[str, Any]] = None
+            if isinstance(raw_user, str) and raw_user.strip():
+                parsed_rec = json.loads(raw_user)
+                if isinstance(parsed_rec, dict):
+                    user_rec = parsed_rec
+            elif isinstance(raw_user, dict):
+                user_rec = raw_user
+            if isinstance(user_rec, dict):
+                u_status = str(user_rec.get("status") or user_rec.get("user_status") or "active").strip().lower()
+                if u_status != "active" or user_rec.get("team_active") is False:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"USER_INACTIVE: User account status is '{u_status}'.",
+                    )
+                raw_exp = user_rec.get("cohort_expires_at")
+                if raw_exp is not None and str(raw_exp).strip() != "":
+                    parse_exp_fn = (
+                        getattr(custom_auth, "_parse_cohort_expiry_epoch", None)
+                        if custom_auth is not None
+                        else None
+                    ) or (
+                        getattr(cb_mod, "_parse_cohort_expiry_epoch", None)
+                        if cb_mod is not None
+                        else None
+                    )
+                    parsed_exp = parse_exp_fn(raw_exp) if callable(parse_exp_fn) else None
+                    if parsed_exp is None or time.time() > parsed_exp:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="COHORT_EXPIRED: Your cohort access period has expired.",
+                        )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Redis user revocation/cohort check failed on /agy-otel/* (fail-closed): %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            ) from exc
+
     return hierarchy, (auth_phase or "virtual_key")
 
 
@@ -950,6 +1041,12 @@ class OtlpToolIngestSink:
         )
         self._bq_client = bq_client
         self._trace_client: Any = None
+
+    def is_configured(self) -> bool:
+        table = self._table_fqn or resolve_bq_tool_usage_table()
+        if not table:
+            return False
+        return self._bq_client is not None or bigquery is not None
 
     def _get_bq_client(self) -> Any:
         if self._bq_client is not None:
@@ -996,9 +1093,85 @@ class OtlpToolIngestSink:
         except Exception as exc:
             logger.debug("Best-effort OTLP trace forward skipped: %s", exc)
 
+    async def aclose(self) -> None:
+        client = self._trace_client
+        self._trace_client = None
+        if client is not None and not getattr(client, "is_closed", False):
+            aclose_fn = getattr(client, "aclose", None)
+            if callable(aclose_fn):
+                try:
+                    await aclose_fn()
+                except Exception:
+                    pass
+
 
 _default_sink = OtlpToolIngestSink()
 _routes_registered = False
+_trace_bg_tasks: Set[asyncio.Task[Any]] = set()
+_trace_forward_sem: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = None
+_otel_concurrency_sem: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = None
+_broker_concurrency_sem: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = None
+_otel_rate_counter: Optional[Any] = None
+_broker_rate_counter: Optional[Any] = None
+OTEL_INGEST_RATE_LIMIT_PER_MIN = int(os.getenv("OTEL_INGEST_RATE_LIMIT_PER_MIN", "600"))
+OTEL_INGEST_MAX_CONCURRENCY = max(1, int(os.getenv("OTEL_INGEST_MAX_CONCURRENCY", "64")))
+TRACE_FORWARD_MAX_CONCURRENCY = max(1, int(os.getenv("TRACE_FORWARD_MAX_CONCURRENCY", "32")))
+BROKER_RELAY_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_RELAY_RATE_LIMIT_PER_MIN", "600"))
+BROKER_RELAY_MAX_CONCURRENCY = max(1, int(os.getenv("BROKER_RELAY_MAX_CONCURRENCY", "64")))
+
+
+def _get_loop_semaphore(
+    slot_name: str,
+    limit: int,
+) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    cur = globals().get(slot_name)
+    if cur is None or cur[0] is not loop:
+        sem = asyncio.Semaphore(max(1, limit))
+        globals()[slot_name] = (loop, sem)
+        return sem
+    return cur[1]
+
+
+def _check_content_length_bound(request: Any, max_bytes: int, label: str) -> None:
+    headers = getattr(request, "headers", None) or {}
+    cl_raw = None
+    for k, v in headers.items():
+        if str(k).strip().lower() == "content-length":
+            cl_raw = str(v).strip()
+            break
+    if cl_raw:
+        try:
+            if int(cl_raw) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"{label} payload exceeds {max_bytes} bytes limit.",
+                )
+        except ValueError:
+            pass
+
+
+async def _enforce_endpoint_rate_limit(
+    request: Any,
+    *,
+    bucket_prefix: str,
+    limit_per_min: int,
+    counter_slot: str,
+) -> None:
+    if limit_per_min <= 0:
+        return
+    counter = globals().get(counter_slot)
+    if counter is None:
+        counter = RelayRateCounter()
+        globals()[counter_slot] = counter
+    caller = _relay_caller_key(request)
+    count, wait_sec = await counter.count(f"{bucket_prefix}:{caller}", 60, add=True)
+    if count > limit_per_min:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many requests from this address. Try again in {wait_sec} seconds.",
+            headers={"Retry-After": str(wait_sec)},
+        )
 
 
 def build_otel_router(
@@ -1013,63 +1186,129 @@ def build_otel_router(
 
     @router.post("/v1/logs")
     async def ingest_otlp_logs(request: Request) -> Any:
-        hierarchy, auth_method = await active_auth(request)
-        raw_body = await request.body()
-        ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-        records = parse_otlp_logs_payload(
-            raw_body,
-            request.headers.get("content-type", ""),
-            request.headers.get("content-encoding", ""),
+        await _enforce_endpoint_rate_limit(
+            request,
+            bucket_prefix="otel",
+            limit_per_min=OTEL_INGEST_RATE_LIMIT_PER_MIN,
+            counter_slot="_otel_rate_counter",
         )
-        header_attribution = extract_attribution_from_headers(request.headers)
-        rows = build_tool_rows_from_otlp_records(
-            records,
-            hierarchy=hierarchy,
-            auth_method=auth_method,
-            attribution=header_attribution,
-        )
-        accepted = 0
-        if rows:
-            loop = asyncio.get_running_loop()
-            try:
-                accepted = await loop.run_in_executor(
-                    None, lambda: active_sink.insert_rows_sync(rows)
+        sem = _get_loop_semaphore("_otel_concurrency_sem", OTEL_INGEST_MAX_CONCURRENCY)
+        async with sem:
+            hierarchy, auth_method = await active_auth(request)
+            _check_content_length_bound(request, MAX_OTLP_BODY_BYTES, "OTLP")
+            raw_body = await _read_relay_body(request, MAX_OTLP_BODY_BYTES)
+            if raw_body is None:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"OTLP payload exceeds {MAX_OTLP_BODY_BYTES} bytes limit.",
                 )
-            except Exception as exc:
-                logger.warning("Non-fatal BigQuery insert error on /agy-otel/v1/logs: %s", exc)
-        if ct == "application/x-protobuf" and Response is not None:
-            return Response(
-                content=b"",
-                status_code=200,
-                media_type="application/x-protobuf",
-                headers={
-                    "X-AGY-OTLP-Accepted": str(len(rows)),
-                    "X-AGY-OTLP-Persisted": str(accepted),
-                },
-            )
-        return {
-            "partialSuccess": {},
-            "acceptedRecords": len(rows),
-            "persistedRows": accepted,
-        }
-
-    @router.post("/v1/traces")
-    async def ingest_otlp_traces(request: Request) -> Any:
-        await active_auth(request)
-        raw_body = await request.body()
-        ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-        # Validate payload bounds and optional gzip integrity before forwarding
-        _decompress_and_bound(raw_body, request.headers.get("content-encoding", ""))
-        asyncio.create_task(
-            active_sink.forward_traces_to_sidecar(
+            ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            records, truncated_count = parse_otlp_logs_payload_with_stats(
                 raw_body,
                 request.headers.get("content-type", ""),
                 request.headers.get("content-encoding", ""),
             )
+            header_attribution = extract_attribution_from_headers(request.headers)
+            rows = build_tool_rows_from_otlp_records(
+                records,
+                hierarchy=hierarchy,
+                auth_method=auth_method,
+                attribution=header_attribution,
+            )
+            accepted = 0
+            bq_rejected = 0
+            if rows:
+                sink_configured = (
+                    active_sink.is_configured()
+                    if callable(getattr(active_sink, "is_configured", None))
+                    else True
+                )
+                loop = asyncio.get_running_loop()
+                try:
+                    accepted = await loop.run_in_executor(
+                        None, lambda: active_sink.insert_rows_sync(rows)
+                    )
+                except Exception as exc:
+                    logger.warning("BigQuery insert failed on /agy-otel/v1/logs: %s", exc)
+                    raise HTTPException(
+                        status_code=503,
+                        detail="BigQuery telemetry sink unavailable; please retry OTLP log batch.",
+                    ) from exc
+                if sink_configured and accepted == 0:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="BigQuery telemetry sink rejected all OTLP log rows; please retry.",
+                    )
+                if sink_configured:
+                    bq_rejected = max(0, len(rows) - accepted)
+
+            total_rejected = truncated_count + bq_rejected
+            partial_success: Dict[str, Any] = {}
+            if total_rejected > 0:
+                partial_success = {
+                    "rejectedLogRecords": total_rejected,
+                    "errorMessage": (
+                        f"{truncated_count} record(s) exceeded per-batch limit ({MAX_RECORDS_PER_BATCH})"
+                        if truncated_count > 0 and bq_rejected == 0
+                        else f"{total_rejected} log record(s) were not persisted"
+                    ),
+                }
+            if ct == "application/x-protobuf" and Response is not None:
+                resp_headers = {
+                    "X-AGY-OTLP-Accepted": str(len(rows)),
+                    "X-AGY-OTLP-Persisted": str(accepted),
+                }
+                if total_rejected > 0:
+                    resp_headers["X-AGY-OTLP-Rejected"] = str(total_rejected)
+                return Response(
+                    content=b"",
+                    status_code=200,
+                    media_type="application/x-protobuf",
+                    headers=resp_headers,
+                )
+            return {
+                "partialSuccess": partial_success,
+                "acceptedRecords": len(rows),
+                "persistedRows": accepted,
+            }
+
+    @router.post("/v1/traces")
+    async def ingest_otlp_traces(request: Request) -> Any:
+        await _enforce_endpoint_rate_limit(
+            request,
+            bucket_prefix="otel",
+            limit_per_min=OTEL_INGEST_RATE_LIMIT_PER_MIN,
+            counter_slot="_otel_rate_counter",
         )
-        if ct == "application/x-protobuf" and Response is not None:
-            return Response(content=b"", status_code=200, media_type="application/x-protobuf")
-        return {"partialSuccess": {}}
+        sem = _get_loop_semaphore("_otel_concurrency_sem", OTEL_INGEST_MAX_CONCURRENCY)
+        async with sem:
+            await active_auth(request)
+            _check_content_length_bound(request, MAX_OTLP_BODY_BYTES, "OTLP")
+            raw_body = await _read_relay_body(request, MAX_OTLP_BODY_BYTES)
+            if raw_body is None:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"OTLP payload exceeds {MAX_OTLP_BODY_BYTES} bytes limit.",
+                )
+            ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            # Validate payload bounds and optional gzip integrity before forwarding
+            _decompress_and_bound(raw_body, request.headers.get("content-encoding", ""))
+            content_type_hdr = request.headers.get("content-type", "")
+            content_encoding_hdr = request.headers.get("content-encoding", "")
+            fwd_sem = _get_loop_semaphore("_trace_forward_sem", TRACE_FORWARD_MAX_CONCURRENCY)
+
+            async def _bounded_forward() -> None:
+                async with fwd_sem:
+                    await active_sink.forward_traces_to_sidecar(
+                        raw_body, content_type_hdr, content_encoding_hdr
+                    )
+
+            task = asyncio.create_task(_bounded_forward(), name="agy-otel-trace-forward")
+            _trace_bg_tasks.add(task)
+            task.add_done_callback(_trace_bg_tasks.discard)
+            if ct == "application/x-protobuf" and Response is not None:
+                return Response(content=b"", status_code=200, media_type="application/x-protobuf")
+            return {"partialSuccess": {}}
 
     return router
 
@@ -1091,18 +1330,60 @@ BROKER_SIGNED_JWT_TTL_SEC = 12 * 60  # 12 minutes cache for 15-min signed SA JWT
 _BROKER_BINARY_OS_RE = re.compile(r"\A(?:darwin|linux|windows)\Z")
 _BROKER_BINARY_ARCH_RE = re.compile(r"\A(?:amd64|arm64)\Z")
 _BROKER_PACKAGE_FORMAT_RE = re.compile(r"\A[a-z0-9-]{1,64}\Z")
+BROKER_METADATA_TIMEOUT_SEC = 5.0
 _SAFE_RELAY_RESPONSE_HEADERS = (
     "cache-control",
     "content-disposition",
     "content-length",
     "etag",
     "location",
+    "retry-after",
+    "www-authenticate",
+    "x-agy-min-client-version",
     "x-content-type-options",
 )
+# Authenticated Gateway->Control Plane relay header (prevents X-AGY-Broker-Relay spoofing)
+RELAY_SECRET_HEADER = "X-AGY-Relay-Secret"
 # The relay signs in to the Control Plane with its own credential in `Authorization`, so a caller's
 # bearer token travels in this header instead. The Control Plane checks it like any other token.
 RELAYED_BEARER_HEADER = "X-AGY-Relayed-Bearer"
 _BEARER_VALUE_RE = re.compile(r"\A[\x21-\x7e]{1,8192}\Z")
+
+
+def _resolve_broker_relay_secret() -> str:
+    """Resolve shared relay secret from AGY_BROKER_RELAY_SECRET or deterministic HMAC of LITELLM_MASTER_KEY."""
+    explicit = (os.getenv("AGY_BROKER_RELAY_SECRET") or "").strip()
+    if explicit and not re.match(r"(?i)^placeholder[-_]", explicit):
+        return explicit
+    master_key = _get_expected_master_key()
+    if not master_key:
+        return ""
+    return hmac.new(
+        master_key.encode("utf-8"),
+        b"agy-broker-relay-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _extract_relay_forwarded_for(request: Any, req_headers: Mapping[str, str]) -> str:
+    """Extract validated caller IP to forward to Control Plane via X-Forwarded-For."""
+    try:
+        import custom_auth  # type: ignore[import-not-found]
+
+        caller_ip = custom_auth._extract_caller_ip(request, req_headers)
+        if caller_ip is not None:
+            return str(caller_ip)
+    except Exception:
+        pass
+    raw_xff = str(req_headers.get("x-forwarded-for") or "").strip()
+    if raw_xff:
+        for tok in reversed(raw_xff.split(",")):
+            cleaned = tok.strip().strip('"').strip("'")
+            try:
+                return str(ipaddress.ip_address(cleaned))
+            except ValueError:
+                continue
+    return ""
 
 
 def _extract_query_string(request: Any) -> str:
@@ -1214,6 +1495,26 @@ class BrokerRelayProxy:
         self._base_url = base_url
         self._iam_audience = iam_audience
         self._id_token_cache: Dict[str, Tuple[float, str]] = {}
+        self._token_lock: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = None
+
+    def _get_token_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._token_lock is None or self._token_lock[0] is not loop:
+            lock = asyncio.Lock()
+            self._token_lock = (loop, lock)
+            return lock
+        return self._token_lock[1]
+
+    async def aclose(self) -> None:
+        client = self._http_client
+        self._http_client = None
+        if client is not None and not getattr(client, "is_closed", False):
+            aclose_fn = getattr(client, "aclose", None)
+            if callable(aclose_fn):
+                try:
+                    await aclose_fn()
+                except Exception:
+                    pass
 
     def _get_http_client(self) -> Any:
         if self._http_client is not None and not getattr(self._http_client, "is_closed", False):
@@ -1226,113 +1527,180 @@ class BrokerRelayProxy:
         self._http_client = httpx.AsyncClient(timeout=60.0, follow_redirects=False)
         return self._http_client
 
-    async def get_id_token(self, audience: str) -> str:
+    @staticmethod
+    def _metadata_request_kwargs(client: Any) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {}
+        try:
+            sig = inspect.signature(client.request)
+            if "timeout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["timeout"] = BROKER_METADATA_TIMEOUT_SEC
+        except (TypeError, ValueError):
+            pass
+        return kwargs
+
+    async def get_id_token(self, audience: str, *, force_refresh: bool = False) -> str:
         """Fetch and cache (45m TTL) a GCE metadata ID token for Cloud Run IAM upstream auth."""
         now_mono = time.monotonic()
-        cached = self._id_token_cache.get(audience)
-        if cached is not None and (now_mono - cached[0]) < BROKER_ID_TOKEN_TTL_SEC:
-            return cached[1]
+        if not force_refresh:
+            cached = self._id_token_cache.get(audience)
+            if cached is not None and (now_mono - cached[0]) < BROKER_ID_TOKEN_TTL_SEC:
+                return cached[1]
 
-        client = self._get_http_client()
-        meta_url = f"{GCE_METADATA_IDENTITY_URL}?audience={quote(audience, safe='')}&format=full"
-        try:
-            resp = await client.request(
-                "GET",
-                meta_url,
-                headers={"Metadata-Flavor": "Google"},
-            )
-        except Exception as exc:
-            logger.warning("Failed to fetch GCE metadata ID token for broker relay: %s", exc)
-            raise HTTPException(
-                status_code=502,
-                detail="Failed to obtain upstream Control Plane IAM ID token.",
-            ) from exc
+        async with self._get_token_lock():
+            now_mono = time.monotonic()
+            if not force_refresh:
+                cached = self._id_token_cache.get(audience)
+                if cached is not None and (now_mono - cached[0]) < BROKER_ID_TOKEN_TTL_SEC:
+                    return cached[1]
 
-        status_code = int(getattr(resp, "status_code", 0) or 0)
-        raw_content = getattr(resp, "content", None)
-        if isinstance(raw_content, (bytes, bytearray)):
-            token_text = raw_content.decode("utf-8", errors="replace").strip()
-        else:
-            token_text = str(getattr(resp, "text", "") or "").strip()
+            client = self._get_http_client()
+            meta_url = f"{GCE_METADATA_IDENTITY_URL}?audience={quote(audience, safe='')}&format=full"
+            extra_kw = self._metadata_request_kwargs(client)
+            try:
+                resp = await client.request(
+                    "GET",
+                    meta_url,
+                    headers={"Metadata-Flavor": "Google"},
+                    **extra_kw,
+                )
+            except Exception as exc:
+                logger.warning("Failed to fetch GCE metadata ID token for broker relay: %s", exc)
+                raise HTTPException(
+                    status_code=502,
+                    detail="Failed to obtain upstream Control Plane IAM ID token.",
+                ) from exc
 
-        if status_code != 200 or not token_text:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Metadata server returned HTTP {status_code} while minting IAM ID token.",
-            )
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            raw_content = getattr(resp, "content", None)
+            if isinstance(raw_content, (bytes, bytearray)):
+                token_text = raw_content.decode("utf-8", errors="replace").strip()
+            else:
+                token_text = str(getattr(resp, "text", "") or "").strip()
 
-        self._id_token_cache[audience] = (now_mono, token_text)
-        return token_text
+            if status_code != 200 or not token_text:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Metadata server returned HTTP {status_code} while minting IAM ID token.",
+                )
 
-    async def get_signed_iap_jwt(self, base_url: str) -> str:
+            self._id_token_cache[audience] = (now_mono, token_text)
+            return token_text
+
+    async def get_signed_iap_jwt(self, base_url: str, *, force_refresh: bool = False) -> str:
         """Mint and cache (12m TTL) a self-signed SA JWT (`aud=<url>/*`) accepted by Cloud Run IAP."""
         aud = f"{base_url.rstrip('/')}/*"
         cache_key = f"signed_jwt:{aud}"
         now_mono = time.monotonic()
-        cached = self._id_token_cache.get(cache_key)
-        if cached is not None and (now_mono - cached[0]) < BROKER_SIGNED_JWT_TTL_SEC:
-            return cached[1]
+        if not force_refresh:
+            cached = self._id_token_cache.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < BROKER_SIGNED_JWT_TTL_SEC:
+                return cached[1]
 
-        client = self._get_http_client()
-        try:
-            email_resp = await client.request(
-                "GET", GCE_METADATA_EMAIL_URL, headers={"Metadata-Flavor": "Google"}
-            )
-            tok_resp = await client.request(
-                "GET", GCE_METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}
-            )
-            sa_email = (
-                email_resp.content.decode("utf-8", errors="replace").strip()
-                if isinstance(getattr(email_resp, "content", None), (bytes, bytearray))
-                else str(getattr(email_resp, "text", "") or "").strip()
-            )
-            tok_raw = (
-                tok_resp.content.decode("utf-8", errors="replace")
-                if isinstance(getattr(tok_resp, "content", None), (bytes, bytearray))
-                else str(getattr(tok_resp, "text", "") or "")
-            )
-            access_token = json.loads(tok_raw).get("access_token", "")
-            if not sa_email or not access_token:
-                raise RuntimeError("Missing SA email or metadata access_token")
+        async with self._get_token_lock():
+            now_mono = time.monotonic()
+            if not force_refresh:
+                cached = self._id_token_cache.get(cache_key)
+                if cached is not None and (now_mono - cached[0]) < BROKER_SIGNED_JWT_TTL_SEC:
+                    return cached[1]
 
-            now_s = int(time.time())
-            claim = json.dumps({
-                "iss": sa_email,
-                "sub": sa_email,
-                "aud": aud,
-                "iat": now_s,
-                "exp": now_s + 900,
-            })
-            sign_url = (
-                f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
-                f"{quote(sa_email, safe='')}:signJwt"
-            )
-            sign_resp = await client.request(
-                "POST",
-                sign_url,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": "application/json",
-                },
-                content=json.dumps({"payload": claim}).encode("utf-8"),
-            )
-            sign_raw = (
-                sign_resp.content.decode("utf-8", errors="replace")
-                if isinstance(getattr(sign_resp, "content", None), (bytes, bytearray))
-                else str(getattr(sign_resp, "text", "") or "")
-            )
-            signed_jwt = str(json.loads(sign_raw).get("signedJwt") or "").strip()
-            if int(getattr(sign_resp, "status_code", 0) or 0) != 200 or not signed_jwt:
-                raise RuntimeError(f"signJwt HTTP {getattr(sign_resp, 'status_code', 0)}: {sign_raw[:200]}")
-        except Exception as exc:
-            logger.warning("Failed to mint Cloud Run IAP signed SA JWT for broker relay: %s", exc)
-            raise HTTPException(
-                status_code=502,
-                detail="Failed to mint upstream Control Plane IAP JWT.",
-            ) from exc
+            client = self._get_http_client()
+            extra_kw = self._metadata_request_kwargs(client)
+            try:
+                email_resp = await client.request(
+                    "GET", GCE_METADATA_EMAIL_URL, headers={"Metadata-Flavor": "Google"}, **extra_kw
+                )
+                tok_resp = await client.request(
+                    "GET", GCE_METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}, **extra_kw
+                )
+                sa_email = (
+                    email_resp.content.decode("utf-8", errors="replace").strip()
+                    if isinstance(getattr(email_resp, "content", None), (bytes, bytearray))
+                    else str(getattr(email_resp, "text", "") or "").strip()
+                )
+                tok_raw = (
+                    tok_resp.content.decode("utf-8", errors="replace")
+                    if isinstance(getattr(tok_resp, "content", None), (bytes, bytearray))
+                    else str(getattr(tok_resp, "text", "") or "")
+                )
+                access_token = json.loads(tok_raw).get("access_token", "")
+                if not sa_email or not access_token:
+                    raise RuntimeError("Missing SA email or metadata access_token")
 
-        self._id_token_cache[cache_key] = (now_mono, signed_jwt)
-        return signed_jwt
+                now_s = int(time.time())
+                claim = json.dumps({
+                    "iss": sa_email,
+                    "sub": sa_email,
+                    "aud": aud,
+                    "iat": now_s,
+                    "exp": now_s + 900,
+                })
+                sign_url = (
+                    f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+                    f"{quote(sa_email, safe='')}:signJwt"
+                )
+                sign_resp = await client.request(
+                    "POST",
+                    sign_url,
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
+                    },
+                    content=json.dumps({"payload": claim}).encode("utf-8"),
+                    **extra_kw,
+                )
+                sign_raw = (
+                    sign_resp.content.decode("utf-8", errors="replace")
+                    if isinstance(getattr(sign_resp, "content", None), (bytes, bytearray))
+                    else str(getattr(sign_resp, "text", "") or "")
+                )
+                signed_jwt = str(json.loads(sign_raw).get("signedJwt") or "").strip()
+                if int(getattr(sign_resp, "status_code", 0) or 0) != 200 or not signed_jwt:
+                    raise RuntimeError(f"signJwt HTTP {getattr(sign_resp, 'status_code', 0)}: {sign_raw[:200]}")
+            except Exception as exc:
+                logger.warning("Failed to mint Cloud Run IAP signed SA JWT for broker relay: %s", exc)
+                raise HTTPException(
+                    status_code=502,
+                    detail="Failed to mint upstream Control Plane IAP JWT.",
+                ) from exc
+
+            self._id_token_cache[cache_key] = (now_mono, signed_jwt)
+            return signed_jwt
+
+    async def _attach_upstream_auth(
+        self,
+        upstream_headers: Dict[str, str],
+        *,
+        base_url: str,
+        iam_audience: str,
+        use_iap_signed_jwt: bool,
+        forward_broker_token: bool,
+        broker_token: Optional[str],
+        req_headers: Mapping[str, str],
+        force_refresh: bool = False,
+    ) -> bool:
+        """Attach Control Plane upstream auth header. Returns True if Gateway IAM/IAP token was used."""
+        if use_iap_signed_jwt:
+            sig = inspect.signature(self.get_signed_iap_jwt)
+            if "force_refresh" in sig.parameters:
+                signed_jwt = await self.get_signed_iap_jwt(base_url, force_refresh=force_refresh)
+            else:
+                signed_jwt = await self.get_signed_iap_jwt(base_url)
+            upstream_headers["Authorization"] = f"Bearer {signed_jwt}"
+            return True
+        if iam_audience:
+            sig = inspect.signature(self.get_id_token)
+            if "force_refresh" in sig.parameters:
+                id_token = await self.get_id_token(iam_audience, force_refresh=force_refresh)
+            else:
+                id_token = await self.get_id_token(iam_audience)
+            upstream_headers["Authorization"] = f"Bearer {id_token}"
+            return True
+        if forward_broker_token and broker_token:
+            inbound_auth = req_headers.get("authorization", "")
+            upstream_headers["Authorization"] = inbound_auth if inbound_auth else f"Bearer {broker_token}"
+        return False
 
     async def fetch_broker_jwks_json(self) -> Optional[str]:
         """Fetch Control Plane ES256 public JWKS over HTTP(S) as a fail-safe fallback when Redis lacks `agy:broker:jwks`."""
@@ -1358,6 +1726,9 @@ class BrokerRelayProxy:
             "Accept": "application/json",
             "X-AGY-Broker-Relay": "true",
         }
+        relay_secret = _resolve_broker_relay_secret()
+        if relay_secret:
+            headers[RELAY_SECRET_HEADER] = relay_secret
         try:
             if use_iap_signed_jwt:
                 signed_jwt = await self.get_signed_iap_jwt(base_url)
@@ -1422,8 +1793,10 @@ class BrokerRelayProxy:
             or iam_audience.endswith("/*")
         )
 
+        eff_method = method.upper()
         raw_body: Optional[bytes] = None
-        if method.upper() != "GET":
+        if eff_method not in ("GET", "HEAD"):
+            _check_content_length_bound(request, max_body_bytes, "Broker relay")
             raw_body = await _read_relay_body(request, max_body_bytes)
             if raw_body is None:
                 raise HTTPException(
@@ -1436,6 +1809,12 @@ class BrokerRelayProxy:
         upstream_headers: Dict[str, str] = {
             "X-AGY-Broker-Relay": "true",
         }
+        relay_secret = _resolve_broker_relay_secret()
+        if relay_secret:
+            upstream_headers[RELAY_SECRET_HEADER] = relay_secret
+        forwarded_ip = _extract_relay_forwarded_for(request, req_headers)
+        if forwarded_ip:
+            upstream_headers["X-Forwarded-For"] = forwarded_ip
         if req_headers.get("dpop"):
             upstream_headers["DPoP"] = req_headers["dpop"]
         if req_headers.get("content-type"):
@@ -1457,30 +1836,32 @@ class BrokerRelayProxy:
             upstream_headers[RELAYED_BEARER_HEADER] = relayed_bearer
         upstream_headers.update(extra_request_headers or {})
 
-        if use_iap_signed_jwt:
-            signed_jwt = await self.get_signed_iap_jwt(base_url)
-            upstream_headers["Authorization"] = f"Bearer {signed_jwt}"
-        elif iam_audience:
-            id_token = await self.get_id_token(iam_audience)
-            upstream_headers["Authorization"] = f"Bearer {id_token}"
-        elif forward_broker_token and broker_token:
-            inbound_auth = req_headers.get("authorization", "")
-            upstream_headers["Authorization"] = inbound_auth if inbound_auth else f"Bearer {broker_token}"
+        used_gateway_iam = await self._attach_upstream_auth(
+            upstream_headers,
+            base_url=base_url,
+            iam_audience=iam_audience,
+            use_iap_signed_jwt=use_iap_signed_jwt,
+            forward_broker_token=forward_broker_token,
+            broker_token=broker_token,
+            req_headers=req_headers,
+            force_refresh=False,
+        )
 
         qs = _extract_query_string(request)
         target_url = f"{base_url}{upstream_path}" + (f"?{qs}" if qs else "")
 
         client = self._get_http_client()
+        effective_stream_binary = stream_binary and eff_method != "HEAD"
 
         # Stream large binary artifacts (.vsix, .deb, .rpm, .pkg, .msi, native binaries)
         # without buffering whole payloads in Gateway RAM when the HTTP client supports streaming.
         if (
-            stream_binary
+            effective_stream_binary
             and StreamingResponse is not None
             and callable(getattr(client, "build_request", None))
             and callable(getattr(client, "send", None))
         ):
-            try:
+            async def _send_stream_once() -> Any:
                 build_kwargs: Dict[str, Any] = {
                     "headers": upstream_headers,
                     "content": raw_body,
@@ -1491,7 +1872,7 @@ class BrokerRelayProxy:
                         build_kwargs["timeout"] = BROKER_RELAY_DOWNLOAD_TIMEOUT_SEC
                 except (TypeError, ValueError):
                     pass
-                built_req = client.build_request(method.upper(), target_url, **build_kwargs)
+                built_req = client.build_request(eff_method, target_url, **build_kwargs)
                 send_kwargs: Dict[str, Any] = {"stream": True}
                 try:
                     send_sig = inspect.signature(client.send)
@@ -1499,11 +1880,43 @@ class BrokerRelayProxy:
                         send_kwargs["follow_redirects"] = False
                 except (TypeError, ValueError):
                     pass
-                resp = await client.send(built_req, **send_kwargs)
+                return await client.send(built_req, **send_kwargs)
+
+            try:
+                resp = await _send_stream_once()
+                resp_status_init = int(getattr(resp, "status_code", 200) or 200)
+                resp_hdrs_init = {
+                    str(k).strip().lower(): str(v).strip()
+                    for k, v in (getattr(resp, "headers", None) or {}).items()
+                }
+                resp_ct_init = resp_hdrs_init.get("content-type", "").split(";", 1)[0].strip().lower()
+                stream_auth_retry = (
+                    resp_hdrs_init.get("x-goog-iap-generated-response", "").lower() == "true"
+                    or resp_status_init == 503
+                    or (
+                        resp_status_init == 401
+                        and resp_ct_init not in ("application/json", "application/scim+json")
+                    )
+                )
+                if used_gateway_iam and stream_auth_retry:
+                    aclose_first = getattr(resp, "aclose", None)
+                    if callable(aclose_first):
+                        await aclose_first()
+                    await self._attach_upstream_auth(
+                        upstream_headers,
+                        base_url=base_url,
+                        iam_audience=iam_audience,
+                        use_iap_signed_jwt=use_iap_signed_jwt,
+                        forward_broker_token=forward_broker_token,
+                        broker_token=broker_token,
+                        req_headers=req_headers,
+                        force_refresh=True,
+                    )
+                    resp = await _send_stream_once()
             except HTTPException:
                 raise
             except Exception as exc:
-                logger.warning("Broker relay streaming upstream %s %s failed: %s", method, upstream_path, exc)
+                logger.warning("Broker relay streaming upstream %s %s failed: %s", eff_method, upstream_path, exc)
                 raise HTTPException(
                     status_code=502,
                     detail="Control Plane broker upstream is temporarily unreachable.",
@@ -1525,6 +1938,14 @@ class BrokerRelayProxy:
                 aclose = getattr(resp, "aclose", None)
                 if callable(aclose):
                     await aclose()
+
+            if resp_headers_lower.get("x-goog-iap-generated-response", "").lower() == "true":
+                await _close_resp()
+                logger.error("IAP refused broker relay credential for %s %s (HTTP %s)", eff_method, upstream_path, status_code)
+                raise HTTPException(
+                    status_code=502,
+                    detail="Control Plane upstream IAP authentication failed.",
+                )
 
             if status_code >= 300:
                 try:
@@ -1576,11 +1997,20 @@ class BrokerRelayProxy:
                             continue
                         total += len(chunk)
                         if total > max_download_bytes:
-                            raise HTTPException(
-                                status_code=502,
-                                detail=f"Upstream artifact stream exceeded {max_download_bytes} bytes limit.",
+                            logger.warning(
+                                "Broker relay stream for %s exceeded %d bytes mid-body; terminating cleanly.",
+                                upstream_path,
+                                max_download_bytes,
                             )
+                            return
                         yield bytes(chunk)
+                except Exception as stream_exc:
+                    logger.warning(
+                        "Broker relay upstream stream error mid-body for %s: %s",
+                        upstream_path,
+                        stream_exc,
+                    )
+                    return
                 finally:
                     await _close_resp()
 
@@ -1604,14 +2034,46 @@ class BrokerRelayProxy:
 
         try:
             resp = await client.request(
-                method.upper(),
+                eff_method,
                 target_url,
                 **request_kwargs,
             )
+            init_status = int(getattr(resp, "status_code", 200) or 200)
+            init_hdrs = {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in (getattr(resp, "headers", None) or {}).items()
+            }
+            init_ct = init_hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+            is_iap_or_infra_auth_retry = (
+                init_hdrs.get("x-goog-iap-generated-response", "").lower() == "true"
+                or init_status == 503
+                or (
+                    init_status == 401
+                    and init_ct not in ("application/json", "application/scim+json")
+                )
+            )
+            if used_gateway_iam and is_iap_or_infra_auth_retry:
+                # Single retry with force-refreshed IAM/IAP token on 401/503/IAP rejection
+                await self._attach_upstream_auth(
+                    upstream_headers,
+                    base_url=base_url,
+                    iam_audience=iam_audience,
+                    use_iap_signed_jwt=use_iap_signed_jwt,
+                    forward_broker_token=forward_broker_token,
+                    broker_token=broker_token,
+                    req_headers=req_headers,
+                    force_refresh=True,
+                )
+                request_kwargs["headers"] = upstream_headers
+                resp = await client.request(
+                    eff_method,
+                    target_url,
+                    **request_kwargs,
+                )
         except HTTPException:
             raise
         except Exception as exc:
-            logger.warning("Broker relay upstream %s %s failed: %s", method, upstream_path, exc)
+            logger.warning("Broker relay upstream %s %s failed: %s", eff_method, upstream_path, exc)
             raise HTTPException(
                 status_code=502,
                 detail="Control Plane broker upstream is temporarily unreachable.",
@@ -1621,25 +2083,40 @@ class BrokerRelayProxy:
         resp_headers_lower = {
             str(k).strip().lower(): str(v).strip() for k, v in resp_headers_raw.items()
         }
+        status_code = int(getattr(resp, "status_code", 200) or 200)
+        if resp_headers_lower.get("x-goog-iap-generated-response", "").lower() == "true":
+            logger.error(
+                "IAP refused broker relay credential for %s %s (HTTP %s)",
+                eff_method,
+                upstream_path,
+                status_code,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Control Plane upstream IAP authentication failed.",
+            )
+
         raw_ct = resp_headers_lower.get("content-type", "")
         media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else None
         out_headers = _relay_response_headers(
             resp_headers_lower, (*_SAFE_RELAY_RESPONSE_HEADERS, *extra_response_headers)
         )
 
-        raw_resp_content = getattr(resp, "content", None)
-        if isinstance(raw_resp_content, (bytes, bytearray)):
-            content_bytes = bytes(raw_resp_content)
+        if eff_method == "HEAD":
+            content_bytes = b""
         else:
-            content_bytes = str(getattr(resp, "text", "") or "").encode("utf-8")
+            raw_resp_content = getattr(resp, "content", None)
+            if isinstance(raw_resp_content, (bytes, bytearray)):
+                content_bytes = bytes(raw_resp_content)
+            else:
+                content_bytes = str(getattr(resp, "text", "") or "").encode("utf-8")
 
-        if stream_binary and len(content_bytes) > max_download_bytes:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Upstream artifact exceeds {max_download_bytes} bytes limit.",
-            )
+            if stream_binary and len(content_bytes) > max_download_bytes:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Upstream artifact exceeds {max_download_bytes} bytes limit.",
+                )
 
-        status_code = int(getattr(resp, "status_code", 200) or 200)
         if Response is not None:
             return Response(
                 content=content_bytes,
@@ -1665,55 +2142,83 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     router = APIRouter(prefix="/agy-broker", tags=["Antigravity Broker Relay"])
     active_proxy = proxy or _default_broker_relay
 
-    @router.get("/setup/install.sh")
-    async def relay_setup_install_sh(request: Request) -> Any:
-        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/install.sh")
-
-    @router.get("/setup/install.ps1")
-    async def relay_setup_install_ps1(request: Request) -> Any:
-        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/install.ps1")
-
-    @router.get("/setup/uninstall.sh")
-    async def relay_setup_uninstall_sh(request: Request) -> Any:
-        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/uninstall.sh")
-
-    @router.get("/setup/uninstall.ps1")
-    async def relay_setup_uninstall_ps1(request: Request) -> Any:
-        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/uninstall.ps1")
-
-    @router.get("/setup/checksums.txt")
-    async def relay_setup_checksums_txt(request: Request) -> Any:
-        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/checksums.txt")
-
-    @router.get("/setup/manifest")
-    async def relay_setup_manifest(request: Request) -> Any:
-        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/manifest")
-
-    @router.get("/setup/extension.vsix")
-    async def relay_setup_extension_vsix(request: Request) -> Any:
-        return await active_proxy.forward(
+    async def _guarded_forward(request: Request, **kwargs: Any) -> Any:
+        await _enforce_endpoint_rate_limit(
             request,
-            method="GET",
+            bucket_prefix="broker",
+            limit_per_min=BROKER_RELAY_RATE_LIMIT_PER_MIN,
+            counter_slot="_broker_rate_counter",
+        )
+        sem = _get_loop_semaphore("_broker_concurrency_sem", BROKER_RELAY_MAX_CONCURRENCY)
+        async with sem:
+            return await active_proxy.forward(request, **kwargs)
+
+    def _req_method_or_get(request: Any) -> str:
+        raw_m = getattr(request, "method", None)
+        m = str(raw_m or "GET").strip().upper()
+        return m if m in ("GET", "HEAD") else "GET"
+
+    @router.api_route("/setup/install.sh", methods=["GET", "HEAD"])
+    async def relay_setup_install_sh(request: Request) -> Any:
+        return await _guarded_forward(
+            request, method=_req_method_or_get(request), upstream_path="/api/v1/setup/install.sh"
+        )
+
+    @router.api_route("/setup/install.ps1", methods=["GET", "HEAD"])
+    async def relay_setup_install_ps1(request: Request) -> Any:
+        return await _guarded_forward(
+            request, method=_req_method_or_get(request), upstream_path="/api/v1/setup/install.ps1"
+        )
+
+    @router.api_route("/setup/uninstall.sh", methods=["GET", "HEAD"])
+    async def relay_setup_uninstall_sh(request: Request) -> Any:
+        return await _guarded_forward(
+            request, method=_req_method_or_get(request), upstream_path="/api/v1/setup/uninstall.sh"
+        )
+
+    @router.api_route("/setup/uninstall.ps1", methods=["GET", "HEAD"])
+    async def relay_setup_uninstall_ps1(request: Request) -> Any:
+        return await _guarded_forward(
+            request, method=_req_method_or_get(request), upstream_path="/api/v1/setup/uninstall.ps1"
+        )
+
+    @router.api_route("/setup/checksums.txt", methods=["GET", "HEAD"])
+    async def relay_setup_checksums_txt(request: Request) -> Any:
+        return await _guarded_forward(
+            request, method=_req_method_or_get(request), upstream_path="/api/v1/setup/checksums.txt"
+        )
+
+    @router.api_route("/setup/manifest", methods=["GET", "HEAD"])
+    async def relay_setup_manifest(request: Request) -> Any:
+        return await _guarded_forward(
+            request, method=_req_method_or_get(request), upstream_path="/api/v1/setup/manifest"
+        )
+
+    @router.api_route("/setup/extension.vsix", methods=["GET", "HEAD"])
+    async def relay_setup_extension_vsix(request: Request) -> Any:
+        return await _guarded_forward(
+            request,
+            method=_req_method_or_get(request),
             upstream_path="/api/v1/setup/extension.vsix",
             stream_binary=True,
         )
 
-    @router.get("/setup/package/{pkg_format}")
+    @router.api_route("/setup/package/{pkg_format}", methods=["GET", "HEAD"])
     async def relay_setup_package(pkg_format: str, request: Request) -> Any:
         if not _BROKER_PACKAGE_FORMAT_RE.match(pkg_format or ""):
             raise HTTPException(
                 status_code=400,
                 detail="Unsupported package format.",
             )
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request,
-            method="GET",
+            method=_req_method_or_get(request),
             upstream_path=f"/api/v1/setup/package/{pkg_format}",
             stream_binary=True,
             extra_response_headers=("location",),
         )
 
-    @router.get("/setup/binary/{os_name}/{arch}")
+    @router.api_route("/setup/binary/{os_name}/{arch}", methods=["GET", "HEAD"])
     async def relay_setup_binary(os_name: str, arch: str, request: Request) -> Any:
         if not _BROKER_BINARY_OS_RE.match(os_name or "") or not _BROKER_BINARY_ARCH_RE.match(
             arch or ""
@@ -1722,56 +2227,64 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
                 status_code=400,
                 detail="Unsupported binary os or architecture.",
             )
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request,
-            method="GET",
+            method=_req_method_or_get(request),
             upstream_path=f"/api/v1/setup/binary/{os_name}/{arch}",
             stream_binary=True,
         )
 
     @router.get("/jwks.json")
     async def relay_broker_jwks(request: Request) -> Any:
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request, method="GET", upstream_path="/api/v1/broker/.well-known/jwks.json"
         )
 
     @router.get("/.well-known/jwks.json")
     async def relay_broker_well_known_jwks(request: Request) -> Any:
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request, method="GET", upstream_path="/api/v1/broker/.well-known/jwks.json"
         )
 
     @router.post("/device/start")
     async def relay_broker_device_start(request: Request) -> Any:
-        return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/device/start")
+        return await _guarded_forward(
+            request, method="POST", upstream_path="/api/v1/broker/device/start"
+        )
 
     @router.get("/device/poll")
     async def relay_broker_device_poll(request: Request) -> Any:
-        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/broker/device/poll")
+        return await _guarded_forward(
+            request, method="GET", upstream_path="/api/v1/broker/device/poll"
+        )
 
     @router.post("/device/complete")
     async def relay_broker_device_complete(request: Request) -> Any:
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request, method="POST", upstream_path="/api/v1/broker/device/complete"
         )
 
     @router.post("/device/complete-bootstrap")
     async def relay_broker_device_complete_bootstrap(request: Request) -> Any:
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request, method="POST", upstream_path="/api/v1/broker/device/complete-bootstrap"
         )
 
     @router.post("/token")
     async def relay_broker_token(request: Request) -> Any:
-        return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/token")
+        return await _guarded_forward(
+            request, method="POST", upstream_path="/api/v1/broker/token"
+        )
 
     @router.post("/revoke")
     async def relay_broker_revoke(request: Request) -> Any:
-        return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/revoke")
+        return await _guarded_forward(
+            request, method="POST", upstream_path="/api/v1/broker/revoke"
+        )
 
     @router.get("/me/usage")
     async def relay_broker_me_usage(request: Request) -> Any:
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request,
             method="GET",
             upstream_path="/api/v1/broker/me/usage",
@@ -1780,7 +2293,7 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
 
     @router.post("/me/topups")
     async def relay_broker_me_topups(request: Request) -> Any:
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request,
             method="POST",
             upstream_path="/api/v1/broker/me/topups",
@@ -1789,10 +2302,12 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
 
     @router.post("/workload-exchange")
     async def relay_broker_workload_exchange(request: Request) -> Any:
-        return await active_proxy.forward(
+        bearer = _extract_caller_bearer(getattr(request, "headers", None))
+        return await _guarded_forward(
             request,
             method="POST",
             upstream_path="/api/v1/broker/workload-exchange",
+            relayed_bearer=bearer,
         )
 
     @router.post("/internal/alerts")
@@ -1808,7 +2323,7 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
                 detail="A sign-in token is required.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return await active_proxy.forward(
+        return await _guarded_forward(
             request,
             method="POST",
             upstream_path="/api/v1/internal/alerts/ingest",
@@ -2189,6 +2704,27 @@ class _AdminUiLockdownASGI:
         self._auth_fn = auth_fn
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if isinstance(scope, Mapping) and scope.get("type") == "lifespan":
+            async def _wrapped_receive() -> Any:
+                msg = await receive()
+                if isinstance(msg, Mapping) and msg.get("type") == "lifespan.shutdown":
+                    try:
+                        await shutdown_gateway_resources()
+                    except Exception as exc:
+                        logger.warning("Gateway lifespan shutdown cleanup error: %s", exc)
+                return msg
+
+            async def _wrapped_send(msg: Any) -> None:
+                if isinstance(msg, Mapping) and msg.get("type") == "lifespan.startup.complete":
+                    try:
+                        start_router_sync_listener(force=False)
+                    except Exception as exc:
+                        logger.warning("Gateway lifespan router sync startup error: %s", exc)
+                await send(msg)
+
+            await self.app(scope, _wrapped_receive, _wrapped_send)
+            return
+
         if isinstance(scope, Mapping) and scope.get("type") == "http":
             raw_path = str(scope.get("path", ""))
             if is_scim_path(raw_path):
@@ -2213,7 +2749,7 @@ class _AdminUiLockdownASGI:
                 req = _AsgiRequest(scope, receive)
                 token = _extract_models_request_token(req)
                 if _is_master_key_token(token):
-                    if models_path == "/v1/models":
+                    if models_path in ("/v1/models", "/models", "/model/info", "/v1/model/info"):
                         await self.app(scope, receive, send)
                         return
                     status, payload = await _build_filtered_models_response(
@@ -2658,6 +3194,22 @@ def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
         )
 
     if (
+        status == 429
+        or "throttlingexception" in msg_lower
+        or "too many requests" in msg_lower
+        or "resource_exhausted" in msg_lower
+        or "quota" in msg_lower
+        or "limit: 0" in msg_lower
+        or "rate limit" in msg_lower
+    ):
+        return (
+            429,
+            "VERTEX_QUOTA_ZERO",
+            safe_msg,
+            "Check Vertex AI / provider quota allocation in the selected region and request a quota increase if the limit is 0.",
+        )
+
+    if (
         "bedrock" in msg_lower
         or "accessdeniedexception" in msg_lower
         or "not authorized to perform: bedrock" in msg_lower
@@ -2680,20 +3232,6 @@ def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
             "AZURE_API_VERSION_INVALID",
             safe_msg,
             "Verify the Azure OpenAI deployment name, resource endpoint URL, and supported api_version (e.g. 2024-10-21).",
-        )
-
-    if (
-        status == 429
-        or "resource_exhausted" in msg_lower
-        or "quota" in msg_lower
-        or "limit: 0" in msg_lower
-        or "rate limit" in msg_lower
-    ):
-        return (
-            429,
-            "VERTEX_QUOTA_ZERO",
-            safe_msg,
-            "Check Vertex AI / provider quota allocation in the selected region and request a quota increase if the limit is 0.",
         )
 
     if (
@@ -3013,10 +3551,83 @@ def _extract_stream_chunk_text(chunk: Any) -> str:
     return ""
 
 
+async def _refresh_llm_router_model_list_from_db(proxy_server: Any) -> bool:
+    """Refresh `llm_router.model_list` from Prisma DB (`LiteLLM_ProxyModelTable`) when available."""
+    llm_router = getattr(proxy_server, "llm_router", None)
+    prisma_client = getattr(proxy_server, "prisma_client", None)
+    if llm_router is None or prisma_client is None:
+        return False
+    db = getattr(prisma_client, "db", None)
+    table = getattr(db, "litellm_proxymodeltable", None) if db is not None else None
+    find_many = getattr(table, "find_many", None) if table is not None else None
+    if not callable(find_many):
+        return False
+
+    try:
+        rows = await find_many()
+    except Exception as exc:
+        logger.warning("Failed to query LiteLLM_ProxyModelTable for router reload: %s", exc)
+        return False
+
+    existing_list = getattr(llm_router, "model_list", None) or []
+    static_models: List[Dict[str, Any]] = []
+    for entry in existing_list:
+        if not isinstance(entry, Mapping):
+            continue
+        m_info = entry.get("model_info")
+        is_db = isinstance(m_info, Mapping) and bool(m_info.get("db_model"))
+        if not is_db:
+            static_models.append(dict(entry))
+
+    db_models: List[Dict[str, Any]] = []
+    for row in rows or []:
+        if isinstance(row, Mapping):
+            model_name = row.get("model_name")
+            litellm_params = row.get("litellm_params")
+            model_info = row.get("model_info")
+            model_id = row.get("model_id")
+        else:
+            model_name = getattr(row, "model_name", None)
+            litellm_params = getattr(row, "litellm_params", None)
+            model_info = getattr(row, "model_info", None)
+            model_id = getattr(row, "model_id", None)
+        if not model_name:
+            continue
+        if isinstance(litellm_params, str):
+            try:
+                litellm_params = json.loads(litellm_params)
+            except Exception:
+                litellm_params = {}
+        if isinstance(model_info, str):
+            try:
+                model_info = json.loads(model_info)
+            except Exception:
+                model_info = {}
+        info_dict = dict(model_info) if isinstance(model_info, Mapping) else {}
+        if model_id and "id" not in info_dict:
+            info_dict["id"] = str(model_id)
+        info_dict["db_model"] = True
+        db_models.append({
+            "model_name": str(model_name),
+            "litellm_params": dict(litellm_params) if isinstance(litellm_params, Mapping) else {},
+            "model_info": info_dict,
+        })
+
+    combined = static_models + db_models
+    set_model_list = getattr(llm_router, "set_model_list", None)
+    if callable(set_model_list):
+        res = set_model_list(combined)
+        if inspect.isawaitable(res):
+            await res
+        return True
+    llm_router.model_list = combined
+    return True
+
+
 async def _trigger_litellm_router_reload(
     router_reload_fn: Optional[Callable[[], Any]] = None,
 ) -> bool:
-    """Best-effort trigger of LiteLLM Proxy DB model reload across proxy_server/llm_router hooks."""
+    """Refresh LiteLLM Proxy DB models across `proxy_server`, `proxy_config`, and `llm_router`."""
     fn = router_reload_fn or _custom_router_reload_hook
     if callable(fn):
         try:
@@ -3033,7 +3644,12 @@ async def _trigger_litellm_router_reload(
         return False
 
     candidates: List[Any] = []
-    for attr in ("update_model_list_from_db", "refresh_model_list", "reload_models_from_db"):
+    for attr in (
+        "update_model_list_from_db",
+        "refresh_model_list",
+        "reload_models_from_db",
+        "_update_in_memory_models",
+    ):
         c = getattr(proxy_server, attr, None)
         if callable(c):
             candidates.append(c)
@@ -3070,7 +3686,8 @@ async def _trigger_litellm_router_reload(
         except Exception as exc:
             logger.debug("LiteLLM router reload candidate %s failed: %s", getattr(hook, "__name__", hook), exc)
             continue
-    return False
+
+    return await _refresh_llm_router_model_list_from_db(proxy_server)
 
 
 async def invalidate_local_caches(
@@ -3079,9 +3696,12 @@ async def invalidate_local_caches(
     reload_router: bool = False,
     router_reload_fn: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
-    """Evict local Secret Manager cache, clear hierarchical_budget._model_cache, and optionally reload router."""
+    """Evict ALL local Gateway caches (secrets, models, policies, allowlists, ops, users,
+    Model Armor ops, custom_auth identity/policy caches, and catalog scan cache) and optionally reload router."""
     evicted_secrets = 0
     model_cache_cleared = False
+    _clear_model_catalog_scan_cache()
+
     cb_mod = sys.modules.get("callbacks")
     if cb_mod is None:
         try:
@@ -3094,9 +3714,37 @@ async def invalidate_local_caches(
         if callable(inv_fn):
             evicted_secrets = int(inv_fn(secret_ref))
         hb = getattr(cb_mod, "hierarchical_budget", None)
-        if hb is not None and isinstance(getattr(hb, "_model_cache", None), dict):
-            hb._model_cache.clear()
-            model_cache_cleared = True
+        if hb is not None:
+            if isinstance(getattr(hb, "_model_cache", None), dict):
+                hb._model_cache.clear()
+                model_cache_cleared = True
+            if isinstance(getattr(hb, "_policy_cache", None), dict):
+                hb._policy_cache.clear()
+            if isinstance(getattr(hb, "_allowlist_cache", None), dict):
+                hb._allowlist_cache.clear()
+            if isinstance(getattr(hb, "_user_cache", None), dict):
+                hb._user_cache.clear()
+            if hasattr(hb, "_ops_cache"):
+                hb._ops_cache = None
+        ma_cb = getattr(cb_mod, "native_model_armor", None)
+        if ma_cb is not None and hasattr(ma_cb, "_ops_cache"):
+            ma_cb._ops_cache = None
+
+    ca_mod = sys.modules.get("custom_auth")
+    if ca_mod is None:
+        try:
+            import custom_auth as ca_mod  # type: ignore[import-not-found,no-redef]
+        except Exception:
+            ca_mod = None
+    if ca_mod is not None:
+        if isinstance(getattr(ca_mod, "_identity_cache", None), dict):
+            ca_mod._identity_cache.clear()
+        if hasattr(ca_mod, "_enforce_client_cache"):
+            ca_mod._enforce_client_cache = None
+        if hasattr(ca_mod, "_broker_enabled_cache"):
+            ca_mod._broker_enabled_cache = None
+        if hasattr(ca_mod, "_jwks_cache"):
+            ca_mod._jwks_cache = None
 
     router_reloaded = False
     if reload_router:
@@ -3164,6 +3812,39 @@ async def _resolve_shared_redis_client(explicit: Any = None) -> Any:
     raise RuntimeError("Redis client is unavailable")
 
 
+async def _create_pubsub_redis_client() -> Any:
+    """Create a dedicated Redis pub/sub client with `socket_timeout=None` (never reusing 2s-timeout clients)."""
+    import redis.asyncio as aioredis_mod  # type: ignore[import-not-found]
+
+    host = os.getenv("REDIS_HOST", "127.0.0.1")
+    port = int(os.getenv("REDIS_PORT", "6379"))
+    password = os.getenv("REDIS_PASSWORD") or None
+    use_ssl = os.getenv("REDIS_SSL", "true").lower() == "true"
+    redis_kwargs: Dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "password": password,
+        "ssl": use_ssl,
+        "decode_responses": True,
+        "socket_connect_timeout": 5,
+        "socket_timeout": None,
+        "health_check_interval": 30,
+        "retry_on_timeout": True,
+    }
+    if use_ssl:
+        ca_path = (os.getenv("REDIS_CA_CERT_PATH") or os.getenv("REDIS_SSL_CA_CERTS") or "").strip()
+        if not ca_path:
+            cb_mod = sys.modules.get("callbacks")
+            hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
+            resolver = getattr(hb, "_resolve_redis_ca_cert_path", None) if hb is not None else None
+            if callable(resolver):
+                ca_path = resolver() or ""
+        if ca_path:
+            redis_kwargs["ssl_ca_certs"] = ca_path
+            redis_kwargs["ssl_cert_reqs"] = "required"
+    return aioredis_mod.Redis(**redis_kwargs)
+
+
 async def _router_sync_listener_loop(
     *,
     redis_factory: Optional[Callable[[], Any]] = None,
@@ -3173,13 +3854,15 @@ async def _router_sync_listener_loop(
     backoff = 1.0
     while True:
         pubsub = None
+        dedicated_client = None
         try:
             if redis_factory is not None:
                 client = redis_factory()
                 if inspect.isawaitable(client):
                     client = await client
             else:
-                client = await _resolve_shared_redis_client()
+                dedicated_client = await _create_pubsub_redis_client()
+                client = dedicated_client
             pubsub_fn = getattr(client, "pubsub", None)
             if not callable(pubsub_fn):
                 logger.debug("Redis client does not support pubsub(); stopping router sync listener")
@@ -3222,6 +3905,71 @@ async def _router_sync_listener_loop(
                             pass
                         if close_attr in ("aclose", "close"):
                             break
+            if dedicated_client is not None:
+                for close_attr in ("aclose", "close"):
+                    close_fn = getattr(dedicated_client, close_attr, None)
+                    if callable(close_fn):
+                        try:
+                            res = close_fn()
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception:
+                            pass
+                        break
+
+
+async def shutdown_gateway_resources() -> None:
+    """Gracefully shut down background pub/sub sync, trace tasks, telemetry, httpx, and Redis clients."""
+    await stop_router_sync_listener()
+
+    if _trace_bg_tasks:
+        pending = [t for t in list(_trace_bg_tasks) if not t.done()]
+        if pending:
+            done, still_pending = await asyncio.wait(pending, timeout=2.0)
+            for t in still_pending:
+                t.cancel()
+            for t in still_pending:
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+            for t in done:
+                try:
+                    t.result()
+                except Exception:
+                    pass
+        _trace_bg_tasks.clear()
+
+    try:
+        await _default_broker_relay.aclose()
+    except Exception:
+        pass
+    try:
+        await _default_sink.aclose()
+    except Exception:
+        pass
+
+    cb_mod = sys.modules.get("callbacks")
+    if cb_mod is not None:
+        hb = getattr(cb_mod, "hierarchical_budget", None)
+        if hb is not None and callable(getattr(hb, "shutdown", None)):
+            try:
+                await hb.shutdown()
+            except Exception as exc:
+                logger.warning("Budget callback shutdown error: %s", exc)
+        ma_cb = getattr(cb_mod, "native_model_armor", None)
+        if ma_cb is not None and callable(getattr(ma_cb, "shutdown", None)):
+            try:
+                await ma_cb.shutdown()
+            except Exception as exc:
+                logger.warning("Model Armor callback shutdown error: %s", exc)
+
+    ca_mod = sys.modules.get("custom_auth")
+    if ca_mod is not None and callable(getattr(ca_mod, "shutdown", None)):
+        try:
+            await ca_mod.shutdown()
+        except Exception as exc:
+            logger.warning("custom_auth shutdown error: %s", exc)
 
 
 def start_router_sync_listener(
@@ -3268,7 +4016,7 @@ def start_router_sync_listener(
             _spawn_task()
 
         async def _on_shutdown() -> None:
-            await stop_router_sync_listener()
+            await shutdown_gateway_resources()
 
         try:
             add_handler("startup", _on_startup)
@@ -3540,9 +4288,11 @@ def build_internal_ops_router(
             "max_tokens": max_tokens,
             "timeout": 30,
             "num_retries": 0,
+            "drop_params": True,
         }
         if verify_streaming:
             completion_kwargs["stream"] = True
+            completion_kwargs["stream_options"] = {"include_usage": True}
 
         response_text = ""
         model_version: Optional[str] = None
@@ -3775,7 +4525,7 @@ def build_internal_ops_router(
 
 
 def is_filtered_models_list_path(raw_path: str) -> Optional[str]:
-    """Return canonical '/v1/models' or '/v1beta/models' for exact list-models paths, else None."""
+    """Return canonical filtered list-models path for OpenAI, GenAI, and LiteLLM model-info aliases."""
     cleaned = str(raw_path or "").split("?", 1)[0].strip()
     if not cleaned:
         return None
@@ -3785,10 +4535,15 @@ def is_filtered_models_list_path(raw_path: str) -> Optional[str]:
     if len(cleaned) > 1:
         cleaned = cleaned.rstrip("/")
     lower = cleaned.lower()
-    if lower == "/v1/models":
-        return "/v1/models"
-    if lower == "/v1beta/models":
-        return "/v1beta/models"
+    if lower in (
+        "/v1/models",
+        "/models",
+        "/model/info",
+        "/v1/model/info",
+        "/v1beta/models",
+        "/v1beta1/models",
+    ):
+        return lower
     return None
 
 
@@ -3954,8 +4709,46 @@ async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
     return hierarchy
 
 
+_MODEL_CATALOG_SCAN_CACHE_TTL_SEC = float(os.getenv("MODEL_CATALOG_SCAN_CACHE_TTL_SEC", "5.0"))
+_model_catalog_scan_cache: Dict[int, Tuple[float, Dict[str, Dict[str, str]]]] = {}
+
+
+def _clear_model_catalog_scan_cache() -> None:
+    _model_catalog_scan_cache.clear()
+
+
+def _load_config_yaml_model_names() -> List[str]:
+    """Read baseline callable model names from gateway/config.yaml for cold-start empty Redis fallback."""
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
+    if not os.path.isfile(cfg_path):
+        return []
+    try:
+        import yaml  # type: ignore[import-not-found]
+
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            parsed = yaml.safe_load(fh)
+        if not isinstance(parsed, Mapping):
+            return []
+        names: List[str] = []
+        for entry in parsed.get("model_list") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            m_name = str(entry.get("model_name") or "").strip()
+            if m_name and not m_name.lower().startswith("__agy_probe_") and m_name not in names:
+                names.append(m_name)
+        return names
+    except Exception:
+        return []
+
+
 async def _scan_redis_model_hashes(r: Any) -> Dict[str, Dict[str, str]]:
-    """Fetch all `agy:model:*` hashes from Redis safely (scan_iter -> keys -> test dict fallback)."""
+    """Fetch all `agy:model:*` hashes from Redis with pipelined HGETALL and a short 5s cache."""
+    now_mono = time.monotonic()
+    cache_key = id(r)
+    cached = _model_catalog_scan_cache.get(cache_key)
+    if cached is not None and now_mono < cached[0]:
+        return {k: dict(v) for k, v in cached[1].items()}
+
     keys: List[str] = []
     scan_iter = getattr(r, "scan_iter", None)
     if callable(scan_iter):
@@ -3977,16 +4770,54 @@ async def _scan_redis_model_hashes(r: Any) -> Dict[str, Dict[str, str]]:
         elif isinstance(getattr(r, "hashes", None), dict):
             keys = [k for k in r.hashes.keys() if isinstance(k, str) and k.startswith("agy:model:")]
 
-    models: Dict[str, Dict[str, str]] = {}
-    hgetall_fn = getattr(r, "hgetall", None)
-    if not callable(hgetall_fn):
-        return models
+    filtered_keys: List[Tuple[str, str]] = []
     for key in sorted(set(keys)):
         if not key.startswith("agy:model:"):
             continue
         model_id = key[len("agy:model:"):].strip()
         if not model_id or model_id.lower().startswith("__agy_probe_"):
             continue
+        filtered_keys.append((key, model_id))
+
+    models: Dict[str, Dict[str, str]] = {}
+    if not filtered_keys:
+        if len(_model_catalog_scan_cache) >= 32:
+            _model_catalog_scan_cache.clear()
+        _model_catalog_scan_cache[cache_key] = (
+            now_mono + _MODEL_CATALOG_SCAN_CACHE_TTL_SEC,
+            {},
+        )
+        return models
+
+    pipeline_fn = getattr(r, "pipeline", None)
+    if callable(pipeline_fn):
+        try:
+            pipe = pipeline_fn(transaction=False)
+            for key, _ in filtered_keys:
+                pipe.hgetall(key)
+            results = await pipe.execute()
+            for (_, model_id), raw in zip(filtered_keys, results):
+                if isinstance(raw, dict) and raw:
+                    models[model_id] = {
+                        (k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)): (
+                            v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+                        )
+                        for k, v in raw.items()
+                    }
+            if len(_model_catalog_scan_cache) >= 32:
+                _model_catalog_scan_cache.clear()
+            _model_catalog_scan_cache[cache_key] = (
+                now_mono + _MODEL_CATALOG_SCAN_CACHE_TTL_SEC,
+                {k: dict(v) for k, v in models.items()},
+            )
+            return models
+        except Exception:
+            models.clear()
+
+    hgetall_fn = getattr(r, "hgetall", None)
+    if not callable(hgetall_fn):
+        return models
+    for key, model_id in filtered_keys:
         raw = await hgetall_fn(key)
         if isinstance(raw, dict) and raw:
             models[model_id] = {
@@ -3995,6 +4826,12 @@ async def _scan_redis_model_hashes(r: Any) -> Dict[str, Dict[str, str]]:
                 )
                 for k, v in raw.items()
             }
+    if len(_model_catalog_scan_cache) >= 32:
+        _model_catalog_scan_cache.clear()
+    _model_catalog_scan_cache[cache_key] = (
+        now_mono + _MODEL_CATALOG_SCAN_CACHE_TTL_SEC,
+        {k: dict(v) for k, v in models.items()},
+    )
     return models
 
 
@@ -4085,31 +4922,47 @@ async def _build_filtered_models_response(
 
     router_models = _get_loaded_router_model_names()
     visible: List[Tuple[str, Dict[str, str]]] = []
-    for model_id in sorted(redis_models.keys()):
-        lower_id = model_id.lower()
-        if lower_id.startswith("__agy_probe_"):
-            continue
-        if router_models is not None and lower_id not in router_models:
-            continue
-        cfg = redis_models[model_id]
-        if not is_master:
-            if str(cfg.get("enabled", "false")).strip().lower() != "true":
+    if not redis_models:
+        # Cold-start graceful fallback before initial Control Plane Redis catalog sync:
+        # serve static baseline models from config.yaml (filtered by router & scope allowlist).
+        cold_start_names = _load_config_yaml_model_names()
+        if not cold_start_names and router_models is not None:
+            cold_start_names = sorted(router_models)
+        for model_id in sorted(cold_start_names):
+            lower_id = model_id.lower()
+            if lower_id.startswith("__agy_probe_"):
                 continue
-            lifecycle = str(cfg.get("lifecycle_status") or "active").strip().lower()
-            if lifecycle == "draft":
+            if router_models is not None and lower_id not in router_models:
                 continue
-            if str(cfg.get("last_live_test_status") or "").strip().lower() == "failed":
+            if not is_master and effective_allowed is not None and lower_id not in effective_allowed:
                 continue
-            if lifecycle == "pilot":
-                pilot_teams = cb_mod.HierarchicalBudgetCallback._parse_pilot_team_ids(cfg)
-                caller_team = hierarchy["team_id"] if hierarchy is not None else ""
-                if not pilot_teams or caller_team not in pilot_teams:
+            visible.append((model_id, {"provider": "google", "display_name": model_id}))
+    else:
+        for model_id in sorted(redis_models.keys()):
+            lower_id = model_id.lower()
+            if lower_id.startswith("__agy_probe_"):
+                continue
+            if router_models is not None and lower_id not in router_models:
+                continue
+            cfg = redis_models[model_id]
+            if not is_master:
+                if str(cfg.get("enabled", "false")).strip().lower() != "true":
                     continue
-            if effective_allowed is not None and lower_id not in effective_allowed:
-                continue
-        visible.append((model_id, cfg))
+                lifecycle = str(cfg.get("lifecycle_status") or "active").strip().lower()
+                if lifecycle == "draft":
+                    continue
+                if str(cfg.get("last_live_test_status") or "").strip().lower() == "failed":
+                    continue
+                if lifecycle == "pilot":
+                    pilot_teams = cb_mod.HierarchicalBudgetCallback._parse_pilot_team_ids(cfg)
+                    caller_team = hierarchy["team_id"] if hierarchy is not None else ""
+                    if not pilot_teams or caller_team not in pilot_teams:
+                        continue
+                if effective_allowed is not None and lower_id not in effective_allowed:
+                    continue
+            visible.append((model_id, cfg))
 
-    if models_path == "/v1beta/models":
+    if models_path in ("/v1beta/models", "/v1beta1/models"):
         return 200, {
             "models": [
                 {
@@ -4119,6 +4972,25 @@ async def _build_filtered_models_response(
                         "generateContent",
                         "streamGenerateContent",
                     ],
+                }
+                for model_id, cfg in visible
+            ]
+        }
+
+    if models_path in ("/model/info", "/v1/model/info"):
+        return 200, {
+            "data": [
+                {
+                    "model_name": model_id,
+                    "litellm_params": {
+                        "model": str(cfg.get("litellm_model") or model_id),
+                    },
+                    "model_info": {
+                        "id": model_id,
+                        "display_name": str(cfg.get("display_name") or model_id),
+                        "provider": str(cfg.get("provider") or "litellm"),
+                        "wire_protocol": str(cfg.get("wire_protocol") or "genai"),
+                    },
                 }
                 for model_id, cfg in visible
             ]
@@ -4137,6 +5009,91 @@ async def _build_filtered_models_response(
             for model_id, cfg in visible
         ],
     }
+
+
+def build_healthz_router(
+    *,
+    redis_client: Any = None,
+    db_check_fn: Optional[Callable[[], Any]] = None,
+) -> APIRouter:
+    """Create the `/healthz` readiness router verifying Redis and DB connectivity."""
+    router = APIRouter(tags=["Gateway Health"])
+
+    @router.get("/healthz")
+    async def gateway_healthz(request: Request) -> Any:
+        checks: Dict[str, str] = {}
+        healthy = True
+
+        redis_required = redis_client is not None or bool((os.getenv("REDIS_HOST") or "").strip())
+        if redis_required:
+            try:
+                r = await _resolve_shared_redis_client(redis_client)
+                ping_fn = getattr(r, "ping", None)
+                if callable(ping_fn):
+                    res = ping_fn()
+                    if inspect.isawaitable(res):
+                        res = await res
+                    if res is False:
+                        raise RuntimeError("Redis ping returned False")
+                checks["redis"] = "ok"
+            except Exception as exc:
+                checks["redis"] = f"error: {type(exc).__name__}"
+                healthy = False
+        else:
+            checks["redis"] = "unconfigured"
+
+        db_required = db_check_fn is not None or bool((os.getenv("DATABASE_URL") or "").strip())
+        if db_required:
+            try:
+                if db_check_fn is not None:
+                    res = db_check_fn()
+                    if inspect.isawaitable(res):
+                        res = await res
+                    if res is False:
+                        raise RuntimeError("DB readiness check returned False")
+                else:
+                    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+                    prisma_client = (
+                        getattr(proxy_server, "prisma_client", None)
+                        if proxy_server is not None
+                        else None
+                    )
+                    db = getattr(prisma_client, "db", None) if prisma_client is not None else None
+                    if db is None:
+                        raise RuntimeError("Prisma DB client not initialized")
+                    query_raw = getattr(db, "query_raw", None)
+                    is_connected = getattr(db, "is_connected", None)
+                    if callable(query_raw):
+                        await query_raw("SELECT 1")
+                    elif callable(is_connected) and not is_connected():
+                        raise RuntimeError("Prisma DB client disconnected")
+                checks["database"] = "ok"
+            except Exception as exc:
+                checks["database"] = f"error: {type(exc).__name__}"
+                healthy = False
+        else:
+            checks["database"] = "unconfigured"
+
+        payload = {"status": "ok" if healthy else "degraded", "checks": checks}
+        status_code = 200 if healthy else 503
+        if JSONResponse is not None:
+            return JSONResponse(payload, status_code=status_code)
+        if Response is not None:
+            return Response(
+                content=json.dumps(payload),
+                status_code=status_code,
+                media_type="application/json",
+            )
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            status_code=status_code,
+            content=json.dumps(payload).encode("utf-8"),
+            media_type="application/json",
+            headers={"content-type": "application/json"},
+        )
+
+    return router
 
 
 def register_admin_lockdown_middleware(app: Any) -> bool:
@@ -4215,6 +5172,9 @@ def try_register_routes() -> bool:
         logger.info(
             "Registered Antigravity internal ops routes: /agy-internal/model-probe, /agy-internal/secret-check, /agy-internal/cache-invalidate, /agy-internal/pricing-hints"
         )
+    if "/healthz" not in existing_paths:
+        app.include_router(build_healthz_router())
+        logger.info("Registered Gateway readiness route: GET /healthz")
     try:
         start_router_sync_listener(app)
     except Exception as exc:

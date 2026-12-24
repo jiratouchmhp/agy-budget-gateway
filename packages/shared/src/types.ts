@@ -1162,6 +1162,8 @@ export interface CostBreakdown {
   cacheSavingsUsd: number;
   longContextApplied: boolean;
   multiplier: number;
+  /** True when the model was missing from both the live catalog and default pricing table and fallback rates were used. */
+  hasFallbackPricing?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,6 +1182,8 @@ export interface OpsSettings {
   controlPlaneHost: string;
   promptAuditRetentionDays: number;
   autoDowngradeEnabled: boolean;
+  /** Optional org-wide default downgrade model ID when a scope does not specify a custom downgradeMap (null = dynamically pick cheapest enabled economy model). */
+  defaultDowngradeModelId?: string | null;
   /** Enables Phase 1 static virtual keys (Testing / POC Only). Set false for hardened mTLS production. */
   allowPhase1StaticKeys: boolean;
   /** Enables LiteLLM encrypted vault storage for external provider API keys (default true; set false to require GCP ADC or Secret Manager). */
@@ -1271,6 +1275,7 @@ export interface UpdateOpsSettingsInput {
   controlPlaneHost?: string;
   promptAuditRetentionDays?: number;
   autoDowngradeEnabled?: boolean;
+  defaultDowngradeModelId?: string | null;
   allowPhase1StaticKeys?: boolean;
   allowManagedVaultApiKeys?: boolean;
   allowPrivateVpcEndpoints?: boolean;
@@ -2098,6 +2103,8 @@ export interface FinOpsEvent {
   projectTag?: string | null;
   workflowType?: FinOpsWorkflowType | null;
   conversationId?: string | null;
+  /** True when fallback/unpriced estimation rates were used for this event. */
+  hasFallbackPricing?: boolean;
 }
 
 export type SocTriageStatus = 'open' | 'investigating' | 'resolved' | 'false_positive';
@@ -2178,6 +2185,8 @@ export interface ServiceAccount {
   teamId: string;
   wifIssuer: string;
   wifSubjectPattern: string;
+  /** Expected OIDC `aud` claim validated during WIF workload exchange (null/omitted defaults to Control Plane origin). */
+  wifAudience?: string | null;
   allowedCidrs: string[];
   allowedModelIds: string[] | null;
   monthlyUsdLimit: number;
@@ -2198,6 +2207,7 @@ export interface CreateServiceAccountInput {
   teamId: string;
   wifIssuer: string;
   wifSubjectPattern: string;
+  wifAudience?: string | null;
   allowedCidrs?: string[];
   allowedModelIds?: string[] | null;
   monthlyUsdLimit: number;
@@ -2212,6 +2222,7 @@ export interface UpdateServiceAccountInput {
   teamId?: string;
   wifIssuer?: string;
   wifSubjectPattern?: string;
+  wifAudience?: string | null;
   allowedCidrs?: string[];
   allowedModelIds?: string[] | null;
   monthlyUsdLimit?: number;
@@ -2564,6 +2575,8 @@ export interface OverviewStats {
   engagement?: ActivityEngagementSummary;
   dailyLedger?: DailyLedgerRow[];
   authMethodBreakdown?: AuthMethodBreakdownRow[];
+  /** True when one or more aggregated usage/cost rows relied on fallback pricing rates. */
+  hasFallbackPricing?: boolean;
 }
 
 export interface ScopeCheckSnapshot {
@@ -3500,6 +3513,8 @@ export interface TokenUsageAnalyticsResponse {
   engagement?: ActivityEngagementSummary;
   dailyLedger?: DailyLedgerRow[];
   authMethodBreakdown?: AuthMethodBreakdownRow[];
+  /** True when one or more aggregated usage/cost rows relied on fallback pricing rates. */
+  hasFallbackPricing?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -3649,6 +3664,8 @@ export interface FinOpsRecommendation {
   title: string;
   detail: string;
   estimatedMonthlySavingsUsd: number | null;
+  /** Short assumption summary backing the recommendation estimate (e.g. `'40% of frontier'`). */
+  assumptionLabel?: string;
   scopeType: ScopeType;
   scopeId: string;
   scopeName: string;
@@ -3776,6 +3793,8 @@ export interface FinOpsEfficiencyResponse {
   varianceAttribution: SpendVarianceAttribution;
   recommendations: FinOpsRecommendation[];
   whatIfBaseline: WhatIfBaseline;
+  /** True when one or more events or model pricing lookups fell back to estimated default rates. */
+  hasFallbackPricing?: boolean;
 }
 
 export type AllocationHealth = 'under_utilized' | 'balanced' | 'constrained';
@@ -3850,9 +3869,13 @@ export interface ChargebackReportResponse {
     constrainedCount: number;
     unallocatedDirectVertexUsd: number;
     totalFocusRows: number;
+    /** True when one or more chargeback rows relied on fallback pricing rates. */
+    hasFallbackPricing?: boolean;
   };
   costCenterRows: CostCenterBvaRow[];
   focusPreview: Focus12Record[];
+  /** True when one or more chargeback rows relied on fallback pricing rates. */
+  hasFallbackPricing?: boolean;
 }
 
 export interface FinOpsDigestPayload {
@@ -4124,6 +4147,8 @@ export interface ToolUsageAnalyticsResponse {
     totalAgentTurns: number;
     totalHookEvaluations: number;
     hookDeniedCount: number;
+    /** True when tool cost attribution fell back to estimated default pricing rates. */
+    hasFallbackPricing?: boolean;
   };
   dailyTrend: ToolDailyPoint[];
   categoryMix: ToolCategoryMixRow[];
@@ -4138,6 +4163,8 @@ export interface ToolUsageAnalyticsResponse {
     totalTools: number;
     totalPages: number;
   };
+  /** True when tool cost attribution fell back to estimated default pricing rates. */
+  hasFallbackPricing?: boolean;
 }
 
 export interface PaginatedToolLogsResponse {
@@ -4809,6 +4836,8 @@ export interface AdminApiToken {
   tokenPrefix: string;
   role: UserRole;
   buId: string | null;
+  /** Optional explicit team ownership for `team_manager` API tokens. */
+  teamId?: string | null;
   scopes: string[];
   ownerUserId: string | null;
   expiresAt: string | null;
@@ -4821,6 +4850,7 @@ export interface CreateAdminApiTokenInput {
   name: string;
   role: UserRole;
   buId?: string | null;
+  teamId?: string | null;
   scopes?: string[];
   expiresInDays?: number | null;
   expiresAt?: string | null;

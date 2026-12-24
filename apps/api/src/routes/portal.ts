@@ -44,6 +44,7 @@ import {
   getAuthenticatedUser,
   getIapIdentity,
   parseOrReply,
+  recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
   resolvePublicEndpoints,
   syncTeamToLiteLlm,
@@ -342,7 +343,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       // O(1) targeted single-user + 4-scope resolution (avoids full-org 1,000+ user Redis MGET fan-out)
       const [opsSettings, tree] = await Promise.all([
         services.repo.getOpsSettings(),
-        buildHierarchyTree(services, { includeUsers: false }),
+        buildHierarchyTree(services, { includeUsers: false, authUser }),
       ]);
 
       let targetUser: User | null = null;
@@ -750,6 +751,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         ...(m.provider === 'anthropic' ? { supportsThoughtCirculation: true } : {}),
       }));
 
+      const redactOrgBuDollars = authUser?.role === 'developer';
       const response: PortalMeResponse = {
         user: userNode,
         team: {
@@ -767,8 +769,8 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         bu: {
           buId: buNode.buId,
           name: buNode.name,
-          monthlySpendUsd: buNode.monthlySpendUsd,
-          effectiveLimitUsd: buNode.effectiveLimitUsd,
+          monthlySpendUsd: redactOrgBuDollars ? 0 : buNode.monthlySpendUsd,
+          effectiveLimitUsd: redactOrgBuDollars ? 0 : buNode.effectiveLimitUsd,
           monthlyUncapped: Boolean(buNode.monthlyUncapped ?? buNode.policy.monthlyUncapped),
           utilizationPct: buNode.utilizationPct,
           downgradePct: buNode.policy.downgradePct,
@@ -777,8 +779,8 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         org: {
           orgId: orgNode.orgId,
           name: orgNode.name,
-          monthlySpendUsd: orgNode.monthlySpendUsd,
-          effectiveLimitUsd: orgNode.effectiveLimitUsd,
+          monthlySpendUsd: redactOrgBuDollars ? 0 : orgNode.monthlySpendUsd,
+          effectiveLimitUsd: redactOrgBuDollars ? 0 : orgNode.effectiveLimitUsd,
           monthlyUncapped: Boolean(orgNode.monthlyUncapped ?? orgNode.policy.monthlyUncapped),
           utilizationPct: orgNode.utilizationPct,
           downgradePct: orgNode.policy.downgradePct,
@@ -981,6 +983,23 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       expiresAt: generated.expiresAt,
     });
 
+    await recordAdminAudit(services, req, {
+      action: 'portal.key_issue',
+      targetType: 'issued_key',
+      targetId: record.keyId,
+      buId: user.buId,
+      summary: `Issued phase1_portal virtual key '${record.keyAlias}' (${record.keyPrefix}) for '${user.email}'`,
+      after: {
+        keyId: record.keyId,
+        userId: user.userId,
+        userEmail: user.email,
+        keyPrefix: record.keyPrefix,
+        keyAlias: record.keyAlias,
+        authPhase: record.authPhase,
+        expiresAt: record.expiresAt,
+      },
+    });
+
     const response: IssueKeyResponse = {
       keyId: record.keyId,
       apiKey: generated.apiKey,
@@ -1001,6 +1020,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     }
 
     const authUser = getAuthenticatedUser(req);
+    const owner = await services.repo.getUser(existing.userId);
     if (authUser && !isAdminRole(authUser.role) && existing.userId !== authUser.userId) {
       return reply.code(403).send({
         error: 'Cannot revoke another user virtual key without admin role',
@@ -1008,14 +1028,19 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
     }
     if (authUser?.role === 'bu_admin' && existing.userId !== authUser.userId) {
-      const owner = await services.repo.getUser(existing.userId);
-      if (owner && owner.buId !== authUser.buId) {
+      if (!owner) {
+        return reply.code(403).send({
+          error: 'Cannot verify key ownership; only organization administrators may revoke orphaned keys',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (owner.buId !== authUser.buId) {
         return reply.code(403).send({
           error: 'BU admins can only revoke virtual keys for users within their own business unit',
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
-      if (owner && owner.role === 'org_admin') {
+      if (owner.role === 'org_admin') {
         return reply.code(403).send({
           error: 'BU admins cannot revoke virtual keys belonging to an organization administrator',
           code: 'FORBIDDEN_ROLE_ESCALATION',
@@ -1026,6 +1051,25 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     const revokedAt = new Date().toISOString();
     await services.repo.revokeIssuedKey(existing.keyId, 'developer_portal_revoked', revokedAt);
     await services.litellmClient.deleteKey(existing.litellmKeyHash);
+
+    await recordAdminAudit(services, req, {
+      action: 'portal.key_revoke',
+      targetType: 'issued_key',
+      targetId: existing.keyId,
+      buId: owner?.buId ?? authUser?.buId ?? null,
+      summary: `Revoked ${existing.authPhase} virtual key '${existing.keyAlias}' (${existing.keyPrefix}) for '${owner?.email ?? existing.userId}'`,
+      before: {
+        keyPrefix: existing.keyPrefix,
+        keyAlias: existing.keyAlias,
+        authPhase: existing.authPhase,
+        expiresAt: existing.expiresAt,
+      },
+      after: {
+        revokedAt,
+        reason: 'developer_portal_revoked',
+      },
+    });
+
     return {
       revoked: true,
       keyId: existing.keyId,
@@ -1062,13 +1106,24 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     let resolvedUser: User | null = null;
     if (rawOidcToken) {
       try {
+        const idpSources = await services.repo.listIdpSources();
         const claims = await services.idpAdapter.verifyOidcToken(
           rawOidcToken,
           idpConfig,
           requireVerifiedIdentity ? undefined : input.idpProvider,
+          idpSources,
         );
-        // Always match immutable (idp_provider, idp_subject) before mutable email
-        resolvedUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
+        // Always match immutable multi-IdP user_identities -> (idp_provider, idp_subject) before mutable email
+        const identityLink = await services.repo.getUserIdentityByProviderSubject(
+          claims.provider,
+          claims.subject,
+        );
+        if (identityLink && identityLink.status === 'active') {
+          resolvedUser = await services.repo.getUser(identityLink.userId);
+        }
+        if (!resolvedUser) {
+          resolvedUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
+        }
         if (!resolvedUser && claims.email) {
           resolvedUser = await services.repo.getUserByEmail(claims.email);
         }

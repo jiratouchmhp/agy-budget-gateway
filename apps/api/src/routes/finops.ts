@@ -8,6 +8,7 @@ import {
   addDaysToDateKey,
   buildFocus12Csv,
   compareWithSeats,
+  computeCostBreakdown,
   computeMissedCacheOpportunityUsd,
   computeSpendConcentration,
   computeSpendDrivers,
@@ -20,6 +21,7 @@ import {
   getDefaultModelPricing,
   getMonthFraction,
   isSafeHttpsIssuerUrl,
+  pickCheapestEconomyModel,
   resolveModelAlias,
   type AllocationHealth,
   type ChargebackReportResponse,
@@ -57,6 +59,7 @@ import {
   longContextUse,
   resolveUsageWindow,
 } from '../services/telemetryAggregator.js';
+import { assertSafeModelApiBaseWithDns } from '../services/modelOnboardingService.js';
 import {
   buildHierarchyTree,
   getAuthenticatedUser,
@@ -482,14 +485,31 @@ export function buildFocus12RecordsFromBuckets(params: {
     if (isEphemeralProbeBucket(b)) continue;
     const calc = computeUsageCost(b, catalogById);
     const catalogEntry = catalogById.get(calc.resolvedModel);
-    const pricing =
-      catalogEntry ??
-      getDefaultModelPricing(calc.resolvedModel) ?? {
-        inputUsdPer1m: 2.0,
-        cachedInputUsdPer1m: 0.2,
-        outputUsdPer1m: 10.0,
-        thinkingOutputUsdPer1m: 10.0,
-      };
+    const knownPricing = catalogEntry ?? getDefaultModelPricing(calc.resolvedModel);
+    const fallbackPer1m = knownPricing
+      ? null
+      : computeCostBreakdown({
+          modelId: calc.resolvedModel,
+          inputTokens: 1_000_000,
+          cachedTokens: 0,
+          outputTokens: 1_000_000,
+          thinkingTokens: 1_000_000,
+        });
+    const fallbackCachedPer1m = knownPricing
+      ? null
+      : computeCostBreakdown({
+          modelId: calc.resolvedModel,
+          inputTokens: 1_000_000,
+          cachedTokens: 1_000_000,
+          outputTokens: 0,
+          thinkingTokens: 0,
+        });
+    const pricing = knownPricing ?? {
+      inputUsdPer1m: fallbackPer1m!.inputCostUsd,
+      cachedInputUsdPer1m: fallbackCachedPer1m!.cachedInputCostUsd,
+      outputUsdPer1m: fallbackPer1m!.outputCostUsd,
+      thinkingOutputUsdPer1m: fallbackPer1m!.thinkingCostUsd,
+    };
     const provider = inferProvider(calc.resolvedModel, catalogById);
     const focusProvider = resolveFocusProviderAndService(catalogEntry, provider);
     const contractResolution = resolveEffectiveRateCardAndCommitment({
@@ -574,32 +594,49 @@ export function buildFocus12RecordsFromBuckets(params: {
       },
     ];
 
+    const cudDiscountMultiplier =
+      contractResolution.matchedCommitment &&
+      (contractResolution.matchedCommitment.discountPct ?? 0) > 0
+        ? Math.max(0, 1 - Math.min(100, contractResolution.matchedCommitment.discountPct ?? 0) / 100)
+        : 1;
+    const rateCardIsStandardUncontracted =
+      Boolean(rateCard) &&
+      normalizeFocusPricingCategory(rateCard?.pricingCategory) === 'Standard' &&
+      (rateCard?.contractedDiscountPct ?? 0) <= 0;
+
     for (const comp of components) {
       if (comp.tokens <= 0 && comp.baseEffectiveCost <= 0) continue;
       let pricingCategory: Focus12PricingCategory = contractResolution.pricingCategory;
       let contractedRaw = comp.baseEffectiveCost * discountMultiplier;
+      let effectiveListUnitPrice = comp.listUnitPrice;
+      let effectiveListCost = comp.listCost;
 
-      // If an effective rate card sets explicit unit prices lower than base effective cost
-      // (even when contractedDiscountPct is 0), honor the explicit contracted rate.
+      // Honor effective-dated rate cards directly (including historical rate cards priced
+      // higher than today's catalog) and NEVER double-discount already-contracted unit prices.
       if (
         rateCard &&
         comp.rateCardUnitPrice !== null &&
         comp.rateCardUnitPrice >= 0 &&
         comp.tokens > 0
       ) {
-        const rateCardRaw =
-          ((comp.tokens * comp.rateCardUnitPrice) / 1_000_000) * discountMultiplier;
-        if (rateCardRaw < contractedRaw - 1e-9) {
-          contractedRaw = rateCardRaw;
-          if (pricingCategory === 'Standard') {
-            pricingCategory = 'Negotiated';
-          }
+        const rateCardBaseRaw = (comp.tokens * comp.rateCardUnitPrice) / 1_000_000;
+        // Only apply a separate CUD commitment discount on top of a Standard uncontracted
+        // historical rate card; Negotiated/Committed rate card unit prices are already net.
+        contractedRaw = rateCardIsStandardUncontracted
+          ? rateCardBaseRaw * cudDiscountMultiplier
+          : rateCardBaseRaw;
+        if (rateCardBaseRaw > effectiveListCost) {
+          effectiveListCost = rateCardBaseRaw;
+          effectiveListUnitPrice = comp.rateCardUnitPrice;
+        }
+        if (pricingCategory === 'Standard' && contractedRaw < effectiveListCost - 1e-9) {
+          pricingCategory = 'Negotiated';
         }
       }
 
       const contracted = Number(Math.max(0, contractedRaw).toFixed(6));
       const eff = contracted;
-      const list = Number(Math.max(eff, comp.baseEffectiveCost, comp.listCost).toFixed(6));
+      const list = Number(Math.max(eff, effectiveListCost).toFixed(6));
       records.push({
         BillingPeriodStart: billingPeriodStart,
         BillingPeriodEnd: billingPeriodEnd,
@@ -620,7 +657,7 @@ export function buildFocus12RecordsFromBuckets(params: {
         PricingCategory: pricingCategory,
         PricingUnit: '1M Tokens',
         PricingQuantity: Number((comp.tokens / 1_000_000).toFixed(6)),
-        ListUnitPrice: Number(comp.listUnitPrice.toFixed(6)),
+        ListUnitPrice: Number(effectiveListUnitPrice.toFixed(6)),
         ListCost: list,
         ContractedCost: contracted,
         EffectiveCost: eff,
@@ -694,6 +731,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       ),
     );
     const userById = new Map(allActiveOrgUsers.map((u) => [u.userId, u] as const));
+    const allUserById = new Map(allOrgUsers.map((u) => [u.userId, u] as const));
 
     // Role-based scope isolation (identical to /api/v1/analytics/usage)
     let scopeType: ScopeType = query.scopeType ?? 'org';
@@ -900,10 +938,14 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     const childScopeType: ScopeType =
       scopeType === 'org' ? 'bu' : scopeType === 'bu' ? 'team' : 'user';
+    let hasFallbackPricing = false;
 
     for (const b of unified.activeBuckets) {
       if (isEphemeralProbeBucket(b)) continue;
       const calc = computeUsageCost(b, catalogById);
+      if (calc.hasFallbackPricing) {
+        hasFallbackPricing = true;
+      }
 
       const childKey =
         childScopeType === 'bu' ? b.buId : childScopeType === 'team' ? b.teamId : b.userId;
@@ -1316,11 +1358,26 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       string,
       { scopeType: ScopeType; scopeId: string; scopeName: string; count: number; totalUsd: number }
     >();
+    const topupBelongsToCallerScope = (t: { scopeType: string; scopeId: string }): boolean => {
+      if (scopeType === 'org') return true;
+      if (scopeType === 'bu') {
+        if (t.scopeType === 'bu') return t.scopeId === scopeId;
+        if (t.scopeType === 'team') return teamById.get(t.scopeId)?.buId === scopeId;
+        if (t.scopeType === 'user') return allUserById.get(t.scopeId)?.buId === scopeId;
+        return false;
+      }
+      if (scopeType === 'team') {
+        if (t.scopeType === 'team') return t.scopeId === scopeId;
+        if (t.scopeType === 'user') return allUserById.get(t.scopeId)?.teamId === scopeId;
+        return false;
+      }
+      // scopeType === 'user'
+      return t.scopeType === 'user' && t.scopeId === scopeId;
+    };
     // An expired top-up was approved too, so both count towards "needed N top-ups in 30 days".
     for (const t of [...activeTopups, ...expiredTopups]) {
       if (t.createdAt < thirtyDaysAgoIso) continue;
-      if (scopeType === 'bu' && t.scopeType === 'bu' && t.scopeId !== scopeId) continue;
-      if (scopeType === 'team' && t.scopeType === 'team' && t.scopeId !== scopeId) continue;
+      if (!topupBelongsToCallerScope(t)) continue;
       const key = `${t.scopeType}:${t.scopeId}`;
       const prev = recentApprovedByScope.get(key) ?? {
         scopeType: t.scopeType as ScopeType,
@@ -1330,7 +1387,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         totalUsd: 0,
       };
       prev.count += 1;
-      prev.totalUsd += t.requestedUsd;
+      prev.totalUsd += t.approvedUsd ?? t.requestedUsd;
       recentApprovedByScope.set(key, prev);
     }
     const chronicTopUpScopes = Array.from(recentApprovedByScope.values())
@@ -1380,12 +1437,30 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       idlePhase1KeysCount,
       displayCurrency: opsSettings.displayCurrency ?? 'USD',
       exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+      models: catalog,
+      defaultDowngradeModelId: opsSettings.defaultDowngradeModelId ?? null,
     });
 
-    // What-If Simulator Real Baseline
+    // What-If Simulator Real Baseline (dynamically derived from live catalog — zero hardcoded IDs)
+    const defaultEconomyPick = pickCheapestEconomyModel(catalog);
+    const configuredDowngradeId = opsSettings.defaultDowngradeModelId
+      ? resolveModelAlias(opsSettings.defaultDowngradeModelId)
+      : null;
     const targetEconomyModels = catalog
-      .filter((m) => m.enabled && (m.tier === 'flash' || m.tier === 'flash_lite' || m.modelId === 'gemini-4-neon'))
-      .sort((a, b) => a.outputUsdPer1m - b.outputUsdPer1m)
+      .filter((m) => {
+        if (!m.enabled || (m.lifecycleStatus ?? 'active') !== 'active') return false;
+        if (m.tier === 'flash' || m.tier === 'flash_lite') return true;
+        if (defaultEconomyPick && m.modelId === defaultEconomyPick.modelId) return true;
+        if (
+          configuredDowngradeId &&
+          (m.modelId === opsSettings.defaultDowngradeModelId ||
+            resolveModelAlias(m.modelId) === configuredDowngradeId)
+        ) {
+          return true;
+        }
+        return false;
+      })
+      .sort((a, b) => a.outputUsdPer1m - b.outputUsdPer1m || a.inputUsdPer1m - b.inputUsdPer1m)
       .map((m) => ({
         modelId: m.modelId,
         displayName: m.displayName,
@@ -1456,6 +1531,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       varianceAttribution,
       recommendations,
       whatIfBaseline,
+      ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
     return response;
@@ -1585,10 +1661,14 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     >();
     let unallocatedDirectVertexUsd = 0;
+    let chargebackHasFallbackPricing = false;
 
     for (const b of scopedActiveBuckets) {
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
       const calc = computeUsageCost(b, catalogById);
+      if (calc.hasFallbackPricing) {
+        chargebackHasFallbackPricing = true;
+      }
       if (scopeType === 'team') {
         const prevT = teamSpend.get(b.teamId) ?? {
           usd: 0,
@@ -1845,9 +1925,11 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         constrainedCount,
         unallocatedDirectVertexUsd: Number(unallocatedDirectVertexUsd.toFixed(4)),
         totalFocusRows: allFocusRows.length,
+        ...(chargebackHasFallbackPricing ? { hasFallbackPricing: true } : {}),
       },
       costCenterRows,
       focusPreview: allFocusRows.slice(0, 20) as unknown as Focus12Record[],
+      ...(chargebackHasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
     return response;
@@ -2366,6 +2448,17 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       if (!isSafeHttpsIssuerUrl(t.url)) {
         return reply.code(400).send({
           error: `Configured ${t.channel} webhook URL is not a safe public HTTPS endpoint`,
+          code: 'UNSAFE_WEBHOOK_URL',
+        });
+      }
+      const dnsSafe = await assertSafeModelApiBaseWithDns(t.url, {
+        allowPrivateVpc: false,
+        allowedPrivateHosts: [],
+        skipDnsLookup: services.config.nodeEnv === 'test',
+      });
+      if (!dnsSafe.ok) {
+        return reply.code(400).send({
+          error: `Configured ${t.channel} webhook URL failed SSRF DNS validation: ${dnsSafe.error}`,
           code: 'UNSAFE_WEBHOOK_URL',
         });
       }

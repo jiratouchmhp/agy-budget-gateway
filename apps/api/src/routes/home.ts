@@ -13,6 +13,7 @@ import {
   generateFinOpsRecommendations,
   getBillingMonthBounds,
   getDefaultModelPricing,
+  pickCheapestEconomyModel,
   resolveModelAlias,
   type BudgetEnforcementMode,
   type BudgetStatus,
@@ -571,15 +572,29 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       idlePhase1KeysCount: 0,
       displayCurrency: opsSettings.displayCurrency ?? 'USD',
       exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+      models: catalog,
+      defaultDowngradeModelId: opsSettings.defaultDowngradeModelId ?? null,
     });
 
+    const defaultEconomyPick = pickCheapestEconomyModel(catalog);
+    const configuredDowngradeId = opsSettings.defaultDowngradeModelId
+      ? resolveModelAlias(opsSettings.defaultDowngradeModelId)
+      : null;
     const targetEconomyModels = catalog
-      .filter(
-        (m) =>
-          m.enabled &&
-          (m.tier === 'flash' || m.tier === 'flash_lite' || m.modelId === 'gemini-4-neon'),
-      )
-      .sort((a, b) => a.outputUsdPer1m - b.outputUsdPer1m)
+      .filter((m) => {
+        if (!m.enabled || (m.lifecycleStatus ?? 'active') !== 'active') return false;
+        if (m.tier === 'flash' || m.tier === 'flash_lite') return true;
+        if (defaultEconomyPick && m.modelId === defaultEconomyPick.modelId) return true;
+        if (
+          configuredDowngradeId &&
+          (m.modelId === opsSettings.defaultDowngradeModelId ||
+            resolveModelAlias(m.modelId) === configuredDowngradeId)
+        ) {
+          return true;
+        }
+        return false;
+      })
+      .sort((a, b) => a.outputUsdPer1m - b.outputUsdPer1m || a.inputUsdPer1m - b.inputUsdPer1m)
       .map((m) => ({
         modelId: m.modelId,
         displayName: m.displayName,
@@ -691,15 +706,34 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
         projectedCapDate: monthEnd.projectedHardStopDate,
         projectedDowngradeDate: monthEnd.projectedDowngradeDate,
       },
-      dailySeries: dayKeys.map((date) => ({
-        date,
-        totalUsd: Number((dailySpendMap.get(date) ?? 0).toFixed(6)),
-        savedUsd: Number((dayDetails.get(date)?.savedUsd ?? 0).toFixed(6)),
-        requestCount: dayDetails.get(date)?.requestCount ?? 0,
-        activeUsers: bqHome
-          ? Math.max(bqHome.dailyActiveUsers.get(date) ?? 0, dayDetails.get(date)?.people.size ?? 0)
-          : (dayDetails.get(date)?.people.size ?? 0),
-      })),
+      dailySeries: dayKeys.map((date) => {
+        const directPeople = dayDetails.get(date)?.people;
+        const bqIds = bqHome?.dailyActiveUserIds?.get(date);
+        let activeUsersForDay: number;
+        if (bqHome && bqIds && bqIds.size > 0) {
+          const union = new Set<string>();
+          for (const id of bqIds) {
+            if (scopedActiveIds.has(id)) union.add(id);
+          }
+          if (directPeople) {
+            for (const id of directPeople) union.add(id);
+          }
+          activeUsersForDay = Math.max(union.size, bqHome.dailyActiveUsers.get(date) ?? 0);
+        } else if (bqHome) {
+          const bqCount = bqHome.dailyActiveUsers.get(date) ?? 0;
+          const directCount = directPeople?.size ?? 0;
+          activeUsersForDay = bqCount > 0 ? Math.max(bqCount, directCount) : directCount;
+        } else {
+          activeUsersForDay = directPeople?.size ?? 0;
+        }
+        return {
+          date,
+          totalUsd: Number((dailySpendMap.get(date) ?? 0).toFixed(6)),
+          savedUsd: Number((dayDetails.get(date)?.savedUsd ?? 0).toFixed(6)),
+          requestCount: dayDetails.get(date)?.requestCount ?? 0,
+          activeUsers: activeUsersForDay,
+        };
+      }),
       previousDays: Array.from(previousByDay, ([date, usd]) => ({ date, totalUsd: Number(usd.toFixed(6)) })),
       saved: {
         totalUsd: Number(totalSavedUsd.toFixed(6)),

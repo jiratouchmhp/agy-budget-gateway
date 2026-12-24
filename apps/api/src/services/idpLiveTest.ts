@@ -37,6 +37,7 @@ import {
   isEmailDomainAllowedForSource,
 } from './multiIdpUserResolver.js';
 import { resolveSecretRef } from './secretManager.js';
+import { assertSafePublicHttpsUrlWithDns } from './ssrfGuard.js';
 
 const LIVE_TEST_HTTP_TIMEOUT_MS = 5_000;
 
@@ -806,17 +807,21 @@ export async function runIdpLiveConnectionTest(
       }
     }
 
-    // 4. Optional SAML Metadata XML reachability (SSRF-safe)
+    // 4. Optional SAML Metadata XML reachability (DNS-validating SSRF guard)
     if (samlMetadataUrl) {
       const tMeta = Date.now();
-      if (!isSafeHttpsIssuerUrl(samlMetadataUrl)) {
+      const samlMetaUrlCheck = await assertSafePublicHttpsUrlWithDns(samlMetadataUrl, {
+        skipDnsLookup: services.config.nodeEnv === 'test',
+        label: 'SAML metadata URL',
+      });
+      if (!samlMetaUrlCheck.ok) {
         checks.push({
           id: 'saml_metadata_url',
           label: 'SAML 2.0 Metadata XML Reachability',
           severity: 'critical',
           status: 'fail',
           latencyMs: 0,
-          detail: `SAML metadata URL '${samlMetadataUrl}' failed HTTPS/SSRF validation (non-HTTPS, private, loopback, or cloud metadata hosts are blocked).`,
+          detail: samlMetaUrlCheck.error,
           remediation: 'Provide a public https:// SAML 2.0 IdP metadata XML URL or leave it empty.',
           metadata: { samlMetadataUrl },
         });
@@ -1057,7 +1062,12 @@ export async function runIdpLiveConnectionTest(
         };
       }
 
-      if (!isSafeHttpsIssuerUrl(issuer)) {
+      const skipDns = services.config.nodeEnv === 'test';
+      const issuerCheck = await assertSafePublicHttpsUrlWithDns(issuer, {
+        skipDnsLookup: skipDns,
+        label: 'OIDC issuer URL',
+      });
+      if (!issuerCheck.ok) {
         return {
           discoveryCheck: {
             id: 'oidc_discovery',
@@ -1065,7 +1075,7 @@ export async function runIdpLiveConnectionTest(
             severity: 'critical',
             status: 'fail',
             latencyMs: Math.max(0, Date.now() - tDisc),
-            detail: `OIDC issuer URL '${issuer}' failed HTTPS/SSRF validation (private, loopback, or cloud metadata hosts are blocked).`,
+            detail: issuerCheck.error,
             remediation:
               'Provide a valid public https:// OIDC issuer URL (e.g. https://accounts.google.com or https://login.microsoftonline.com/<tenant>/v2.0).',
             metadata: { issuer },
@@ -1157,7 +1167,13 @@ export async function runIdpLiveConnectionTest(
       const tokenEndpoint = doc.token_endpoint?.trim() || '';
       const userinfoEndpoint = doc.userinfo_endpoint?.trim() || '';
 
-      if (!jwksUri || !isSafeHttpsIssuerUrl(jwksUri)) {
+      const jwksUrlCheck = jwksUri
+        ? await assertSafePublicHttpsUrlWithDns(jwksUri, {
+            skipDnsLookup: skipDns,
+            label: 'OIDC jwks_uri',
+          })
+        : { ok: false as const, error: 'Missing jwks_uri' };
+      if (!jwksUri || !jwksUrlCheck.ok) {
         return {
           discoveryCheck: {
             id: 'oidc_discovery',
@@ -1165,7 +1181,9 @@ export async function runIdpLiveConnectionTest(
             severity: 'critical',
             status: 'fail',
             latencyMs: discoveryLatencyMs,
-            detail: 'OIDC discovery document is missing a valid public HTTPS jwks_uri.',
+            detail: jwksUrlCheck.ok
+              ? 'OIDC discovery document is missing a valid public HTTPS jwks_uri.'
+              : jwksUrlCheck.error,
             remediation:
               'Ensure the OIDC provider publishes a public https:// jwks_uri in its discovery document.',
             metadata: {
@@ -1191,13 +1209,22 @@ export async function runIdpLiveConnectionTest(
       }
 
       const unsafeEndpoints: string[] = [];
-      if (authEndpoint && !isSafeHttpsIssuerUrl(authEndpoint)) {
+      if (
+        authEndpoint &&
+        !(await assertSafePublicHttpsUrlWithDns(authEndpoint, { skipDnsLookup: skipDns })).ok
+      ) {
         unsafeEndpoints.push('authorization_endpoint');
       }
-      if (tokenEndpoint && !isSafeHttpsIssuerUrl(tokenEndpoint)) {
+      if (
+        tokenEndpoint &&
+        !(await assertSafePublicHttpsUrlWithDns(tokenEndpoint, { skipDnsLookup: skipDns })).ok
+      ) {
         unsafeEndpoints.push('token_endpoint');
       }
-      if (userinfoEndpoint && !isSafeHttpsIssuerUrl(userinfoEndpoint)) {
+      if (
+        userinfoEndpoint &&
+        !(await assertSafePublicHttpsUrlWithDns(userinfoEndpoint, { skipDnsLookup: skipDns })).ok
+      ) {
         unsafeEndpoints.push('userinfo_endpoint');
       }
 
@@ -1723,13 +1750,20 @@ export async function runPartnerLiveConnectionTest(
 
   if (input.verificationMethod === 'jwks_url') {
     const jwksUrl = (input.jwksUrl ?? '').trim();
-    if (!jwksUrl || !isSafeHttpsIssuerUrl(jwksUrl)) {
+    const jwksUrlCheck = jwksUrl
+      ? await assertSafePublicHttpsUrlWithDns(jwksUrl, {
+          skipDnsLookup: services.config.nodeEnv === 'test',
+          label: 'Partner JWKS URL',
+        })
+      : { ok: false as const, error: 'Partner JWKS URL is required.' };
+    if (!jwksUrl || !jwksUrlCheck.ok) {
       return {
         ok: false,
         verificationMethod: 'jwks_url',
         latencyMs: Math.max(0, Date.now() - startedAtMs),
-        message:
-          'Partner JWKS URL must be a valid public https:// URL (private, loopback, and metadata hosts are blocked).',
+        message: jwksUrlCheck.ok
+          ? 'Partner JWKS URL must be a valid public https:// URL (private, loopback, and metadata hosts are blocked).'
+          : jwksUrlCheck.error,
         remediation:
           'Provide a publicly reachable https:// JWKS endpoint serving the partner signing keys.',
       };

@@ -69,6 +69,8 @@ export interface SamlParsedAssertion {
   displayName: string | null;
   groups: string[];
   audience: string | null;
+  audiences: string[];
+  audienceRestrictions: string[][];
   notBefore: string | null;
   notOnOrAfter: string | null;
   inResponseTo: string | null;
@@ -563,8 +565,28 @@ function extractSamlClaimsFromVerifiedDom(
     : null;
 
   const conditionsEl = findDirectChildren(assertionEl, 'Conditions')[0] ?? null;
-  const audienceEl = conditionsEl ? findFirstDescendant(conditionsEl, 'Audience') : null;
-  const audience = audienceEl ? getElementText(audienceEl).trim() || null : null;
+  const audienceRestrictions: string[][] = [];
+  if (conditionsEl) {
+    const restrictionEls = findDirectChildren(conditionsEl, 'AudienceRestriction');
+    for (const rEl of restrictionEls) {
+      const auds = findDirectChildren(rEl, 'Audience')
+        .map((el) => getElementText(el).trim())
+        .filter(Boolean);
+      if (auds.length > 0) {
+        audienceRestrictions.push(auds);
+      }
+    }
+    if (audienceRestrictions.length === 0) {
+      const fallbackAuds = findAllDescendants(conditionsEl, 'Audience')
+        .map((el) => getElementText(el).trim())
+        .filter(Boolean);
+      if (fallbackAuds.length > 0) {
+        audienceRestrictions.push(fallbackAuds);
+      }
+    }
+  }
+  const audiences = Array.from(new Set(audienceRestrictions.flat()));
+  const audience = audiences[0] ?? null;
 
   const notBefore = conditionsEl ? getElementAttr(conditionsEl, 'NotBefore') : null;
   const notOnOrAfter =
@@ -660,6 +682,8 @@ function extractSamlClaimsFromVerifiedDom(
     displayName,
     groups,
     audience,
+    audiences,
+    audienceRestrictions,
     notBefore,
     notOnOrAfter,
     inResponseTo,
@@ -669,24 +693,24 @@ function extractSamlClaimsFromVerifiedDom(
   };
 }
 
-function mapXmlDigestAlg(uri: string | null): 'sha256' | 'sha384' | 'sha512' | 'sha1' | null {
+function mapXmlDigestAlg(uri: string | null): 'sha256' | 'sha384' | 'sha512' | null {
   const u = (uri ?? '').trim().toLowerCase();
   if (u.endsWith('#sha256') || u === 'http://www.w3.org/2001/04/xmlenc#sha256') return 'sha256';
   if (u.endsWith('#sha384')) return 'sha384';
   if (u.endsWith('#sha512')) return 'sha512';
-  if (u.endsWith('#sha1') || u === 'http://www.w3.org/2000/09/xmldsig#sha1') return 'sha1';
+  // Explicitly reject legacy SHA-1 XML digest algorithms (#sha1)
   return null;
 }
 
 function mapXmlSigAlg(
   uri: string | null,
-): { nodeAlg: 'RSA-SHA256' | 'RSA-SHA384' | 'RSA-SHA512' | 'RSA-SHA1' | 'SHA256'; isEcdsa: boolean } | null {
+): { nodeAlg: 'RSA-SHA256' | 'RSA-SHA384' | 'RSA-SHA512' | 'SHA256'; isEcdsa: boolean } | null {
   const u = (uri ?? '').trim().toLowerCase();
   if (u.endsWith('#rsa-sha256')) return { nodeAlg: 'RSA-SHA256', isEcdsa: false };
   if (u.endsWith('#rsa-sha384')) return { nodeAlg: 'RSA-SHA384', isEcdsa: false };
   if (u.endsWith('#rsa-sha512')) return { nodeAlg: 'RSA-SHA512', isEcdsa: false };
-  if (u.endsWith('#rsa-sha1')) return { nodeAlg: 'RSA-SHA1', isEcdsa: false };
   if (u.endsWith('#ecdsa-sha256')) return { nodeAlg: 'SHA256', isEcdsa: true };
+  // Explicitly reject legacy SHA-1 XML signature algorithms (#rsa-sha1, #dsa-sha1, #ecdsa-sha1)
   return null;
 }
 
@@ -1078,10 +1102,27 @@ function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
   return proto === 'https' || req.protocol === 'https';
 }
 
+const DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS = new Set([
+  'ai-portal.corp.internal',
+  'ai-portal.example.com',
+]);
+
 function deriveControlPlaneOrigin(
   req: FastifyRequest,
   configuredControlPlaneHost: string,
 ): string {
+  const trimmedConfigured = configuredControlPlaneHost.trim();
+  if (trimmedConfigured) {
+    try {
+      const parsedConfigured = new URL(trimmedConfigured);
+      if (!DEFAULT_PLACEHOLDER_CONTROL_PLANE_HOSTS.has(parsedConfigured.hostname.toLowerCase())) {
+        return parsedConfigured.origin;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
   const rawFwdHost = req.headers['x-forwarded-host'];
   const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost)?.split(',')[0]?.trim();
   const rawHost = req.headers.host;
@@ -1820,28 +1861,45 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       }
     }
 
-    // Verify Audience restriction when present
+    // Verify ALL <AudienceRestriction> / <Audience> elements when present (SAML 2.0 Core)
     const expectedSpEntityId = `${origin}/api/v1/auth/saml/metadata/${encodeURIComponent(source.sourceId)}`;
-    if (parsed.audience) {
-      const normalizedAud = parsed.audience.trim().replace(/\/+$/, '');
-      const allowedAudiences = new Set([
-        expectedSpEntityId.replace(/\/+$/, ''),
-        expectedAcsUrl,
-        origin.replace(/\/+$/, ''),
-      ]);
-      if (!allowedAudiences.has(normalizedAud)) {
+    const allowedAudiences = new Set([
+      expectedSpEntityId.replace(/\/+$/, ''),
+      expectedAcsUrl,
+      origin.replace(/\/+$/, ''),
+    ]);
+    const restrictionsToCheck =
+      parsed.audienceRestrictions && parsed.audienceRestrictions.length > 0
+        ? parsed.audienceRestrictions
+        : parsed.audience
+          ? [[parsed.audience]]
+          : [];
+    if (restrictionsToCheck.length > 0) {
+      const allRestrictionsSatisfied = restrictionsToCheck.every((group) =>
+        group.some((aud) => allowedAudiences.has(aud.trim().replace(/\/+$/, ''))),
+      );
+      if (!allRestrictionsSatisfied) {
         return failAcs(
           401,
           'INVALID_SAML_AUDIENCE',
           'saml_audience_mismatch',
-          `SAML assertion Audience '${parsed.audience}' does not match this Service Provider`,
+          `SAML assertion Audience(s) [${parsed.audiences.join(', ')}] do not satisfy this Service Provider`,
           source.sourceId,
         );
       }
     }
 
-    // Verify NotBefore / NotOnOrAfter temporal conditions (±120s clock skew)
+    // Require NotOnOrAfter and verify NotBefore / NotOnOrAfter temporal conditions (±120s clock skew)
     const nowMs = Date.now();
+    if (!parsed.notOnOrAfter) {
+      return failAcs(
+        401,
+        'SAML_MISSING_NOT_ON_OR_AFTER',
+        'saml_assertion_invalid',
+        'SAML assertion is missing required NotOnOrAfter expiration condition',
+        source.sourceId,
+      );
+    }
     if (parsed.notBefore) {
       const nbMs = Date.parse(parsed.notBefore);
       if (!Number.isFinite(nbMs) || nowMs + SAML_CLOCK_SKEW_MS < nbMs) {
@@ -1854,7 +1912,7 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         );
       }
     }
-    if (parsed.notOnOrAfter) {
+    {
       const noaMs = Date.parse(parsed.notOnOrAfter);
       if (!Number.isFinite(noaMs) || nowMs - SAML_CLOCK_SKEW_MS >= noaMs) {
         return failAcs(
@@ -1934,7 +1992,10 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         'platform_managed',
       sourceMappingsCount: sourceMappings.length,
       unmappedUserPolicy: effectiveIdpConfig.unmappedUserPolicy,
-      explicitlyPlatformManaged: isExplicitPlatformManagedMode(services.repo, source.sourceId),
+      explicitlyPlatformManaged: await isExplicitPlatformManagedMode(
+        services.repo,
+        source.sourceId,
+      ),
     });
 
     const matchedMapping =
@@ -2102,9 +2163,18 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       hardStopPct: 100,
     };
     try {
-      defaultPolicy = loadStarterBootstrapConfig(services.config).defaultUserPolicy;
+      const starterDefault = loadStarterBootstrapConfig(services.config).defaultUserPolicy;
+      defaultPolicy = {
+        ...starterDefault,
+        monthlyUsdLimit:
+          opsSettings.defaultUserMonthlyUsdLimit ?? starterDefault.monthlyUsdLimit,
+        dailyUsdLimit:
+          opsSettings.defaultUserDailyUsdLimit !== undefined
+            ? opsSettings.defaultUserDailyUsdLimit
+            : starterDefault.dailyUsdLimit,
+      };
     } catch {
-      // Fallback to opsSettings defaults
+      // Fallback to live opsSettings defaults
     }
 
     let user: User | null = resolution.user;

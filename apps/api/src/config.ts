@@ -130,6 +130,10 @@ export interface AppConfig {
   modelGardenMaasOnly: boolean;
   /** Allow 1-click in-app Vertex AI Model Garden enablement via Control Plane SA (`ENABLE_MODEL_GARDEN_MANAGEMENT`, default true). */
   enableModelGardenManagement: boolean;
+  /** Number of trusted reverse-proxy hops appending to X-Forwarded-For (`TRUSTED_PROXY_HOPS`, default 1). */
+  trustedProxyHops: number;
+  /** Shared HMAC secret authenticating `X-AGY-Broker-Relay: true` (`AGY_BROKER_RELAY_SECRET`, fallback HMAC from `litellmMasterKey`). */
+  brokerRelaySecret: string;
   /** Log level for Fastify */
   logLevel: string;
 }
@@ -488,6 +492,25 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     3650,
     Math.max(1, Math.round(parseNumber(env.PROMPT_AUDIT_RETENTION_DAYS, 90))),
   );
+  const trustedProxyHops = Math.min(
+    10,
+    Math.max(1, Math.floor(parseNumber(env.TRUSTED_PROXY_HOPS, 1))),
+  );
+  const effectiveLitellmMasterKey =
+    overrides.litellmMasterKey !== undefined
+      ? overrides.litellmMasterKey.trim()
+      : (env.LITELLM_MASTER_KEY?.trim() ?? '');
+  const explicitRelaySecret = sanitizeSecretValue(
+    overrides.brokerRelaySecret ?? env.AGY_BROKER_RELAY_SECRET,
+  );
+  const brokerRelaySecret =
+    explicitRelaySecret ||
+    (effectiveLitellmMasterKey
+      ? crypto
+          .createHmac('sha256', effectiveLitellmMasterKey)
+          .update('agy-broker-relay-v1')
+          .digest('hex')
+      : '');
 
   const base: AppConfig = {
     nodeEnv,
@@ -578,6 +601,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       env.RECAPTCHA_ENTERPRISE_SITE_KEY?.trim() || env.RECAPTCHA_SITE_KEY?.trim() || '',
     modelGardenMaasOnly: parseBool(env.MODEL_GARDEN_MAAS_ONLY, true),
     enableModelGardenManagement: parseBool(env.ENABLE_MODEL_GARDEN_MANAGEMENT, true),
+    trustedProxyHops,
+    brokerRelaySecret,
     logLevel: env.LOG_LEVEL?.trim() || (nodeEnv === 'test' ? 'silent' : 'info'),
   };
 
@@ -592,6 +617,11 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     clientReleaseBaseUrl,
     oidcAllowedServiceAccounts,
     oidcServiceAccountRoles,
+    trustedProxyHops:
+      overrides.trustedProxyHops !== undefined
+        ? Math.min(10, Math.max(1, Math.floor(overrides.trustedProxyHops)))
+        : trustedProxyHops,
+    brokerRelaySecret,
   };
 }
 

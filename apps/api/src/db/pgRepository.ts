@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import {
   normalizeToolCategory,
@@ -684,6 +685,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
     controlPlaneHost: String(r.control_plane_host),
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
+    defaultDowngradeModelId: toNullStr(r.default_downgrade_model_id),
     allowPhase1StaticKeys:
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
@@ -1401,6 +1403,7 @@ function mapServiceAccountRow(r: PgRow): ServiceAccount {
     teamId: String(r.team_id),
     wifIssuer: String(r.wif_issuer),
     wifSubjectPattern: String(r.wif_subject_pattern),
+    wifAudience: toNullStr(r.wif_audience),
     allowedCidrs,
     allowedModelIds,
     monthlyUsdLimit: toNum(r.monthly_usd_limit),
@@ -1491,6 +1494,7 @@ function mapAdminApiTokenRow(r: PgRow): AdminApiToken {
     tokenPrefix: String(r.token_prefix),
     role: String(r.role) as UserRole,
     buId: toNullStr(r.bu_id),
+    teamId: toNullStr(r.team_id),
     scopes,
     ownerUserId: toNullStr(r.owner_user_id),
     expiresAt: toNullIso(r.expires_at),
@@ -1577,6 +1581,32 @@ function deriveQuarterLabel(iso: string): string {
 
 export interface PgPoolOptions {
   sslRequire?: boolean;
+  /** Optional inline PEM Server CA certificate (or path via `PGSSLROOTCERT` / `PG_CA_CERT`). */
+  sslCaCert?: string;
+}
+
+function resolvePgSslCaCert(options?: boolean | PgPoolOptions): string {
+  const normalizePem = (raw: string): string =>
+    raw.trim().replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+
+  const explicit = typeof options === 'object' ? options?.sslCaCert?.trim() : '';
+  if (explicit) {
+    return normalizePem(explicit);
+  }
+  const inlineEnv = process.env.PG_CA_CERT?.trim();
+  if (inlineEnv) {
+    return normalizePem(inlineEnv);
+  }
+  const rootCertEnv = process.env.PGSSLROOTCERT?.trim();
+  if (rootCertEnv) {
+    if (rootCertEnv.includes('BEGIN CERTIFICATE')) {
+      return normalizePem(rootCertEnv);
+    }
+    if (fs.existsSync(rootCertEnv)) {
+      return fs.readFileSync(rootCertEnv, 'utf8').trim();
+    }
+  }
+  return '';
 }
 
 export function buildPgPoolConfig(
@@ -1584,16 +1614,22 @@ export function buildPgPoolConfig(
   options?: boolean | PgPoolOptions,
 ): PoolConfig {
   const sslRequireOpt = typeof options === 'boolean' ? options : options?.sslRequire;
+  const caCert = resolvePgSslCaCert(options);
   let connectionString = databaseUrl;
   let explicitUrlSslMode = '';
+
+  const shouldStripSslMode = (mode: string): boolean =>
+    Boolean(caCert && sslRequireOpt !== false && mode) ||
+    mode === 'require' ||
+    (sslRequireOpt === true && Boolean(mode));
 
   try {
     const parsed = new URL(databaseUrl);
     explicitUrlSslMode = parsed.searchParams.get('sslmode')?.trim().toLowerCase() ?? '';
-    if (explicitUrlSslMode === 'require' || (sslRequireOpt === true && explicitUrlSslMode)) {
+    if (shouldStripSslMode(explicitUrlSslMode)) {
       // Strip `sslmode` from the connection string because `pg` v8 (`pg-connection-string`)
       // merges parsed connectionString params AFTER config options and overwrites `ssl` with `{}`
-      // (verify-full), which fails on Cloud SQL's self-signed instance certificate over Private IP.
+      // (verify-full), which conflicts with explicit CA or Private IP SSL configuration.
       parsed.searchParams.delete('sslmode');
       connectionString = parsed.toString();
     }
@@ -1601,7 +1637,7 @@ export function buildPgPoolConfig(
     const match = databaseUrl.match(/[?&]sslmode=([^&]+)/i);
     if (match) {
       explicitUrlSslMode = decodeURIComponent(match[1]).trim().toLowerCase();
-      if (explicitUrlSslMode === 'require' || sslRequireOpt === true) {
+      if (shouldStripSslMode(explicitUrlSslMode)) {
         connectionString = databaseUrl
           .replace(/([?&])sslmode=[^&]*(&?)/i, (_m, prefix: string, trailing: string) =>
             prefix === '?' ? (trailing ? '?' : '') : trailing ? '&' : '',
@@ -1617,9 +1653,16 @@ export function buildPgPoolConfig(
       (explicitUrlSslMode === 'require' ||
         (!explicitUrlSslMode && process.env.PGSSLMODE?.trim().toLowerCase() === 'require')));
 
+  const sslConfig =
+    caCert && sslRequireOpt !== false
+      ? { ca: caCert, rejectUnauthorized: true }
+      : useSslNoVerify
+        ? { rejectUnauthorized: false }
+        : undefined;
+
   return {
     connectionString,
-    ...(useSslNoVerify ? { ssl: { rejectUnauthorized: false } } : {}),
+    ...(sslConfig ? { ssl: sslConfig } : {}),
     max: 20,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
@@ -1894,6 +1937,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS multi_idp_conflict_policy TEXT NOT NULL DEFAULT 'source_priority';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS cross_source_offboard_policy TEXT NOT NULL DEFAULT 'primary_authoritative';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS role_management_mode TEXT NOT NULL DEFAULT 'platform_managed';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS explicit_role_management_mode BOOLEAN NOT NULL DEFAULT FALSE;
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -1988,6 +2032,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_sso_at TIMESTAMPTZ;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_at TIMESTAMPTZ;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_email TEXT;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS explicit_role_management_mode BOOLEAN NOT NULL DEFAULT FALSE;
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -2264,6 +2309,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS topup_org_admin_threshold_usd NUMERIC(12, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS min_client_version TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS billing_cycle_start_day INT NOT NULL DEFAULT 1;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_downgrade_model_id TEXT;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -2573,6 +2619,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         team_id                TEXT NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
         wif_issuer             TEXT NOT NULL,
         wif_subject_pattern    TEXT NOT NULL,
+        wif_audience           TEXT,
         allowed_cidrs_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
         allowed_model_ids_json JSONB,
         monthly_usd_limit      NUMERIC(12, 4) NOT NULL DEFAULT 0,
@@ -2582,6 +2629,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE service_accounts ADD COLUMN IF NOT EXISTS wif_audience TEXT;
 
       CREATE TABLE IF NOT EXISTS admin_audit_events (
         audit_id     TEXT PRIMARY KEY,
@@ -2657,6 +2705,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         token_hash     TEXT NOT NULL UNIQUE,
         role           TEXT NOT NULL,
         bu_id          TEXT,
+        team_id        TEXT,
         scopes_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
         owner_user_id  TEXT,
         expires_at     TIMESTAMPTZ,
@@ -2664,6 +2713,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
         created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE admin_api_tokens ADD COLUMN IF NOT EXISTS team_id TEXT;
 
       CREATE TABLE IF NOT EXISTS access_reviews (
         review_id      TEXT PRIMARY KEY,
@@ -3684,6 +3734,33 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rowCount ?? 0;
   }
 
+  public async revokeEnrolledDevicesForUnlinkedLocalUsers(
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<Array<{ deviceId: string; userId: string }>> {
+    const res = await this.query(
+      `UPDATE enrolled_devices d
+       SET status = 'revoked', revoked_at = $1::timestamptz, revoke_reason = $2
+       FROM users u
+       WHERE d.user_id = u.user_id
+         AND d.status = 'active'
+         AND u.idp_provider IN ('standalone_local', 'self_serve')
+         AND NOT EXISTS (
+           SELECT 1
+           FROM user_identities ui
+           WHERE ui.user_id = u.user_id
+             AND ui.status = 'active'
+             AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+         )
+       RETURNING d.device_id, d.user_id`,
+      [revokedAt, reason],
+    );
+    return res.rows.map((r) => ({
+      deviceId: String(r.device_id),
+      userId: String(r.user_id),
+    }));
+  }
+
   public async isUserUnlinkedLocalOnly(userId: string): Promise<boolean> {
     const res = await this.query(
       `SELECT 1 AS ok
@@ -3701,6 +3778,49 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [userId],
     );
     return res.rows.length > 0;
+  }
+
+  public async getExplicitRoleManagementMode(sourceId?: string | null): Promise<boolean> {
+    const cfgRes = await this.query(
+      "SELECT explicit_role_management_mode FROM idp_config WHERE id = 'default'",
+    );
+    if (cfgRes.rows[0] && toBool(cfgRes.rows[0].explicit_role_management_mode)) {
+      return true;
+    }
+    const trimmedSourceId = sourceId?.trim();
+    if (trimmedSourceId) {
+      const srcRes = await this.query(
+        'SELECT explicit_role_management_mode FROM idp_sources WHERE source_id = $1',
+        [trimmedSourceId],
+      );
+      if (srcRes.rows[0] && toBool(srcRes.rows[0].explicit_role_management_mode)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public async setExplicitRoleManagementMode(
+    mode: IdpRoleManagementMode,
+    sourceId?: string | null,
+  ): Promise<void> {
+    const flag = mode === 'platform_managed';
+    const trimmedSourceId = sourceId?.trim();
+    if (trimmedSourceId) {
+      await this.query(
+        'UPDATE idp_sources SET explicit_role_management_mode = $1 WHERE source_id = $2',
+        [flag, trimmedSourceId],
+      );
+      return;
+    }
+    await this.getIdpConfig();
+    await this.query(
+      "UPDATE idp_config SET explicit_role_management_mode = $1 WHERE id = 'default'",
+      [flag],
+    );
+    if (!flag) {
+      await this.query('UPDATE idp_sources SET explicit_role_management_mode = FALSE');
+    }
   }
 
   // Budget Policies
@@ -4342,6 +4462,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       promptAuditRetentionDays:
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
+      defaultDowngradeModelId:
+        input.defaultDowngradeModelId !== undefined
+          ? toTrimmedNull(input.defaultDowngradeModelId)
+          : (current.defaultDowngradeModelId ?? null),
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       allowManagedVaultApiKeys:
         input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
@@ -4478,8 +4602,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -4530,6 +4654,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          topup_org_admin_threshold_usd = EXCLUDED.topup_org_admin_threshold_usd,
          min_client_version = EXCLUDED.min_client_version,
          billing_cycle_start_day = EXCLUDED.billing_cycle_start_day,
+         default_downgrade_model_id = EXCLUDED.default_downgrade_model_id,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -4583,6 +4708,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.topupOrgAdminThresholdUsd ?? null,
         next.minClientVersion ?? null,
         next.billingCycleStartDay ?? 1,
+        next.defaultDowngradeModelId ?? null,
         next.updatedBy ?? null,
       ],
     );
@@ -5458,9 +5584,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           nextSamlMetadataUrl !== (current.samlMetadataUrl ?? null));
 
       const nextBootstrapAdminRetired =
-        input.localAuthEnabled !== undefined
-          ? !input.localAuthEnabled
-          : (input.bootstrapAdminRetired ?? current.bootstrapAdminRetired);
+        input.localAuthEnabled !== undefined && input.bootstrapAdminRetired !== undefined
+          ? input.localAuthEnabled === !input.bootstrapAdminRetired
+            ? input.bootstrapAdminRetired
+            : input.bootstrapAdminRetired !== current.bootstrapAdminRetired
+              ? input.bootstrapAdminRetired
+              : !input.localAuthEnabled
+          : input.localAuthEnabled !== undefined
+            ? !input.localAuthEnabled
+            : (input.bootstrapAdminRetired ?? current.bootstrapAdminRetired);
 
       const nextLastVerifiedSsoAt =
         routingOrCertChanged && input.lastVerifiedSsoAt === undefined
@@ -7694,12 +7826,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const res = await this.query(
       `INSERT INTO service_accounts (
          sa_id, name, description, owner_user_id, org_id, bu_id, team_id,
-         wif_issuer, wif_subject_pattern, allowed_cidrs_json, allowed_model_ids_json,
+         wif_issuer, wif_subject_pattern, wif_audience, allowed_cidrs_json, allowed_model_ids_json,
          monthly_usd_limit, status, expires_at, last_used_at, created_at, updated_at
        ) VALUES (
          $1, $2, $3, $4, $5, $6, $7,
-         $8, $9, $10::jsonb, $11::jsonb,
-         $12, 'active', $13::timestamptz, NULL, NOW(), NOW()
+         $8, $9, $10, $11::jsonb, $12::jsonb,
+         $13, 'active', $14::timestamptz, NULL, NOW(), NOW()
        ) RETURNING *`,
       [
         saId,
@@ -7711,6 +7843,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.teamId,
         input.wifIssuer.trim(),
         input.wifSubjectPattern.trim(),
+        toTrimmedNull(input.wifAudience),
         JSON.stringify(allowedCidrs),
         allowedModelIds ? JSON.stringify(allowedModelIds) : null,
         input.monthlyUsdLimit,
@@ -7737,10 +7870,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const res = await this.query(
       `UPDATE service_accounts
        SET name = $1, description = $2, owner_user_id = $3, bu_id = $4, team_id = $5,
-           wif_issuer = $6, wif_subject_pattern = $7, allowed_cidrs_json = $8::jsonb,
-           allowed_model_ids_json = $9::jsonb, monthly_usd_limit = $10, status = $11,
-           expires_at = $12::timestamptz, updated_at = NOW()
-       WHERE sa_id = $13
+           wif_issuer = $6, wif_subject_pattern = $7, wif_audience = $8, allowed_cidrs_json = $9::jsonb,
+           allowed_model_ids_json = $10::jsonb, monthly_usd_limit = $11, status = $12,
+           expires_at = $13::timestamptz, updated_at = NOW()
+       WHERE sa_id = $14
        RETURNING *`,
       [
         input.name !== undefined ? input.name.trim() : existing.name,
@@ -7752,6 +7885,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.wifSubjectPattern !== undefined
           ? input.wifSubjectPattern.trim()
           : existing.wifSubjectPattern,
+        input.wifAudience !== undefined
+          ? toTrimmedNull(input.wifAudience)
+          : (existing.wifAudience ?? null),
         JSON.stringify(allowedCidrs),
         allowedModelIds ? JSON.stringify(allowedModelIds) : null,
         input.monthlyUsdLimit ?? existing.monthlyUsdLimit,
@@ -8996,11 +9132,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     );
     const res = await this.query(
       `INSERT INTO admin_api_tokens (
-         token_id, name, token_prefix, token_hash, role, bu_id,
+         token_id, name, token_prefix, token_hash, role, bu_id, team_id,
          scopes_json, owner_user_id, expires_at, last_used_at, status, created_at
        ) VALUES (
-         $1, $2, $3, $4, $5, $6,
-         $7::jsonb, $8, $9::timestamptz, NULL, 'active', COALESCE($10::timestamptz, NOW())
+         $1, $2, $3, $4, $5, $6, $7,
+         $8::jsonb, $9, $10::timestamptz, NULL, 'active', COALESCE($11::timestamptz, NOW())
        ) RETURNING *`,
       [
         tokenId,
@@ -9009,6 +9145,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.tokenHash.trim(),
         input.role,
         toTrimmedNull(input.buId),
+        toTrimmedNull(input.teamId),
         JSON.stringify(scopes),
         toTrimmedNull(input.ownerUserId),
         toTrimmedNull(input.expiresAt),
@@ -9307,12 +9444,34 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       if (!existing) return null;
 
       const reviewId = String(existing.review_id);
+      const campaignRes = await this.query(
+        'SELECT status FROM access_reviews WHERE review_id = $1 FOR UPDATE',
+        [reviewId],
+      );
+      const campaignStatus = String(campaignRes.rows[0]?.status ?? '');
+      if (campaignStatus === 'completed' || campaignStatus === 'canceled') {
+        const conflictErr = new Error(
+          `Access review campaign '${reviewId}' is already '${campaignStatus}' and cannot be modified`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'ACCESS_REVIEW_CLOSED';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
+      if (String(existing.decision ?? 'pending') !== 'pending') {
+        const conflictErr = new Error(
+          `Access review item '${itemId}' has already been decided ('${String(existing.decision)}')`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'ACCESS_REVIEW_ITEM_ALREADY_DECIDED';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
+
       const newRole = input.decision === 'downgrade' ? (input.newRole ?? null) : null;
 
       const updatedRes = await this.query(
         `UPDATE access_review_items
          SET decision = $1, new_role = $2, reviewer_email = $3, decision_note = $4, decided_at = NOW()
-         WHERE item_id = $5
+         WHERE item_id = $5 AND decision = 'pending'
          RETURNING *`,
         [
           input.decision,
@@ -9322,6 +9481,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           itemId,
         ],
       );
+      if (updatedRes.rows.length === 0) {
+        const conflictErr = new Error(
+          `Access review item '${itemId}' has already been decided`,
+        ) as Error & { code: string; statusCode: number };
+        conflictErr.code = 'ACCESS_REVIEW_ITEM_ALREADY_DECIDED';
+        conflictErr.statusCode = 409;
+        throw conflictErr;
+      }
 
       const pendingRes = await this.query(
         "SELECT COUNT(*)::int AS cnt FROM access_review_items WHERE review_id = $1 AND decision = 'pending'",

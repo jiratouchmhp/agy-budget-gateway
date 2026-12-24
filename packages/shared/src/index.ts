@@ -20,6 +20,8 @@ export * from './findings/index.js';
 export {
   MICRO_USD,
   DEFAULT_BUDGET_THRESHOLDS,
+  DEFAULT_RUNAWAY_HOURLY_USD_THRESHOLD,
+  DEFAULT_RUNAWAY_HOURLY_REQ_THRESHOLD,
   DEFAULT_DOWNGRADE_MAP,
   DEPRECATED_LEGACY_MODEL_IDS,
   MODEL_ALIAS_MAP,
@@ -34,6 +36,7 @@ export {
   isCatalogModelPriced,
   getDefaultModelPricing,
   isFirstPartyModel,
+  pickCheapestEconomyModel,
   resolveDowngradeModel,
   computeCostBreakdown,
   computeDowngradeSavingsMicroUsd,
@@ -54,6 +57,7 @@ export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';
 
 export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
+  defaultDowngradeModelId: string | null;
   allowManagedVaultApiKeys: boolean;
   allowPrivateVpcEndpoints: boolean;
   allowedPrivateEndpointHosts: string[];
@@ -78,6 +82,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   exchangeRateToUsd: number;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
+  defaultDowngradeModelId: null,
   allowManagedVaultApiKeys: true,
   allowPrivateVpcEndpoints: false,
   allowedPrivateEndpointHosts: [],

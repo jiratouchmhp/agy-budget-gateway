@@ -394,11 +394,25 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         });
       }
 
+      if (review.status === 'completed' || review.status === 'canceled') {
+        return reply.code(409).send({
+          error: `Access review campaign '${review.reviewId}' is already '${review.status}' and cannot be modified`,
+          code: 'ACCESS_REVIEW_CLOSED',
+        });
+      }
+
       const item = review.items.find((i) => i.itemId === req.params.itemId);
       if (!item) {
         return reply.code(404).send({
           error: `Access review item '${req.params.itemId}' not found in campaign '${review.reviewId}'`,
           code: 'NOT_FOUND',
+        });
+      }
+
+      if (item.decision !== 'pending') {
+        return reply.code(409).send({
+          error: `Access review item '${item.itemId}' has already been decided ('${item.decision}')`,
+          code: 'ACCESS_REVIEW_ITEM_ALREADY_DECIDED',
         });
       }
 
@@ -520,16 +534,31 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
       }
 
       const actorEmail = resolveActorEmail(req, 'ops-admin');
-      const decidedItem = await services.repo.decideAccessReviewItem(
-        review.reviewId,
-        item.itemId,
-        {
-          decision: input.decision,
-          newRole: appliedNewRole,
-          reviewerEmail: actorEmail,
-          decisionNote: input.decisionNote ?? null,
-        },
-      );
+      let decidedItem: AccessReviewItem | null = null;
+      try {
+        decidedItem = await services.repo.decideAccessReviewItem(
+          review.reviewId,
+          item.itemId,
+          {
+            decision: input.decision,
+            newRole: appliedNewRole,
+            reviewerEmail: actorEmail,
+            decisionNote: input.decisionNote ?? null,
+          },
+        );
+      } catch (err) {
+        const conflictCode = (err as { code?: unknown })?.code;
+        if (
+          conflictCode === 'ACCESS_REVIEW_CLOSED' ||
+          conflictCode === 'ACCESS_REVIEW_ITEM_ALREADY_DECIDED'
+        ) {
+          return reply.code(409).send({
+            error: err instanceof Error ? err.message : 'Access review item cannot be modified',
+            code: conflictCode,
+          });
+        }
+        throw err;
+      }
 
       if (!decidedItem) {
         return reply.code(404).send({
