@@ -97,6 +97,7 @@ module "security" {
   enable_test_vm                  = var.enable_test_vm
   admin_user_email                = var.admin_user_email
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
+  external_provider_secret_ids    = var.external_provider_secret_ids
 }
 
 # 3. Cloud SQL PostgreSQL 16 & Memorystore Redis 7.2

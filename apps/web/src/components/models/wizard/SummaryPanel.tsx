@@ -94,7 +94,13 @@ export function SummaryPanel({ wizard }: { wizard: ModelWizard }) {
           items={[
             { label: 'Runs on', value: SOURCE_LABEL[form.sourceChoice] },
             external
-              ? { label: 'Key', value: credential?.name ?? 'None chosen' }
+              ? {
+                  label: 'Key',
+                  value:
+                    form.provider === 'custom_openai' && form.allowKeylessAuth
+                      ? 'Keyless (VPC)'
+                      : (credential?.name ?? 'None chosen'),
+                }
               : { label: 'Region', value: form.vertexLocation || 'global' },
             { label: 'Type', value: `${formatProviderLabel(form.provider)}, ${formatTierLabel(form.tier)}` },
             { label: 'Format', value: FORMAT_LABEL[form.wireProtocol] },

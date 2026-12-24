@@ -1,10 +1,11 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import type { ProviderCredentialStorageMode, ProviderCredentialTestResponse } from '@agy/shared';
 import { createProviderCredential, testProviderCredential } from '../../../api/client';
+import { useSession } from '../../../session';
 import { formatProviderLabel } from '../../../utils/format';
 import { useToast } from '../../ToastProvider';
 import { DEFAULT_API_VERSION } from './constants';
-import { newKeyProblem } from './logic';
+import { hashSecretFull, newKeyProblem } from './logic';
 import type { SetForm, WizardForm } from './types';
 import type { WizardSources } from './useWizardSources';
 
@@ -29,26 +30,49 @@ const EMPTY: NewKeyFields = {
 /** The small form in step 2 that adds a provider key without leaving the wizard. */
 export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSources) {
   const { pushToast } = useToast();
+  const { capabilities } = useSession();
   const [open, setOpen] = useState(false);
   const [fields, setFields] = useState<NewKeyFields>(EMPTY);
   const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<ProviderCredentialTestResponse | null>(null);
+  const [tested, setTested] = useState<{ result: ProviderCredentialTestResponse; signature: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const { provider } = form;
   const { readiness, keysAllowed, loadCredentials } = sources;
-  const set = useCallback((patch: Partial<NewKeyFields>) => setFields((f) => ({ ...f, ...patch })), []);
+  const allowPrivateVpcEndpoints = Boolean(readiness?.allowPrivateVpcEndpoints ?? capabilities.allowPrivateVpcEndpoints);
+  const allowedPrivateEndpointHosts = capabilities.allowedPrivateEndpointHosts;
+
+  const base = fields.apiBase.trim() || form.apiBase.trim();
+  const signature = useMemo(
+    () =>
+      JSON.stringify([
+        provider,
+        fields.storageMode,
+        fields.secretRef.trim(),
+        hashSecretFull(fields.apiKey.trim()),
+        base.replace(/\/+$/, ''),
+        provider === 'azure_openai' ? fields.apiVersion.trim() : '',
+      ]),
+    [provider, fields.storageMode, fields.secretRef, fields.apiKey, base, fields.apiVersion],
+  );
+  const stale = Boolean(tested && tested.signature !== signature);
+  const testResult = tested && !stale ? tested.result : null;
+
+  const set = useCallback((patch: Partial<NewKeyFields>) => {
+    setFields((f) => ({ ...f, ...patch }));
+    setError(null);
+  }, []);
 
   const reset = useCallback(() => {
     setOpen(false);
     setFields(EMPTY);
-    setTestResult(null);
+    setTested(null);
     setError(null);
   }, []);
 
   /** Takes the key out of memory, for when the wizard closes. */
-  const forgetKey = useCallback(() => set({ apiKey: '' }), [set]);
+  const forgetKey = useCallback(() => setFields((f) => ({ ...f, apiKey: '' })), []);
 
   function toggle() {
     if (open) {
@@ -64,8 +88,9 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
         ? `projects/${readiness.defaultGcpProjectId}/secrets/agy-ext-${provider}-prod/versions/latest`
         : '',
       apiBase: form.apiBase.trim(),
+      apiVersion: form.apiVersion.trim() || DEFAULT_API_VERSION,
     });
-    setTestResult(null);
+    setTested(null);
     setError(null);
   }
 
@@ -76,10 +101,9 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
       if (!keysAllowed) return;
       set({ storageMode });
     }
-    setTestResult(null);
+    setTested(null);
   }
 
-  const base = fields.apiBase.trim() || form.apiBase.trim();
   const secret =
     fields.storageMode === 'gcp_secret_manager'
       ? { secretManagerRef: fields.secretRef.trim() }
@@ -87,7 +111,13 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
   const azureVersion = provider === 'azure_openai' ? fields.apiVersion.trim() : '';
 
   async function test() {
-    const problem = newKeyProblem({ ...fields, apiBase: base, keysAllowed });
+    const problem = newKeyProblem({
+      ...fields,
+      apiBase: base,
+      keysAllowed,
+      allowPrivateVpcEndpoints,
+      allowedPrivateEndpointHosts,
+    });
     setError(problem);
     if (problem) return;
     setTesting(true);
@@ -100,11 +130,11 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
         ...(azureVersion ? { apiVersion: azureVersion } : {}),
         persistStatus: false,
       });
-      setTestResult(res);
+      setTested({ result: res, signature });
       if (!res.ok) setError(res.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'The key could not be tested.');
-      setTestResult(null);
+      setTested(null);
     } finally {
       setTesting(false);
     }
@@ -114,7 +144,13 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
     const problem =
       fields.name.trim().length < 2
         ? 'Enter a name for the key with at least 2 characters.'
-        : newKeyProblem({ ...fields, apiBase: base, keysAllowed });
+        : newKeyProblem({
+            ...fields,
+            apiBase: base,
+            keysAllowed,
+            allowPrivateVpcEndpoints,
+            allowedPrivateEndpointHosts,
+          });
     setError(problem);
     if (problem) return;
     setSaving(true);
@@ -135,9 +171,11 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
       await loadCredentials();
       setForm((f) => ({
         credentialId: created.credentialId,
-        apiBase: f.apiBase.trim() ? f.apiBase : (created.apiBase ?? f.apiBase),
+        apiBase: created.apiBase ?? f.apiBase,
+        apiVersion: provider === 'azure_openai' ? (created.apiVersion ?? f.apiVersion) : f.apiVersion,
       }));
       setOpen(false);
+      setTested(null);
       pushToast({
         variant: 'success',
         title: `Added "${created.name}"`,
@@ -150,7 +188,22 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
     }
   }
 
-  return { open, fields, set, toggle, chooseStore, test, save, testing, saving, testResult, error, reset, forgetKey };
+  return {
+    open,
+    fields,
+    set,
+    toggle,
+    chooseStore,
+    test,
+    save,
+    testing,
+    saving,
+    testResult,
+    stale,
+    error,
+    reset,
+    forgetKey,
+  };
 }
 
 export type NewKey = ReturnType<typeof useNewKey>;

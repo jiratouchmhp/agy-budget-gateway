@@ -14,17 +14,42 @@ export const ROW_LOOK: Record<ModelCandidateTestCheck['status'], { icon: LucideI
   skipped: { icon: MinusCircle, tone: 'plain', label: 'Skipped' },
 };
 
-/** One check of a model: its result, how long it took, and what to do when it did not pass. Goes in a list. */
-export function CheckRow({ check }: { check: ModelCandidateTestCheck }) {
+type RichCheck = ModelCandidateTestCheck & {
+  errorCode?: string | null;
+};
+
+function extractErrorCode(check: RichCheck): string | null {
+  if (typeof check.errorCode === 'string' && check.errorCode.trim()) return check.errorCode.trim();
+  const match = /\b([A-Z][A-Z0-9_]{3,40})\b/.exec(check.detail);
+  if (
+    match &&
+    /^(VERTEX_|SECRET_|AUTH_|ENDPOINT_|AZURE_|BEDROCK_|MODEL_|TIMEOUT|SSRF_|GATEWAY_|RATE_LIMIT|QUOTA_|PERMISSION_)/.test(
+      match[1],
+    )
+  ) {
+    return match[1];
+  }
+  return null;
+}
+
+/** One check of a model: its result, how long it took, error code, and remediation when it did not pass. */
+export function CheckRow({ check }: { check: RichCheck }) {
   const look = ROW_LOOK[check.status];
   const label = CHECK_LABEL[check.id] ?? check.label;
   const quiet = check.status === 'pass';
+  const errorCode = check.status === 'fail' || check.status === 'warn' ? extractErrorCode(check) : null;
+
   return (
     <li className="flex items-start gap-3 px-[18px] py-3">
       <IconTile icon={look.icon} tone={look.tone} size="sm" />
       <div className="min-w-0 flex-1">
         <div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1">
           <span className="text-small font-semibold text-ink">{label}</span>
+          {errorCode ? (
+            <span className="rounded-md border border-status-blocked-border bg-bad-soft px-1.5 py-0.5 font-mono-tabular text-caption font-medium text-bad">
+              {errorCode}
+            </span>
+          ) : null}
           {quiet ? <InfoButton label={`About: ${label}`} text={<span className="break-words">{check.detail}</span>} /> : null}
           <span className="ml-auto flex items-center gap-2">
             {typeof check.latencyMs === 'number' ? (

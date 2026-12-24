@@ -4,6 +4,7 @@ import {
   Clock,
   MessageSquareText,
   Pencil,
+  Radio,
   RefreshCw,
   XCircle,
   type LucideIcon,
@@ -45,6 +46,12 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
     display: String(counts[status]),
   }));
   const usage = result?.probeUsage;
+  const smokeCheck = result?.checks.find((c) => c.id === 'live_inference_smoke_test');
+  const streamingOk = Boolean(smokeCheck?.status === 'pass' && /stream/i.test(smokeCheck.detail));
+  const genaiCompatOk = Boolean(
+    smokeCheck?.status === 'pass' &&
+      (result?.detectedWireProtocol === 'genai' || /genai|compat/i.test(smokeCheck.detail)),
+  );
 
   return (
     <div data-testid="model-wizard-panel-4" className="space-y-4">
@@ -120,6 +127,16 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
             {result && !running ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <Chip>{formatLatency(result.totalLatencyMs)} in total</Chip>
+                {streamingOk ? (
+                  <Chip tone="good" icon={Radio}>
+                    Streaming verified
+                  </Chip>
+                ) : null}
+                {genaiCompatOk ? (
+                  <Chip tone="blue">
+                    {FORMAT_LABEL[result.detectedWireProtocol] ?? result.detectedWireProtocol} ready
+                  </Chip>
+                ) : null}
                 {passed && result.verificationExpiresAt ? (
                   <span data-testid="model-wizard-token-countdown">
                     <Chip tone="good" icon={Clock} className="font-mono-tabular">

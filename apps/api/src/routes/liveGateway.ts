@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   GatewaySimulateRequestSchema,
   computeCostBreakdown,
+  isModelVisibleToUser,
   resolveModelAlias,
   type BudgetDecision,
   type EnforcementScope,
@@ -11,6 +12,7 @@ import {
   type GatewaySimulateResult,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
+  type ModelRouteSyncStatus,
   type SocAuditEvent,
   type TraceSpan,
   type User,
@@ -171,6 +173,95 @@ function buildSynthesizedReply(params: {
   return chunks;
 }
 
+async function checkGatewayModelVisibility(
+  services: AppServices,
+  user: User,
+  requestedModel: string,
+  requestedCatalog: ModelCatalogEntry | null,
+): Promise<{ allowed: true } | { allowed: false; code: string; error: string }> {
+  if (!requestedCatalog) {
+    return { allowed: true };
+  }
+  if (!requestedCatalog.enabled) {
+    return {
+      allowed: false,
+      code: 'MODEL_DISABLED',
+      error: `Model '${requestedModel}' is disabled by enterprise Ops catalog policy.`,
+    };
+  }
+  const lifecycle = requestedCatalog.lifecycleStatus ?? 'active';
+  if (lifecycle === 'draft') {
+    return {
+      allowed: false,
+      code: 'MODEL_DRAFT_NOT_AVAILABLE',
+      error: `Model '${requestedModel}' is in draft status and not available for inference.`,
+    };
+  }
+
+  const [orgPolicy, buPolicy, teamPolicy, userPolicy, servedSet] = await Promise.all([
+    services.repo.getBudgetPolicy('org', user.orgId),
+    services.repo.getBudgetPolicy('bu', user.buId),
+    services.repo.getBudgetPolicy('team', user.teamId),
+    services.repo.getBudgetPolicy('user', user.userId),
+    services.litellmClient.isRemote
+      ? services.litellmClient.listServedModels().catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  let effectiveAllowedSet: Set<string> | null = null;
+  for (const rawList of [
+    orgPolicy?.allowedModelIds,
+    buPolicy?.allowedModelIds,
+    teamPolicy?.allowedModelIds,
+    userPolicy?.allowedModelIds,
+  ]) {
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const norm = new Set(rawList.map((id) => resolveModelAlias(id.trim())).filter(Boolean));
+    if (norm.size === 0) continue;
+    if (effectiveAllowedSet === null) {
+      effectiveAllowedSet = norm;
+    } else {
+      const next = new Set<string>();
+      for (const id of effectiveAllowedSet) {
+        if (norm.has(id)) next.add(id);
+      }
+      effectiveAllowedSet = next;
+    }
+  }
+
+  let routeSyncStatus: ModelRouteSyncStatus;
+  if (servedSet !== null) {
+    const isServed =
+      servedSet.has(requestedCatalog.modelId) ||
+      servedSet.has(resolveModelAlias(requestedCatalog.modelId));
+    routeSyncStatus = isServed
+      ? requestedCatalog.litellmModelId
+        ? 'synced'
+        : 'config_yaml'
+      : 'drift_missing_in_gateway';
+  } else {
+    routeSyncStatus = 'offline';
+  }
+
+  if (
+    !isModelVisibleToUser(
+      { ...requestedCatalog, routeSyncStatus },
+      {
+        teamId: user.teamId,
+        allowedModelIds: effectiveAllowedSet,
+      },
+    )
+  ) {
+    return {
+      allowed: false,
+      code: 'MODEL_NOT_ALLOWED_FOR_SCOPE',
+      error: `Model '${requestedModel}' is not available or not authorized for user '${user.email}' (lifecycle=${lifecycle}, sync=${routeSyncStatus}).`,
+    };
+  }
+
+  return { allowed: true };
+}
+
 export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppServices): void {
   // Antigravity telemetry / internal control endpoints (must return 200 OK {})
   app.post('/gateway/:internalOp(^v1internal:.*)', async () => {
@@ -226,6 +317,19 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
     }
 
     const requestedModel = resolveModelAlias(input.modelId);
+    const requestedCatalogForSim = await services.repo.getModel(requestedModel);
+    const simVisibility = await checkGatewayModelVisibility(
+      services,
+      user,
+      requestedModel,
+      requestedCatalogForSim,
+    );
+    if (!simVisibility.allowed) {
+      return reply.code(403).send({
+        error: simVisibility.error,
+        code: simVisibility.code,
+      });
+    }
 
     // LIVE REMOTE GATEWAY PROXY PATH (ZERO MOCKS, ZERO modelArmorSim.ts!)
     if (services.litellmClient.isRemote) {
@@ -652,10 +756,16 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       services.repo.getOpsSettings(),
     ]);
 
-    if (requestedCatalog && !requestedCatalog.enabled) {
+    const visibility = await checkGatewayModelVisibility(
+      services,
+      user,
+      requestedModel,
+      requestedCatalog,
+    );
+    if (!visibility.allowed) {
       return reply.code(403).send({
-        error: `Model '${requestedModel}' is disabled by enterprise Ops catalog policy.`,
-        code: 'MODEL_DISABLED',
+        error: visibility.error,
+        code: visibility.code,
       });
     }
 

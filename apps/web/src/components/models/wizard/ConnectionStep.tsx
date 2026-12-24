@@ -1,12 +1,15 @@
-import { RefreshCw, Server, Tag, Waypoints } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { ChevronDown, Plus, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Tag, Trash2, Waypoints } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
 import type { ModelProvider, ModelTier, ModelWireProtocol } from '@agy/shared';
 import { cn } from '../../../utils/cn';
 import { formatProviderLabel, pluralize } from '../../../utils/format';
 import { ModelVendorIcon } from '../../icons/BrandIcons';
+import { ToggleSwitch } from '../../settings/SettingsShared';
 import { Card } from '../../ui/Card';
-import { IconTile } from '../../ui/Chip';
+import { Chip, IconTile } from '../../ui/Chip';
 import {
+  AWS_BEDROCK_REGIONS,
+  DEFAULT_API_VERSION,
   EXTERNAL_UPSTREAM_PLACEHOLDERS,
   FORMAT_LABEL,
   TIERS,
@@ -96,13 +99,18 @@ function ProjectAndRegion({
   projectId,
   regionId,
   regions,
+  regionInfo,
+  regionPlaceholder,
 }: {
   wizard: ModelWizard;
   projectId: string;
   regionId: string;
   regions: readonly string[];
+  regionInfo: string;
+  regionPlaceholder: string;
 }) {
   const { form, setForm } = wizard;
+  const listId = `${regionId}-options`;
   return (
     <>
       <Field id={projectId} label="Google Cloud project" info={PROJECT_INFO}>
@@ -116,22 +124,23 @@ function ProjectAndRegion({
           className={MONO}
         />
       </Field>
-      <Field id={regionId} label="Region" info="Most ready-made models answer from global. Choose a region when your data has to stay there.">
-        <select
+      <Field id={regionId} label="Region" info={regionInfo}>
+        <input
           id={regionId}
           data-testid={regionId}
+          type="text"
+          list={listId}
+          spellCheck={false}
+          placeholder={regionPlaceholder}
           value={form.vertexLocation}
           onChange={(e) => setForm({ vertexLocation: e.target.value })}
           className={MONO}
-        >
-          {Array.from(new Set([...regions, form.vertexLocation]))
-            .filter(Boolean)
-            .map((region) => (
-              <option key={region} value={region}>
-                {region}
-              </option>
-            ))}
-        </select>
+        />
+        <datalist id={listId}>
+          {regions.map((region) => (
+            <option key={region} value={region} />
+          ))}
+        </datalist>
       </Field>
     </>
   );
@@ -201,7 +210,7 @@ function NameCard({
         <Field
           id={ids.model}
           label="Model ID"
-          info="The ID that Antigravity and laptops use to ask for this model."
+          info="The lowercase ID that Antigravity and laptops use to ask for this model."
           note={note}
           className="sm:col-span-2"
         >
@@ -256,6 +265,8 @@ function GardenFields({ wizard }: { wizard: ModelWizard }) {
             projectId="wiz-vertex-project"
             regionId="wiz-vertex-location"
             regions={VERTEX_MAAS_REGIONS}
+            regionPlaceholder="global or us-central1"
+            regionInfo="Most ready-made models answer from global. Pick or type any Vertex AI region when your data must stay there."
           />
           <VendorSelect
             id="wiz-provider-maas"
@@ -275,6 +286,9 @@ function GardenFields({ wizard }: { wizard: ModelWizard }) {
 function EndpointFields({ wizard }: { wizard: ModelWizard }) {
   const { form, setForm, sources, chooseEndpoint } = wizard;
   const { endpoints, discovering, discover } = sources;
+  const selectedEp = endpoints.find((ep) => ep.endpointId === form.vertexEndpointId.trim()) ?? null;
+  const deployedModels = selectedEp?.deployedModels ?? [];
+
   return (
     <>
       <Card
@@ -317,6 +331,11 @@ function EndpointFields({ wizard }: { wizard: ModelWizard }) {
                     <span className="block truncate text-caption text-muted">
                       {ep.location}, {pluralize(ep.deployedModelsCount, 'model')}, ID {ep.endpointId}
                     </span>
+                    {ep.dedicatedEndpointDns ? (
+                      <span className="block truncate font-mono-tabular text-caption text-plot">
+                        {ep.dedicatedEndpointDns}
+                      </span>
+                    ) : null}
                   </span>
                   <PickMark selected={selected} />
                 </button>
@@ -342,17 +361,42 @@ function EndpointFields({ wizard }: { wizard: ModelWizard }) {
               className={MONO}
             />
           </Field>
+          <Field
+            id="wiz-dedicated-dns"
+            label="Dedicated endpoint DNS"
+            optional
+            info="Auto-filled from Vertex AI when your endpoint uses Dedicated DNS (for example https://123456.us-central1-999.prediction.vertexai.goog). Leave blank for standard regional endpoints."
+            className="sm:col-span-2"
+          >
+            <input
+              id="wiz-dedicated-dns"
+              data-testid="wiz-dedicated-dns"
+              type="text"
+              spellCheck={false}
+              placeholder="https://1234567890.us-central1-123456789.prediction.vertexai.goog"
+              value={form.apiBase}
+              onChange={(e) => setForm({ apiBase: e.target.value })}
+              className={MONO}
+            />
+          </Field>
           <ProjectAndRegion
             wizard={wizard}
             projectId="wiz-dedicated-project"
             regionId="wiz-dedicated-location"
             regions={VERTEX_DEDICATED_REGIONS}
+            regionPlaceholder="us-central1"
+            regionInfo="Dedicated endpoints always run in a specific Google Cloud region (not global). Pick or type any Vertex AI region."
           />
           <VendorSelect
             id="wiz-dedicated-provider"
             wizard={wizard}
             options={[...VERTEX_MAAS_PROVIDERS, 'custom_openai']}
-            onChange={(provider) => setForm({ provider })}
+            onChange={(provider) =>
+              setForm({
+                provider,
+                wireProtocol: defaultWireProtocolFor('vertex_dedicated_endpoint', provider),
+              })
+            }
           />
           <FormatSelect
             id="wiz-dedicated-wire"
@@ -360,15 +404,48 @@ function EndpointFields({ wizard }: { wizard: ModelWizard }) {
             wizard={wizard}
             options={['openai', 'genai']}
           />
+          {deployedModels.length > 0 ? (
+            <Field
+              id="wiz-dedicated-deployed-model"
+              label="Deployed model on endpoint"
+              optional
+              info="Models discovered on this endpoint. Choosing one fills the served model name below."
+              className="sm:col-span-2"
+            >
+              <select
+                id="wiz-dedicated-deployed-model"
+                data-testid="wiz-dedicated-deployed-model"
+                value={
+                  deployedModels.find(
+                    (dm) => (dm.model || dm.displayName) === form.upstreamModelId.trim(),
+                  )?.id ?? ''
+                }
+                onChange={(e) => {
+                  const dm = deployedModels.find((item) => item.id === e.target.value);
+                  if (!dm) return;
+                  setForm({ upstreamModelId: dm.model || dm.displayName });
+                }}
+                className="ledger-input"
+              >
+                <option value="">Choose a deployed model…</option>
+                {deployedModels.map((dm) => (
+                  <option key={dm.id} value={dm.id}>
+                    {dm.displayName} {dm.model ? `(${dm.model})` : `(ID ${dm.id})`}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          ) : null}
           <Field
             id="wiz-dedicated-upstream"
             label="Model name on the endpoint"
             optional
-            info="Only needed when the endpoint serves more than one model."
+            info="Only needed when the endpoint serves more than one model or requires an explicit OpenAI model name."
             className="sm:col-span-2"
           >
             <input
               id="wiz-dedicated-upstream"
+              data-testid="wiz-dedicated-upstream"
               type="text"
               spellCheck={false}
               placeholder="meta-llama/Llama-4-Scout"
@@ -389,9 +466,27 @@ function EndpointFields({ wizard }: { wizard: ModelWizard }) {
 }
 
 function ExternalFields({ wizard }: { wizard: ModelWizard }) {
-  const { form, setForm, credential } = wizard;
+  const { form, setForm, credential, urlPolicy } = wizard;
+  const [showAdvanced, setShowAdvanced] = useState(
+    () =>
+      form.extraHeaders.length > 0 ||
+      Boolean(form.authHeaderName.trim()) ||
+      Boolean(form.authHeaderPrefix),
+  );
+  const keyless = form.provider === 'custom_openai' && form.allowKeylessAuth;
   const addressNeeded =
-    (form.provider === 'azure_openai' || form.provider === 'custom_openai') && !credential?.apiBase;
+    (form.provider === 'azure_openai' || form.provider === 'custom_openai') &&
+    (keyless || !credential?.apiBase);
+
+  const addHeader = () =>
+    setForm((now) => ({ extraHeaders: [...now.extraHeaders, { key: '', value: '' }] }));
+  const updateHeader = (idx: number, patch: Partial<{ key: string; value: string }>) =>
+    setForm((now) => ({
+      extraHeaders: now.extraHeaders.map((row, i) => (i === idx ? { ...row, ...patch } : row)),
+    }));
+  const removeHeader = (idx: number) =>
+    setForm((now) => ({ extraHeaders: now.extraHeaders.filter((_, i) => i !== idx) }));
+
   return (
     <>
       <ProviderKeyCard wizard={wizard} />
@@ -400,7 +495,7 @@ function ExternalFields({ wizard }: { wizard: ModelWizard }) {
           <Field
             id="wiz-ext-upstream"
             label="Model ID at the provider"
-            info={`The exact name ${formatProviderLabel(form.provider)} uses. For Azure it is the name of your deployment.`}
+            info={`The exact name ${formatProviderLabel(form.provider)} uses. For Azure it is the name of your deployment; for AWS Bedrock it is the model or inference profile ID.`}
           >
             <input
               id="wiz-ext-upstream"
@@ -419,11 +514,62 @@ function ExternalFields({ wizard }: { wizard: ModelWizard }) {
             wizard={wizard}
             options={['openai', 'anthropic', 'genai']}
           />
+
+          {form.provider === 'azure_openai' ? (
+            <Field
+              id="wiz-ext-apiversion"
+              label="Azure API version"
+              info="Overrides the version saved with the key, if any."
+              className="sm:col-span-2"
+            >
+              <input
+                id="wiz-ext-apiversion"
+                data-testid="wiz-ext-apiversion"
+                type="text"
+                spellCheck={false}
+                placeholder={credential?.apiVersion || DEFAULT_API_VERSION}
+                value={form.apiVersion}
+                onChange={(e) => setForm({ apiVersion: e.target.value })}
+                className={MONO}
+              />
+            </Field>
+          ) : null}
+
+          {form.provider === 'aws_bedrock' ? (
+            <Field
+              id="wiz-ext-aws-region"
+              label="AWS region"
+              info="The AWS region where your Bedrock model or cross-region inference profile is enabled (for example us-east-1)."
+              className="sm:col-span-2"
+            >
+              <input
+                id="wiz-ext-aws-region"
+                data-testid="wiz-ext-aws-region"
+                type="text"
+                list="wiz-aws-bedrock-regions"
+                spellCheck={false}
+                placeholder="us-east-1"
+                value={form.awsRegion}
+                onChange={(e) => setForm({ awsRegion: e.target.value })}
+                className={MONO}
+              />
+              <datalist id="wiz-aws-bedrock-regions">
+                {AWS_BEDROCK_REGIONS.map((region) => (
+                  <option key={region} value={region} />
+                ))}
+              </datalist>
+            </Field>
+          ) : null}
+
           <Field
             id="wiz-ext-apibase"
             label="API address"
             optional={!addressNeeded}
-            info="Must be a public https:// address. Leave it empty to use the address saved with the key, or the provider’s own."
+            info={
+              urlPolicy.allowPrivateVpcEndpoints
+                ? 'Use an https:// URL, or an approved private VPC endpoint (cloud metadata and loopback hosts remain blocked).'
+                : 'Must be a public https:// address. Leave empty to use the address saved with the key, or the provider’s own. Private VPC endpoints can be enabled in Guardrails.'
+            }
             className="sm:col-span-2"
           >
             <input
@@ -431,12 +577,169 @@ function ExternalFields({ wizard }: { wizard: ModelWizard }) {
               data-testid="wiz-ext-apibase"
               type="url"
               spellCheck={false}
-              placeholder={credential?.apiBase ? `From the key: ${credential.apiBase}` : 'https://api.example.com/v1'}
+              placeholder={
+                !keyless && credential?.apiBase
+                  ? `From the key: ${credential.apiBase}`
+                  : form.provider === 'custom_openai' && urlPolicy.allowPrivateVpcEndpoints
+                    ? 'https://vllm.internal/v1 or http://10.0.1.25:8000/v1'
+                    : 'https://api.example.com/v1'
+              }
               value={form.apiBase}
               onChange={(e) => setForm({ apiBase: e.target.value })}
               className={MONO}
             />
           </Field>
+
+          {form.provider === 'custom_openai' ? (
+            <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-2.5">
+              <div className="min-w-0 flex-1">
+                <p className="flex items-center gap-1.5 text-small font-semibold text-ink">
+                  <ShieldCheck className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                  Keyless internal VPC server
+                  {urlPolicy.allowPrivateVpcEndpoints ? (
+                    <Chip tone="good">Private VPC enabled</Chip>
+                  ) : (
+                    <Chip tone="plain">Public HTTPS only</Chip>
+                  )}
+                </p>
+                <p className="mt-0.5 text-caption text-mid">
+                  Skip API key authentication for self-hosted vLLM, SGLang, Ollama, or Private Service Connect servers inside your VPC.
+                </p>
+              </div>
+              <ToggleSwitch
+                id="wiz-allow-keyless-auth"
+                testId="wiz-allow-keyless-auth"
+                label="Keyless internal VPC server"
+                checked={form.allowKeylessAuth}
+                onChange={(checked) =>
+                  setForm({
+                    allowKeylessAuth: checked,
+                    ...(checked ? { credentialId: '', oneTimeKey: '' } : {}),
+                  })
+                }
+              />
+            </div>
+          ) : null}
+
+          <div className="sm:col-span-2 border-t border-line pt-3">
+            <button
+              type="button"
+              data-testid="wiz-toggle-custom-headers"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 text-left text-small font-medium text-ink hover:text-plot"
+            >
+              <span className="flex items-center gap-2">
+                <SlidersHorizontal className="size-3.5 text-muted" aria-hidden="true" />
+                Custom HTTP headers &amp; auth header
+                {form.extraHeaders.length > 0 || form.authHeaderName.trim() ? (
+                  <Chip tone="blue">
+                    {form.extraHeaders.filter((h) => h.key.trim()).length + (form.authHeaderName.trim() ? 1 : 0)} set
+                  </Chip>
+                ) : null}
+              </span>
+              <ChevronDown
+                className={cn('size-4 text-muted transition-transform', showAdvanced && 'rotate-180')}
+                aria-hidden="true"
+              />
+            </button>
+
+            {showAdvanced ? (
+              <div className="anim-fade mt-3 space-y-3.5 rounded-xl border border-line bg-paper p-3.5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field
+                    id="wiz-auth-header-name"
+                    label="Custom auth header name"
+                    optional
+                    info="Override Authorization with a custom header such as Ocp-Apim-Subscription-Key or X-API-Key."
+                  >
+                    <input
+                      id="wiz-auth-header-name"
+                      data-testid="wiz-auth-header-name"
+                      type="text"
+                      spellCheck={false}
+                      placeholder="Authorization"
+                      value={form.authHeaderName}
+                      onChange={(e) => setForm({ authHeaderName: e.target.value })}
+                      className={MONO}
+                    />
+                  </Field>
+                  <Field
+                    id="wiz-auth-header-prefix"
+                    label="Auth header prefix"
+                    optional
+                    info="Scheme prefix before the key (for example Bearer). Leave empty if the header takes the raw key."
+                  >
+                    <input
+                      id="wiz-auth-header-prefix"
+                      data-testid="wiz-auth-header-prefix"
+                      type="text"
+                      spellCheck={false}
+                      placeholder="Bearer"
+                      value={form.authHeaderPrefix}
+                      onChange={(e) => setForm({ authHeaderPrefix: e.target.value })}
+                      className={MONO}
+                    />
+                  </Field>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-caption font-medium text-mid">Extra HTTP headers</span>
+                    <button
+                      type="button"
+                      data-testid="wiz-add-extra-header"
+                      onClick={addHeader}
+                      className="ledger-btn-secondary ledger-btn-sm"
+                    >
+                      <Plus className="size-3.5" aria-hidden="true" />
+                      Add header
+                    </button>
+                  </div>
+                  {form.extraHeaders.length === 0 ? (
+                    <p className="text-caption text-muted">
+                      No custom headers. Add gateway routing headers like HTTP-Referer, X-Title, or api-key.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {form.extraHeaders.map((row, idx) => (
+                        <div key={idx} className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            aria-label={`Header ${idx + 1} name`}
+                            data-testid={`wiz-extra-header-key-${idx}`}
+                            spellCheck={false}
+                            placeholder="X-Custom-Header"
+                            value={row.key}
+                            onChange={(e) => updateHeader(idx, { key: e.target.value })}
+                            className={cn(MONO, 'flex-1')}
+                          />
+                          <input
+                            type="text"
+                            aria-label={`Header ${idx + 1} value`}
+                            data-testid={`wiz-extra-header-val-${idx}`}
+                            spellCheck={false}
+                            placeholder="value"
+                            value={row.value}
+                            onChange={(e) => updateHeader(idx, { value: e.target.value })}
+                            className={cn(MONO, 'flex-1')}
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Remove header ${idx + 1}`}
+                            onClick={() => removeHeader(idx)}
+                            className="grid size-9 shrink-0 place-items-center rounded-lg border border-line text-muted transition-colors hover:border-status-blocked-border hover:bg-bad-soft hover:text-bad"
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
         </div>
       </Card>
       <NameCard

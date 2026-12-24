@@ -26,6 +26,7 @@ export function ModelDrawer({
   onDelete: (model: ModelCatalogEntry) => void;
 }) {
   const [saving, setSaving] = useState(false);
+  const [canSave, setCanSave] = useState(true);
   const { canManage } = catalog;
   return (
     <SlideOverDrawer
@@ -46,7 +47,7 @@ export function ModelDrawer({
               form="model-editor-form"
               id="model-editor-save"
               data-testid="model-editor-save"
-              disabled={saving}
+              disabled={saving || !canSave}
               aria-busy={saving}
               className="ledger-btn-primary"
             >
@@ -60,7 +61,17 @@ export function ModelDrawer({
         )
       }
     >
-      {model ? <DrawerBody key={model.modelId} model={model} catalog={catalog} onClose={onClose} onDelete={onDelete} onSaving={setSaving} /> : null}
+      {model ? (
+        <DrawerBody
+          key={model.modelId}
+          model={model}
+          catalog={catalog}
+          onClose={onClose}
+          onDelete={onDelete}
+          onSaving={setSaving}
+          onCanSaveChange={setCanSave}
+        />
+      ) : null}
     </SlideOverDrawer>
   );
 }
@@ -71,12 +82,14 @@ function DrawerBody({
   onClose,
   onDelete,
   onSaving,
+  onCanSaveChange,
 }: {
   model: ModelCatalogEntry;
   catalog: ModelCatalogState;
   onClose: () => void;
   onDelete: (model: ModelCatalogEntry) => void;
   onSaving: (saving: boolean) => void;
+  onCanSaveChange: (canSave: boolean) => void;
 }) {
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -84,7 +97,7 @@ function DrawerBody({
   const lifecycle = lifecycleOf(model);
   const { lowBudget, onError } = fallbacksOf(model, names);
   const actions = [
-    canOpenTest && model.enabled ? (
+    canOpenTest && model.enabled && lifecycle !== 'draft' && model.lastLiveTestStatus !== 'failed' ? (
       <Link
         key="test"
         to={{ page: 'models', view: 'test', params: { q: model.modelId } }}
@@ -95,7 +108,7 @@ function DrawerBody({
         Test this model
       </Link>
     ) : null,
-    canManage && model.enabled ? (
+    canManage && model.enabled && lifecycle !== 'draft' ? (
       <button
         key="check"
         type="button"
@@ -109,13 +122,25 @@ function DrawerBody({
       </button>
     ) : null,
     canManage && lifecycle === 'pilot' ? (
-      <button key="promote" type="button" disabled={catalog.promotingId === model.modelId} onClick={() => void catalog.promote(model)} className="ledger-btn-secondary">
+      <button
+        key="promote"
+        type="button"
+        disabled={catalog.promotingId === model.modelId}
+        onClick={() => void catalog.promote(model)}
+        className="ledger-btn-secondary"
+      >
         <UsersRound className="size-3.5" aria-hidden="true" />
         Open to everyone
       </button>
     ) : null,
     canManage && model.enabled && model.routeSyncStatus === 'drift_missing_in_gateway' ? (
-      <button key="sync" type="button" disabled={catalog.syncingId === model.modelId} onClick={() => void catalog.sync(model)} className="ledger-btn-secondary">
+      <button
+        key="sync"
+        type="button"
+        disabled={catalog.syncingId === model.modelId}
+        onClick={() => void catalog.sync(model)}
+        className="ledger-btn-secondary"
+      >
         <ArrowUpFromLine className="size-3.5" aria-hidden="true" />
         Send to the gateway
       </button>
@@ -128,13 +153,25 @@ function DrawerBody({
         <VendorMark provider={model.provider} size={38} />
         {actions}
       </div>
-      {checking ? <QuickCheck model={model} onClose={() => setChecking(false)} onRunning={setBusy} /> : null}
-      {lifecycle === 'draft' && canManage ? <DraftCheck model={model} teams={catalog.teams} onTurnedOn={catalog.reload} /> : null}
+      {checking ? (
+        <QuickCheck
+          model={model}
+          onClose={() => setChecking(false)}
+          onRunning={setBusy}
+          onChecked={catalog.reload}
+        />
+      ) : null}
+      {lifecycle === 'draft' && canManage ? (
+        <DraftCheck model={model} teams={catalog.teams} onTurnedOn={catalog.reload} />
+      ) : null}
       {canManage ? (
         <ModelEditForm
           model={model}
           models={catalog.models ?? []}
+          teams={catalog.teams}
+          readiness={catalog.readiness}
           onSaving={onSaving}
+          onCanSaveChange={onCanSaveChange}
           onSaved={async () => {
             onClose();
             await catalog.reload();

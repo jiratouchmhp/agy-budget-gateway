@@ -63,6 +63,7 @@ locals {
   ]
 
   control_plane_project_roles = [
+    "roles/aiplatform.viewer", # Read-only Model Garden & Dedicated Endpoint discovery (zero inference permissions)
     "roles/cloudsql.client",   # Private Cloud SQL PostgreSQL connectivity
     "roles/logging.logWriter", # Structured Cloud Logging
     "roles/bigquery.jobUser",  # Execute FinOps reconciliation queries (dataset-level READER granted in observability)
@@ -228,6 +229,16 @@ resource "google_secret_manager_secret_iam_member" "gateway_external_provider_se
   secret_id = each.value
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.gateway_sa.email}"
+}
+
+# Metadata-only Secret Manager visibility for Control Plane credential readiness checks
+# (secret payload reads via roles/secretmanager.secretAccessor remain strictly on gateway_sa).
+resource "google_secret_manager_secret_iam_member" "control_plane_external_provider_secret_viewer" {
+  for_each  = toset(var.external_provider_secret_ids)
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.viewer"
+  member    = "serviceAccount:${google_service_account.control_plane_sa.email}"
 }
 
 # NOTE (VPC Service Controls):

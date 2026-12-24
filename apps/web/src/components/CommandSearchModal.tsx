@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { ModelCatalogEntry, PaginatedUsersResponse } from '@agy/shared';
+import { isModelVisibleToUser, type ModelCatalogEntry, type PaginatedUsersResponse } from '@agy/shared';
 import { Search, X } from 'lucide-react';
 import { getModels, getPaginatedUsers } from '../api/client';
 import { useRouter } from '../router';
@@ -75,7 +75,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
 
 function SearchPanel({ onClose }: { onClose: () => void }) {
   const { navigate } = useRouter();
-  const { access, tree } = useSession();
+  const { access, can, teamId, tree } = useSession();
   const [query, setQuery] = useState('');
   const [people, setPeople] = useState<PaginatedUsersResponse | null>(null);
   const [searching, setSearching] = useState(false);
@@ -196,19 +196,43 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
         label: 'Models',
         results: canOpenPage('models', access)
           ? models
+              .filter((m) =>
+                can.canManageModelsAndVault
+                  ? true
+                  : isModelVisibleToUser(m, { teamId, allowPilot: Boolean(teamId) }),
+              )
               .filter((m) => has(m.displayName, m.modelId, formatProviderLabel(m.provider)))
               .slice(0, MAX_PER_GROUP)
-              .map((m) => ({
-                id: `model:${m.modelId}`,
-                title: m.displayName,
-                detail: formatProviderLabel(m.provider),
-                mark: <VendorMark provider={m.provider} />,
-                to: { page: 'models' as const, params: { q: m.modelId } },
-              }))
+              .map((m) => {
+                const lifecycle = m.lifecycleStatus ?? 'active';
+                const statusBadge = can.canManageModelsAndVault
+                  ? lifecycle === 'draft'
+                    ? 'Draft'
+                    : m.lastLiveTestStatus === 'failed'
+                      ? 'Failed'
+                      : m.enabled && m.routeSyncStatus === 'drift_missing_in_gateway'
+                        ? 'Drifted'
+                        : !m.enabled
+                          ? 'Off'
+                          : lifecycle === 'pilot'
+                            ? 'Pilot'
+                            : lifecycle === 'deprecated'
+                              ? 'Deprecated'
+                              : undefined
+                  : undefined;
+                return {
+                  id: `model:${m.modelId}`,
+                  title: m.displayName,
+                  detail: formatProviderLabel(m.provider),
+                  aside: statusBadge,
+                  mark: <VendorMark provider={m.provider} />,
+                  to: { page: 'models' as const, params: { q: m.modelId } },
+                };
+              })
           : [],
       },
     ].filter((g) => g.results.length > 0);
-  }, [q, access, tree, people, models, canSearchPeople]);
+  }, [q, access, can.canManageModelsAndVault, teamId, tree, people, models, canSearchPeople]);
 
   const flat = groups.flatMap((g) => g.results);
   const at = Math.min(selected, Math.max(0, flat.length - 1));

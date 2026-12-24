@@ -5,6 +5,7 @@ import {
   DEFAULT_DOWNGRADE_MAP,
   ServiceAccountStatusSchema,
   UpdateServiceAccountInputSchema,
+  resolveModelAlias,
   type ServiceAccount,
   type User,
 } from '@agy/shared';
@@ -117,6 +118,28 @@ async function syncServiceAccountBudgetPolicy(
   }
 }
 
+async function findDraftModelsInAllowlist(
+  services: AppServices,
+  allowedModelIds: string[] | null | undefined,
+): Promise<string[]> {
+  if (!Array.isArray(allowedModelIds) || allowedModelIds.length === 0) return [];
+  const catalogModels = await services.repo.listModels();
+  const catalogById = new Map<string, (typeof catalogModels)[number]>();
+  for (const m of catalogModels) {
+    catalogById.set(m.modelId, m);
+    catalogById.set(resolveModelAlias(m.modelId), m);
+  }
+  return Array.from(
+    new Set(
+      allowedModelIds.filter((rawId) => {
+        const matched =
+          catalogById.get(rawId.trim()) ?? catalogById.get(resolveModelAlias(rawId.trim()));
+        return Boolean(matched && (matched.lifecycleStatus ?? 'active') === 'draft');
+      }),
+    ),
+  );
+}
+
 function enforceServiceAccountAdminRole(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -218,6 +241,15 @@ export function registerServiceAccountRoutes(
       }
     }
 
+    const createDraftIds = await findDraftModelsInAllowlist(services, input.allowedModelIds);
+    if (createDraftIds.length > 0) {
+      return reply.code(400).send({
+        error: `Draft models cannot be added to service account allowedModelIds: ${createDraftIds.join(', ')}. Verify and promote them first.`,
+        code: 'DRAFT_MODEL_NOT_ALLOWED',
+        draftModelIds: createDraftIds,
+      });
+    }
+
     const ownerUserId =
       input.ownerUserId !== undefined
         ? input.ownerUserId
@@ -266,6 +298,15 @@ export function registerServiceAccountRoutes(
 
     const input = parseOrReply(UpdateServiceAccountInputSchema, req.body ?? {}, reply);
     if (!input) return;
+
+    const patchDraftIds = await findDraftModelsInAllowlist(services, input.allowedModelIds);
+    if (patchDraftIds.length > 0) {
+      return reply.code(400).send({
+        error: `Draft models cannot be added to service account allowedModelIds: ${patchDraftIds.join(', ')}. Verify and promote them first.`,
+        code: 'DRAFT_MODEL_NOT_ALLOWED',
+        draftModelIds: patchDraftIds,
+      });
+    }
 
     const patch = { ...input };
     if (patch.teamId) {

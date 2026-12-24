@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import type { BudgetEnforcementMode, ModelCatalogEntry, OrgNode } from '@agy/shared';
+import { isModelSelectableForRouting, type BudgetEnforcementMode, type ModelCatalogEntry, type OrgNode } from '@agy/shared';
 import { ArrowRightLeft, Lock, OctagonX, Wallet } from 'lucide-react';
 import { upsertBudgetPolicy } from '../../api/client';
 import { Link } from '../../router';
@@ -47,7 +47,7 @@ export function BudgetSafetyCard({
     },
     canEdit,
   );
-  const enabled = models.filter((m) => m.enabled);
+  const enabled = models.filter((m) => isModelSelectableForRouting(m));
   const from = org?.policy.downgradePct ?? 90;
   const stopAt = org?.policy.hardStopPct ?? 100;
 

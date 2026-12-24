@@ -38,7 +38,7 @@ const STAGES: ReadonlyArray<{
 ];
 
 function PilotTeams({ wizard }: { wizard: ModelWizard }) {
-  const { teams, form, setForm } = wizard;
+  const { teams, form, setForm, pilotNeedsTeam } = wizard;
   const [search, setSearch] = useState('');
   const shown = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -79,7 +79,9 @@ function PilotTeams({ wizard }: { wizard: ModelWizard }) {
     >
       {shown.length === 0 ? (
         <p className="text-small text-mid">
-          {teams.length === 0 ? 'There are no teams yet. Choose everyone, or add a team first.' : 'No team matches.'}
+          {teams.length === 0
+            ? 'No teams are available to select for a pilot. Choose Everyone, save as a draft, or create a team first.'
+            : 'No team matches.'}
         </p>
       ) : (
         <div className="-mr-2 grid max-h-52 grid-cols-1 gap-2 overflow-y-auto p-px pr-2 sm:grid-cols-2">
@@ -109,6 +111,11 @@ function PilotTeams({ wizard }: { wizard: ModelWizard }) {
           })}
         </div>
       )}
+      {pilotNeedsTeam ? (
+        <p className="mt-2.5 text-caption font-medium text-warn">
+          Select at least one team to publish a pilot model.
+        </p>
+      ) : null}
     </Card>
   );
 }
@@ -147,6 +154,7 @@ function ReviewTile({
 function Review({ wizard }: { wizard: ModelWizard }) {
   const { form, external, credential, sources } = wizard;
   const dedicated = form.sourceChoice === 'vertex_dedicated_endpoint';
+  const keyless = external && form.provider === 'custom_openai' && form.allowKeylessAuth;
   return (
     <Card icon={FileText} title="What will be added" testId="model-wizard-review-summary" className="[--i:3]">
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -154,7 +162,7 @@ function Review({ wizard }: { wizard: ModelWizard }) {
           mark={form.provider}
           label="Model"
           value={form.displayName.trim() || form.modelId}
-          lines={[form.modelId.trim(), `${formatProviderLabel(form.provider)}, ${formatTierLabel(form.tier)}`]}
+          lines={[form.modelId.trim().toLowerCase(), `${formatProviderLabel(form.provider)}, ${formatTierLabel(form.tier)}`]}
         />
         <ReviewTile
           icon={Route}
@@ -162,17 +170,29 @@ function Review({ wizard }: { wizard: ModelWizard }) {
           value={SOURCE_LABEL[form.sourceChoice]}
           lines={[
             dedicated ? `Endpoint ${form.vertexEndpointId.trim()}` : form.upstreamModelId.trim(),
-            external ? form.apiBase.trim() : form.vertexLocation,
+            external
+              ? [form.apiBase.trim(), form.awsRegion.trim(), form.apiVersion.trim()].filter(Boolean).join(' · ')
+              : [form.vertexLocation, dedicated ? form.apiBase.trim() : ''].filter(Boolean).join(' · '),
             `${FORMAT_LABEL[form.wireProtocol]} format`,
           ]}
         />
         {external ? (
-          <ReviewTile
-            icon={KeyRound}
-            label="Sign-in"
-            value={credential?.name ?? 'The chosen key'}
-            lines={[credential?.secretManagerRef || credential?.maskedKeyPreview || 'Hidden']}
-          />
+          keyless ? (
+            <ReviewTile
+              icon={KeyRound}
+              tone="good"
+              label="Sign-in"
+              value="Keyless (internal VPC)"
+              lines={['No API key header sent']}
+            />
+          ) : (
+            <ReviewTile
+              icon={KeyRound}
+              label="Sign-in"
+              value={credential?.name ?? 'The chosen key'}
+              lines={[credential?.secretManagerRef || credential?.maskedKeyPreview || 'Hidden']}
+            />
+          )
         ) : (
           <ReviewTile
             icon={KeyRound}
@@ -201,7 +221,7 @@ function Review({ wizard }: { wizard: ModelWizard }) {
           icon={Users}
           label="Who can use it"
           value={accessLabel(wizard)}
-          lines={[wizard.check.passed ? 'Checks passed' : 'Checks have not passed']}
+          lines={[wizard.check.passed ? 'Checks passed' : wizard.check.expired ? 'Verification expired' : 'Checks have not passed']}
         />
       </div>
     </Card>
@@ -210,8 +230,8 @@ function Review({ wizard }: { wizard: ModelWizard }) {
 
 /** Step 5: who gets the model, and a last look at everything. */
 export function AccessStep({ wizard }: { wizard: ModelWizard }) {
-  const { form, setForm, check, external, publishError, jumpTo } = wizard;
-  const { passed, summary } = check;
+  const { form, setForm, check, external, isDraft, publishError, jumpTo } = wizard;
+  const { passed, expired, summary } = check;
   return (
     <div data-testid="model-wizard-panel-5" className="space-y-4">
       <StepTitle title="Who can use it?" />
@@ -229,9 +249,17 @@ export function AccessStep({ wizard }: { wizard: ModelWizard }) {
           passed ? 'border-status-healthy-border bg-good-soft' : 'border-status-alert-border bg-warn-soft',
         )}
       >
-        <IconTile icon={STATE_ICON[passed ? 'passed' : 'changed']} tone={passed ? 'good' : 'warn'} className="bg-card!" />
+        <IconTile
+          icon={STATE_ICON[passed ? 'passed' : expired ? 'expired' : 'changed']}
+          tone={passed ? 'good' : 'warn'}
+          className="bg-card!"
+        />
         <p className="min-w-0 flex-[1_1_200px] text-small font-semibold text-ink">
-          {passed ? summary.title : 'The checks have not passed, so you can only save a draft.'}
+          {passed
+            ? summary.title
+            : expired
+              ? 'Your verification expired. Run the checks again before turning this model on, or save it as a draft.'
+              : 'The checks have not passed, so you can only save a draft.'}
         </p>
         {passed ? (
           <span className="font-mono-tabular text-small font-medium text-good">{summary.detail}</span>
@@ -255,16 +283,18 @@ export function AccessStep({ wizard }: { wizard: ModelWizard }) {
             title={stage.title}
             text={stage.text}
           >
-            {stage.id === 'pilot' ? <Chip tone={passed ? 'blue' : 'plain'} className={passed ? 'bg-card!' : undefined}>
+            {stage.id === 'pilot' ? (
+              <Chip tone={passed ? 'blue' : 'plain'} className={passed ? 'bg-card!' : undefined}>
                 Recommended
-              </Chip> : null}
+              </Chip>
+            ) : null}
           </ChoiceCard>
         ))}
       </ChoiceGroup>
 
       {form.lifecycleStatus === 'pilot' && passed ? <PilotTeams wizard={wizard} /> : null}
 
-      {external ? (
+      {external && !isDraft ? (
         <label
           data-testid="model-wizard-compliance-ack"
           className="flex cursor-pointer items-start gap-3 rounded-2xl border border-status-alert-border bg-warn-soft p-4 text-small text-ink"

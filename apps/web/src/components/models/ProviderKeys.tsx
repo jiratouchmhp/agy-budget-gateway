@@ -15,15 +15,17 @@ import {
 } from '../../api/client';
 import { formatLatency, formatProviderLabel, pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
-import { colorFor } from '../ui/colors';
 import { Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
+import { Chip } from '../ui/Chip';
+import { colorFor } from '../ui/colors';
 import { Dialog } from '../ui/Dialog';
 import { EmptyArt } from '../ui/EmptyArt';
 import { MenuButton, type MenuItem } from '../ui/Menu';
 import { LoadError, Skeleton } from '../ui/Page';
 import { AddKeyDrawer } from './keys/AddKeyDrawer';
-import { DaysRing, EndlessRing, KeyFrame, checkedText, expiresText, stateOf } from './keys/KeyCard';
+import { EditKeyDrawer } from './keys/EditKeyDrawer';
+import { DaysRing, EndlessRing, KeyFrame, checkedText, expiresText, expiryBadgeOf, stateOf } from './keys/KeyCard';
 import { ReplaceKeyDrawer } from './keys/ReplaceKeyDrawer';
 import { daysLeft, storageModeLabel } from './keys/keyRules';
 
@@ -49,6 +51,7 @@ export function ProviderKeys({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [vertexTest, setVertexTest] = useState<ProviderCredentialTestResponse | null>(null);
   const [replacing, setReplacing] = useState<ProviderCredential | null>(null);
+  const [editing, setEditing] = useState<ProviderCredential | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProviderCredential | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -56,16 +59,20 @@ export function ProviderKeys({
   const load = useCallback(async () => {
     setError(null);
     try {
-      const res = await getProviderCredentials();
+      const [res, modelList] = await Promise.all([
+        getProviderCredentials(),
+        getModels().catch(() => null),
+      ]);
       setKeys(res.credentials.filter((c) => c.storageMode !== 'gcp_adc_keyless'));
       setVaultAllowed(res.allowManagedVaultApiKeys);
+      if (modelList !== null) setModels(modelList);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Please try again.');
     }
   }, []);
+
   useEffect(() => {
     void load();
-    getModels().then(setModels, () => setModels(null));
   }, [load]);
 
   const { onVertex, byKey } = useMemo(() => {
@@ -159,7 +166,9 @@ export function ProviderKeys({
   ]
     .filter((p) => p.value > 0)
     .map((p) => ({ ...p, display: pluralize(p.value, 'model') }));
-  const deleteCount = deleteTarget?.boundModelCount ?? 0;
+
+  const deleteBoundModels = deleteTarget ? (byKey.get(deleteTarget.credentialId) ?? []) : [];
+  const deleteCount = deleteBoundModels.length || deleteTarget?.boundModelCount || 0;
 
   return (
     <div data-testid="provider-credentials-tab" className="space-y-[18px]">
@@ -194,6 +203,8 @@ export function ProviderKeys({
           name="Google Cloud Vertex AI"
           detail={gcpProjectId || 'Built-in service account'}
           state={vertexTest ? (vertexTest.ok ? { tone: 'good', label: 'Works' } : { tone: 'warn', label: 'Look at this' }) : { tone: 'blue', label: 'Built in' }}
+          message={vertexTest && !vertexTest.ok ? vertexTest.message : null}
+          messageTone={vertexTest && !vertexTest.ok ? 'warn' : 'plain'}
           ring={<EndlessRing text="No key needed" label="Google Cloud access has no key and does not expire" />}
           facts={[
             { label: 'Kept in', value: 'No key' },
@@ -211,6 +222,7 @@ export function ProviderKeys({
           const inManager = c.storageMode === 'gcp_secret_manager';
           const reference = c.secretManagerRef || c.maskedKeyPreview || 'Encrypted key';
           const menu: MenuItem[] = [
+            { id: 'edit', label: 'Edit details', onSelect: () => setEditing(c) },
             ...(inManager ? [{ id: 'rotate', label: 'Replace key', onSelect: () => setReplacing(c) }] : []),
             {
               id: 'delete',
@@ -222,6 +234,7 @@ export function ProviderKeys({
               },
             },
           ];
+          const msgTone = c.lastTestStatus === 'failed' || c.status === 'error' ? 'bad' : 'plain';
           return (
             <KeyFrame
               key={c.credentialId}
@@ -230,6 +243,9 @@ export function ProviderKeys({
               name={c.name}
               detail={c.apiBase ? `${formatProviderLabel(c.provider)}, ${c.apiBase}` : formatProviderLabel(c.provider)}
               state={stateOf(c)}
+              expiryBadge={expiryBadgeOf(c)}
+              message={c.lastTestMessage}
+              messageTone={msgTone}
               ring={<DaysRing credential={c} />}
               facts={[
                 { label: 'Kept in', value: storageModeLabel(c.storageMode) },
@@ -284,8 +300,16 @@ export function ProviderKeys({
       </Grid>
 
       {addOpen ? <AddKeyDrawer vaultAllowed={vaultAllowed} gcpProjectId={gcpProjectId} onClose={() => onAddOpenChange(false)} onSaved={load} /> : null}
+      {editing ? <EditKeyDrawer key={editing.credentialId} target={editing} onClose={() => setEditing(null)} onSaved={load} /> : null}
       {replacing ? (
-        <ReplaceKeyDrawer key={replacing.credentialId} target={replacing} vaultAllowed={vaultAllowed} onClose={() => setReplacing(null)} onSaved={load} />
+        <ReplaceKeyDrawer
+          key={replacing.credentialId}
+          target={replacing}
+          boundModels={byKey.get(replacing.credentialId) ?? []}
+          vaultAllowed={vaultAllowed}
+          onClose={() => setReplacing(null)}
+          onSaved={load}
+        />
       ) : null}
 
       {deleteTarget ? (
@@ -311,9 +335,18 @@ export function ProviderKeys({
         >
           <p className="text-body text-mid">
             {deleteCount > 0
-              ? `${pluralize(deleteCount, 'model')} still ${deleteCount === 1 ? 'uses' : 'use'} this key. Change or delete ${deleteCount === 1 ? 'that model' : 'those models'} first.`
+              ? `${pluralize(deleteCount, 'model')} still ${deleteCount === 1 ? 'uses' : 'use'} this key. Reassign or delete ${deleteCount === 1 ? 'that model' : 'those models'} first.`
               : 'The console forgets this key. A secret in Google Cloud Secret Manager stays where it is.'}
           </p>
+          {deleteBoundModels.length > 0 ? (
+            <div className="mt-3 flex flex-wrap gap-1.5" data-testid="delete-credential-bound-models">
+              {deleteBoundModels.map((m) => (
+                <Chip key={m.modelId} tone="warn">
+                  {m.displayName}
+                </Chip>
+              ))}
+            </div>
+          ) : null}
           {deleteError ? (
             <p role="alert" data-testid="delete-credential-error" className="mt-2 text-body text-bad">
               {deleteError}

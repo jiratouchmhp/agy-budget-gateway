@@ -46,10 +46,14 @@ export {
   parseWifOrCloudIdentityPrincipal,
 } from './pricing.js';
 export * from './schemas.js';
+export * from './modelVisibility.js';
 export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';
 
 export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
+  allowManagedVaultApiKeys: boolean;
+  allowPrivateVpcEndpoints: boolean;
+  allowedPrivateEndpointHosts: string[];
   deploymentProfile: DeploymentProfile;
   zeroExposureBrokerEnabled: boolean;
   brokerAccessTokenTtlSeconds: number;
@@ -71,6 +75,9 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   exchangeRateToUsd: number;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
+  allowManagedVaultApiKeys: true,
+  allowPrivateVpcEndpoints: false,
+  allowedPrivateEndpointHosts: [],
   deploymentProfile: 'enterprise',
   zeroExposureBrokerEnabled: true,
   brokerAccessTokenTtlSeconds: 900,

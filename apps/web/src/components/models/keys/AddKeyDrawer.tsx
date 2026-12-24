@@ -6,13 +6,15 @@ import {
   type ProviderCredentialTestResponse,
 } from '@agy/shared';
 import { Cloud, Play, Vault, type LucideIcon } from 'lucide-react';
-import { createProviderCredential, testProviderCredential } from '../../../api/client';
+import { createProviderCredential, testProviderCredential, updateProviderCredential } from '../../../api/client';
+import { useSession } from '../../../session';
 import { cn } from '../../../utils/cn';
 import { formatProviderLabel } from '../../../utils/format';
 import { SlideOverDrawer } from '../../SlideOverDrawer';
 import { useToast } from '../../ToastProvider';
 import { IconTile } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
+import { hashSecretFull } from '../wizard/logic';
 import { FormError, KeyTestResult, SecretInput } from './KeyFields';
 import {
   EXTERNAL_PROVIDER_OPTIONS,
@@ -37,6 +39,7 @@ export function AddKeyDrawer({
   onSaved: () => Promise<void>;
 }) {
   const { pushToast } = useToast();
+  const { capabilities } = useSession();
   const [form, setForm] = useState({
     storage: 'gcp_secret_manager' as ExternalStorage,
     provider: 'anthropic' as ModelProvider,
@@ -47,25 +50,41 @@ export function AddKeyDrawer({
     apiVersion: '2024-10-21',
     expires: '',
   });
+  const [saveAsDisabled, setSaveAsDisabled] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<{ result: ProviderCredentialTestResponse; of: string } | null>(null);
 
   /** What a test depends on. A changed name or date does not make it out of date. */
-  const connection = JSON.stringify([form.storage, form.provider, form.secretRef, form.apiKey, form.apiBase, form.apiVersion]);
+  const connection = JSON.stringify([
+    form.storage,
+    form.provider,
+    form.secretRef.trim(),
+    hashSecretFull(form.apiKey.trim()),
+    form.apiBase.trim(),
+    form.provider === 'azure_openai' ? form.apiVersion.trim() : '',
+  ]);
   const stale = test !== null && test.of !== connection;
+  const passed = Boolean(test?.result.ok && !stale);
+  const canSave = !saving && !testing && (passed || saveAsDisabled);
+
   const set = (change: Partial<typeof form>) => setForm((f) => ({ ...f, ...change }));
   const needsBase = form.provider === 'azure_openai' || form.provider === 'custom_openai';
   const inManager = form.storage === 'gcp_secret_manager';
 
-  function findProblem(saving: boolean): string | null {
-    if (saving && form.name.trim().length < 2) return 'Enter a name of at least 2 characters.';
-    const base = validateApiBaseClient(form.apiBase, form.provider);
+  const urlOpts = {
+    allowPrivateVpcEndpoints: capabilities.allowPrivateVpcEndpoints,
+    allowedPrivateEndpointHosts: capabilities.allowedPrivateEndpointHosts,
+  };
+
+  function findProblem(savingNow: boolean): string | null {
+    if (savingNow && form.name.trim().length < 2) return 'Enter a name of at least 2 characters.';
+    const base = validateApiBaseClient(form.apiBase, form.provider, urlOpts);
     if (base) return base;
     if (inManager) return validateSecretManagerRefClient(form.secretRef);
     if (!vaultAllowed) return 'The encrypted vault is turned off in Guardrails. Use Google Cloud Secret Manager instead.';
-    if (form.apiKey.trim().length < 4) return saving ? 'Enter a valid provider API key.' : 'Enter an API key before testing.';
+    if (form.apiKey.trim().length < 4) return savingNow ? 'Enter a valid provider API key.' : 'Enter an API key before testing.';
     return containsEnvInterpolation(form.apiKey) ? 'The API key cannot contain the name of an environment variable.' : null;
   }
   const secret = () => (inManager ? { secretManagerRef: form.secretRef.trim() } : { apiKey: form.apiKey.trim() });
@@ -86,6 +105,7 @@ export function AddKeyDrawer({
         persistStatus: false,
       });
       setTest({ result, of: connection });
+      if (result.ok) setSaveAsDisabled(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'The test could not run.');
       setTest(null);
@@ -99,6 +119,10 @@ export function AddKeyDrawer({
     const problem = findProblem(true);
     setError(problem);
     if (problem) return;
+    if (!passed && !saveAsDisabled) {
+      setError('Test the key first and confirm it passes, or opt into "Save as disabled".');
+      return;
+    }
     setSaving(true);
     try {
       const created = await createProviderCredential({
@@ -109,9 +133,18 @@ export function AddKeyDrawer({
         apiBase: form.apiBase.trim() || null,
         apiVersion: apiVersion || null,
         expiresAt: dateInputToIsoEndOfDay(form.expires),
-        ...(test?.result.ok && !stale ? { verifyLive: true } : {}),
+        ...(passed ? { verifyLive: true } : {}),
       });
-      pushToast({ variant: 'success', title: `Saved ${created.name}`, description: 'The key itself is never shown again.' });
+      if (!passed && saveAsDisabled) {
+        await updateProviderCredential(created.credentialId, { status: 'disabled' });
+      }
+      pushToast({
+        variant: 'success',
+        title: passed ? `Saved ${created.name}` : `Saved ${created.name} as disabled`,
+        description: passed
+          ? 'Verified live. The key itself is never shown again.'
+          : 'Enable and test this key before binding models to it.',
+      });
       onClose();
       await onSaved();
     } catch (err) {
@@ -156,7 +189,7 @@ export function AddKeyDrawer({
       open
       onClose={close}
       title="Add provider key"
-      subtitle="Test it first. The key itself is never shown again."
+      subtitle="A live test must pass before saving an active key. The key itself is never shown again."
       widthClass="max-w-xl"
       testId="add-credential-drawer"
       footer={
@@ -164,12 +197,25 @@ export function AddKeyDrawer({
           <button type="button" disabled={saving} onClick={close} className="ledger-btn-secondary">
             Cancel
           </button>
-          <button type="button" data-testid="btn-test-add-credential" disabled={testing || saving} onClick={() => void runTest()} className="ledger-btn-secondary">
+          <button
+            type="button"
+            data-testid="btn-test-add-credential"
+            disabled={testing || saving}
+            onClick={() => void runTest()}
+            className="ledger-btn-secondary"
+          >
             <Play className="size-3.5" aria-hidden="true" />
             {testing ? 'Testing…' : 'Test connection'}
           </button>
-          <button type="submit" form="add-credential-form" data-testid="btn-save-credential" disabled={saving || testing} aria-busy={saving} className="ledger-btn-primary">
-            {saving ? 'Saving…' : 'Save key'}
+          <button
+            type="submit"
+            form="add-credential-form"
+            data-testid="btn-save-credential"
+            disabled={!canSave}
+            aria-busy={saving}
+            className="ledger-btn-primary"
+          >
+            {saving ? 'Saving…' : !passed && saveAsDisabled ? 'Save as disabled' : 'Save key'}
           </button>
         </>
       }
@@ -188,8 +234,15 @@ export function AddKeyDrawer({
               data-testid="cred-provider-select"
               value={form.provider}
               onChange={(e) => {
+                const nextProvider = e.target.value as ModelProvider;
                 setError(null);
-                set({ provider: e.target.value as ModelProvider });
+                set({
+                  provider: nextProvider,
+                  apiBase: '',
+                  ...(gcpProjectId && form.storage === 'gcp_secret_manager' && !form.name.trim()
+                    ? { secretRef: `projects/${gcpProjectId}/secrets/agy-ext-${nextProvider}-prod/versions/latest` }
+                    : {}),
+                });
               }}
               className="ledger-input"
             >
@@ -213,7 +266,7 @@ export function AddKeyDrawer({
             required
             minLength={2}
             maxLength={120}
-            placeholder="Anthropic production key"
+            placeholder={`${formatProviderLabel(form.provider)} production key`}
             value={form.name}
             onChange={(e) => set({ name: e.target.value })}
             className="ledger-input"
@@ -258,7 +311,13 @@ export function AddKeyDrawer({
             <label htmlFor="cred-api-key" className="ledger-label">
               Provider API key
             </label>
-            <SecretInput id="cred-api-key" testId="cred-api-key-input" value={form.apiKey} onChange={(apiKey) => set({ apiKey })} />
+            <SecretInput
+              id="cred-api-key"
+              testId="cred-api-key-input"
+              placeholder={form.provider === 'aws_bedrock' ? 'ABSK… or AWS bearer/JSON secret' : 'sk-…'}
+              value={form.apiKey}
+              onChange={(apiKey) => set({ apiKey })}
+            />
             <p className="ledger-hint">Only the last characters stay visible.</p>
           </div>
         )}
@@ -313,6 +372,24 @@ export function AddKeyDrawer({
         </div>
 
         {test ? <KeyTestResult result={test.result} stale={stale} testId="add-credential-test-result" /> : null}
+
+        {!passed ? (
+          <div className="rounded-xl border border-line bg-paper p-3.5 text-small">
+            <p className="font-medium text-ink">
+              Run <span className="font-semibold">Test connection</span> before saving an active key.
+            </p>
+            <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-mid">
+              <input
+                type="checkbox"
+                data-testid="cred-save-disabled-checkbox"
+                checked={saveAsDisabled}
+                onChange={(e) => setSaveAsDisabled(e.target.checked)}
+                className="size-4 accent-plot"
+              />
+              <span>Save without testing (disabled until tested and enabled)</span>
+            </label>
+          </div>
+        ) : null}
       </form>
     </SlideOverDrawer>
   );

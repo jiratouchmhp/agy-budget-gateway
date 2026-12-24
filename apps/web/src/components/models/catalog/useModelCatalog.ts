@@ -14,7 +14,7 @@ import { useSession } from '../../../session';
 import { pluralize } from '../../../utils/format';
 import { useToast } from '../../ToastProvider';
 import type { ModelWizardTeamOption } from '../ModelOnboardingWizard';
-import { lifecycleOf } from './modelText';
+import { lifecycleOf, needsVerificationBeforeEnable } from './modelText';
 
 export interface ModelUsage {
   spendUsd: number;
@@ -26,6 +26,12 @@ export interface ModelUsage {
   costs: { input: number; cached: number; output: number; thinking: number };
 }
 export type UsageByModel = ReadonlyMap<string, ModelUsage>;
+
+export interface DowngradeConflict {
+  action: 'disable' | 'delete';
+  model: ModelCatalogEntry;
+  message: string;
+}
 
 /** The models, how much each was used this month, and everything that can be done with one. */
 export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
@@ -46,8 +52,8 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
   const [syncingAll, setSyncingAll] = useState(false);
   const [promotingId, setPromotingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  /** A model that others switch to on a low budget cannot simply be turned off. */
-  const [inUse, setInUse] = useState<{ model: ModelCatalogEntry; message: string } | null>(null);
+  /** A model that others switch to on a low budget cannot simply be turned off or deleted. */
+  const [inUse, setInUse] = useState<DowngradeConflict | null>(null);
 
   const reload = useCallback(async () => {
     setRefreshing(true);
@@ -118,12 +124,18 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
 
   async function switchModel(m: ModelCatalogEntry, force = false) {
     if (!canManage) return;
-    if (lifecycleOf(m) === 'draft') {
+    const turningOn = !m.enabled || lifecycleOf(m) === 'draft';
+    if (turningOn && needsVerificationBeforeEnable(m)) {
       onNeedsCheck(m.modelId);
       pushToast({
         variant: 'info',
-        title: `${m.displayName} must pass its check first`,
-        description: 'Run the check here, then turn the model on.',
+        title: `${m.displayName} must pass its connection check first`,
+        description:
+          m.lastLiveTestStatus === 'failed'
+            ? 'The latest check failed. Review connection settings and pass a live check before turning it on.'
+            : m.routeSyncStatus === 'drift_missing_in_gateway'
+              ? 'This model is missing from the gateway. Verify and save in the drawer to restore it.'
+              : 'Run the live connection check in the drawer before turning this model on.',
       });
       return;
     }
@@ -139,7 +151,7 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
       await reload();
     } catch (err) {
       if (!force && err instanceof ApiError && err.status === 409 && err.code === 'DOWNGRADE_TARGET_IN_USE') {
-        setInUse({ model: m, message: err.message });
+        setInUse({ action: 'disable', model: m, message: err.message });
       } else {
         pushToast({
           variant: 'error',
@@ -165,7 +177,7 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
         variant: needsKey ? 'warning' : 'error',
         title: needsKey ? 'Provider key needed first' : 'Could not send the model to the gateway',
         description: needsKey
-          ? 'Replace or enter the key again under Provider keys.'
+          ? 'Open the model drawer or Provider keys to supply or rotate the key.'
           : err instanceof Error
             ? err.message
             : 'Please try again.',
@@ -198,6 +210,15 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
 
   async function promote(m: ModelCatalogEntry) {
     if (!canManage) return;
+    if (needsVerificationBeforeEnable(m)) {
+      onNeedsCheck(m.modelId);
+      pushToast({
+        variant: 'info',
+        title: `${m.displayName} needs a passing check before promoting`,
+        description: 'Open the drawer to verify connection health first.',
+      });
+      return;
+    }
     setPromotingId(m.modelId);
     try {
       await promoteModelLifecycle(m.modelId, { lifecycleStatus: 'active' });
@@ -215,15 +236,20 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
   }
 
   /** True when the model is gone. */
-  async function remove(m: ModelCatalogEntry): Promise<boolean> {
+  async function remove(m: ModelCatalogEntry, force = false): Promise<boolean> {
     if (!canManage) return false;
     setDeleting(true);
     try {
-      await deleteModel(m.modelId);
+      await deleteModel(m.modelId, force ? { force: true } : undefined);
+      setInUse(null);
       pushToast({ variant: 'info', title: `Deleted ${m.displayName}` });
       void reload();
       return true;
     } catch (err) {
+      if (!force && err instanceof ApiError && err.status === 409 && err.code === 'DOWNGRADE_TARGET_IN_USE') {
+        setInUse({ action: 'delete', model: m, message: err.message });
+        return false;
+      }
       pushToast({
         variant: 'error',
         title: 'Could not delete the model',

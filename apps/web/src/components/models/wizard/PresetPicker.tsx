@@ -2,30 +2,32 @@ import { RefreshCw, Search, Sparkles } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { ModelGardenPreset } from '@agy/shared';
 import { cn } from '../../../utils/cn';
-import { formatModelRate, formatProviderLabel } from '../../../utils/format';
+import { formatModelRate, formatProviderLabel, pluralize } from '../../../utils/format';
 import { ModelVendorIcon } from '../../icons/BrandIcons';
 import { Card } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
-import { Skeleton } from '../../ui/Page';
+import { Skeleton, linkClass } from '../../ui/Page';
 import { PRESET_FAMILIES } from './constants';
-import { isInCatalog, matchesPresetFamily, matchesPresetSearch } from './logic';
+import { isInCatalog, matchesPresetFamily, matchesPresetSearch, suggestUniqueAlias } from './logic';
 import { PickMark, pickable } from './parts';
 import type { PresetFamilyKey } from './types';
 import type { ModelWizard } from './useModelWizard';
 
-const MOST_SHOWN = 24;
+const INITIAL_SHOWN = 24;
 
 function PresetCard({
   preset,
   selected,
   taken,
+  suggestedAlias,
   highest,
   onSelect,
 }: {
   preset: ModelGardenPreset;
   selected: boolean;
   taken: boolean;
+  suggestedAlias: string;
   /** Highest output price in the list, for the length of the bar. */
   highest: number;
   onSelect: () => void;
@@ -36,7 +38,7 @@ function PresetCard({
       type="button"
       aria-pressed={selected}
       data-testid={`preset-chip-${preset.modelId}`}
-      title={taken ? `Already in the catalog. Adds it a second time as ${preset.modelId}-pilot.` : preset.description}
+      title={taken ? `Already in the catalog. Adds it a second time as ${suggestedAlias}.` : preset.description}
       onClick={onSelect}
       className={cn('flex min-w-0 flex-col p-2.5', pickable(selected))}
     >
@@ -73,10 +75,15 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
   const { presets, discovering, discoveryStatus, discoveryMessage, discover } = sources;
   const [search, setSearch] = useState('');
   const [family, setFamily] = useState<PresetFamilyKey>('all');
+  const [showAll, setShowAll] = useState(false);
 
-  const shown = useMemo(
-    () => presets.filter((p) => matchesPresetFamily(p, family) && matchesPresetSearch(p, search)).slice(0, MOST_SHOWN),
+  const allMatches = useMemo(
+    () => presets.filter((p) => matchesPresetFamily(p, family) && matchesPresetSearch(p, search)),
     [presets, family, search],
+  );
+  const shown = useMemo(
+    () => (showAll ? allMatches : allMatches.slice(0, INITIAL_SHOWN)),
+    [allMatches, showAll],
   );
   const highest = useMemo(() => Math.max(0, ...presets.map((p) => p.outputUsdPer1m)), [presets]);
 
@@ -152,24 +159,45 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
       </div>
 
       {shown.length > 0 ? (
-        <div
-          data-testid="model-garden-preset-list"
-          className="mt-3 -mr-2 grid max-h-[272px] grid-cols-1 gap-2 overflow-y-auto p-px pr-2 sm:grid-cols-2"
-        >
-          {shown.map((preset) => {
-            const taken = isInCatalog(preset.modelId, existingModels);
-            return (
-              <PresetCard
-                key={preset.modelId}
-                preset={preset}
-                taken={taken}
-                selected={form.modelId.trim() === preset.modelId || (taken && pickedTwice === preset.modelId)}
-                highest={highest}
-                onSelect={() => choosePreset(preset)}
-              />
-            );
-          })}
-        </div>
+        <>
+          <div
+            data-testid="model-garden-preset-list"
+            className="mt-3 -mr-2 grid max-h-[272px] grid-cols-1 gap-2 overflow-y-auto p-px pr-2 sm:grid-cols-2"
+          >
+            {shown.map((preset) => {
+              const taken = isInCatalog(preset.modelId, existingModels);
+              const suggestedAlias = taken ? suggestUniqueAlias(preset.modelId, existingModels) : preset.modelId;
+              return (
+                <PresetCard
+                  key={preset.modelId}
+                  preset={preset}
+                  taken={taken}
+                  suggestedAlias={suggestedAlias}
+                  selected={form.modelId.trim() === preset.modelId || (taken && pickedTwice === preset.modelId)}
+                  highest={highest}
+                  onSelect={() => choosePreset(preset)}
+                />
+              );
+            })}
+          </div>
+          {allMatches.length > INITIAL_SHOWN ? (
+            <div className="mt-2.5 flex items-center justify-between gap-2 text-caption text-muted">
+              <span>
+                Showing {shown.length} of {pluralize(allMatches.length, 'model')}
+              </span>
+              <button
+                type="button"
+                data-testid="btn-toggle-all-presets"
+                onClick={() => setShowAll((v) => !v)}
+                className={cn(linkClass, 'text-caption')}
+              >
+                {showAll ? 'Show fewer' : `Show all ${allMatches.length}`}
+              </button>
+            </div>
+          ) : (
+            <p className="mt-2 text-caption text-muted">{pluralize(allMatches.length, 'model')}</p>
+          )}
+        </>
       ) : discovering ? (
         <div role="status" aria-label="Loading models" className="mt-3 grid gap-2 sm:grid-cols-2">
           {[0, 1, 2, 3].map((i) => (

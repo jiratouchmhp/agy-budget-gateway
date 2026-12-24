@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { ModelCatalogEntry } from '@agy/shared';
+import { isModelSelectableForRouting, type ModelCatalogEntry } from '@agy/shared';
 import { createRateCard, getModels } from '../../api/client';
 import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
@@ -30,12 +30,14 @@ export function AddRateCardDialog({
     getModels()
       .then((list) => {
         if (!active) return;
-        setModels(list);
-        if (list[0]) {
-          setModelId(list[0].modelId);
+        const nonDrafts = list.filter((m) => (m.lifecycleStatus ?? 'active') !== 'draft');
+        setModels(nonDrafts);
+        const preferred = nonDrafts.find((m) => isModelSelectableForRouting(m)) ?? nonDrafts[0];
+        if (preferred) {
+          setModelId(preferred.modelId);
           const disc = 0.15;
-          setInputUsd((list[0].inputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
-          setOutputUsd((list[0].outputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
+          setInputUsd((preferred.inputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
+          setOutputUsd((preferred.outputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
         }
       })
       .catch(() => {
@@ -143,11 +145,19 @@ export function AddRateCardDialog({
               className="ledger-input"
             >
               {models.length > 0 ? (
-                models.map((m) => (
-                  <option key={m.modelId} value={m.modelId}>
-                    {m.displayName}
-                  </option>
-                ))
+                models.map((m) => {
+                  const tags: string[] = [];
+                  if (!m.enabled) tags.push('Disabled');
+                  if (m.lifecycleStatus === 'deprecated') tags.push('Deprecated');
+                  if (m.lifecycleStatus === 'pilot') tags.push('Pilot');
+                  const suffix = tags.length > 0 ? ` (${tags.join(', ')})` : '';
+                  return (
+                    <option key={m.modelId} value={m.modelId}>
+                      {m.displayName}
+                      {suffix}
+                    </option>
+                  );
+                })
               ) : (
                 <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
               )}

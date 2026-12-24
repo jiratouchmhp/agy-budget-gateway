@@ -188,9 +188,10 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCa
                 data-testid="btn-confirm-delete-model"
                 disabled={catalog.deleting}
                 onClick={async () => {
-                  if (!(await catalog.remove(deleteTarget))) return;
-                  if (route.params.item === deleteTarget.modelId) close();
+                  const target = deleteTarget;
+                  const gone = await catalog.remove(target);
                   setDeleteTarget(null);
+                  if (gone && route.params.item === target.modelId) close();
                 }}
                 className="ledger-btn-danger"
               >
@@ -210,21 +211,29 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCa
           title={`${conflict.model.displayName} is the cheaper model for others`}
           icon={TriangleAlert}
           tone="warn"
-          busy={catalog.switchingId === conflict.model.modelId}
+          busy={conflict.action === 'delete' ? catalog.deleting : catalog.switchingId === conflict.model.modelId}
           onClose={catalog.dismissInUse}
           testId="downgrade-target-conflict-banner"
           footer={
             <>
               <button type="button" onClick={catalog.dismissInUse} className="ledger-btn-secondary">
-                Keep on
+                {conflict.action === 'delete' ? 'Keep model' : 'Keep on'}
               </button>
               <button
                 type="button"
-                disabled={catalog.switchingId === conflict.model.modelId}
-                onClick={() => void catalog.switchModel(conflict.model, true)}
+                data-testid={conflict.action === 'delete' ? 'btn-force-delete-model' : 'btn-force-disable-model'}
+                disabled={conflict.action === 'delete' ? catalog.deleting : catalog.switchingId === conflict.model.modelId}
+                onClick={async () => {
+                  if (conflict.action === 'delete') {
+                    const gone = await catalog.remove(conflict.model, true);
+                    if (gone && route.params.item === conflict.model.modelId) close();
+                  } else {
+                    await catalog.switchModel(conflict.model, true);
+                  }
+                }}
                 className="ledger-btn-danger"
               >
-                Turn off anyway
+                {conflict.action === 'delete' ? 'Delete anyway' : 'Turn off anyway'}
               </button>
             </>
           }

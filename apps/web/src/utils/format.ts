@@ -287,6 +287,16 @@ export function formatProviderLabel(provider: string): string {
       return 'Azure OpenAI';
     case 'custom_openai':
       return 'Custom OpenAI-compatible';
+    case 'qwen':
+      return 'Qwen';
+    case 'aws_bedrock':
+      return 'AWS Bedrock';
+    case 'groq':
+      return 'Groq';
+    case 'together':
+      return 'Together AI';
+    case 'openrouter':
+      return 'OpenRouter';
     default:
       return provider;
   }

@@ -58,7 +58,7 @@ try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
-from typing import Any, AsyncGenerator, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
+from typing import AbstractSet, Any, AsyncGenerator, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 from urllib.parse import quote, urlparse
 
 
@@ -201,14 +201,22 @@ MODEL_PREFIXES: Tuple[str, ...] = (
     "gemini/",
     "models/",
     "google/",
+    "openai_compatible/",
     "openai/",
     "anthropic/",
     "xai/",
     "meta/",
+    "mistralai/",
     "mistral/",
+    "deepseek-ai/",
     "deepseek/",
     "azure/",
-    "openai_compatible/",
+    "qwen/",
+    "bedrock/",
+    "groq/",
+    "together_ai/",
+    "together/",
+    "openrouter/",
 )
 
 EFFORT_SUFFIXES: Tuple[str, ...] = (
@@ -300,10 +308,32 @@ _EXTERNAL_SECRET_ADC_CREDS: Any = None
 _EXTERNAL_SECRET_ADC_LOCK = threading.Lock()
 
 
+def invalidate_external_secret_cache(secret_ref: Optional[str] = None) -> int:
+    """Evict a single Secret Manager reference (or the entire cache when None/empty).
+
+    Returns the number of cache entries removed.
+    """
+    with _EXTERNAL_SECRET_CACHE_LOCK:
+        if secret_ref is None or not str(secret_ref).strip():
+            removed = len(_EXTERNAL_SECRET_CACHE)
+            _EXTERNAL_SECRET_CACHE.clear()
+            return removed
+        ref = str(secret_ref).strip()
+        to_remove = [
+            key
+            for key in _EXTERNAL_SECRET_CACHE
+            if key == ref
+            or key == f"{ref}/versions/latest"
+            or ("/versions/" not in ref and key.startswith(f"{ref}/versions/"))
+        ]
+        for key in to_remove:
+            _EXTERNAL_SECRET_CACHE.pop(key, None)
+        return len(to_remove)
+
+
 def clear_external_secret_cache() -> None:
     """Clear the in-process Secret Manager runtime key cache."""
-    with _EXTERNAL_SECRET_CACHE_LOCK:
-        _EXTERNAL_SECRET_CACHE.clear()
+    invalidate_external_secret_cache(None)
 
 
 def validate_external_secret_ref(secret_ref: str, expected_project_id: str) -> Tuple[bool, str]:
@@ -439,11 +469,13 @@ def resolve_external_secret_value(
     *,
     expected_project_id: Optional[str] = None,
     ttl_sec: float = EXTERNAL_SECRET_CACHE_TTL_SEC,
+    use_cache: bool = True,
     fetcher: Optional[Callable[..., Any]] = None,
 ) -> str:
     """Validate, fetch, and cache in-process (default 300s) an external provider Secret Manager key.
 
     NEVER logs the resolved plaintext secret or embeds secret material in error messages.
+    Pass `use_cache=False` to force a live Secret Manager read (e.g. probes / credential checks).
     """
     proj = (
         expected_project_id.strip()
@@ -455,9 +487,9 @@ def resolve_external_secret_value(
         raise ValueError(canonical_or_err)
     canonical_ref = canonical_or_err
 
-    use_cache = float(ttl_sec) > 0
+    effective_use_cache = bool(use_cache) and float(ttl_sec) > 0
     now_mono = time.monotonic()
-    if use_cache:
+    if effective_use_cache:
         with _EXTERNAL_SECRET_CACHE_LOCK:
             cached = _EXTERNAL_SECRET_CACHE.get(canonical_ref)
             if cached is not None and now_mono < cached[0]:
@@ -470,13 +502,169 @@ def resolve_external_secret_value(
     )
     secret_val = _decode_fetched_secret_payload(raw_val)
 
-    if use_cache:
+    if effective_use_cache:
         with _EXTERNAL_SECRET_CACHE_LOCK:
             _EXTERNAL_SECRET_CACHE[canonical_ref] = (
                 time.monotonic() + float(ttl_sec),
                 secret_val,
             )
     return secret_val
+
+
+_SAFE_HTTP_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}\Z")
+_BLOCKED_DEPLOYMENT_HEADERS = frozenset({
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+})
+
+
+def _is_safe_custom_header_name(name: str) -> bool:
+    cleaned = name.strip()
+    if not cleaned or not _SAFE_HTTP_HEADER_NAME_RE.match(cleaned):
+        return False
+    lower = cleaned.lower()
+    if lower in _BLOCKED_DEPLOYMENT_HEADERS or lower.startswith("x-agy-"):
+        return False
+    return True
+
+
+def _is_safe_custom_header_value(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, (dict, list, bool)):
+        return None
+    val_str = str(value).strip()
+    if any(ch in val_str for ch in ("\r", "\n", "\0")):
+        return None
+    if len(val_str) > 8192:
+        return None
+    return val_str
+
+
+def _strip_untrusted_client_secret_ref(data: Any) -> bool:
+    """Strip any untrusted client-supplied `agy_secret_ref` from pre-call request payloads.
+
+    `agy_secret_ref` is ONLY trusted when supplied by LiteLLM Router's DB/config deployment
+    parameters in `async_pre_call_deployment_hook`. Never resolve it from client request data.
+    """
+    if not isinstance(data, dict):
+        return False
+    stripped = False
+    if "agy_secret_ref" in data:
+        data.pop("agy_secret_ref", None)
+        stripped = True
+    lp = data.get("litellm_params")
+    if isinstance(lp, dict) and "agy_secret_ref" in lp:
+        lp.pop("agy_secret_ref", None)
+        stripped = True
+    if stripped:
+        logger.warning("Stripped untrusted client-supplied agy_secret_ref from pre-call request")
+    return stripped
+
+
+def _apply_deployment_auth_and_headers(target: Dict[str, Any]) -> bool:
+    """Apply deployment `auth_header_name`/`auth_header_prefix` and merge `extra_headers` safely.
+
+    Strips `auth_header_name` and `auth_header_prefix` so provider SDKs never receive unknown kwargs.
+    NEVER logs secret values. Returns True if `target` was modified.
+    """
+    if not isinstance(target, dict):
+        return False
+
+    lp = target.get("litellm_params")
+    lp_is_dict = isinstance(lp, dict)
+    modified = False
+
+    raw_hdr_name: Any = None
+    if lp_is_dict and "auth_header_name" in lp:
+        raw_hdr_name = lp.pop("auth_header_name", None)
+        modified = True
+    if "auth_header_name" in target:
+        top_name = target.pop("auth_header_name", None)
+        modified = True
+        if raw_hdr_name is None or not str(raw_hdr_name).strip():
+            raw_hdr_name = top_name
+
+    raw_hdr_prefix: Any = None
+    has_prefix_key = False
+    if lp_is_dict and "auth_header_prefix" in lp:
+        raw_hdr_prefix = lp.pop("auth_header_prefix", None)
+        has_prefix_key = True
+        modified = True
+    if "auth_header_prefix" in target:
+        top_prefix = target.pop("auth_header_prefix", None)
+        has_prefix_key = True
+        modified = True
+        if raw_hdr_prefix is None:
+            raw_hdr_prefix = top_prefix
+
+    merged_headers: Dict[str, str] = {}
+    existing_top = target.get("extra_headers")
+    if isinstance(existing_top, dict):
+        for k, v in existing_top.items():
+            if not isinstance(k, str):
+                continue
+            cleaned_k = k.strip()
+            cleaned_v = _is_safe_custom_header_value(v)
+            if cleaned_k and cleaned_v is not None and _SAFE_HTTP_HEADER_NAME_RE.match(cleaned_k):
+                low_k = cleaned_k.lower()
+                if low_k not in _BLOCKED_DEPLOYMENT_HEADERS and not low_k.startswith("x-agy-"):
+                    merged_headers[cleaned_k] = cleaned_v
+                else:
+                    modified = True
+            else:
+                modified = True
+
+    if lp_is_dict and isinstance(lp.get("extra_headers"), dict):
+        for k, v in lp["extra_headers"].items():
+            if not isinstance(k, str) or not _is_safe_custom_header_name(k):
+                logger.warning("Skipped unsafe deployment extra_header name")
+                continue
+            cleaned_v = _is_safe_custom_header_value(v)
+            if cleaned_v is None:
+                logger.warning("Skipped unsafe deployment extra_header value for '%s'", k.strip())
+                continue
+            merged_headers[k.strip()] = cleaned_v
+            modified = True
+
+    if isinstance(raw_hdr_name, str) and raw_hdr_name.strip():
+        hdr_name = raw_hdr_name.strip()
+        if not _is_safe_custom_header_name(hdr_name):
+            logger.warning("Ignored unsafe deployment auth_header_name")
+        else:
+            prefix = "" if raw_hdr_prefix is None else str(raw_hdr_prefix).strip()
+            is_default_auth = hdr_name.lower() == "authorization" and (
+                not has_prefix_key or raw_hdr_prefix is None or prefix.lower() == "bearer"
+            )
+            if not is_default_auth:
+                raw_key = target.get("api_key")
+                if (not isinstance(raw_key, str) or not raw_key.strip()) and lp_is_dict:
+                    raw_key = lp.get("api_key")
+                if (
+                    isinstance(raw_key, str)
+                    and raw_key.strip()
+                    and raw_key.strip() != "agy-sm-deferred"
+                ):
+                    key_clean = _is_safe_custom_header_value(raw_key)
+                    if key_clean is not None:
+                        merged_headers[hdr_name] = f"{prefix} {key_clean}".strip()
+                        modified = True
+
+    if merged_headers:
+        target["extra_headers"] = merged_headers
+        if lp_is_dict and "extra_headers" in lp:
+            lp["extra_headers"] = dict(merged_headers)
+    elif modified and "extra_headers" in target:
+        target.pop("extra_headers", None)
+        if lp_is_dict and "extra_headers" in lp:
+            lp.pop("extra_headers", None)
+
+    return modified
 
 
 async def _resolve_and_inject_external_secret_key(
@@ -592,6 +780,49 @@ def _parse_cohort_expiry_epoch(raw: Any) -> Optional[float]:
 
 
 _MODEL_VERSION_SUFFIX_RE = re.compile(r"(?:-\d{3,8}|@\d{3,8})$")
+
+
+def _extract_raw_model_slug(raw_model: Any) -> str:
+    """Lowercase model ID stripping path/action/provider prefixes WITHOUT stripping effort suffixes."""
+    if not raw_model:
+        return ""
+    model = str(raw_model).strip()
+    if not model:
+        return ""
+    if "/models/" in model:
+        model = model.rsplit("/models/", 1)[-1]
+    if ":" in model:
+        model = model.split(":", 1)[0]
+    model = model.strip().lower()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in MODEL_PREFIXES:
+            if model.startswith(prefix):
+                model = model[len(prefix):]
+                changed = True
+    return model
+
+
+def _model_lookup_candidates(raw_model: Any) -> List[str]:
+    """Return ordered unique Redis `agy:model:<key>` candidates: exact lower first, then effort-stripped."""
+    if not raw_model:
+        return []
+    raw_str = str(raw_model).strip()
+    if not raw_str:
+        return []
+    if "/models/" in raw_str:
+        raw_str = raw_str.rsplit("/models/", 1)[-1]
+    if ":" in raw_str:
+        raw_str = raw_str.split(":", 1)[0]
+    raw_lower = raw_str.strip().lower()
+    slug = _extract_raw_model_slug(raw_model)
+    norm = _normalize_model_id(raw_model)
+    out: List[str] = []
+    for cand in (raw_lower, slug, norm):
+        if cand and cand not in out:
+            out.append(cand)
+    return out
 
 
 def _normalize_model_id(raw_model: Any) -> str:
@@ -1965,28 +2196,65 @@ class AntigravityCompatCallback(CustomLogger):
                             if queue:
                                 fr["id"] = queue.pop(0)
 
-        # 7. Resolve opt-in Secret Manager `agy_secret_ref` -> `api_key` and strip before forwarding
-        await _resolve_and_inject_external_secret_key(data)
+        # 7. Strip any untrusted client-supplied `agy_secret_ref` without resolving it.
+        #    Trusted deployment `agy_secret_ref` is resolved in `async_pre_call_deployment_hook`.
+        _strip_untrusted_client_secret_ref(data)
 
         return data
 
     async def async_pre_call_deployment_hook(
         self, kwargs: Dict[str, Any], call_type: Any
     ) -> Optional[Dict[str, Any]]:
-        """Adapt the request before each attempt on a model that is not Gemini.
+        """Resolve deployment secrets/custom headers for ALL models and adapt non-Gemini payloads.
 
-        `async_pre_call_hook` only sees the model that was asked for, so it misses the vendor change
-        when a budget downgrade or a fallback picks another one. This returns a copy, because a later
-        attempt can go back to Gemini.
+        Runs BEFORE provider dispatch so LiteLLM Router's DB-merged `litellm_params` (including
+        `agy_secret_ref`, `auth_header_name`, `auth_header_prefix`, and `extra_headers`) are
+        resolved for every model — including Gemini AI Studio (`gemini/...`) and fallback targets.
+        Always returns a shallow copy when modifying so shared deployment kwargs are never mutated.
         """
-        model = str(_lookup_metadata_key(kwargs, "model_group") or kwargs.get("model") or "").lower()
-        if not model or "gemini" in model:
+        if not isinstance(kwargs, dict):
             return None
+
+        lp = kwargs.get("litellm_params")
+        lp_is_dict = isinstance(lp, dict)
+        has_secret_ref = ("agy_secret_ref" in kwargs) or (lp_is_dict and "agy_secret_ref" in lp)
+        has_custom_auth_or_headers = (
+            ("auth_header_name" in kwargs)
+            or ("auth_header_prefix" in kwargs)
+            or (lp_is_dict and (
+                "auth_header_name" in lp
+                or "auth_header_prefix" in lp
+                or isinstance(lp.get("extra_headers"), dict)
+            ))
+        )
+
+        model = str(_lookup_metadata_key(kwargs, "model_group") or kwargs.get("model") or "").lower()
+        needs_3p_adapt = bool(model) and "gemini" not in model
+
+        if not has_secret_ref and not has_custom_auth_or_headers and not needs_3p_adapt:
+            return None
+
         adapted = dict(kwargs)
-        if isinstance(kwargs.get("tools"), list):
-            adapted["tools"] = _normalize_protojson_schema(kwargs["tools"])
-        if isinstance(kwargs.get("messages"), list):
-            adapted["messages"] = _with_unique_tool_call_ids(kwargs["messages"])
+        if lp_is_dict:
+            adapted["litellm_params"] = dict(lp)
+        if isinstance(kwargs.get("extra_headers"), dict):
+            adapted["extra_headers"] = dict(kwargs["extra_headers"])
+
+        # 1. Resolve trusted deployment `agy_secret_ref` -> `api_key` BEFORE the Gemini early-return guard
+        if has_secret_ref:
+            await _resolve_and_inject_external_secret_key(adapted)
+
+        # 2. Apply custom deployment `auth_header_name`/`auth_header_prefix` and merge `extra_headers`
+        if has_custom_auth_or_headers:
+            _apply_deployment_auth_and_headers(adapted)
+
+        # 3. Adapt non-Gemini tool schemas and tool call IDs on a copy
+        if needs_3p_adapt:
+            if isinstance(kwargs.get("tools"), list):
+                adapted["tools"] = _normalize_protojson_schema(kwargs["tools"])
+            if isinstance(kwargs.get("messages"), list):
+                adapted["messages"] = _with_unique_tool_call_ids(kwargs["messages"])
+
         return adapted
 
 
@@ -4796,13 +5064,17 @@ class HierarchicalBudgetCallback(CustomLogger):
         if isinstance(raw, str) and raw.strip():
             parsed = json.loads(raw)
             if isinstance(parsed, list) and len(parsed) > 0:
-                normalized = {
-                    _normalize_model_id(item)
-                    for item in parsed
-                    if _normalize_model_id(item)
-                }
-                if normalized:
-                    return normalized
+                allowed: Set[str] = set()
+                for item in parsed:
+                    slug = _extract_raw_model_slug(item)
+                    if slug:
+                        allowed.add(MODEL_ALIASES.get(slug, slug))
+                    else:
+                        norm = _normalize_model_id(item)
+                        if norm:
+                            allowed.add(norm)
+                if allowed:
+                    return allowed
         return None
 
     @staticmethod
@@ -4896,10 +5168,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         if self._is_redis_circuit_open():
             return
         now_mono = time.monotonic()
-        norm_model = _normalize_model_id(requested_model)
-        need_model = bool(norm_model) and (
-            norm_model not in self._model_cache or now_mono >= self._model_cache[norm_model][0]
-        )
+        model_candidates = _model_lookup_candidates(requested_model)
+        missing_models = [
+            cand
+            for cand in model_candidates
+            if cand not in self._model_cache or now_mono >= self._model_cache[cand][0]
+        ]
         need_ops = self._ops_cache is None or now_mono >= self._ops_cache[0]
         policy_keys = [
             f"agy:policy:org:{hierarchy['org_id']}",
@@ -4917,7 +5191,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 or now_mono >= self._allowlist_cache[pk][0]
             )
         ]
-        if not need_model and not need_ops and not missing_policies:
+        if not missing_models and not need_ops and not missing_policies:
             return
         try:
             r = await self._get_redis()
@@ -4926,9 +5200,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return
             pipe = pipeline_fn(transaction=False)
             order: List[Tuple[str, str]] = []
-            if need_model:
-                pipe.hgetall(f"agy:model:{norm_model}")
-                order.append(("model", norm_model))
+            for cand in missing_models:
+                pipe.hgetall(f"agy:model:{cand}")
+                order.append(("model", cand))
             if need_ops:
                 pipe.hgetall("agy:ops:settings")
                 order.append(("ops", "agy:ops:settings"))
@@ -5121,33 +5395,52 @@ class HierarchicalBudgetCallback(CustomLogger):
         return (raw_egress or None), (raw_proto or None)
 
     async def _get_model_config(self, model_id: str) -> Optional[Dict[str, str]]:
-        """Read live model config hash `agy:model:<model_id>` with 15s TTL in-memory cache."""
-        norm_model = _normalize_model_id(model_id)
-        if not norm_model:
+        """Read live model config hash `agy:model:<id>` with 15s TTL cache.
+
+        Checks exact `agy:model:{raw.lower()}` BEFORE stripping effort suffixes (`-low`/`-medium`/
+        `-high`/`-xhigh`/`-thinking`) so dynamic models like `o3-mini-high` or
+        `claude-3-7-sonnet-thinking` never miss their Redis configuration.
+        """
+        candidates = _model_lookup_candidates(model_id)
+        if not candidates:
             return None
         now_mono = time.monotonic()
-        cached = self._model_cache.get(norm_model)
-        if cached is not None and now_mono < cached[0]:
-            return cached[1]
-        if self._is_redis_circuit_open():
-            return cached[1] if cached is not None else None
-        try:
-            r = await self._get_redis()
-            hgetall_fn = getattr(r, "hgetall", None)
-            if not callable(hgetall_fn):
+        r: Any = None
+        hgetall_fn: Any = None
+        for cand in candidates:
+            cached = self._model_cache.get(cand)
+            if cached is not None and now_mono < cached[0]:
+                if cached[1] is not None:
+                    return cached[1]
+                continue
+            if self._is_redis_circuit_open():
+                if cached is not None and cached[1] is not None:
+                    return cached[1]
+                continue
+            try:
+                if r is None:
+                    r = await self._get_redis()
+                    hgetall_fn = getattr(r, "hgetall", None)
+                if not callable(hgetall_fn):
+                    return None
+                raw = await hgetall_fn(f"agy:model:{cand}")
+                data: Optional[Dict[str, str]] = (
+                    {str(k): str(v) for k, v in raw.items()}
+                    if isinstance(raw, dict) and len(raw) > 0
+                    else None
+                )
+                self._model_cache[cand] = (now_mono + self._config_cache_ttl_sec, data)
+                if data is not None:
+                    return data
+            except Exception as exc:
+                self._trip_redis_circuit(exc)
+                logger.debug("Optional Redis model config read failed for %s: %s", cand, exc)
+                if cached is not None and cached[1] is not None:
+                    return cached[1]
                 return None
-            raw = await hgetall_fn(f"agy:model:{norm_model}")
-            data: Optional[Dict[str, str]] = (
-                {str(k): str(v) for k, v in raw.items()}
-                if isinstance(raw, dict) and len(raw) > 0
-                else None
-            )
-            self._model_cache[norm_model] = (now_mono + self._config_cache_ttl_sec, data)
-            return data
-        except Exception as exc:
-            self._trip_redis_circuit(exc)
-            logger.debug("Optional Redis model config read failed for %s: %s", norm_model, exc)
-            return cached[1] if cached is not None else None
+        return None
+
+    _load_model_config = _get_model_config
 
     async def _get_ops_settings(self) -> Dict[str, str]:
         """Read live Ops guardrail settings hash `agy:ops:settings` with 15s TTL cache."""
@@ -5359,8 +5652,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         return []
 
     @staticmethod
-    def _parse_pilot_team_ids(model_cfg: Optional[Mapping[str, Any]]) -> Optional[Set[str]]:
-        """Return non-empty allowed pilot team ID set when `lifecycle_status == 'pilot'`."""
+    def _parse_pilot_team_ids(model_cfg: Optional[Mapping[str, Any]]) -> Optional[AbstractSet[str]]:
+        """Return allowed pilot team ID set when `lifecycle_status == 'pilot'`.
+
+        Fail-closed: when `lifecycle_status == 'pilot'` and `pilot_team_ids` is missing,
+        empty (`[]`), or malformed, returns `frozenset()` (allowing NO teams) instead of `None`.
+        """
         if not isinstance(model_cfg, Mapping) or not model_cfg:
             return None
         lifecycle = str(model_cfg.get("lifecycle_status") or "").strip().lower()
@@ -5370,22 +5667,21 @@ class HierarchicalBudgetCallback(CustomLogger):
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             raw = model_cfg.get("pilot_team_ids_json")
         if raw is None:
-            return None
+            return frozenset()
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
         parsed: Any = raw
         if isinstance(raw, str):
             trimmed = raw.strip()
             if not trimmed or trimmed == "[]":
-                return None
+                return frozenset()
             try:
                 parsed = json.loads(trimmed)
             except Exception:
-                return None
+                return frozenset()
         if isinstance(parsed, list):
-            teams = {str(t).strip() for t in parsed if str(t).strip()}
-            return teams if teams else None
-        return None
+            return frozenset(str(t).strip() for t in parsed if str(t).strip())
+        return frozenset()
 
     async def _get_virtual_key_user_identity(self, user_id: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Check instant user revocation and fetch cached `agy:user_id:<userId>` for virtual keys.
@@ -5897,12 +6193,35 @@ class HierarchicalBudgetCallback(CustomLogger):
         model_cfg: Optional[Dict[str, str]],
         effective_allowed: Optional[Set[str]] = None,
     ) -> Optional[str]:
-        """Resolve 90% downgrade target honoring policy map override, live Redis model config, fallback map, and scope allowlist."""
-        def _is_permitted(candidate: Optional[str]) -> bool:
+        """Resolve 90% downgrade target honoring policy map override, live Redis model config, fallback map, and scope allowlist.
+
+        Enforces enabled == 'true', lifecycle_status != 'draft', and pilot_team_ids match on ALL 3 tiers.
+        """
+        async def _resolve_candidate_id(raw_candidate: Any) -> Optional[str]:
+            if not raw_candidate or not str(raw_candidate).strip():
+                return None
+            slug = _extract_raw_model_slug(raw_candidate)
+            norm = _normalize_model_id(raw_candidate)
+            if slug and slug != norm:
+                exact_cfg = await self._get_model_config(slug)
+                if exact_cfg is not None:
+                    return slug
+            return norm or slug or None
+
+        async def _is_usable_target(candidate: Optional[str]) -> bool:
             if not candidate or candidate == requested_model:
                 return False
             if effective_allowed is not None and candidate not in effective_allowed:
                 return False
+            target_cfg = await self._get_model_config(candidate)
+            if target_cfg is not None:
+                if str(target_cfg.get("enabled", "true")).strip().lower() != "true":
+                    return False
+                if str(target_cfg.get("lifecycle_status") or "").strip().lower() == "draft":
+                    return False
+                pilot_teams = self._parse_pilot_team_ids(target_cfg)
+                if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
+                    return False
             return True
 
         # 1. Check triggered scope policy hash for an explicit downgrade_map_json override
@@ -5923,9 +6242,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if isinstance(raw_map, str) and raw_map.strip():
                         parsed_map = json.loads(raw_map)
                         if isinstance(parsed_map, dict) and requested_model in parsed_map:
-                            candidate = _normalize_model_id(parsed_map[requested_model])
+                            candidate = await _resolve_candidate_id(parsed_map[requested_model])
                             default_target = DEFAULT_DOWNGRADE_MAP.get(requested_model)
-                            if _is_permitted(candidate) and candidate != default_target:
+                            if candidate != default_target and await _is_usable_target(candidate):
                                 return candidate
             except Exception:
                 pass
@@ -5935,17 +6254,14 @@ class HierarchicalBudgetCallback(CustomLogger):
             raw_target = str(model_cfg.get("downgrade_target_model_id") or "").strip()
             if not raw_target:
                 return None
-            target = _normalize_model_id(raw_target)
-            if _is_permitted(target):
-                target_cfg = await self._get_model_config(target)
-                if target_cfg and str(target_cfg.get("enabled", "true")).strip().lower() == "false":
-                    return None
+            target = await _resolve_candidate_id(raw_target)
+            if await _is_usable_target(target):
                 return target
             return None
 
         # 3. Fallback static downgrade map
         fallback = DEFAULT_DOWNGRADE_MAP.get(requested_model)
-        if _is_permitted(fallback):
+        if await _is_usable_target(fallback):
             return fallback
         return None
 
@@ -5990,14 +6306,24 @@ class HierarchicalBudgetCallback(CustomLogger):
         usable: List[str] = []
         seen = {served_model}
         for name in chain:
-            model_id = _normalize_model_id(name) if isinstance(name, str) else ""
+            if not isinstance(name, str) or not name.strip():
+                continue
+            slug = _extract_raw_model_slug(name)
+            norm = _normalize_model_id(name)
+            cfg = await self._get_model_config(name)
+            if slug and slug != norm:
+                exact_cached = self._model_cache.get(slug)
+                model_id = slug if (exact_cached is not None and exact_cached[1] is not None) else norm
+            else:
+                model_id = norm or slug
             if not model_id or model_id in seen:
                 continue
             seen.add(model_id)
             if effective_allowed is not None and model_id not in effective_allowed:
                 continue
-            cfg = await self._get_model_config(model_id)
-            if cfg is not None and str(cfg.get("enabled", "true")).strip().lower() == "false":
+            if cfg is not None and str(cfg.get("enabled", "true")).strip().lower() != "true":
+                continue
+            if cfg is not None and str(cfg.get("lifecycle_status") or "").strip().lower() == "draft":
                 continue
             pilot_teams = self._parse_pilot_team_ids(cfg)
             if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
@@ -6600,8 +6926,14 @@ class HierarchicalBudgetCallback(CustomLogger):
         if getattr(refusal, "status_code", None) == 429:
             raise refusal
 
+        # Strip any untrusted client-supplied `agy_secret_ref` immediately without resolving it.
+        _strip_untrusted_client_secret_ref(data)
+
         hierarchy = self._extract_hierarchy(user_api_key_dict)
         now_utc = dt.datetime.now(dt.timezone.utc)
+        raw_requested_model = data.get("model")
+        if not raw_requested_model or not str(raw_requested_model).strip():
+            raw_requested_model = _extract_model_from_proxy_request(data)
         requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
         request_id = str(uuid.uuid4())
         trace_id, span_id = _extract_trace_context(data)
@@ -6675,9 +7007,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         status_code=503,
                         detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
                     )
-                cached_model_entry = self._model_cache.get(_normalize_model_id(requested_model))
-                cached_model_cfg = cached_model_entry[1] if cached_model_entry is not None else None
-                await _resolve_and_inject_external_secret_key(data)
+                cached_model_cfg = None
+                for cand in _model_lookup_candidates(raw_requested_model or requested_model):
+                    cached_model_entry = self._model_cache.get(cand)
+                    if cached_model_entry is not None and cached_model_entry[1] is not None:
+                        cached_model_cfg = cached_model_entry[1]
+                        break
                 fail_open_ctx = self._build_fail_open_ctx(
                     data=data,
                     request_id=request_id,
@@ -6702,10 +7037,18 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return data
 
             # Pipeline cold pre-call model, ops, and scope allowlist lookups in 1 Redis RTT
-            await self._prefetch_precall_config(requested_model, hierarchy)
+            lookup_model_input = str(raw_requested_model or requested_model)
+            await self._prefetch_precall_config(lookup_model_input, hierarchy)
 
-            # 1. Live Redis model enablement & pilot team scoping check (fail-closed HTTP 403)
-            model_cfg = await self._get_model_config(requested_model)
+            # 1. Live Redis model enablement, draft & pilot team scoping check (fail-closed HTTP 403)
+            model_cfg = await self._get_model_config(lookup_model_input)
+            # If an exact dynamic model key (e.g. `o3-mini-high` or `claude-3-7-sonnet-thinking`)
+            # exists in Redis before effort-suffix stripping, preserve it as canonical `requested_model`.
+            raw_slug = _extract_raw_model_slug(lookup_model_input)
+            if raw_slug and raw_slug != requested_model:
+                exact_entry = self._model_cache.get(raw_slug)
+                if exact_entry is not None and exact_entry[1] is not None:
+                    requested_model = raw_slug
             if (
                 model_cfg is not None
                 and str(model_cfg.get("enabled", "true")).strip().lower() == "false"
@@ -6740,6 +7083,45 @@ class HierarchicalBudgetCallback(CustomLogger):
                 raise HTTPException(
                     status_code=403,
                     detail=f"Model '{requested_model}' is disabled by enterprise policy",
+                )
+
+            if (
+                model_cfg is not None
+                and str(model_cfg.get("lifecycle_status") or "").strip().lower() == "draft"
+            ):
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "MODEL_DRAFT_NOT_ACTIVE")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope="model_catalog",
+                    http_status=403,
+                    error_code="MODEL_DRAFT_NOT_ACTIVE",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message=f"Blocked draft model '{requested_model}' (not active)",
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"MODEL_DRAFT_NOT_ACTIVE: Model '{requested_model}' is in draft status "
+                        f"and cannot serve traffic until verified and activated."
+                    ),
                 )
 
             pilot_team_ids = self._parse_pilot_team_ids(model_cfg)
@@ -7756,42 +8138,6 @@ class HierarchicalBudgetCallback(CustomLogger):
             "_finops_emitted": False,
         })
         _sync_metadata_key(data, "_agy_ctx", ctx)
-
-        # Resolve opt-in Secret Manager `agy_secret_ref` if still present (no-op if handled by compat hook).
-        # If this rejects after Lua already reserved inflight, release inflight (0) and record Plane A FinOps.
-        try:
-            await _resolve_and_inject_external_secret_key(data)
-        except HTTPException as exc:
-            await self._settle_once(ctx, actual_micro_usd=0)
-            if not ctx.get("_finops_emitted"):
-                ctx["_finops_emitted"] = True
-                await self._emit_policy_rejection_telemetry(
-                    request_id=request_id,
-                    trace_id=trace_id,
-                    span_id=span_id,
-                    hierarchy=hierarchy,
-                    requested_model=requested_model,
-                    served_model=served_model,
-                    triggered_scope="external_secret",
-                    http_status=int(exc.status_code),
-                    error_code=(
-                        "EXTERNAL_SECRET_FORBIDDEN"
-                        if int(exc.status_code) == 403
-                        else "EXTERNAL_SECRET_UNAVAILABLE"
-                    ),
-                    client_surface=client_surface,
-                    auth_method=auth_method,
-                    latency_ms=budget_check_ms + (ma_prompt_ms or 0),
-                    budget_check_ms=budget_check_ms,
-                    model_armor_ms=ma_prompt_ms,
-                    budget_action="BLOCK",
-                    message=str(exc.detail or "External provider secret resolution rejected"),
-                    repo_slug=repo_slug,
-                    project_tag=project_tag,
-                    workflow_type=workflow_type,
-                    conversation_id=conversation_id,
-                )
-            raise
         return data
 
     async def async_post_call_streaming_iterator_hook(
@@ -7926,8 +8272,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                             in_t = int(ctx_now.get("prompt_est_input_tokens") or 0)
                             out_t = streamed_output_chars // 4
                         if in_t or out_t or cache_t or think_t:
-                            cached_m = self._model_cache.get(_normalize_model_id(served_model))
-                            pricing_ovr = cached_m[1] if cached_m is not None else None
+                            pricing_ovr = None
+                            for cand in _model_lookup_candidates(served_model):
+                                cached_m = self._model_cache.get(cand)
+                                if cached_m is not None and cached_m[1] is not None:
+                                    pricing_ovr = cached_m[1]
+                                    break
                             partial_cost_micro = self._compute_cost_micro_usd(
                                 served_model,
                                 in_t,
@@ -8098,7 +8448,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         )
         cost_micro = (
             (billable_input * in_rate * multiplier)
-            + (safe_cached * cache_rate)
+            + (safe_cached * cache_rate * multiplier)
             + (safe_out * out_rate * multiplier)
             + (safe_think * think_rate * multiplier)
         )

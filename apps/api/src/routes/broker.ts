@@ -17,9 +17,11 @@ import {
   BrokerTokenRefreshInputSchema,
   BrokerTopUpRequestSchema,
   DevicesQuerySchema,
+  isModelVisibleToUser,
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
   type ModelCatalogEntry,
+  type ModelRouteSyncStatus,
   type OpsSettings,
   type PaginatedDevicesResponse,
   type SelfBootstrapResponse,
@@ -362,12 +364,15 @@ async function computeEffectiveAllowedModelsForUser(
   services: AppServices,
   user: Pick<User, 'orgId' | 'buId' | 'teamId' | 'userId'>,
 ): Promise<BrokerAllowedModelEntry[]> {
-  const [orgPolicy, buPolicy, teamPolicy, userPolicy, models] = await Promise.all([
+  const [orgPolicy, buPolicy, teamPolicy, userPolicy, models, servedSet] = await Promise.all([
     services.repo.getBudgetPolicy('org', user.orgId),
     services.repo.getBudgetPolicy('bu', user.buId),
     services.repo.getBudgetPolicy('team', user.teamId),
     services.repo.getBudgetPolicy('user', user.userId),
     services.repo.listModels(),
+    services.litellmClient.isRemote
+      ? services.litellmClient.listServedModels().catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const allowLists = [
@@ -395,12 +400,31 @@ async function computeEffectiveAllowedModelsForUser(
   }
 
   return models
-    .filter(
-      (m) =>
-        m.enabled &&
-        (effectiveAllowedSet === null ||
-          effectiveAllowedSet.has(resolveModelAlias(m.modelId))),
-    )
+    .filter((m) => {
+      const lifecycle = m.lifecycleStatus ?? 'active';
+      let routeSyncStatus: ModelRouteSyncStatus;
+      if (servedSet !== null) {
+        const isServed =
+          servedSet.has(m.modelId) || servedSet.has(resolveModelAlias(m.modelId));
+        routeSyncStatus =
+          lifecycle === 'draft' && !isServed
+            ? 'draft_not_routed'
+            : isServed
+              ? m.litellmModelId
+                ? 'synced'
+                : 'config_yaml'
+              : 'drift_missing_in_gateway';
+      } else {
+        routeSyncStatus = lifecycle === 'draft' ? 'draft_not_routed' : 'offline';
+      }
+      return isModelVisibleToUser(
+        { ...m, routeSyncStatus },
+        {
+          teamId: user.teamId,
+          allowedModelIds: effectiveAllowedSet,
+        },
+      );
+    })
     .map((m) => ({
       modelId: m.modelId,
       displayName: m.displayName,

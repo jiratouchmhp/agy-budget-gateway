@@ -208,19 +208,22 @@ export async function bootstrapProductionData(
         }
       }
 
-      // 1b. Ensure canonical 11-model December 2026 catalog (Gemini 4 1P enabled; 3P ready to toggle)
+      // 1b. Ensure canonical 11-model December 2026 catalog (live-verified Gemini 4 1P active & enabled;
+      //     3P catalog templates seeded as draft & disabled until verified through the live Gateway)
       //     and refresh stale pre-Dec-2026 baseline rates / legacy downgrade targets on canonical rows.
       let modelsEnsured = 0;
       let modelsRefreshed = 0;
       for (const model of DEFAULT_MODEL_CATALOG) {
         const existing = await repo.getModel(model.modelId);
+        const isVerified1p = model.provider === 'google';
         if (!existing) {
           await repo.createModel({
             modelId: model.modelId,
             displayName: model.displayName,
             provider: model.provider,
             tier: model.tier,
-            enabled: model.provider === 'google',
+            enabled: isVerified1p,
+            lifecycleStatus: isVerified1p ? 'active' : 'draft',
             inputUsdPer1m: model.inputUsdPer1m,
             outputUsdPer1m: model.outputUsdPer1m,
             cachedInputUsdPer1m: model.cachedInputUsdPer1m,
@@ -230,20 +233,33 @@ export async function bootstrapProductionData(
             downgradeTargetModelId: model.downgradeTargetModelId,
           });
           modelsEnsured += 1;
-        } else if (needsCanonicalCatalogRefresh(existing, model)) {
-          await repo.updateModel(model.modelId, {
-            displayName: model.displayName,
-            provider: model.provider,
-            tier: model.tier,
-            inputUsdPer1m: model.inputUsdPer1m,
-            outputUsdPer1m: model.outputUsdPer1m,
-            cachedInputUsdPer1m: model.cachedInputUsdPer1m,
-            thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
-            longContextThreshold: model.longContextThreshold,
-            longContextMultiplier: model.longContextMultiplier,
-            downgradeTargetModelId: model.downgradeTargetModelId,
-          });
-          modelsRefreshed += 1;
+        } else {
+          const isUnverifiedDisabled3pTemplate =
+            !isVerified1p &&
+            !existing.enabled &&
+            (existing.lifecycleStatus ?? 'active') === 'active' &&
+            !existing.litellmModelId &&
+            !existing.lastLiveTestAt;
+          if (needsCanonicalCatalogRefresh(existing, model) || isUnverifiedDisabled3pTemplate) {
+            await repo.updateModel(model.modelId, {
+              ...(needsCanonicalCatalogRefresh(existing, model)
+                ? {
+                    displayName: model.displayName,
+                    provider: model.provider,
+                    tier: model.tier,
+                    inputUsdPer1m: model.inputUsdPer1m,
+                    outputUsdPer1m: model.outputUsdPer1m,
+                    cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+                    thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
+                    longContextThreshold: model.longContextThreshold,
+                    longContextMultiplier: model.longContextMultiplier,
+                    downgradeTargetModelId: model.downgradeTargetModelId,
+                  }
+                : {}),
+              ...(isUnverifiedDisabled3pTemplate ? { lifecycleStatus: 'draft' as const } : {}),
+            });
+            modelsRefreshed += 1;
+          }
         }
       }
 

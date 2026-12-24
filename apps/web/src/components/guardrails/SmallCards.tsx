@@ -1,4 +1,4 @@
-import { DollarSign, KeyRound, MessagesSquare, Siren, Vault } from 'lucide-react';
+import { DollarSign, KeyRound, MessagesSquare, Network, Siren, Vault } from 'lucide-react';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatDisplayCurrency } from '../../utils/format';
@@ -80,31 +80,63 @@ export function SpendAlertsCard({ settings, canEdit, onSaved, onStale }: Guardra
   );
 }
 
-/** Where keys of vendors outside Google Cloud may be kept. */
+function parsePrivateHosts(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
+/** Where keys of vendors outside Google Cloud may be kept, and private VPC endpoint policy. */
 export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: GuardrailCardProps) {
   const { can, refresh } = useSession();
   const { saving, run } = useSave(onStale);
-  const { draft, dirty, set, discard } = useDraft({ allowed: settings.allowManagedVaultApiKeys ?? true }, canEdit);
+  const { draft, dirty, set, discard } = useDraft(
+    {
+      allowed: settings.allowManagedVaultApiKeys ?? true,
+      allowPrivateVpc: settings.allowPrivateVpcEndpoints ?? false,
+      privateHostsText: (settings.allowedPrivateEndpointHosts ?? []).join(', '),
+    },
+    canEdit,
+  );
 
   const save = () =>
     void run(async () => {
-      const next = await saveSettings(settings, { allowManagedVaultApiKeys: draft.allowed });
+      const allowedPrivateEndpointHosts = parsePrivateHosts(draft.privateHostsText);
+      const next = await saveSettings(settings, {
+        allowManagedVaultApiKeys: draft.allowed,
+        allowPrivateVpcEndpoints: draft.allowPrivateVpc,
+        allowedPrivateEndpointHosts,
+      });
       onSaved(next);
       await refresh();
       return {
-        title: 'Key storage saved',
-        description: next.allowManagedVaultApiKeys
-          ? 'Keys may be kept in Secret Manager or in the encrypted vault.'
-          : 'Keys must now be kept in Google Cloud Secret Manager.',
+        title: 'Provider & endpoint policy saved',
+        description: [
+          next.allowManagedVaultApiKeys
+            ? 'Vault keys enabled'
+            : 'Secret Manager only',
+          next.allowPrivateVpcEndpoints
+            ? allowedPrivateEndpointHosts.length > 0
+              ? `Private VPC endpoints allowed (${allowedPrivateEndpointHosts.length} host rules)`
+              : 'Private VPC endpoints allowed (metadata & loopback still blocked)'
+            : 'Public HTTPS endpoints only',
+        ].join(' · '),
       };
-    }, 'Could not save key storage');
+    }, 'Could not save provider key & endpoint policy');
+
+  const savedHosts = settings.allowedPrivateEndpointHosts ?? [];
 
   return (
     <Card
       span={6}
       icon={KeyRound}
-      title="Provider keys"
-      info="Applies to models outside Google Cloud. Models on Vertex AI need no key."
+      title="Provider keys & custom endpoints"
+      info="Controls external provider key storage and private VPC custom model endpoints. Cloud metadata and loopback hosts remain blocked unconditionally."
       testId="ops-external-vault-policy-card"
       action={
         can.canManageModelsAndVault ? (
@@ -135,7 +167,51 @@ export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: Guardrail
           )
         }
       />
-      <SaveBar dirty={canEdit && dirty} saving={saving} label="Save key storage" onSave={save} onDiscard={discard} />
+      <SettingRow
+        icon={Network}
+        title="Private VPC endpoints"
+        detail={draft.allowPrivateVpc ? 'RFC1918 & .internal allowed' : 'Public HTTPS only'}
+        info="Allows self-hosted vLLM, SGLang, Ollama, or Vertex PSC endpoints on RFC1918 / .internal addresses. Cloud metadata (169.254.169.254, metadata.google.internal) and loopback addresses are always blocked."
+        control={
+          canEdit ? (
+            <ToggleSwitch
+              id="toggle-allow-private-vpc-endpoints"
+              testId="toggle-allow-private-vpc-endpoints"
+              label="Allow private VPC custom model endpoints"
+              checked={draft.allowPrivateVpc}
+              onChange={(allowPrivateVpc) => set({ allowPrivateVpc })}
+            />
+          ) : draft.allowPrivateVpc ? (
+            'On'
+          ) : (
+            'Off'
+          )
+        }
+      >
+        {canEdit && draft.allowPrivateVpc ? (
+          <div className="anim-fade space-y-1.5">
+            <label htmlFor="ops-allowed-private-endpoint-hosts" className="ledger-label">
+              Allowed private hosts or CIDRs (optional)
+            </label>
+            <input
+              id="ops-allowed-private-endpoint-hosts"
+              data-testid="ops-allowed-private-endpoint-hosts"
+              type="text"
+              spellCheck={false}
+              placeholder="*.internal, 10.0.0.0/8, *.p.googleapis.com"
+              value={draft.privateHostsText}
+              onChange={(e) => set({ privateHostsText: e.target.value })}
+              className="ledger-input font-mono-tabular"
+            />
+            <p className="text-caption text-muted">
+              Comma-separated hostnames, wildcards, or CIDRs. Leave blank to permit any non-metadata private VPC address.
+            </p>
+          </div>
+        ) : !canEdit && draft.allowPrivateVpc && savedHosts.length > 0 ? (
+          <p className="font-mono-tabular text-caption text-mid">Allowed: {savedHosts.join(', ')}</p>
+        ) : null}
+      </SettingRow>
+      <SaveBar dirty={canEdit && dirty} saving={saving} label="Save policy" onSave={save} onDiscard={discard} />
     </Card>
   );
 }

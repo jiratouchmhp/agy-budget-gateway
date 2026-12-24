@@ -17,6 +17,7 @@ import {
   UpdateUserInputSchema,
   UpsertBudgetPolicyInputSchema,
   UsersQuerySchema,
+  resolveModelAlias,
   resolvePersonBudgetStatus,
   type BudgetPolicy,
   type BudgetStatus,
@@ -2709,6 +2710,31 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           });
         }
         targetUserObj = targetUser;
+      }
+
+      if (Array.isArray(input.allowedModelIds) && input.allowedModelIds.length > 0) {
+        const catalogModels = await services.repo.listModels();
+        const catalogById = new Map<string, (typeof catalogModels)[number]>();
+        for (const m of catalogModels) {
+          catalogById.set(m.modelId, m);
+          catalogById.set(resolveModelAlias(m.modelId), m);
+        }
+        const draftModelIds = Array.from(
+          new Set(
+            input.allowedModelIds.filter((rawId) => {
+              const matched =
+                catalogById.get(rawId.trim()) ?? catalogById.get(resolveModelAlias(rawId.trim()));
+              return Boolean(matched && (matched.lifecycleStatus ?? 'active') === 'draft');
+            }),
+          ),
+        );
+        if (draftModelIds.length > 0) {
+          return reply.code(400).send({
+            error: `Draft models cannot be added to allowedModelIds: ${draftModelIds.join(', ')}. Verify and promote them first.`,
+            code: 'DRAFT_MODEL_NOT_ALLOWED',
+            draftModelIds,
+          });
+        }
       }
 
       // Segregation of Duties: strip temporary top-up fields from direct PUT /budgets

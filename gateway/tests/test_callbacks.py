@@ -648,7 +648,7 @@ class TestComputeCostMicroUsd(unittest.TestCase):
         # 150k*0.10*5 + 10k*0.50*5 = 75,000 + 25,000 = 100,000
         self.assertEqual(haiku_above_100k, 100_000)
 
-        # GPT-6.3 Astra: >272K triggers 2.0x multiplier (cached stays at $0.40)
+        # GPT-6.3 Astra: >272K triggers 2.0x multiplier consistently (including cached input tokens)
         astra_above_272k = callbacks.HierarchicalBudgetCallback._compute_cost_micro_usd(
             model_id="gpt-6.3-astra",
             input_tokens=300_000,
@@ -656,8 +656,8 @@ class TestComputeCostMicroUsd(unittest.TestCase):
             cached_tokens=50_000,
             thinking_tokens=0,
         )
-        # billable=250k*8*2 = 4,000,000; cached=50k*0.40 = 20,000; out=10k*40*2 = 800,000 -> 4,820,000
-        self.assertEqual(astra_above_272k, 4_820_000)
+        # billable=250k*8*2 = 4,000,000; cached=50k*0.40*2 = 40,000; out=10k*40*2 = 800,000 -> 4,840,000
+        self.assertEqual(astra_above_272k, 4_840_000)
 
         # Grok 4.7: >200K triggers 2.0x multiplier
         grok_above_200k = callbacks.HierarchicalBudgetCallback._compute_cost_micro_usd(
@@ -3955,6 +3955,41 @@ class TestPhase2ADynamicRoutingAndSecretResolver(unittest.IsolatedAsyncioTestCas
         compat = callbacks.AntigravityCompatCallback()
         secret_plaintext = "sk-live-injected-runtime-key"
 
+        # 1. Untrusted client-supplied agy_secret_ref in async_pre_call_hook MUST be stripped WITHOUT resolving
+        with (
+            mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "demo-proj"}, clear=False),
+            mock.patch.object(
+                callbacks, "resolve_external_secret_value", return_value=secret_plaintext
+            ) as mock_pre_resolve,
+        ):
+            client_payload_lp: Dict[str, Any] = {
+                "model": "openai/gpt-5",
+                "litellm_params": {
+                    "model": "openai/gpt-5",
+                    "agy_secret_ref": "projects/demo-proj/secrets/agy-ext-openai/versions/latest",
+                },
+            }
+            out_pre_lp = await compat.async_pre_call_hook(
+                _make_user_key_dict(), None, client_payload_lp, "completion"
+            )
+            self.assertNotIn("agy_secret_ref", out_pre_lp)
+            self.assertNotIn("agy_secret_ref", out_pre_lp["litellm_params"])
+            self.assertNotIn("api_key", out_pre_lp)
+            self.assertNotIn("api_key", out_pre_lp["litellm_params"])
+            mock_pre_resolve.assert_not_called()
+
+            client_payload_top: Dict[str, Any] = {
+                "model": "deepseek/deepseek-r1",
+                "agy_secret_ref": "projects/demo-proj/secrets/agy-ext-deepseek/versions/2",
+            }
+            out_pre_top = await compat.async_pre_call_hook(
+                _make_user_key_dict(), None, client_payload_top, "completion"
+            )
+            self.assertNotIn("agy_secret_ref", out_pre_top)
+            self.assertNotIn("api_key", out_pre_top)
+            mock_pre_resolve.assert_not_called()
+
+        # 2. Trusted deployment agy_secret_ref in async_pre_call_deployment_hook IS resolved on a copy
         with (
             mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "demo-proj"}, clear=False),
             mock.patch.object(
@@ -3968,22 +4003,29 @@ class TestPhase2ADynamicRoutingAndSecretResolver(unittest.IsolatedAsyncioTestCas
                     "agy_secret_ref": "projects/demo-proj/secrets/agy-ext-openai/versions/latest",
                 },
             }
-            out_lp = await compat.async_pre_call_hook(_make_user_key_dict(), None, payload_lp, "completion")
+            out_lp = await compat.async_pre_call_deployment_hook(payload_lp, "completion")
+            assert out_lp is not None
             self.assertNotIn("agy_secret_ref", out_lp)
             self.assertNotIn("agy_secret_ref", out_lp["litellm_params"])
             self.assertEqual(out_lp["api_key"], secret_plaintext)
             self.assertEqual(out_lp["litellm_params"]["api_key"], secret_plaintext)
+            # Original shared deployment kwargs must NOT be mutated in-place
+            self.assertIn("agy_secret_ref", payload_lp["litellm_params"])
+            self.assertNotIn("api_key", payload_lp)
             mock_resolve.assert_called_once()
 
             payload_top: Dict[str, Any] = {
-                "model": "deepseek/deepseek-r1",
-                "agy_secret_ref": "projects/demo-proj/secrets/agy-ext-deepseek/versions/2",
+                "model": "gemini/gemini-2.5-pro",
+                "api_key": "agy-sm-deferred",
+                "agy_secret_ref": "projects/demo-proj/secrets/agy-ext-gemini/versions/2",
             }
-            out_top = await compat.async_pre_call_hook(_make_user_key_dict(), None, payload_top, "completion")
+            out_top = await compat.async_pre_call_deployment_hook(payload_top, "completion")
+            assert out_top is not None
             self.assertNotIn("agy_secret_ref", out_top)
             self.assertEqual(out_top["api_key"], secret_plaintext)
+            self.assertEqual(payload_top["api_key"], "agy-sm-deferred")
 
-        # Forbidden secret ref fails closed with HTTP 403 and still strips agy_secret_ref
+        # 3. Forbidden deployment secret ref fails closed with HTTP 403
         with mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "demo-proj"}, clear=False):
             bad_payload: Dict[str, Any] = {
                 "model": "openai/gpt-5",
@@ -3993,11 +4035,8 @@ class TestPhase2ADynamicRoutingAndSecretResolver(unittest.IsolatedAsyncioTestCas
             }
             with self.assertLogs(callbacks.logger, level="WARNING"):
                 with self.assertRaises(HTTPException) as cm_403:
-                    await compat.async_pre_call_hook(
-                        _make_user_key_dict(), None, bad_payload, "completion"
-                    )
+                    await compat.async_pre_call_deployment_hook(bad_payload, "completion")
             self.assertEqual(cm_403.exception.status_code, 403)
-            self.assertNotIn("agy_secret_ref", bad_payload["litellm_params"])
             self.assertNotIn("api_key", bad_payload)
 
     async def test_dynamic_model_prefix_normalization_pricing_and_egress_boundary_logging(self) -> None:

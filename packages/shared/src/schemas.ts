@@ -125,6 +125,11 @@ export const ModelProviderSchema = z.enum([
   'deepseek',
   'azure_openai',
   'custom_openai',
+  'qwen',
+  'aws_bedrock',
+  'groq',
+  'together',
+  'openrouter',
 ]);
 
 export const ModelProviderFilterSchema = z.enum([
@@ -138,6 +143,11 @@ export const ModelProviderFilterSchema = z.enum([
   'deepseek',
   'azure_openai',
   'custom_openai',
+  'qwen',
+  'aws_bedrock',
+  'groq',
+  'together',
+  'openrouter',
 ]);
 
 export const ModelTierSchema = z.enum(['flash_lite', 'flash', 'pro', 'frontier']);
@@ -361,11 +371,331 @@ const OptionalNullableBigQueryTableSchema = z
   ])
   .transform((val) => (val === '' ? null : val));
 
+const CanonicalModelIdSchema = SlugIdSchema.transform((val) => val.toLowerCase());
+
+/** Safe ASCII HTTP header name regex (RFC 7230 subset without whitespace/special punctuation). */
+export const SAFE_HTTP_HEADER_NAME_REGEX = /^[A-Za-z0-9-]+$/;
+
+/** Hop-by-hop, framing, and routing-spoof headers forbidden in custom model headers. */
+export const FORBIDDEN_EXTRA_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+]);
+
+export function isForbiddenCustomHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  if (FORBIDDEN_EXTRA_HEADER_NAMES.has(lower)) return true;
+  if (lower.startsWith('x-agy-')) return true;
+  return false;
+}
+
+type Ipv4Octets = [number, number, number, number];
+
+function parseIpv4ToOctets(raw: string): Ipv4Octets | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const octets = m.slice(1).map(Number);
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return [octets[0], octets[1], octets[2], octets[3]];
+}
+
+function ipv4ToUint32([a, b, c, d]: Ipv4Octets): number {
+  return (((a << 24) | (b << 16) | (c << 8) | d) >>> 0);
+}
+
+function parseIpv6ToHextets(raw: string): number[] | null {
+  let addr = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx !== -1) {
+    addr = addr.slice(0, zoneIdx);
+  }
+  if (!addr || !addr.includes(':')) return null;
+
+  const doubleColonParts = addr.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegmentList = (part: string, allowTrailingIpv4: boolean): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (allowTrailingIpv4 && i === tokens.length - 1 && tok.includes('.')) {
+        const v4 = parseIpv4ToOctets(tok);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const hextets = parseSegmentList(doubleColonParts[0], true);
+    return hextets && hextets.length === 8 ? hextets : null;
+  }
+
+  const left = parseSegmentList(doubleColonParts[0], false);
+  const right = parseSegmentList(doubleColonParts[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function ipv6HextetsToBigInt(hextets: number[]): bigint {
+  let acc = 0n;
+  for (const h of hextets) {
+    acc = (acc << 16n) | BigInt(h & 0xffff);
+  }
+  return acc;
+}
+
+/**
+ * Extracts an embedded IPv4 address from IPv4-mapped (`::ffff:0:0/96`),
+ * IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`), or deprecated
+ * IPv4-compatible (`::/96`, excluding `::` and `::1`) IPv6 literals.
+ */
+function unwrapIpv4FromIpv6(hextets: number[]): Ipv4Octets | null {
+  const isIpv4Mapped =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff;
+  const isIpv4Translated =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0xffff &&
+    hextets[5] === 0;
+  const isNat64 =
+    hextets[0] === 0x0064 &&
+    hextets[1] === 0xff9b &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0;
+  const isDeprecatedIpv4Compatible =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    (hextets[6] !== 0 || hextets[7] > 1);
+
+  if (isIpv4Mapped || isIpv4Translated || isNat64 || isDeprecatedIpv4Compatible) {
+    return [
+      (hextets[6] >> 8) & 0xff,
+      hextets[6] & 0xff,
+      (hextets[7] >> 8) & 0xff,
+      hextets[7] & 0xff,
+    ];
+  }
+  return null;
+}
+
+function isAlwaysBlockedIpv4([a, b]: Ipv4Octets): boolean {
+  return (
+    a === 0 || // 0.0.0.0/8 unspecified
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local & cloud metadata
+    a >= 224 // multicast & reserved
+  );
+}
+
+function isPrivateVpcIpv4([a, b]: Ipv4Octets): boolean {
+  return (
+    a === 10 || // 10.0.0.0/8 RFC1918
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC1918
+    (a === 192 && b === 168) || // 192.168.0.0/16 RFC1918
+    (a === 100 && b >= 64 && b <= 127) // 100.64.0.0/10 CGNAT / internal cloud
+  );
+}
+
+function isAlwaysBlockedIpv6(hextets: number[]): boolean {
+  const isAllZero = hextets.every((h) => h === 0);
+  if (isAllZero) return true; // :: unspecified
+
+  const isLoopback =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    hextets[6] === 0 &&
+    hextets[7] === 1;
+  if (isLoopback) return true; // ::1
+
+  // fe80::/10 link-local (fe80:: through febf::)
+  if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+
+  // ff00::/8 multicast
+  if ((hextets[0] & 0xff00) === 0xff00) return true;
+
+  // AWS IMDSv2 IPv6 metadata endpoint: fd00:ec2::254
+  const isAwsImdsV6 =
+    hextets[0] === 0xfd00 &&
+    hextets[1] === 0x0ec2 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    hextets[6] === 0 &&
+    hextets[7] === 0x0254;
+  if (isAwsImdsV6) return true;
+
+  const unwrapped = unwrapIpv4FromIpv6(hextets);
+  if (unwrapped && isAlwaysBlockedIpv4(unwrapped)) return true;
+
+  return false;
+}
+
+function isPrivateVpcIpv6(hextets: number[]): boolean {
+  // fc00::/7 unique local addresses (AWS IMDS fd00:ec2::254 already blocked above)
+  if ((hextets[0] & 0xfe00) === 0xfc00) return true;
+  const unwrapped = unwrapIpv4FromIpv6(hextets);
+  if (unwrapped && isPrivateVpcIpv4(unwrapped)) return true;
+  return false;
+}
+
+function isAlwaysBlockedHostname(host: string): boolean {
+  if (!host || host.startsWith('.') || host.includes('..')) return true;
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.metadata.google.internal') ||
+    host === 'metadata.goog' ||
+    host.endsWith('.metadata.goog') ||
+    host === 'instance-data' ||
+    host === 'instance-data.ec2.internal'
+  );
+}
+
+function isPrivateHostname(host: string): boolean {
+  if (!host.includes('.')) return true;
+  return (
+    host.endsWith('.internal') ||
+    host.endsWith('.local') ||
+    host.endsWith('.svc') ||
+    host.endsWith('.cluster.local') ||
+    host.endsWith('.p.googleapis.com') ||
+    host.endsWith('.corp') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home.arpa')
+  );
+}
+
+function normalizeHostPattern(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+}
+
+function isAllowedPrivateHostPatternSyntax(raw: string): boolean {
+  const norm = normalizeHostPattern(raw);
+  if (!norm || norm.length > 253) return false;
+  if (/[\s\r\n\0]/.test(raw) || norm.includes('://') || containsEnvInterpolation(raw)) return false;
+
+  // Reject wildcard-all or always-blocked hostnames outright
+  if (norm === '*' || norm === '*.*' || isAlwaysBlockedHostname(norm.replace(/^\*\./, ''))) {
+    return false;
+  }
+
+  // IPv4 CIDR or exact IPv4
+  if (/^\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?$/.test(norm)) {
+    const [ipPart, prefixStr] = norm.split('/');
+    const octets = parseIpv4ToOctets(ipPart);
+    if (!octets) return false;
+    if (prefixStr !== undefined) {
+      const prefix = Number(prefixStr);
+      if (!Number.isInteger(prefix) || prefix < 8 || prefix > 32) return false;
+    }
+    if (isAlwaysBlockedIpv4(octets)) return false;
+    return true;
+  }
+
+  // IPv6 CIDR or exact IPv6
+  if (norm.includes(':')) {
+    const [ipPart, prefixStr] = norm.split('/');
+    const hextets = parseIpv6ToHextets(ipPart);
+    if (!hextets) return false;
+    if (prefixStr !== undefined) {
+      const prefix = Number(prefixStr);
+      if (!Number.isInteger(prefix) || prefix < 16 || prefix > 128) return false;
+    }
+    if (isAlwaysBlockedIpv6(hextets)) return false;
+    return true;
+  }
+
+  // Hostname or leading wildcard (*.domain)
+  return /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(
+    norm,
+  );
+}
+
+function hostMatchesPrivateAllowlistEntry(
+  host: string,
+  hostIpv4: Ipv4Octets | null,
+  hostIpv6: number[] | null,
+  rawPattern: string,
+): boolean {
+  const pattern = normalizeHostPattern(rawPattern);
+  if (!pattern) return false;
+
+  // IPv4 or IPv4 CIDR pattern
+  if (/^\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?$/.test(pattern)) {
+    if (!hostIpv4) return false;
+    const [netPart, prefixStr] = pattern.split('/');
+    const netOctets = parseIpv4ToOctets(netPart);
+    if (!netOctets) return false;
+    const prefix = prefixStr !== undefined ? Number(prefixStr) : 32;
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+    const mask = prefix === 0 ? 0 : ((~0 << (32 - prefix)) >>> 0);
+    return (ipv4ToUint32(hostIpv4) & mask) === (ipv4ToUint32(netOctets) & mask);
+  }
+
+  // IPv6 or IPv6 CIDR pattern
+  if (pattern.includes(':')) {
+    if (!hostIpv6) return false;
+    const [netPart, prefixStr] = pattern.split('/');
+    const netHextets = parseIpv6ToHextets(netPart);
+    if (!netHextets) return false;
+    const prefix = prefixStr !== undefined ? Number(prefixStr) : 128;
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return false;
+    const allOnes = (1n << 128n) - 1n;
+    const mask = prefix === 0 ? 0n : (allOnes << BigInt(128 - prefix)) & allOnes;
+    return (ipv6HextetsToBigInt(hostIpv6) & mask) === (ipv6HextetsToBigInt(netHextets) & mask);
+  }
+
+  // Wildcard host pattern (*.internal, *.prod.internal)
+  if (pattern.startsWith('*.')) {
+    const suffix = pattern.slice(1); // includes leading dot, e.g. ".prod.internal"
+    return host.length > suffix.length && host.endsWith(suffix);
+  }
+
+  return host === pattern;
+}
+
 /**
  * Validates that an OIDC issuer or JWKS URL uses `https://` and does not target
  * cloud metadata servers, loopback addresses, or RFC1918 / link-local / internal hosts (SSRF guard).
+ * Normalizes trailing DNS dots and unwraps IPv4-mapped / NAT64 / translated IPv6 literals.
  */
 export function isSafeHttpsIssuerUrl(raw: string): boolean {
+  if (!raw || /[\r\n\0]/.test(raw)) return false;
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -375,62 +705,157 @@ export function isSafeHttpsIssuerUrl(raw: string): boolean {
   if (parsed.protocol !== 'https:') return false;
   if (parsed.username !== '' || parsed.password !== '') return false;
 
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (isAlwaysBlockedHostname(host)) return false;
 
-  if (
-    host === 'localhost' ||
-    host === 'metadata.google.internal' ||
-    host === 'metadata' ||
-    host.endsWith('.internal') ||
-    host.endsWith('.local') ||
-    host.endsWith('.localhost')
-  ) {
-    return false;
-  }
-
-  // IPv6 literals: reject loopback, unspecified, link-local, unique-local, IPv4-mapped
+  // IPv6 literals: parse full hextets and block loopback, unspecified, link-local (fe80::/10),
+  // unique-local (fc00::/7), multicast, AWS IMDSv2 (fd00:ec2::254), and any IPv4-mapped/translated forms.
   if (host.includes(':')) {
-    if (
-      host === '::1' ||
-      host === '::' ||
-      host.startsWith('fe80:') ||
-      host.startsWith('fc') ||
-      host.startsWith('fd') ||
-      host.startsWith('::ffff:')
-    ) {
-      return false;
-    }
+    const hextets = parseIpv6ToHextets(host);
+    if (!hextets) return false;
+    if (isAlwaysBlockedIpv6(hextets) || isPrivateVpcIpv6(hextets)) return false;
+    if (unwrapIpv4FromIpv6(hextets) !== null) return false;
     return true;
   }
 
-  // Reject single-label internal hostnames (e.g. "redis", "postgres", "metadata")
-  if (!host.includes('.')) {
+  const ipv4 = parseIpv4ToOctets(host);
+  if (ipv4) {
+    if (isAlwaysBlockedIpv4(ipv4) || isPrivateVpcIpv4(ipv4)) return false;
+    return true;
+  }
+
+  // Reject single-label and internal/local hostnames
+  if (isPrivateHostname(host)) {
     return false;
   }
 
-  // Reject private/loopback/link-local/CGNAT/reserved IPv4 literals
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4Match) {
-    const octets = ipv4Match.slice(1).map(Number);
-    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return false;
+  return true;
+}
+
+export type ValidateModelApiBaseResult =
+  | { ok: true; normalized: string; isPrivate: boolean }
+  | { ok: false; error: string };
+
+/**
+ * Policy-aware SSRF validation for model API base URLs.
+ * Unconditionally blocks cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`,
+ * `metadata.google.internal`, `metadata.goog`), loopback (`127.0.0.0/8`, `::1`, `localhost`),
+ * unspecified (`0.0.0.0`, `::`), trailing-dot bypasses, IPv4-mapped IPv6 bypasses,
+ * credentials-in-URL, env interpolation, and plaintext `http://` to public hosts.
+ * Private VPC targets (RFC1918, CGNAT, ULA, `.internal`/`.local`/`*.p.googleapis.com`, and private `http://`)
+ * are permitted ONLY when `opts.allowPrivateVpc === true` (and matching `opts.allowedPrivateHosts` if non-empty).
+ */
+export function validateModelApiBaseUrl(
+  raw: string,
+  opts: { allowPrivateVpc?: boolean; allowedPrivateHosts?: readonly string[] } = {},
+): ValidateModelApiBaseResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'API base URL must not be empty.' };
+  }
+  if (containsEnvInterpolation(trimmed)) {
+    return { ok: false, error: NO_ENV_INTERPOLATION_MESSAGE };
+  }
+  if (/[\r\n\0]/.test(trimmed) || /\s/.test(trimmed)) {
+    return { ok: false, error: 'API base URL must not contain whitespace or control characters.' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'API base URL must be a valid http(s) URL.' };
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return {
+      ok: false,
+      error: 'API base URL must use https:// (or http:// only for approved private VPC endpoints).',
+    };
+  }
+
+  if (parsed.username !== '' || parsed.password !== '') {
+    return { ok: false, error: 'API base URL must not embed credentials in userinfo.' };
+  }
+
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = rawHost.replace(/\.+$/, '');
+  if (isAlwaysBlockedHostname(host)) {
+    return {
+      ok: false,
+      error: 'API base URL cannot target loopback or cloud metadata hosts.',
+    };
+  }
+
+  let isPrivateHost = false;
+  let hostIpv4: Ipv4Octets | null = null;
+  let hostIpv6: number[] | null = null;
+
+  if (host.includes(':')) {
+    hostIpv6 = parseIpv6ToHextets(host);
+    if (!hostIpv6) {
+      return { ok: false, error: 'API base URL contains an invalid IPv6 host.' };
     }
-    const [a, b] = octets;
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    ) {
-      return false;
+    if (isAlwaysBlockedIpv6(hostIpv6)) {
+      return {
+        ok: false,
+        error: 'API base URL cannot target loopback, link-local, or cloud metadata addresses.',
+      };
+    }
+    hostIpv4 = unwrapIpv4FromIpv6(hostIpv6);
+    isPrivateHost = isPrivateVpcIpv6(hostIpv6);
+  } else {
+    hostIpv4 = parseIpv4ToOctets(host);
+    if (hostIpv4) {
+      if (isAlwaysBlockedIpv4(hostIpv4)) {
+        return {
+          ok: false,
+          error: 'API base URL cannot target loopback, unspecified, reserved, or cloud metadata IP addresses.',
+        };
+      }
+      isPrivateHost = isPrivateVpcIpv4(hostIpv4);
+    } else {
+      isPrivateHost = isPrivateHostname(host);
     }
   }
 
-  return true;
+  if (parsed.protocol === 'http:' && !isPrivateHost) {
+    return {
+      ok: false,
+      error: 'Public API base URLs must use https:// (http:// is only permitted for approved private VPC endpoints).',
+    };
+  }
+
+  if (isPrivateHost) {
+    if (!opts.allowPrivateVpc) {
+      return {
+        ok: false,
+        error: 'Private VPC and internal API base URLs are disabled by organization policy (allowPrivateVpcEndpoints=false).',
+      };
+    }
+    const allowlist = (opts.allowedPrivateHosts ?? []).map((h) => h.trim()).filter(Boolean);
+    if (allowlist.length > 0) {
+      const matched = allowlist.some((pattern) =>
+        hostMatchesPrivateAllowlistEntry(host, hostIpv4, hostIpv6, pattern),
+      );
+      if (!matched) {
+        return {
+          ok: false,
+          error: `Private endpoint host '${host}' is not permitted by allowedPrivateEndpointHosts.`,
+        };
+      }
+    }
+  }
+
+  if (rawHost !== host && !host.includes(':')) {
+    parsed.hostname = host;
+  }
+  const normalized =
+    parsed.pathname === '/' && !parsed.search && !parsed.hash
+      ? parsed.origin
+      : parsed.toString().replace(/\/+$/, '');
+
+  return { ok: true, normalized, isPrivate: isPrivateHost };
 }
 
 const OptionalNullableSafeHttpsUrlSchema = z
@@ -549,21 +974,130 @@ const OptionalNullableSafeApiBaseSchema = z
       .string()
       .trim()
       .max(512)
-      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
-      .refine((v) => {
-        try {
-          new URL(v);
-          return true;
-        } catch {
-          return false;
+      .superRefine((v, ctx) => {
+        const res = validateModelApiBaseUrl(v, { allowPrivateVpc: true });
+        if (!res.ok) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: res.error,
+          });
         }
-      }, 'API base must be a valid https:// URL')
+      }),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableAwsRegionSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(64)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
       .refine(
-        isSafeHttpsIssuerUrl,
-        'API base must be an https:// URL targeting a non-private, non-metadata host',
+        (v) => /^[a-z]{2,8}(?:-[a-z]+)+-[0-9]+$/.test(v),
+        'AWS region must be a valid lowercase AWS region identifier (e.g. us-east-1, ap-southeast-1)',
       ),
   ])
   .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableExtraHeadersSchema = z
+  .union([
+    z.null(),
+    z.record(z.string(), z.string()).superRefine((headers, ctx) => {
+      const entries = Object.entries(headers);
+      if (entries.length > 32) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'At most 32 custom HTTP headers are allowed',
+        });
+      }
+      for (const [key, value] of entries) {
+        if (!key || key.length > 128 || !SAFE_HTTP_HEADER_NAME_REGEX.test(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [key],
+            message: `Invalid HTTP header name '${key}': must match /^[A-Za-z0-9-]+$/`,
+          });
+        } else if (isForbiddenCustomHeaderName(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [key],
+            message: `Header '${key}' is forbidden (cannot override host, framing, or X-AGY-* headers)`,
+          });
+        }
+        if (value.length > 2048) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [key],
+            message: `Header '${key}' value exceeds 2048 characters`,
+          });
+        } else if (/[\r\n\0]/.test(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [key],
+            message: `Header '${key}' value must not contain CR, LF, or NUL characters`,
+          });
+        } else if (containsEnvInterpolation(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [key],
+            message: NO_ENV_INTERPOLATION_MESSAGE,
+          });
+        }
+      }
+    }),
+  ]);
+
+const OptionalNullableAuthHeaderNameSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => SAFE_HTTP_HEADER_NAME_REGEX.test(v),
+        'Auth header name must contain only ASCII letters, digits, or "-"',
+      )
+      .refine(
+        (v) => !isForbiddenCustomHeaderName(v),
+        'Auth header name cannot be host, content-length, transfer-encoding, connection, or X-AGY-*',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableAuthHeaderPrefixSchema = z.union([
+  z.null(),
+  z
+    .string()
+    .max(32, 'Auth header prefix must be at most 32 characters')
+    .refine(
+      (v) => !/[\r\n\0]/.test(v),
+      'Auth header prefix must not contain CR, LF, or NUL characters',
+    )
+    .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE),
+]);
+
+const PrivateEndpointHostPatternSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(253)
+  .refine(
+    isAllowedPrivateHostPatternSyntax,
+    'Must be a valid private hostname, wildcard (*.domain), or non-metadata IP/CIDR block',
+  )
+  .transform((v) => normalizeHostPattern(v));
+
+const AllowedPrivateEndpointHostsSchema = z
+  .array(PrivateEndpointHostPatternSchema)
+  .max(100)
+  .transform((arr) => Array.from(new Set(arr)));
 
 const OptionalNullableUpstreamModelIdSchema = z
   .union([
@@ -1207,6 +1741,12 @@ export const ModelCatalogEntrySchema = z.object({
   vertexLocation: z.string().nullable().optional(),
   vertexEndpointId: z.string().nullable().optional(),
   apiBase: z.string().nullable().optional(),
+  apiVersion: z.string().nullable().optional(),
+  awsRegion: z.string().nullable().optional(),
+  extraHeaders: z.record(z.string(), z.string()).nullable().optional(),
+  authHeaderName: z.string().nullable().optional(),
+  authHeaderPrefix: z.string().nullable().optional(),
+  allowKeylessAuth: z.boolean().optional(),
   credentialId: z.string().nullable().optional(),
   credentialName: z.string().nullable().optional(),
   litellmModelId: z.string().nullable().optional(),
@@ -1221,12 +1761,14 @@ export const ModelCatalogEntrySchema = z.object({
   lastLiveTestAt: z.string().nullable().optional(),
   lastLiveTestStatus: ModelLiveTestStatusSchema.nullable().optional(),
   lastLiveTestLatencyMs: z.number().min(0).nullable().optional(),
+  lastLiveTestError: z.string().nullable().optional(),
+  lastLiveTestRemediation: z.string().nullable().optional(),
   routeSyncStatus: ModelRouteSyncStatusSchema.optional(),
   updatedAt: z.string().optional(),
 });
 
 export const CreateModelCatalogInputSchema = z.object({
-  modelId: SlugIdSchema,
+  modelId: CanonicalModelIdSchema,
   displayName: z.string().trim().min(2).max(120),
   provider: ModelProviderSchema,
   tier: ModelTierSchema,
@@ -1251,27 +1793,23 @@ export const CreateModelCatalogInputSchema = z.object({
   vertexLocation: OptionalNullableVertexLocationSchema.optional(),
   vertexEndpointId: OptionalNullableVertexEndpointIdSchema.optional(),
   apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+  apiVersion: OptionalNullableApiVersionSchema.optional(),
+  awsRegion: OptionalNullableAwsRegionSchema.optional(),
+  extraHeaders: OptionalNullableExtraHeadersSchema.optional(),
+  authHeaderName: OptionalNullableAuthHeaderNameSchema.optional(),
+  authHeaderPrefix: OptionalNullableAuthHeaderPrefixSchema.optional(),
+  allowKeylessAuth: z.boolean().optional().default(false),
   credentialId: OptionalNullableCredentialIdSchema.optional(),
   credentialName: z
     .union([z.literal(''), z.null(), z.string().trim().max(120)])
     .transform((val) => (val === '' ? null : val))
     .optional(),
-  litellmModelId: OptionalNullableLiteLlmIdentifierSchema.optional(),
   lifecycleStatus: ModelLifecycleStatusSchema.optional(),
   egressBoundary: ModelEgressBoundarySchema.optional(),
   billingReconciliation: ModelBillingReconciliationSchema.optional(),
   pilotTeamIds: PilotTeamIdsSchema.optional(),
   deprecationNotice: OptionalNullableDeprecationNoticeSchema.optional(),
   replacementModelId: OptionalNullableModelIdRefSchema.optional(),
-  complianceApprovedBy: z
-    .union([z.literal(''), z.null(), z.string().trim().max(120)])
-    .transform((val) => (val === '' ? null : val))
-    .optional(),
-  complianceApprovedAt: OptionalNullableIsoDatetimeSchema.optional(),
-  lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
-  lastLiveTestStatus: ModelLiveTestStatusSchema.nullable().optional(),
-  lastLiveTestLatencyMs: z.number().min(0).max(600_000).nullable().optional(),
-  routeSyncStatus: ModelRouteSyncStatusSchema.optional(),
   verificationToken: OptionalVerificationTokenSchema,
   enforcePreFlightCheck: z.boolean().optional(),
   complianceAcknowledged: z.boolean().optional(),
@@ -1303,29 +1841,26 @@ export const UpdateModelCatalogInputSchema = z.object({
   vertexLocation: OptionalNullableVertexLocationSchema.optional(),
   vertexEndpointId: OptionalNullableVertexEndpointIdSchema.optional(),
   apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+  apiVersion: OptionalNullableApiVersionSchema.optional(),
+  awsRegion: OptionalNullableAwsRegionSchema.optional(),
+  extraHeaders: OptionalNullableExtraHeadersSchema.optional(),
+  authHeaderName: OptionalNullableAuthHeaderNameSchema.optional(),
+  authHeaderPrefix: OptionalNullableAuthHeaderPrefixSchema.optional(),
+  allowKeylessAuth: z.boolean().optional(),
   credentialId: OptionalNullableCredentialIdSchema.optional(),
   credentialName: z
     .union([z.literal(''), z.null(), z.string().trim().max(120)])
     .transform((val) => (val === '' ? null : val))
     .optional(),
-  litellmModelId: OptionalNullableLiteLlmIdentifierSchema.optional(),
   lifecycleStatus: ModelLifecycleStatusSchema.optional(),
   egressBoundary: ModelEgressBoundarySchema.optional(),
   billingReconciliation: ModelBillingReconciliationSchema.optional(),
   pilotTeamIds: PilotTeamIdsSchema.optional(),
   deprecationNotice: OptionalNullableDeprecationNoticeSchema.optional(),
   replacementModelId: OptionalNullableModelIdRefSchema.optional(),
-  complianceApprovedBy: z
-    .union([z.literal(''), z.null(), z.string().trim().max(120)])
-    .transform((val) => (val === '' ? null : val))
-    .optional(),
-  complianceApprovedAt: OptionalNullableIsoDatetimeSchema.optional(),
-  lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
-  lastLiveTestStatus: ModelLiveTestStatusSchema.nullable().optional(),
-  lastLiveTestLatencyMs: z.number().min(0).max(600_000).nullable().optional(),
-  routeSyncStatus: ModelRouteSyncStatusSchema.optional(),
   verificationToken: OptionalVerificationTokenSchema,
   complianceAcknowledged: z.boolean().optional(),
+  inlineApiKey: OptionalInlineApiKeySchema,
 });
 
 export const CreateModelInputSchema = CreateModelCatalogInputSchema;
@@ -1511,6 +2046,7 @@ export const ModelOnboardingReadinessResponseSchema = z.object({
   checks: z.array(ModelOnboardingReadinessCheckSchema),
   gatewayStoreModelInDb: z.boolean(),
   allowManagedVaultApiKeys: z.boolean(),
+  allowPrivateVpcEndpoints: z.boolean().optional(),
   defaultGcpProjectId: z.string().nullable(),
   defaultGcpRegion: z.string(),
   activeModelArmorMode: ModelArmorModeSchema,
@@ -1528,7 +2064,7 @@ export const ModelCandidateTestCheckSchema = z.object({
 });
 
 export const ModelCandidateTestInputSchema = z.object({
-  modelId: SlugIdSchema,
+  modelId: CanonicalModelIdSchema,
   displayName: z.string().trim().min(2).max(120).optional(),
   provider: ModelProviderSchema,
   tier: ModelTierSchema.optional(),
@@ -1539,6 +2075,12 @@ export const ModelCandidateTestInputSchema = z.object({
   vertexLocation: OptionalNullableVertexLocationSchema.optional(),
   vertexEndpointId: OptionalNullableVertexEndpointIdSchema.optional(),
   apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+  apiVersion: OptionalNullableApiVersionSchema.optional(),
+  awsRegion: OptionalNullableAwsRegionSchema.optional(),
+  extraHeaders: OptionalNullableExtraHeadersSchema.optional(),
+  authHeaderName: OptionalNullableAuthHeaderNameSchema.optional(),
+  authHeaderPrefix: OptionalNullableAuthHeaderPrefixSchema.optional(),
+  allowKeylessAuth: z.boolean().optional().default(false),
   credentialId: OptionalNullableCredentialIdSchema.optional(),
   inlineApiKey: OptionalInlineApiKeySchema,
   inputUsdPer1m: z.number().min(0).max(10_000).optional(),
@@ -1604,6 +2146,17 @@ export const ModelGardenDedicatedEndpointSchema = z.object({
   location: z.string().min(1),
   resourceName: z.string().min(1),
   deployedModelsCount: z.number().int().min(0),
+  dedicatedEndpointDns: z.string().trim().min(1).max(512).nullable().optional(),
+  dedicatedEndpointEnabled: z.boolean().optional(),
+  deployedModels: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        displayName: z.string(),
+        model: z.string().optional(),
+      }),
+    )
+    .optional(),
 });
 
 export const ModelGardenDiscoveryResponseSchema = z.object({
@@ -1651,7 +2204,9 @@ export const OpsSettingsSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
   allowPhase1StaticKeys: z.boolean().default(true),
-  allowManagedVaultApiKeys: z.boolean().optional().default(false),
+  allowManagedVaultApiKeys: z.boolean().optional().default(true),
+  allowPrivateVpcEndpoints: z.boolean().optional().default(false),
+  allowedPrivateEndpointHosts: AllowedPrivateEndpointHostsSchema.optional().default([]),
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
@@ -1704,6 +2259,8 @@ export const UpdateOpsSettingsInputSchema = z.object({
   autoDowngradeEnabled: z.boolean().optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
   allowManagedVaultApiKeys: z.boolean().optional(),
+  allowPrivateVpcEndpoints: z.boolean().optional(),
+  allowedPrivateEndpointHosts: AllowedPrivateEndpointHostsSchema.optional(),
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
@@ -3082,6 +3639,8 @@ export const OpsCapabilitiesSchema = z.object({
   billingModel: z.literal('vertex_payg').optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
   allowManagedVaultApiKeys: z.boolean().optional(),
+  allowPrivateVpcEndpoints: z.boolean().optional(),
+  allowedPrivateEndpointHosts: AllowedPrivateEndpointHostsSchema.optional(),
   mtlsEnabled: z.boolean().optional(),
   activePhase1KeyCount: z.number().int().min(0).optional(),
   activeEnrolledDeviceCount: z.number().int().min(0).optional(),

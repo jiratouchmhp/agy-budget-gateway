@@ -101,7 +101,12 @@ export type ModelProvider =
   | 'mistral'
   | 'deepseek'
   | 'azure_openai'
-  | 'custom_openai';
+  | 'custom_openai'
+  | 'qwen'
+  | 'aws_bedrock'
+  | 'groq'
+  | 'together'
+  | 'openrouter';
 
 export type ModelTier = 'flash_lite' | 'flash' | 'pro' | 'frontier';
 
@@ -557,6 +562,12 @@ export interface ModelCatalogEntry {
   vertexLocation?: string | null;
   vertexEndpointId?: string | null;
   apiBase?: string | null;
+  apiVersion?: string | null;
+  awsRegion?: string | null;
+  extraHeaders?: Record<string, string> | null;
+  authHeaderName?: string | null;
+  authHeaderPrefix?: string | null;
+  allowKeylessAuth?: boolean;
   credentialId?: string | null;
   credentialName?: string | null;
   litellmModelId?: string | null;
@@ -571,6 +582,8 @@ export interface ModelCatalogEntry {
   lastLiveTestAt?: string | null;
   lastLiveTestStatus?: ModelLiveTestStatus | null;
   lastLiveTestLatencyMs?: number | null;
+  lastLiveTestError?: string | null;
+  lastLiveTestRemediation?: string | null;
   routeSyncStatus?: ModelRouteSyncStatus;
   updatedAt?: string;
 }
@@ -596,8 +609,15 @@ export interface CreateModelCatalogInput {
   vertexLocation?: string | null;
   vertexEndpointId?: string | null;
   apiBase?: string | null;
+  apiVersion?: string | null;
+  awsRegion?: string | null;
+  extraHeaders?: Record<string, string> | null;
+  authHeaderName?: string | null;
+  authHeaderPrefix?: string | null;
+  allowKeylessAuth?: boolean;
   credentialId?: string | null;
   credentialName?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
   litellmModelId?: string | null;
   lifecycleStatus?: ModelLifecycleStatus;
   egressBoundary?: ModelEgressBoundary;
@@ -605,11 +625,21 @@ export interface CreateModelCatalogInput {
   pilotTeamIds?: string[];
   deprecationNotice?: string | null;
   replacementModelId?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
   complianceApprovedBy?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
   complianceApprovedAt?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
   lastLiveTestAt?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
   lastLiveTestStatus?: ModelLiveTestStatus | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
   lastLiveTestLatencyMs?: number | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
+  lastLiveTestError?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
+  lastLiveTestRemediation?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by CreateModelCatalogInputSchema. */
   routeSyncStatus?: ModelRouteSyncStatus;
   verificationToken?: string;
   enforcePreFlightCheck?: boolean;
@@ -638,8 +668,15 @@ export interface UpdateModelCatalogInput {
   vertexLocation?: string | null;
   vertexEndpointId?: string | null;
   apiBase?: string | null;
+  apiVersion?: string | null;
+  awsRegion?: string | null;
+  extraHeaders?: Record<string, string> | null;
+  authHeaderName?: string | null;
+  authHeaderPrefix?: string | null;
+  allowKeylessAuth?: boolean;
   credentialId?: string | null;
   credentialName?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
   litellmModelId?: string | null;
   lifecycleStatus?: ModelLifecycleStatus;
   egressBoundary?: ModelEgressBoundary;
@@ -647,14 +684,26 @@ export interface UpdateModelCatalogInput {
   pilotTeamIds?: string[];
   deprecationNotice?: string | null;
   replacementModelId?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
   complianceApprovedBy?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
   complianceApprovedAt?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
   lastLiveTestAt?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
   lastLiveTestStatus?: ModelLiveTestStatus | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
   lastLiveTestLatencyMs?: number | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
+  lastLiveTestError?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
+  lastLiveTestRemediation?: string | null;
+  /** @internal Server-managed only; stripped from external HTTP requests by UpdateModelCatalogInputSchema. */
   routeSyncStatus?: ModelRouteSyncStatus;
   verificationToken?: string;
   complianceAcknowledged?: boolean;
+  /** Write-only inline API key (rejected when allowManagedVaultApiKeys === false; prefer credentialId). */
+  inlineApiKey?: string;
 }
 
 export type CreateModelInput = CreateModelCatalogInput;
@@ -767,6 +816,7 @@ export interface ModelOnboardingReadinessResponse {
   checks: ModelOnboardingReadinessCheck[];
   gatewayStoreModelInDb: boolean;
   allowManagedVaultApiKeys: boolean;
+  allowPrivateVpcEndpoints?: boolean;
   defaultGcpProjectId: string | null;
   defaultGcpRegion: string;
   activeModelArmorMode: ModelArmorMode;
@@ -795,6 +845,12 @@ export interface ModelCandidateTestInput {
   vertexLocation?: string | null;
   vertexEndpointId?: string | null;
   apiBase?: string | null;
+  apiVersion?: string | null;
+  awsRegion?: string | null;
+  extraHeaders?: Record<string, string> | null;
+  authHeaderName?: string | null;
+  authHeaderPrefix?: string | null;
+  allowKeylessAuth?: boolean;
   credentialId?: string | null;
   /** Write-only inline API key for candidate pre-flight test (rejected if allowManagedVaultApiKeys === false). */
   inlineApiKey?: string;
@@ -859,6 +915,13 @@ export interface ModelGardenDedicatedEndpoint {
   location: string;
   resourceName: string;
   deployedModelsCount: number;
+  dedicatedEndpointDns?: string | null;
+  dedicatedEndpointEnabled?: boolean;
+  deployedModels?: Array<{
+    id: string;
+    displayName: string;
+    model?: string;
+  }>;
 }
 
 export interface ModelGardenDiscoveryResponse {
@@ -937,8 +1000,12 @@ export interface OpsSettings {
   autoDowngradeEnabled: boolean;
   /** Enables Phase 1 static virtual keys (Testing / POC Only). Set false for hardened mTLS production. */
   allowPhase1StaticKeys: boolean;
-  /** Enables LiteLLM encrypted vault storage for external provider API keys (default false — prefer GCP ADC or Secret Manager). */
+  /** Enables LiteLLM encrypted vault storage for external provider API keys (default true; set false to require GCP ADC or Secret Manager). */
   allowManagedVaultApiKeys?: boolean;
+  /** Allows private VPC / RFC1918 / .internal custom endpoints for self-hosted model servers (default false; cloud metadata & loopback always blocked). */
+  allowPrivateVpcEndpoints?: boolean;
+  /** Optional allowlist of private hostnames, wildcard host patterns (*.internal), or IP/CIDR blocks allowed when allowPrivateVpcEndpoints is true. */
+  allowedPrivateEndpointHosts?: string[];
   /** Default monthly USD cap applied to newly provisioned users (IAP JIT, IdP sync, self-enroll). */
   defaultUserMonthlyUsdLimit?: number;
   /** Default daily USD cap applied to newly provisioned users. */
@@ -1024,6 +1091,8 @@ export interface UpdateOpsSettingsInput {
   autoDowngradeEnabled?: boolean;
   allowPhase1StaticKeys?: boolean;
   allowManagedVaultApiKeys?: boolean;
+  allowPrivateVpcEndpoints?: boolean;
+  allowedPrivateEndpointHosts?: string[];
   defaultUserMonthlyUsdLimit?: number;
   defaultUserDailyUsdLimit?: number | null;
   seatBenchmarkUsdPerUser?: number;
@@ -2464,6 +2533,10 @@ export interface OpsCapabilities {
   allowPhase1StaticKeys?: boolean;
   /** True when LiteLLM encrypted vault storage for external provider API keys is permitted by Org Admin policy. */
   allowManagedVaultApiKeys?: boolean;
+  /** True when private VPC / RFC1918 / .internal custom model endpoints are permitted by Org Admin policy. */
+  allowPrivateVpcEndpoints?: boolean;
+  /** Optional allowlist of private hostnames / wildcards / IP-CIDRs permitted for private VPC endpoints. */
+  allowedPrivateEndpointHosts?: string[];
   /** True when Gateway mTLS workstation certificate proxy headers are trusted. */
   mtlsEnabled?: boolean;
   /** Number of currently active (non-revoked, non-expired) Phase 1 static keys across the org. */

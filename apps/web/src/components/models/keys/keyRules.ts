@@ -1,7 +1,7 @@
 import {
   SAFE_SECRET_MANAGER_REF_REGEX,
   containsEnvInterpolation,
-  isSafeHttpsIssuerUrl,
+  validateModelApiBaseUrl,
   type ModelProvider,
   type ProviderCredential,
   type ProviderCredentialStorageMode,
@@ -11,25 +11,34 @@ import { formatProviderLabel } from '../../../utils/format';
 export const EXTERNAL_PROVIDER_OPTIONS: ModelProvider[] = [
   'anthropic',
   'openai',
+  'google',
   'xai',
   'azure_openai',
+  'aws_bedrock',
   'deepseek',
   'mistral',
   'meta',
+  'groq',
+  'together',
+  'openrouter',
   'custom_openai',
-  'google',
 ];
 
 export const PROVIDER_API_BASE_PLACEHOLDER: Record<ModelProvider, string> = {
   anthropic: 'https://api.anthropic.com (optional)',
   openai: 'https://api.openai.com/v1 (optional)',
+  google: 'https://generativelanguage.googleapis.com (optional)',
   xai: 'https://api.x.ai/v1 (optional)',
   azure_openai: 'https://<resource-name>.openai.azure.com (required)',
+  aws_bedrock: 'https://bedrock-runtime.<region>.amazonaws.com (optional)',
   deepseek: 'https://api.deepseek.com/v1 (optional)',
   mistral: 'https://api.mistral.ai/v1 (optional)',
   meta: 'https://api.llama.com/compat/v1 (optional)',
+  qwen: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1 (optional)',
+  groq: 'https://api.groq.com/openai/v1 (optional)',
+  together: 'https://api.together.xyz/v1 (optional)',
+  openrouter: 'https://openrouter.ai/api/v1 (optional)',
   custom_openai: 'https://llm-gateway.example.com/v1 (required)',
-  google: 'https://generativelanguage.googleapis.com (optional)',
 };
 
 export function dateInputToIsoEndOfDay(dateStr: string): string | null {
@@ -73,21 +82,23 @@ export function validateSecretManagerRefClient(raw: string): string | null {
   return null;
 }
 
-export function validateApiBaseClient(raw: string, provider: ModelProvider): string | null {
+export function validateApiBaseClient(
+  raw: string,
+  provider: ModelProvider,
+  opts?: { allowPrivateVpcEndpoints?: boolean; allowedPrivateEndpointHosts?: readonly string[] },
+): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {
     if (provider === 'azure_openai' || provider === 'custom_openai') {
-      return `An https:// API base address is required for ${formatProviderLabel(provider)}.`;
+      return `An API base address is required for ${formatProviderLabel(provider)}.`;
     }
     return null;
   }
-  if (containsEnvInterpolation(trimmed)) {
-    return 'API base address cannot contain environment variable interpolation.';
-  }
-  if (!isSafeHttpsIssuerUrl(trimmed)) {
-    return 'API base address must be a public https:// address.';
-  }
-  return null;
+  const check = validateModelApiBaseUrl(trimmed, {
+    allowPrivateVpc: Boolean(opts?.allowPrivateVpcEndpoints),
+    allowedPrivateHosts: opts?.allowedPrivateEndpointHosts,
+  });
+  return check.ok ? null : check.error;
 }
 
 const DAY_MS = 86_400_000;

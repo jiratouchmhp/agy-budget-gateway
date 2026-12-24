@@ -114,12 +114,16 @@ export function PeoplePage() {
   const loaded = useRef({ policy: false, sources: false });
 
   const editCap = (p: DirectoryPerson) => {
-    if (!loaded.current.policy) {
-      loaded.current.policy = true;
-      getModels().then(setModels, () => undefined);
-      if (can.canViewSettingsReadOnly) {
-        getOpsSettings().then((ops) => ops?.defaultResetTimezone && setOrgTimezone(ops.defaultResetTimezone), () => undefined);
-      }
+    getModels().then(setModels, () => undefined);
+    if (!loaded.current.policy && can.canViewSettingsReadOnly) {
+      getOpsSettings()
+        .then((ops) => {
+          loaded.current.policy = true;
+          if (ops?.defaultResetTimezone) setOrgTimezone(ops.defaultResetTimezone);
+        })
+        .catch(() => {
+          loaded.current.policy = false;
+        });
     }
     const team = teams.find((t) => t.teamId === p.teamId);
     setPolicyTarget({

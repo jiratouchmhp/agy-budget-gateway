@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   DEFAULT_DOWNGRADE_MAP,
+  isModelConnectionComplete,
+  isModelSelectableForRouting,
+  isModelVisibleToUser,
   type BudgetEnforcementMode,
   type BudgetPolicy,
   type BudgetStatus,
@@ -165,22 +168,37 @@ export function usePolicyForm({
   const modelLabel = (modelId: string) =>
     modelNameById.get(modelId) ?? fallbackModelDisplayName(modelId);
 
+  const routableCatalogModels = useMemo(
+    () => models.filter((m) => isModelSelectableForRouting(m)),
+    [models],
+  );
+
   const frontierModels = useMemo(() => {
-    const fromCatalog = models.filter((m) => m.tier === 'pro' || m.tier === 'frontier');
+    const fromCatalog = routableCatalogModels.filter((m) => m.tier === 'pro' || m.tier === 'frontier');
     if (fromCatalog.length > 0) return fromCatalog.map((m) => m.modelId);
-    return Object.keys(DEFAULT_DOWNGRADE_MAP);
-  }, [models]);
+    return routableCatalogModels.length > 0 ? routableCatalogModels.map((m) => m.modelId) : Object.keys(DEFAULT_DOWNGRADE_MAP);
+  }, [routableCatalogModels]);
 
   const fallbackOptions = useMemo(() => {
-    const flash = models.filter((m) => m.tier === 'flash' || m.tier === 'flash_lite');
+    const flash = routableCatalogModels.filter((m) => m.tier === 'flash' || m.tier === 'flash_lite');
     const ids =
       flash.length > 0
         ? flash.map((m) => m.modelId)
-        : ['gemini-4-hydrogen', 'claude-haiku-5-5'];
+        : routableCatalogModels.length > 0
+          ? routableCatalogModels.map((m) => m.modelId)
+          : ['gemini-4-hydrogen'];
     return Array.from(new Set(ids));
-  }, [models]);
+  }, [routableCatalogModels]);
 
-  const enabledCatalogModels = useMemo(() => models.filter((m) => m.enabled), [models]);
+  const enabledCatalogModels = useMemo(
+    () =>
+      models.filter((m) =>
+        target?.scopeType === 'team'
+          ? isModelVisibleToUser(m, { teamId: target.scopeId, allowPilot: true })
+          : isModelConnectionComplete(m),
+      ),
+    [models, target?.scopeType, target?.scopeId],
+  );
 
   const activeAncestorConstraints = useMemo(
     () =>

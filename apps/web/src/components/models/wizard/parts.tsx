@@ -190,7 +190,11 @@ export function VendorPicker({
         >
           <VendorMark provider={provider} />
           <span className="min-w-0 text-small leading-tight font-medium text-ink">
-            {provider === 'custom_openai' ? 'Another server' : formatProviderLabel(provider)}
+            {provider === 'custom_openai'
+              ? 'Another server'
+              : provider === 'google'
+                ? 'Google AI Studio'
+                : formatProviderLabel(provider)}
           </span>
         </button>
       ))}

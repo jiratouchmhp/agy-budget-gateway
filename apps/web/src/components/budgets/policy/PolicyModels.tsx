@@ -110,6 +110,11 @@ export function PolicyModels({ form }: { form: PolicyForm }) {
                   />
                   <span className="min-w-0 flex-1 text-small font-medium text-ink">
                     {m.displayName}
+                    {m.lifecycleStatus === 'pilot' ? (
+                      <span className="ml-1.5 text-caption font-normal text-plot">Pilot</span>
+                    ) : m.lifecycleStatus === 'deprecated' ? (
+                      <span className="ml-1.5 text-caption font-normal text-warn">Deprecated</span>
+                    ) : null}
                   </span>
                   {blockedByAncestors ? (
                     <span className="shrink-0 text-caption font-medium text-status-alert">

@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { ModelCatalogEntry, ModelProvider, ProviderCredential } from '@agy/shared';
 import { formatHumanDate } from '../../finops/finopsFormat';
+import { cn } from '../../../utils/cn';
 import { formatRelativeTime, pluralize } from '../../../utils/format';
 import { Chip } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
@@ -8,13 +9,16 @@ import type { Tone } from '../../ui/tones';
 import { DonutChart } from '../../viz';
 import { daysInTotal, daysLeft } from './keyRules';
 
-/** The frame of one key: logo, name, state, a few facts and what can be done. */
+/** The frame of one key: logo, name, state, a few facts, diagnostic note, and what can be done. */
 export function KeyFrame({
   testId,
   provider,
   name,
   detail,
   state,
+  expiryBadge,
+  message,
+  messageTone = 'plain',
   ring,
   facts,
   models,
@@ -25,6 +29,9 @@ export function KeyFrame({
   name: string;
   detail: string;
   state: { tone: Tone; label: string };
+  expiryBadge?: { tone: Tone; label: string } | null;
+  message?: string | null;
+  messageTone?: Tone;
   ring: ReactNode;
   facts: ReadonlyArray<{ label: string; value: ReactNode }>;
   models: readonly ModelCatalogEntry[] | null;
@@ -47,7 +54,10 @@ export function KeyFrame({
             {detail}
           </p>
         </div>
-        <Chip tone={state.tone}>{state.label}</Chip>
+        <div className="flex shrink-0 flex-col items-end gap-1">
+          <Chip tone={state.tone}>{state.label}</Chip>
+          {expiryBadge ? <Chip tone={expiryBadge.tone}>{expiryBadge.label}</Chip> : null}
+        </div>
       </div>
       <div className="mt-4 flex flex-1 items-center gap-4">
         <div className="w-[84px] shrink-0">{ring}</div>
@@ -60,6 +70,21 @@ export function KeyFrame({
           ))}
         </dl>
       </div>
+      {message ? (
+        <p
+          title={message}
+          className={cn(
+            'mt-3 line-clamp-2 rounded-lg px-2.5 py-1.5 text-caption',
+            messageTone === 'bad'
+              ? 'bg-bad-soft text-bad'
+              : messageTone === 'warn'
+                ? 'bg-warn-soft text-warn'
+                : 'bg-paper text-mid',
+          )}
+        >
+          {message}
+        </p>
+      ) : null}
       <div className="mt-4 flex min-h-10 flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
         <span className="min-w-0 text-small text-mid" title={models?.map((m) => m.displayName).join(', ')}>
           {models === null ? '' : models.length === 0 ? 'Not used by a model' : `Used by ${pluralize(models.length, 'model')}`}
@@ -116,6 +141,16 @@ export function stateOf(c: ProviderCredential): { tone: Tone; label: string } {
   const left = daysLeft(c.expiresAt);
   if (left !== null && left < 0) return { tone: 'bad', label: 'Expired' };
   return STATES[c.status];
+}
+
+export function expiryBadgeOf(c: ProviderCredential): { tone: Tone; label: string } | null {
+  const left = daysLeft(c.expiresAt);
+  if (left === null) return null;
+  if (left < 0) return null; // Already shown as primary Expired state chip
+  if (left <= 30) {
+    return { tone: 'warn', label: left === 0 ? 'Expires today' : `Expires in ${left}d` };
+  }
+  return null;
 }
 
 export const checkedText = (c: ProviderCredential): string => (c.lastTestedAt ? formatRelativeTime(c.lastTestedAt) : 'Never');

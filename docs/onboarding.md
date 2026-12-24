@@ -146,32 +146,62 @@ Use **Artifact Availability** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confir
 
 ### 5. Adding Models and External Provider Keys (`Models`)
 
-Four Gemini 4 models ship active via `gateway/config.yaml`. With `general_settings.store_model_in_db: true`, Org Admins can add Vertex Model Garden partner models, private Vertex Dedicated Endpoints, or external API models with zero Cloud Run redeploys.
+Four first-party Gemini 4 models ship active via `gateway/config.yaml`, while the seven bundled 3P partner catalog templates ship as inactive `draft` entries (`enabled: false`) so no third-party route goes live without passing verification. With `general_settings.store_model_in_db: true`, Org Admins can add Vertex Model Garden models, private Vertex Dedicated Endpoints, external provider APIs, or self-hosted OpenAI-compatible servers with zero Cloud Run redeploys.
 
 | Backend | Egress Boundary | Upstream Auth | Billing Reconciliation | Wire Protocol | When to Use |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Vertex AI Model Garden (MaaS)** | `in_perimeter_gcp` | Keyless GCP ADC (`agy-gateway-sa`) | `gcp_billing_export` | `genai`, `anthropic`, `openai` | Default for Gemini 4 and Vertex-hosted partner models (Claude, GPT, Grok, Llama 4, DeepSeek R1, Mistral) under one Cloud Billing invoice. |
-| **Vertex AI Dedicated Endpoint** | `in_perimeter_gcp` | Keyless GCP ADC (`agy-gateway-sa`) | `gcp_billing_export` | `genai`, `openai` | Fine-tuned models or private GPU/TPU endpoints at `projects/<project>/locations/<region>/endpoints/<id>`. |
-| **External Provider / OpenAI-Compatible** | `external_egress` | GCP Secret Manager (`agy-ext-*`, recommended) or LiteLLM Vault | `gateway_estimated_only` | `openai`, `anthropic`, `genai` | Direct OpenAI, Anthropic, xAI, Azure OpenAI, DeepSeek, Mistral, or an internal HTTPS OpenAI-compatible gateway. |
+| **Vertex AI Model Garden (1P & 3P MaaS)** | `in_perimeter_gcp` | Keyless GCP ADC (`agy-gateway-sa`) | `gcp_billing_export` | `genai`, `anthropic`, `openai` | Default for Gemini 4 and Vertex-hosted partner models (Claude, Llama, Mistral, DeepSeek, Qwen, OpenAI, Grok) billed on one Cloud Billing invoice. |
+| **Vertex AI Dedicated Endpoint** | `in_perimeter_gcp` | Keyless GCP ADC (`agy-gateway-sa`) | `gcp_billing_export` | `genai`, `openai` | Fine-tuned models or private GPU/TPU deployments served via Dedicated DNS (`*.prediction.vertexai.goog`). |
+| **External Provider (`external_provider_key`)** | `external_egress` | GCP Secret Manager (`agy-ext-*`, recommended) or LiteLLM Vault | `gateway_estimated_only` | `openai`, `anthropic`, `genai` | Direct OpenAI, Anthropic, Google Gemini API (AI Studio), Azure OpenAI (per-model `apiVersion`), AWS Bedrock (`awsRegion`), Groq, Together, OpenRouter, xAI, DeepSeek, or Mistral. |
+| **Custom OpenAI-Compatible (`openai_compatible_custom`)** | `external_egress` (or private VPC opt-in) | Secret Manager (`agy-ext-*`), LiteLLM Vault, custom auth header, or opt-in keyless VPC | `gateway_estimated_only` | `openai` | Self-hosted vLLM, SGLang, Ollama, Vertex PSC endpoints, or internal corporate model gateways. |
+
+#### Zero-Bypass Through-Gateway Connection Verification
+
+No model becomes visible anywhere in the platform until it passes end-to-end verification **through the real LiteLLM Gateway** and finishes Gateway + Redis registration:
+
+1. **Control Plane pre-checks (`POST /api/v1/models/test-candidate`):** Validates SSRF/URL policy, pricing sanity, header safety, and Secret Manager metadata (`roles/secretmanager.viewer` on `agy-control-plane-sa-<env>`). For `gcp_secret_manager` credentials, the Control Plane also calls the Gateway's master-key endpoint `POST /agy-internal/secret-check` to confirm `agy-gateway-sa-<env>` can read that exact secret version.
+2. **In-container Gateway probe (`POST /agy-internal/model-probe`):** Authenticated strictly with `LITELLM_MASTER_KEY`, the Gateway executes `litellm.acompletion(...)` directly inside a live Gateway worker using `agy-gateway-sa-<env>` ADC, Cloud NAT egress, and the real provider adapter (plus streaming and Antigravity GenAI compatibility checks). Because the probe never writes temporary rows to `LiteLLM_ProxyModelTable` or borrows a developer virtual key, it eliminates multi-worker sync races, never trips `allowedModelIds` allowlists or `429` budget caps, never debits spend, and never pollutes FinOps or SOC BigQuery tables.
+3. **Signed Connection-Complete Gate:** Passing mints a short-lived (15-minute) HMAC `verificationToken` bound to the full routing, auth, header, inline key hash, and bound credential snapshot. Editing any routing or credential field invalidates the token; trying to publish, enable, promote, or sync an unverified model fails with `HTTP 412 PREFLIGHT_CHECK_INCOMPLETE`.
+4. **Zero platform leakage:** Drafts, disabled models, failed checks, drifted routes (`drift_missing_in_gateway`), and pilot models outside a user's team are excluded across every surface — Gateway `GET /v1/models` and `GET /v1beta/models`, **My usage** (`/me`), `agy-connect` CLI/IDE enrollment, MDM bundles, fallback chains, 90% downgrade targets, and budget allowlists.
+5. **Editing live vs. draft models and config imports:** Save an unready model as an inactive `draft`, repair its connection or credential fields freely in the **Edit** drawer, then run the Connection Check and promote. Editing connection, routing, or key fields on an `active` or `pilot` model requires passing a fresh inline Connection Check before **Save** commits live routing. Importing models via `POST /api/v1/ops/import-config` saves new or routing-changed entries as inactive `draft` rows until verified.
+
+#### Onboarding Wizard Steps (`Models → + Add model`)
 
 Open **Models** (`/models`), check the readiness banner (`GET /api/v1/models/onboarding-readiness`), and click **+ Add model**:
 
-1. **Source & Boundary:** Choose Model Garden MaaS (`GET /api/v1/models/discover-model-garden`), Dedicated Endpoint, or External Provider API Key.
-2. **Endpoint & Credential:** Set alias (`modelId`), display name, upstream ID/endpoint, wire protocol, and external credential if needed. Raw keys are never saved in Control Plane PostgreSQL or returned by GET APIs.
-3. **Pricing & Guardrails:** Set USD per 1M token rates (input, output, cached input, thinking output), long-context thresholds, and the 90% auto-downgrade fallback (typically `gemini-4-hydrogen`).
-4. **Pre-Flight Completion Gate:** Run `POST /api/v1/models/test-candidate` against unsaved settings. Passing issues a single-use, 15-minute HMAC `verificationToken` bound to those exact fields (edits to Steps 1–3 invalidate it; publishing without it fails with `HTTP 412 PREFLIGHT_CHECK_INCOMPLETE`). You can also save an unready model as an inactive `draft` and verify later via **Promote to GA**.
-5. **Rollout & Publish:** Launch in **Pilot** (adds `modelId` to selected teams' `allowedModelIds`), then click **Promote to GA** (`POST /api/v1/models/:modelId/promote`). Publishing registers the route via LiteLLM `/model/new`, syncs pricing to Redis `agy:model:<modelId>`, and updates MDM bundles. External models require an egress acknowledgement.
+1. **Source & Boundary:** Choose **Vertex AI Model Garden (1P / 3P MaaS)**, **Vertex AI Dedicated Endpoint**, **External Provider**, or **Custom OpenAI-Compatible Endpoint**.
+2. **Endpoint & Credential:** Set the lowercase alias (`modelId`), display name, upstream model ID or endpoint, wire protocol, and any provider-specific routing fields or credentials. Raw API keys are never stored in Control Plane PostgreSQL or returned by `GET` APIs.
+3. **Pricing & Guardrails:** Set USD per 1M token rates (input, output, cached input, thinking output), long-context thresholds, and the 90% auto-downgrade target (typically `gemini-4-hydrogen`).
+4. **Live Gateway Connection Check:** Run the through-gateway probe against your unsaved spec and inspect latency, token usage, and any remediation guidance. You can also save as an inactive `draft` and finish verification later from the model drawer.
+5. **Rollout & Publish:** Launch in **Pilot** (requires at least one pilot team; empty pilot lists fail closed) or directly in **Active (GA)**. Publishing registers the route via LiteLLM `/model/new`, broadcasts a Redis router reload across Gateway workers, syncs `agy:model:<modelId>`, and updates MDM kits. External-egress models require an explicit compliance acknowledgement.
 
-#### Setting Up GCP Secret Manager (`agy-ext-*`) Keys
+#### Vertex AI Model Garden (1P Gemini, 3P MaaS & Dedicated Endpoints)
 
-For production, store external API keys in GCP Secret Manager using the mandatory `agy-ext-` prefix (platform secrets like `agy-pg-password-*` are blocked by Control Plane and `gateway/callbacks.py`):
+- **1P Gemini & 3P MaaS (`vertex_model_garden_maas`):** Live discovery (`GET /api/v1/models/discover-model-garden`) uses `agy-control-plane-sa-<env>`'s read-only `roles/aiplatform.viewer` role (zero inference permissions) to list publishers across `google`, `anthropic`, `meta`, `mistralai`, `deepseek-ai`, `qwen`, `openai`, and `xai` with pagination. Pre-flight probes and publish use the exact same resolved Vertex region (`global` or your selected GCP region) so tested routes match live traffic.
+- **Dedicated Endpoints (`vertex_dedicated_endpoint`):** Selecting a region auto-discovers deployed endpoints (`projects/<project>/locations/<region>/endpoints/<id>`) along with their **Dedicated DNS** hostname (`dedicatedEndpointDns`, `*.prediction.vertexai.goog`) and `deployedModels`. Dedicated endpoints require a concrete GCP region (`global` is rejected). For OpenAI-compatible vLLM/SGLang/partner deployments on Vertex, keep the auto-filled Dedicated DNS `apiBase` (`https://<endpoint-id>.<region>-<project-number>.prediction.vertexai.goog/v1/projects/<project>/locations/<region>/endpoints/<id>/openapi`) with `wireProtocol: "openai"`, or use `wireProtocol: "genai"` for native Gemini-compatible endpoints.
+
+#### External Providers, Custom Endpoints & Opt-In Private VPC Mode
+
+- **External providers (`external_provider_key`):**
+  - **OpenAI (`openai`)** & **Anthropic (`anthropic`)**: Standard provider API endpoints with optional custom `apiBase` proxy overrides.
+  - **Google Gemini API / AI Studio (`google`)**: Routes to `gemini/<upstreamModelId>` using the `x-goog-api-key` header (never query-string keys).
+  - **Azure OpenAI (`azure`)**: Supports per-model `apiVersion` (for example `2025-01-01-preview`) alongside your Azure OpenAI resource `apiBase` and deployment name.
+  - **AWS Bedrock (`aws_bedrock`)**: Set `awsRegion` (passed as `aws_region_name`, for example `us-east-1`) and bind AWS credentials or a Bedrock bearer token via Secret Manager or LiteLLM Vault.
+  - **Groq (`groq`), Together (`together`), OpenRouter (`openrouter`), xAI (`xai`), DeepSeek (`deepseek`), Mistral (`mistral`)**: Pre-wired base URLs and alias normalization.
+- **Custom OpenAI-compatible endpoints (`openai_compatible_custom`) — vLLM, SGLang, Ollama, or internal gateways:**
+  - Set `apiBase` (OpenAI `/v1` path normalized automatically), optional custom HTTP headers (`extraHeaders` — spoofed headers such as `Host`, `Content-Length`, `Transfer-Encoding`, and `X-AGY-*` are rejected), and optional custom auth header/prefix (`authHeaderName` / `authHeaderPrefix`, for example `Ocp-Apim-Subscription-Key` or `X-API-Key` with an empty prefix).
+  - **Opt-in Private VPC & Keyless Mode:** By default, private RFC1918 and `.internal` URLs are blocked. To onboard self-hosted vLLM/SGLang/Ollama or PSC services inside your VPC, an Org Admin can enable `allowPrivateVpcEndpoints` in **Guardrails / Settings** and optionally restrict destinations with `allowedPrivateEndpointHosts` (hostnames or CIDRs). Keyless auth (`allowKeylessAuth`) is permitted only for `openai_compatible_custom` endpoints with explicit acknowledgement. Even with Private VPC mode enabled, cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`, trailing-dot and IPv4-mapped IPv6 forms), loopback (`127.0.0.0/8`, `::1`), link-local ranges, and HTTP `3xx` redirects remain permanently blocked.
+
+#### Setting Up GCP Secret Manager (`agy-ext-*`) Keys and Cloud NAT Parity
+
+For production external keys, create a Secret Manager secret using the mandatory `agy-ext-` prefix (platform secrets such as `agy-pg-password-*` are blocked by Terraform validation, Control Plane, and `gateway/callbacks.py`):
 
 ```bash
 gcloud secrets create "agy-ext-openai-prod" --replication-policy="automatic" --project="my-gcp-project"
 printf '%s' '<YOUR_PROVIDER_API_KEY>' | gcloud secrets versions add "agy-ext-openai-prod" --data-file=- --project="my-gcp-project" --quiet
 ```
 
-List the secret in `environments/<env>/overrides.tfvars` and apply Terraform so `agy-gateway-sa-<env>` receives `roles/secretmanager.secretAccessor` (also grant `roles/secretmanager.viewer` to `agy-control-plane-sa-<env>` for metadata checks):
+Add the secret ID to `environments/<env>/overrides.tfvars` and apply Terraform:
 
 ```hcl
 external_provider_secret_ids = [
@@ -179,10 +209,37 @@ external_provider_secret_ids = [
 ]
 ```
 
-Register `projects/my-gcp-project/secrets/agy-ext-openai-prod/versions/latest` under **Provider Credentials → + Add External Credential** and click **Test Connectivity**. Optionally set `allowManagedVaultApiKeys: false` in **Guardrails & Models** to enforce Secret Manager references only.
+Terraform automatically binds least-privilege per-secret IAM:
+- `agy-gateway-sa-<env>` receives `roles/secretmanager.secretAccessor` (payload reads during `POST /agy-internal/model-probe` and live inference).
+- `agy-control-plane-sa-<env>` receives metadata-only `roles/secretmanager.viewer` (never payload access), plus project-level `roles/aiplatform.viewer` for Model Garden and Dedicated Endpoint discovery.
+
+Both `agy-control-plane-<env>` and `agy-litellm-gateway-<env>` route outbound internet traffic through VPC `ALL_TRAFFIC` + Cloud NAT, so pre-flight probes and production gateway calls share the same deterministic outbound NAT IP for upstream firewall allowlists.
+
+Register `projects/my-gcp-project/secrets/agy-ext-openai-prod/versions/latest` under **Models → Provider keys → + Add key**, run the live test, and save. When rotating keys later, `POST /api/v1/model-credentials/:id/rotate` calls `POST /agy-internal/cache-invalidate` on the Gateway to flush cached external secrets immediately instead of waiting for the 300-second TTL. For quick pilots without Secret Manager IAM, LiteLLM Encrypted Vault credentials (`litellm_encrypted_vault`) can be stored once and reused across multiple models (disable org-wide anytime via `allowManagedVaultApiKeys: false` in **Guardrails**).
 
 > **Critical Warning: Never rotate `LITELLM_SALT_KEY` (`agy-litellm-salt-key-<env>`) after DB-backed models exist.**
 > LiteLLM encrypts vault credentials (`storageMode: "litellm_encrypted_vault"`) with `LITELLM_SALT_KEY`. Rotating it permanently breaks decryption for all existing DB-backed routes. See [Day-2 Operations](operations.md) before rotating gateway secrets.
+
+#### Troubleshooting Model Connection Error Codes
+
+When a pre-flight probe or model mutation fails, the UI and API return a structured error code and remediation message:
+
+| Error Code | Typical Cause | How to Fix |
+| :--- | :--- | :--- |
+| `VERTEX_EULA_REQUIRED` | A Vertex AI Model Garden 3P partner model (for example Claude, Llama, Mistral, or DeepSeek) has not been enabled in your GCP project. | Open **Vertex AI → Model Garden** in Google Cloud Console for the target project, select the model, and click **Enable** (accepting the publisher terms), then re-run the check. |
+| `VERTEX_REGION_UNSUPPORTED` | The selected 1P/3P MaaS model or Dedicated Endpoint is not available in that GCP region (or `global` was used for a regional/dedicated endpoint). | Switch `vertexLocation` to a supported Vertex AI region for that publisher (for example `us-central1`, `us-east5`, `europe-west1`, or `global` where supported for MaaS) and re-probe. |
+| `VERTEX_IAM_MISSING` | `agy-gateway-sa-<env>` lacks `roles/aiplatform.user` on the target Vertex project, or `agy-control-plane-sa-<env>` lacks `roles/aiplatform.viewer` for discovery. | Apply the latest Terraform (`modules/security`) or grant `roles/aiplatform.user` to `agy-gateway-sa-<env>` (and `roles/aiplatform.viewer` to `agy-control-plane-sa-<env>`) on the target project. |
+| `VERTEX_QUOTA_ZERO` | The GCP project has `0` quota (or exhausted RPM/TPM quota) for that Model Garden model or region. | Open **IAM & Admin → Quotas & System Limits** in Google Cloud Console, request a quota increase for the model/region, or pick a region with active quota. |
+| `SECRET_ACCESS_DENIED` | `agy-gateway-sa-<env>` lacks `roles/secretmanager.secretAccessor` (or `agy-control-plane-sa-<env>` lacks `roles/secretmanager.viewer`) on the `agy-ext-*` secret, or the secret is missing the `agy-ext-` prefix. | Add the `agy-ext-*` secret ID to `external_provider_secret_ids` in `overrides.tfvars` and apply Terraform. Never reference platform secrets like `agy-pg-password-*`. |
+| `SECRET_VERSION_NOT_FOUND` | The secret exists but has no enabled versions, or the pinned `/versions/<N>` number is disabled or destroyed. | Push an active version with `gcloud secrets versions add "agy-ext-<name>" --data-file=-` or update the credential reference to an enabled version / `latest`. |
+| `AUTH_INVALID_KEY` | Upstream rejected the API key, bearer token, or custom auth header (`HTTP 401` / `403`). | Verify the provider key, org/project billing status, and custom `authHeaderName`/`authHeaderPrefix`, rotate the credential under **Models → Provider keys**, and re-test. |
+| `ENDPOINT_DNS_UNREACHABLE` | Gateway could not resolve or reach `apiBase` (wrong Dedicated DNS `*.prediction.vertexai.goog`, firewall/NAT IP block, or Private VPC host blocked by policy). | Confirm the Dedicated Endpoint DNS or custom HTTPS URL, allowlist your Cloud NAT egress IP if the upstream enforces IP filtering, or enable `allowPrivateVpcEndpoints` (+ `allowedPrivateEndpointHosts`) for internal VPC hosts. |
+| `AZURE_API_VERSION_INVALID` | Azure OpenAI rejected `apiVersion` or deployment name (`HTTP 400` / `404`). | Set a supported `apiVersion` (for example `2025-01-01-preview`) on the model or credential and verify `upstreamModelId` matches the exact Azure deployment name. |
+| `BEDROCK_ACCESS_DENIED` | AWS Bedrock denied model invocation (`AccessDeniedException` / model access not enabled in `awsRegion`). | Enable the target model in the AWS Bedrock console for that `awsRegion` and verify the IAM policy (`bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream`) on the configured credentials. |
+| `TIMEOUT` | Upstream did not return the first token within the probe timeout (often a cold GPU/TPU Dedicated Endpoint or blocked firewall). | Wait for Dedicated Endpoint replicas to scale up (`minReplicaCount >= 1` for interactive IDEs), confirm egress firewall rules, and re-run the check. |
+| `PREFLIGHT_CHECK_INCOMPLETE` (`HTTP 412`) | Publishing, enabling, promoting, syncing, or changing routing on a live model without a fresh, matching `verificationToken` (15-minute TTL). | Run **Test Connection** again after your latest routing/credential edits and submit within 15 minutes. |
+| `MANAGED_VAULT_DISABLED` (`HTTP 403`) | Attempting to create or use a `litellm_encrypted_vault` key while `allowManagedVaultApiKeys` is `false`. | Use a GCP Secret Manager (`agy-ext-*`) credential or re-enable managed vault keys in **Guardrails**. |
+| `CREDENTIAL_IN_USE` / `DOWNGRADE_TARGET_IN_USE` (`HTTP 409`) | Deleting/disabling a credential still bound to models, or deleting/disabling a model referenced as another model's 90% downgrade target. | Re-assign affected models to another credential or downgrade target in each model's **Edit** drawer first (or confirm replacement when prompted). |
 
 ---
 

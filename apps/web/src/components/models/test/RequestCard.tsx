@@ -72,17 +72,33 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
         </div>
 
         <div>
-          <label htmlFor="sim-model-select" className="ledger-label">
-            Model
-          </label>
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <label htmlFor="sim-model-select" className="ledger-label mb-0">
+              Model
+            </label>
+            {model?.lifecycleStatus === 'pilot' ? (
+              <Chip tone="blue">Pilot</Chip>
+            ) : model?.lifecycleStatus === 'deprecated' ? (
+              <Chip tone="warn">Deprecated</Chip>
+            ) : null}
+          </div>
           <div className="flex items-center gap-2">
             {model ? <VendorMark provider={model.provider} size={36} /> : null}
             <select id="sim-model-select" data-testid="sim-model-select" value={test.selectedModelId} onChange={(e) => test.selectModel(e.target.value)} className="ledger-input">
-              {models.map((m) => (
-                <option key={m.modelId} value={m.modelId}>
-                  {m.displayName}, {formatProviderLabel(m.provider)}
-                </option>
-              ))}
+              {models.map((m) => {
+                const badge =
+                  m.lifecycleStatus === 'pilot'
+                    ? ' (Pilot)'
+                    : m.lifecycleStatus === 'deprecated'
+                      ? ' (Deprecated)'
+                      : '';
+                return (
+                  <option key={m.modelId} value={m.modelId}>
+                    {m.displayName}, {formatProviderLabel(m.provider)}
+                    {badge}
+                  </option>
+                );
+              })}
             </select>
           </div>
           {model ? (

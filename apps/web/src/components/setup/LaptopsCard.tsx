@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { isModelConnectionComplete, isModelSelectableForRouting } from '@agy/shared';
 import { BadgeCheck, Download, Fingerprint, KeyRound, Laptop, MonitorDown, Puzzle, SquareTerminal } from 'lucide-react';
-import { getMdmConfig } from '../../api/client';
+import { getMdmConfig, getModels } from '../../api/client';
 import { useToast } from '../ToastProvider';
 import { Card } from '../ui/Card';
 import { Choices } from '../ui/Choices';
@@ -25,6 +26,7 @@ function setupText({
   gateway,
   broker,
   portal,
+  sampleModelId,
 }: {
   app: LaptopApp;
   signIn: LaptopSignIn;
@@ -32,6 +34,7 @@ function setupText({
   gateway: string;
   broker: string;
   portal: string;
+  sampleModelId: string;
 }): string {
   if (signIn === 'zero_exposure') {
     return app === 'ide_extension'
@@ -52,7 +55,7 @@ function setupText({
     `export AGY_LLM_GATEWAY_URL="${gateway}"`,
     'export AGY_LLM_GATEWAY_API_KEY="<PASTE_PERSONAL_KEY>"',
     'export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"',
-    'agy models && agy --model gemini-4-hydrogen -p "Hello"',
+    `agy models && agy --model ${sampleModelId} -p "Hello"`,
   ].join('\n');
 }
 
@@ -76,9 +79,27 @@ export function LaptopsCard({
   const { pushToast } = useToast();
   const [os, setOs] = useState<Os>('macos');
   const [downloading, setDownloading] = useState(false);
+  const [sampleModelId, setSampleModelId] = useState('gemini-4-hydrogen');
+
+  useEffect(() => {
+    let active = true;
+    getModels()
+      .then((list) => {
+        if (!active) return;
+        const firstLive =
+          list.find((m) => isModelSelectableForRouting(m)) ??
+          list.find((m) => isModelConnectionComplete(m));
+        if (firstLive) setSampleModelId(firstLive.modelId);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const { laptopApp, laptopSignIn } = people;
   const byCertificate = laptopSignIn === 'mtls';
-  const text = setupText({ app: laptopApp, signIn: laptopSignIn, os, gateway, broker, portal });
+  const text = setupText({ app: laptopApp, signIn: laptopSignIn, os, gateway, broker, portal, sampleModelId });
   const notForCitizens = citizen ? 'Not available in a citizen program.' : null;
 
   async function downloadConfig() {

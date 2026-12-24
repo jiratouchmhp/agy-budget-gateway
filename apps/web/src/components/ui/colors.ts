@@ -13,6 +13,11 @@ const VENDOR_COLORS: Partial<Record<ModelProvider, string>> = {
   anthropic: SERIES_COLORS[1],
   openai: SERIES_COLORS[2],
   xai: SERIES_COLORS[3],
+  qwen: SERIES_COLORS[1],
+  aws_bedrock: SERIES_COLORS[2],
+  groq: SERIES_COLORS[3],
+  together: SERIES_COLORS[0],
+  openrouter: SERIES_COLORS[2],
 };
 
 const KIND_COLORS: Record<string, string> = {

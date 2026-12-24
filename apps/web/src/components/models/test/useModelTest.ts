@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { describeSecurityFinding } from '@agy/shared';
+import { describeSecurityFinding, isModelConnectionComplete } from '@agy/shared';
 import type {
   BusinessUnitNode,
   GatewaySimulateResult,
@@ -95,14 +95,13 @@ export function useModelTest() {
         }),
       ]);
 
-      const enabledModels = modelsList
-        .filter((item) => item.enabled)
+      const availableModels = modelsList
+        .filter((item) => isModelConnectionComplete(item))
         .sort((a, b) => {
           if (a.provider === 'google' && b.provider !== 'google') return -1;
           if (a.provider !== 'google' && b.provider === 'google') return 1;
           return a.displayName.localeCompare(b.displayName);
         });
-      const availableModels = enabledModels.length > 0 ? enabledModels : modelsList;
       setModels(availableModels);
 
       // If searching by self email yielded no matches (e.g. dev account), fall back to top active user
@@ -138,7 +137,7 @@ export function useModelTest() {
         return (
           availableModels.find((item) => item.modelId === 'gemini-4-hydrogen')?.modelId ??
           availableModels[0]?.modelId ??
-          'gemini-4-hydrogen'
+          ''
         );
       });
     } catch (err) {

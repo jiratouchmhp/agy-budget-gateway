@@ -1,22 +1,31 @@
 import { useState, type FormEvent } from 'react';
-import { containsEnvInterpolation, type ProviderCredential, type ProviderCredentialTestResponse } from '@agy/shared';
+import {
+  containsEnvInterpolation,
+  type ModelCatalogEntry,
+  type ProviderCredential,
+  type ProviderCredentialTestResponse,
+} from '@agy/shared';
 import { Play, RotateCcw } from 'lucide-react';
 import { rotateProviderCredential, testProviderCredential } from '../../../api/client';
 import { formatProviderLabel, pluralize } from '../../../utils/format';
 import { SlideOverDrawer } from '../../SlideOverDrawer';
 import { useToast } from '../../ToastProvider';
+import { Chip } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
+import { hashSecretFull } from '../wizard/logic';
 import { FormError, KeyTestResult, SecretInput } from './KeyFields';
 import { dateInputToIsoEndOfDay, isoToDateInput, validateSecretManagerRefClient } from './keyRules';
 
 /** Replaces a key. The new one must work before any model starts to use it. */
 export function ReplaceKeyDrawer({
   target,
+  boundModels,
   vaultAllowed,
   onClose,
   onSaved,
 }: {
   target: ProviderCredential;
+  boundModels: readonly ModelCatalogEntry[];
   vaultAllowed: boolean;
   onClose: () => void;
   onSaved: () => Promise<void>;
@@ -33,9 +42,10 @@ export function ReplaceKeyDrawer({
 
   const inManager = target.storageMode === 'gcp_secret_manager';
   const candidate = inManager ? secretRef.trim() : apiKey.trim();
-  const passed = Boolean(test?.result.ok && test.of === candidate);
+  const candidateHash = inManager ? candidate : hashSecretFull(candidate);
+  const passed = Boolean(test?.result.ok && test.of === candidateHash);
   const secret = () => (inManager ? { secretManagerRef: candidate } : { apiKey: candidate });
-  const models = target.boundModelCount ?? 0;
+  const modelsCount = boundModels.length || target.boundModelCount || 0;
 
   function findProblem(): string | null {
     if (inManager) return validateSecretManagerRefClient(secretRef);
@@ -58,7 +68,7 @@ export function ReplaceKeyDrawer({
         ...(target.apiVersion ? { apiVersion: target.apiVersion } : {}),
         persistStatus: false,
       });
-      setTest({ result, of: candidate });
+      setTest({ result, of: candidateHash });
       if (!result.ok) setError(result.message);
       return result.ok;
     } catch (err) {
@@ -81,11 +91,14 @@ export function ReplaceKeyDrawer({
         expiresAt: dateInputToIsoEndOfDay(expires),
         ...(reason.trim().length >= 2 ? { reason: reason.trim() } : {}),
       });
-      const count = target.boundModelCount ?? updated.boundModelCount ?? 0;
+      const count = boundModels.length || target.boundModelCount || updated.boundModelCount || 0;
       pushToast({
         variant: 'success',
         title: `Replaced ${updated.name}`,
-        description: count > 0 ? `Tested, and ${pluralize(count, 'model')} now ${count === 1 ? 'uses' : 'use'} the new key.` : 'The new key was tested and saved.',
+        description:
+          count > 0
+            ? `Tested, and ${pluralize(count, 'model')} now ${count === 1 ? 'uses' : 'use'} the new key.`
+            : 'The new key was tested and saved.',
       });
       onClose();
       await onSaved();
@@ -111,7 +124,13 @@ export function ReplaceKeyDrawer({
           <button type="button" disabled={saving} onClick={close} className="ledger-btn-secondary">
             Cancel
           </button>
-          <button type="button" data-testid="btn-test-rotate-credential" disabled={testing || saving} onClick={() => void runTest()} className="ledger-btn-secondary">
+          <button
+            type="button"
+            data-testid="btn-test-rotate-credential"
+            disabled={testing || saving}
+            onClick={() => void runTest()}
+            className="ledger-btn-secondary"
+          >
             <Play className="size-3.5" aria-hidden="true" />
             {testing ? 'Testing…' : 'Test new key'}
           </button>
@@ -131,12 +150,23 @@ export function ReplaceKeyDrawer({
     >
       <form id="rotate-credential-form" onSubmit={(e) => void save(e)} className="space-y-4">
         <FormError message={error} testId="rotate-credential-error" />
-        <div className="flex items-center gap-3 rounded-xl bg-paper p-3.5 text-small text-mid">
-          <VendorMark provider={target.provider} size={34} />
-          <p>
-            <span className="block font-semibold text-ink">{formatProviderLabel(target.provider)}</span>
-            {models > 0 ? `${pluralize(models, 'model')} will switch to the new key` : 'No model uses this key yet'}
-          </p>
+        <div className="space-y-2.5 rounded-xl bg-paper p-3.5 text-small text-mid">
+          <div className="flex items-center gap-3">
+            <VendorMark provider={target.provider} size={34} />
+            <p>
+              <span className="block font-semibold text-ink">{formatProviderLabel(target.provider)}</span>
+              {modelsCount > 0 ? `${pluralize(modelsCount, 'model')} will switch to the new key` : 'No model uses this key yet'}
+            </p>
+          </div>
+          {boundModels.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5 pt-1" data-testid="rotate-bound-models-list">
+              {boundModels.map((m) => (
+                <Chip key={m.modelId} tone="plain">
+                  {m.displayName}
+                </Chip>
+              ))}
+            </div>
+          ) : null}
         </div>
         {inManager ? (
           <div>
@@ -183,7 +213,7 @@ export function ReplaceKeyDrawer({
             />
           </div>
         </div>
-        {test ? <KeyTestResult result={test.result} stale={test.of !== candidate} testId="rotate-credential-test-result" /> : null}
+        {test ? <KeyTestResult result={test.result} stale={test.of !== candidateHash} testId="rotate-credential-test-result" /> : null}
       </form>
     </SlideOverDrawer>
   );

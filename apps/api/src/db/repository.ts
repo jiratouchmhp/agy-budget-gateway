@@ -1441,10 +1441,26 @@ export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
   };
 }
 
+export class CredentialInUseError extends Error {
+  public readonly statusCode = 409;
+  public readonly code = 'CREDENTIAL_IN_USE';
+  public readonly boundModelIds: string[];
+
+  constructor(credentialId: string, boundModelIds: string[]) {
+    super(
+      `Cannot delete credential '${credentialId}' because it is actively bound to ${boundModelIds.length} ${boundModelIds.length === 1 ? 'model' : 'models'}: ${boundModelIds.join(', ')}.`,
+    );
+    this.name = 'CredentialInUseError';
+    this.boundModelIds = boundModelIds;
+  }
+}
+
 export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
   return {
     ...DEFAULT_OPS_SETTINGS,
     allowManagedVaultApiKeys: DEFAULT_OPS_SETTINGS.allowManagedVaultApiKeys ?? true,
+    allowPrivateVpcEndpoints: DEFAULT_OPS_SETTINGS.allowPrivateVpcEndpoints ?? false,
+    allowedPrivateEndpointHosts: [...(DEFAULT_OPS_SETTINGS.allowedPrivateEndpointHosts ?? [])],
     alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
     updatedAt: nowIso,
   };
@@ -1660,6 +1676,11 @@ function defaultWireProtocolForProvider(provider: string): ModelWireProtocol {
     normalized === 'meta' ||
     normalized === 'mistral' ||
     normalized === 'deepseek' ||
+    normalized === 'qwen' ||
+    normalized === 'aws_bedrock' ||
+    normalized === 'groq' ||
+    normalized === 'together' ||
+    normalized === 'openrouter' ||
     normalized === 'azure_openai' ||
     normalized === 'custom_openai'
   ) {
@@ -1724,6 +1745,19 @@ function toProviderCredentialTestStatus(raw: unknown): 'passed' | 'failed' | nul
   return null;
 }
 
+function normalizeExtraHeadersRecord(
+  raw: Record<string, string> | null | undefined,
+): Record<string, string> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim();
+    if (!key) continue;
+    out[key] = String(v);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function mapModelRow(r: SqlRow): ModelCatalogEntry {
   const rawPilotTeams = parseJson<unknown>(r.pilot_team_ids_json, []);
   const pilotTeamIds = Array.isArray(rawPilotTeams)
@@ -1731,6 +1765,11 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     : [];
   const fallbackModelIds = r.fallback_model_ids_json
     ? normalizeStringList(parseJson<string[] | null>(r.fallback_model_ids_json, null))
+    : null;
+  const extraHeaders = r.extra_headers_json
+    ? normalizeExtraHeadersRecord(
+        parseJson<Record<string, string> | null>(r.extra_headers_json, null),
+      )
     : null;
   return {
     modelId: toStr(r.model_id),
@@ -1753,6 +1792,15 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     vertexLocation: toNullStr(r.vertex_location),
     vertexEndpointId: toNullStr(r.vertex_endpoint_id),
     apiBase: toNullStr(r.api_base),
+    apiVersion: toNullStr(r.api_version),
+    awsRegion: toNullStr(r.aws_region),
+    extraHeaders,
+    authHeaderName: toNullStr(r.auth_header_name),
+    authHeaderPrefix:
+      r.auth_header_prefix === null || r.auth_header_prefix === undefined
+        ? null
+        : String(r.auth_header_prefix),
+    allowKeylessAuth: toBool(r.allow_keyless_auth),
     credentialId: toNullStr(r.credential_id),
     credentialName: toNullStr(r.credential_name),
     litellmModelId: toNullStr(r.litellm_model_id),
@@ -1770,6 +1818,8 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
       r.last_live_test_latency_ms === null || r.last_live_test_latency_ms === undefined
         ? null
         : toNum(r.last_live_test_latency_ms),
+    lastLiveTestError: toNullStr(r.last_live_test_error),
+    lastLiveTestRemediation: toNullStr(r.last_live_test_remediation),
     updatedAt: toStr(r.updated_at),
   };
 }
@@ -1882,6 +1932,11 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.allow_managed_vault_api_keys === undefined || r.allow_managed_vault_api_keys === null
         ? true
         : toBool(r.allow_managed_vault_api_keys),
+    allowPrivateVpcEndpoints:
+      r.allow_private_vpc_endpoints === undefined || r.allow_private_vpc_endpoints === null
+        ? false
+        : toBool(r.allow_private_vpc_endpoints),
+    allowedPrivateEndpointHosts: parseJson<string[]>(r.allowed_private_endpoint_hosts_json, []),
     defaultUserMonthlyUsdLimit:
       r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
         ? 100
@@ -2976,6 +3031,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         vertex_location            TEXT,
         vertex_endpoint_id         TEXT,
         api_base                   TEXT,
+        api_version                TEXT,
+        aws_region                 TEXT,
+        extra_headers_json         TEXT,
+        auth_header_name           TEXT,
+        auth_header_prefix         TEXT,
+        allow_keyless_auth         INTEGER NOT NULL DEFAULT 0,
         credential_id              TEXT,
         litellm_model_id           TEXT,
         lifecycle_status           TEXT NOT NULL DEFAULT 'active',
@@ -2989,24 +3050,28 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         last_live_test_at          TEXT,
         last_live_test_status      TEXT,
         last_live_test_latency_ms  INTEGER,
+        last_live_test_error       TEXT,
+        last_live_test_remediation TEXT,
         updated_at                 TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS ops_settings (
-        id                              TEXT PRIMARY KEY,
-        model_armor_mode                TEXT NOT NULL,
-        model_armor_template_id         TEXT NOT NULL,
-        fail_closed_on_redis_error      INTEGER NOT NULL DEFAULT 1,
-        slack_webhook_url               TEXT,
-        teams_webhook_url               TEXT,
-        alert_email_recipients_json     TEXT NOT NULL,
-        default_reset_timezone          TEXT NOT NULL DEFAULT 'UTC',
-        gateway_public_host             TEXT NOT NULL,
-        control_plane_host              TEXT NOT NULL,
-        prompt_audit_retention_days     INTEGER NOT NULL DEFAULT 90,
-        auto_downgrade_enabled          INTEGER NOT NULL DEFAULT 1,
-        allow_phase1_static_keys        INTEGER NOT NULL DEFAULT 1,
-        allow_managed_vault_api_keys    INTEGER NOT NULL DEFAULT 1,
+        id                                  TEXT PRIMARY KEY,
+        model_armor_mode                    TEXT NOT NULL,
+        model_armor_template_id             TEXT NOT NULL,
+        fail_closed_on_redis_error          INTEGER NOT NULL DEFAULT 1,
+        slack_webhook_url                   TEXT,
+        teams_webhook_url                   TEXT,
+        alert_email_recipients_json         TEXT NOT NULL,
+        default_reset_timezone              TEXT NOT NULL DEFAULT 'UTC',
+        gateway_public_host                 TEXT NOT NULL,
+        control_plane_host                  TEXT NOT NULL,
+        prompt_audit_retention_days         INTEGER NOT NULL DEFAULT 90,
+        auto_downgrade_enabled              INTEGER NOT NULL DEFAULT 1,
+        allow_phase1_static_keys            INTEGER NOT NULL DEFAULT 1,
+        allow_managed_vault_api_keys        INTEGER NOT NULL DEFAULT 1,
+        allow_private_vpc_endpoints         INTEGER NOT NULL DEFAULT 0,
+        allowed_private_endpoint_hosts_json TEXT NOT NULL DEFAULT '[]',
         bq_billing_export_table         TEXT,
         bq_agy_vertex_direct_table      TEXT,
         bq_agy_vertex_audit_table       TEXT,
@@ -3539,6 +3604,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'ALTER TABLE ops_settings ADD COLUMN allow_managed_vault_api_keys INTEGER NOT NULL DEFAULT 1;',
       );
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'allow_private_vpc_endpoints')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN allow_private_vpc_endpoints INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'allowed_private_endpoint_hosts_json')) {
+      this.db.exec(
+        "ALTER TABLE ops_settings ADD COLUMN allowed_private_endpoint_hosts_json TEXT NOT NULL DEFAULT '[]';",
+      );
+    }
     if (!opsCols.some((c) => toStr(c.name) === 'default_user_monthly_usd_limit')) {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN default_user_monthly_usd_limit REAL NOT NULL DEFAULT 100;',
@@ -3843,6 +3918,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['vertex_location', 'ALTER TABLE model_catalog ADD COLUMN vertex_location TEXT;'],
       ['vertex_endpoint_id', 'ALTER TABLE model_catalog ADD COLUMN vertex_endpoint_id TEXT;'],
       ['api_base', 'ALTER TABLE model_catalog ADD COLUMN api_base TEXT;'],
+      ['api_version', 'ALTER TABLE model_catalog ADD COLUMN api_version TEXT;'],
+      ['aws_region', 'ALTER TABLE model_catalog ADD COLUMN aws_region TEXT;'],
+      ['extra_headers_json', 'ALTER TABLE model_catalog ADD COLUMN extra_headers_json TEXT;'],
+      ['auth_header_name', 'ALTER TABLE model_catalog ADD COLUMN auth_header_name TEXT;'],
+      ['auth_header_prefix', 'ALTER TABLE model_catalog ADD COLUMN auth_header_prefix TEXT;'],
+      [
+        'allow_keyless_auth',
+        'ALTER TABLE model_catalog ADD COLUMN allow_keyless_auth INTEGER NOT NULL DEFAULT 0;',
+      ],
       ['credential_id', 'ALTER TABLE model_catalog ADD COLUMN credential_id TEXT;'],
       ['litellm_model_id', 'ALTER TABLE model_catalog ADD COLUMN litellm_model_id TEXT;'],
       [
@@ -3871,6 +3955,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'last_live_test_latency_ms',
         'ALTER TABLE model_catalog ADD COLUMN last_live_test_latency_ms INTEGER;',
       ],
+      ['last_live_test_error', 'ALTER TABLE model_catalog ADD COLUMN last_live_test_error TEXT;'],
+      [
+        'last_live_test_remediation',
+        'ALTER TABLE model_catalog ADD COLUMN last_live_test_remediation TEXT;',
+      ],
       ['fallback_model_ids_json', 'ALTER TABLE model_catalog ADD COLUMN fallback_model_ids_json TEXT;'],
     ];
     for (const [colName, alterSql] of modelMigrations) {
@@ -3894,12 +3983,6 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_admin_audit_bu_ts ON admin_audit_events (bu_id, event_ts DESC);',
-    );
-    this.db.exec(
-      "UPDATE model_catalog SET wire_protocol = 'anthropic' WHERE LOWER(provider) = 'anthropic' AND wire_protocol = 'genai';",
-    );
-    this.db.exec(
-      "UPDATE model_catalog SET wire_protocol = 'openai' WHERE LOWER(provider) IN ('openai', 'xai', 'meta', 'mistral', 'deepseek', 'azure_openai', 'custom_openai') AND wire_protocol = 'genai';",
     );
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_model_catalog_credential ON model_catalog (credential_id);',
@@ -5046,6 +5129,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       new Set((input.pilotTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
     );
     const fallbackModelIds = normalizeStringList(input.fallbackModelIds);
+    const extraHeaders = normalizeExtraHeadersRecord(input.extraHeaders);
     this.conn()
       .prepare(
         `INSERT INTO model_catalog (
@@ -5055,11 +5139,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            downgrade_target_model_id, fallback_model_ids_json,
            deployment_backend, wire_protocol, upstream_model_id,
            vertex_project, vertex_location, vertex_endpoint_id,
-           api_base, credential_id, litellm_model_id,
+           api_base, api_version, aws_region,
+           extra_headers_json, auth_header_name, auth_header_prefix, allow_keyless_auth,
+           credential_id, litellm_model_id,
            lifecycle_status, egress_boundary, billing_reconciliation,
            pilot_team_ids_json, deprecation_notice, replacement_model_id,
            compliance_approved_by, compliance_approved_at,
            last_live_test_at, last_live_test_status, last_live_test_latency_ms,
+           last_live_test_error, last_live_test_remediation,
            updated_at
          ) VALUES (
            ?, ?, ?, ?, ?,
@@ -5069,10 +5156,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
+           ?, ?, ?, ?,
+           ?, ?,
            ?, ?, ?,
            ?, ?, ?,
            ?, ?,
            ?, ?, ?,
+           ?, ?,
            ?
          )`,
       )
@@ -5097,6 +5187,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         toTrimmedNull(input.vertexLocation),
         toTrimmedNull(input.vertexEndpointId),
         toTrimmedNull(input.apiBase),
+        toTrimmedNull(input.apiVersion),
+        toTrimmedNull(input.awsRegion),
+        extraHeaders ? JSON.stringify(extraHeaders) : null,
+        toTrimmedNull(input.authHeaderName),
+        input.authHeaderPrefix !== undefined ? input.authHeaderPrefix : null,
+        input.allowKeylessAuth ? 1 : 0,
         toTrimmedNull(input.credentialId),
         toTrimmedNull(input.litellmModelId),
         input.lifecycleStatus ?? 'active',
@@ -5110,6 +5206,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         toTrimmedNull(input.lastLiveTestAt),
         input.lastLiveTestStatus ?? null,
         input.lastLiveTestLatencyMs ?? null,
+        toTrimmedNull(input.lastLiveTestError),
+        toTrimmedNull(input.lastLiveTestRemediation),
         now,
       );
     return (await this.getModel(input.modelId))!;
@@ -5130,6 +5228,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.fallbackModelIds !== undefined
         ? normalizeStringList(input.fallbackModelIds)
         : (existing.fallbackModelIds ?? null);
+    const nextExtraHeaders =
+      input.extraHeaders !== undefined
+        ? normalizeExtraHeadersRecord(input.extraHeaders)
+        : (existing.extraHeaders ?? null);
     this.conn()
       .prepare(
         `UPDATE model_catalog
@@ -5139,11 +5241,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              long_context_multiplier = ?, downgrade_target_model_id = ?, fallback_model_ids_json = ?,
              deployment_backend = ?, wire_protocol = ?, upstream_model_id = ?,
              vertex_project = ?, vertex_location = ?, vertex_endpoint_id = ?,
-             api_base = ?, credential_id = ?, litellm_model_id = ?,
+             api_base = ?, api_version = ?, aws_region = ?,
+             extra_headers_json = ?, auth_header_name = ?, auth_header_prefix = ?, allow_keyless_auth = ?,
+             credential_id = ?, litellm_model_id = ?,
              lifecycle_status = ?, egress_boundary = ?, billing_reconciliation = ?,
              pilot_team_ids_json = ?, deprecation_notice = ?, replacement_model_id = ?,
              compliance_approved_by = ?, compliance_approved_at = ?,
              last_live_test_at = ?, last_live_test_status = ?, last_live_test_latency_ms = ?,
+             last_live_test_error = ?, last_live_test_remediation = ?,
              updated_at = ?
          WHERE model_id = ?`,
       )
@@ -5179,6 +5284,24 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.apiBase !== undefined
           ? toTrimmedNull(input.apiBase)
           : (existing.apiBase ?? null),
+        input.apiVersion !== undefined
+          ? toTrimmedNull(input.apiVersion)
+          : (existing.apiVersion ?? null),
+        input.awsRegion !== undefined
+          ? toTrimmedNull(input.awsRegion)
+          : (existing.awsRegion ?? null),
+        nextExtraHeaders ? JSON.stringify(nextExtraHeaders) : null,
+        input.authHeaderName !== undefined
+          ? toTrimmedNull(input.authHeaderName)
+          : (existing.authHeaderName ?? null),
+        input.authHeaderPrefix !== undefined
+          ? input.authHeaderPrefix
+          : (existing.authHeaderPrefix ?? null),
+        (input.allowKeylessAuth !== undefined
+          ? input.allowKeylessAuth
+          : Boolean(existing.allowKeylessAuth))
+          ? 1
+          : 0,
         input.credentialId !== undefined
           ? toTrimmedNull(input.credentialId)
           : (existing.credentialId ?? null),
@@ -5210,6 +5333,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.lastLiveTestLatencyMs !== undefined
           ? input.lastLiveTestLatencyMs
           : (existing.lastLiveTestLatencyMs ?? null),
+        input.lastLiveTestError !== undefined
+          ? toTrimmedNull(input.lastLiveTestError)
+          : (existing.lastLiveTestError ?? null),
+        input.lastLiveTestRemediation !== undefined
+          ? toTrimmedNull(input.lastLiveTestRemediation)
+          : (existing.lastLiveTestRemediation ?? null),
         now,
         modelId,
       );
@@ -5356,17 +5485,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async deleteProviderCredential(credentialId: string): Promise<boolean> {
     return this.withTransaction(async () => {
       const db = this.conn();
+      const boundRows = db
+        .prepare('SELECT model_id FROM model_catalog WHERE credential_id = ? ORDER BY model_id ASC')
+        .all(credentialId) as SqlRow[];
+      if (boundRows.length > 0) {
+        throw new CredentialInUseError(
+          credentialId,
+          boundRows.map((r) => toStr(r.model_id)),
+        );
+      }
       const result = db
         .prepare('DELETE FROM provider_credentials WHERE credential_id = ?')
         .run(credentialId);
-      const deleted = Number(result.changes) > 0;
-      if (deleted) {
-        const now = new Date().toISOString();
-        db.prepare(
-          'UPDATE model_catalog SET credential_id = NULL, updated_at = ? WHERE credential_id = ?',
-        ).run(now, credentialId);
-      }
-      return deleted;
+      return Number(result.changes) > 0;
     });
   }
 
@@ -5414,6 +5545,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       allowManagedVaultApiKeys:
         input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
+      allowPrivateVpcEndpoints:
+        input.allowPrivateVpcEndpoints ?? current.allowPrivateVpcEndpoints ?? false,
+      allowedPrivateEndpointHosts:
+        input.allowedPrivateEndpointHosts !== undefined
+          ? input.allowedPrivateEndpointHosts
+          : (current.allowedPrivateEndpointHosts ?? []),
       defaultUserMonthlyUsdLimit:
         input.defaultUserMonthlyUsdLimit !== undefined
           ? input.defaultUserMonthlyUsdLimit
@@ -5531,6 +5668,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            default_reset_timezone, gateway_public_host, control_plane_host,
            prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
            allow_managed_vault_api_keys,
+           allow_private_vpc_endpoints, allowed_private_endpoint_hosts_json,
            default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
            seat_price_confirmed, cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
@@ -5542,7 +5680,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
            min_client_version, billing_cycle_start_day, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -5557,6 +5695,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
            allow_phase1_static_keys = excluded.allow_phase1_static_keys,
            allow_managed_vault_api_keys = excluded.allow_managed_vault_api_keys,
+           allow_private_vpc_endpoints = excluded.allow_private_vpc_endpoints,
+           allowed_private_endpoint_hosts_json = excluded.allowed_private_endpoint_hosts_json,
            default_user_monthly_usd_limit = excluded.default_user_monthly_usd_limit,
            default_user_daily_usd_limit = excluded.default_user_daily_usd_limit,
            seat_benchmark_usd_per_user = excluded.seat_benchmark_usd_per_user,
@@ -5608,6 +5748,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.autoDowngradeEnabled ? 1 : 0,
         next.allowPhase1StaticKeys ? 1 : 0,
         (next.allowManagedVaultApiKeys ?? true) ? 1 : 0,
+        (next.allowPrivateVpcEndpoints ?? false) ? 1 : 0,
+        JSON.stringify(next.allowedPrivateEndpointHosts ?? []),
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.seatBenchmarkUsdPerUser ?? 30,

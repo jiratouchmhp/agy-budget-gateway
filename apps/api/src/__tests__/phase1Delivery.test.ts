@@ -1694,7 +1694,12 @@ describe('Scheduled checks', () => {
     expect(database.topUps()).toEqual({ approved: 2, expired: 0 });
 
     const run = await runMaintenance(app.services);
-    expect(outcome(run)).toEqual({ spend_check: 0, prompt_retention: 1, topup_expiry: 1 });
+    expect(outcome(run)).toEqual({
+      spend_check: 0,
+      prompt_retention: 1,
+      topup_expiry: 1,
+      model_reconciliation: 0,
+    });
     const { events } = await repo.listSocAuditEvents({ limit: 10 });
     expect(events.map((event) => event.auditId.split('-')[0])).toEqual(['recent']);
     expect(database.topUps()).toEqual({ approved: 1, expired: 1 });
@@ -1710,7 +1715,12 @@ describe('Scheduled checks', () => {
 
     const run = await runMaintenance(app.services);
     expect(run.ok).toBe(false);
-    expect(outcome(run)).toEqual({ spend_check: 'failed', prompt_retention: 1, topup_expiry: 1 });
+    expect(outcome(run)).toEqual({
+      spend_check: 'failed',
+      prompt_retention: 1,
+      topup_expiry: 1,
+      model_reconciliation: 0,
+    });
     expect(database.topUps()).toEqual({ approved: 1, expired: 1 });
     expect(describeScheduledChecks(run)).toMatchObject({
       status: 'degraded',

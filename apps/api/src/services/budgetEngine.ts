@@ -9,6 +9,7 @@ import {
   computeBudgetStatus,
   computeEffectiveLimitUsd,
   computeUtilizationPct,
+  isModelSelectableForRouting,
   microUsdToUsd,
   resolveModelAlias,
   usdToMicroUsd,
@@ -1021,10 +1022,20 @@ export class BudgetEngine {
       wire_protocol: wireProtocol,
       egress_boundary: egressBoundary,
       lifecycle_status: lifecycleStatus,
+      last_live_test_status: model.lastLiveTestStatus ?? '',
       pilot_team_ids: JSON.stringify(model.pilotTeamIds ?? []),
       deprecation_notice: model.deprecationNotice ?? '',
       replacement_model_id: model.replacementModelId ?? '',
     };
+  }
+
+  private async isFailClosedOnRedisError(): Promise<boolean> {
+    try {
+      const opsSettings = await this.repo.getOpsSettings();
+      return opsSettings.failClosedOnRedisError;
+    } catch {
+      return true;
+    }
   }
 
   public async syncModelToRedis(model: ModelCatalogEntry): Promise<void> {
@@ -1035,10 +1046,46 @@ export class BudgetEngine {
         BudgetEngine.serializeModelForRedis(model),
       );
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this._lastRedisError = errMsg;
       console.error(
         `[BudgetEngine] Failed to sync model '${model.modelId}' to Redis:`,
-        err instanceof Error ? err.message : String(err),
+        errMsg,
       );
+      if (await this.isFailClosedOnRedisError()) {
+        throw new BudgetServiceUnavailableError(
+          `Failed to sync model '${model.modelId}' to Redis (fail-closed): ${errMsg}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Writes an explicit fail-closed tombstone in Redis (`enabled='false'`, `lifecycle_status='draft'`)
+   * for deleted static `config.yaml` models so the Gateway never fails open to serving them.
+   */
+  public async tombstoneDeletedModelInRedis(modelId: string): Promise<void> {
+    if (!this.redis) return;
+    const key = `agy:model:${modelId.trim().toLowerCase()}`;
+    try {
+      await this.redis.hset(key, {
+        enabled: 'false',
+        lifecycle_status: 'draft',
+        last_live_test_status: 'failed',
+        pilot_team_ids: '[]',
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this._lastRedisError = errMsg;
+      console.error(
+        `[BudgetEngine] Failed to tombstone deleted model '${modelId}' in Redis:`,
+        errMsg,
+      );
+      if (await this.isFailClosedOnRedisError()) {
+        throw new BudgetServiceUnavailableError(
+          `Failed to tombstone deleted model '${modelId}' in Redis (fail-closed): ${errMsg}`,
+        );
+      }
     }
   }
 
@@ -1047,10 +1094,17 @@ export class BudgetEngine {
     try {
       await this.redis.del(`agy:model:${modelId}`);
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this._lastRedisError = errMsg;
       console.error(
         `[BudgetEngine] Failed to delete model '${modelId}' from Redis:`,
-        err instanceof Error ? err.message : String(err),
+        errMsg,
       );
+      if (await this.isFailClosedOnRedisError()) {
+        throw new BudgetServiceUnavailableError(
+          `Failed to delete model '${modelId}' from Redis (fail-closed): ${errMsg}`,
+        );
+      }
     }
   }
 
@@ -1929,28 +1983,33 @@ export class BudgetEngine {
     const policyMap = triggeredPolicy?.downgradeMap;
     const defaultTarget = DEFAULT_DOWNGRADE_MAP[resolved];
 
-    // 1. Honor explicit custom policy override if different from default
+    const isSelectableTarget = (candidate: string | null | undefined): candidate is string => {
+      if (!candidate || candidate === resolved) return false;
+      const targetEntry = catalog.find(
+        (m) => m.modelId === candidate || resolveModelAlias(m.modelId) === candidate,
+      );
+      if (!targetEntry) {
+        return catalog.length === 0;
+      }
+      return isModelSelectableForRouting(targetEntry);
+    };
+
+    // 1. Honor explicit custom policy override if different from default AND target is selectable
     if (policyMap && policyMap[resolved] && policyMap[resolved] !== defaultTarget) {
-      const candidate = policyMap[resolved];
-      return candidate !== resolved ? candidate : null;
+      return isSelectableTarget(policyMap[resolved]) ? policyMap[resolved] : null;
     }
 
-    // 2. Honor live Model Catalog downgrade target (Ops Model Garden CRUD)
+    // 2. Honor live Model Catalog downgrade target (Ops Model Garden CRUD) if selectable
     const entry = catalog.find((m) => m.modelId === resolved);
     if (entry) {
-      if (!entry.downgradeTargetModelId || entry.downgradeTargetModelId === resolved) {
-        return null;
-      }
-      const targetEntry = catalog.find((m) => m.modelId === entry.downgradeTargetModelId);
-      if (targetEntry && !targetEntry.enabled) {
-        return null;
-      }
-      return entry.downgradeTargetModelId;
+      return isSelectableTarget(entry.downgradeTargetModelId)
+        ? entry.downgradeTargetModelId
+        : null;
     }
 
-    // 3. Fallback to policy map or static default map
+    // 3. Fallback to policy map or static default map (only if selectable)
     const fallback = policyMap?.[resolved] ?? defaultTarget ?? null;
-    return fallback && fallback !== resolved ? fallback : null;
+    return isSelectableTarget(fallback) ? fallback : null;
   }
 
   private async loadScopeDescriptors(

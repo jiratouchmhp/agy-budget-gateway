@@ -5,12 +5,15 @@ import { isPostgresUrl, loadConfig, type AppConfig } from './config.js';
 import { PgControlPlaneRepository } from './db/pgRepository.js';
 import { SqliteControlPlaneRepository, type ControlPlaneRepository } from './db/repository.js';
 import { BigQueryTelemetryService } from './services/bigqueryTelemetry.js';
+import { BudgetEngine } from './services/budgetEngine.js';
+import { LiteLlmClient } from './services/litellmClient.js';
 import { runMaintenance, type MaintenanceRun } from './services/maintenance.js';
 
 /**
  * Entry point of the hourly Cloud Run job. It checks for unusual spend, removes prompt records past
- * their retention, and closes finished top-ups. The job ends with an error code when any of them
- * failed, so Cloud Run marks the execution as failed and Cloud Monitoring can raise an alert.
+ * their retention, closes finished top-ups, and reconciles LiteLLM model routes & Redis parity.
+ * The job ends with an error code when any of them failed, so Cloud Run marks the execution as
+ * failed and Cloud Monitoring can raise an alert.
  */
 export async function runMaintenanceJob(
   configOverrides: Partial<AppConfig> = {},
@@ -19,15 +22,25 @@ export async function runMaintenanceJob(
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
     ? new PgControlPlaneRepository(config.databaseUrl)
     : new SqliteControlPlaneRepository(config.sqlitePath);
+  const litellmClient = new LiteLlmClient(config);
+  const budgetEngine = config.redisUrl ? new BudgetEngine(repo, config) : undefined;
 
   try {
     await repo.init();
+    if (budgetEngine) {
+      await budgetEngine.init();
+    }
     return await runMaintenance({
       config,
       repo,
       bqTelemetry: new BigQueryTelemetryService(config),
+      litellmClient,
+      budgetEngine,
     });
   } finally {
+    if (budgetEngine) {
+      await budgetEngine.close();
+    }
     await repo.close();
   }
 }

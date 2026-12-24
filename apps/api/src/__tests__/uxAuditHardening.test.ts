@@ -115,38 +115,68 @@ describe('UX Audit Backend Hardening', () => {
       rawDb.close();
     }
 
-    // Re-open repository and run init() -> idempotent backfill updates 3P rows
+    // Re-open repository and run init() -> MUST preserve explicit wire_protocol values on existing rows
+    // (never destructively clobber operator-configured wire_protocol overrides on startup!)
     const repo2 = new SqliteControlPlaneRepository(dbPath);
     await repo2.init();
     try {
       const byId = new Map((await repo2.listModels()).map((m) => [m.modelId, m]));
       expect(byId.get('gemini-4-hydrogen')?.wireProtocol).toBe('genai');
-      expect(byId.get('claude-sonnet-5-5')?.wireProtocol).toBe('anthropic');
-      expect(byId.get('gpt-6.2-sol')?.wireProtocol).toBe('openai');
-      expect(byId.get('grok-4.7')?.wireProtocol).toBe('openai');
-      expect(byId.get('llama-4-maverick')?.wireProtocol).toBe('openai');
-      expect(byId.get('deepseek-r1')?.wireProtocol).toBe('openai');
-      expect(byId.get('mistral-large')?.wireProtocol).toBe('openai');
-      expect(byId.get('azure-gpt-5')?.wireProtocol).toBe('openai');
-      expect(byId.get('custom-vllm')?.wireProtocol).toBe('openai');
+      expect(byId.get('claude-sonnet-5-5')?.wireProtocol).toBe('genai');
+      expect(byId.get('gpt-6.2-sol')?.wireProtocol).toBe('genai');
 
-      // Re-running init() is strictly idempotent
+      // New models created without explicit wireProtocol receive canonical defaults per provider
+      const createdAnthropic = await repo2.createModel({
+        modelId: 'default-proto-claude',
+        displayName: 'Default Proto Claude',
+        provider: 'anthropic',
+        tier: 'pro',
+        enabled: false,
+        lifecycleStatus: 'draft',
+        inputUsdPer1m: 2,
+        outputUsdPer1m: 10,
+      });
+      const createdBedrock = await repo2.createModel({
+        modelId: 'default-proto-bedrock',
+        displayName: 'Default Proto Bedrock',
+        provider: 'aws_bedrock',
+        tier: 'pro',
+        enabled: false,
+        lifecycleStatus: 'draft',
+        inputUsdPer1m: 2,
+        outputUsdPer1m: 10,
+      });
+      const createdQwen = await repo2.createModel({
+        modelId: 'default-proto-qwen',
+        displayName: 'Default Proto Qwen',
+        provider: 'qwen',
+        tier: 'pro',
+        enabled: false,
+        lifecycleStatus: 'draft',
+        inputUsdPer1m: 1,
+        outputUsdPer1m: 3,
+      });
+      expect(createdAnthropic.wireProtocol).toBe('anthropic');
+      expect(createdBedrock.wireProtocol).toBe('openai');
+      expect(createdQwen.wireProtocol).toBe('openai');
+
+      // Re-running init() is strictly idempotent and preserves explicit protocols
       await repo2.init();
-      const afterSecondInit = await repo2.getModel('claude-sonnet-5-5');
+      const afterSecondInit = await repo2.getModel('default-proto-claude');
       expect(afterSecondInit?.wireProtocol).toBe('anthropic');
     } finally {
       await repo2.close();
     }
 
-    // Verify PostgreSQL schema init includes matching idempotent backfill statements
+    // Verify PostgreSQL schema init does NOT destructively overwrite wire_protocol on startup
     const pgRepoPath = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
       '../db/pgRepository.ts',
     );
     const pgSource = fs.readFileSync(pgRepoPath, 'utf8');
-    expect(pgSource).toContain("SET wire_protocol = 'anthropic'");
-    expect(pgSource).toContain("SET wire_protocol = 'openai'");
-    expect(pgSource).toContain("'azure_openai', 'custom_openai'");
+    expect(pgSource).not.toContain("SET wire_protocol = 'anthropic'");
+    expect(pgSource).not.toContain("SET wire_protocol = 'openai'");
+    expect(pgSource).toContain('defaultWireProtocolForProvider');
   });
 
   // =========================================================================

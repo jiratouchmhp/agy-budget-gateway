@@ -32,7 +32,7 @@ variable "enable_console_soc_audit_viewer" {
 }
 
 variable "external_provider_secret_ids" {
-  description = "Optional list of customer-managed Secret Manager secret IDs (strictly prefixed with 'agy-ext-') granted least-privilege roles/secretmanager.secretAccessor to gateway_sa."
+  description = "Optional list of customer-managed Secret Manager secret IDs (strictly prefixed with 'agy-ext-') granted least-privilege roles/secretmanager.secretAccessor to gateway_sa and metadata-only roles/secretmanager.viewer to control_plane_sa."
   type        = list(string)
   default     = []
 

@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowRight, ArrowUp, Route, X } from 'lucide-react';
 import { Fragment } from 'react';
-import type { ModelCatalogEntry } from '@agy/shared';
+import { isModelSelectableForRouting, type ModelCatalogEntry } from '@agy/shared';
 import { formatTierLabel } from '../../../utils/format';
 import { VendorMark } from '../../ui/Face';
 import { DrawerSection } from './DrawerSection';
@@ -89,7 +89,7 @@ export function FallbackEditor({
         >
           <option value="">{value.length === 0 ? 'None. Add a model…' : 'Add another model…'}</option>
           {models
-            .filter((m) => m.modelId !== model.modelId && !value.includes(m.modelId))
+            .filter((m) => m.modelId !== model.modelId && !value.includes(m.modelId) && isModelSelectableForRouting(m))
             .map((m) => (
               <option key={m.modelId} value={m.modelId}>
                 {m.displayName} ({formatTierLabel(m.tier)})

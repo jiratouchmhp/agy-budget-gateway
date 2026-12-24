@@ -334,6 +334,9 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   promptAuditRetentionDays: 90,
   autoDowngradeEnabled: true,
   allowPhase1StaticKeys: true,
+  allowManagedVaultApiKeys: true,
+  allowPrivateVpcEndpoints: false,
+  allowedPrivateEndpointHosts: [],
   defaultUserMonthlyUsdLimit: 100,
   defaultUserDailyUsdLimit: 25,
   seatBenchmarkUsdPerUser: 30,
@@ -369,7 +372,7 @@ export function resolveModelAlias(modelId: string): string {
   // Strip version suffixes like `@default` or `@001`
   normalized = normalized.replace(/@[a-z0-9._-]+$/i, '');
   normalized = normalized.replace(
-    /^(?:(?:vertex_ai|gemini|models|google|openai|anthropic|xai)\/)+/i,
+    /^(?:(?:vertex_ai|gemini|models|google|openai_compatible|openai|anthropic|xai|meta|mistralai|mistral|deepseek-ai|deepseek|azure|qwen|bedrock|groq|together_ai|together|openrouter)\/)+/i,
     '',
   );
   return MODEL_ALIAS_MAP[normalized] ?? MODEL_ALIAS_MAP[normalized.toLowerCase()] ?? normalized;

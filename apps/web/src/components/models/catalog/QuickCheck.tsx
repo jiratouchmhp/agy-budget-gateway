@@ -7,12 +7,26 @@ import { BudgetDecisionTag, ModelArmorVerdictTag } from '../../StatusTag';
 import { useToast } from '../../ToastProvider';
 import { DEFAULT_TEST_PROMPT } from './modelText';
 
+type RichLiveTestResponse = ModelLiveTestResponse & {
+  remediation?: string | null;
+};
+
 /** One short request to a model, right in its drawer. It starts as soon as it opens. */
-export function QuickCheck({ model, onClose, onRunning }: { model: ModelCatalogEntry; onClose: () => void; onRunning: (running: boolean) => void }) {
+export function QuickCheck({
+  model,
+  onClose,
+  onRunning,
+  onChecked,
+}: {
+  model: ModelCatalogEntry;
+  onClose: () => void;
+  onRunning: (running: boolean) => void;
+  onChecked?: () => void | Promise<void>;
+}) {
   const { pushToast } = useToast();
   const [prompt, setPrompt] = useState(DEFAULT_TEST_PROMPT);
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<ModelLiveTestResponse | null>(null);
+  const [result, setResult] = useState<RichLiveTestResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function run() {
@@ -20,7 +34,10 @@ export function QuickCheck({ model, onClose, onRunning }: { model: ModelCatalogE
     onRunning(true);
     setError(null);
     try {
-      const res = await testModelLive(model.modelId, { prompt: prompt.trim() || DEFAULT_TEST_PROMPT, maxOutputTokens: 256 });
+      const res = (await testModelLive(model.modelId, {
+        prompt: prompt.trim() || DEFAULT_TEST_PROMPT,
+        maxOutputTokens: 1024,
+      })) as RichLiveTestResponse;
       setResult(res);
       if (!res.ok) {
         pushToast({
@@ -29,8 +46,10 @@ export function QuickCheck({ model, onClose, onRunning }: { model: ModelCatalogE
           description: res.error ?? 'The request was not completed.',
         });
       }
+      await onChecked?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'The check could not run.');
+      await onChecked?.();
     } finally {
       setRunning(false);
       onRunning(false);
@@ -44,6 +63,8 @@ export function QuickCheck({ model, onClose, onRunning }: { model: ModelCatalogE
     started.current = true;
     void runRef.current();
   }, []);
+
+  const remediation = result && !result.ok ? (result.remediation ?? model.lastLiveTestRemediation ?? null) : null;
 
   return (
     <section className="anim-fade space-y-3 rounded-2xl border border-line bg-paper p-4 text-small">
@@ -61,9 +82,15 @@ export function QuickCheck({ model, onClose, onRunning }: { model: ModelCatalogE
         </button>
       </div>
       {error ? (
-        <p role="alert" className="text-bad">
-          {error}
-        </p>
+        <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-bad">
+          <p>{error}</p>
+          {model.lastLiveTestRemediation ? (
+            <p className="mt-1 text-caption text-ink">
+              <span className="font-semibold">What to do: </span>
+              {model.lastLiveTestRemediation}
+            </p>
+          ) : null}
+        </div>
       ) : result ? (
         <div data-testid="model-test-result" className="anim-fade space-y-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -80,6 +107,12 @@ export function QuickCheck({ model, onClose, onRunning }: { model: ModelCatalogE
           >
             {result.ok ? result.responseText || 'Empty answer' : result.error || result.responseText || 'The request failed'}
           </div>
+          {remediation ? (
+            <p className="rounded-xl bg-bad-soft px-3 py-2 text-small text-ink">
+              <span className="font-semibold">What to do: </span>
+              {remediation}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </section>

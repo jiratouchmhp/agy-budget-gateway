@@ -346,6 +346,115 @@ export function CustomEndpointIcon({ size = 16, className }: IconProps) {
   );
 }
 
+/** Clean geometric vector mark for Qwen models. */
+export function QwenIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <polygon points="12 3 20 7.5 20 16.5 12 21 4 16.5 4 7.5 12 3" />
+      <circle cx="12" cy="12" r="3" />
+      <path d="M14.5 14.5L18 18" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for AWS Bedrock endpoints. */
+export function BedrockIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M12 3l8 4.5-8 4.5-8-4.5L12 3z" />
+      <path d="M4 12l8 4.5 8-4.5" />
+      <path d="M4 16.5L12 21l8-4.5" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Groq inference endpoints. */
+export function GroqIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Together AI endpoints. */
+export function TogetherIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <circle cx="9" cy="12" r="5" />
+      <circle cx="15" cy="12" r="5" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for OpenRouter endpoints. */
+export function OpenRouterIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <circle cx="5" cy="12" r="2.2" />
+      <circle cx="19" cy="6" r="2.2" />
+      <circle cx="19" cy="18" r="2.2" />
+      <path d="M7.2 11.2L16.8 6.8" />
+      <path d="M7.2 12.8L16.8 17.2" />
+    </svg>
+  );
+}
+
 const KNOWN_MODEL_PROVIDERS: ReadonlySet<ModelProvider> = new Set<ModelProvider>([
   'google',
   'anthropic',
@@ -356,6 +465,11 @@ const KNOWN_MODEL_PROVIDERS: ReadonlySet<ModelProvider> = new Set<ModelProvider>
   'deepseek',
   'azure_openai',
   'custom_openai',
+  'qwen',
+  'aws_bedrock',
+  'groq',
+  'together',
+  'openrouter',
 ]);
 
 export function inferVendorFromModel(
@@ -367,6 +481,21 @@ export function inferVendorFromModel(
     return p;
   }
   const lower = (modelId ?? '').toLowerCase();
+  if (lower.includes('bedrock')) {
+    return 'aws_bedrock';
+  }
+  if (lower.includes('qwen')) {
+    return 'qwen';
+  }
+  if (lower.includes('groq')) {
+    return 'groq';
+  }
+  if (lower.includes('together')) {
+    return 'together';
+  }
+  if (lower.includes('openrouter')) {
+    return 'openrouter';
+  }
   if (lower.includes('claude') || lower.includes('opus') || lower.includes('sonnet') || lower.includes('haiku') || lower.includes('fable')) {
     return 'anthropic';
   }
@@ -416,6 +545,11 @@ export function ModelVendorIcon({
     deepseek: { text: 'text-[#2563eb]', bg: 'bg-well' },
     azure_openai: { text: 'text-[#0078d4]', bg: 'bg-well' },
     custom_openai: { text: 'text-mid', bg: 'bg-well' },
+    qwen: { text: 'text-[#615ced]', bg: 'bg-well' },
+    aws_bedrock: { text: 'text-[#d97706]', bg: 'bg-well' },
+    groq: { text: 'text-[#f55036]', bg: 'bg-well' },
+    together: { text: 'text-[#0284c7]', bg: 'bg-well' },
+    openrouter: { text: 'text-[#64748b]', bg: 'bg-well' },
   };
   const palette = colorMap[resolved];
 
@@ -436,6 +570,16 @@ export function ModelVendorIcon({
       <AzureIcon size={size} className={palette.text} />
     ) : resolved === 'custom_openai' ? (
       <CustomEndpointIcon size={size} className={palette.text} />
+    ) : resolved === 'qwen' ? (
+      <QwenIcon size={size} className={palette.text} />
+    ) : resolved === 'aws_bedrock' ? (
+      <BedrockIcon size={size} className={palette.text} />
+    ) : resolved === 'groq' ? (
+      <GroqIcon size={size} className={palette.text} />
+    ) : resolved === 'together' ? (
+      <TogetherIcon size={size} className={palette.text} />
+    ) : resolved === 'openrouter' ? (
+      <OpenRouterIcon size={size} className={palette.text} />
     ) : (
       <GeminiIcon size={size} className={palette.text} />
     );

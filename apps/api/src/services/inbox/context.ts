@@ -38,6 +38,11 @@ export const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   meta: 'Meta Llama',
   mistral: 'Mistral AI',
   deepseek: 'DeepSeek',
+  qwen: 'Alibaba Qwen',
+  aws_bedrock: 'Amazon Bedrock',
+  groq: 'Groq',
+  together: 'Together AI',
+  openrouter: 'OpenRouter',
   azure_openai: 'Azure OpenAI',
   custom_openai: 'Custom provider',
 };

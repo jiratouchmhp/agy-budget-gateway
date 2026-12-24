@@ -1,19 +1,39 @@
 import type { ReactNode } from 'react';
-import { CircleAlert, Info, RefreshCw } from 'lucide-react';
+import { CircleAlert, Info, KeyRound, RefreshCw } from 'lucide-react';
+import { Link } from '../../../router';
 import { cn } from '../../../utils/cn';
-import { pluralize } from '../../../utils/format';
+import { formatProviderLabel, pluralize } from '../../../utils/format';
 import { InfoButton } from '../../ui/Card';
 import { IconTile } from '../../ui/Chip';
 import type { Tone } from '../../ui/tones';
 import { readinessName, readinessText } from './modelText';
 import type { ModelCatalogState } from './useModelCatalog';
 
-function Notice({ tone, title, children, action, testId }: { tone: Tone; title?: string; children?: ReactNode; action: ReactNode; testId?: string }) {
+function Notice({
+  tone,
+  title,
+  children,
+  action,
+  testId,
+}: {
+  tone: Tone;
+  title?: string;
+  children?: ReactNode;
+  action: ReactNode;
+  testId?: string;
+}) {
   return (
     <div
-      role="status"
+      role={tone === 'bad' ? 'alert' : 'status'}
       data-testid={testId}
-      className="anim-rise flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-line bg-card px-4 py-3 shadow-[var(--elevation-card)]"
+      className={cn(
+        'anim-rise flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border px-4 py-3 shadow-[var(--elevation-card)]',
+        tone === 'bad'
+          ? 'border-status-blocked-border bg-bad-soft/40'
+          : tone === 'warn'
+            ? 'border-status-alert-border bg-warn-soft/40'
+            : 'border-line bg-card',
+      )}
     >
       <IconTile icon={tone === 'plain' ? Info : CircleAlert} tone={tone} size="sm" />
       <div className="min-w-0 flex-1 basis-60 text-small text-mid">
@@ -30,14 +50,59 @@ export function CatalogNotices({ catalog }: { catalog: ModelCatalogState }) {
   const { drifted, canManage, readiness, refreshing, reload, syncAll, syncingAll } = catalog;
   const failures = (readiness?.checks ?? []).filter((c) => c.status === 'fail');
   const warnings = (readiness?.checks ?? []).filter((c) => c.status === 'warn');
+  const expiring = readiness?.expiringCredentials ?? [];
+  const expiredKeys = expiring.filter((k) => k.expired);
+  const soonKeys = expiring.filter((k) => !k.expired);
+  const hasKeyExpiryWarning =
+    expiredKeys.length > 0 ||
+    soonKeys.length > 0 ||
+    warnings.some((w) => w.id === 'credential_vault' && /expir/i.test(w.detail));
+
   const recheck = (
     <button type="button" onClick={() => void reload()} disabled={refreshing} className="ledger-btn-secondary">
       <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
       {refreshing ? 'Checking…' : 'Check again'}
     </button>
   );
+
   return (
     <>
+      {expiredKeys.length > 0 ? (
+        <Notice
+          tone="bad"
+          testId="models-expired-keys-alert"
+          title={`${pluralize(expiredKeys.length, 'provider key')} ${expiredKeys.length === 1 ? 'has' : 'have'} expired`}
+          action={
+            <Link to={{ page: 'models', view: 'credentials' }} className="ledger-btn-secondary">
+              <KeyRound className="size-3.5" aria-hidden="true" />
+              Replace keys
+            </Link>
+          }
+        >
+          <p className="text-ink">
+            {expiredKeys.map((k) => `${k.displayName} (${formatProviderLabel(k.provider)})`).join(', ')} — models bound to expired keys cannot be routed until rotated.
+          </p>
+        </Notice>
+      ) : soonKeys.length > 0 ? (
+        <Notice
+          tone="warn"
+          testId="models-expiring-keys-alert"
+          title={`${pluralize(soonKeys.length, 'provider key')} expiring within 30 days`}
+          action={
+            <Link to={{ page: 'models', view: 'credentials' }} className="ledger-btn-secondary">
+              <KeyRound className="size-3.5" aria-hidden="true" />
+              Manage keys
+            </Link>
+          }
+        >
+          <p className="text-ink">
+            {soonKeys
+              .map((k) => `${k.displayName} (${pluralize(Math.max(0, k.daysRemaining), 'day')} left)`)
+              .join(', ')}
+          </p>
+        </Notice>
+      ) : null}
+
       {drifted.length > 0 && canManage ? (
         <Notice
           tone="warn"
@@ -57,6 +122,7 @@ export function CatalogNotices({ catalog }: { catalog: ModelCatalogState }) {
           }
         />
       ) : null}
+
       {failures.length > 0 ? (
         <Notice tone="bad" title={`${pluralize(failures.length, 'check')} failed`} testId="models-readiness-checks-panel" action={recheck}>
           <ul className="mt-1 space-y-1">
@@ -68,7 +134,11 @@ export function CatalogNotices({ catalog }: { catalog: ModelCatalogState }) {
           </ul>
         </Notice>
       ) : warnings.length > 0 ? (
-        <Notice tone="plain" testId="models-readiness-checks-panel" action={recheck}>
+        <Notice
+          tone={hasKeyExpiryWarning ? 'warn' : 'plain'}
+          testId="models-readiness-checks-panel"
+          action={recheck}
+        >
           <span className="flex flex-wrap items-center gap-x-1 text-body text-ink">
             {readinessText(warnings[0].id, warnings[0].detail, warnings[0].status)}
             {warnings.length > 1 ? (

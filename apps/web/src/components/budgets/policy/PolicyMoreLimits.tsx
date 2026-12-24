@@ -239,7 +239,7 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
                   />
                   <select
                     aria-label={`Cheaper model for ${modelLabel(sourceModel)}`}
-                    value={downgradeMap[sourceModel] ?? 'gemini-4-hydrogen'}
+                    value={downgradeMap[sourceModel] ?? fallbackOptions[0] ?? ''}
                     onChange={(e) =>
                       setDowngradeMap((prev) => ({
                         ...prev,
@@ -248,6 +248,11 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
                     }
                     className="ledger-input w-48 py-1 text-small"
                   >
+                    {downgradeMap[sourceModel] && !fallbackOptions.includes(downgradeMap[sourceModel]) ? (
+                      <option value={downgradeMap[sourceModel]}>
+                        {modelLabel(downgradeMap[sourceModel])} (unavailable)
+                      </option>
+                    ) : null}
                     {fallbackOptions.map((fb) => (
                       <option key={fb} value={fb}>
                         {modelLabel(fb)}

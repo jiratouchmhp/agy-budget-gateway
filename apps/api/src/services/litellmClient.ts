@@ -77,6 +77,70 @@ export interface LiteLlmRegisterModelPayload {
   model_info?: Record<string, unknown>;
 }
 
+export interface GatewayModelProbeRequest {
+  litellmParams: Record<string, unknown>;
+  wireProtocol: ModelWireProtocol;
+  prompt?: string;
+  maxOutputTokens?: number;
+  verifyGenAiCompat?: boolean;
+  verifyStreaming?: boolean;
+  allowPrivateVpc?: boolean;
+  allowedPrivateHosts?: string[];
+}
+
+export interface GatewayModelProbeResult {
+  ok: boolean;
+  routeNotFound?: boolean;
+  httpStatus: number;
+  latencyMs: number;
+  responseText: string;
+  modelVersion: string | null;
+  usageMetadata: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+  };
+  errorCode: string | null;
+  errorMessage: string | null;
+  remediation: string | null;
+  streamVerified?: boolean;
+  genAiCompatVerified?: boolean;
+  rawBody?: unknown;
+}
+
+export interface GatewaySecretCheckResult {
+  ok: boolean;
+  routeNotFound?: boolean;
+  httpStatus: number;
+  latencyMs: number;
+  secretRef: string;
+  resolvedVersion: string | null;
+  byteLength: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  remediation: string | null;
+}
+
+export interface LiteLlmCreateCredentialInput {
+  credentialName: string;
+  credentialValues: Record<string, unknown>;
+  credentialInfo?: Record<string, unknown>;
+}
+
+export interface LiteLlmCredentialOpResult {
+  ok: boolean;
+  credentialName: string;
+  unsupported?: boolean;
+  error?: string;
+}
+
+export interface GatewayDbReadinessResult {
+  storeModelInDb: boolean;
+  dbConnected: boolean;
+  detail?: string;
+}
+
 export interface InvokeNativeGenAiResult {
   ok: boolean;
   httpStatus: number;
@@ -409,6 +473,39 @@ export class LiteLlmClient {
         const timedOut = isTimeoutError(err);
         throw new LiteLlmUpstreamError(
           `LiteLLM GET ${endpointPath} ${timedOut ? 'timed out' : 'request failed'}: ${err instanceof Error ? err.message : String(err)}`,
+          timedOut ? 504 : 502,
+          timedOut ? 'LITELLM_TIMEOUT' : 'LITELLM_UNREACHABLE',
+        );
+      }
+    };
+
+    const firstRes = await execute();
+    if (
+      (firstRes.status === 401 || firstRes.status === 403) &&
+      this.config.litellmIamAudience.trim().length > 0
+    ) {
+      await firstRes.text().catch(() => '');
+      this.invalidateCachedIdToken();
+      return execute();
+    }
+    return firstRes;
+  }
+
+  private async deleteLiteLlm(endpointPath: string, timeoutMs: number): Promise<Response> {
+    const url = `${this.config.litellmInternalUrl}${endpointPath}`;
+    const execute = async (): Promise<Response> => {
+      const headers = await this.buildRequestHeaders();
+      try {
+        return await this.fetchImpl(url, {
+          method: 'DELETE',
+          headers,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        if (err instanceof LiteLlmUpstreamError) throw err;
+        const timedOut = isTimeoutError(err);
+        throw new LiteLlmUpstreamError(
+          `LiteLLM DELETE ${endpointPath} ${timedOut ? 'timed out' : 'request failed'}: ${err instanceof Error ? err.message : String(err)}`,
           timedOut ? 504 : 502,
           timedOut ? 'LITELLM_TIMEOUT' : 'LITELLM_UNREACHABLE',
         );
@@ -1355,6 +1452,432 @@ export class LiteLlmClient {
       502,
       'LITELLM_MODEL_DELETE_FAILED',
     );
+  }
+
+  /**
+   * Executes a zero-race, zero-DB-write Through-Gateway candidate model probe via
+   * `POST /agy-internal/model-probe` authenticated strictly with `LITELLM_MASTER_KEY`.
+   * Clearly distinguishes HTTP 404 route-not-found on legacy gateways (`routeNotFound: true`).
+   */
+  public async probeCandidateModel(
+    payload: GatewayModelProbeRequest,
+  ): Promise<GatewayModelProbeResult> {
+    if (!this.isRemote) {
+      throw new LiteLlmUpstreamError(
+        'Cannot invoke /agy-internal/model-probe when LITELLM_INTERNAL_URL is not configured.',
+        503,
+        'LITELLM_NOT_CONFIGURED',
+      );
+    }
+
+    const startedMs = this.now();
+    const res = await this.postLiteLlm('/agy-internal/model-probe', payload, 45_000);
+    const measuredLatencyMs = Math.max(1, Math.round(this.now() - startedMs));
+    const rawText = await res.text().catch(() => '');
+    let parsed: unknown = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { rawText };
+      }
+    }
+    const obj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {}) as Record<string, unknown>;
+
+    const isLegacyRouteNotFound =
+      res.status === 404 &&
+      typeof obj.ok !== 'boolean' &&
+      typeof obj.errorCode !== 'string' &&
+      typeof obj.error_code !== 'string';
+
+    if (isLegacyRouteNotFound) {
+      return {
+        ok: false,
+        routeNotFound: true,
+        httpStatus: 404,
+        latencyMs: measuredLatencyMs,
+        responseText: '',
+        modelVersion: null,
+        usageMetadata: {
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+        },
+        errorCode: 'LEGACY_GATEWAY_PROBE_UNSUPPORTED',
+        errorMessage: 'Gateway does not expose /agy-internal/model-probe (HTTP 404).',
+        remediation: null,
+        rawBody: parsed,
+      };
+    }
+
+    const usageRaw = (obj.usageMetadata ?? obj.usage_metadata ?? obj.usage ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const usageMetadata = {
+      inputTokens: toSafeInt(
+        usageRaw.inputTokens ?? usageRaw.input_tokens ?? usageRaw.prompt_tokens,
+      ),
+      cachedInputTokens: toSafeInt(
+        usageRaw.cachedInputTokens ??
+          usageRaw.cached_input_tokens ??
+          usageRaw.cache_read_input_tokens,
+      ),
+      outputTokens: toSafeInt(
+        usageRaw.outputTokens ?? usageRaw.output_tokens ?? usageRaw.completion_tokens,
+      ),
+      thinkingTokens: toSafeInt(
+        usageRaw.thinkingTokens ?? usageRaw.thinking_tokens ?? usageRaw.reasoning_tokens,
+      ),
+    };
+
+    const ok = typeof obj.ok === 'boolean' ? obj.ok : res.ok;
+    const reportedStatus = Number(
+      obj.httpStatus ?? obj.http_status ?? obj.upstreamStatus ?? obj.upstream_status,
+    );
+    const httpStatus =
+      Number.isFinite(reportedStatus) && reportedStatus > 0 ? Math.floor(reportedStatus) : res.status;
+    const reportedLatency = Number(obj.latencyMs ?? obj.latency_ms);
+    const latencyMs =
+      Number.isFinite(reportedLatency) && reportedLatency > 0
+        ? Math.round(reportedLatency)
+        : measuredLatencyMs;
+
+    const responseText =
+      typeof obj.responseText === 'string'
+        ? obj.responseText
+        : typeof obj.response_text === 'string'
+          ? obj.response_text
+          : '';
+    const modelVersion =
+      typeof obj.modelVersion === 'string' && obj.modelVersion.trim()
+        ? obj.modelVersion.trim()
+        : typeof obj.model_version === 'string' && obj.model_version.trim()
+          ? obj.model_version.trim()
+          : null;
+    const errorCode =
+      typeof obj.errorCode === 'string' && obj.errorCode.trim()
+        ? obj.errorCode.trim()
+        : typeof obj.error_code === 'string' && obj.error_code.trim()
+          ? obj.error_code.trim()
+          : null;
+    const rawErrMsg =
+      typeof obj.errorMessage === 'string'
+        ? obj.errorMessage
+        : typeof obj.error_message === 'string'
+          ? obj.error_message
+          : ok
+            ? null
+            : extractGatewayErrorMessage(obj, rawText, httpStatus);
+    const errorMessage = rawErrMsg ? sanitizeLiteLlmErrorSnippet(rawErrMsg, 400) : null;
+    const remediation =
+      typeof obj.remediation === 'string' && obj.remediation.trim()
+        ? sanitizeLiteLlmErrorSnippet(obj.remediation.trim(), 400)
+        : null;
+
+    const streamVerified =
+      typeof obj.streamVerified === 'boolean'
+        ? obj.streamVerified
+        : typeof obj.stream_verified === 'boolean'
+          ? obj.stream_verified
+          : undefined;
+    const genAiCompatVerified =
+      typeof obj.genAiCompatVerified === 'boolean'
+        ? obj.genAiCompatVerified
+        : typeof obj.genai_compat_verified === 'boolean'
+          ? obj.genai_compat_verified
+          : undefined;
+
+    return {
+      ok,
+      routeNotFound: false,
+      httpStatus,
+      latencyMs,
+      responseText,
+      modelVersion,
+      usageMetadata,
+      errorCode,
+      errorMessage,
+      remediation,
+      ...(streamVerified !== undefined ? { streamVerified } : {}),
+      ...(genAiCompatVerified !== undefined ? { genAiCompatVerified } : {}),
+      rawBody: parsed,
+    };
+  }
+
+  /**
+   * Verifies via `POST /agy-internal/secret-check` (Master Key) that the Gateway service account
+   * (`gateway_sa`) can access and read the specified `agy-ext-*` GCP Secret Manager version.
+   * Never returns secret values. Distinguishes HTTP 404 on legacy gateways (`routeNotFound: true`).
+   */
+  public async checkGatewaySecret(secretManagerRef: string): Promise<GatewaySecretCheckResult> {
+    if (!this.isRemote) {
+      throw new LiteLlmUpstreamError(
+        'Cannot invoke /agy-internal/secret-check when LITELLM_INTERNAL_URL is not configured.',
+        503,
+        'LITELLM_NOT_CONFIGURED',
+      );
+    }
+
+    const startedMs = this.now();
+    const res = await this.postLiteLlm(
+      '/agy-internal/secret-check',
+      { secretManagerRef },
+      10_000,
+    );
+    const latencyMs = Math.max(1, Math.round(this.now() - startedMs));
+    const rawText = await res.text().catch(() => '');
+    let parsed: unknown = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { rawText };
+      }
+    }
+    const obj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {}) as Record<string, unknown>;
+
+    const isLegacyRouteNotFound =
+      res.status === 404 &&
+      typeof obj.ok !== 'boolean' &&
+      typeof obj.errorCode !== 'string' &&
+      typeof obj.error_code !== 'string';
+
+    if (isLegacyRouteNotFound) {
+      return {
+        ok: false,
+        routeNotFound: true,
+        httpStatus: 404,
+        latencyMs,
+        secretRef: secretManagerRef,
+        resolvedVersion: null,
+        byteLength: null,
+        errorCode: 'LEGACY_GATEWAY_SECRET_CHECK_UNSUPPORTED',
+        errorMessage: 'Gateway does not expose /agy-internal/secret-check (HTTP 404).',
+        remediation: null,
+      };
+    }
+
+    const ok = typeof obj.ok === 'boolean' ? obj.ok : res.ok;
+    const resolvedVersion =
+      typeof obj.resolvedVersion === 'string' && obj.resolvedVersion.trim()
+        ? obj.resolvedVersion.trim()
+        : typeof obj.resolved_version === 'string' && obj.resolved_version.trim()
+          ? obj.resolved_version.trim()
+          : null;
+    const rawBytes = Number(obj.byteLength ?? obj.byte_length);
+    const byteLength = Number.isFinite(rawBytes) && rawBytes >= 0 ? Math.floor(rawBytes) : null;
+    const errorCode =
+      typeof obj.errorCode === 'string' && obj.errorCode.trim()
+        ? obj.errorCode.trim()
+        : typeof obj.error_code === 'string' && obj.error_code.trim()
+          ? obj.error_code.trim()
+          : null;
+    const rawErrMsg =
+      typeof obj.errorMessage === 'string'
+        ? obj.errorMessage
+        : typeof obj.error_message === 'string'
+          ? obj.error_message
+          : ok
+            ? null
+            : extractGatewayErrorMessage(obj, rawText, res.status);
+    const errorMessage = rawErrMsg ? sanitizeLiteLlmErrorSnippet(rawErrMsg, 400) : null;
+    const remediation =
+      typeof obj.remediation === 'string' && obj.remediation.trim()
+        ? sanitizeLiteLlmErrorSnippet(obj.remediation.trim(), 400)
+        : null;
+
+    return {
+      ok,
+      routeNotFound: false,
+      httpStatus: res.status,
+      latencyMs,
+      secretRef:
+        typeof obj.secretRef === 'string' && obj.secretRef.trim()
+          ? obj.secretRef.trim()
+          : secretManagerRef,
+      resolvedVersion,
+      byteLength,
+      errorCode,
+      errorMessage,
+      remediation,
+    };
+  }
+
+  /**
+   * Best-effort non-fatal invalidation of Gateway external secret cache & multi-worker DB router cache
+   * via `POST /agy-internal/cache-invalidate` (Master Key). Also clears local served-models cache.
+   */
+  public async invalidateGatewayCache(
+    opts: { secretManagerRef?: string; reloadRouter?: boolean } = {},
+  ): Promise<{ ok: boolean; routeNotFound?: boolean }> {
+    this.cachedServedModels = null;
+    if (!this.isRemote) {
+      return { ok: false };
+    }
+    try {
+      const res = await this.postLiteLlm('/agy-internal/cache-invalidate', opts, 5_000);
+      await res.text().catch(() => '');
+      if (res.status === 404) {
+        return { ok: false, routeNotFound: true };
+      }
+      return { ok: res.ok, routeNotFound: false };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  /**
+   * Persists a reusable encrypted credential inside LiteLLM OSS via `POST /credentials`
+   * so models can reference `litellm_credential_name: "agy-cred-<credentialId>"`.
+   * Gracefully returns `{ ok: false, unsupported: true }` if LiteLLM returns 404/405/501.
+   */
+  public async createCredential(
+    input: LiteLlmCreateCredentialInput,
+  ): Promise<LiteLlmCredentialOpResult> {
+    if (!this.isRemote) {
+      return {
+        ok: false,
+        credentialName: input.credentialName,
+        unsupported: true,
+      };
+    }
+
+    const body = {
+      credential_name: input.credentialName,
+      credential_values: input.credentialValues,
+      credential_info: input.credentialInfo ?? {},
+    };
+
+    try {
+      let res = await this.postLiteLlm('/credentials', body, 8_000);
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        await res.text().catch(() => '');
+        return {
+          ok: false,
+          credentialName: input.credentialName,
+          unsupported: true,
+        };
+      }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        if (res.status === 409 || /already exists|duplicate|unique/i.test(errText)) {
+          await this.deleteCredential(input.credentialName).catch(() => {});
+          res = await this.postLiteLlm('/credentials', body, 8_000);
+          if (res.ok) {
+            return { ok: true, credentialName: input.credentialName };
+          }
+          const retryErr = await res.text().catch(() => '');
+          return {
+            ok: false,
+            credentialName: input.credentialName,
+            error: sanitizeLiteLlmErrorSnippet(retryErr || `HTTP ${res.status}`, 250),
+          };
+        }
+        return {
+          ok: false,
+          credentialName: input.credentialName,
+          error: sanitizeLiteLlmErrorSnippet(errText || `HTTP ${res.status}`, 250),
+        };
+      }
+      await res.text().catch(() => '');
+      return { ok: true, credentialName: input.credentialName };
+    } catch (err) {
+      return {
+        ok: false,
+        credentialName: input.credentialName,
+        error: sanitizeLiteLlmErrorSnippet(
+          err instanceof Error ? err.message : String(err),
+          250,
+        ),
+      };
+    }
+  }
+
+  /**
+   * Removes a persisted credential from LiteLLM OSS via `DELETE /credentials/{name}`.
+   * Gracefully returns `{ deleted: false, unsupported: true }` if LiteLLM returns 404/405/501.
+   */
+  public async deleteCredential(
+    credentialName: string,
+  ): Promise<{ deleted: boolean; unsupported?: boolean }> {
+    if (!this.isRemote || !credentialName.trim()) {
+      return { deleted: false, unsupported: true };
+    }
+    try {
+      const res = await this.deleteLiteLlm(
+        `/credentials/${encodeURIComponent(credentialName.trim())}`,
+        8_000,
+      );
+      await res.text().catch(() => '');
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        return { deleted: false, unsupported: true };
+      }
+      return { deleted: res.ok };
+    } catch {
+      return { deleted: false };
+    }
+  }
+
+  /**
+   * Accurately checks whether the remote LiteLLM OSS Gateway has DB-backed model storage
+   * (`store_model_in_db`) active by inspecting `/model/info` DB markers and `/health/readiness`.
+   */
+  public async checkStoreModelInDb(
+    detailedModels?: LiteLlmDetailedModelInfo[] | null,
+  ): Promise<GatewayDbReadinessResult> {
+    if (!this.isRemote) {
+      return { storeModelInDb: false, dbConnected: false, detail: 'offline' };
+    }
+
+    const models = detailedModels !== undefined ? detailedModels : await this.listDetailedModels();
+    if (models && models.some((m) => m.isDbModel)) {
+      return { storeModelInDb: true, dbConnected: true };
+    }
+
+    try {
+      const res = await this.getLiteLlm('/health/readiness', 3_000);
+      if (res.ok) {
+        const raw = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        const dbStr = typeof raw.db === 'string' ? raw.db.trim() : '';
+        const explicitFlag = raw.store_model_in_db;
+        if (explicitFlag === false) {
+          return {
+            storeModelInDb: false,
+            dbConnected: !/not connected|disconnected|false|none/i.test(dbStr),
+            detail: 'general_settings.store_model_in_db is false',
+          };
+        }
+        if (dbStr && /not connected|disconnected|false|none/i.test(dbStr)) {
+          return {
+            storeModelInDb: false,
+            dbConnected: false,
+            detail: `LiteLLM DB status: ${dbStr}`,
+          };
+        }
+        if (explicitFlag === true || (dbStr && /connected/i.test(dbStr))) {
+          return { storeModelInDb: true, dbConnected: true, detail: dbStr || undefined };
+        }
+      } else {
+        await res.text().catch(() => '');
+      }
+    } catch {
+      // Ignore transient readiness endpoint failure and evaluate from detailedModels below
+    }
+
+    return {
+      storeModelInDb: false,
+      dbConnected: false,
+      detail:
+        models !== null
+          ? 'No DB-backed models detected and /health/readiness did not report a connected DB.'
+          : 'Gateway unreachable.',
+    };
   }
 
   /**

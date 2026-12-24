@@ -134,6 +134,7 @@ import {
   emptyAttribution,
   listUtcOffsetSteps,
   makeDefaultIdpConfig,
+  CredentialInUseError,
   makeDefaultOpsSettings,
   slugify,
   summarizeAttribution,
@@ -425,6 +426,11 @@ function defaultWireProtocolForProvider(provider: string): ModelWireProtocol {
     normalized === 'meta' ||
     normalized === 'mistral' ||
     normalized === 'deepseek' ||
+    normalized === 'qwen' ||
+    normalized === 'aws_bedrock' ||
+    normalized === 'groq' ||
+    normalized === 'together' ||
+    normalized === 'openrouter' ||
     normalized === 'azure_openai' ||
     normalized === 'custom_openai'
   ) {
@@ -491,6 +497,19 @@ function toProviderCredentialTestStatus(raw: unknown): 'passed' | 'failed' | nul
   return null;
 }
 
+function normalizeExtraHeadersRecord(
+  raw: Record<string, string> | null | undefined,
+): Record<string, string> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim();
+    if (!key) continue;
+    out[key] = String(v);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function mapModelRow(r: PgRow): ModelCatalogEntry {
   const rawPilotTeams = parseJson<unknown>(r.pilot_team_ids_json, []);
   const pilotTeamIds = Array.isArray(rawPilotTeams)
@@ -501,6 +520,11 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
     : [];
   const fallbackModelIds = r.fallback_model_ids_json
     ? normalizeStringList(parseJson<string[] | null>(r.fallback_model_ids_json, null))
+    : null;
+  const extraHeaders = r.extra_headers_json
+    ? normalizeExtraHeadersRecord(
+        parseJson<Record<string, string> | null>(r.extra_headers_json, null),
+      )
     : null;
   return {
     modelId: String(r.model_id),
@@ -523,6 +547,15 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
     vertexLocation: toNullStr(r.vertex_location),
     vertexEndpointId: toNullStr(r.vertex_endpoint_id),
     apiBase: toNullStr(r.api_base),
+    apiVersion: toNullStr(r.api_version),
+    awsRegion: toNullStr(r.aws_region),
+    extraHeaders,
+    authHeaderName: toNullStr(r.auth_header_name),
+    authHeaderPrefix:
+      r.auth_header_prefix === null || r.auth_header_prefix === undefined
+        ? null
+        : String(r.auth_header_prefix),
+    allowKeylessAuth: toBool(r.allow_keyless_auth),
     credentialId: toNullStr(r.credential_id),
     credentialName: toNullStr(r.credential_name),
     litellmModelId: toNullStr(r.litellm_model_id),
@@ -540,6 +573,8 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
       r.last_live_test_latency_ms === null || r.last_live_test_latency_ms === undefined
         ? null
         : toNum(r.last_live_test_latency_ms),
+    lastLiveTestError: toNullStr(r.last_live_test_error),
+    lastLiveTestRemediation: toNullStr(r.last_live_test_remediation),
     updatedAt: toIso(r.updated_at),
   };
 }
@@ -647,6 +682,11 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.allow_managed_vault_api_keys === undefined || r.allow_managed_vault_api_keys === null
         ? true
         : toBool(r.allow_managed_vault_api_keys),
+    allowPrivateVpcEndpoints:
+      r.allow_private_vpc_endpoints === undefined || r.allow_private_vpc_endpoints === null
+        ? false
+        : toBool(r.allow_private_vpc_endpoints),
+    allowedPrivateEndpointHosts: parseJson<string[]>(r.allowed_private_endpoint_hosts_json, []),
     defaultUserMonthlyUsdLimit:
       r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
         ? 100
@@ -2049,6 +2089,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         vertex_location            TEXT,
         vertex_endpoint_id         TEXT,
         api_base                   TEXT,
+        api_version                TEXT,
+        aws_region                 TEXT,
+        extra_headers_json         JSONB,
+        auth_header_name           TEXT,
+        auth_header_prefix         TEXT,
+        allow_keyless_auth         BOOLEAN NOT NULL DEFAULT FALSE,
         credential_id              TEXT,
         litellm_model_id           TEXT,
         lifecycle_status           TEXT NOT NULL DEFAULT 'active',
@@ -2062,6 +2108,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         last_live_test_at          TIMESTAMPTZ,
         last_live_test_status      TEXT,
         last_live_test_latency_ms  INT,
+        last_live_test_error       TEXT,
+        last_live_test_remediation TEXT,
         updated_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS deployment_backend TEXT NOT NULL DEFAULT 'vertex_model_garden_maas';
@@ -2071,6 +2119,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS vertex_location TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS vertex_endpoint_id TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS api_base TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS api_version TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS aws_region TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS extra_headers_json JSONB;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS auth_header_name TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS auth_header_prefix TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS allow_keyless_auth BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS credential_id TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS litellm_model_id TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS lifecycle_status TEXT NOT NULL DEFAULT 'active';
@@ -2084,42 +2138,40 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_at TIMESTAMPTZ;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_status TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_latency_ms INT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_error TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_remediation TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS fallback_model_ids_json JSONB;
-      UPDATE model_catalog
-         SET wire_protocol = 'anthropic'
-       WHERE LOWER(provider) = 'anthropic'
-         AND wire_protocol = 'genai';
-      UPDATE model_catalog
-         SET wire_protocol = 'openai'
-       WHERE LOWER(provider) IN ('openai', 'xai', 'meta', 'mistral', 'deepseek', 'azure_openai', 'custom_openai')
-         AND wire_protocol = 'genai';
 
       CREATE TABLE IF NOT EXISTS ops_settings (
-        id                           TEXT PRIMARY KEY,
-        model_armor_mode             TEXT NOT NULL,
-        model_armor_template_id      TEXT NOT NULL,
-        fail_closed_on_redis_error   BOOLEAN NOT NULL DEFAULT TRUE,
-        slack_webhook_url            TEXT,
-        teams_webhook_url            TEXT,
-        alert_email_recipients_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
-        default_reset_timezone       TEXT NOT NULL DEFAULT 'UTC',
-        gateway_public_host          TEXT NOT NULL,
-        control_plane_host           TEXT NOT NULL,
-        prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
-        auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
-        allow_phase1_static_keys     BOOLEAN NOT NULL DEFAULT TRUE,
-        allow_managed_vault_api_keys BOOLEAN NOT NULL DEFAULT TRUE,
-        bq_billing_export_table      TEXT,
-        bq_agy_vertex_direct_table   TEXT,
-        bq_agy_vertex_audit_table    TEXT,
-        updated_by                   TEXT,
-        updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        id                                  TEXT PRIMARY KEY,
+        model_armor_mode                    TEXT NOT NULL,
+        model_armor_template_id             TEXT NOT NULL,
+        fail_closed_on_redis_error          BOOLEAN NOT NULL DEFAULT TRUE,
+        slack_webhook_url                   TEXT,
+        teams_webhook_url                   TEXT,
+        alert_email_recipients_json         JSONB NOT NULL DEFAULT '[]'::jsonb,
+        default_reset_timezone              TEXT NOT NULL DEFAULT 'UTC',
+        gateway_public_host                 TEXT NOT NULL,
+        control_plane_host                  TEXT NOT NULL,
+        prompt_audit_retention_days         INT NOT NULL DEFAULT 90,
+        auto_downgrade_enabled              BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_phase1_static_keys            BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_managed_vault_api_keys        BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_private_vpc_endpoints         BOOLEAN NOT NULL DEFAULT FALSE,
+        allowed_private_endpoint_hosts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        bq_billing_export_table             TEXT,
+        bq_agy_vertex_direct_table          TEXT,
+        bq_agy_vertex_audit_table           TEXT,
+        updated_by                          TEXT,
+        updated_at                          TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_billing_export_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_direct_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_audit_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_phase1_static_keys BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_managed_vault_api_keys BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_private_vpc_endpoints BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allowed_private_endpoint_hosts_json JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 100;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_daily_usd_limit NUMERIC(12, 4) DEFAULT 25;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS seat_benchmark_usd_per_user NUMERIC(12, 4) NOT NULL DEFAULT 30;
@@ -3646,6 +3698,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       new Set((input.pilotTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
     );
     const fallbackModelIds = normalizeStringList(input.fallbackModelIds);
+    const extraHeaders = normalizeExtraHeadersRecord(input.extraHeaders);
     await this.query(
       `INSERT INTO model_catalog (
          model_id, display_name, provider, tier, enabled,
@@ -3654,11 +3707,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          downgrade_target_model_id, fallback_model_ids_json,
          deployment_backend, wire_protocol, upstream_model_id,
          vertex_project, vertex_location, vertex_endpoint_id,
-         api_base, credential_id, litellm_model_id,
+         api_base, api_version, aws_region,
+         extra_headers_json, auth_header_name, auth_header_prefix, allow_keyless_auth,
+         credential_id, litellm_model_id,
          lifecycle_status, egress_boundary, billing_reconciliation,
          pilot_team_ids_json, deprecation_notice, replacement_model_id,
          compliance_approved_by, compliance_approved_at,
          last_live_test_at, last_live_test_status, last_live_test_latency_ms,
+         last_live_test_error, last_live_test_remediation,
          updated_at
        ) VALUES (
          $1, $2, $3, $4, $5,
@@ -3668,10 +3724,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          $14, $15, $16,
          $17, $18, $19,
          $20, $21, $22,
-         $23, $24, $25,
-         $26::jsonb, $27, $28,
-         $29, $30::timestamptz,
-         $31::timestamptz, $32, $33,
+         $23::jsonb, $24, $25, $26,
+         $27, $28,
+         $29, $30, $31,
+         $32::jsonb, $33, $34,
+         $35, $36::timestamptz,
+         $37::timestamptz, $38, $39,
+         $40, $41,
          NOW()
        )`,
       [
@@ -3695,6 +3754,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         toTrimmedNull(input.vertexLocation),
         toTrimmedNull(input.vertexEndpointId),
         toTrimmedNull(input.apiBase),
+        toTrimmedNull(input.apiVersion),
+        toTrimmedNull(input.awsRegion),
+        extraHeaders ? JSON.stringify(extraHeaders) : null,
+        toTrimmedNull(input.authHeaderName),
+        input.authHeaderPrefix !== undefined ? input.authHeaderPrefix : null,
+        Boolean(input.allowKeylessAuth),
         toTrimmedNull(input.credentialId),
         toTrimmedNull(input.litellmModelId),
         input.lifecycleStatus ?? 'active',
@@ -3710,6 +3775,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         typeof input.lastLiveTestLatencyMs === 'number'
           ? Math.round(input.lastLiveTestLatencyMs)
           : null,
+        toTrimmedNull(input.lastLiveTestError),
+        toTrimmedNull(input.lastLiveTestRemediation),
       ],
     );
     return (await this.getModel(input.modelId))!;
@@ -3729,6 +3796,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.fallbackModelIds !== undefined
         ? normalizeStringList(input.fallbackModelIds)
         : (existing.fallbackModelIds ?? null);
+    const nextExtraHeaders =
+      input.extraHeaders !== undefined
+        ? normalizeExtraHeadersRecord(input.extraHeaders)
+        : (existing.extraHeaders ?? null);
     const nextLatencyMs =
       input.lastLiveTestLatencyMs !== undefined
         ? input.lastLiveTestLatencyMs
@@ -3742,13 +3813,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            fallback_model_ids_json = $12::jsonb,
            deployment_backend = $13, wire_protocol = $14, upstream_model_id = $15,
            vertex_project = $16, vertex_location = $17, vertex_endpoint_id = $18,
-           api_base = $19, credential_id = $20, litellm_model_id = $21,
-           lifecycle_status = $22, egress_boundary = $23, billing_reconciliation = $24,
-           pilot_team_ids_json = $25::jsonb, deprecation_notice = $26, replacement_model_id = $27,
-           compliance_approved_by = $28, compliance_approved_at = $29::timestamptz,
-           last_live_test_at = $30::timestamptz, last_live_test_status = $31,
-           last_live_test_latency_ms = $32, updated_at = NOW()
-       WHERE model_id = $33`,
+           api_base = $19, api_version = $20, aws_region = $21,
+           extra_headers_json = $22::jsonb, auth_header_name = $23,
+           auth_header_prefix = $24, allow_keyless_auth = $25,
+           credential_id = $26, litellm_model_id = $27,
+           lifecycle_status = $28, egress_boundary = $29, billing_reconciliation = $30,
+           pilot_team_ids_json = $31::jsonb, deprecation_notice = $32, replacement_model_id = $33,
+           compliance_approved_by = $34, compliance_approved_at = $35::timestamptz,
+           last_live_test_at = $36::timestamptz, last_live_test_status = $37,
+           last_live_test_latency_ms = $38, last_live_test_error = $39,
+           last_live_test_remediation = $40, updated_at = NOW()
+       WHERE model_id = $41`,
       [
         input.displayName ?? existing.displayName,
         input.provider ?? existing.provider,
@@ -3781,6 +3856,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.apiBase !== undefined
           ? toTrimmedNull(input.apiBase)
           : (existing.apiBase ?? null),
+        input.apiVersion !== undefined
+          ? toTrimmedNull(input.apiVersion)
+          : (existing.apiVersion ?? null),
+        input.awsRegion !== undefined
+          ? toTrimmedNull(input.awsRegion)
+          : (existing.awsRegion ?? null),
+        nextExtraHeaders ? JSON.stringify(nextExtraHeaders) : null,
+        input.authHeaderName !== undefined
+          ? toTrimmedNull(input.authHeaderName)
+          : (existing.authHeaderName ?? null),
+        input.authHeaderPrefix !== undefined
+          ? input.authHeaderPrefix
+          : (existing.authHeaderPrefix ?? null),
+        input.allowKeylessAuth !== undefined
+          ? Boolean(input.allowKeylessAuth)
+          : Boolean(existing.allowKeylessAuth),
         input.credentialId !== undefined
           ? toTrimmedNull(input.credentialId)
           : (existing.credentialId ?? null),
@@ -3810,6 +3901,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           ? input.lastLiveTestStatus
           : (existing.lastLiveTestStatus ?? null),
         typeof nextLatencyMs === 'number' ? Math.round(nextLatencyMs) : null,
+        input.lastLiveTestError !== undefined
+          ? toTrimmedNull(input.lastLiveTestError)
+          : (existing.lastLiveTestError ?? null),
+        input.lastLiveTestRemediation !== undefined
+          ? toTrimmedNull(input.lastLiveTestRemediation)
+          : (existing.lastLiveTestRemediation ?? null),
         modelId,
       ],
     );
@@ -3944,18 +4041,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async deleteProviderCredential(credentialId: string): Promise<boolean> {
     return this.withTransaction(async () => {
+      const boundRes = await this.query(
+        'SELECT model_id FROM model_catalog WHERE credential_id = $1 ORDER BY model_id ASC FOR SHARE',
+        [credentialId],
+      );
+      if (boundRes.rows.length > 0) {
+        throw new CredentialInUseError(
+          credentialId,
+          boundRes.rows.map((r) => String(r.model_id)),
+        );
+      }
       const res = await this.query(
         'DELETE FROM provider_credentials WHERE credential_id = $1',
         [credentialId],
       );
-      const deleted = (res.rowCount ?? 0) > 0;
-      if (deleted) {
-        await this.query(
-          'UPDATE model_catalog SET credential_id = NULL, updated_at = NOW() WHERE credential_id = $1',
-          [credentialId],
-        );
-      }
-      return deleted;
+      return (res.rowCount ?? 0) > 0;
     });
   }
 
@@ -3994,6 +4094,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       allowManagedVaultApiKeys:
         input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
+      allowPrivateVpcEndpoints:
+        input.allowPrivateVpcEndpoints ?? current.allowPrivateVpcEndpoints ?? false,
+      allowedPrivateEndpointHosts:
+        input.allowedPrivateEndpointHosts !== undefined
+          ? input.allowedPrivateEndpointHosts
+          : (current.allowedPrivateEndpointHosts ?? []),
       defaultUserMonthlyUsdLimit:
         input.defaultUserMonthlyUsdLimit !== undefined
           ? input.defaultUserMonthlyUsdLimit
@@ -4110,6 +4216,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          default_reset_timezone, gateway_public_host, control_plane_host,
          prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
          allow_managed_vault_api_keys,
+         allow_private_vpc_endpoints, allowed_private_endpoint_hosts_json,
          default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
          seat_price_confirmed, cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
          bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
@@ -4121,7 +4228,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
          min_client_version, billing_cycle_start_day, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, NOW())
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -4136,6 +4243,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          auto_downgrade_enabled = EXCLUDED.auto_downgrade_enabled,
          allow_phase1_static_keys = EXCLUDED.allow_phase1_static_keys,
          allow_managed_vault_api_keys = EXCLUDED.allow_managed_vault_api_keys,
+         allow_private_vpc_endpoints = EXCLUDED.allow_private_vpc_endpoints,
+         allowed_private_endpoint_hosts_json = EXCLUDED.allowed_private_endpoint_hosts_json,
          default_user_monthly_usd_limit = EXCLUDED.default_user_monthly_usd_limit,
          default_user_daily_usd_limit = EXCLUDED.default_user_daily_usd_limit,
          seat_benchmark_usd_per_user = EXCLUDED.seat_benchmark_usd_per_user,
@@ -4187,6 +4296,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.autoDowngradeEnabled,
         next.allowPhase1StaticKeys,
         next.allowManagedVaultApiKeys ?? true,
+        next.allowPrivateVpcEndpoints ?? false,
+        JSON.stringify(next.allowedPrivateEndpointHosts ?? []),
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.seatBenchmarkUsdPerUser ?? 30,

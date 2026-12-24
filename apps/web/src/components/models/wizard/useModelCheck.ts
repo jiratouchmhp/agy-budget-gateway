@@ -3,41 +3,56 @@ import type { ModelCandidateTestResponse } from '@agy/shared';
 import { testCandidateModel } from '../../../api/client';
 import type { Tone } from '../../ui/tones';
 import { DEFAULT_PROBE_PROMPT } from './constants';
-import { deploymentBackendFor, formatCountdown } from './logic';
+import {
+  canonicalizeHeaderRows,
+  deploymentBackendFor,
+  formatCountdown,
+  hashSecretFull,
+  normalizeDedicatedEndpointDns,
+  parseExtraHeaders,
+} from './logic';
 import type { WizardForm, WizardStep } from './types';
 
-/** Changes whenever anything from steps 1 to 3 changes, so an old result never counts for a new model. */
-function fingerprintOf(form: WizardForm): string {
+/**
+ * Routing & auth fingerprint (matching backend `MODEL_ROUTING_FIELDS` + `modelId`).
+ * Metadata-only edits (display name, tier, pricing, downgrade target) do NOT invalidate a passed check,
+ * while ANY edit to routing, auth, headers, or the full `oneTimeKey` (including middle characters) ALWAYS does.
+ */
+export function fingerprintOf(form: WizardForm): string {
   const key = form.oneTimeKey.trim();
+  const external = form.sourceChoice === 'external_provider_key';
+  const dedicated = form.sourceChoice === 'vertex_dedicated_endpoint';
+  const apiBaseNormalized = dedicated
+    ? normalizeDedicatedEndpointDns(form.apiBase)
+    : external
+      ? form.apiBase.trim().replace(/\/+$/, '')
+      : '';
   return JSON.stringify([
     form.sourceChoice,
+    deploymentBackendFor(form.sourceChoice, form.provider),
     form.provider,
-    form.tier,
     form.modelId.trim().toLowerCase(),
-    form.displayName.trim(),
     form.upstreamModelId.trim(),
-    form.vertexProject.trim().toLowerCase(),
-    form.vertexLocation.trim().toLowerCase(),
-    form.vertexEndpointId.trim(),
-    form.apiBase.trim().replace(/\/+$/, ''),
+    external ? '' : form.vertexProject.trim().toLowerCase(),
+    external ? '' : form.vertexLocation.trim().toLowerCase(),
+    dedicated ? form.vertexEndpointId.trim() : '',
+    apiBaseNormalized,
+    external && form.provider === 'azure_openai' ? form.apiVersion.trim() : '',
+    external && form.provider === 'aws_bedrock' ? form.awsRegion.trim().toLowerCase() : '',
     form.wireProtocol,
-    form.credentialId.trim(),
-    key.length,
-    key.length >= 4 ? `${key.slice(0, 2)}:${key.slice(-2)}` : '',
-    form.inputUsd.trim(),
-    form.outputUsd.trim(),
-    form.cachedUsd.trim(),
-    form.thinkingUsd.trim(),
-    form.longThreshold.trim(),
-    form.longMultiplier.trim(),
-    form.downgradeTarget.trim(),
+    external && !(form.provider === 'custom_openai' && form.allowKeylessAuth) ? form.credentialId.trim() : '',
+    external && form.provider === 'custom_openai' ? Boolean(form.allowKeylessAuth) : false,
+    external ? canonicalizeHeaderRows(form.extraHeaders) : '',
+    external ? form.authHeaderName.trim().toLowerCase() : '',
+    external ? form.authHeaderPrefix : '',
+    external ? hashSecretFull(key) : '',
   ]);
 }
 
 function requestFor(form: WizardForm, probePrompt: string, keysAllowed: boolean): Record<string, unknown> {
   const price = (text: string, fallback: number) => (Number.isFinite(Number(text)) ? Number(text) : fallback);
   const payload: Record<string, unknown> = {
-    modelId: form.modelId.trim(),
+    modelId: form.modelId.trim().toLowerCase(),
     displayName: form.displayName.trim() || form.modelId.trim(),
     provider: form.provider,
     tier: form.tier,
@@ -53,13 +68,25 @@ function requestFor(form: WizardForm, probePrompt: string, keysAllowed: boolean)
     upstreamModelId: form.upstreamModelId.trim() || null,
   };
   if (form.sourceChoice === 'external_provider_key') {
+    const keyless = form.provider === 'custom_openai' && form.allowKeylessAuth;
+    const { headers } = parseExtraHeaders(form.extraHeaders);
     payload.apiBase = form.apiBase.trim() || null;
-    payload.credentialId = form.credentialId.trim() || null;
-    if (keysAllowed && form.oneTimeKey.trim()) payload.inlineApiKey = form.oneTimeKey.trim();
+    payload.apiVersion = form.provider === 'azure_openai' ? form.apiVersion.trim() || null : null;
+    payload.awsRegion = form.provider === 'aws_bedrock' ? form.awsRegion.trim() || null : null;
+    payload.extraHeaders = headers;
+    payload.authHeaderName = form.authHeaderName.trim() || null;
+    payload.authHeaderPrefix = form.authHeaderPrefix !== '' ? form.authHeaderPrefix : null;
+    payload.allowKeylessAuth = keyless;
+    payload.credentialId = keyless ? null : form.credentialId.trim() || null;
+    if (!keyless && keysAllowed && form.oneTimeKey.trim()) payload.inlineApiKey = form.oneTimeKey.trim();
     return payload;
   }
   const dedicated = form.sourceChoice === 'vertex_dedicated_endpoint';
-  if (dedicated) payload.vertexEndpointId = form.vertexEndpointId.trim() || null;
+  if (dedicated) {
+    payload.vertexEndpointId = form.vertexEndpointId.trim() || null;
+    const dedicatedDns = normalizeDedicatedEndpointDns(form.apiBase);
+    payload.apiBase = dedicatedDns || null;
+  }
   payload.vertexProject = form.vertexProject.trim() || null;
   payload.vertexLocation = form.vertexLocation.trim() || (dedicated ? 'us-central1' : 'global');
   return payload;
@@ -87,6 +114,8 @@ export function useModelCheck({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [draftChosen, setDraftChosen] = useState(false);
   const autoRunFor = useRef<string | null>(null);
+  const requestIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const fingerprint = useMemo(() => fingerprintOf(form), [form]);
   const stale = Boolean(testedFingerprint && testedFingerprint !== fingerprint);
@@ -111,22 +140,48 @@ export function useModelCheck({
     if (stale) setDraftChosen(false);
   }, [stale]);
 
+  // Abort any in-flight check when the wizard closes or unmounts.
+  useEffect(() => {
+    if (!open) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      requestIdRef.current += 1;
+      setRunning(false);
+    }
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [open]);
+
   const run = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+
     autoRunFor.current = fingerprint;
     setRunning(true);
     setError(null);
     setDraftChosen(false);
     try {
-      const res = await testCandidateModel(requestFor(form, probePrompt, keysAllowed));
+      const res = await testCandidateModel(requestFor(form, probePrompt, keysAllowed), {
+        signal: controller.signal,
+      });
+      if (reqId !== requestIdRef.current || controller.signal.aborted) return;
       setResult(res);
       setTestedFingerprint(fingerprint);
       setNowMs(Date.now());
     } catch (err) {
+      if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setError(err instanceof Error ? err.message : 'The checks could not run.');
       setResult(null);
       setTestedFingerprint(null);
     } finally {
-      setRunning(false);
+      if (reqId === requestIdRef.current) {
+        setRunning(false);
+      }
     }
   }, [fingerprint, form, probePrompt, keysAllowed]);
 
@@ -137,6 +192,10 @@ export function useModelCheck({
   }, [open, step, running, result, stale, fingerprint, run]);
 
   const reset = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    requestIdRef.current += 1;
+    setRunning(false);
     setProbePrompt(DEFAULT_PROBE_PROMPT);
     setResult(null);
     setError(null);
@@ -175,6 +234,8 @@ export function useModelCheck({
     result,
     error,
     passed,
+    expired,
+    stale,
     token: passed ? (result?.verificationToken ?? null) : null,
     remaining: formatCountdown(remainingSec),
     counts,

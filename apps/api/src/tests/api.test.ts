@@ -259,21 +259,40 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
       }).costMicroUsd,
     ).toBe(1_120_000);
 
-    // Add a new model & disable an existing model
+    // Add a new model (passing mandatory pre-flight verification) & disable an existing model
+    const candidatePayload = {
+      modelId: 'grok-4-enterprise',
+      displayName: 'Grok 4 Enterprise (Model Garden)',
+      provider: 'xai',
+      tier: 'frontier',
+      deploymentBackend: 'vertex_model_garden_maas',
+      upstreamModelId: 'vertex_ai/xai/grok-4-enterprise',
+      inputUsdPer1m: 5.0,
+      outputUsdPer1m: 25.0,
+      cachedInputUsdPer1m: 0.5,
+      thinkingOutputUsdPer1m: 25.0,
+    };
+    const testCandidateRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models/test-candidate',
+      payload: candidatePayload,
+    });
+    expect(testCandidateRes.statusCode).toBe(200);
+    const candidateVerification = testCandidateRes.json() as {
+      canPublish: boolean;
+      verificationToken: string | null;
+    };
+    expect(candidateVerification.canPublish).toBe(true);
+    expect(candidateVerification.verificationToken).toBeTruthy();
+
     const addModelRes = await app.inject({
       method: 'POST',
       url: '/api/v1/models',
       payload: {
-        modelId: 'grok-4-enterprise',
-        displayName: 'Grok 4 Enterprise (Model Garden)',
-        provider: 'xai',
-        tier: 'frontier',
+        ...candidatePayload,
         enabled: true,
-        inputUsdPer1m: 5.0,
-        outputUsdPer1m: 25.0,
-        cachedInputUsdPer1m: 0.5,
-        thinkingOutputUsdPer1m: 25.0,
         downgradeTargetModelId: 'gemini-4-hydrogen',
+        verificationToken: candidateVerification.verificationToken,
       },
     });
     expect(addModelRes.statusCode).toBe(201);

@@ -299,12 +299,16 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       max_instance_count = 20
     }
 
+    # ALL_TRAFFIC routes external model provider calls through Cloud NAT (matching
+    # Control Plane egress) so pre-flight probes and live Gateway traffic share the
+    # same deterministic outbound IP for upstream allowlists, while GCP APIs and
+    # internal services remain on Private Google Access.
     vpc_access {
       network_interfaces {
         network    = var.vpc_name
         subnetwork = var.subnet_name
       }
-      egress = var.access_mode == "internal_vpc" ? "ALL_TRAFFIC" : "PRIVATE_RANGES_ONLY"
+      egress = "ALL_TRAFFIC"
     }
 
     volumes {

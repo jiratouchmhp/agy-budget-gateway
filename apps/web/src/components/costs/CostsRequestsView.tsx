@@ -66,9 +66,25 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
 
   const { buNames, teamNames } = useMemo(() => buildTreeNameLookups(tree), [tree]);
   const modelNames = useMemo(() => buildModelNameLookup(models), [models]);
+  const eventModelIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ev of events) {
+      if (ev.servedModel) ids.add(ev.servedModel);
+      if (ev.requestedModel) ids.add(ev.requestedModel);
+    }
+    return ids;
+  }, [events]);
   const sortedModels = useMemo(
-    () => [...models].sort((a, b) => a.displayName.localeCompare(b.displayName)),
-    [models],
+    () =>
+      models
+        .filter(
+          (m) =>
+            (m.lifecycleStatus ?? 'active') !== 'draft' ||
+            m.modelId === modelFilter ||
+            eventModelIds.has(m.modelId),
+        )
+        .sort((a, b) => a.displayName.localeCompare(b.displayName)),
+    [models, modelFilter, eventModelIds],
   );
 
   const buId = scope.scopeType === 'bu' ? scope.scopeId : undefined;

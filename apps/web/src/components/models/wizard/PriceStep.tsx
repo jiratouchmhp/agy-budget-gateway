@@ -1,7 +1,7 @@
 import { ArrowRight, BarChart3, CircleDollarSign, Gauge, Receipt, TrendingDown } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { ModelCatalogEntry, ModelProvider } from '@agy/shared';
-import { computeCostBreakdown } from '@agy/shared';
+import { computeCostBreakdown, isModelConnectionComplete, isModelSelectableForRouting } from '@agy/shared';
 import { cn } from '../../../utils/cn';
 import { formatCurrency, formatModelRate, formatTierLabel, pluralize } from '../../../utils/format';
 import { ModelVendorIcon } from '../../icons/BrandIcons';
@@ -64,7 +64,10 @@ function PriceComparison({ wizard }: { wizard: ModelWizard }) {
   const [kind, setKind] = useState<PriceKind>('output');
   const { typed, of, word } = KINDS[kind];
   const price = priceOf(form[typed]);
-  const others = useMemo(() => existingModels.filter((m) => m.enabled), [existingModels]);
+  const others = useMemo(
+    () => existingModels.filter((m) => isModelConnectionComplete(m)),
+    [existingModels],
+  );
 
   if (others.length === 0) return null;
 
@@ -176,9 +179,9 @@ function CheaperModel({ wizard }: { wizard: ModelWizard }) {
   const { form, setForm, existingModels } = wizard;
   const own = form.modelId.trim();
   const candidates = useMemo(() => {
-    const rank = (m: ModelCatalogEntry) => (m.enabled && (m.tier === 'flash' || m.tier === 'flash_lite') ? 0 : 1);
+    const rank = (m: ModelCatalogEntry) => (m.tier === 'flash' || m.tier === 'flash_lite' ? 0 : 1);
     return existingModels
-      .filter((m) => m.modelId !== own)
+      .filter((m) => m.modelId !== own && isModelSelectableForRouting(m))
       .sort((a, b) => rank(a) - rank(b) || a.displayName.localeCompare(b.displayName));
   }, [existingModels, own]);
   const target = candidates.find((m) => m.modelId === form.downgradeTarget);

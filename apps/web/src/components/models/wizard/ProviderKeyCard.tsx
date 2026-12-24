@@ -1,10 +1,11 @@
-import { CheckCircle2, KeyRound, Lock, Play, Plus, ServerCog, ShieldAlert, X, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, KeyRound, Lock, Play, Plus, ServerCog, ShieldAlert, ShieldCheck, X, XCircle } from 'lucide-react';
 import { cn } from '../../../utils/cn';
 import { formatLatency, formatProviderLabel } from '../../../utils/format';
 import { Card } from '../../ui/Card';
 import { Chip, IconTile } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
 import { EXTERNAL_PROVIDERS } from './constants';
+import { isCredentialSelectable } from './logic';
 import { ChoiceGroup, Field, Notice, PickMark, SecretInput, VendorPicker, pickable } from './parts';
 import type { ModelWizard } from './useModelWizard';
 
@@ -18,7 +19,7 @@ const STATUS_CHIP = {
 /** Adds a provider key without leaving the wizard. */
 function NewKeyForm({ wizard }: { wizard: ModelWizard }) {
   const { newKey, form, sources } = wizard;
-  const { fields, set, chooseStore, test, save, testing, saving, testResult, error } = newKey;
+  const { fields, set, chooseStore, test, save, testing, saving, testResult, stale, error } = newKey;
   const inSecretManager = fields.storageMode === 'gcp_secret_manager';
   const { keysAllowed, readiness } = sources;
   const stores = [
@@ -146,6 +147,10 @@ function NewKeyForm({ wizard }: { wizard: ModelWizard }) {
         <Notice tone="good" icon={CheckCircle2} title={`The key works (${formatLatency(testResult.latencyMs)})`}>
           {testResult.message}
         </Notice>
+      ) : stale ? (
+        <Notice tone="warn" icon={AlertTriangle} title="Key details changed">
+          Test the key again before saving to confirm it still works.
+        </Notice>
       ) : null}
 
       <div className="flex flex-wrap justify-end gap-2">
@@ -178,11 +183,13 @@ function NewKeyForm({ wizard }: { wizard: ModelWizard }) {
 export function ProviderKeyCard({ wizard }: { wizard: ModelWizard }) {
   const { form, setForm, sources, credential, newKey, chooseExternalProvider, chooseCredential } = wizard;
   const { credentials, loadingCredentials, keysAllowed } = sources;
-  // Keys of the chosen provider first.
-  const sorted = [...credentials].sort(
-    (a, b) =>
-      Number(a.provider !== form.provider) - Number(b.provider !== form.provider) || a.name.localeCompare(b.name),
-  );
+  const keyless = form.provider === 'custom_openai' && form.allowKeylessAuth;
+
+  // Strictly filter credentials to matching provider + active + unexpired + allowed storage mode.
+  const selectable = credentials
+    .filter((c) => isCredentialSelectable(c, form.provider, keysAllowed))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
   const status = credential
     ? (STATUS_CHIP[credential.status as keyof typeof STATUS_CHIP] ?? STATUS_CHIP.unverified)
     : null;
@@ -199,88 +206,103 @@ export function ProviderKeyCard({ wizard }: { wizard: ModelWizard }) {
           onChange={chooseExternalProvider}
         />
 
-        <div className="flex flex-wrap items-end gap-2">
-          <Field
-            id="wiz-ext-credential"
-            label="Provider key"
-            info="Saved keys are managed under Models, Provider keys."
-            className="min-w-[220px] flex-1"
-          >
-            <select
-              id="wiz-ext-credential"
-              data-testid="wiz-ext-credential"
-              disabled={loadingCredentials}
-              value={form.credentialId}
-              onChange={(e) => chooseCredential(e.target.value)}
-              className="ledger-input"
-            >
-              <option value="">
-                {loadingCredentials ? 'Loading keys…' : sorted.length === 0 ? 'No keys yet' : 'Choose a key'}
-              </option>
-              {sorted.map((c) => (
-                <option key={c.credentialId} value={c.credentialId}>
-                  {c.name} ({formatProviderLabel(c.provider)},{' '}
-                  {c.storageMode === 'gcp_secret_manager' ? 'Secret Manager' : (c.maskedKeyPreview ?? 'in the gateway')})
-                </option>
-              ))}
-            </select>
-          </Field>
-          <button
-            type="button"
-            data-testid="btn-toggle-inline-credential"
-            aria-expanded={newKey.open}
-            onClick={newKey.toggle}
-            className="ledger-btn-secondary"
-          >
-            {newKey.open ? (
-              <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            )}
-            {newKey.open ? 'Cancel' : 'Add a key'}
-          </button>
-        </div>
-
-        {credential && status ? (
-          <div className="anim-fade flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-line bg-paper px-3 py-2.5">
-            <VendorMark provider={credential.provider} size={30} />
-            <div className="min-w-0 flex-[1_1_180px]">
-              <p className="text-small font-semibold break-words text-ink">{credential.name}</p>
-              <p className="font-mono-tabular text-caption break-all text-mid">
-                {credential.secretManagerRef || credential.maskedKeyPreview || 'Hidden'}
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              <Chip>{inGateway ? 'In the gateway' : 'Secret Manager'}</Chip>
-              <Chip tone={status.tone}>{status.label}</Chip>
-            </div>
-          </div>
-        ) : null}
-
-        {inGateway && keysAllowed && !newKey.open ? (
-          <div className="anim-fade rounded-xl border border-status-alert-border bg-warn-soft p-3">
-            <div className="flex items-start gap-2.5">
-              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" strokeWidth={1.75} aria-hidden="true" />
-              <div className="min-w-0 flex-1">
-                <Field
-                  id="wiz-ephemeral-vault-key"
-                  label="Paste this key once more"
-                  info="Keys stored in the gateway cannot be read back, so the checks and the new model need it again. It is used once and not kept here. A key in Secret Manager works for many models without this."
+        {keyless ? (
+          <Notice tone="good" icon={ShieldCheck} title="Keyless internal VPC mode enabled">
+            No API key will be sent. Requests go directly to your custom VPC endpoint.
+          </Notice>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-end gap-2">
+              <Field
+                id="wiz-ext-credential"
+                label={`${formatProviderLabel(form.provider)} key`}
+                info="Only active, unexpired keys for the selected provider are shown. Manage all keys under Models, Provider keys."
+                className="min-w-[220px] flex-1"
+              >
+                <select
+                  id="wiz-ext-credential"
+                  data-testid="wiz-ext-credential"
+                  disabled={loadingCredentials}
+                  value={form.credentialId}
+                  onChange={(e) => chooseCredential(e.target.value)}
+                  className="ledger-input"
                 >
-                  <SecretInput
-                    id="wiz-ephemeral-vault-key"
-                    testId="wiz-ephemeral-vault-key"
-                    placeholder="Only if the checks ask for it"
-                    value={form.oneTimeKey}
-                    onChange={(oneTimeKey) => setForm({ oneTimeKey })}
-                  />
-                </Field>
-              </div>
+                  <option value="">
+                    {loadingCredentials
+                      ? 'Loading keys…'
+                      : selectable.length === 0
+                        ? `No active ${formatProviderLabel(form.provider)} keys yet`
+                        : 'Choose a key'}
+                  </option>
+                  {selectable.map((c) => (
+                    <option key={c.credentialId} value={c.credentialId}>
+                      {c.name} (
+                      {c.storageMode === 'gcp_secret_manager'
+                        ? 'Secret Manager'
+                        : (c.maskedKeyPreview ?? 'in the gateway')}
+                      )
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <button
+                type="button"
+                data-testid="btn-toggle-inline-credential"
+                aria-expanded={newKey.open}
+                onClick={newKey.toggle}
+                className="ledger-btn-secondary"
+              >
+                {newKey.open ? (
+                  <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                )}
+                {newKey.open ? 'Cancel' : 'Add a key'}
+              </button>
             </div>
-          </div>
-        ) : null}
 
-        {newKey.open ? <NewKeyForm wizard={wizard} /> : null}
+            {credential && status ? (
+              <div className="anim-fade flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-line bg-paper px-3 py-2.5">
+                <VendorMark provider={credential.provider} size={30} />
+                <div className="min-w-0 flex-[1_1_180px]">
+                  <p className="text-small font-semibold break-words text-ink">{credential.name}</p>
+                  <p className="font-mono-tabular text-caption break-all text-mid">
+                    {credential.secretManagerRef || credential.maskedKeyPreview || 'Hidden'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <Chip>{inGateway ? 'In the gateway' : 'Secret Manager'}</Chip>
+                  <Chip tone={status.tone}>{status.label}</Chip>
+                </div>
+              </div>
+            ) : null}
+
+            {inGateway && keysAllowed && !newKey.open ? (
+              <div className="anim-fade rounded-xl border border-status-alert-border bg-warn-soft p-3">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" strokeWidth={1.75} aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <Field
+                      id="wiz-ephemeral-vault-key"
+                      label="Paste this key once more (optional for saved vault keys)"
+                      info="Only needed if this legacy vault key was created before gateway credential persistence. Used once in memory and never stored here."
+                    >
+                      <SecretInput
+                        id="wiz-ephemeral-vault-key"
+                        testId="wiz-ephemeral-vault-key"
+                        placeholder="Only if the checks ask for it"
+                        value={form.oneTimeKey}
+                        onChange={(oneTimeKey) => setForm({ oneTimeKey })}
+                      />
+                    </Field>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {newKey.open ? <NewKeyForm wizard={wizard} /> : null}
+          </>
+        )}
       </div>
     </Card>
   );

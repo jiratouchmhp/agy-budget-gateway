@@ -4,6 +4,7 @@ output "gateway_sa_email" {
   depends_on = [
     google_project_iam_member.gateway_iam,
     google_secret_manager_secret_iam_member.gateway_secret_access,
+    google_secret_manager_secret_iam_member.gateway_external_provider_secret_access,
   ]
 }
 
@@ -13,6 +14,7 @@ output "control_plane_sa_email" {
   depends_on = [
     google_project_iam_member.control_plane_iam,
     google_secret_manager_secret_iam_member.control_plane_secret_access,
+    google_secret_manager_secret_iam_member.control_plane_external_provider_secret_viewer,
     google_kms_crypto_key_iam_member.control_plane_soc_cmek_decrypter,
   ]
 }
@@ -94,4 +96,13 @@ output "client_ip_hash_salt_secret_id" {
 output "test_vm_sa_email" {
   description = "Email of the optional private Antigravity CLI test VM service account (empty when enable_test_vm is false)."
   value       = var.enable_test_vm ? google_service_account.test_vm_sa[0].email : ""
+}
+
+output "external_provider_secret_ids" {
+  description = "Sorted list of customer-managed external provider Secret Manager secret IDs (`agy-ext-*`) bound to gateway_sa (secretAccessor) and control_plane_sa (viewer)."
+  value       = sort(keys(google_secret_manager_secret_iam_member.gateway_external_provider_secret_access))
+  depends_on = [
+    google_secret_manager_secret_iam_member.gateway_external_provider_secret_access,
+    google_secret_manager_secret_iam_member.control_plane_external_provider_secret_viewer,
+  ]
 }

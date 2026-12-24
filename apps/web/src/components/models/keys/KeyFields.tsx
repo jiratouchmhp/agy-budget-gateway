@@ -10,12 +10,14 @@ export function SecretInput({
   value,
   onChange,
   disabled,
+  placeholder = 'sk-…',
 }: {
   id: string;
   testId: string;
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
+  placeholder?: string;
 }) {
   const [shown, setShown] = useState(false);
   const Icon = shown ? EyeOff : Eye;
@@ -29,7 +31,7 @@ export function SecretInput({
         disabled={disabled}
         autoComplete="new-password"
         spellCheck={false}
-        placeholder="sk-…"
+        placeholder={placeholder}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         className="ledger-input pr-11 font-code"
@@ -65,6 +67,12 @@ export function KeyTestResult({
         <span className="ml-auto font-mono-tabular text-caption font-normal text-muted">{formatLatency(result.latencyMs)}</span>
       </p>
       <p className="mt-1 text-mid">{result.message}</p>
+      {result.remediation && !result.ok && !stale ? (
+        <p className="mt-2 rounded-lg bg-bad-soft px-2.5 py-1.5 text-caption text-ink">
+          <span className="font-semibold">What to do: </span>
+          {result.remediation}
+        </p>
+      ) : null}
     </div>
   );
 }

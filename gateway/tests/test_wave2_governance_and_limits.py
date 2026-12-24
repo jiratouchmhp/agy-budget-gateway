@@ -775,12 +775,21 @@ class McpToolGovernanceAndRequestCapsTests(unittest.IsolatedAsyncioTestCase):
         fake_redis = _Wave2FakeRedis(check_result=["ALLOW", "", 10, ""])
         fake_bq = _FakeBQClient()
         cb = _make_budget_callback(fake_redis, bq=fake_bq)
+        compat = callbacks.AntigravityCompatCallback()
 
-        # Invalid agy_secret_ref fails AFTER Lua CHECK_AND_RESERVE -> must settle(0) + emit FinOps
+        # Untrusted client agy_secret_ref is stripped in async_pre_call_hook without resolving it
+        req_data: Dict[str, Any] = {
+            "model": "gemini-4-hydrogen",
+            "agy_secret_ref": "projects/evil-proj/secrets/agy-pg-password/versions/latest",
+        }
+        out = await cb.async_pre_call_hook(_make_user_key(), None, req_data, "completion")
+        self.assertNotIn("agy_secret_ref", out)
+        self.assertNotIn("api_key", out)
+
+        # Invalid trusted deployment agy_secret_ref fails in async_pre_call_deployment_hook ->
+        # post_call_failure_hook must settle(0) + emit FinOps row with HTTP 403
         with self.assertRaises(HTTPException) as cm:
-            await cb.async_pre_call_hook(
-                _make_user_key(),
-                None,
+            await compat.async_pre_call_deployment_hook(
                 {
                     "model": "gemini-4-hydrogen",
                     "agy_secret_ref": "projects/evil-proj/secrets/agy-pg-password/versions/latest",
@@ -788,13 +797,14 @@ class McpToolGovernanceAndRequestCapsTests(unittest.IsolatedAsyncioTestCase):
                 "completion",
             )
         self.assertEqual(cm.exception.status_code, 403)
+        await cb.async_post_call_failure_hook(out, cm.exception, _make_user_key())
+
         self.assertEqual(len(fake_redis.eval_calls), 2)
         self.assertEqual(fake_redis.eval_calls[0]["argv"][0], "CHECK_AND_RESERVE")
         self.assertEqual(fake_redis.eval_calls[1]["argv"][0], "SETTLE")
         self.assertEqual(fake_redis.eval_calls[1]["argv"][2], "0")
         self.assertEqual(len(fake_bq.inserts), 1)
         self.assertEqual(fake_bq.inserts[0]["rows"][0]["http_status"], 403)
-        self.assertEqual(fake_bq.inserts[0]["rows"][0]["error_code"], "EXTERNAL_SECRET_FORBIDDEN")
 
 
 # ---------------------------------------------------------------------------

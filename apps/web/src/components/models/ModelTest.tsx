@@ -31,6 +31,19 @@ export function ModelTest() {
   if (test.error && test.models.length === 0) {
     return <LoadError what="The model test" detail={test.error} onRetry={() => void test.reload()} />;
   }
+  if (!test.loading && test.models.length === 0) {
+    return (
+      <EmptyArt
+        title="No active models to test"
+        detail="Verify and turn on at least one model in the catalog before testing requests here."
+        action={
+          <Link to={{ page: 'models' }} className="ledger-btn-secondary">
+            Open Model catalog
+          </Link>
+        }
+      />
+    );
+  }
   if (!test.person) {
     return (
       <EmptyArt

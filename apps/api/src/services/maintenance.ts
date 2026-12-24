@@ -1,5 +1,5 @@
 import { Redis } from 'ioredis';
-import type { ComponentHealthCheck } from '@agy/shared';
+import { resolveModelAlias, type ComponentHealthCheck } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
 import { evaluateAndPersistSeasonalAnomalies } from './anomalyDetector.js';
 import { buildRedisOptions } from './budgetEngine.js';
@@ -18,9 +18,14 @@ const DEFAULT_POLL_INTERVAL_MS = MINUTE_MS;
 const LAST_RUN_REDIS_KEY = 'agy:maintenance:last_run';
 const LAST_RUN_AUDIT_ACTION = 'maintenance.run';
 
-export type MaintenanceServices = Pick<AppServices, 'config' | 'repo' | 'bqTelemetry'>;
+export type MaintenanceServices = Pick<AppServices, 'config' | 'repo' | 'bqTelemetry'> &
+  Partial<Pick<AppServices, 'litellmClient' | 'budgetEngine'>>;
 
-export type MaintenanceTaskId = 'spend_check' | 'prompt_retention' | 'topup_expiry';
+export type MaintenanceTaskId =
+  | 'spend_check'
+  | 'prompt_retention'
+  | 'topup_expiry'
+  | 'model_reconciliation';
 
 export interface MaintenanceTaskResult {
   id: MaintenanceTaskId;
@@ -52,6 +57,79 @@ async function runTask(
   }
 }
 
+async function reconcileModelsAndGateway(services: MaintenanceServices): Promise<number> {
+  let reapedProbes = 0;
+  let driftCount = 0;
+
+  if (services.litellmClient?.isRemote) {
+    const detailedModels = await services.litellmClient.listDetailedModels();
+    if (detailedModels) {
+      // 1. Reap any orphaned ephemeral `__agy_probe_*` deployments from legacy/interrupted probes
+      for (const item of detailedModels) {
+        if (item.modelName.startsWith('__agy_probe_') && item.litellmModelId) {
+          try {
+            await services.litellmClient.deleteRegisteredModel(item.litellmModelId);
+            reapedProbes += 1;
+          } catch (err) {
+            console.warn(
+              JSON.stringify({
+                severity: 'WARNING',
+                event: 'maintenance_probe_reap_failed',
+                modelName: item.modelName,
+                litellmModelId: item.litellmModelId,
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+          }
+        }
+      }
+
+      // 2. Measure drift between enabled non-draft catalog models and live Gateway routes
+      const catalogModels = await services.repo.listModels();
+      const servedById = new Set(
+        detailedModels.map((d) => d.litellmModelId).filter((id): id is string => Boolean(id)),
+      );
+      const servedByName = new Set<string>();
+      for (const d of detailedModels) {
+        servedByName.add(d.modelName);
+        servedByName.add(resolveModelAlias(d.modelName));
+      }
+
+      const driftedModelIds: string[] = [];
+      for (const model of catalogModels) {
+        if (!model.enabled || (model.lifecycleStatus ?? 'active') === 'draft') continue;
+        const matched =
+          (model.litellmModelId && servedById.has(model.litellmModelId)) ||
+          servedByName.has(model.modelId) ||
+          servedByName.has(resolveModelAlias(model.modelId));
+        if (!matched) {
+          driftedModelIds.push(model.modelId);
+        }
+      }
+      driftCount = driftedModelIds.length;
+
+      if (reapedProbes > 0 || driftCount > 0) {
+        console.warn(
+          JSON.stringify({
+            severity: driftCount > 0 ? 'WARNING' : 'INFO',
+            event: 'maintenance_model_reconciliation',
+            reapedProbes,
+            driftCount,
+            driftedModelIds,
+          }),
+        );
+      }
+    }
+  }
+
+  // 3. Refresh Redis `agy:model:*` parity from durable catalog
+  if (services.budgetEngine) {
+    await services.budgetEngine.syncAllModelsToRedis();
+  }
+
+  return reapedProbes + driftCount;
+}
+
 /**
  * Runs every check once and records the outcome for System Health. A check that fails is reported in
  * the result and never stops the others.
@@ -73,6 +151,7 @@ export async function runMaintenance(
       return services.repo.purgeExpiredSocAuditEvents(promptAuditRetentionDays);
     }),
     await runTask('topup_expiry', () => services.repo.expireApprovedTopUps(now)),
+    await runTask('model_reconciliation', () => reconcileModelsAndGateway(services)),
   ];
 
   const run: MaintenanceRun = {
@@ -181,6 +260,7 @@ const TASK_NAMES: Record<MaintenanceTaskId, string> = {
   spend_check: 'the check for unusual spend',
   prompt_retention: 'the removal of old prompt records',
   topup_expiry: 'the closing of finished top-ups',
+  model_reconciliation: 'the LiteLLM model route reconciliation',
 };
 
 function plural(count: number, one: string, many: string): string {
@@ -196,10 +276,14 @@ function describeOutcome(run: MaintenanceRun): string {
   const spikes = count('spend_check');
   const records = count('prompt_retention');
   const topUps = count('topup_expiry');
+  const reconciled = count('model_reconciliation');
   const changes = [
     ...(spikes > 0 ? [plural(spikes, 'new spend anomaly', 'new spend anomalies')] : []),
     ...(records > 0 ? [`${plural(records, 'old prompt record', 'old prompt records')} removed`] : []),
     ...(topUps > 0 ? [`${plural(topUps, 'finished top-up', 'finished top-ups')} closed`] : []),
+    ...(reconciled > 0
+      ? [`${plural(reconciled, 'gateway route item', 'gateway route items')} reconciled`]
+      : []),
   ];
   return changes.length > 0 ? changes.join(', ') : 'nothing needed attention';
 }

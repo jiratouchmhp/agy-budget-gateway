@@ -29,7 +29,21 @@ export type WizardStep = 1 | 2 | 3 | 4 | 5;
 
 export type SourceChoice = 'vertex_model_garden_maas' | 'vertex_dedicated_endpoint' | 'external_provider_key';
 
-export type PresetFamilyKey = 'all' | 'gemini' | 'claude' | 'gpt' | 'llama' | 'deepseek' | 'mistral';
+export type PresetFamilyKey =
+  | 'all'
+  | 'gemini'
+  | 'claude'
+  | 'gpt'
+  | 'xai'
+  | 'llama'
+  | 'deepseek'
+  | 'mistral'
+  | 'qwen';
+
+export interface HeaderRow {
+  key: string;
+  value: string;
+}
 
 /** Everything typed or picked in steps 1 to 3 and 5. Prices stay text while they are being typed. */
 export interface WizardForm {
@@ -43,6 +57,12 @@ export interface WizardForm {
   vertexLocation: string;
   vertexEndpointId: string;
   apiBase: string;
+  apiVersion: string;
+  awsRegion: string;
+  extraHeaders: HeaderRow[];
+  authHeaderName: string;
+  authHeaderPrefix: string;
+  allowKeylessAuth: boolean;
   wireProtocol: ModelWireProtocol;
   credentialId: string;
   /** Write-only. Lives in memory while the wizard is open and is never saved. */

@@ -93,6 +93,11 @@ function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEnt
     return 'mistral';
   }
   if (lower.includes('deepseek')) return 'deepseek';
+  if (lower.includes('qwen')) return 'qwen';
+  if (lower.includes('bedrock')) return 'aws_bedrock';
+  if (lower.includes('groq')) return 'groq';
+  if (lower.includes('together')) return 'together';
+  if (lower.includes('openrouter')) return 'openrouter';
   if (lower.includes('gemini') || lower.includes('palm') || lower.includes('imagen')) {
     return 'google';
   }
@@ -115,6 +120,16 @@ function publisherNameForProvider(provider: ModelProvider): string {
       return 'Mistral AI';
     case 'deepseek':
       return 'DeepSeek';
+    case 'qwen':
+      return 'Alibaba Qwen';
+    case 'aws_bedrock':
+      return 'Amazon Bedrock';
+    case 'groq':
+      return 'Groq';
+    case 'together':
+      return 'Together AI';
+    case 'openrouter':
+      return 'OpenRouter';
     case 'azure_openai':
       return 'Microsoft Azure OpenAI';
     case 'custom_openai':
@@ -138,7 +153,11 @@ function resolveFocusProviderAndService(
     backend === 'openai_compatible_custom' ||
     entry?.billingReconciliation === 'gateway_estimated_only' ||
     provider === 'azure_openai' ||
-    provider === 'custom_openai';
+    provider === 'custom_openai' ||
+    provider === 'aws_bedrock' ||
+    provider === 'groq' ||
+    provider === 'together' ||
+    provider === 'openrouter';
 
   if (!isExternal) {
     return {
@@ -158,6 +177,16 @@ function resolveFocusProviderAndService(
       return { providerName: 'Anthropic', serviceName: 'Anthropic API' };
     case 'azure_openai':
       return { providerName: 'Azure OpenAI', serviceName: 'Azure OpenAI Service' };
+    case 'aws_bedrock':
+      return { providerName: 'AWS', serviceName: 'Amazon Bedrock' };
+    case 'groq':
+      return { providerName: 'Groq', serviceName: 'Groq API' };
+    case 'together':
+      return { providerName: 'Together AI', serviceName: 'Together AI API' };
+    case 'openrouter':
+      return { providerName: 'OpenRouter', serviceName: 'OpenRouter API' };
+    case 'qwen':
+      return { providerName: 'Alibaba Cloud', serviceName: 'Qwen API' };
     case 'xai':
       return { providerName: 'xAI', serviceName: 'xAI API' };
     case 'mistral':

@@ -76,16 +76,21 @@ export function BudgetsPage() {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
 
-  // Model names and the time zone are only needed inside the cap drawer, so they load when it first opens.
+  // Model catalog refreshes whenever the cap drawer opens so newly verified or disabled models stay in sync.
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [orgTimezone, setOrgTimezone] = useState('UTC');
-  const detailsLoaded = useRef(false);
+  const tzLoaded = useRef(false);
   const loadPolicyDetails = useCallback(() => {
-    if (detailsLoaded.current) return;
-    detailsLoaded.current = true;
     getModels().then(setModels, () => undefined);
-    if (can.canViewSettingsReadOnly) {
-      getOpsSettings().then((ops) => ops?.defaultResetTimezone && setOrgTimezone(ops.defaultResetTimezone), () => undefined);
+    if (!tzLoaded.current && can.canViewSettingsReadOnly) {
+      getOpsSettings()
+        .then((ops) => {
+          tzLoaded.current = true;
+          if (ops?.defaultResetTimezone) setOrgTimezone(ops.defaultResetTimezone);
+        })
+        .catch(() => {
+          tzLoaded.current = false;
+        });
     }
   }, [can.canViewSettingsReadOnly]);
 

@@ -12,6 +12,7 @@ import {
   OnboardingTestIdpInputSchema,
   ROLE_PERMISSIONS_MATRIX,
   TenantConfigImportInputSchema,
+  hasModelRoutingChanges,
   type BudgetPolicy,
   type OnboardingHierarchySummary,
   type OnboardingStatusResponse,
@@ -25,6 +26,7 @@ import {
 } from '@agy/shared';
 import { isExternalIdpProvider } from '../config.js';
 import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
+import { classifyModelBoundaries } from '../services/modelOnboardingService.js';
 import { hashPassword } from '../services/sessionAuth.js';
 import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
@@ -1244,6 +1246,31 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     };
 
     const appliedAt = new Date().toISOString();
+    const modelsRequiringVerification: string[] = [];
+
+    for (const m of cfg.models) {
+      const existingModel = existingModelMap.get(m.modelId);
+      if (!existingModel) {
+        modelsRequiringVerification.push(m.modelId);
+      } else {
+        const routingChanged = hasModelRoutingChanges(existingModel, m);
+        const existingIsDraft = (existingModel.lifecycleStatus ?? 'active') === 'draft';
+        const attemptsUnverifiedActivation =
+          (existingIsDraft &&
+            (m.enabled === true || (m.lifecycleStatus !== undefined && m.lifecycleStatus !== 'draft'))) ||
+          (!existingModel.enabled &&
+            m.enabled === true &&
+            existingModel.lastLiveTestStatus !== 'passed');
+        if (routingChanged || attemptsUnverifiedActivation) {
+          modelsRequiringVerification.push(m.modelId);
+        }
+      }
+    }
+    if (modelsRequiringVerification.length > 0) {
+      warnings.push(
+        `Model(s) saved in 'draft' (enabled=false) pending pre-flight verification: ${modelsRequiringVerification.join(', ')}.`,
+      );
+    }
 
     if (!dryRun) {
       const policiesToSync: BudgetPolicy[] = [];
@@ -1344,12 +1371,35 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
             verificationToken: _omitVerificationToken,
             ...safeModelImport
           } = m;
-          if (await services.repo.getModel(m.modelId)) {
+          const existingModel = await services.repo.getModel(m.modelId);
+          if (existingModel) {
+            const routingChanged = hasModelRoutingChanges(existingModel, safeModelImport);
+            const existingIsDraft = (existingModel.lifecycleStatus ?? 'active') === 'draft';
+            const attemptsUnverifiedActivation =
+              (existingIsDraft &&
+                (safeModelImport.enabled === true ||
+                  (safeModelImport.lifecycleStatus !== undefined &&
+                    safeModelImport.lifecycleStatus !== 'draft'))) ||
+              (!existingModel.enabled &&
+                safeModelImport.enabled === true &&
+                existingModel.lastLiveTestStatus !== 'passed');
+            const forceDraft = routingChanged || attemptsUnverifiedActivation;
+            const nextBackend =
+              safeModelImport.deploymentBackend ??
+              existingModel.deploymentBackend ??
+              'vertex_model_garden_maas';
+            const nextProvider = safeModelImport.provider ?? existingModel.provider;
+            const boundaries = classifyModelBoundaries(nextBackend, nextProvider);
+            const nextLifecycle = forceDraft
+              ? 'draft'
+              : (safeModelImport.lifecycleStatus ?? existingModel.lifecycleStatus ?? 'active');
+            const nextEnabled = forceDraft ? false : safeModelImport.enabled;
+
             await services.repo.updateModel(m.modelId, {
               displayName: safeModelImport.displayName,
-              provider: safeModelImport.provider,
+              provider: nextProvider,
               tier: safeModelImport.tier,
-              enabled: safeModelImport.enabled,
+              enabled: nextEnabled,
               inputUsdPer1m: safeModelImport.inputUsdPer1m,
               outputUsdPer1m: safeModelImport.outputUsdPer1m,
               cachedInputUsdPer1m: safeModelImport.cachedInputUsdPer1m,
@@ -1366,18 +1416,55 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
               ...(safeModelImport.upstreamModelId !== undefined
                 ? { upstreamModelId: safeModelImport.upstreamModelId }
                 : {}),
+              ...(safeModelImport.vertexProject !== undefined
+                ? { vertexProject: safeModelImport.vertexProject }
+                : {}),
               ...(safeModelImport.vertexLocation !== undefined
                 ? { vertexLocation: safeModelImport.vertexLocation }
                 : {}),
-              ...(safeModelImport.egressBoundary !== undefined
-                ? { egressBoundary: safeModelImport.egressBoundary }
+              ...(safeModelImport.vertexEndpointId !== undefined
+                ? { vertexEndpointId: safeModelImport.vertexEndpointId }
                 : {}),
-              ...(safeModelImport.lifecycleStatus !== undefined
-                ? { lifecycleStatus: safeModelImport.lifecycleStatus }
+              ...(safeModelImport.apiBase !== undefined ? { apiBase: safeModelImport.apiBase } : {}),
+              ...(safeModelImport.apiVersion !== undefined
+                ? { apiVersion: safeModelImport.apiVersion }
+                : {}),
+              ...(safeModelImport.awsRegion !== undefined
+                ? { awsRegion: safeModelImport.awsRegion }
+                : {}),
+              egressBoundary: boundaries.egressBoundary,
+              billingReconciliation: boundaries.billingReconciliation,
+              lifecycleStatus: nextLifecycle,
+              ...(forceDraft
+                ? {
+                    lastLiveTestAt: null,
+                    lastLiveTestStatus: null,
+                    lastLiveTestLatencyMs: null,
+                    lastLiveTestError: null,
+                    lastLiveTestRemediation: null,
+                  }
                 : {}),
             });
           } else {
-            await services.repo.createModel(safeModelImport);
+            // Hard pre-flight gate: newly imported models MUST start in 'draft' (enabled=false)
+            // until an admin runs Through-Gateway verification & promotes them.
+            const nextBackend = safeModelImport.deploymentBackend ?? 'vertex_model_garden_maas';
+            const boundaries = classifyModelBoundaries(nextBackend, safeModelImport.provider);
+            await services.repo.createModel({
+              ...safeModelImport,
+              enabled: false,
+              lifecycleStatus: 'draft',
+              deploymentBackend: nextBackend,
+              wireProtocol: safeModelImport.wireProtocol ?? boundaries.defaultWireProtocol,
+              egressBoundary: boundaries.egressBoundary,
+              billingReconciliation: boundaries.billingReconciliation,
+              litellmModelId: null,
+              lastLiveTestAt: null,
+              lastLiveTestStatus: null,
+              lastLiveTestLatencyMs: null,
+              lastLiveTestError: null,
+              lastLiveTestRemediation: null,
+            });
           }
         }
 
@@ -1483,6 +1570,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       pruned: string[];
       prunedCounts: { businessUnits: number; teams: number; models: number };
       diff: { creates: string[]; updates: string[]; pruned: string[] };
+      requiresVerification: boolean;
+      modelsRequiringVerification: string[];
     } = {
       dryRun,
       prune,
@@ -1492,6 +1581,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       pruned: diff.pruned,
       prunedCounts,
       diff,
+      requiresVerification: modelsRequiringVerification.length > 0,
+      modelsRequiringVerification,
     };
     return result;
     },

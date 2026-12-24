@@ -1,5 +1,5 @@
 import type { ModelCatalogEntry } from '@agy/shared';
-import { Check, CircleAlert, X } from 'lucide-react';
+import { Check, CircleAlert, CloudOff, FileText, X } from 'lucide-react';
 import { useRoute } from '../../../router';
 import { cn } from '../../../utils/cn';
 import { formatLatency, formatProviderLabel, formatRelativeTime, formatTierLabel } from '../../../utils/format';
@@ -9,7 +9,16 @@ import { VendorMark } from '../../ui/Face';
 import { MenuButton, type MenuItem } from '../../ui/Menu';
 import { Table, Th } from '../../ui/Table';
 import { formatMoney } from '../../viz';
-import { backendName, fallbacksOf, lifecycleOf, needsSync, shortRate, whoCanUse } from './modelText';
+import {
+  backendName,
+  connectionHealthOf,
+  fallbacksOf,
+  lifecycleOf,
+  needsSync,
+  needsVerificationBeforeEnable,
+  shortRate,
+  whoCanUse,
+} from './modelText';
 import type { ModelCatalogState } from './useModelCatalog';
 
 /** On narrower screens the spend stands next to its share, so that the switch stays in view. */
@@ -43,22 +52,36 @@ function PriceBars({ model, top }: { model: ModelCatalogEntry; top: number }) {
   );
 }
 
-function CheckResult({ model }: { model: ModelCatalogEntry }) {
-  const status = model.lastLiveTestStatus;
-  if (!status) return <span className="text-small whitespace-nowrap text-muted">Not yet</span>;
+function ConnectionHealthCell({ model }: { model: ModelCatalogEntry }) {
+  const health = connectionHealthOf(model);
   const when = model.lastLiveTestAt ? formatRelativeTime(model.lastLiveTestAt) : null;
+  const icon =
+    health.label === 'Connected'
+      ? Check
+      : health.label === 'Failed'
+        ? X
+        : health.label === 'Drifted'
+          ? CloudOff
+          : health.label === 'Draft'
+            ? FileText
+            : health.label === 'Unverified'
+              ? CircleAlert
+              : undefined;
+  const tooltip = [health.detail, model.lastLiveTestRemediation].filter(Boolean).join(' — ') || undefined;
   return (
-    <span className="block">
-      <Chip
-        tone={status === 'passed' ? 'good' : status === 'warning' ? 'warn' : 'bad'}
-        icon={status === 'passed' ? Check : status === 'warning' ? CircleAlert : X}
-      >
-        {status === 'passed' ? 'Passed' : status === 'warning' ? 'Look again' : 'Failed'}
+    <span className="block" title={tooltip}>
+      <Chip tone={health.tone} icon={icon} data-testid={`model-health-${model.modelId}`}>
+        {health.label}
       </Chip>
       {when ? (
         <span className="mt-0.5 block text-caption whitespace-nowrap text-muted">
           {when}
           {typeof model.lastLiveTestLatencyMs === 'number' ? `, ${formatLatency(model.lastLiveTestLatencyMs)}` : ''}
+        </span>
+      ) : null}
+      {health.label === 'Failed' && model.lastLiveTestError ? (
+        <span className="mt-0.5 block max-w-[180px] truncate text-caption text-bad" title={tooltip}>
+          {model.lastLiveTestError}
         </span>
       ) : null}
     </span>
@@ -84,9 +107,9 @@ export function CatalogTable({
   function menuFor(m: ModelCatalogEntry): MenuItem[] {
     const lifecycle = lifecycleOf(m);
     const items: MenuItem[] = [
-      { id: 'details', label: canManage ? 'Edit details and fallback' : 'View details', onSelect: () => onOpen(m.modelId) },
+      { id: 'details', label: canManage ? 'Edit connection, price & fallback' : 'View details', onSelect: () => onOpen(m.modelId) },
     ];
-    if (canOpenTest && m.enabled) {
+    if (canOpenTest && m.enabled && lifecycle !== 'draft' && m.lastLiveTestStatus !== 'failed') {
       items.push({
         id: 'test',
         label: 'Test this model',
@@ -100,7 +123,7 @@ export function CatalogTable({
       if (lifecycle === 'pilot') {
         items.push({
           id: 'promote',
-          label: 'Open to everyone',
+          label: needsVerificationBeforeEnable(m) ? 'Verify to open to everyone' : 'Open to everyone',
           disabled: catalog.promotingId === m.modelId,
           onSelect: () => void catalog.promote(m),
         });
@@ -110,7 +133,7 @@ export function CatalogTable({
       }
       items.push({
         id: 'toggle',
-        label: m.enabled ? 'Turn off' : 'Turn on',
+        label: m.enabled ? 'Turn off' : needsVerificationBeforeEnable(m) ? 'Verify to turn on' : 'Turn on',
         disabled: catalog.switchingId === m.modelId,
         onSelect: () => void catalog.switchModel(m),
       });
@@ -120,7 +143,7 @@ export function CatalogTable({
   }
 
   return (
-    <Table label="Models" minWidth={940} testId="models-table">
+    <Table label="Models" minWidth={980} testId="models-table">
       <thead>
         <tr>
           <Th>Model</Th>
@@ -131,7 +154,7 @@ export function CatalogTable({
           </Th>
           <Th>From cache</Th>
           <Th>For</Th>
-          <Th>Last check</Th>
+          <Th>Connection</Th>
           <Th>On</Th>
           <Th aria-label="Actions" />
         </tr>
@@ -216,7 +239,6 @@ export function CatalogTable({
                   {lifecycle === 'draft' ? <Chip tone="warn">Draft</Chip> : null}
                   {lifecycle === 'pilot' ? <Chip tone="blue">Pilot</Chip> : null}
                   {lifecycle === 'deprecated' ? <Chip tone="warn">Deprecated</Chip> : null}
-                  {needsSync(m) ? <Chip tone="warn">Not in the gateway</Chip> : null}
                   <span className="text-ink">{whoCanUse(m, teamNames)}</span>
                 </span>
                 {switches.length > 0 ? (
@@ -226,7 +248,7 @@ export function CatalogTable({
                 ) : null}
               </td>
               <td>
-                <CheckResult model={m} />
+                <ConnectionHealthCell model={m} />
               </td>
               <td onClick={(e) => e.stopPropagation()}>
                 {canManage ? (

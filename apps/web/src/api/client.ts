@@ -181,6 +181,7 @@ import type {
   UpdateOpsSettingsInput,
   UpdateOrgInput,
   UpdatePartnerFederationInput,
+  UpdateProviderCredentialInput,
   UpdateTeamInput,
   UpdateUserInput,
   UpsertBillingPeriodClosureInput,
@@ -1109,19 +1110,24 @@ export async function discoverModelGarden(params?: {
 
 export async function testCandidateModel(
   payload: ModelCandidateTestInput | Record<string, unknown>,
+  options?: { signal?: AbortSignal },
 ): Promise<ModelCandidateTestResponse> {
   return requestJson<ModelCandidateTestResponse>('/api/v1/models/test-candidate', {
     method: 'POST',
     body: JSON.stringify(payload),
+    signal: options?.signal,
   });
 }
 
-export async function syncModelToGateway(modelId: string): Promise<ModelCatalogEntry> {
+export async function syncModelToGateway(
+  modelId: string,
+  payload?: { inlineApiKey?: string },
+): Promise<ModelCatalogEntry> {
   const res = await requestJson<
     { model?: ModelCatalogEntry; routeSyncStatus?: ModelCatalogEntry['routeSyncStatus'] } & ModelCatalogEntry
   >(`/api/v1/models/${encodeURIComponent(modelId)}/sync-gateway`, {
     method: 'POST',
-    body: JSON.stringify({}),
+    body: JSON.stringify(payload ?? {}),
   });
   if (res.model) {
     return {
@@ -1134,7 +1140,7 @@ export async function syncModelToGateway(modelId: string): Promise<ModelCatalogE
 
 export async function promoteModelLifecycle(
   modelId: string,
-  payload: PromoteModelLifecycleInput,
+  payload: PromoteModelLifecycleInput & { inlineApiKey?: string },
 ): Promise<ModelCatalogEntry> {
   const res = await requestJson<{ model?: ModelCatalogEntry } & ModelCatalogEntry>(
     `/api/v1/models/${encodeURIComponent(modelId)}/promote`,
@@ -1176,6 +1182,20 @@ export async function createProviderCredential(
     '/api/v1/model-credentials',
     {
       method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.credential ?? res;
+}
+
+export async function updateProviderCredential(
+  credentialId: string,
+  payload: UpdateProviderCredentialInput,
+): Promise<ProviderCredential> {
+  const res = await requestJson<{ credential?: ProviderCredential } & ProviderCredential>(
+    `/api/v1/model-credentials/${encodeURIComponent(credentialId)}`,
+    {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     },
   );

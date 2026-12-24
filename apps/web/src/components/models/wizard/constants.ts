@@ -15,9 +15,56 @@ export const DEFAULT_PROBE_PROMPT = 'Reply with OK and confirm your model name i
 
 export const DEFAULT_API_VERSION = '2024-10-21';
 
-export const VERTEX_MAAS_REGIONS = ['global', 'asia-southeast1', 'us-central1', 'europe-west4', 'us-east5'];
+export const GCP_VERTEX_REGIONS: readonly string[] = [
+  'us-central1',
+  'us-east1',
+  'us-east4',
+  'us-east5',
+  'us-south1',
+  'us-west1',
+  'us-west4',
+  'northamerica-northeast1',
+  'southamerica-east1',
+  'europe-west1',
+  'europe-west2',
+  'europe-west3',
+  'europe-west4',
+  'europe-west6',
+  'europe-west8',
+  'europe-west9',
+  'europe-central2',
+  'europe-north1',
+  'europe-southwest1',
+  'asia-east1',
+  'asia-east2',
+  'asia-northeast1',
+  'asia-northeast3',
+  'asia-south1',
+  'asia-southeast1',
+  'australia-southeast1',
+  'me-central1',
+  'me-central2',
+  'me-west1',
+];
 
-export const VERTEX_DEDICATED_REGIONS = ['us-central1', 'asia-southeast1', 'europe-west4', 'us-east5', 'global'];
+export const VERTEX_MAAS_REGIONS: readonly string[] = ['global', ...GCP_VERTEX_REGIONS];
+
+export const VERTEX_DEDICATED_REGIONS: readonly string[] = [...GCP_VERTEX_REGIONS];
+
+export const AWS_BEDROCK_REGIONS: readonly string[] = [
+  'us-east-1',
+  'us-west-2',
+  'us-east-2',
+  'eu-west-1',
+  'eu-central-1',
+  'eu-west-3',
+  'ap-southeast-1',
+  'ap-southeast-2',
+  'ap-northeast-1',
+  'ap-south-1',
+  'ca-central-1',
+  'sa-east-1',
+];
 
 export const VERTEX_MAAS_PROVIDERS: ModelProvider[] = [
   'google',
@@ -27,16 +74,22 @@ export const VERTEX_MAAS_PROVIDERS: ModelProvider[] = [
   'meta',
   'deepseek',
   'mistral',
+  'qwen',
 ];
 
 export const EXTERNAL_PROVIDERS: ModelProvider[] = [
   'anthropic',
   'openai',
+  'google',
   'xai',
   'azure_openai',
+  'aws_bedrock',
   'deepseek',
   'mistral',
   'meta',
+  'groq',
+  'together',
+  'openrouter',
   'custom_openai',
 ];
 
@@ -45,21 +98,28 @@ export const PRESET_FAMILIES: ReadonlyArray<{ key: PresetFamilyKey; label: strin
   { key: 'gemini', label: 'Gemini', provider: 'google' },
   { key: 'claude', label: 'Claude', provider: 'anthropic' },
   { key: 'gpt', label: 'GPT', provider: 'openai' },
+  { key: 'xai', label: 'Grok', provider: 'xai' },
   { key: 'llama', label: 'Llama', provider: 'meta' },
   { key: 'deepseek', label: 'DeepSeek', provider: 'deepseek' },
   { key: 'mistral', label: 'Mistral', provider: 'mistral' },
+  { key: 'qwen', label: 'Qwen', provider: 'qwen' },
 ];
 
 export const EXTERNAL_UPSTREAM_PLACEHOLDERS: Record<ModelProvider, string> = {
   anthropic: 'claude-sonnet-4-5-20250929',
   openai: 'gpt-4.1',
+  google: 'gemini-2.5-pro',
   xai: 'grok-3',
   azure_openai: 'my-gpt4o-deployment',
+  aws_bedrock: 'anthropic.claude-3-7-sonnet-20250219-v1:0',
   deepseek: 'deepseek-reasoner',
   mistral: 'mistral-large-latest',
   meta: 'Llama-4-Maverick-17B-128E-Instruct-FP8',
+  qwen: 'qwen3-235b-a22b',
+  groq: 'llama-3.3-70b-versatile',
+  together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+  openrouter: 'anthropic/claude-sonnet-4',
   custom_openai: 'org/custom-model-v1',
-  google: 'gemini-2.5-pro',
 };
 
 export const TIERS: ReadonlyArray<{ value: ModelTier; label: string }> = [
@@ -131,6 +191,12 @@ export function emptyForm(): WizardForm {
     vertexLocation: 'global',
     vertexEndpointId: '',
     apiBase: '',
+    apiVersion: '',
+    awsRegion: '',
+    extraHeaders: [],
+    authHeaderName: '',
+    authHeaderPrefix: '',
+    allowKeylessAuth: false,
     wireProtocol: 'genai',
     credentialId: '',
     oneTimeKey: '',

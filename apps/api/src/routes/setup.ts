@@ -6,9 +6,12 @@ import {
   DirectPaygoMdmQuerySchema,
   MtlsMdmQuerySchema,
   WorkstationOsSchema,
+  isModelSelectableForRouting,
+  isModelVisibleToUser,
   resolveModelAlias,
   type MdmBundleResponse,
   type ModelCatalogEntry,
+  type ModelRouteSyncStatus,
   type SetupManifestArtifact,
   type SetupManifestResponse,
   type WorkstationOs,
@@ -256,6 +259,11 @@ function mapMdmProvider(provider: ModelCatalogEntry['provider']): 'google' | 'an
     case 'deepseek':
     case 'azure_openai':
     case 'custom_openai':
+    case 'qwen':
+    case 'aws_bedrock':
+    case 'groq':
+    case 'together':
+    case 'openrouter':
       return 'openai';
   }
 }
@@ -1588,10 +1596,13 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     }
     const mode: 'mtls' | 'broker' | 'direct_paygo' = rawMode;
 
-    const [opsSettings, models, orgs] = await Promise.all([
+    const [opsSettings, models, orgs, servedSet] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listModels(),
       services.repo.listOrganizations(),
+      services.litellmClient.isRemote
+        ? services.litellmClient.listServedModels().catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     const authUser = getAuthenticatedUser(req);
@@ -1673,11 +1684,41 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         teamPolicy?.allowedModelIds,
       ]);
 
-      const enabledModels = models.filter(
-        (m) =>
-          m.enabled &&
-          (effectiveAllowed === null || effectiveAllowed.has(resolveModelAlias(m.modelId))),
-      );
+      const enabledModels = models.filter((m) => {
+        const lifecycle = m.lifecycleStatus ?? 'active';
+        let routeSyncStatus: ModelRouteSyncStatus;
+        if (servedSet !== null) {
+          const isServed =
+            servedSet.has(m.modelId) || servedSet.has(resolveModelAlias(m.modelId));
+          routeSyncStatus =
+            lifecycle === 'draft' && !isServed
+              ? 'draft_not_routed'
+              : isServed
+                ? m.litellmModelId
+                  ? 'synced'
+                  : 'config_yaml'
+                : 'drift_missing_in_gateway';
+        } else {
+          routeSyncStatus = lifecycle === 'draft' ? 'draft_not_routed' : 'offline';
+        }
+        const candidate = { ...m, routeSyncStatus };
+        if (scopedTeam) {
+          return isModelVisibleToUser(candidate, {
+            teamId: scopedTeam.teamId,
+            allowedModelIds: effectiveAllowed,
+            allowPilot: true,
+          });
+        }
+        if (!isModelSelectableForRouting(candidate)) return false;
+        if (
+          effectiveAllowed !== null &&
+          !effectiveAllowed.has(m.modelId) &&
+          !effectiveAllowed.has(resolveModelAlias(m.modelId))
+        ) {
+          return false;
+        }
+        return true;
+      });
       const defaultFlash =
         enabledModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
         enabledModels.find((m) => m.tier === 'flash') ??

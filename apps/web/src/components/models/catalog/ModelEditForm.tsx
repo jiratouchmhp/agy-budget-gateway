@@ -1,17 +1,113 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { computeCostBreakdown, type ModelCatalogEntry, type ModelLifecycleStatus, type ModelTier } from '@agy/shared';
-import { ArrowRightLeft, CircleDollarSign, Power, Tag } from 'lucide-react';
-import { updateModel } from '../../../api/client';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  computeCostBreakdown,
+  containsEnvInterpolation,
+  hasModelRoutingChanges,
+  isForbiddenCustomHeaderName,
+  isModelSelectableForRouting,
+  SAFE_HTTP_HEADER_NAME_REGEX,
+  validateModelApiBaseUrl,
+  type ModelCandidateTestResponse,
+  type ModelCatalogEntry,
+  type ModelDeploymentBackend,
+  type ModelLifecycleStatus,
+  type ModelOnboardingReadinessResponse,
+  type ModelProvider,
+  type ModelTier,
+  type ModelWireProtocol,
+  type ProviderCredential,
+  type UpdateModelCatalogInput,
+} from '@agy/shared';
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  CheckCircle2,
+  CircleDollarSign,
+  Clock,
+  Play,
+  Plus,
+  Power,
+  RefreshCw,
+  ShieldAlert,
+  Tag,
+  Trash2,
+  TriangleAlert,
+  Users,
+  Waypoints,
+} from 'lucide-react';
+import { ApiError, getProviderCredentials, testCandidateModel, updateModel } from '../../../api/client';
+import { useSession } from '../../../session';
 import { cn } from '../../../utils/cn';
-import { formatDisplayCurrency, formatTierLabel } from '../../../utils/format';
+import {
+  formatDisplayCurrency,
+  formatLatency,
+  formatProviderLabel,
+  formatRelativeTime,
+  formatTierLabel,
+} from '../../../utils/format';
+import { ToggleSwitch } from '../../settings/SettingsShared';
 import { useToast } from '../../ToastProvider';
-import { colorFor } from '../../ui/colors';
 import { Legend, SplitBar } from '../../ui/Bars';
+import { Chip } from '../../ui/Chip';
+import { colorFor } from '../../ui/colors';
+import { Dialog } from '../../ui/Dialog';
+import type { ModelWizardTeamOption } from '../ModelOnboardingWizard';
+import { CheckRow } from '../wizard/CheckRow';
+import {
+  AWS_BEDROCK_REGIONS,
+  DEFAULT_API_VERSION,
+  FORMAT_LABEL,
+  VERTEX_DEDICATED_REGIONS,
+  VERTEX_MAAS_REGIONS,
+} from '../wizard/constants';
+import {
+  canonicalizeHeaderRows,
+  formatCountdown,
+  hashSecretFull,
+  headersToRows,
+  isCredentialExpired,
+  isCredentialSelectable,
+  normalizeDedicatedEndpointDns,
+  parseExtraHeaders,
+} from '../wizard/logic';
+import { SecretInput } from '../wizard/parts';
+import type { HeaderRow } from '../wizard/types';
 import { DrawerSection } from './DrawerSection';
 import { FallbackEditor } from './FallbackEditor';
-import { lifecycleOf } from './modelText';
+import {
+  DEFAULT_TEST_PROMPT,
+  backendOf,
+  connectionHealthOf,
+  egressOf,
+  lifecycleOf,
+  wireProtocolOf,
+} from './modelText';
 
 const TIERS: readonly ModelTier[] = ['flash_lite', 'flash', 'pro', 'frontier'];
+const ALL_PROVIDERS: readonly ModelProvider[] = [
+  'google',
+  'anthropic',
+  'openai',
+  'xai',
+  'meta',
+  'mistral',
+  'deepseek',
+  'qwen',
+  'azure_openai',
+  'aws_bedrock',
+  'groq',
+  'together',
+  'openrouter',
+  'custom_openai',
+];
+const BACKENDS: ReadonlyArray<{ id: ModelDeploymentBackend; label: string }> = [
+  { id: 'vertex_model_garden_maas', label: 'Vertex AI Model Garden' },
+  { id: 'vertex_dedicated_endpoint', label: 'Vertex AI Dedicated Endpoint' },
+  { id: 'external_provider_key', label: 'External Provider Key' },
+  { id: 'openai_compatible_custom', label: 'Custom OpenAI-Compatible Endpoint' },
+];
+const WIRE_PROTOCOLS: readonly ModelWireProtocol[] = ['genai', 'openai', 'anthropic'];
+
 const cents = (usd: number) => formatDisplayCurrency(usd, { decimals: 4 });
 
 function Field({ id, label, children }: { id: string; label: string; children: ReactNode }) {
@@ -25,22 +121,34 @@ function Field({ id, label, children }: { id: string; label: string; children: R
   );
 }
 
-/** Everything about a model that an administrator can change. */
+/** Everything about a model that an administrator can change, including connection & routing. */
 export function ModelEditForm({
   model,
   models,
+  teams = [],
+  readiness,
   onSaving,
+  onCanSaveChange,
   onSaved,
   onDelete,
 }: {
   model: ModelCatalogEntry;
   models: readonly ModelCatalogEntry[];
+  teams?: readonly ModelWizardTeamOption[];
+  readiness?: ModelOnboardingReadinessResponse | null;
   onSaving: (saving: boolean) => void;
+  onCanSaveChange?: (canSave: boolean) => void;
   onSaved: () => Promise<void>;
   onDelete: () => void;
 }) {
   const { pushToast } = useToast();
+  const { capabilities } = useSession();
   const lifecycle = lifecycleOf(model);
+  const initialBackend = backendOf(model);
+
+  const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
+  const [keysAllowed, setKeysAllowed] = useState(Boolean(capabilities.allowManagedVaultApiKeys ?? true));
+
   const [form, setForm] = useState({
     displayName: model.displayName,
     tier: model.tier,
@@ -55,10 +163,258 @@ export function ModelEditForm({
     deprecated: lifecycle === 'deprecated',
     notice: model.deprecationNotice ?? '',
     replacement: model.replacementModelId ?? '',
+    // Connection & Routing fields
+    deploymentBackend: initialBackend,
+    provider: model.provider,
+    wireProtocol: wireProtocolOf(model),
+    upstreamModelId: model.upstreamModelId ?? '',
+    vertexProject: model.vertexProject ?? '',
+    vertexLocation: model.vertexLocation ?? '',
+    vertexEndpointId: model.vertexEndpointId ?? '',
+    apiBase: model.apiBase ?? '',
+    apiVersion: model.apiVersion ?? '',
+    awsRegion: model.awsRegion ?? '',
+    credentialId: model.credentialId ?? '',
+    inlineApiKey: '',
+    authHeaderName: model.authHeaderName ?? '',
+    authHeaderPrefix: model.authHeaderPrefix ?? '',
+    allowKeylessAuth: Boolean(model.allowKeylessAuth),
+    pilotTeamIds: [...(model.pilotTeamIds ?? [])],
+    complianceAcknowledged: Boolean(model.complianceApprovedAt),
   });
+  const [extraHeaders, setExtraHeaders] = useState<HeaderRow[]>(() => headersToRows(model.extraHeaders));
   const [fallbacks, setFallbacks] = useState<string[]>((model.fallbackModelIds ?? []).filter((id) => id !== model.modelId));
   const [error, setError] = useState<string | null>(null);
+  const [downgradeConflict, setDowngradeConflict] = useState<string | null>(null);
+
+  // Inline connection test state (required before saving routing edits or enabling unverified live models)
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<ModelCandidateTestResponse | null>(null);
+  const [testedSpec, setTestedSpec] = useState<string | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   const set = (change: Partial<typeof form>) => setForm((f) => ({ ...f, ...change }));
+
+  useEffect(() => {
+    let active = true;
+    getProviderCredentials()
+      .then((res) => {
+        if (!active) return;
+        setCredentials(res.credentials.filter((c) => c.storageMode !== 'gcp_adc_keyless'));
+        setKeysAllowed(res.allowManagedVaultApiKeys);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      setForm((f) => ({ ...f, inlineApiKey: '' }));
+    };
+  }, []);
+
+  const allowPrivateVpc = Boolean(readiness?.allowPrivateVpcEndpoints ?? capabilities.allowPrivateVpcEndpoints);
+  const allowedPrivateHosts = capabilities.allowedPrivateEndpointHosts;
+
+  const isExternalBackend =
+    form.deploymentBackend === 'external_provider_key' ||
+    form.deploymentBackend === 'openai_compatible_custom';
+  const isDedicatedBackend = form.deploymentBackend === 'vertex_dedicated_endpoint';
+  const isKeyless = form.deploymentBackend === 'openai_compatible_custom' && form.allowKeylessAuth;
+
+  const selectableCredentials = useMemo(() => {
+    const valid = credentials.filter((c) => isCredentialSelectable(c, form.provider, keysAllowed));
+    const currentBound = form.credentialId
+      ? credentials.find((c) => c.credentialId === form.credentialId)
+      : null;
+    if (currentBound && !valid.some((c) => c.credentialId === currentBound.credentialId)) {
+      return [currentBound, ...valid];
+    }
+    return valid;
+  }, [credentials, form.provider, form.credentialId, keysAllowed]);
+
+  const selectedCredential = useMemo(
+    () => credentials.find((c) => c.credentialId === form.credentialId) ?? null,
+    [credentials, form.credentialId],
+  );
+
+  const parsedHeaders = useMemo(() => parseExtraHeaders(extraHeaders), [extraHeaders]);
+
+  const routingPatch = useMemo<Partial<UpdateModelCatalogInput>>(
+    () => ({
+      deploymentBackend: form.deploymentBackend,
+      provider: form.provider,
+      wireProtocol: form.wireProtocol,
+      upstreamModelId: form.upstreamModelId.trim() || null,
+      vertexProject: isExternalBackend ? null : form.vertexProject.trim() || null,
+      vertexLocation: isExternalBackend ? null : form.vertexLocation.trim() || null,
+      vertexEndpointId: isDedicatedBackend ? form.vertexEndpointId.trim() || null : null,
+      apiBase: isExternalBackend
+        ? form.apiBase.trim() || null
+        : isDedicatedBackend
+          ? normalizeDedicatedEndpointDns(form.apiBase) || null
+          : null,
+      apiVersion: isExternalBackend && form.provider === 'azure_openai' ? form.apiVersion.trim() || null : null,
+      awsRegion: isExternalBackend && form.provider === 'aws_bedrock' ? form.awsRegion.trim() || null : null,
+      credentialId: isExternalBackend && !isKeyless ? form.credentialId.trim() || null : null,
+      extraHeaders: isExternalBackend ? parsedHeaders.headers : null,
+      authHeaderName: isExternalBackend ? form.authHeaderName.trim() || null : null,
+      authHeaderPrefix: isExternalBackend && form.authHeaderPrefix !== '' ? form.authHeaderPrefix : null,
+      allowKeylessAuth: isKeyless,
+      ...(isExternalBackend && !isKeyless && keysAllowed && form.inlineApiKey.trim()
+        ? { inlineApiKey: form.inlineApiKey.trim() }
+        : {}),
+    }),
+    [form, isExternalBackend, isDedicatedBackend, isKeyless, parsedHeaders.headers, keysAllowed],
+  );
+
+  const routingChanged = useMemo(() => hasModelRoutingChanges(model, routingPatch), [model, routingPatch]);
+  const enablingUnverified =
+    !model.enabled &&
+    form.enabled &&
+    (model.lastLiveTestStatus !== 'passed' || model.routeSyncStatus === 'drift_missing_in_gateway');
+
+  const requiresConnectionTest = lifecycle !== 'draft' && (routingChanged || enablingUnverified);
+
+  const routingFingerprint = useMemo(
+    () =>
+      JSON.stringify([
+        model.modelId,
+        routingPatch.deploymentBackend,
+        routingPatch.provider,
+        routingPatch.wireProtocol,
+        routingPatch.upstreamModelId ?? '',
+        routingPatch.vertexProject ?? '',
+        routingPatch.vertexLocation ?? '',
+        routingPatch.vertexEndpointId ?? '',
+        routingPatch.apiBase ?? '',
+        routingPatch.apiVersion ?? '',
+        routingPatch.awsRegion ?? '',
+        routingPatch.credentialId ?? '',
+        canonicalizeHeaderRows(extraHeaders),
+        routingPatch.authHeaderName ?? '',
+        routingPatch.authHeaderPrefix ?? '',
+        Boolean(routingPatch.allowKeylessAuth),
+        hashSecretFull(form.inlineApiKey.trim()),
+      ]),
+    [model.modelId, routingPatch, extraHeaders, form.inlineApiKey],
+  );
+
+  const testStale = Boolean(testedSpec && testedSpec !== routingFingerprint);
+  const expiresAt = testResult?.verificationExpiresAt ?? null;
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : Number.NaN;
+  const remainingSec = Number.isFinite(expiresMs) ? Math.max(0, Math.floor((expiresMs - nowMs) / 1000)) : 0;
+  const testExpired = Number.isFinite(expiresMs) && expiresMs <= nowMs;
+
+  const connectionTestPassed = Boolean(
+    testResult &&
+      !testStale &&
+      !testExpired &&
+      testResult.preFlightStatus === 'completed' &&
+      testResult.verificationToken,
+  );
+
+  useEffect(() => {
+    if (!expiresAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(id);
+  }, [expiresAt]);
+
+  const needsComplianceAck =
+    lifecycle !== 'draft' &&
+    isExternalBackend &&
+    egressOf(model) !== 'external_egress' &&
+    !model.complianceApprovedAt;
+  const pilotMissingTeams = lifecycle === 'pilot' && form.pilotTeamIds.length === 0;
+
+  const canSave =
+    !pilotMissingTeams &&
+    (!requiresConnectionTest || (connectionTestPassed && (!needsComplianceAck || form.complianceAcknowledged)));
+
+  useEffect(() => {
+    onCanSaveChange?.(canSave);
+  }, [canSave, onCanSaveChange]);
+
+  function validateRoutingFields(): string | null {
+    if (isDedicatedBackend && form.vertexLocation.trim().toLowerCase() === 'global') {
+      return 'Dedicated Vertex AI endpoints require a regional location (not global).';
+    }
+    if (isDedicatedBackend && !form.vertexEndpointId.trim()) {
+      return 'Enter the Vertex AI endpoint ID.';
+    }
+    if ((isExternalBackend || isDedicatedBackend) && form.apiBase.trim()) {
+      const candidate = isDedicatedBackend ? normalizeDedicatedEndpointDns(form.apiBase) : form.apiBase.trim();
+      const check = validateModelApiBaseUrl(candidate, {
+        allowPrivateVpc,
+        allowedPrivateHosts,
+      });
+      if (!check.ok) return check.error;
+    }
+    if (isExternalBackend) {
+      if (!isKeyless && selectedCredential && (selectedCredential.status === 'disabled' || isCredentialExpired(selectedCredential))) {
+        return 'The selected provider key is disabled or expired. Pick an active key.';
+      }
+      if (parsedHeaders.error) return parsedHeaders.error;
+      const authName = form.authHeaderName.trim();
+      if (authName) {
+        if (containsEnvInterpolation(authName) || !SAFE_HTTP_HEADER_NAME_REGEX.test(authName) || isForbiddenCustomHeaderName(authName)) {
+          return 'Custom auth header name is invalid or uses a reserved header.';
+        }
+      }
+      if (form.authHeaderPrefix && (containsEnvInterpolation(form.authHeaderPrefix) || /[\r\n\0]/.test(form.authHeaderPrefix))) {
+        return 'Custom auth header prefix is invalid.';
+      }
+    }
+    return null;
+  }
+
+  async function runConnectionCheck() {
+    setTestError(null);
+    const problem = validateRoutingFields();
+    if (problem) {
+      setTestError(problem);
+      return;
+    }
+    setTesting(true);
+    try {
+      const res = await testCandidateModel({
+        modelId: model.modelId,
+        displayName: form.displayName.trim() || model.displayName,
+        provider: form.provider,
+        tier: form.tier,
+        deploymentBackend: form.deploymentBackend,
+        wireProtocol: form.wireProtocol,
+        upstreamModelId: routingPatch.upstreamModelId ?? null,
+        vertexProject: routingPatch.vertexProject ?? null,
+        vertexLocation: routingPatch.vertexLocation ?? null,
+        vertexEndpointId: routingPatch.vertexEndpointId ?? null,
+        apiBase: routingPatch.apiBase ?? null,
+        apiVersion: routingPatch.apiVersion ?? null,
+        awsRegion: routingPatch.awsRegion ?? null,
+        extraHeaders: routingPatch.extraHeaders ?? null,
+        authHeaderName: routingPatch.authHeaderName ?? null,
+        authHeaderPrefix: routingPatch.authHeaderPrefix ?? null,
+        allowKeylessAuth: Boolean(routingPatch.allowKeylessAuth),
+        credentialId: routingPatch.credentialId ?? null,
+        ...(routingPatch.inlineApiKey ? { inlineApiKey: routingPatch.inlineApiKey } : {}),
+        inputUsdPer1m: Number(form.input) || 0,
+        outputUsdPer1m: Number(form.output) || 0,
+        cachedInputUsdPer1m: Number(form.cached) || 0,
+        thinkingOutputUsdPer1m: Number(form.thinking) || 0,
+        longContextThreshold: Math.round(Number(form.longFrom) || 1_000_000),
+        longContextMultiplier: Math.max(1, Number(form.longTimes) || 1),
+        probePrompt: DEFAULT_TEST_PROMPT,
+      });
+      setTestResult(res);
+      setTestedSpec(routingFingerprint);
+      setNowMs(Date.now());
+    } catch (err) {
+      setTestError(err instanceof Error ? err.message : 'The connection check could not run.');
+      setTestResult(null);
+      setTestedSpec(null);
+    } finally {
+      setTesting(false);
+    }
+  }
 
   const sample = useMemo(
     () =>
@@ -85,20 +441,41 @@ export function ModelEditForm({
     { id: 'output', label: 'Output', value: sample.outputCostUsd },
   ].map((p) => ({ ...p, color: colorFor('kind', p.id), display: cents(p.value) }));
 
-  async function save(e: FormEvent) {
-    e.preventDefault();
+  async function commitSave(force = false) {
     setError(null);
+    const routingProblem = validateRoutingFields();
+    if (routingProblem) {
+      setError(routingProblem);
+      return;
+    }
+    if (pilotMissingTeams) {
+      setError('Select at least one team for this pilot model.');
+      return;
+    }
+    if (requiresConnectionTest && !connectionTestPassed) {
+      setError('Run and pass the connection check before saving routing changes to a live model.');
+      return;
+    }
+    if (needsComplianceAck && !form.complianceAcknowledged) {
+      setError('Acknowledge external egress compliance before saving.');
+      return;
+    }
+
     onSaving(true);
     try {
-      const next: ModelLifecycleStatus = form.deprecated
-        ? 'deprecated'
-        : lifecycle === 'draft' || lifecycle === 'pilot'
-          ? lifecycle
-          : 'active';
-      await updateModel(model.modelId, {
+      const next: ModelLifecycleStatus =
+        lifecycle === 'draft'
+          ? 'draft'
+          : form.deprecated
+            ? 'deprecated'
+            : lifecycle === 'pilot'
+              ? 'pilot'
+              : 'active';
+
+      const payload: UpdateModelCatalogInput = {
         displayName: form.displayName.trim(),
         tier: form.tier,
-        enabled: lifecycle === 'draft' && !form.deprecated ? model.enabled : form.enabled,
+        enabled: lifecycle === 'draft' ? false : form.enabled,
         inputUsdPer1m: Number(form.input),
         outputUsdPer1m: Number(form.output),
         cachedInputUsdPer1m: Number(form.cached),
@@ -108,20 +485,47 @@ export function ModelEditForm({
         downgradeTargetModelId: form.cheaper.trim() || null,
         fallbackModelIds: fallbacks.length > 0 ? fallbacks : null,
         lifecycleStatus: next,
-        deprecationNotice: form.deprecated ? form.notice.trim() || null : null,
-        replacementModelId: form.deprecated ? form.replacement.trim() || null : null,
-      });
+        deprecationNotice: next === 'deprecated' ? form.notice.trim() || null : null,
+        replacementModelId: next === 'deprecated' ? form.replacement.trim() || null : null,
+        ...(lifecycle === 'pilot' ? { pilotTeamIds: form.pilotTeamIds } : {}),
+        ...(routingChanged || lifecycle === 'draft' ? routingPatch : {}),
+        ...(isExternalBackend && !isKeyless && selectedCredential
+          ? { credentialName: selectedCredential.name }
+          : isExternalBackend && isKeyless
+            ? { credentialName: null }
+            : {}),
+        ...(requiresConnectionTest && testResult?.verificationToken
+          ? { verificationToken: testResult.verificationToken }
+          : {}),
+        ...(needsComplianceAck ? { complianceAcknowledged: true } : {}),
+      };
+
+      await updateModel(model.modelId, payload, force ? { force: true } : undefined);
+      set({ inlineApiKey: '' });
+      setDowngradeConflict(null);
       pushToast({
         variant: 'success',
         title: `Saved ${form.displayName.trim() || model.displayName}`,
-        description: 'Prices and fallbacks take effect within 15 seconds.',
+        description:
+          lifecycle === 'draft'
+            ? 'Draft settings updated. Run the draft check when ready to publish.'
+            : 'Model configuration takes effect within 15 seconds.',
       });
       await onSaved();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save the model.');
+      if (!force && err instanceof ApiError && err.status === 409 && err.code === 'DOWNGRADE_TARGET_IN_USE') {
+        setDowngradeConflict(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not save the model.');
+      }
     } finally {
       onSaving(false);
     }
+  }
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    await commitSave(false);
   }
 
   const price = (id: string, label: string, key: 'input' | 'output' | 'cached' | 'thinking') => (
@@ -139,156 +543,758 @@ export function ModelEditForm({
       />
     </Field>
   );
-  const others = models.filter((m) => m.modelId !== model.modelId);
+
+  const routableOthers = useMemo(
+    () => models.filter((m) => m.modelId !== model.modelId && isModelSelectableForRouting(m)),
+    [models, model.modelId],
+  );
+  const currentCheaperEntry = form.cheaper
+    ? models.find((m) => m.modelId === form.cheaper && !routableOthers.some((o) => o.modelId === m.modelId))
+    : null;
+  const currentReplacementEntry = form.replacement
+    ? models.find((m) => m.modelId === form.replacement && !routableOthers.some((o) => o.modelId === m.modelId))
+    : null;
+
+  const health = connectionHealthOf(model);
+  const regionListId = `edit-region-list-${model.modelId}`;
+  const regionOptions = isDedicatedBackend ? VERTEX_DEDICATED_REGIONS : VERTEX_MAAS_REGIONS;
 
   return (
-    <form id="model-editor-form" onSubmit={(e) => void save(e)} className="space-y-4">
-      {error ? (
-        <div role="alert" className="rounded-xl bg-bad-soft px-3.5 py-2.5 text-body text-bad">
-          {error}
-        </div>
-      ) : null}
+    <>
+      <form id="model-editor-form" onSubmit={(e) => void save(e)} className="space-y-4">
+        {error ? (
+          <div role="alert" className="rounded-xl bg-bad-soft px-3.5 py-2.5 text-body text-bad">
+            {error}
+          </div>
+        ) : null}
 
-      <DrawerSection icon={Tag} title="Name">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Field id="model-name-input" label="Display name">
-            <input
-              id="model-name-input"
-              data-testid="model-name-input"
-              type="text"
-              required
-              value={form.displayName}
-              onChange={(e) => set({ displayName: e.target.value })}
+        <DrawerSection icon={Tag} title="Name">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field id="model-name-input" label="Display name">
+              <input
+                id="model-name-input"
+                data-testid="model-name-input"
+                type="text"
+                required
+                value={form.displayName}
+                onChange={(e) => set({ displayName: e.target.value })}
+                className="ledger-input"
+              />
+            </Field>
+            <Field id="model-tier-select" label="Tier">
+              <select
+                id="model-tier-select"
+                value={form.tier}
+                onChange={(e) => set({ tier: e.target.value as ModelTier })}
+                className="ledger-input"
+              >
+                {TIERS.map((t) => (
+                  <option key={t} value={t}>
+                    {formatTierLabel(t)}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+        </DrawerSection>
+
+        <DrawerSection
+          icon={Waypoints}
+          title="Connection & routing"
+          info={
+            lifecycle === 'draft'
+              ? 'Repair routing or credentials freely on drafts. Run the check above once ready to publish.'
+              : 'Editing routing or authentication on a live model requires passing the live connection check before saving.'
+          }
+          testId="model-connection-routing-section"
+        >
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-line bg-paper p-3 text-small">
+              <div className="min-w-0">
+                <p className="text-caption text-muted">Model ID</p>
+                <p className="font-mono-tabular text-small font-semibold break-all text-ink">{model.modelId}</p>
+              </div>
+              <div className="text-right">
+                <Chip tone={health.tone}>{health.label}</Chip>
+                {model.lastLiveTestAt ? (
+                  <p className="mt-1 text-caption text-muted">
+                    Checked {formatRelativeTime(model.lastLiveTestAt)}
+                    {typeof model.lastLiveTestLatencyMs === 'number'
+                      ? ` · ${formatLatency(model.lastLiveTestLatencyMs)}`
+                      : ''}
+                  </p>
+                ) : null}
+              </div>
+              {model.lastLiveTestError ? (
+                <div className="w-full rounded-lg bg-bad-soft px-3 py-2 text-caption text-bad">
+                  <p className="font-medium">{model.lastLiveTestError}</p>
+                  {model.lastLiveTestRemediation ? (
+                    <p className="mt-1 text-ink">
+                      <span className="font-semibold">What to do: </span>
+                      {model.lastLiveTestRemediation}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              <Field id="model-backend-select" label="Backend">
+                <select
+                  id="model-backend-select"
+                  data-testid="model-backend-select"
+                  value={form.deploymentBackend}
+                  onChange={(e) => {
+                    const nextBackend = e.target.value as ModelDeploymentBackend;
+                    const nextExternal =
+                      nextBackend === 'external_provider_key' || nextBackend === 'openai_compatible_custom';
+                    set({
+                      deploymentBackend: nextBackend,
+                      ...(nextBackend === 'openai_compatible_custom' ? { provider: 'custom_openai' } : {}),
+                      ...(!nextExternal ? { credentialId: '', inlineApiKey: '', allowKeylessAuth: false } : {}),
+                      ...(nextBackend !== 'openai_compatible_custom' ? { allowKeylessAuth: false } : {}),
+                      ...(nextBackend === 'vertex_dedicated_endpoint' && form.vertexLocation === 'global'
+                        ? { vertexLocation: readiness?.defaultGcpRegion !== 'global' ? (readiness?.defaultGcpRegion ?? 'us-central1') : 'us-central1' }
+                        : {}),
+                    });
+                  }}
+                  className="ledger-input"
+                >
+                  {BACKENDS.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+
+              <Field id="model-provider-select" label="Provider">
+                <select
+                  id="model-provider-select"
+                  data-testid="model-provider-select"
+                  value={form.provider}
+                  onChange={(e) => {
+                    const nextProvider = e.target.value as ModelProvider;
+                    const matchingCred = credentials.find((c) => isCredentialSelectable(c, nextProvider, keysAllowed));
+                    set({
+                      provider: nextProvider,
+                      ...(isExternalBackend
+                        ? {
+                            credentialId: matchingCred?.credentialId ?? '',
+                            apiBase: matchingCred?.apiBase ?? '',
+                            apiVersion:
+                              nextProvider === 'azure_openai'
+                                ? (matchingCred?.apiVersion ?? DEFAULT_API_VERSION)
+                                : '',
+                            awsRegion: nextProvider === 'aws_bedrock' ? form.awsRegion || 'us-east-1' : '',
+                            inlineApiKey: '',
+                          }
+                        : {}),
+                    });
+                  }}
+                  className="ledger-input"
+                >
+                  {ALL_PROVIDERS.map((p) => (
+                    <option key={p} value={p}>
+                      {formatProviderLabel(p)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+
+              <Field id="model-upstream-input" label="Upstream model ID">
+                <input
+                  id="model-upstream-input"
+                  data-testid="model-upstream-input"
+                  type="text"
+                  spellCheck={false}
+                  value={form.upstreamModelId}
+                  onChange={(e) => set({ upstreamModelId: e.target.value })}
+                  className="ledger-input font-mono-tabular"
+                />
+              </Field>
+
+              <Field id="model-wire-protocol-select" label="API format">
+                <select
+                  id="model-wire-protocol-select"
+                  data-testid="model-wire-protocol-select"
+                  value={form.wireProtocol}
+                  onChange={(e) => set({ wireProtocol: e.target.value as ModelWireProtocol })}
+                  className="ledger-input"
+                >
+                  {WIRE_PROTOCOLS.map((wp) => (
+                    <option key={wp} value={wp}>
+                      {FORMAT_LABEL[wp]}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+
+              {!isExternalBackend ? (
+                <>
+                  <Field id="model-vertex-project" label="Google Cloud project">
+                    <input
+                      id="model-vertex-project"
+                      data-testid="model-vertex-project"
+                      type="text"
+                      spellCheck={false}
+                      placeholder={readiness?.defaultGcpProjectId ?? 'my-project'}
+                      value={form.vertexProject}
+                      onChange={(e) => set({ vertexProject: e.target.value })}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </Field>
+                  <Field id="model-vertex-location" label="Region">
+                    <input
+                      id="model-vertex-location"
+                      data-testid="model-vertex-location"
+                      type="text"
+                      list={regionListId}
+                      spellCheck={false}
+                      placeholder={isDedicatedBackend ? 'us-central1' : 'global'}
+                      value={form.vertexLocation}
+                      onChange={(e) => set({ vertexLocation: e.target.value })}
+                      className="ledger-input font-mono-tabular"
+                    />
+                    <datalist id={regionListId}>
+                      {regionOptions.map((r) => (
+                        <option key={r} value={r} />
+                      ))}
+                    </datalist>
+                  </Field>
+                  {isDedicatedBackend ? (
+                    <>
+                      <Field id="model-vertex-endpoint-id" label="Endpoint ID">
+                        <input
+                          id="model-vertex-endpoint-id"
+                          data-testid="model-vertex-endpoint-id"
+                          type="text"
+                          spellCheck={false}
+                          value={form.vertexEndpointId}
+                          onChange={(e) => set({ vertexEndpointId: e.target.value })}
+                          className="ledger-input font-mono-tabular"
+                        />
+                      </Field>
+                      <Field id="model-dedicated-dns-input" label="Dedicated endpoint DNS">
+                        <input
+                          id="model-dedicated-dns-input"
+                          data-testid="model-dedicated-dns-input"
+                          type="text"
+                          spellCheck={false}
+                          placeholder="https://12345.us-central1-999.prediction.vertexai.goog"
+                          value={form.apiBase}
+                          onChange={(e) => set({ apiBase: e.target.value })}
+                          className="ledger-input font-mono-tabular"
+                        />
+                      </Field>
+                    </>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  {form.deploymentBackend === 'openai_compatible_custom' ? (
+                    <div className="sm:col-span-2 flex items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3 py-2">
+                      <div>
+                        <p className="text-small font-medium text-ink">Keyless internal VPC endpoint</p>
+                        <p className="text-caption text-muted">
+                          Send requests without an API key (for internal vLLM, SGLang, Ollama, or PSC servers).
+                        </p>
+                      </div>
+                      <ToggleSwitch
+                        id="model-edit-keyless-toggle"
+                        testId="model-edit-keyless-toggle"
+                        label="Keyless internal VPC endpoint"
+                        checked={form.allowKeylessAuth}
+                        onChange={(allowKeylessAuth) =>
+                          set({
+                            allowKeylessAuth,
+                            ...(allowKeylessAuth ? { credentialId: '', inlineApiKey: '' } : {}),
+                          })
+                        }
+                      />
+                    </div>
+                  ) : null}
+
+                  {!isKeyless ? (
+                    <div className="sm:col-span-2">
+                      <Field id="model-credential-select" label="Provider key">
+                        <select
+                          id="model-credential-select"
+                          data-testid="model-credential-select"
+                          value={form.credentialId}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            const chosen = credentials.find((c) => c.credentialId === nextId);
+                            set({
+                              credentialId: nextId,
+                              inlineApiKey: '',
+                              apiBase: chosen?.apiBase ?? '',
+                              ...(form.provider === 'azure_openai'
+                                ? { apiVersion: chosen?.apiVersion ?? form.apiVersion }
+                                : {}),
+                            });
+                          }}
+                          className="ledger-input"
+                        >
+                          <option value="">None</option>
+                          {selectableCredentials.map((c) => {
+                            const expired = isCredentialExpired(c);
+                            const disabled = c.status === 'disabled';
+                            const suffix = expired ? ' · expired' : disabled ? ' · disabled' : '';
+                            return (
+                              <option key={c.credentialId} value={c.credentialId}>
+                                {c.name} ({formatProviderLabel(c.provider)}
+                                {suffix})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </Field>
+                    </div>
+                  ) : null}
+
+                  <div className="sm:col-span-2">
+                    <Field id="model-api-base-input" label="API address">
+                      <input
+                        id="model-api-base-input"
+                        data-testid="model-api-base-input"
+                        type="url"
+                        spellCheck={false}
+                        placeholder={selectedCredential?.apiBase || 'https://api.example.com/v1'}
+                        value={form.apiBase}
+                        onChange={(e) => set({ apiBase: e.target.value })}
+                        className="ledger-input font-mono-tabular"
+                      />
+                    </Field>
+                  </div>
+
+                  {form.provider === 'azure_openai' ? (
+                    <Field id="model-api-version-input" label="Azure API version">
+                      <input
+                        id="model-api-version-input"
+                        data-testid="model-api-version-input"
+                        type="text"
+                        spellCheck={false}
+                        placeholder={DEFAULT_API_VERSION}
+                        value={form.apiVersion}
+                        onChange={(e) => set({ apiVersion: e.target.value })}
+                        className="ledger-input font-mono-tabular"
+                      />
+                    </Field>
+                  ) : null}
+
+                  {form.provider === 'aws_bedrock' ? (
+                    <Field id="model-aws-region-input" label="AWS region">
+                      <input
+                        id="model-aws-region-input"
+                        data-testid="model-aws-region-input"
+                        type="text"
+                        list={`edit-aws-regions-${model.modelId}`}
+                        spellCheck={false}
+                        placeholder="us-east-1"
+                        value={form.awsRegion}
+                        onChange={(e) => set({ awsRegion: e.target.value })}
+                        className="ledger-input font-mono-tabular"
+                      />
+                      <datalist id={`edit-aws-regions-${model.modelId}`}>
+                        {AWS_BEDROCK_REGIONS.map((r) => (
+                          <option key={r} value={r} />
+                        ))}
+                      </datalist>
+                    </Field>
+                  ) : null}
+
+                  {!isKeyless && selectedCredential?.storageMode === 'litellm_encrypted_vault' && keysAllowed ? (
+                    <div className="sm:col-span-2">
+                      <Field id="model-edit-inline-key" label="One-time API key (optional, for legacy vault keys)">
+                        <SecretInput
+                          id="model-edit-inline-key"
+                          testId="model-edit-inline-key"
+                          placeholder="Leave blank if saved vault key works automatically"
+                          value={form.inlineApiKey}
+                          onChange={(inlineApiKey) => set({ inlineApiKey })}
+                        />
+                      </Field>
+                    </div>
+                  ) : null}
+
+                  <Field id="model-auth-header-name" label="Custom auth header (optional)">
+                    <input
+                      id="model-auth-header-name"
+                      type="text"
+                      spellCheck={false}
+                      placeholder="Authorization"
+                      value={form.authHeaderName}
+                      onChange={(e) => set({ authHeaderName: e.target.value })}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </Field>
+                  <Field id="model-auth-header-prefix" label="Auth header prefix (optional)">
+                    <input
+                      id="model-auth-header-prefix"
+                      type="text"
+                      spellCheck={false}
+                      placeholder="Bearer"
+                      value={form.authHeaderPrefix}
+                      onChange={(e) => set({ authHeaderPrefix: e.target.value })}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </Field>
+
+                  <div className="sm:col-span-2 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="ledger-label mb-0">Extra HTTP headers</span>
+                      <button
+                        type="button"
+                        onClick={() => setExtraHeaders((rows) => [...rows, { key: '', value: '' }])}
+                        className="ledger-btn-secondary ledger-btn-sm"
+                      >
+                        <Plus className="size-3.5" aria-hidden="true" />
+                        Add header
+                      </button>
+                    </div>
+                    {extraHeaders.map((row, idx) => (
+                      <div key={idx} className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          aria-label={`Extra header ${idx + 1} name`}
+                          spellCheck={false}
+                          placeholder="X-Custom-Header"
+                          value={row.key}
+                          onChange={(e) =>
+                            setExtraHeaders((rows) =>
+                              rows.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r)),
+                            )
+                          }
+                          className="ledger-input flex-1 font-mono-tabular"
+                        />
+                        <input
+                          type="text"
+                          aria-label={`Extra header ${idx + 1} value`}
+                          spellCheck={false}
+                          placeholder="value"
+                          value={row.value}
+                          onChange={(e) =>
+                            setExtraHeaders((rows) =>
+                              rows.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r)),
+                            )
+                          }
+                          className="ledger-input flex-1 font-mono-tabular"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`Remove header ${idx + 1}`}
+                          onClick={() => setExtraHeaders((rows) => rows.filter((_, i) => i !== idx))}
+                          className="grid size-9 shrink-0 place-items-center rounded-lg border border-line text-muted hover:border-status-blocked-border hover:bg-bad-soft hover:text-bad"
+                        >
+                          <Trash2 className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {requiresConnectionTest ? (
+              <div
+                data-testid="model-edit-connection-gate"
+                className={cn(
+                  'anim-fade space-y-3 rounded-xl border p-3.5 text-small',
+                  connectionTestPassed
+                    ? 'border-status-healthy-border bg-good-soft/40'
+                    : 'border-status-alert-border bg-warn-soft/40',
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-1.5 font-semibold text-ink">
+                      {connectionTestPassed ? (
+                        <CheckCircle2 className="size-4 text-good" aria-hidden="true" />
+                      ) : (
+                        <AlertTriangle className="size-4 text-warn" aria-hidden="true" />
+                      )}
+                      {connectionTestPassed
+                        ? 'Connection verified — ready to save'
+                        : testExpired
+                          ? 'Verification expired — test again before saving'
+                          : testStale
+                            ? 'Routing edited — test connection again before saving'
+                            : 'Test Connection (Required before saving)'}
+                    </p>
+                    <p className="mt-0.5 text-caption text-mid">
+                      {connectionTestPassed && expiresAt ? (
+                        <span className="inline-flex items-center gap-1 font-mono-tabular text-good">
+                          <Clock className="size-3" aria-hidden="true" />
+                          Good for {formatCountdown(remainingSec)}
+                        </span>
+                      ) : (
+                        'Live models require a passing through-gateway check before committing routing changes.'
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="btn-edit-test-connection"
+                    disabled={testing}
+                    onClick={() => void runConnectionCheck()}
+                    className="ledger-btn-secondary"
+                  >
+                    {testing ? (
+                      <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Play className="size-3.5" aria-hidden="true" />
+                    )}
+                    {testing ? 'Testing…' : 'Test connection'}
+                  </button>
+                </div>
+
+                {testError ? (
+                  <p role="alert" className="rounded-lg bg-bad-soft px-3 py-2 text-bad">
+                    {testError}
+                  </p>
+                ) : null}
+
+                {testResult ? (
+                  <ul className="divide-y divide-line rounded-xl border border-line bg-card">
+                    {testResult.checks.map((c) => (
+                      <CheckRow key={c.id} check={c} />
+                    ))}
+                  </ul>
+                ) : null}
+
+                {needsComplianceAck ? (
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-status-alert-border bg-card p-2.5 text-caption text-ink">
+                    <input
+                      type="checkbox"
+                      checked={form.complianceAcknowledged}
+                      onChange={(e) => set({ complianceAcknowledged: e.target.checked })}
+                      className="mt-0.5 size-4 shrink-0 accent-plot"
+                    />
+                    <span>
+                      <ShieldAlert className="mr-1 inline size-3.5 text-warn" aria-hidden="true" />
+                      I understand requests to this model will now leave Google Cloud.
+                    </span>
+                  </label>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </DrawerSection>
+
+        {lifecycle === 'pilot' ? (
+          <DrawerSection icon={Users} title="Pilot teams">
+            {teams.length === 0 ? (
+              <p className="text-small text-warn">No teams exist yet. Pilot models require at least one team.</p>
+            ) : (
+              <div className="grid max-h-40 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+                {teams.map((t) => {
+                  const checked = form.pilotTeamIds.includes(t.teamId);
+                  return (
+                    <label
+                      key={t.teamId}
+                      className={cn(
+                        'flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-small',
+                        checked ? 'border-plot bg-accent-subtle/50' : 'border-line bg-card',
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          set({
+                            pilotTeamIds: checked
+                              ? form.pilotTeamIds.filter((id) => id !== t.teamId)
+                              : [...form.pilotTeamIds, t.teamId],
+                          })
+                        }
+                        className="size-4 accent-plot"
+                      />
+                      <span className="truncate text-ink">{t.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+            {pilotMissingTeams ? (
+              <p className="mt-2 text-caption font-medium text-bad">
+                Select at least one team so this pilot model remains accessible to its pilot group.
+              </p>
+            ) : null}
+          </DrawerSection>
+        ) : null}
+
+        <DrawerSection
+          icon={CircleDollarSign}
+          title="Price for 1M tokens, in US dollars"
+          info="These prices decide what every request costs in this console. The bar shows a request with 100,000 input tokens, half of them cached, and 4,000 output tokens."
+        >
+          <div className="grid grid-cols-2 gap-4">
+            {price('model-input-usd', 'Input', 'input')}
+            {price('model-output-usd', 'Output', 'output')}
+            {price('model-cached-usd', 'Cached input', 'cached')}
+            {price('model-thinking-usd', 'Reasoning', 'thinking')}
+            <Field id="model-lc-threshold" label="Long prompt from (tokens)">
+              <input
+                id="model-lc-threshold"
+                type="number"
+                step="10000"
+                min="0"
+                value={form.longFrom}
+                onChange={(e) => set({ longFrom: e.target.value })}
+                className="ledger-input font-mono-tabular"
+              />
+            </Field>
+            <Field id="model-lc-mult" label="Long prompt price, times">
+              <input
+                id="model-lc-mult"
+                type="number"
+                step="0.1"
+                min="1"
+                value={form.longTimes}
+                onChange={(e) => set({ longTimes: e.target.value })}
+                className="ledger-input font-mono-tabular"
+              />
+            </Field>
+          </div>
+          <div className="mt-4 rounded-xl bg-paper p-3.5">
+            <p className="mb-2 flex items-baseline justify-between gap-2 text-small text-mid">
+              A sample request costs
+              <b className="font-mono-tabular text-body font-semibold text-ink">{cents(sample.costUsd)}</b>
+            </p>
+            <SplitBar parts={parts} label="Sample request" />
+            <Legend className="mt-2.5" items={parts} />
+          </div>
+        </DrawerSection>
+
+        <DrawerSection
+          icon={ArrowRightLeft}
+          title="On a low budget"
+          info="When somebody comes close to a cap, their requests move to this model. Guardrails sets from which percentage."
+        >
+          <Field id="model-downgrade-target" label="Cheaper model">
+            <select
+              id="model-downgrade-target"
+              value={form.cheaper}
+              onChange={(e) => set({ cheaper: e.target.value })}
               className="ledger-input"
-            />
-          </Field>
-          <Field id="model-tier-select" label="Tier">
-            <select id="model-tier-select" value={form.tier} onChange={(e) => set({ tier: e.target.value as ModelTier })} className="ledger-input">
-              {TIERS.map((t) => (
-                <option key={t} value={t}>
-                  {formatTierLabel(t)}
+            >
+              <option value="">None, stay on this model</option>
+              {currentCheaperEntry ? (
+                <option value={currentCheaperEntry.modelId}>
+                  {currentCheaperEntry.displayName} ({formatTierLabel(currentCheaperEntry.tier)}, currently unavailable)
+                </option>
+              ) : null}
+              {routableOthers.map((m) => (
+                <option key={m.modelId} value={m.modelId}>
+                  {m.displayName} ({formatTierLabel(m.tier)})
                 </option>
               ))}
             </select>
           </Field>
-        </div>
-      </DrawerSection>
+        </DrawerSection>
 
-      <DrawerSection
-        icon={CircleDollarSign}
-        title="Price for 1M tokens, in US dollars"
-        info="These prices decide what every request costs in this console. The bar shows a request with 100,000 input tokens, half of them cached, and 4,000 output tokens."
-      >
-        <div className="grid grid-cols-2 gap-4">
-          {price('model-input-usd', 'Input', 'input')}
-          {price('model-output-usd', 'Output', 'output')}
-          {price('model-cached-usd', 'Cached input', 'cached')}
-          {price('model-thinking-usd', 'Reasoning', 'thinking')}
-          <Field id="model-lc-threshold" label="Long prompt from (tokens)">
-            <input
-              id="model-lc-threshold"
-              type="number"
-              step="10000"
-              min="0"
-              value={form.longFrom}
-              onChange={(e) => set({ longFrom: e.target.value })}
-              className="ledger-input font-mono-tabular"
-            />
-          </Field>
-          <Field id="model-lc-mult" label="Long prompt price, times">
-            <input
-              id="model-lc-mult"
-              type="number"
-              step="0.1"
-              min="1"
-              value={form.longTimes}
-              onChange={(e) => set({ longTimes: e.target.value })}
-              className="ledger-input font-mono-tabular"
-            />
-          </Field>
-        </div>
-        <div className="mt-4 rounded-xl bg-paper p-3.5">
-          <p className="mb-2 flex items-baseline justify-between gap-2 text-small text-mid">
-            A sample request costs
-            <b className="font-mono-tabular text-body font-semibold text-ink">{cents(sample.costUsd)}</b>
-          </p>
-          <SplitBar parts={parts} label="Sample request" />
-          <Legend className="mt-2.5" items={parts} />
-        </div>
-      </DrawerSection>
+        <FallbackEditor model={model} models={models} value={fallbacks} onChange={setFallbacks} />
 
-      <DrawerSection
-        icon={ArrowRightLeft}
-        title="On a low budget"
-        info="When somebody comes close to a cap, their requests move to this model. Guardrails sets from which percentage."
-      >
-        <Field id="model-downgrade-target" label="Cheaper model">
-          <select id="model-downgrade-target" value={form.cheaper} onChange={(e) => set({ cheaper: e.target.value })} className="ledger-input">
-            <option value="">None, stay on this model</option>
-            {others.map((m) => (
-              <option key={m.modelId} value={m.modelId}>
-                {m.displayName} ({formatTierLabel(m.tier)})
-              </option>
-            ))}
-          </select>
-        </Field>
-      </DrawerSection>
-
-      <FallbackEditor model={model} models={models} value={fallbacks} onChange={setFallbacks} />
-
-      <DrawerSection icon={Power} title="Availability">
-        <div className="space-y-3">
-          {lifecycle !== 'draft' ? (
-            <label className="flex cursor-pointer items-center gap-2.5 text-body text-ink">
-              <input id="model-enabled-checkbox" type="checkbox" checked={form.enabled} onChange={(e) => set({ enabled: e.target.checked })} className="size-4 accent-plot" />
-              People can use this model
-            </label>
-          ) : null}
-          <label className="flex cursor-pointer items-center gap-2.5 text-body text-ink">
-            <input
-              id="model-deprecated-checkbox"
-              data-testid="model-deprecated-checkbox"
-              type="checkbox"
-              checked={form.deprecated}
-              onChange={(e) => set({ deprecated: e.target.checked })}
-              className="size-4 accent-plot"
-            />
-            Deprecated, with a note for people
-          </label>
-          {form.deprecated ? (
-            <div className={cn('anim-fade space-y-3 sm:pl-6')}>
-              <Field id="model-deprecation-notice" label="Note">
+        {lifecycle !== 'draft' ? (
+          <DrawerSection icon={Power} title="Availability">
+            <div className="space-y-3">
+              <label className="flex cursor-pointer items-center gap-2.5 text-body text-ink">
                 <input
-                  id="model-deprecation-notice"
-                  data-testid="model-deprecation-notice"
-                  type="text"
-                  maxLength={300}
-                  placeholder="Retires on 1 March, use Gemini 4 Neon"
-                  value={form.notice}
-                  onChange={(e) => set({ notice: e.target.value })}
-                  className="ledger-input"
+                  id="model-enabled-checkbox"
+                  type="checkbox"
+                  checked={form.enabled}
+                  onChange={(e) => set({ enabled: e.target.checked })}
+                  className="size-4 accent-plot"
                 />
-              </Field>
-              <Field id="model-replacement-select" label="Use instead">
-                <select id="model-replacement-select" value={form.replacement} onChange={(e) => set({ replacement: e.target.value })} className="ledger-input">
-                  <option value="">None</option>
-                  {others
-                    .filter((m) => m.enabled)
-                    .map((m) => (
-                      <option key={m.modelId} value={m.modelId}>
-                        {m.displayName}
-                      </option>
-                    ))}
-                </select>
-              </Field>
+                People can use this model
+              </label>
+              <label className="flex cursor-pointer items-center gap-2.5 text-body text-ink">
+                <input
+                  id="model-deprecated-checkbox"
+                  data-testid="model-deprecated-checkbox"
+                  type="checkbox"
+                  checked={form.deprecated}
+                  onChange={(e) => set({ deprecated: e.target.checked })}
+                  className="size-4 accent-plot"
+                />
+                Deprecated, with a note for people
+              </label>
+              {form.deprecated ? (
+                <div className={cn('anim-fade space-y-3 sm:pl-6')}>
+                  <Field id="model-deprecation-notice" label="Note">
+                    <input
+                      id="model-deprecation-notice"
+                      data-testid="model-deprecation-notice"
+                      type="text"
+                      maxLength={300}
+                      placeholder="Retires on 1 March, use Gemini 4 Neon"
+                      value={form.notice}
+                      onChange={(e) => set({ notice: e.target.value })}
+                      className="ledger-input"
+                    />
+                  </Field>
+                  <Field id="model-replacement-select" label="Use instead">
+                    <select
+                      id="model-replacement-select"
+                      value={form.replacement}
+                      onChange={(e) => set({ replacement: e.target.value })}
+                      className="ledger-input"
+                    >
+                      <option value="">None</option>
+                      {currentReplacementEntry ? (
+                        <option value={currentReplacementEntry.modelId}>
+                          {currentReplacementEntry.displayName} (currently unavailable)
+                        </option>
+                      ) : null}
+                      {routableOthers.map((m) => (
+                        <option key={m.modelId} value={m.modelId}>
+                          {m.displayName}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                </div>
+              ) : null}
             </div>
-          ) : null}
-        </div>
-      </DrawerSection>
+          </DrawerSection>
+        ) : null}
 
-      <button type="button" onClick={onDelete} className="ledger-btn-danger">
-        Delete model
-      </button>
-    </form>
+        <button type="button" onClick={onDelete} className="ledger-btn-danger">
+          Delete model
+        </button>
+      </form>
+
+      {downgradeConflict ? (
+        <Dialog
+          title={`${model.displayName} is the cheaper model for others`}
+          icon={TriangleAlert}
+          tone="warn"
+          onClose={() => setDowngradeConflict(null)}
+          testId="model-edit-downgrade-conflict-dialog"
+          footer={
+            <>
+              <button
+                type="button"
+                onClick={() => setDowngradeConflict(null)}
+                className="ledger-btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="btn-force-save-model-edit"
+                onClick={() => void commitSave(true)}
+                className="ledger-btn-danger"
+              >
+                Save anyway
+              </button>
+            </>
+          }
+        >
+          <p className="text-body text-mid">{downgradeConflict}</p>
+        </Dialog>
+      ) : null}
+    </>
   );
 }

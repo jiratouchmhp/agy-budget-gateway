@@ -12,9 +12,11 @@ import {
   computeUtilizationPct,
   getBillingMonthBounds,
   getDefaultModelPricing,
+  isModelVisibleToUser,
   resolveModelAlias,
   type DeveloperCoachingSummary,
   type IssueKeyResponse,
+  type ModelRouteSyncStatus,
   type PortalMeResponse,
   type PortalWhoAmIResponse,
   type ResolvedUserHierarchy,
@@ -47,6 +49,7 @@ import {
   tryAutoProvisionIapUser,
   type AppServices,
 } from './context.js';
+import { mapMdmProvider } from './models.js';
 
 function toResolvedHierarchy(user: {
   orgId: string;
@@ -373,19 +376,29 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         return reply.code(404).send({ error: 'Developer hierarchy scope not found', code: 'USER_NOT_FOUND' });
       }
 
-      const [userScopeSnaps, userPolicy, keys, recentTopups, models, enrolledDevicesPage] =
-        await Promise.all([
-          services.budgetEngine.getUserScopeSnapshots(targetUser),
-          services.repo.getBudgetPolicy('user', targetUser.userId),
-          services.repo.listIssuedKeys({ userId: targetUser.userId }),
-          services.repo.listTopUpRequests({ requesterUserId: targetUser.userId }),
-          services.repo.listModels(),
-          services.repo.listEnrolledDevices({
-            userId: targetUser.userId,
-            page: 1,
-            pageSize: 50,
-          }),
-        ]);
+      const [
+        userScopeSnaps,
+        userPolicy,
+        keys,
+        recentTopups,
+        models,
+        enrolledDevicesPage,
+        servedSet,
+      ] = await Promise.all([
+        services.budgetEngine.getUserScopeSnapshots(targetUser),
+        services.repo.getBudgetPolicy('user', targetUser.userId),
+        services.repo.listIssuedKeys({ userId: targetUser.userId }),
+        services.repo.listTopUpRequests({ requesterUserId: targetUser.userId }),
+        services.repo.listModels(),
+        services.repo.listEnrolledDevices({
+          userId: targetUser.userId,
+          page: 1,
+          pageSize: 50,
+        }),
+        services.litellmClient.isRemote
+          ? services.litellmClient.listServedModels().catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
       // Compute effective allowed models via strict intersection: Org ∩ BU ∩ Team ∩ User
       const allowLists = [
@@ -412,20 +425,29 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       }
       const effectiveAllowedModels = models
         .filter((m) => {
-          if (!m.enabled) return false;
           const lifecycle = m.lifecycleStatus ?? 'active';
-          if (lifecycle === 'draft') return false;
-          if (lifecycle === 'pilot') {
-            const pilotTeams = m.pilotTeamIds ?? [];
-            if (!pilotTeams.includes(targetUser.teamId)) return false;
+          let routeSyncStatus: ModelRouteSyncStatus;
+          if (servedSet !== null) {
+            const isServed =
+              servedSet.has(m.modelId) || servedSet.has(resolveModelAlias(m.modelId));
+            routeSyncStatus =
+              lifecycle === 'draft' && !isServed
+                ? 'draft_not_routed'
+                : isServed
+                  ? m.litellmModelId
+                    ? 'synced'
+                    : 'config_yaml'
+                  : 'drift_missing_in_gateway';
+          } else {
+            routeSyncStatus = lifecycle === 'draft' ? 'draft_not_routed' : 'offline';
           }
-          if (
-            effectiveAllowedSet !== null &&
-            !effectiveAllowedSet.has(resolveModelAlias(m.modelId))
-          ) {
-            return false;
-          }
-          return true;
+          return isModelVisibleToUser(
+            { ...m, routeSyncStatus },
+            {
+              teamId: targetUser.teamId,
+              allowedModelIds: effectiveAllowedSet,
+            },
+          );
         })
         .map((m) => ({
           modelId: m.modelId,
@@ -703,7 +725,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       const snippetModelList = snippetModels.map((m) => ({
         modelId: m.modelId,
         displayName: m.displayName,
-        provider: m.provider,
+        provider: mapMdmProvider(m.provider),
         ...(m.tier !== 'flash_lite' ? { supportsThinking: true } : {}),
         ...(m.provider === 'anthropic' ? { supportsThoughtCirculation: true } : {}),
       }));

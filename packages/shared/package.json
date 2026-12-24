@@ -26,6 +26,11 @@
       "types": "./dist/pricing.d.ts",
       "import": "./dist/pricing.js",
       "default": "./dist/pricing.js"
+    },
+    "./modelVisibility": {
+      "types": "./dist/modelVisibility.d.ts",
+      "import": "./dist/modelVisibility.js",
+      "default": "./dist/modelVisibility.js"
     }
   },
   "files": [
@@ -35,7 +40,8 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+    "test": "rm -rf build/test && tsc -p tsconfig.test.json && node --test build/test/__tests__/*.test.js",
+    "clean": "rm -rf dist build tsconfig.tsbuildinfo"
   },
   "dependencies": {
     "zod": "^4.6.7"

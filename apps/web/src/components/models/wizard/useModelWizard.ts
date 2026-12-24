@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  ModelBillingReconciliation,
-  ModelEgressBoundary,
-  ModelGardenDedicatedEndpoint,
-  ModelGardenPreset,
-  ModelProvider,
+import {
+  isModelSelectableForRouting,
+  type ModelBillingReconciliation,
+  type ModelEgressBoundary,
+  type ModelGardenDedicatedEndpoint,
+  type ModelGardenPreset,
+  type ModelProvider,
 } from '@agy/shared';
 import { createModel } from '../../../api/client';
 import { useSession } from '../../../session';
 import { useToast } from '../../ToastProvider';
 import {
+  DEFAULT_API_VERSION,
   EXTERNAL_PROVIDERS,
   VERTEX_MAAS_PROVIDERS,
   defaultPricesForTier,
@@ -19,7 +21,10 @@ import {
 import {
   connectionProblem,
   deploymentBackendFor,
+  isCredentialSelectable,
   isInCatalog,
+  normalizeDedicatedEndpointDns,
+  parseExtraHeaders,
   priceProblem,
   slugifyModelAlias,
   suggestUniqueAlias,
@@ -68,7 +73,7 @@ export function useModelWizard({
 
   const { readiness, credentials, keysAllowed, loadReadiness, loadCredentials, discover } = sources;
   const { reset: resetNewKey, forgetKey } = newKey;
-  const { reset: resetCheck } = check;
+  const { reset: resetCheck, setDraftChosen } = check;
 
   const external = form.sourceChoice === 'external_provider_key';
   const egressBoundary: ModelEgressBoundary = external ? 'external_egress' : 'in_perimeter_gcp';
@@ -78,6 +83,15 @@ export function useModelWizard({
     [credentials, form.credentialId],
   );
   const duplicate = useMemo(() => isInCatalog(form.modelId, existingModels), [existingModels, form.modelId]);
+  const urlPolicy = useMemo(
+    () => ({
+      allowPrivateVpcEndpoints: Boolean(
+        readiness?.allowPrivateVpcEndpoints ?? capabilities.allowPrivateVpcEndpoints,
+      ),
+      allowedPrivateEndpointHosts: capabilities.allowedPrivateEndpointHosts,
+    }),
+    [readiness?.allowPrivateVpcEndpoints, capabilities.allowPrivateVpcEndpoints, capabilities.allowedPrivateEndpointHosts],
+  );
 
   useEffect(() => {
     if (teamsProp !== undefined) setTeams(teamsProp);
@@ -99,9 +113,10 @@ export function useModelWizard({
     if (wasOpen.current) return;
     wasOpen.current = true;
 
+    const routableModels = existingModels.filter((m) => isModelSelectableForRouting(m));
     const cheaper =
-      existingModels.find((m) => m.modelId === 'gemini-4-hydrogen' && m.enabled) ??
-      existingModels.find((m) => m.enabled && (m.tier === 'flash' || m.tier === 'flash_lite'));
+      routableModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
+      routableModels.find((m) => m.tier === 'flash' || m.tier === 'flash_lite');
     const firstTeam = teamsProp?.[0];
 
     setStep(1);
@@ -133,32 +148,59 @@ export function useModelWizard({
     discover,
   ]);
 
-  const keyFor = (provider: ModelProvider) =>
-    credentials.find((c) => c.provider === provider && c.status !== 'disabled')?.credentialId ?? '';
+  const keyFor = useCallback(
+    (provider: ModelProvider) =>
+      credentials.find((c) => isCredentialSelectable(c, provider, keysAllowed)) ?? null,
+    [credentials, keysAllowed],
+  );
+
+  const regionalDefault =
+    readiness?.defaultGcpRegion && readiness.defaultGcpRegion !== 'global'
+      ? readiness.defaultGcpRegion
+      : 'us-central1';
 
   function chooseSource(next: SourceChoice) {
     setStepError(null);
     setPickedTwice(null);
+    resetNewKey();
     if (next === 'vertex_dedicated_endpoint') {
+      const targetRegion =
+        form.vertexLocation && form.vertexLocation !== 'global' ? form.vertexLocation : regionalDefault;
       setForm({
         sourceChoice: next,
         provider: 'meta',
         wireProtocol: 'openai',
-        vertexLocation: readiness?.defaultGcpRegion || 'us-central1',
+        vertexLocation: targetRegion,
+        apiBase: '',
+        apiVersion: '',
+        awsRegion: '',
+        extraHeaders: [],
+        authHeaderName: '',
+        authHeaderPrefix: '',
+        allowKeylessAuth: false,
         credentialId: '',
         oneTimeKey: '',
       });
+      void discover(form.vertexProject || readiness?.defaultGcpProjectId || '', targetRegion);
       return;
     }
     const vertex = next === 'vertex_model_garden_maas';
     const offered = vertex ? VERTEX_MAAS_PROVIDERS : EXTERNAL_PROVIDERS;
     const provider = offered.includes(form.provider) ? form.provider : vertex ? 'google' : 'anthropic';
+    const nextCred = vertex ? null : keyFor(provider);
     setForm((now) => ({
       sourceChoice: next,
       provider,
       wireProtocol: defaultWireProtocolFor(next, provider),
       vertexLocation: vertex ? now.vertexLocation || 'global' : now.vertexLocation,
-      credentialId: vertex ? '' : keyFor(provider),
+      apiBase: vertex ? '' : (nextCred?.apiBase ?? ''),
+      apiVersion: !vertex && provider === 'azure_openai' ? (nextCred?.apiVersion ?? DEFAULT_API_VERSION) : '',
+      awsRegion: !vertex && provider === 'aws_bedrock' ? 'us-east-1' : '',
+      extraHeaders: [],
+      authHeaderName: '',
+      authHeaderPrefix: '',
+      allowKeylessAuth: false,
+      credentialId: nextCred?.credentialId ?? '',
       oneTimeKey: '',
     }));
   }
@@ -185,9 +227,13 @@ export function useModelWizard({
   }
 
   function chooseEndpoint(ep: ModelGardenDedicatedEndpoint) {
+    const dedicatedDns = normalizeDedicatedEndpointDns(ep.dedicatedEndpointDns);
+    const firstDeployed = ep.deployedModels?.[0];
     setForm((now) => ({
       vertexEndpointId: ep.endpointId,
-      vertexLocation: ep.location || readiness?.defaultGcpRegion || 'us-central1',
+      vertexLocation: ep.location && ep.location !== 'global' ? ep.location : regionalDefault,
+      apiBase: dedicatedDns,
+      upstreamModelId: firstDeployed?.model || firstDeployed?.displayName || now.upstreamModelId,
       displayName: now.displayName.trim() ? now.displayName : ep.displayName,
       modelId: now.modelId.trim()
         ? now.modelId
@@ -197,22 +243,32 @@ export function useModelWizard({
   }
 
   function chooseExternalProvider(provider: ModelProvider) {
+    resetNewKey();
+    const nextCred = keyFor(provider);
     setForm((now) => ({
       provider,
       wireProtocol: defaultWireProtocolFor('external_provider_key', provider),
       ...defaultPricesForTier(now.tier),
-      credentialId: keyFor(provider),
+      credentialId: nextCred?.credentialId ?? '',
+      apiBase: nextCred?.apiBase ?? '',
+      apiVersion: provider === 'azure_openai' ? (nextCred?.apiVersion ?? DEFAULT_API_VERSION) : '',
+      awsRegion: provider === 'aws_bedrock' ? 'us-east-1' : '',
+      allowKeylessAuth: false,
       oneTimeKey: '',
     }));
     setStepError(null);
   }
 
   function chooseCredential(credentialId: string) {
-    const chosen = credentials.find((c) => c.credentialId === credentialId);
+    const chosen = credentials.find((c) => c.credentialId === credentialId) ?? null;
     setForm((now) => ({
       credentialId,
       oneTimeKey: '',
-      apiBase: now.apiBase.trim() ? now.apiBase : (chosen?.apiBase ?? now.apiBase),
+      apiBase: chosen?.apiBase ?? '',
+      apiVersion:
+        now.provider === 'azure_openai'
+          ? (chosen?.apiVersion ?? DEFAULT_API_VERSION)
+          : '',
     }));
   }
 
@@ -223,7 +279,8 @@ export function useModelWizard({
 
   /** Shows what is wrong with a step, if anything, and tells whether it is fine. */
   function stepIsFine(which: 2 | 3): boolean {
-    const problem = which === 2 ? connectionProblem(form, existingModels, credential) : priceProblem(form);
+    const problem =
+      which === 2 ? connectionProblem(form, existingModels, credential, urlPolicy) : priceProblem(form);
     setStepError(problem);
     return problem === null;
   }
@@ -231,14 +288,21 @@ export function useModelWizard({
   function goNext() {
     if (step === 1) {
       setStepError(null);
+      setDraftChosen(false);
       setStep(2);
     } else if (step === 2) {
-      if (stepIsFine(2)) setStep(3);
+      if (stepIsFine(2)) {
+        setDraftChosen(false);
+        setStep(3);
+      }
     } else if (step === 3) {
-      if (stepIsFine(3)) setStep(4);
+      if (stepIsFine(3)) {
+        setDraftChosen(false);
+        setStep(4);
+      }
     } else if (step === 4) {
       setStepError(null);
-      check.setDraftChosen(false);
+      setDraftChosen(false);
       if (form.lifecycleStatus === 'draft') setForm({ lifecycleStatus: 'pilot' });
       setStep(5);
     }
@@ -246,6 +310,7 @@ export function useModelWizard({
 
   function goBack() {
     setStepError(null);
+    setDraftChosen(false);
     setStep((now) => Math.max(1, now - 1) as WizardStep);
   }
 
@@ -255,20 +320,24 @@ export function useModelWizard({
   function jumpTo(to: WizardStep) {
     if (to === step || !canJumpTo(to)) return;
     setStepError(null);
+    if (to < 5) setDraftChosen(false);
     setStep(to);
   }
 
   function saveAsDraft() {
-    check.setDraftChosen(true);
+    setDraftChosen(true);
     setForm({ lifecycleStatus: 'draft' });
     setStepError(null);
     setStep(5);
   }
 
   const isDraft = form.lifecycleStatus === 'draft';
-  const pilotNeedsTeam = form.lifecycleStatus === 'pilot' && teams.length > 0 && form.pilotTeamIds.length === 0;
+  const pilotNeedsTeam = form.lifecycleStatus === 'pilot' && form.pilotTeamIds.length === 0;
+  const needsComplianceAck = external && !isDraft;
   const canPublish =
-    !publishing && !(external && !form.complianceAcknowledged) && (isDraft || (check.passed && !pilotNeedsTeam));
+    !publishing &&
+    !(needsComplianceAck && !form.complianceAcknowledged) &&
+    (isDraft || (check.passed && !pilotNeedsTeam));
 
   async function publish() {
     setPublishError(null);
@@ -277,22 +346,30 @@ export function useModelWizard({
       return;
     }
     if (!isDraft && !check.token) {
-      setPublishError('Run the checks in step 4 again before you turn the model on.');
+      setPublishError(
+        check.expired
+          ? 'Your connection check expired. Run the checks in step 4 again before turning the model on.'
+          : 'Run the checks in step 4 again before you turn the model on.',
+      );
       return;
     }
-    if (external && !form.complianceAcknowledged) {
+    if (needsComplianceAck && !form.complianceAcknowledged) {
       setPublishError('Confirm that requests to this model leave Google Cloud.');
       return;
     }
-    if (pilotNeedsTeam) {
-      setPublishError('Choose at least one team for the pilot.');
+    if (!isDraft && pilotNeedsTeam) {
+      setPublishError('Choose at least one team for the pilot, or select Everyone.');
       return;
     }
+
+    const dedicated = form.sourceChoice === 'vertex_dedicated_endpoint';
+    const keyless = external && form.provider === 'custom_openai' && form.allowKeylessAuth;
+    const { headers: parsedHeaders } = parseExtraHeaders(form.extraHeaders);
 
     setPublishing(true);
     try {
       const created = await createModel({
-        modelId: form.modelId.trim(),
+        modelId: form.modelId.trim().toLowerCase(),
         displayName: form.displayName.trim(),
         provider: form.provider,
         tier: form.tier,
@@ -309,19 +386,30 @@ export function useModelWizard({
         upstreamModelId: form.upstreamModelId.trim() || null,
         vertexProject: external ? null : form.vertexProject.trim() || null,
         vertexLocation: external ? null : form.vertexLocation.trim() || null,
-        vertexEndpointId:
-          form.sourceChoice === 'vertex_dedicated_endpoint' ? form.vertexEndpointId.trim() || null : null,
-        apiBase: external ? form.apiBase.trim() || null : null,
-        credentialId: external ? form.credentialId.trim() || null : null,
-        credentialName: external ? (credential?.name ?? null) : null,
+        vertexEndpointId: dedicated ? form.vertexEndpointId.trim() || null : null,
+        apiBase: external
+          ? form.apiBase.trim() || null
+          : dedicated
+            ? normalizeDedicatedEndpointDns(form.apiBase) || null
+            : null,
+        apiVersion: external && form.provider === 'azure_openai' ? form.apiVersion.trim() || null : null,
+        awsRegion: external && form.provider === 'aws_bedrock' ? form.awsRegion.trim() || null : null,
+        extraHeaders: external ? parsedHeaders : null,
+        authHeaderName: external ? form.authHeaderName.trim() || null : null,
+        authHeaderPrefix: external && form.authHeaderPrefix !== '' ? form.authHeaderPrefix : null,
+        allowKeylessAuth: keyless,
+        credentialId: external && !keyless ? form.credentialId.trim() || null : null,
+        credentialName: external && !keyless ? (credential?.name ?? null) : null,
         lifecycleStatus: form.lifecycleStatus,
         egressBoundary,
         billingReconciliation: billing,
         pilotTeamIds: form.lifecycleStatus === 'pilot' ? form.pilotTeamIds : [],
         verificationToken: check.token ?? undefined,
         enforcePreFlightCheck: !isDraft,
-        complianceAcknowledged: external ? form.complianceAcknowledged : undefined,
-        ...(external && keysAllowed && form.oneTimeKey.trim() ? { inlineApiKey: form.oneTimeKey.trim() } : {}),
+        complianceAcknowledged: needsComplianceAck ? form.complianceAcknowledged : undefined,
+        ...(external && !keyless && keysAllowed && form.oneTimeKey.trim()
+          ? { inlineApiKey: form.oneTimeKey.trim() }
+          : {}),
       });
       setForm({ oneTimeKey: '' });
       await onCreated(created);
@@ -356,6 +444,7 @@ export function useModelWizard({
     credential,
     duplicate,
     pickedTwice,
+    urlPolicy,
     chooseSource,
     choosePreset,
     chooseEndpoint,
@@ -368,6 +457,7 @@ export function useModelWizard({
     jumpTo,
     saveAsDraft,
     isDraft,
+    pilotNeedsTeam,
     canPublish,
     publish,
     publishing,

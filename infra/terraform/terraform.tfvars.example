@@ -120,3 +120,8 @@ smtp_user               = ""    # Leave empty together with smtp_password_secret
 smtp_password_secret_id = ""    # e.g. "agy-smtp-password-pilot"
 alert_email_webhook_url = ""    # Email service over HTTPS, used instead of smtp_host
 enable_scim_relay       = false # Set true to let Entra ID or Okta create and disable people through the Gateway
+
+# --- 11. External Model Provider Secrets (Strictly `agy-ext-*`) ---
+# List customer-managed Secret Manager secret IDs for external model API keys.
+# Terraform grants gateway_sa per-secret secretAccessor and control_plane_sa per-secret viewer.
+external_provider_secret_ids = [] # e.g. ["agy-ext-openai-prod", "agy-ext-anthropic-prod"]

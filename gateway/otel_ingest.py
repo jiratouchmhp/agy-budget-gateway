@@ -31,11 +31,12 @@ import logging
 import math
 import os
 import re
+import socket
 import sys
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, Iterable, List, Mapping, Optional, Tuple
-from urllib.parse import quote, urlencode, urlparse
+from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from fastapi import HTTPException, Request
 
@@ -2168,23 +2169,32 @@ async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
 
 
 class _AdminUiLockdownASGI:
-    """Pure ASGI middleware that blocks LiteLLM Admin UI & schema endpoints with HTTP 404.
+    """Pure ASGI middleware that blocks LiteLLM Admin UI & schema endpoints with HTTP 404,
+    handles `/scim` relay, and filters `GET /v1/models` and `GET /v1beta/models` per caller.
 
-    It also answers every `/scim` request itself, ahead of LiteLLM's own `/scim/v2` routes.
     Wraps Starlette/FastAPI `middleware_stack` directly so it works safely even when
     registered after ASGI startup (avoiding Starlette's `Cannot add middleware after
     an application has started` RuntimeError and avoiding BaseHTTPMiddleware stream buffering).
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        redis_client: Any = None,
+        auth_fn: Any = None,
+    ) -> None:
         self.app = app
+        self._redis_client = redis_client
+        self._auth_fn = auth_fn
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if isinstance(scope, Mapping) and scope.get("type") == "http":
-            if is_scim_path(str(scope.get("path", ""))):
+            raw_path = str(scope.get("path", ""))
+            if is_scim_path(raw_path):
                 await _default_scim_relay(scope, receive, send)
                 return
-            if is_blocked_public_admin_path(str(scope.get("path", ""))):
+            if is_blocked_public_admin_path(raw_path):
                 body = b'{"detail":"Not Found"}'
                 await send({
                     "type": "http.response.start",
@@ -2197,7 +2207,1668 @@ class _AdminUiLockdownASGI:
                 })
                 await send({"type": "http.response.body", "body": body})
                 return
+            method = str(scope.get("method") or "GET").upper()
+            models_path = is_filtered_models_list_path(raw_path) if method == "GET" else None
+            if models_path is not None:
+                req = _AsgiRequest(scope, receive)
+                token = _extract_models_request_token(req)
+                if _is_master_key_token(token):
+                    if models_path == "/v1/models":
+                        await self.app(scope, receive, send)
+                        return
+                    status, payload = await _build_filtered_models_response(
+                        models_path,
+                        req,
+                        is_master=True,
+                        redis_client=self._redis_client,
+                        auth_fn=self._auth_fn,
+                    )
+                else:
+                    status, payload = await _build_filtered_models_response(
+                        models_path,
+                        req,
+                        is_master=False,
+                        redis_client=self._redis_client,
+                        auth_fn=self._auth_fn,
+                    )
+                body = json.dumps(payload).encode("utf-8")
+                await send({
+                    "type": "http.response.start",
+                    "status": status,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
         await self.app(scope, receive, send)
+
+
+# ---------------------------------------------------------------------------
+# Master-Key Internal Ops (`/agy-internal/*`), SSRF Guard, Filtered Model List,
+# and Multi-Worker Redis Pub/Sub Router Sync (`agy:router:sync`)
+# ---------------------------------------------------------------------------
+
+ROUTER_SYNC_CHANNEL = "agy:router:sync"
+_WORKER_ID = str(uuid.uuid4())
+_router_sync_task: Optional[asyncio.Task[Any]] = None
+_custom_router_reload_hook: Optional[Callable[[], Any]] = None
+
+_BLOCKED_PROBE_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+    "0.0.0.0",
+    "::",
+})
+_BLOCKED_PROBE_HOST_SUFFIXES = (
+    ".metadata.google.internal",
+    ".metadata.goog",
+    ".localhost",
+)
+_PRIVATE_HOSTNAME_SUFFIXES = (
+    ".internal",
+    ".local",
+    ".lan",
+    ".corp",
+    ".home",
+    ".p.googleapis.com",
+)
+_AWS_IPV6_METADATA = ipaddress.ip_address("fd00:ec2::254")
+_CGNAT_NET_V4 = ipaddress.ip_network("100.64.0.0/10")
+_SECRET_REDACTION_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"sk-[A-Za-z0-9_-]{8,}"), "[REDACTED_KEY]"),
+    (re.compile(r"AIza[A-Za-z0-9_-]{16,}"), "[REDACTED_KEY]"),
+    (re.compile(r"xai-[A-Za-z0-9_-]{8,}"), "[REDACTED_KEY]"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r'("api_key"\s*:\s*")[^"]+(")', re.IGNORECASE), r"\1[REDACTED]\2"),
+    (re.compile(r"(api_key=)[^&\s]+", re.IGNORECASE), r"\1[REDACTED]"),
+)
+
+
+def _sanitize_error_message(raw: Any, max_len: int = 400) -> str:
+    text = str(raw or "").strip()
+    for rx, repl in _SECRET_REDACTION_PATTERNS:
+        text = rx.sub(repl, text)
+    text = re.sub(r"[\r\n\t]+", " ", text).strip()
+    return text[:max_len]
+
+
+def _get_expected_master_key() -> str:
+    key = (os.getenv("LITELLM_MASTER_KEY") or "").strip()
+    if key:
+        return key
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is not None:
+        return str(getattr(proxy_server, "master_key", "") or "").strip()
+    return ""
+
+
+def _is_master_key_token(token: str) -> bool:
+    expected = _get_expected_master_key()
+    return bool(expected and token and hmac.compare_digest(token, expected))
+
+
+def _extract_master_key_token(request: Any) -> str:
+    raw_headers = getattr(request, "headers", None) or {}
+    headers = {str(k).strip().lower(): str(v).strip() for k, v in raw_headers.items()}
+    auth_hdr = headers.get("authorization", "")
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    api_key_hdr = headers.get("x-api-key", "")
+    if api_key_hdr:
+        return api_key_hdr
+    return ""
+
+
+def _require_master_key(request: Any) -> str:
+    """Require constant-time match against LITELLM_MASTER_KEY (Authorization Bearer or x-api-key)."""
+    expected = _get_expected_master_key()
+    if not expected:
+        raise HTTPException(
+            status_code=403,
+            detail="LITELLM_MASTER_KEY is not configured on this gateway.",
+        )
+    token = _extract_master_key_token(request)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Master key authentication required.",
+        )
+    if not hmac.compare_digest(token, expected):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid master key.",
+        )
+    return token
+
+
+def _unwrap_ip(ip_obj: Any) -> Any:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return ip_obj.ipv4_mapped
+        if ip_obj.sixtofour is not None:
+            return ip_obj.sixtofour
+    return ip_obj
+
+
+def _classify_ip_for_probe(ip_obj: Any) -> Tuple[str, str]:
+    """Classify an IP address into ('forbidden' | 'private' | 'public', reason)."""
+    ip = _unwrap_ip(ip_obj)
+    if ip == _AWS_IPV6_METADATA:
+        return "forbidden", "Cloud metadata IPv6 address is unconditionally blocked."
+    if ip.is_loopback:
+        return "forbidden", "Loopback addresses are unconditionally blocked."
+    if ip.is_link_local:
+        return "forbidden", "Link-local and cloud metadata addresses (169.254.0.0/16, fe80::/10) are unconditionally blocked."
+    if ip.is_unspecified:
+        return "forbidden", "Unspecified addresses (0.0.0.0, ::) are unconditionally blocked."
+    if ip.is_multicast:
+        return "forbidden", "Multicast addresses are unconditionally blocked."
+    if ip.is_private or ip.is_reserved:
+        return "private", "Private/RFC1918 addresses require allowPrivateVpc=true."
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET_V4:
+        return "private", "CGNAT/shared private addresses (100.64.0.0/10) require allowPrivateVpc=true."
+    return "public", ""
+
+
+def _matches_private_host_allowlist(
+    host: str,
+    resolved_ips: List[Any],
+    allowed_hosts: Iterable[str],
+) -> bool:
+    patterns = [str(p).strip().lower().rstrip(".") for p in allowed_hosts if str(p or "").strip()]
+    if not patterns:
+        return True
+    unwrapped_ips = [_unwrap_ip(ip) for ip in resolved_ips]
+    for pat in patterns:
+        if "/" in pat:
+            try:
+                net = ipaddress.ip_network(pat, strict=False)
+                if any(ip.version == net.version and ip in net for ip in unwrapped_ips):
+                    return True
+            except ValueError:
+                continue
+        elif pat.startswith("*."):
+            suffix = pat[1:]  # ".corp.internal"
+            base = pat[2:]
+            if host == base or host.endswith(suffix):
+                return True
+        else:
+            if host == pat:
+                return True
+            try:
+                pat_ip = _unwrap_ip(ipaddress.ip_address(pat))
+                if any(ip == pat_ip for ip in unwrapped_ips):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def validate_probe_api_base(
+    raw_url: str,
+    *,
+    allow_private_vpc: bool = False,
+    allowed_private_hosts: Optional[Iterable[str]] = None,
+    resolver: Optional[Callable[[str, int], List[Any]]] = None,
+) -> Tuple[bool, str]:
+    """Validate an upstream `api_base` URL against SSRF, metadata, loopback, and DNS rebinding.
+
+    - Strips trailing dots (`metadata.google.internal.` -> `metadata.google.internal`).
+    - Unwraps IPv4-mapped IPv6 (`::ffff:169.254.169.254`, `::ffff:127.0.0.1`).
+    - Unconditionally blocks cloud metadata, loopback, link-local, unspecified, and multicast
+      even when `allow_private_vpc=True`.
+    - Performs DNS resolution via `socket.getaddrinfo` and inspects every resolved IP.
+    - Allows RFC1918 / private hosts (and `http://` for private VPC targets) ONLY when
+      `allow_private_vpc=True` (and matching `allowed_private_hosts` when non-empty).
+    """
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False, "api_base must be a non-empty URL string."
+    cleaned = raw_url.strip()
+    if len(cleaned) > 2048 or any(ch in cleaned for ch in ("\r", "\n", "\0", "\t", " ")):
+        return False, "api_base contains invalid whitespace, control characters, or exceeds max length."
+
+    try:
+        parsed = urlparse(cleaned)
+    except Exception:
+        return False, "api_base is not a valid URL."
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        return False, f"Unsupported URL scheme '{scheme or 'none'}'; only https (or http for opt-in private VPC) is permitted."
+    if scheme == "http" and not allow_private_vpc:
+        return False, "Plaintext http:// endpoints are blocked unless allowPrivateVpc is enabled."
+    if parsed.username or parsed.password:
+        return False, "Embedded credentials in api_base URL are forbidden."
+
+    raw_host = (parsed.hostname or "").strip().lower()
+    host = raw_host.rstrip(".")
+    if not host:
+        return False, "api_base is missing a valid hostname."
+
+    if host in _BLOCKED_PROBE_HOSTS or any(host.endswith(sfx) for sfx in _BLOCKED_PROBE_HOST_SUFFIXES):
+        return False, f"Host '{host}' is unconditionally blocked by SSRF protection."
+
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return False, "api_base contains an invalid port."
+
+    allowed_list = [str(h).strip() for h in (allowed_private_hosts or []) if str(h or "").strip()]
+
+    # Case 1: IP literal host
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        cls, reason = _classify_ip_for_probe(ip_literal)
+        if cls == "forbidden":
+            return False, reason
+        if cls == "private":
+            if not allow_private_vpc:
+                return False, reason
+            if allowed_list and not _matches_private_host_allowlist(host, [ip_literal], allowed_list):
+                return False, f"Private endpoint '{host}' is not in allowedPrivateHosts."
+            return True, ""
+        if scheme == "http":
+            return False, "Plaintext http:// is only allowed for private VPC endpoints, not public IPs."
+        return True, ""
+
+    # Case 2: Hostname — check private hostname heuristics and resolve DNS
+    looks_private_host = ("." not in host) or any(host.endswith(sfx) for sfx in _PRIVATE_HOSTNAME_SUFFIXES)
+    if looks_private_host and not allow_private_vpc:
+        return False, f"Private/internal hostname '{host}' requires allowPrivateVpc=true."
+
+    try:
+        if resolver is not None:
+            addr_infos = resolver(host, port)
+        else:
+            addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception as exc:
+        return False, f"DNS resolution failed for host '{host}': {type(exc).__name__}."
+
+    resolved_ips: List[Any] = []
+    for info in addr_infos or []:
+        sockaddr = info[4] if isinstance(info, (tuple, list)) and len(info) >= 5 else info
+        ip_str = sockaddr[0] if isinstance(sockaddr, (tuple, list)) and sockaddr else str(sockaddr)
+        ip_str = ip_str.split("%", 1)[0].strip()
+        if not ip_str:
+            continue
+        try:
+            resolved_ips.append(ipaddress.ip_address(ip_str))
+        except ValueError:
+            continue
+
+    if not resolved_ips:
+        return False, f"DNS resolution returned no usable IP addresses for host '{host}'."
+
+    saw_private = False
+    for ip_obj in resolved_ips:
+        cls, reason = _classify_ip_for_probe(ip_obj)
+        if cls == "forbidden":
+            return False, f"DNS for '{host}' resolved to a forbidden address: {reason}"
+        if cls == "private":
+            saw_private = True
+
+    if saw_private:
+        if not allow_private_vpc:
+            return False, f"Host '{host}' resolves to a private/RFC1918 IP address and allowPrivateVpc is disabled."
+        if allowed_list and not _matches_private_host_allowlist(host, resolved_ips, allowed_list):
+            return False, f"Private endpoint '{host}' is not in allowedPrivateHosts."
+    else:
+        if looks_private_host and allowed_list and not _matches_private_host_allowlist(host, resolved_ips, allowed_list):
+            return False, f"Private endpoint '{host}' is not in allowedPrivateHosts."
+        if scheme == "http":
+            return False, "Plaintext http:// is only allowed for private VPC endpoints, not public hosts."
+
+    return True, ""
+
+
+def _extract_exc_http_status(exc: Any) -> Optional[int]:
+    for obj in (exc, getattr(exc, "response", None)):
+        if obj is None:
+            continue
+        for attr in ("status_code", "http_status", "code"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, int) and 400 <= val <= 599:
+                return val
+    return None
+
+
+def _classify_secret_manager_error(exc: Exception) -> Tuple[int, str, str, str]:
+    if isinstance(exc, ValueError):
+        return (
+            403,
+            "SECRET_ACCESS_DENIED",
+            _sanitize_error_message(str(exc)),
+            "Ensure the Secret Manager reference matches projects/<GCP_PROJECT_ID>/secrets/agy-ext-<name>/versions/<version>.",
+        )
+    status = _extract_exc_http_status(exc)
+    exc_name = type(exc).__name__.lower()
+    if status == 403:
+        return (
+            403,
+            "SECRET_ACCESS_DENIED",
+            "Gateway service account lacks Secret Manager read access for this secret.",
+            "Grant roles/secretmanager.secretAccessor on this agy-ext-* secret to the Gateway service account.",
+        )
+    if status == 404:
+        return (
+            404,
+            "SECRET_VERSION_NOT_FOUND",
+            "Secret or secret version was not found in GCP Secret Manager.",
+            "Verify the secret exists in the gateway GCP project and has an enabled version.",
+        )
+    if status == 504 or "timeout" in exc_name:
+        return (
+            504,
+            "TIMEOUT",
+            "Timed out accessing GCP Secret Manager.",
+            "Check VPC/Private Google Access connectivity to secretmanager.googleapis.com.",
+        )
+    return (
+        502,
+        "UPSTREAM_ERROR",
+        f"Failed to read secret from GCP Secret Manager ({type(exc).__name__}).",
+        "Verify Secret Manager API enablement and Gateway ADC credentials.",
+    )
+
+
+def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
+    """Classify an upstream probe exception into `(status_code, error_code, error_message, remediation)`."""
+    status = _extract_exc_http_status(exc)
+    exc_name = type(exc).__name__.lower()
+    raw_msg = str(exc or "")
+    msg_lower = raw_msg.lower()
+    safe_msg = _sanitize_error_message(raw_msg) or f"Upstream error ({type(exc).__name__})"
+
+    if (
+        isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+        or status == 504
+        or "timeout" in exc_name
+        or "timed out" in msg_lower
+        or "deadline exceeded" in msg_lower
+    ):
+        return (
+            504,
+            "TIMEOUT",
+            safe_msg,
+            "The upstream model endpoint timed out after 30s. Verify region routing, VPC egress/NAT, and endpoint responsiveness.",
+        )
+
+    if (
+        "eula" in msg_lower
+        or "terms of service" in msg_lower
+        or "accept the terms" in msg_lower
+        or "license agreement" in msg_lower
+        or ("model garden" in msg_lower and ("enable" in msg_lower or "not enabled" in msg_lower))
+        or ("publisher model" in msg_lower and "not enabled" in msg_lower)
+    ):
+        return (
+            status or 403,
+            "VERTEX_EULA_REQUIRED",
+            safe_msg,
+            "Open Vertex AI Model Garden in GCP Console, accept the publisher model EULA, and enable the model in this project.",
+        )
+
+    if (
+        "bedrock" in msg_lower
+        or "accessdeniedexception" in msg_lower
+        or "not authorized to perform: bedrock" in msg_lower
+        or "don't have access to the model with the specified model id" in msg_lower
+    ):
+        return (
+            status or 403,
+            "BEDROCK_ACCESS_DENIED",
+            safe_msg,
+            "Verify AWS Bedrock model access is enabled in the target AWS region and the IAM credentials allow bedrock:InvokeModel.",
+        )
+
+    if (
+        "api-version" in msg_lower
+        or "api_version" in msg_lower
+        or ("azure" in msg_lower and ("deployment" in msg_lower or "resource not found" in msg_lower))
+    ):
+        return (
+            status or 400,
+            "AZURE_API_VERSION_INVALID",
+            safe_msg,
+            "Verify the Azure OpenAI deployment name, resource endpoint URL, and supported api_version (e.g. 2024-10-21).",
+        )
+
+    if (
+        status == 429
+        or "resource_exhausted" in msg_lower
+        or "quota" in msg_lower
+        or "limit: 0" in msg_lower
+        or "rate limit" in msg_lower
+    ):
+        return (
+            429,
+            "VERTEX_QUOTA_ZERO",
+            safe_msg,
+            "Check Vertex AI / provider quota allocation in the selected region and request a quota increase if the limit is 0.",
+        )
+
+    if (
+        ("not found" in msg_lower or "not supported" in msg_lower or "unsupported" in msg_lower)
+        and (
+            "location" in msg_lower
+            or "region" in msg_lower
+            or "publisher model" in msg_lower
+            or "vertex" in msg_lower
+        )
+    ):
+        return (
+            status or 404,
+            "VERTEX_REGION_UNSUPPORTED",
+            safe_msg,
+            "The model is not available in the selected Vertex AI region. Try 'global', 'us-central1', or 'us-east5'.",
+        )
+
+    if (
+        "aiplatform.endpoints.predict" in msg_lower
+        or "aiplatform.user" in msg_lower
+        or (status == 403 and ("permission" in msg_lower or "iam" in msg_lower) and "vertex" in msg_lower)
+    ):
+        return (
+            403,
+            "VERTEX_IAM_MISSING",
+            safe_msg,
+            "Grant roles/aiplatform.user to the Gateway service account on the target Vertex AI GCP project.",
+        )
+
+    if (
+        status == 401
+        or "invalid_api_key" in msg_lower
+        or "invalid api key" in msg_lower
+        or "incorrect api key" in msg_lower
+        or "authentication" in msg_lower
+        or "unauthorized" in msg_lower
+        or (status == 403 and ("api key" in msg_lower or "x-api-key" in msg_lower or "token" in msg_lower))
+    ):
+        return (
+            status or 401,
+            "AUTH_INVALID_KEY",
+            safe_msg,
+            "Verify the external provider API key (or Secret Manager version) and any custom auth header/prefix configuration.",
+        )
+
+    if (
+        isinstance(exc, (ConnectionError, socket.gaierror))
+        or "connect" in exc_name
+        or "connection refused" in msg_lower
+        or "name or service not known" in msg_lower
+        or "nodename nor servname" in msg_lower
+        or "could not resolve" in msg_lower
+        or "certificate verify failed" in msg_lower
+        or "unreachable" in msg_lower
+    ):
+        return (
+            status or 502,
+            "ENDPOINT_UNREACHABLE",
+            safe_msg,
+            "Verify api_base URL, DNS resolution, TLS certificate trust, and Gateway Cloud NAT / VPC egress routing.",
+        )
+
+    return (
+        status or 502,
+        "UPSTREAM_ERROR",
+        safe_msg,
+        "Inspect the upstream error message and Gateway Cloud Logging for detailed provider diagnostics.",
+    )
+
+
+def _extract_stream_chunk_text(chunk: Any) -> str:
+    if chunk is None:
+        return ""
+    choices = chunk.get("choices") if isinstance(chunk, dict) else getattr(chunk, "choices", None)
+    if isinstance(choices, list) and choices:
+        c0 = choices[0]
+        delta = c0.get("delta") if isinstance(c0, dict) else getattr(c0, "delta", None)
+        if delta is not None:
+            content = delta.get("content") if isinstance(delta, dict) else getattr(delta, "content", None)
+            if isinstance(content, str):
+                return content
+        msg = c0.get("message") if isinstance(c0, dict) else getattr(c0, "message", None)
+        if msg is not None:
+            content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+            if isinstance(content, str):
+                return content
+    candidates = chunk.get("candidates") if isinstance(chunk, dict) else getattr(chunk, "candidates", None)
+    if isinstance(candidates, list):
+        out: List[str] = []
+        for cand in candidates:
+            content = cand.get("content") if isinstance(cand, dict) else getattr(cand, "content", None)
+            parts = content.get("parts") if isinstance(content, dict) else getattr(content, "parts", None)
+            if isinstance(parts, list):
+                for part in parts:
+                    txt = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+                    if isinstance(txt, str):
+                        out.append(txt)
+        return "".join(out)
+    return ""
+
+
+async def _trigger_litellm_router_reload(
+    router_reload_fn: Optional[Callable[[], Any]] = None,
+) -> bool:
+    """Best-effort trigger of LiteLLM Proxy DB model reload across proxy_server/llm_router hooks."""
+    fn = router_reload_fn or _custom_router_reload_hook
+    if callable(fn):
+        try:
+            res = fn()
+            if inspect.isawaitable(res):
+                await res
+            return True
+        except Exception as exc:
+            logger.warning("Custom router reload hook failed: %s", exc)
+            return False
+
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is None:
+        return False
+
+    candidates: List[Any] = []
+    for attr in ("update_model_list_from_db", "refresh_model_list", "reload_models_from_db"):
+        c = getattr(proxy_server, attr, None)
+        if callable(c):
+            candidates.append(c)
+
+    proxy_config = getattr(proxy_server, "proxy_config", None)
+    if proxy_config is not None:
+        for attr in ("sync_models_from_db", "load_models_from_db", "reload_models_from_db"):
+            c = getattr(proxy_config, attr, None)
+            if callable(c):
+                candidates.append(c)
+
+    llm_router = getattr(proxy_server, "llm_router", None)
+    if llm_router is not None:
+        for attr in ("sync_model_list", "reload_models", "reload"):
+            c = getattr(llm_router, attr, None)
+            if callable(c):
+                candidates.append(c)
+
+    for hook in candidates:
+        try:
+            sig = inspect.signature(hook)
+            required_params = [
+                p
+                for p in sig.parameters.values()
+                if p.default is inspect.Parameter.empty
+                and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ]
+            if required_params:
+                continue
+            res = hook()
+            if inspect.isawaitable(res):
+                await res
+            return True
+        except Exception as exc:
+            logger.debug("LiteLLM router reload candidate %s failed: %s", getattr(hook, "__name__", hook), exc)
+            continue
+    return False
+
+
+async def invalidate_local_caches(
+    *,
+    secret_ref: Optional[str] = None,
+    reload_router: bool = False,
+    router_reload_fn: Optional[Callable[[], Any]] = None,
+) -> Dict[str, Any]:
+    """Evict local Secret Manager cache, clear hierarchical_budget._model_cache, and optionally reload router."""
+    evicted_secrets = 0
+    model_cache_cleared = False
+    cb_mod = sys.modules.get("callbacks")
+    if cb_mod is None:
+        try:
+            import callbacks as cb_mod  # type: ignore[import-not-found,no-redef]
+        except Exception:
+            cb_mod = None
+
+    if cb_mod is not None:
+        inv_fn = getattr(cb_mod, "invalidate_external_secret_cache", None)
+        if callable(inv_fn):
+            evicted_secrets = int(inv_fn(secret_ref))
+        hb = getattr(cb_mod, "hierarchical_budget", None)
+        if hb is not None and isinstance(getattr(hb, "_model_cache", None), dict):
+            hb._model_cache.clear()
+            model_cache_cleared = True
+
+    router_reloaded = False
+    if reload_router:
+        router_reloaded = await _trigger_litellm_router_reload(router_reload_fn=router_reload_fn)
+
+    return {
+        "evictedSecrets": evicted_secrets,
+        "modelCacheCleared": model_cache_cleared,
+        "routerReloaded": router_reloaded,
+    }
+
+
+async def _handle_router_sync_message(
+    raw_data: Any,
+    *,
+    router_reload_fn: Optional[Callable[[], Any]] = None,
+) -> Dict[str, Any]:
+    """Process one Redis pub/sub event received on channel `agy:router:sync`."""
+    if isinstance(raw_data, bytes):
+        raw_data = raw_data.decode("utf-8", errors="replace")
+    payload: Dict[str, Any] = {}
+    if isinstance(raw_data, str) and raw_data.strip():
+        try:
+            parsed = json.loads(raw_data)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except Exception:
+            payload = {}
+    elif isinstance(raw_data, dict):
+        payload = dict(raw_data)
+
+    if payload.get("origin") == _WORKER_ID:
+        return {"skippedSelf": True}
+
+    secret_ref = payload.get("secretManagerRef")
+    if secret_ref is not None and not isinstance(secret_ref, str):
+        secret_ref = None
+    reload_router = bool(payload.get("reloadRouter", True))
+    return await invalidate_local_caches(
+        secret_ref=secret_ref,
+        reload_router=reload_router,
+        router_reload_fn=router_reload_fn,
+    )
+
+
+async def _resolve_shared_redis_client(explicit: Any = None) -> Any:
+    if explicit is not None:
+        return explicit
+    cb_mod = sys.modules.get("callbacks")
+    hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
+    if hb is not None and getattr(hb, "_redis", None) is not None:
+        return hb._redis
+    ca_mod = sys.modules.get("custom_auth")
+    if ca_mod is None:
+        try:
+            import custom_auth as ca_mod  # type: ignore[import-not-found,no-redef]
+        except Exception:
+            ca_mod = None
+    if ca_mod is not None and getattr(ca_mod, "_redis_client", None) is not None:
+        return ca_mod._redis_client
+    if hb is not None and callable(getattr(hb, "_get_redis", None)):
+        return await hb._get_redis()
+    if ca_mod is not None and callable(getattr(ca_mod, "_get_redis", None)):
+        return await ca_mod._get_redis()
+    raise RuntimeError("Redis client is unavailable")
+
+
+async def _router_sync_listener_loop(
+    *,
+    redis_factory: Optional[Callable[[], Any]] = None,
+    router_reload_fn: Optional[Callable[[], Any]] = None,
+) -> None:
+    """Background task listening on Redis pub/sub `agy:router:sync` to converge all workers <1s."""
+    backoff = 1.0
+    while True:
+        pubsub = None
+        try:
+            if redis_factory is not None:
+                client = redis_factory()
+                if inspect.isawaitable(client):
+                    client = await client
+            else:
+                client = await _resolve_shared_redis_client()
+            pubsub_fn = getattr(client, "pubsub", None)
+            if not callable(pubsub_fn):
+                logger.debug("Redis client does not support pubsub(); stopping router sync listener")
+                return
+            pubsub = pubsub_fn()
+            sub_res = pubsub.subscribe(ROUTER_SYNC_CHANNEL)
+            if inspect.isawaitable(sub_res):
+                await sub_res
+            backoff = 1.0
+            listen_fn = getattr(pubsub, "listen", None)
+            if callable(listen_fn):
+                async for message in listen_fn():
+                    if not isinstance(message, Mapping):
+                        continue
+                    msg_type = str(message.get("type") or "").lower()
+                    if msg_type not in ("message", "pmessage"):
+                        continue
+                    await _handle_router_sync_message(
+                        message.get("data"),
+                        router_reload_fn=router_reload_fn,
+                    )
+            else:
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Redis pub/sub %s listener disconnected (%s); retrying in %.1fs", ROUTER_SYNC_CHANNEL, exc, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
+        finally:
+            if pubsub is not None:
+                for close_attr in ("unsubscribe", "aclose", "close"):
+                    close_fn = getattr(pubsub, close_attr, None)
+                    if callable(close_fn):
+                        try:
+                            res = close_fn()
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception:
+                            pass
+                        if close_attr in ("aclose", "close"):
+                            break
+
+
+def start_router_sync_listener(
+    app: Any = None,
+    *,
+    redis_factory: Optional[Callable[[], Any]] = None,
+    router_reload_fn: Optional[Callable[[], Any]] = None,
+    force: bool = False,
+) -> bool:
+    """Idempotently start the background Redis pub/sub `agy:router:sync` listener task."""
+    global _router_sync_task
+    if (os.getenv("AGY_DISABLE_ROUTER_SYNC_LISTENER") or "").strip().lower() == "true" and not force:
+        return False
+    if _router_sync_task is not None and not _router_sync_task.done():
+        return True
+
+    def _spawn_task() -> bool:
+        global _router_sync_task
+        if _router_sync_task is not None and not _router_sync_task.done():
+            return True
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        _router_sync_task = asyncio.create_task(
+            _router_sync_listener_loop(
+                redis_factory=redis_factory,
+                router_reload_fn=router_reload_fn,
+            ),
+            name="agy-router-sync-listener",
+        )
+        return True
+
+    if force or redis_factory is not None:
+        return _spawn_task()
+
+    # Only auto-start in production/configured environments where REDIS_HOST is set
+    if not (os.getenv("REDIS_HOST") or "").strip():
+        return False
+
+    add_handler = getattr(app, "add_event_handler", None) if app is not None else None
+    if callable(add_handler) and not getattr(app, "_agy_router_sync_hooks_registered", False):
+        async def _on_startup() -> None:
+            _spawn_task()
+
+        async def _on_shutdown() -> None:
+            await stop_router_sync_listener()
+
+        try:
+            add_handler("startup", _on_startup)
+            add_handler("shutdown", _on_shutdown)
+            setattr(app, "_agy_router_sync_hooks_registered", True)
+        except Exception:
+            pass
+
+    return _spawn_task()
+
+
+async def stop_router_sync_listener() -> None:
+    """Cancel and await the background `agy:router:sync` listener task cleanly."""
+    global _router_sync_task
+    task = _router_sync_task
+    _router_sync_task = None
+    if task is None or task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def build_internal_ops_router(
+    *,
+    acompletion_fn: Optional[Callable[..., Any]] = None,
+    secret_resolver: Optional[Callable[..., str]] = None,
+    credential_resolver: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    dns_resolver: Optional[Callable[[str, int], List[Any]]] = None,
+    router_reload_fn: Optional[Callable[[], Any]] = None,
+    redis_client: Any = None,
+) -> APIRouter:
+    """Build master-key-authenticated internal ops routes under `/agy-internal/*`."""
+    router = APIRouter(prefix="/agy-internal", tags=["Antigravity Internal Ops"])
+
+    def _json_response(payload: Dict[str, Any], status_code: int = 200) -> Any:
+        if JSONResponse is not None:
+            return JSONResponse(payload, status_code=status_code)
+        if Response is not None:
+            return Response(
+                content=json.dumps(payload),
+                status_code=status_code,
+                media_type="application/json",
+            )
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            status_code=status_code,
+            content=json.dumps(payload).encode("utf-8"),
+            media_type="application/json",
+            headers={"content-type": "application/json"},
+        )
+
+    @router.post("/model-probe")
+    async def internal_model_probe(request: Request) -> Any:
+        _require_master_key(request)
+        t0 = time.monotonic()
+
+        raw_body = await request.body()
+        try:
+            body = json.loads(raw_body.decode("utf-8") if raw_body else "{}")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Probe payload must be a JSON object.")
+
+        litellm_params = body.get("litellmParams")
+        if not isinstance(litellm_params, dict) or not str(litellm_params.get("model") or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="litellmParams must be an object containing a non-empty 'model' field.",
+            )
+
+        wire_protocol = str(body.get("wireProtocol") or "openai").strip().lower() or "openai"
+        prompt = str(body.get("prompt") or "Reply with OK.").strip() or "Reply with OK."
+        raw_max_out = body.get("maxOutputTokens")
+        try:
+            max_out_val = int(raw_max_out) if raw_max_out is not None else 1024
+        except (TypeError, ValueError):
+            max_out_val = 1024
+        max_tokens = max(16, min(max_out_val, 8192))
+        verify_streaming = bool(body.get("verifyStreaming", False))
+        allow_private_vpc = bool(body.get("allowPrivateVpc", False))
+        raw_allowed_hosts = body.get("allowedPrivateHosts")
+        allowed_private_hosts = (
+            [str(h) for h in raw_allowed_hosts if str(h or "").strip()]
+            if isinstance(raw_allowed_hosts, list)
+            else []
+        )
+
+        call_params: Dict[str, Any] = dict(litellm_params)
+        if isinstance(litellm_params.get("extra_headers"), dict):
+            call_params["extra_headers"] = dict(litellm_params["extra_headers"])
+
+        def _fail(
+            *,
+            status_code: int,
+            error_code: str,
+            error_message: str,
+            remediation: str,
+        ) -> Dict[str, Any]:
+            return {
+                "ok": False,
+                "latencyMs": int(round((time.monotonic() - t0) * 1000.0)),
+                "statusCode": int(status_code),
+                "httpStatus": int(status_code),
+                "responseText": "",
+                "modelVersion": None,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "thinkingTokens": 0,
+                "usageMetadata": {
+                    "inputTokens": 0,
+                    "cachedInputTokens": 0,
+                    "outputTokens": 0,
+                    "thinkingTokens": 0,
+                },
+                "errorCode": error_code,
+                "errorMessage": _sanitize_error_message(error_message),
+                "remediation": remediation,
+                "verifiedWireProtocol": wire_protocol,
+                "streamingVerified": False,
+                "streamVerified": False,
+            }
+
+        loop = asyncio.get_running_loop()
+
+        # 1. Hardened SSRF & DNS validation on `api_base`
+        api_base = call_params.get("api_base")
+        if api_base is not None and str(api_base).strip():
+            url_ok, url_err = await loop.run_in_executor(
+                None,
+                lambda: validate_probe_api_base(
+                    str(api_base),
+                    allow_private_vpc=allow_private_vpc,
+                    allowed_private_hosts=allowed_private_hosts,
+                    resolver=dns_resolver,
+                ),
+            )
+            if not url_ok:
+                return _fail(
+                    status_code=400,
+                    error_code="ENDPOINT_UNREACHABLE",
+                    error_message=url_err,
+                    remediation="Provide a valid HTTPS api_base URL (or enable allowPrivateVpc with an allowlisted internal host for VPC endpoints).",
+                )
+
+        # 2. Live Secret Manager resolution (use_cache=False) proving gateway_sa access
+        import callbacks as cb_mod  # type: ignore[import-not-found]
+
+        raw_secret_ref = call_params.pop("agy_secret_ref", None)
+        if raw_secret_ref is not None and str(raw_secret_ref).strip():
+            try:
+                if secret_resolver is not None:
+                    resolved_secret = await loop.run_in_executor(
+                        None,
+                        lambda: secret_resolver(str(raw_secret_ref), use_cache=False),
+                    )
+                else:
+                    resolved_secret = await loop.run_in_executor(
+                        None,
+                        lambda: cb_mod.resolve_external_secret_value(
+                            str(raw_secret_ref), use_cache=False
+                        ),
+                    )
+            except Exception as exc:
+                st, code, msg, rem = _classify_secret_manager_error(exc)
+                return _fail(status_code=st, error_code=code, error_message=msg, remediation=rem)
+            call_params["api_key"] = resolved_secret
+
+        # 2b. Resolve LiteLLM encrypted vault credential (`litellm_credential_name`) if present
+        raw_cred_name = call_params.pop("litellm_credential_name", None)
+        if raw_cred_name is not None and str(raw_cred_name).strip():
+            cred_name = str(raw_cred_name).strip()
+            resolved_cred_values: Optional[Dict[str, Any]] = None
+            if credential_resolver is not None:
+                try:
+                    val = credential_resolver(cred_name)
+                    if isinstance(val, dict):
+                        resolved_cred_values = val
+                except Exception as exc:
+                    return _fail(
+                        status_code=502,
+                        error_code="AUTH_INVALID_KEY",
+                        error_message=f"Failed to resolve LiteLLM credential '{cred_name}': {type(exc).__name__}",
+                        remediation="Re-enter or rotate the credential under Provider keys.",
+                    )
+            else:
+                try:
+                    import litellm  # type: ignore[import-not-found]
+
+                    cred_list = getattr(litellm, "credential_list", None) or []
+                    for item in cred_list:
+                        item_name = (
+                            item.get("credential_name")
+                            if isinstance(item, dict)
+                            else getattr(item, "credential_name", None)
+                        )
+                        if item_name == cred_name:
+                            vals = (
+                                item.get("credential_values")
+                                if isinstance(item, dict)
+                                else getattr(item, "credential_values", None)
+                            )
+                            if isinstance(vals, dict):
+                                resolved_cred_values = vals
+                            break
+                    if resolved_cred_values is None:
+                        getter = getattr(litellm, "get_credential_values", None)
+                        if callable(getter):
+                            vals = getter(cred_name)
+                            if isinstance(vals, dict):
+                                resolved_cred_values = vals
+                except Exception:
+                    resolved_cred_values = None
+
+            if resolved_cred_values:
+                for ck, cv in resolved_cred_values.items():
+                    if ck and cv is not None and (ck not in call_params or not call_params.get(ck)):
+                        call_params[ck] = cv
+            elif not call_params.get("api_key"):
+                return _fail(
+                    status_code=404,
+                    error_code="AUTH_INVALID_KEY",
+                    error_message=f"Saved LiteLLM credential '{cred_name}' was not found on the Gateway.",
+                    remediation="Re-enter or rotate the credential under Provider keys before running the connection check.",
+                )
+
+        # 3. Apply custom auth_header_name/auth_header_prefix & sanitized extra_headers
+        cb_mod._apply_deployment_auth_and_headers(call_params)
+
+        # Strip any internal-only keys that should never be passed to litellm.acompletion
+        for forbidden_key in (
+            "agy_secret_ref",
+            "litellm_credential_name",
+            "auth_header_name",
+            "auth_header_prefix",
+        ):
+            call_params.pop(forbidden_key, None)
+
+        # 4. Execute direct litellm.acompletion inside the Gateway worker (zero DB/budget/FinOps side effects)
+        active_acompletion = acompletion_fn
+        if active_acompletion is None:
+            try:
+                import litellm  # type: ignore[import-not-found]
+
+                active_acompletion = getattr(litellm, "acompletion", None)
+            except Exception as exc:
+                return _fail(
+                    status_code=503,
+                    error_code="UPSTREAM_ERROR",
+                    error_message=f"litellm.acompletion unavailable: {type(exc).__name__}",
+                    remediation="Verify LiteLLM runtime is installed inside the Gateway container.",
+                )
+        if not callable(active_acompletion):
+            return _fail(
+                status_code=503,
+                error_code="UPSTREAM_ERROR",
+                error_message="litellm.acompletion is not callable in this environment.",
+                remediation="Verify LiteLLM runtime installation.",
+            )
+
+        completion_kwargs: Dict[str, Any] = {
+            **call_params,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "timeout": 30,
+            "num_retries": 0,
+        }
+        if verify_streaming:
+            completion_kwargs["stream"] = True
+
+        response_text = ""
+        model_version: Optional[str] = None
+        input_tokens = 0
+        cached_input_tokens = 0
+        output_tokens = 0
+        thinking_tokens = 0
+        streaming_verified = False
+
+        try:
+            resp = await active_acompletion(**completion_kwargs)
+            if verify_streaming:
+                parts: List[str] = []
+                chunk_count = 0
+                last_usage_obj: Any = None
+                if hasattr(resp, "__aiter__"):
+                    async for chunk in resp:
+                        chunk_count += 1
+                        txt = _extract_stream_chunk_text(chunk)
+                        if txt:
+                            parts.append(txt)
+                        mv = (
+                            chunk.get("model")
+                            if isinstance(chunk, dict)
+                            else getattr(chunk, "model", None)
+                        )
+                        if isinstance(mv, str) and mv.strip():
+                            model_version = mv.strip()
+                        u = (
+                            chunk.get("usage") or chunk.get("usageMetadata")
+                            if isinstance(chunk, dict)
+                            else getattr(chunk, "usage", None) or getattr(chunk, "usageMetadata", None)
+                        )
+                        if u is not None:
+                            last_usage_obj = chunk
+                else:
+                    chunk_count = 1
+                    txt = cb_mod.HierarchicalBudgetCallback._extract_response_text(resp)
+                    if txt:
+                        parts.append(txt)
+                    last_usage_obj = resp
+                response_text = "".join(parts)
+                streaming_verified = chunk_count > 0
+                if last_usage_obj is not None:
+                    in_t, out_t, cache_t, think_t = cb_mod.HierarchicalBudgetCallback._extract_usage_tokens(
+                        last_usage_obj
+                    )
+                    input_tokens, cached_input_tokens, output_tokens, thinking_tokens = (
+                        in_t,
+                        cache_t,
+                        out_t,
+                        think_t,
+                    )
+            else:
+                response_text = cb_mod.HierarchicalBudgetCallback._extract_response_text(resp)
+                mv = resp.get("model") if isinstance(resp, dict) else getattr(resp, "model", None)
+                if isinstance(mv, str) and mv.strip():
+                    model_version = mv.strip()
+                in_t, out_t, cache_t, think_t = cb_mod.HierarchicalBudgetCallback._extract_usage_tokens(
+                    resp
+                )
+                input_tokens, cached_input_tokens, output_tokens, thinking_tokens = (
+                    in_t,
+                    cache_t,
+                    out_t,
+                    think_t,
+                )
+        except Exception as exc:
+            st, code, msg, rem = _classify_probe_error(exc)
+            return _fail(status_code=st, error_code=code, error_message=msg, remediation=rem)
+
+        return {
+            "ok": True,
+            "latencyMs": int(round((time.monotonic() - t0) * 1000.0)),
+            "statusCode": 200,
+            "httpStatus": 200,
+            "responseText": response_text[:2000],
+            "modelVersion": model_version,
+            "inputTokens": int(input_tokens),
+            "outputTokens": int(output_tokens),
+            "thinkingTokens": int(thinking_tokens),
+            "usageMetadata": {
+                "inputTokens": int(input_tokens),
+                "cachedInputTokens": int(cached_input_tokens),
+                "outputTokens": int(output_tokens),
+                "thinkingTokens": int(thinking_tokens),
+            },
+            "errorCode": None,
+            "errorMessage": None,
+            "remediation": None,
+            "verifiedWireProtocol": wire_protocol,
+            "streamingVerified": bool(streaming_verified),
+            "streamVerified": bool(streaming_verified),
+        }
+
+    @router.post("/secret-check")
+    async def internal_secret_check(request: Request) -> Any:
+        _require_master_key(request)
+        raw_body = await request.body()
+        try:
+            body = json.loads(raw_body.decode("utf-8") if raw_body else "{}")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Payload must be a JSON object.")
+
+        raw_ref = body.get("secretManagerRef") or body.get("secret_manager_ref") or ""
+        if not isinstance(raw_ref, str) or not raw_ref.strip():
+            raise HTTPException(status_code=400, detail="secretManagerRef is required.")
+
+        import callbacks as cb_mod  # type: ignore[import-not-found]
+
+        expected_proj = os.getenv("GCP_PROJECT_ID", "").strip()
+        ref_ok, canonical_or_err = cb_mod.validate_external_secret_ref(raw_ref.strip(), expected_proj)
+        if not ref_ok:
+            return _json_response(
+                {
+                    "ok": False,
+                    "canonicalRef": None,
+                    "errorCode": "SECRET_ACCESS_DENIED",
+                    "errorMessage": _sanitize_error_message(canonical_or_err),
+                    "remediation": "Ensure the Secret Manager reference matches projects/<GCP_PROJECT_ID>/secrets/agy-ext-<name>/versions/<version>.",
+                },
+                status_code=403,
+            )
+
+        canonical_ref = canonical_or_err
+        loop = asyncio.get_running_loop()
+        try:
+            if secret_resolver is not None:
+                secret_val = await loop.run_in_executor(
+                    None, lambda: secret_resolver(canonical_ref, use_cache=False)
+                )
+            else:
+                secret_val = await loop.run_in_executor(
+                    None,
+                    lambda: cb_mod.resolve_external_secret_value(canonical_ref, use_cache=False),
+                )
+        except Exception as exc:
+            st, code, msg, rem = _classify_secret_manager_error(exc)
+            return _json_response(
+                {
+                    "ok": False,
+                    "canonicalRef": canonical_ref,
+                    "errorCode": code,
+                    "errorMessage": msg,
+                    "remediation": rem,
+                },
+                status_code=st,
+            )
+
+        byte_length = len(str(secret_val).encode("utf-8"))
+        resolved_version = (
+            canonical_ref.rsplit("/versions/", 1)[-1] if "/versions/" in canonical_ref else "latest"
+        )
+        return {
+            "ok": True,
+            "canonicalRef": canonical_ref,
+            "secretRef": canonical_ref,
+            "resolvedVersion": resolved_version,
+            "byteLength": byte_length,
+        }
+
+    @router.post("/cache-invalidate")
+    async def internal_cache_invalidate(request: Request) -> Any:
+        _require_master_key(request)
+        raw_body = await request.body()
+        body: Dict[str, Any] = {}
+        if raw_body and raw_body.strip():
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body = parsed
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+
+        secret_ref = body.get("secretManagerRef")
+        if secret_ref is not None and not isinstance(secret_ref, str):
+            secret_ref = None
+        reload_router = bool(body.get("reloadRouter", False))
+
+        local_res = await invalidate_local_caches(
+            secret_ref=secret_ref,
+            reload_router=reload_router,
+            router_reload_fn=router_reload_fn,
+        )
+
+        published = False
+        try:
+            r = await _resolve_shared_redis_client(redis_client)
+            pub_fn = getattr(r, "publish", None)
+            if callable(pub_fn):
+                event_json = json.dumps({
+                    "secretManagerRef": secret_ref,
+                    "reloadRouter": reload_router,
+                    "origin": _WORKER_ID,
+                    "ts": int(time.time()),
+                })
+                pub_res = pub_fn(ROUTER_SYNC_CHANNEL, event_json)
+                if inspect.isawaitable(pub_res):
+                    await pub_res
+                published = True
+        except Exception as exc:
+            logger.debug("Optional Redis pub/sub publish on %s skipped: %s", ROUTER_SYNC_CHANNEL, exc)
+
+        return {
+            "ok": True,
+            "evictedSecrets": local_res["evictedSecrets"],
+            "modelCacheCleared": local_res["modelCacheCleared"],
+            "routerReloaded": local_res["routerReloaded"],
+            "publishedSyncEvent": published,
+        }
+
+    return router
+
+
+def is_filtered_models_list_path(raw_path: str) -> Optional[str]:
+    """Return canonical '/v1/models' or '/v1beta/models' for exact list-models paths, else None."""
+    cleaned = str(raw_path or "").split("?", 1)[0].strip()
+    if not cleaned:
+        return None
+    if not cleaned.startswith("/"):
+        cleaned = "/" + cleaned
+    cleaned = re.sub(r"/+", "/", cleaned)
+    if len(cleaned) > 1:
+        cleaned = cleaned.rstrip("/")
+    lower = cleaned.lower()
+    if lower == "/v1/models":
+        return "/v1/models"
+    if lower == "/v1beta/models":
+        return "/v1beta/models"
+    return None
+
+
+def _extract_models_request_token(request: Any) -> str:
+    token = _extract_bearer_token(request)
+    if token:
+        return token
+    qs = _extract_query_string(request)
+    if qs:
+        parsed_qs = parse_qs(qs, keep_blank_values=False)
+        key_vals = parsed_qs.get("key")
+        if key_vals and key_vals[0].strip():
+            return key_vals[0].strip()
+    return ""
+
+
+async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
+    """Authenticate a non-master caller for filtered `/v1/models` and `/v1beta/models`.
+
+    Supports DPoP broker tokens (`agy_bt_...`), corporate mTLS certs (`custom_auth`),
+    and LiteLLM Virtual Keys (`sk-...`). Raises HTTPException(401/403/503) on failure.
+    """
+    token = _extract_models_request_token(request)
+
+    try:
+        import custom_auth  # type: ignore[import-not-found]
+    except Exception:
+        custom_auth = None  # type: ignore[assignment]
+
+    if custom_auth is not None:
+        try:
+            auth_res = await custom_auth.user_api_key_auth(request, api_key=token)
+            meta = getattr(auth_res, "metadata", None) or {}
+            return {
+                "org_id": str(meta.get("org_id", "org-default")),
+                "bu_id": str(meta.get("bu_id", "bu-unassigned")),
+                "team_id": str(
+                    meta.get(
+                        "team_id",
+                        getattr(auth_res, "team_id", "team-unassigned") or "team-unassigned",
+                    )
+                ),
+                "user_id": str(
+                    meta.get(
+                        "user_id",
+                        getattr(auth_res, "user_id", "anonymous") or "anonymous",
+                    )
+                ),
+                "user_email": str(meta.get("user_email", "unknown@corp.internal")),
+            }
+        except ValueError:
+            pass  # Delegate to LiteLLM Virtual Key lookup
+        except Exception as exc:
+            code = int(getattr(exc, "code", 401) or 401)
+            msg = str(getattr(exc, "message", None) or exc)
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required to list models.",
+        )
+
+    # Validate LiteLLM Virtual Key (never accepting master key here — handled before calling)
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    key_obj: Any = None
+    if proxy_server is not None:
+        prisma_client = getattr(proxy_server, "prisma_client", None)
+        user_api_key_cache = getattr(proxy_server, "user_api_key_cache", None)
+        proxy_logging_obj = getattr(proxy_server, "proxy_logging_obj", None)
+        hashed = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        try:
+            from litellm.proxy.auth.auth_checks import get_key_object  # type: ignore[import-not-found]
+
+            sig = inspect.signature(get_key_object)
+            call_kwargs: Dict[str, Any] = {
+                "hashed_token": hashed,
+                "prisma_client": prisma_client,
+                "user_api_key_cache": user_api_key_cache,
+                "parent_otel_span": None,
+                "proxy_logging_obj": proxy_logging_obj,
+            }
+            filtered = {k: v for k, v in call_kwargs.items() if k in sig.parameters}
+            key_obj = await get_key_object(**filtered)
+        except HTTPException:
+            raise
+        except Exception:
+            key_obj = None
+
+        if key_obj is None:
+            try:
+                from litellm.proxy.auth.user_api_key_auth import user_api_key_auth  # type: ignore[import-not-found]
+
+                key_obj = await user_api_key_auth(request=request, api_key=token)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=401, detail="Invalid or expired virtual API key.") from exc
+
+    if key_obj is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired virtual API key.")
+
+    expires = getattr(key_obj, "expires", None)
+    if expires is not None:
+        exp_dt: Optional[dt.datetime] = None
+        if isinstance(expires, dt.datetime):
+            exp_dt = expires if expires.tzinfo else expires.replace(tzinfo=dt.timezone.utc)
+        elif isinstance(expires, str) and expires.strip():
+            try:
+                parsed_exp = dt.datetime.fromisoformat(expires.strip().replace("Z", "+00:00"))
+                exp_dt = parsed_exp if parsed_exp.tzinfo else parsed_exp.replace(tzinfo=dt.timezone.utc)
+            except ValueError:
+                exp_dt = None
+        if exp_dt is not None and exp_dt <= dt.datetime.now(dt.timezone.utc):
+            raise HTTPException(status_code=401, detail="Virtual API key has expired.")
+
+    meta = getattr(key_obj, "metadata", None) or {}
+    if isinstance(key_obj, dict):
+        meta = key_obj.get("metadata") or {}
+    auth_phase = str(meta.get("auth_phase") or meta.get("auth_method") or "virtual_key").strip().lower()
+
+    cb_mod = sys.modules.get("callbacks")
+    hb = getattr(cb_mod, "hierarchical_budget", None) if cb_mod is not None else None
+    if auth_phase == "phase1_portal" and hb is not None:
+        try:
+            ops_cfg = await hb._get_ops_settings()
+            if str(ops_cfg.get("allow_phase1_static_keys", "true")).strip().lower() == "false":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Phase 1 static API keys are disabled by organization policy.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    hierarchy = {
+        "org_id": str(meta.get("org_id", "org-default")),
+        "bu_id": str(meta.get("bu_id", "bu-unassigned")),
+        "team_id": str(meta.get("team_id", getattr(key_obj, "team_id", "team-unassigned") or "team-unassigned")),
+        "user_id": str(meta.get("user_id", getattr(key_obj, "user_id", "anonymous") or "anonymous")),
+        "user_email": str(meta.get("user_email", "unknown@corp.internal")),
+    }
+    if hb is not None and hierarchy["user_id"] and hierarchy["user_id"] != "anonymous":
+        try:
+            is_revoked, vk_user_rec = await hb._get_virtual_key_user_identity(hierarchy["user_id"])
+            if is_revoked:
+                raise HTTPException(
+                    status_code=403,
+                    detail="USER_INACTIVE: Your account access has been revoked or suspended.",
+                )
+            if isinstance(vk_user_rec, dict):
+                vk_status = str(vk_user_rec.get("status") or vk_user_rec.get("user_status") or "active").strip().lower()
+                if vk_status != "active":
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"USER_INACTIVE: Your account status is '{vk_status}'.",
+                    )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    return hierarchy
+
+
+async def _scan_redis_model_hashes(r: Any) -> Dict[str, Dict[str, str]]:
+    """Fetch all `agy:model:*` hashes from Redis safely (scan_iter -> keys -> test dict fallback)."""
+    keys: List[str] = []
+    scan_iter = getattr(r, "scan_iter", None)
+    if callable(scan_iter):
+        it = scan_iter(match="agy:model:*")
+        if hasattr(it, "__aiter__"):
+            async for k in it:
+                keys.append(k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k))
+        else:
+            for k in it:
+                keys.append(k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k))
+    else:
+        keys_fn = getattr(r, "keys", None)
+        if callable(keys_fn):
+            raw_keys = keys_fn("agy:model:*")
+            if inspect.isawaitable(raw_keys):
+                raw_keys = await raw_keys
+            for k in raw_keys or []:
+                keys.append(k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k))
+        elif isinstance(getattr(r, "hashes", None), dict):
+            keys = [k for k in r.hashes.keys() if isinstance(k, str) and k.startswith("agy:model:")]
+
+    models: Dict[str, Dict[str, str]] = {}
+    hgetall_fn = getattr(r, "hgetall", None)
+    if not callable(hgetall_fn):
+        return models
+    for key in sorted(set(keys)):
+        if not key.startswith("agy:model:"):
+            continue
+        model_id = key[len("agy:model:"):].strip()
+        if not model_id or model_id.lower().startswith("__agy_probe_"):
+            continue
+        raw = await hgetall_fn(key)
+        if isinstance(raw, dict) and raw:
+            models[model_id] = {
+                (k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)): (
+                    v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+                )
+                for k, v in raw.items()
+            }
+    return models
+
+
+async def _compute_effective_allowed_for_models(
+    r: Any,
+    hierarchy: Dict[str, str],
+) -> Optional[Set[str]]:
+    """Compute strict `org ∩ bu ∩ team ∩ user` `allowed_models_json` intersection from Redis."""
+    import callbacks as cb_mod  # type: ignore[import-not-found]
+
+    policy_keys = [
+        f"agy:policy:org:{hierarchy['org_id']}",
+        f"agy:policy:bu:{hierarchy['bu_id']}",
+        f"agy:policy:team:{hierarchy['team_id']}",
+        f"agy:policy:user:{hierarchy['user_id']}",
+    ]
+    hget_fn = getattr(r, "hget", None)
+    hgetall_fn = getattr(r, "hgetall", None)
+    effective: Optional[Set[str]] = None
+    for pkey in policy_keys:
+        raw: Any = None
+        if callable(hget_fn):
+            raw = await hget_fn(pkey, "allowed_models_json")
+        elif callable(hgetall_fn):
+            pol = await hgetall_fn(pkey)
+            raw = pol.get("allowed_models_json") if isinstance(pol, dict) else None
+        scope_allowed = cb_mod.HierarchicalBudgetCallback._parse_allowed_models_raw(raw)
+        if scope_allowed is None:
+            continue
+        effective = set(scope_allowed) if effective is None else (effective & scope_allowed)
+    return effective
+
+
+def _get_loaded_router_model_names() -> Optional[Set[str]]:
+    """Return lowercased non-probe model names loaded in LiteLLM's `llm_router.model_list`, or None if unavailable."""
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    llm_router = getattr(proxy_server, "llm_router", None) if proxy_server is not None else None
+    model_list = getattr(llm_router, "model_list", None) if llm_router is not None else None
+    if not isinstance(model_list, list) or not model_list:
+        return None
+    names: Set[str] = set()
+    for entry in model_list:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("model_name") or "").strip().lower()
+        if name and not name.startswith("__agy_probe_"):
+            names.add(name)
+    return names if names else None
+
+
+async def _build_filtered_models_response(
+    models_path: str,
+    request: Any,
+    *,
+    is_master: bool,
+    redis_client: Any = None,
+    auth_fn: Any = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Build filtered OpenAI (`/v1/models`) or Google GenAI (`/v1beta/models`) response."""
+    hierarchy: Optional[Dict[str, str]] = None
+    if not is_master:
+        active_auth = auth_fn or _authenticate_models_caller
+        try:
+            auth_out = await active_auth(request)
+            if isinstance(auth_out, tuple):
+                hierarchy = auth_out[0]
+            else:
+                hierarchy = auth_out
+        except HTTPException as exc:
+            return int(exc.status_code), {"detail": str(exc.detail or "Unauthorized")}
+        except Exception as exc:
+            code = int(getattr(exc, "code", 401) or 401)
+            return code, {"detail": str(getattr(exc, "message", None) or "Unauthorized")}
+
+    try:
+        r = await _resolve_shared_redis_client(redis_client)
+        redis_models = await _scan_redis_model_hashes(r)
+        effective_allowed = (
+            await _compute_effective_allowed_for_models(r, hierarchy)
+            if (not is_master and hierarchy is not None)
+            else None
+        )
+    except Exception as exc:
+        logger.warning("Failed to query Redis for filtered %s: %s", models_path, exc)
+        return 503, {"detail": "Model catalog directory is temporarily unavailable (fail-closed)."}
+
+    import callbacks as cb_mod  # type: ignore[import-not-found]
+
+    router_models = _get_loaded_router_model_names()
+    visible: List[Tuple[str, Dict[str, str]]] = []
+    for model_id in sorted(redis_models.keys()):
+        lower_id = model_id.lower()
+        if lower_id.startswith("__agy_probe_"):
+            continue
+        if router_models is not None and lower_id not in router_models:
+            continue
+        cfg = redis_models[model_id]
+        if not is_master:
+            if str(cfg.get("enabled", "false")).strip().lower() != "true":
+                continue
+            lifecycle = str(cfg.get("lifecycle_status") or "active").strip().lower()
+            if lifecycle == "draft":
+                continue
+            if str(cfg.get("last_live_test_status") or "").strip().lower() == "failed":
+                continue
+            if lifecycle == "pilot":
+                pilot_teams = cb_mod.HierarchicalBudgetCallback._parse_pilot_team_ids(cfg)
+                caller_team = hierarchy["team_id"] if hierarchy is not None else ""
+                if not pilot_teams or caller_team not in pilot_teams:
+                    continue
+            if effective_allowed is not None and lower_id not in effective_allowed:
+                continue
+        visible.append((model_id, cfg))
+
+    if models_path == "/v1beta/models":
+        return 200, {
+            "models": [
+                {
+                    "name": f"models/{model_id}",
+                    "displayName": str(cfg.get("display_name") or model_id),
+                    "supportedGenerationMethods": [
+                        "generateContent",
+                        "streamGenerateContent",
+                    ],
+                }
+                for model_id, cfg in visible
+            ]
+        }
+
+    created_ts = int(time.time())
+    return 200, {
+        "object": "list",
+        "data": [
+            {
+                "id": model_id,
+                "object": "model",
+                "created": created_ts,
+                "owned_by": str(cfg.get("provider") or "litellm"),
+            }
+            for model_id, cfg in visible
+        ],
+    }
 
 
 def register_admin_lockdown_middleware(app: Any) -> bool:
@@ -2271,5 +3942,14 @@ def try_register_routes() -> bool:
     if "/agy-broker/jwks.json" not in existing_paths:
         app.include_router(build_broker_relay_router())
         logger.info("Registered Antigravity IAP Broker Relay routes under /agy-broker/*")
+    if "/agy-internal/model-probe" not in existing_paths:
+        app.include_router(build_internal_ops_router())
+        logger.info(
+            "Registered Antigravity internal ops routes: /agy-internal/model-probe, /agy-internal/secret-check, /agy-internal/cache-invalidate"
+        )
+    try:
+        start_router_sync_listener(app)
+    except Exception as exc:
+        logger.debug("Background agy:router:sync listener startup skipped: %s", exc)
     _routes_registered = True
     return True
