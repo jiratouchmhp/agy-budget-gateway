@@ -2608,10 +2608,45 @@ def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
         )
 
     if (
+        "data_sharing_enabled_provider" in msg_lower
+        or "setpublishermodelconfig" in msg_lower
+        or "requires data sharing" in msg_lower
+        or "data sharing to be enabled" in msg_lower
+    ):
+        return (
+            403,
+            "VERTEX_DATA_SHARING_REQUIRED",
+            safe_msg,
+            "Enable publisher data sharing (PublisherModelConfig.data_sharing_enabled_provider) in Vertex AI Model Garden via 'Enable in Vertex AI' or setPublisherModelConfig.",
+        )
+
+    if (
+        "cloudpartnerservices.goog" in msg_lower
+        or "service has not been used" in msg_lower
+        or "api has not been enabled" in msg_lower
+        or (
+            "service" in msg_lower
+            and "is disabled" in msg_lower
+            and "project" in msg_lower
+        )
+        or (
+            "has not been used in project" in msg_lower
+            and "disabled" in msg_lower
+        )
+    ):
+        return (
+            403,
+            "VERTEX_PARTNER_SERVICE_DISABLED",
+            safe_msg,
+            "Enable this partner model's Google Cloud service in Vertex AI Model Garden (Service Usage) before activating it in the gateway.",
+        )
+
+    if (
         "eula" in msg_lower
         or "terms of service" in msg_lower
         or "accept the terms" in msg_lower
         or "license agreement" in msg_lower
+        or "request access" in msg_lower
         or ("model garden" in msg_lower and ("enable" in msg_lower or "not enabled" in msg_lower))
         or ("publisher model" in msg_lower and "not enabled" in msg_lower)
     ):
@@ -2728,6 +2763,223 @@ def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
         safe_msg,
         "Inspect the upstream error message and Gateway Cloud Logging for detailed provider diagnostics.",
     )
+
+
+classify_probe_error = _classify_probe_error
+
+_PRICING_BARE_SLUG_PREFIXES: Tuple[str, ...] = (
+    "claude-",
+    "gemini-",
+    "deepseek-",
+    "llama-",
+    "llama3",
+    "llama4",
+    "meta-llama-",
+    "mistral-",
+    "codestral-",
+    "ministral-",
+    "pixtral-",
+    "mixtral-",
+    "grok-",
+    "glm-",
+    "qwen",
+    "gpt-oss-",
+    "jamba-",
+    "palmyra-",
+    "kimi-",
+    "minimax-",
+)
+_PRICING_SKIP_MODES = frozenset({
+    "embedding",
+    "image_generation",
+    "audio_transcription",
+    "audio_speech",
+    "video_generation",
+    "rerank",
+    "moderation",
+})
+_VERTEX_REGION_PREFIX_RE = re.compile(
+    r"^(?:us|europe|asia|northamerica|southamerica|australia|me|africa)-[a-z]+[0-9]+$"
+)
+_VERTEX_MULTI_REGION_PREFIXES = frozenset({"us", "eu"})
+
+
+def _safe_nonneg_float(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _safe_pos_int(raw: Any) -> Optional[int]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return int(val)
+
+
+def _extract_pricing_hint_record(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    mode = str(entry.get("mode") or "").strip().lower()
+    if mode in _PRICING_SKIP_MODES:
+        return None
+    in_rate = _safe_nonneg_float(entry.get("input_cost_per_token"))
+    out_rate = _safe_nonneg_float(entry.get("output_cost_per_token"))
+    if in_rate is None or out_rate is None:
+        return None
+    cache_rate = _safe_nonneg_float(entry.get("cache_read_input_token_cost"))
+    if cache_rate is None:
+        cache_rate = _safe_nonneg_float(entry.get("input_cost_per_cached_token"))
+    max_input = _safe_pos_int(entry.get("max_input_tokens"))
+    if max_input is None:
+        max_input = _safe_pos_int(entry.get("max_tokens"))
+    return {
+        "inputUsdPer1m": round(in_rate * 1_000_000.0, 6),
+        "outputUsdPer1m": round(out_rate * 1_000_000.0, 6),
+        "cachedInputUsdPer1m": (
+            round(cache_rate * 1_000_000.0, 6) if cache_rate is not None else None
+        ),
+        "maxInputTokens": max_input,
+    }
+
+
+def _vertex_pricing_candidates_for_key(
+    raw_key: str,
+    entry: Mapping[str, Any],
+) -> List[Tuple[str, int]]:
+    """Map a `litellm.model_cost` key to `[(normalized_slug, priority), ...]`.
+
+    Higher priority wins on collisions:
+      - `vertex_ai/<slug>` / `vertex_ai/<publisher>/<slug>`: 40 (version-stripped alias: 35)
+      - `vertex_ai/global/<slug>`: 38 (alias: 33)
+      - `vertex_ai_beta/<slug>`: 30 (alias: 25)
+      - `vertex_ai/<region>/<slug>`: 22 (alias: 18)
+      - Bare slug with `litellm_provider` starting with `vertex_ai`: 20 (alias: 16)
+      - Bare Model Garden family slug (`claude-*`, `gemini-*`, ...): 10 (alias: 8)
+    """
+    key = raw_key.strip().lower()
+    if not key or key == "sample_spec":
+        return []
+
+    base_priority = 0
+    remainder = ""
+    if key.startswith("vertex_ai/"):
+        remainder = key[len("vertex_ai/") :].strip("/")
+        base_priority = 40
+    elif key.startswith("vertex_ai_beta/"):
+        remainder = key[len("vertex_ai_beta/") :].strip("/")
+        base_priority = 30
+    else:
+        if "/" in key:
+            return []
+        litellm_provider = str(entry.get("litellm_provider") or "").strip().lower()
+        if litellm_provider.startswith("vertex_ai"):
+            remainder = key
+            base_priority = 20
+        elif any(key.startswith(pfx) for pfx in _PRICING_BARE_SLUG_PREFIXES):
+            remainder = key
+            base_priority = 10
+        else:
+            return []
+
+    if not remainder:
+        return []
+
+    # Strip optional leading global/regional segment under `vertex_ai/`
+    if base_priority in (40, 30) and "/" in remainder:
+        first_seg, rest = remainder.split("/", 1)
+        if first_seg == "global":
+            remainder = rest.strip("/")
+            base_priority = min(base_priority, 38)
+        elif _VERTEX_REGION_PREFIX_RE.match(first_seg) or first_seg in _VERTEX_MULTI_REGION_PREFIXES:
+            remainder = rest.strip("/")
+            base_priority = min(base_priority, 22)
+
+    if not remainder:
+        return []
+
+    # Extract `<publisher>` and `<slug>` if full publisher resource path is present
+    publisher: Optional[str] = None
+    slug = remainder
+    if "/models/" in remainder:
+        before_models, after_models = remainder.rsplit("/models/", 1)
+        slug = after_models.strip("/")
+        pub_parts = [p for p in before_models.split("/") if p]
+        if pub_parts:
+            publisher = pub_parts[-1]
+    elif "/" in remainder:
+        parts = [p for p in remainder.split("/") if p]
+        if len(parts) >= 2:
+            publisher = parts[0]
+            slug = parts[-1]
+        elif parts:
+            slug = parts[0]
+
+    if not slug:
+        return []
+
+    alias_priority = max(1, base_priority - 5) if base_priority >= 15 else max(1, base_priority - 2)
+    candidates: List[Tuple[str, int]] = [(slug, base_priority)]
+    if publisher:
+        candidates.append((f"{publisher}/{slug}", base_priority))
+
+    if "@" in slug:
+        unversioned = slug.split("@", 1)[0].strip()
+        if unversioned:
+            candidates.append((unversioned, alias_priority))
+            if publisher:
+                candidates.append((f"{publisher}/{unversioned}", alias_priority))
+
+    return candidates
+
+
+def extract_vertex_pricing_hints(
+    model_cost: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Extract normalized Vertex AI / Model Garden per-1M token pricing hints from `litellm.model_cost`."""
+    raw_map: Any = model_cost
+    if raw_map is None:
+        try:
+            import litellm  # type: ignore[import-not-found]
+
+            raw_map = getattr(litellm, "model_cost", None)
+        except Exception:
+            raw_map = None
+
+    if not isinstance(raw_map, Mapping) or not raw_map:
+        return {}
+
+    # Track `(priority, raw_key, record)` per normalized slug so selection is deterministic
+    # and `vertex_ai/*` strictly beats `vertex_ai_beta/*` and bare duplicates.
+    best: Dict[str, Tuple[int, str, Dict[str, Any]]] = {}
+    for raw_key in sorted(raw_map.keys(), key=lambda k: str(k)):
+        if not isinstance(raw_key, str):
+            continue
+        entry = raw_map.get(raw_key)
+        if not isinstance(entry, Mapping):
+            continue
+        candidates = _vertex_pricing_candidates_for_key(raw_key, entry)
+        if not candidates:
+            continue
+        record = _extract_pricing_hint_record(entry)
+        if record is None:
+            continue
+        key_sort = raw_key.strip().lower()
+        for norm_slug, prio in candidates:
+            existing = best.get(norm_slug)
+            if existing is None or prio > existing[0] or (prio == existing[0] and key_sort >= existing[1]):
+                best[norm_slug] = (prio, key_sort, dict(record))
+
+    return {slug: best[slug][2] for slug in sorted(best.keys())}
 
 
 def _extract_stream_chunk_text(chunk: Any) -> str:
@@ -3050,6 +3302,7 @@ def build_internal_ops_router(
     dns_resolver: Optional[Callable[[str, int], List[Any]]] = None,
     router_reload_fn: Optional[Callable[[], Any]] = None,
     redis_client: Any = None,
+    model_cost_map: Optional[Mapping[str, Any]] = None,
 ) -> APIRouter:
     """Build master-key-authenticated internal ops routes under `/agy-internal/*`."""
     router = APIRouter(prefix="/agy-internal", tags=["Antigravity Internal Ops"])
@@ -3503,6 +3756,21 @@ def build_internal_ops_router(
             "publishedSyncEvent": published,
         }
 
+    @router.get("/pricing-hints")
+    async def internal_pricing_hints(request: Request) -> Any:
+        _require_master_key(request)
+        try:
+            models = extract_vertex_pricing_hints(model_cost=model_cost_map)
+        except Exception as exc:
+            logger.warning("Failed to extract pricing hints from litellm.model_cost: %s", exc)
+            models = {}
+        return {
+            "ok": True,
+            "source": "litellm_model_cost",
+            "count": len(models),
+            "models": models,
+        }
+
     return router
 
 
@@ -3945,7 +4213,7 @@ def try_register_routes() -> bool:
     if "/agy-internal/model-probe" not in existing_paths:
         app.include_router(build_internal_ops_router())
         logger.info(
-            "Registered Antigravity internal ops routes: /agy-internal/model-probe, /agy-internal/secret-check, /agy-internal/cache-invalidate"
+            "Registered Antigravity internal ops routes: /agy-internal/model-probe, /agy-internal/secret-check, /agy-internal/cache-invalidate, /agy-internal/pricing-hints"
         )
     try:
         start_router_sync_listener(app)

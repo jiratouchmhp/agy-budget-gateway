@@ -533,7 +533,15 @@ interface MockExternalFetchOptions {
   validAnthropicKeys?: string[];
   anthropicModels?: string[];
   existingSecretRefs?: string[];
-  vertexPublisherModels?: Record<string, Array<{ name: string; displayName: string }>>;
+  vertexPublisherModels?: Record<
+    string,
+    Array<{
+      name: string;
+      displayName: string;
+      supportedActions?: Record<string, unknown>;
+      launchStage?: string;
+    }>
+  >;
   vertexDedicatedEndpoints?: Array<{
     name: string;
     displayName: string;
@@ -579,18 +587,30 @@ function createMockExternalFetch(options: MockExternalFetchOptions = {}): {
       return jsonResponse({ error: { message: `Secret ${resourcePath} not found` } }, 404);
     }
 
-    // 3. Vertex AI Model Garden publisher models discovery
+    // 3. Vertex AI Model Garden publisher models discovery (single-wildcard publishers/*/models + legacy per-publisher)
     if (
       parsed.hostname.endsWith('aiplatform.googleapis.com') &&
       /^\/v1beta1\/publishers\/([^/]+)\/models$/.test(parsed.pathname)
     ) {
       const match = /^\/v1beta1\/publishers\/([^/]+)\/models$/.exec(parsed.pathname);
       const publisher = match ? decodeURIComponent(match[1]) : '';
+      if (publisher === '*') {
+        const allModels = Object.values(options.vertexPublisherModels ?? {}).flat();
+        return jsonResponse({ publisherModels: allModels });
+      }
       const publisherModels = options.vertexPublisherModels?.[publisher];
       if (!publisherModels) {
         return jsonResponse({ publisherModels: [] });
       }
       return jsonResponse({ publisherModels });
+    }
+
+    // 3b. GCP Service Usage batch enabled services check
+    if (
+      parsed.hostname === 'serviceusage.googleapis.com' &&
+      /^\/v1\/projects\/[^/]+\/services$/.test(parsed.pathname)
+    ) {
+      return jsonResponse({ services: [] });
     }
 
     // 4. Vertex AI Dedicated Endpoints discovery
@@ -2278,10 +2298,12 @@ describe('Phase 4B: Model Onboarding, Pre-Flight Gate & Provider Credential Vaul
             {
               name: 'publishers/anthropic/models/claude-sonnet-5-5',
               displayName: 'Claude Sonnet 5.5',
+              supportedActions: { openGenerationAiStudio: {} },
             },
             {
               name: 'publishers/anthropic/models/claude-sonnet-6-preview',
               displayName: 'Claude Sonnet 6 Preview',
+              supportedActions: { openGenerationAiStudio: {} },
             },
           ],
           meta: [
@@ -2331,8 +2353,8 @@ describe('Phase 4B: Model Onboarding, Pre-Flight Gate & Provider Credential Vaul
         expect(body.location).toBe('us-central1');
         expect(body.liveDiscoveryStatus).toBe('live');
 
-        // Contains all curated presets PLUS newly discovered live models
-        expect(body.presets.length).toBe(CURATED_MODEL_GARDEN_PRESETS.length + 3);
+        // Contains all 4 minimal 1P presets PLUS 4 newly discovered live MaaS models
+        expect(body.presets.length).toBe(CURATED_MODEL_GARDEN_PRESETS.length + 4);
         const hydrogen = body.presets.find((p) => p.modelId === 'gemini-4-hydrogen');
         expect(hydrogen?.isLiveDiscovered).toBe(true);
         expect(hydrogen?.resourceName).toBe('publishers/google/models/gemini-4-hydrogen');
@@ -2696,7 +2718,8 @@ describe('Phase 4B: Model Onboarding, Pre-Flight Gate & Provider Credential Vaul
         expect(importedRerouted?.lifecycleStatus).toBe('draft');
         expect(importedRerouted?.enabled).toBe(false);
 
-        // Bypass (e): bootstrapProductionData seeds 7 disabled 3P models as lifecycleStatus='draft', enabled=false
+        // Bypass (e): Option A clean 1P-only Day-0 bootstrap seeds ONLY the 4 active 1P Gemini 4 models
+        //             with zero pre-seeded disabled/untested 3P draft rows
         const bootDbPath = makeTempDb('agy-bootstrap-drafts-');
         const bootBuilt = await buildApp({
           nodeEnv: 'test',
@@ -2714,10 +2737,7 @@ describe('Phase 4B: Model Onboarding, Pre-Flight Gate & Provider Credential Vaul
           const thirdPartyModels = bootModels.filter((m) => m.provider !== 'google');
           expect(googleModels.length).toBe(4);
           expect(googleModels.every((m) => m.enabled && m.lifecycleStatus === 'active')).toBe(true);
-          expect(thirdPartyModels.length).toBe(7);
-          expect(thirdPartyModels.every((m) => !m.enabled && m.lifecycleStatus === 'draft')).toBe(
-            true,
-          );
+          expect(thirdPartyModels.length).toBe(0);
         } finally {
           await bootBuilt.app.close();
         }

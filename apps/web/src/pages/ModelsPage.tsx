@@ -1,26 +1,73 @@
-import { useMemo, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Plus, Sparkles } from 'lucide-react';
 import { ModelCatalog } from '../components/models/ModelCatalog';
+import { ModelGardenBrowser } from '../components/models/ModelGardenBrowser';
 import { ModelTest } from '../components/models/ModelTest';
 import { ProviderKeys } from '../components/models/ProviderKeys';
 import { ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
-import { useRoute } from '../router';
+import { Link, useRoute } from '../router';
 import { activeView, allowedViews } from '../routes';
 import { useSession } from '../session';
 
 export function ModelsPage() {
-  const { route } = useRoute();
+  const { route, navigate } = useRoute();
   const { access, can, capabilities } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const view = activeView(route) ?? 'catalog';
-  const views = useMemo(() => allowedViews('models', access), [access]);
+  const views = useMemo(
+    () => allowedViews('models', { ...access, modelGardenMaasOnly }),
+    [access, modelGardenMaasOnly],
+  );
   const [adding, setAdding] = useState<'model' | 'key' | null>(null);
 
-  const action = (id: string, label: string, what: 'model' | 'key') => (
-    <button type="button" id={id} data-testid={id} onClick={() => setAdding(what)} className="ledger-btn-primary">
+  useEffect(() => {
+    if (view === 'credentials' && modelGardenMaasOnly) {
+      navigate({ page: 'models' }, { replace: true });
+    }
+  }, [view, modelGardenMaasOnly, navigate]);
+
+  const effectiveView = view === 'credentials' && modelGardenMaasOnly ? 'catalog' : view;
+
+  const action = (id: string, label: string, what: 'model' | 'key', primary = true) => (
+    <button
+      type="button"
+      id={id}
+      data-testid={id}
+      onClick={() => setAdding(what)}
+      className={primary ? 'ledger-btn-primary' : 'ledger-btn-secondary'}
+    >
       <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
       {label}
     </button>
+  );
+
+  const catalogActions = !can.canManageModelsAndVault ? null : modelGardenMaasOnly ? (
+    <>
+      {action('btn-onboard-model', 'Add model', 'model', false)}
+      <Link
+        to={{ page: 'models', view: 'garden' }}
+        id="btn-browse-model-garden"
+        data-testid="btn-browse-model-garden"
+        className="ledger-btn-primary"
+      >
+        <Sparkles className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+        Browse Model Garden
+      </Link>
+    </>
+  ) : (
+    <>
+      <Link
+        to={{ page: 'models', view: 'garden' }}
+        id="btn-browse-model-garden"
+        data-testid="btn-browse-model-garden"
+        className="ledger-btn-secondary"
+      >
+        <Sparkles className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+        Browse Model Garden
+      </Link>
+      {action('btn-onboard-model', 'Add model', 'model', true)}
+    </>
   );
 
   return (
@@ -28,17 +75,17 @@ export function ModelsPage() {
       <PageBar
         title="Models"
         actions={
-          !can.canManageModelsAndVault
-            ? null
-            : view === 'catalog'
-              ? action('btn-onboard-model', 'Add model', 'model')
-              : view === 'credentials'
-                ? action('btn-add-external-credential', 'Add provider key', 'key')
-                : null
+          effectiveView === 'catalog'
+            ? catalogActions
+            : effectiveView === 'credentials' && can.canManageModelsAndVault
+              ? action('btn-add-external-credential', 'Add provider key', 'key', true)
+              : null
         }
       />
-      <ViewTabs page="models" views={views} active={view} />
-      {view === 'credentials' ? (
+      <ViewTabs page="models" views={views} active={effectiveView} />
+      {effectiveView === 'garden' ? (
+        <ModelGardenBrowser />
+      ) : effectiveView === 'credentials' ? (
         <ProviderKeys
           canManage={can.canManageModelsAndVault}
           vaultAllowed={capabilities.allowManagedVaultApiKeys}
@@ -46,10 +93,13 @@ export function ModelsPage() {
           addOpen={adding === 'key'}
           onAddOpenChange={(open) => setAdding(open ? 'key' : null)}
         />
-      ) : view === 'test' ? (
+      ) : effectiveView === 'test' ? (
         <ModelTest />
       ) : (
-        <ModelCatalog wizardOpen={adding === 'model'} onWizardOpenChange={(open) => setAdding(open ? 'model' : null)} />
+        <ModelCatalog
+          wizardOpen={adding === 'model'}
+          onWizardOpenChange={(open) => setAdding(open ? 'model' : null)}
+        />
       )}
     </div>
   );

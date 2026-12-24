@@ -55,12 +55,13 @@ export function useWizardSources(setForm: SetForm) {
   }, []);
 
   const discover = useCallback(
-    async (project: string, location: string, notify = false) => {
+    async (project: string, location: string, notify = false, refresh = false) => {
       setDiscovering(true);
       try {
         const res = await discoverModelGarden({
           projectId: project.trim() || undefined,
           location: location.trim() || undefined,
+          refresh: refresh || undefined,
         });
         setPresets(res.presets);
         setEndpoints(res.dedicatedEndpoints);

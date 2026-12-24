@@ -129,7 +129,14 @@ smtp_password_secret_id = ""    # e.g. "agy-smtp-password-pilot"
 alert_email_webhook_url = ""    # Email service over HTTPS, used instead of smtp_host
 enable_scim_relay       = false # Set true to let Entra ID or Okta create and disable people through the Gateway
 
-# --- 11. External Model Provider Secrets (Strictly `agy-ext-*`) ---
-# List customer-managed Secret Manager secret IDs for external model API keys.
+# --- 11. Vertex AI Model Garden MaaS & Optional External Provider Secrets ---
+# By default, /models streamlines to Active Catalog + Live Vertex AI Model Garden MaaS Browser + Test
+# (single-wildcard live discovery across all publishers, dynamic LiteLLM pricing hints, and 1-click enablement).
+# Set enable_model_garden_management = false for strictly read-only discovery (viewer roles only).
+# Set model_garden_maas_only = false if your enterprise also manages external API keys or Dedicated Endpoints.
+enable_model_garden_management = true
+model_garden_maas_only         = true
+
+# Optional customer-managed Secret Manager secret IDs (`agy-ext-*`) for external model API keys.
 # Terraform grants gateway_sa per-secret secretAccessor and control_plane_sa per-secret viewer.
 external_provider_secret_ids = [] # e.g. ["agy-ext-openai-prod", "agy-ext-anthropic-prod"]

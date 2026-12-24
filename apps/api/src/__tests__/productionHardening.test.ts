@@ -1033,10 +1033,10 @@ describe('Production Hardening', () => {
         const models = (await prod.app.inject({ method: 'GET', url: '/api/v1/models' })).json().models;
         const enabledModels = models.filter((m: { enabled: boolean }) => m.enabled);
         const disabledModels = models.filter((m: { enabled: boolean }) => !m.enabled);
-        expect(models).toHaveLength(11);
+        expect(models).toHaveLength(4);
         expect(enabledModels).toHaveLength(4);
         expect(enabledModels.every((m: { provider: string }) => m.provider === 'google')).toBe(true);
-        expect(disabledModels).toHaveLength(7);
+        expect(disabledModels).toHaveLength(0);
 
         const overview = (await prod.app.inject({ method: 'GET', url: '/api/v1/overview' })).json();
         expect(overview.kpis.monthlySpendUsd).toBe(0);
@@ -3076,7 +3076,12 @@ describe('Production Hardening', () => {
           outputUsdPer1m: 8.5,
           downgradeTargetModelId: 'gemini-4-hydrogen',
         });
-        await first.services.repo.updateModel('claude-opus-5-5', {
+        await first.services.repo.createModel({
+          modelId: 'claude-opus-5-5',
+          displayName: 'Claude Opus 5.5',
+          provider: 'anthropic',
+          tier: 'frontier',
+          enabled: true,
           inputUsdPer1m: 15.0,
           outputUsdPer1m: 75.0,
           cachedInputUsdPer1m: 1.5,
@@ -3114,7 +3119,7 @@ describe('Production Hardening', () => {
           downgradeTargetModelId: string | null;
         }>;
         const ids = models.map((m) => m.modelId);
-        expect(models).toHaveLength(12); // 11 canonical + 1 custom admin model
+        expect(models).toHaveLength(6); // 4 canonical 1P Gemini + 1 pre-existing claude-opus-5-5 + 1 custom admin model
         for (const legacyId of DEPRECATED_LEGACY_MODEL_IDS) {
           expect(ids).not.toContain(legacyId);
         }
@@ -3669,10 +3674,11 @@ describe('Production Hardening', () => {
       );
 
       try {
-        // 1. Verify startup synced canonical models & ops settings to Redis
+        // 1. Verify startup synced clean 1P-only canonical Gemini 4 models & ops settings to Redis
         expect(hashes.get('agy:model:gemini-4-hydrogen')?.enabled).toBe('true');
         expect(hashes.get('agy:model:gemini-4-hydrogen')?.input_usd_per_1m).toBe('1.5');
-        expect(hashes.get('agy:model:claude-fable-5-2')?.enabled).toBe('false');
+        expect(hashes.get('agy:model:gemini-4-neon')?.enabled).toBe('true');
+        expect(hashes.get('agy:model:claude-fable-5-2')).toBeUndefined();
         expect(hashes.get('agy:ops:settings')?.model_armor_mode).toBe('enforce_mask');
 
         // 2. Verify BigQuery fallback on GET /api/v1/logs/traces/:traceId

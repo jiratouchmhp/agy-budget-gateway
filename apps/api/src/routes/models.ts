@@ -4,10 +4,13 @@ import {
   CreateModelCatalogInputSchema,
   CreateProviderCredentialInputSchema,
   DirectPaygoMdmQuerySchema,
+  EnableModelGardenModelInputSchema,
   ModelCandidateTestInputSchema,
+  ModelGardenModelStatusQuerySchema,
   ModelLiveTestInputSchema,
   MtlsMdmQuerySchema,
   PromoteModelLifecycleInputSchema,
+  QuickActivateModelGardenInputSchema,
   RevokePhase1KeysInputSchema,
   RotateProviderCredentialInputSchema,
   TestProviderCredentialInputSchema,
@@ -26,6 +29,7 @@ import {
   type AuthPostureMode,
   type BudgetDecision,
   type ComponentHealthCheck,
+  type EnableModelGardenModelResponse,
   type EnabledOidcSourceSummary,
   type EnabledSsoSourceSummary,
   type ExpiringCredentialAlert,
@@ -35,6 +39,7 @@ import {
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelDeploymentBackend,
+  type ModelGardenModelStatusResponse,
   type ModelLifecycleStatus,
   type ModelLiveTestResponse,
   type ModelRouteSyncStatus,
@@ -43,6 +48,7 @@ import {
   type OpsSettings,
   type ProviderCredential,
   type ProviderCredentialStatus,
+  type QuickActivateModelGardenResponse,
   type RevokePhase1KeysResponse,
   type TestTelemetrySourceResponse,
   type TestWebhookResponse,
@@ -69,12 +75,19 @@ import {
 import {
   assertSafeModelApiBaseWithDns,
   buildLiteLlmModelPayload,
+  buildModelGardenConsoleUrl,
+  checkModelGardenModelStatus,
   checkModelOnboardingReadiness,
   classifyModelBoundaries,
   classifyProbeError,
+  clearModelGardenDiscoveryCache,
   computeCandidateSpecFingerprint,
   discoverModelGardenCatalog,
+  enableModelGardenModel,
+  extractEnablementActionFromProbe,
+  inferTierFromModelSlug,
   isCredentialExpired,
+  mapPublisherToModelProvider,
   maskApiKey,
   resolveDefaultGcpRegion,
   resolveDeploymentGcpProjectId,
@@ -251,6 +264,7 @@ function buildLiteLlmPayloadFromModel(
   spec: {
     modelId: string;
     provider: ModelCatalogEntry['provider'];
+    publisherId?: string | null;
     deploymentBackend: ModelDeploymentBackend;
     wireProtocol: ModelCatalogEntry['wireProtocol'];
     upstreamModelId?: string | null;
@@ -281,6 +295,7 @@ function buildLiteLlmPayloadFromModel(
     {
       modelId: spec.modelId,
       provider: spec.provider,
+      publisherId: spec.publisherId ?? null,
       deploymentBackend: spec.deploymentBackend,
       wireProtocol: spec.wireProtocol,
       upstreamModelId: spec.upstreamModelId ?? null,
@@ -670,6 +685,7 @@ export async function buildOpsCapabilities(
     Boolean(idpConfig.autoRedirectSso) && !localAuthEnabled && enabledSsoSources.length === 1;
   const endpoints = resolvePublicEndpoints(opsSettings, services.config);
   const agyConnectBinariesAvailable = hasAgyConnectBinaries(services.config.clientDownloadsDir);
+  const resolvedGcpProjectId = resolveDeploymentGcpProjectId(services);
   return {
     authMode: services.config.authMode,
     authPosture,
@@ -701,7 +717,7 @@ export async function buildOpsCapabilities(
     ...(includeSensitive
       ? {
           controlPlaneServiceAccountEmail,
-          gcpProjectId: resolveDeploymentGcpProjectId(services),
+          gcpProjectId: resolvedGcpProjectId,
         }
       : {}),
     directVertexPaygConfigured,
@@ -752,6 +768,9 @@ export async function buildOpsCapabilities(
         }
       : {}),
     iapProtected: services.config.trustIapHeaders,
+    modelGardenMaasOnly: services.config.modelGardenMaasOnly,
+    canEnableModelGardenModels:
+      services.config.enableModelGardenManagement && Boolean(resolvedGcpProjectId),
   };
 }
 
@@ -797,6 +816,12 @@ export function mapMdmProvider(
     case 'groq':
     case 'together':
     case 'openrouter':
+    case 'ai21':
+    case 'zai':
+    case 'writer':
+    case 'moonshot':
+    case 'minimax':
+    case 'vertex_partner':
       return 'openai';
   }
 }
@@ -1039,6 +1064,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       location?: string;
       publisher?: string;
       includeNonChat?: string;
+      refresh?: string;
     };
   }>('/api/v1/models/discover-model-garden', async (req) => {
     const projectId = req.query?.projectId?.trim() || undefined;
@@ -1046,31 +1072,401 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const rawPublisher = req.query?.publisher?.trim().toLowerCase() || '';
     const rawIncludeNonChat = req.query?.includeNonChat?.trim().toLowerCase() || '';
     const includeNonChat = rawIncludeNonChat === 'true' || rawIncludeNonChat === '1';
+    const rawRefresh = req.query?.refresh?.trim().toLowerCase() || '';
+    const refresh = rawRefresh === 'true' || rawRefresh === '1';
 
     const result = await discoverModelGardenCatalog(services, {
       projectId,
       location,
       includeNonChat,
+      refresh,
     });
 
     if (rawPublisher && rawPublisher !== 'all') {
-      const normalizedPub =
-        rawPublisher === 'mistralai'
-          ? 'mistral'
-          : rawPublisher === 'deepseek-ai'
-            ? 'deepseek'
-            : rawPublisher;
+      const normalizedPub = mapPublisherToModelProvider(rawPublisher);
       return {
         ...result,
         presets: result.presets.filter(
           (p) =>
-            p.provider.toLowerCase() === normalizedPub ||
+            (p.publisher ?? '').toLowerCase() === rawPublisher ||
+            p.provider.toLowerCase() === rawPublisher ||
+            (normalizedPub !== 'vertex_partner' && p.provider.toLowerCase() === normalizedPub) ||
             p.upstreamModelId.toLowerCase().includes(`/${rawPublisher}/`),
         ),
       };
     }
 
     return result;
+  });
+
+  app.get('/api/v1/models/model-garden/status', async (req, reply) => {
+    const query = parseOrReply(ModelGardenModelStatusQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const status: ModelGardenModelStatusResponse = await checkModelGardenModelStatus(
+      services,
+      query,
+    );
+    return status;
+  });
+
+  app.post('/api/v1/models/model-garden/enable', async (req, reply) => {
+    const input = parseOrReply(EnableModelGardenModelInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    if (input.enableDataSharingProvider && input.confirmDataSharingConsent !== true) {
+      return reply.code(400).send({
+        error:
+          'Explicit administrator consent (confirmDataSharingConsent=true) is required before enabling publisher data sharing.',
+        code: 'DATA_SHARING_CONSENT_REQUIRED',
+      });
+    }
+
+    const result: EnableModelGardenModelResponse = await enableModelGardenModel(services, input);
+
+    await recordAdminAudit(services, req, {
+      action: 'model.garden_enable',
+      targetType: 'model_garden',
+      targetId: `${input.publisher}/${input.modelSlug}`,
+      summary: `Model Garden enablement for '${input.publisher}/${input.modelSlug}' (${input.location}): status=${result.status}`,
+      after: {
+        publisher: input.publisher,
+        modelSlug: input.modelSlug,
+        location: input.location,
+        projectId: input.projectId ?? resolveDeploymentGcpProjectId(services),
+        partnerServiceName: input.partnerServiceName ?? null,
+        acceptEula: Boolean(input.acceptEula),
+        enablePartnerService: Boolean(input.enablePartnerService),
+        enableDataSharingProvider: input.enableDataSharingProvider ?? null,
+        confirmDataSharingConsent: Boolean(input.confirmDataSharingConsent),
+        ok: result.ok,
+        status: result.status,
+        steps: result.steps,
+      },
+    });
+
+    return result;
+  });
+
+  app.post('/api/v1/models/model-garden/quick-activate', async (req, reply) => {
+    const input = parseOrReply(QuickActivateModelGardenInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const publisher = input.publisher.trim().toLowerCase();
+    const modelSlug = input.modelSlug.trim();
+    const rawCanonicalId = (input.modelId ?? modelSlug).trim().toLowerCase();
+    const canonicalModelId =
+      rawCanonicalId.length > 64
+        ? rawCanonicalId.slice(0, 64).replace(/[._-]+$/, '') || rawCanonicalId.slice(0, 64)
+        : rawCanonicalId;
+    const provider = mapPublisherToModelProvider(publisher);
+    const wireProtocol =
+      publisher === 'google' ? 'genai' : publisher === 'anthropic' ? 'anthropic' : 'openai';
+    const upstreamModelId =
+      publisher === 'google' || publisher === 'anthropic'
+        ? `vertex_ai/${modelSlug}`
+        : `vertex_ai/${publisher}/${modelSlug}`;
+
+    const lifecycleStatus = input.lifecycleStatus ?? 'active';
+    const pilotTeamIds = lifecycleStatus === 'pilot' ? (input.pilotTeamIds ?? []) : [];
+    if (lifecycleStatus === 'pilot' && pilotTeamIds.length === 0) {
+      return reply.code(400).send({
+        error: 'Pilot models must specify at least one target team in pilotTeamIds.',
+        code: 'PILOT_TEAMS_REQUIRED',
+      });
+    }
+
+    const [opsSettings, existingModel, discovery] = await Promise.all([
+      services.repo.getOpsSettings(),
+      services.repo.getModel(canonicalModelId),
+      discoverModelGardenCatalog(services, {
+        projectId: input.projectId,
+        location: input.location,
+      }).catch(() => null),
+    ]);
+
+    if (
+      existingModel &&
+      (existingModel.deploymentBackend ?? 'vertex_model_garden_maas') !== 'vertex_model_garden_maas'
+    ) {
+      return reply.code(409).send({
+        error: `Model '${canonicalModelId}' already exists with backend '${existingModel.deploymentBackend}'. Choose a custom modelId alias to activate this Model Garden model alongside it.`,
+        code: 'MODEL_EXISTS',
+      });
+    }
+
+    const matchedPreset = discovery?.presets.find(
+      (p) =>
+        (p.publisher?.toLowerCase() === publisher && p.modelId.toLowerCase() === modelSlug.toLowerCase()) ||
+        p.modelId.toLowerCase() === canonicalModelId,
+    );
+
+    const effectiveProjectId =
+      input.projectId ?? existingModel?.vertexProject ?? resolveDeploymentGcpProjectId(services);
+    const effectiveLocation =
+      input.location ?? matchedPreset?.defaultLocation ?? existingModel?.vertexLocation ?? 'global';
+    const tier = input.tier ?? matchedPreset?.tier ?? existingModel?.tier ?? inferTierFromModelSlug(modelSlug);
+    const fallbackDisplayName =
+      modelSlug
+        .replace(/-maas$/i, '')
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map((t) => t.charAt(0).toUpperCase() + t.slice(1))
+        .join(' ')
+        .trim() || modelSlug;
+    const displayName = (
+      input.displayName ??
+      matchedPreset?.displayName ??
+      existingModel?.displayName ??
+      fallbackDisplayName
+    ).slice(0, 120);
+
+    const inputUsdPer1m =
+      input.inputUsdPer1m ?? matchedPreset?.inputUsdPer1m ?? existingModel?.inputUsdPer1m ?? 2.0;
+    const outputUsdPer1m =
+      input.outputUsdPer1m ?? matchedPreset?.outputUsdPer1m ?? existingModel?.outputUsdPer1m ?? 10.0;
+    const cachedInputUsdPer1m =
+      input.cachedInputUsdPer1m ??
+      matchedPreset?.cachedInputUsdPer1m ??
+      existingModel?.cachedInputUsdPer1m ??
+      Number((inputUsdPer1m * 0.1).toFixed(6));
+    const thinkingOutputUsdPer1m =
+      input.thinkingOutputUsdPer1m ??
+      matchedPreset?.thinkingOutputUsdPer1m ??
+      existingModel?.thinkingOutputUsdPer1m ??
+      outputUsdPer1m;
+    const longContextThreshold =
+      matchedPreset?.longContextThreshold ?? existingModel?.longContextThreshold ?? 200_000;
+    const longContextMultiplier =
+      matchedPreset?.longContextMultiplier ?? existingModel?.longContextMultiplier ?? 1.0;
+    const downgradeTargetModelId =
+      input.downgradeTargetModelId !== undefined
+        ? input.downgradeTargetModelId
+        : existingModel?.downgradeTargetModelId !== undefined
+          ? existingModel.downgradeTargetModelId
+          : canonicalModelId === 'gemini-4-hydrogen'
+            ? null
+            : 'gemini-4-hydrogen';
+
+    // Mandatory zero-bypass Through-Gateway live verification probe
+    const probe = await runModelCandidateLiveTest(
+      {
+        modelId: canonicalModelId,
+        displayName,
+        provider,
+        publisherId: publisher,
+        tier,
+        deploymentBackend: 'vertex_model_garden_maas',
+        wireProtocol,
+        upstreamModelId,
+        vertexProject: effectiveProjectId,
+        vertexLocation: effectiveLocation,
+        inputUsdPer1m,
+        outputUsdPer1m,
+        cachedInputUsdPer1m,
+        thinkingOutputUsdPer1m,
+        longContextThreshold,
+        longContextMultiplier,
+        lifecycleStatus,
+        allowExisting: true,
+      },
+      services,
+      req,
+    );
+
+    if (!probe.canPublish) {
+      const enablementActionRequired = extractEnablementActionFromProbe(probe, {
+        publisher,
+        modelSlug,
+        projectId: effectiveProjectId,
+        partnerServiceName: matchedPreset?.partnerServiceName ?? null,
+        consoleEnableUrl:
+          matchedPreset?.consoleEnableUrl ??
+          buildModelGardenConsoleUrl(publisher, modelSlug, effectiveProjectId),
+      });
+      const failedResp: QuickActivateModelGardenResponse = {
+        ok: false,
+        activated: false,
+        probe,
+        enablementActionRequired,
+      };
+      return failedResp;
+    }
+
+    // Register or update route on LiteLLM OSS Gateway when remote
+    let nextLitellmModelId: string | null = existingModel?.litellmModelId ?? null;
+    let newlyRegisteredLitellmModelId: string | null = null;
+    if (services.litellmClient.isRemote) {
+      const payload = buildLiteLlmPayloadFromModel(
+        {
+          modelId: canonicalModelId,
+          provider,
+          publisherId: publisher,
+          deploymentBackend: 'vertex_model_garden_maas',
+          wireProtocol,
+          upstreamModelId,
+          vertexProject: effectiveProjectId,
+          vertexLocation: effectiveLocation,
+          enabled: true,
+          lifecycleStatus,
+          inputUsdPer1m,
+          outputUsdPer1m,
+          cachedInputUsdPer1m,
+          longContextThreshold,
+          longContextMultiplier,
+        },
+        null,
+        opsSettings,
+        services,
+        null,
+      );
+
+      let targetId = nextLitellmModelId;
+      if (!targetId) {
+        const detailed = await services.litellmClient.listDetailedModels().catch(() => null);
+        const matchedDb = detailed?.find(
+          (d) =>
+            d.isDbModel &&
+            d.litellmModelId &&
+            (d.modelName === canonicalModelId || resolveModelAlias(d.modelName) === canonicalModelId),
+        );
+        if (matchedDb?.litellmModelId) {
+          targetId = matchedDb.litellmModelId;
+        }
+      }
+
+      if (targetId) {
+        await services.litellmClient.updateRegisteredModel(targetId, {
+          model_name: payload.model_name,
+          litellm_params: payload.litellm_params,
+          model_info: {
+            ...(payload.model_info ?? {}),
+            agy_enabled: true,
+          },
+        });
+        nextLitellmModelId = targetId;
+      } else {
+        const registered = await services.litellmClient.registerModel(payload);
+        nextLitellmModelId = registered.litellmModelId;
+        newlyRegisteredLitellmModelId = registered.litellmModelId;
+      }
+    }
+
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
+    let saved: ModelCatalogEntry | null = null;
+    let pilotTeamsSynced: string[] = [];
+    try {
+      if (existingModel) {
+        saved = await services.repo.updateModel(canonicalModelId, {
+          displayName,
+          provider,
+          publisherId: publisher,
+          tier,
+          enabled: true,
+          inputUsdPer1m,
+          outputUsdPer1m,
+          cachedInputUsdPer1m,
+          thinkingOutputUsdPer1m,
+          longContextThreshold,
+          longContextMultiplier,
+          downgradeTargetModelId,
+          deploymentBackend: 'vertex_model_garden_maas',
+          wireProtocol,
+          upstreamModelId,
+          vertexProject: effectiveProjectId,
+          vertexLocation: effectiveLocation,
+          egressBoundary: 'in_perimeter_gcp',
+          billingReconciliation: 'gcp_billing_export',
+          lifecycleStatus,
+          pilotTeamIds,
+          litellmModelId: nextLitellmModelId,
+          lastLiveTestAt: probe.testedAt,
+          lastLiveTestStatus: 'passed',
+          lastLiveTestLatencyMs: probe.totalLatencyMs,
+          lastLiveTestError: null,
+          lastLiveTestRemediation: null,
+        });
+      } else {
+        saved = await services.repo.createModel({
+          modelId: canonicalModelId,
+          displayName,
+          provider,
+          publisherId: publisher,
+          tier,
+          enabled: true,
+          inputUsdPer1m,
+          outputUsdPer1m,
+          cachedInputUsdPer1m,
+          thinkingOutputUsdPer1m,
+          longContextThreshold,
+          longContextMultiplier,
+          downgradeTargetModelId,
+          deploymentBackend: 'vertex_model_garden_maas',
+          wireProtocol,
+          upstreamModelId,
+          vertexProject: effectiveProjectId,
+          vertexLocation: effectiveLocation,
+          egressBoundary: 'in_perimeter_gcp',
+          billingReconciliation: 'gcp_billing_export',
+          lifecycleStatus,
+          pilotTeamIds,
+          litellmModelId: nextLitellmModelId,
+          lastLiveTestAt: probe.testedAt,
+          lastLiveTestStatus: 'passed',
+          lastLiveTestLatencyMs: probe.totalLatencyMs,
+          lastLiveTestError: null,
+          lastLiveTestRemediation: null,
+        });
+      }
+
+      if (!saved) {
+        throw new Error(`Failed to persist activated model '${canonicalModelId}'.`);
+      }
+
+      if (lifecycleStatus === 'pilot' && pilotTeamIds.length > 0) {
+        pilotTeamsSynced = await ensureModelInPilotTeamAllowlists(
+          services,
+          saved.modelId,
+          pilotTeamIds,
+          actorEmail,
+        );
+      }
+
+      await services.budgetEngine.syncModelToRedis(saved);
+    } catch (err) {
+      if (newlyRegisteredLitellmModelId && services.litellmClient.isRemote) {
+        await services.litellmClient
+          .deleteRegisteredModel(newlyRegisteredLitellmModelId)
+          .catch(() => {});
+      }
+      throw err;
+    }
+
+    if (services.litellmClient.isRemote) {
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: true }).catch(() => {});
+    }
+    clearModelGardenDiscoveryCache();
+
+    await recordAdminAudit(services, req, {
+      action: 'model.quick_activate',
+      targetType: 'model',
+      targetId: saved.modelId,
+      summary:
+        `Quick-activated Model Garden MaaS model '${saved.modelId}' (${publisher}/${modelSlug}, ${effectiveLocation}, lifecycle=${lifecycleStatus})` +
+        (pilotTeamsSynced.length > 0 ? `; synced pilot teams: ${pilotTeamsSynced.join(', ')}` : ''),
+      after: {
+        ...saved,
+        ...(pilotTeamsSynced.length > 0 ? { pilotTeamsSynced } : {}),
+      },
+    });
+
+    const successResp: QuickActivateModelGardenResponse = {
+      ok: true,
+      activated: true,
+      model: saved,
+      probe,
+      enablementActionRequired: null,
+    };
+    return successResp;
   });
 
   app.post('/api/v1/models/test-candidate', async (req, reply) => {
@@ -1229,6 +1625,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       const expectedFingerprint = computeCandidateSpecFingerprint({
         modelId: canonicalModelId,
         provider: input.provider,
+        publisherId: input.publisherId ?? null,
         deploymentBackend,
         wireProtocol,
         upstreamModelId: input.upstreamModelId ?? null,
@@ -1279,6 +1676,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           {
             modelId: canonicalModelId,
             provider: input.provider,
+            publisherId: input.publisherId ?? null,
             deploymentBackend,
             wireProtocol,
             upstreamModelId: input.upstreamModelId ?? null,
@@ -1534,6 +1932,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           {
             modelId: model.modelId,
             provider: model.provider,
+            publisherId: model.publisherId ?? null,
             deploymentBackend,
             wireProtocol: model.wireProtocol,
             upstreamModelId: model.upstreamModelId ?? null,
@@ -1736,6 +2135,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         const expectedFingerprint = computeCandidateSpecFingerprint({
           modelId: before.modelId,
           provider: before.provider,
+          publisherId: before.publisherId ?? null,
           deploymentBackend,
           wireProtocol,
           upstreamModelId: before.upstreamModelId ?? null,
@@ -1852,6 +2252,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               {
                 modelId: before.modelId,
                 provider: before.provider,
+                publisherId: before.publisherId ?? null,
                 deploymentBackend,
                 wireProtocol,
                 upstreamModelId: before.upstreamModelId ?? null,
@@ -2000,6 +2401,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const prevBackend: ModelDeploymentBackend =
       before.deploymentBackend ?? 'vertex_model_garden_maas';
     const nextProvider = input.provider ?? before.provider;
+    const nextPublisherId =
+      input.publisherId !== undefined ? input.publisherId : (before.publisherId ?? null);
     const nextBackend: ModelDeploymentBackend = input.deploymentBackend ?? prevBackend;
     const backendOrProviderChanged =
       (input.deploymentBackend !== undefined && input.deploymentBackend !== prevBackend) ||
@@ -2230,6 +2633,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       const expectedFingerprint = computeCandidateSpecFingerprint({
         modelId: before.modelId,
         provider: nextProvider,
+        publisherId: nextPublisherId,
         deploymentBackend: nextBackend,
         wireProtocol: nextWireProtocol,
         upstreamModelId: nextUpstreamModelId,
@@ -2322,6 +2726,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         const payloadSpec = {
           modelId: before.modelId,
           provider: nextProvider,
+          publisherId: nextPublisherId,
           deploymentBackend: nextBackend,
           wireProtocol: nextWireProtocol,
           upstreamModelId: nextUpstreamModelId,
@@ -2682,6 +3087,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             {
               modelId: model.modelId,
               provider: model.provider,
+              publisherId: model.publisherId ?? null,
               deploymentBackend,
               wireProtocol,
               upstreamModelId: model.upstreamModelId ?? null,
@@ -2736,6 +3142,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
                   httpStatus: internalProbe.httpStatus,
                   errorCode: internalProbe.errorCode,
                   errorMessage: internalProbe.errorMessage,
+                  gatewayRemediation: internalProbe.remediation,
                   provider: model.provider,
                   deploymentBackend,
                 })
@@ -2798,6 +3205,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
                 cacheSavingsUsd: cost.cacheSavingsUsd,
               },
               error: persistedError,
+              errorCode: classified?.code ?? null,
+              remediation: persistedRemediation,
             };
             return response;
           }
@@ -2915,6 +3324,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               cacheSavingsUsd: cost.cacheSavingsUsd,
             },
             error: liveRes.errorMessage,
+            errorCode: classified?.code ?? null,
+            remediation: persistedRemediation,
           };
           return response;
         } finally {

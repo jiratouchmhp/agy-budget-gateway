@@ -67,6 +67,8 @@ ALLOWED_DOMAINS="${ALLOWED_DOMAINS:-}"
 SELF_SERVE_REQUIRE_INVITE_CODE="${SELF_SERVE_REQUIRE_INVITE_CODE:-false}"
 BQ_BILLING_EXPORT_TABLE="${BQ_BILLING_EXPORT_TABLE:-}"
 ENABLE_CONSOLE_SOC_AUDIT_VIEWER="${ENABLE_CONSOLE_SOC_AUDIT_VIEWER:-true}"
+ENABLE_MODEL_GARDEN_MANAGEMENT="${ENABLE_MODEL_GARDEN_MANAGEMENT:-true}"
+MODEL_GARDEN_MAAS_ONLY="${MODEL_GARDEN_MAAS_ONLY:-true}"
 SIZING="${SIZING:-pilot}"
 IAP_MEMBERS="${IAP_MEMBERS:-}"
 GATEWAY_URL="${GATEWAY_URL:-}"
@@ -172,6 +174,13 @@ Deployment Options:
                                   downloaded agy-connect binaries (auto-derived from gateway/portal hosts when omitted).
   --oidc-enforce <true|false>     Enforce cryptographic OIDC verification on Control Plane
                                   (default: true for gcp_identity & oidc_sso; false for local_pilot).
+  --enable-model-garden-management <true|false>
+                                  Create the least-privilege 7-permission custom IAM role on control_plane_sa
+                                  for 1-click Vertex AI Model Garden MaaS enablement (default: true; set false
+                                  for strictly read-only viewer discovery).
+  --model-garden-maas-only <true|false>
+                                  Streamline /models to Active Catalog + Live Model Garden MaaS Browser + Test
+                                  (default: true; set false to also expose external provider keys and Dedicated Endpoints).
   --litellm-base-image <IMAGE>    LiteLLM Gateway base image (pin to @sha256:<digest> for ha_prod).
   --enable-bootstrap-reset-job    Opt-in to provision destructive agy-bootstrap-reset-job-<env>
                                   (default: false for production safety).
@@ -193,6 +202,7 @@ Environment Overrides:
   OIDC_ISSUER_URL, OIDC_CLIENT_ID,
   AUTH_MODE, SEED_MODE, BOOTSTRAP_CONFIG, ALLOWED_DOMAINS, SELF_SERVE_REQUIRE_INVITE_CODE,
   BQ_BILLING_EXPORT_TABLE, ENABLE_CONSOLE_SOC_AUDIT_VIEWER,
+  ENABLE_MODEL_GARDEN_MANAGEMENT (default: true), MODEL_GARDEN_MAAS_ONLY (default: true),
   FINOPS_VIEWER_GROUP_EMAIL, SOC_AUDIT_GROUP_EMAIL, ADMIN_USER_EMAIL,
   INTERNAL_ALB_SSL_CERT_ID, PROMPT_AUDIT_RETENTION_DAYS, ORG_ID, FOLDER_ID, BILLING_ACCOUNT_ID
 
@@ -346,6 +356,14 @@ while [[ $# -gt 0 ]]; do
       OIDC_ENFORCE="${2:?Missing value for --oidc-enforce}"
       shift 2
       ;;
+    --enable-model-garden-management)
+      ENABLE_MODEL_GARDEN_MANAGEMENT="${2:?Missing value for --enable-model-garden-management}"
+      shift 2
+      ;;
+    --model-garden-maas-only)
+      MODEL_GARDEN_MAAS_ONLY="${2:?Missing value for --model-garden-maas-only}"
+      shift 2
+      ;;
     --litellm-base-image)
       LITELLM_BASE_IMAGE="${2:?Missing value for --litellm-base-image}"
       shift 2
@@ -485,6 +503,16 @@ fi
 
 if [[ "${ENABLE_BOOTSTRAP_RESET_JOB}" != "true" && "${ENABLE_BOOTSTRAP_RESET_JOB}" != "false" ]]; then
   echo "ERROR: ENABLE_BOOTSTRAP_RESET_JOB must be 'true' or 'false' (got '${ENABLE_BOOTSTRAP_RESET_JOB}')." >&2
+  exit 1
+fi
+
+if [[ "${ENABLE_MODEL_GARDEN_MANAGEMENT}" != "true" && "${ENABLE_MODEL_GARDEN_MANAGEMENT}" != "false" ]]; then
+  echo "ERROR: ENABLE_MODEL_GARDEN_MANAGEMENT must be 'true' or 'false' (got '${ENABLE_MODEL_GARDEN_MANAGEMENT}')." >&2
+  exit 1
+fi
+
+if [[ "${MODEL_GARDEN_MAAS_ONLY}" != "true" && "${MODEL_GARDEN_MAAS_ONLY}" != "false" ]]; then
+  echo "ERROR: MODEL_GARDEN_MAAS_ONLY must be 'true' or 'false' (got '${MODEL_GARDEN_MAAS_ONLY}')." >&2
   exit 1
 fi
 
@@ -753,6 +781,7 @@ if [[ "${ALLOW_BOOTSTRAP_RECOVERY}" == "true" ]]; then
 fi
 echo " Sizing     : ${SIZING} (PG=${PG_AVAILABILITY_TYPE}/${PG_TIER}, Redis=${REDIS_TIER}/${REDIS_MEMORY_SIZE_GB}GiB)"
 echo " OIDC Guard : ${OIDC_ENFORCE}"
+echo " Models Mode: maas_only=${MODEL_GARDEN_MAAS_ONLY}, management_iam=${ENABLE_MODEL_GARDEN_MANAGEMENT}"
 echo " Test VM    : ${ENABLE_TEST_VM}"
 if [[ "${ENABLE_CONTROL_PLANE_IAP}" == "true" ]]; then
   echo " IAP Members: ${IAP_MEMBERS_HCL}"
@@ -1170,6 +1199,8 @@ bootstrap_config_file           = "${BOOTSTRAP_CONFIG_FILE}"
 bootstrap_skip_wizard           = ${BOOTSTRAP_SKIP_WIZARD}
 allow_bootstrap_recovery        = ${ALLOW_BOOTSTRAP_RECOVERY}
 enable_console_soc_audit_viewer = ${ENABLE_CONSOLE_SOC_AUDIT_VIEWER}
+enable_model_garden_management  = ${ENABLE_MODEL_GARDEN_MANAGEMENT}
+model_garden_maas_only          = ${MODEL_GARDEN_MAAS_ONLY}
 bq_billing_export_table         = "${BQ_BILLING_EXPORT_TABLE}"
 self_serve_allowed_domains      = ${ALLOWED_DOMAINS_HCL}
 self_serve_require_invite_code  = ${SELF_SERVE_REQUIRE_INVITE_CODE}
@@ -1329,6 +1360,20 @@ if gcloud kms keyrings describe "${KMS_KR_NAME}" --location="${REGION}" --projec
     if ! terraform -chdir="${TF_DIR}" state show "module.security.google_kms_crypto_key.soc_audit_cmek" >/dev/null 2>&1; then
       echo "  Importing existing Cloud KMS crypto key (agy-soc-prompt-audit-key)..."
       terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" "module.security.google_kms_crypto_key.soc_audit_cmek" "${KMS_KEY_ID}" || true
+    fi
+  fi
+fi
+
+# Import an existing active Model Garden MaaS Enabler custom IAM role idempotently
+# when redeploying into a project where the role was already provisioned outside state.
+if [[ "${ENABLE_MODEL_GARDEN_MANAGEMENT}" == "true" ]]; then
+  MG_ROLE_ID="agyModelGardenEnabler_${ENV_NAME//-/_}"
+  MG_ROLE_ADDR='module.security.google_project_iam_custom_role.model_garden_enabler[0]'
+  if ! terraform -chdir="${TF_DIR}" state show "${MG_ROLE_ADDR}" >/dev/null 2>&1; then
+    MG_ROLE_DELETED="$(gcloud iam roles describe "${MG_ROLE_ID}" --project="${PROJECT_ID}" --format='value(deleted)' --quiet 2>/dev/null || echo "__missing__")"
+    if [[ -z "${MG_ROLE_DELETED}" ]]; then
+      echo "  Importing existing custom IAM role (${MG_ROLE_ID})..."
+      terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" "${MG_ROLE_ADDR}" "projects/${PROJECT_ID}/roles/${MG_ROLE_ID}" || true
     fi
   fi
 fi

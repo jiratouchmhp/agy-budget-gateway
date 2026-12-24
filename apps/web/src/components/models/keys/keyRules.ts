@@ -38,6 +38,12 @@ export const PROVIDER_API_BASE_PLACEHOLDER: Record<ModelProvider, string> = {
   groq: 'https://api.groq.com/openai/v1 (optional)',
   together: 'https://api.together.xyz/v1 (optional)',
   openrouter: 'https://openrouter.ai/api/v1 (optional)',
+  ai21: 'https://api.ai21.com/studio/v1 (optional)',
+  zai: 'https://open.bigmodel.cn/api/paas/v4 (optional)',
+  writer: 'https://api.writer.com/v1 (optional)',
+  moonshot: 'https://api.moonshot.ai/v1 (optional)',
+  minimax: 'https://api.minimax.chat/v1 (optional)',
+  vertex_partner: 'https://aiplatform.googleapis.com (optional)',
   custom_openai: 'https://llm-gateway.example.com/v1 (required)',
 };
 

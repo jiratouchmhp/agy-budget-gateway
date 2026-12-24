@@ -98,6 +98,11 @@ function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEnt
   if (lower.includes('groq')) return 'groq';
   if (lower.includes('together')) return 'together';
   if (lower.includes('openrouter')) return 'openrouter';
+  if (lower.includes('jamba') || lower.includes('ai21')) return 'ai21';
+  if (lower.includes('glm-') || lower.includes('zai-org')) return 'zai';
+  if (lower.includes('palmyra') || lower.includes('writer/')) return 'writer';
+  if (lower.includes('kimi-') || lower.includes('moonshot')) return 'moonshot';
+  if (lower.includes('minimax')) return 'minimax';
   if (lower.includes('gemini') || lower.includes('palm') || lower.includes('imagen')) {
     return 'google';
   }
@@ -134,6 +139,18 @@ function publisherNameForProvider(provider: ModelProvider): string {
       return 'Microsoft Azure OpenAI';
     case 'custom_openai':
       return 'Custom OpenAI-Compatible';
+    case 'ai21':
+      return 'AI21 Labs';
+    case 'zai':
+      return 'Z.ai (Zhipu)';
+    case 'writer':
+      return 'Writer';
+    case 'moonshot':
+      return 'Moonshot AI';
+    case 'minimax':
+      return 'MiniMax';
+    case 'vertex_partner':
+      return 'Vertex AI Partner';
   }
 }
 
@@ -210,6 +227,18 @@ function resolveFocusProviderAndService(
         serviceName:
           backend === 'openai_compatible_custom' ? 'Custom OpenAI-Compatible Endpoint' : 'Google AI API',
       };
+    case 'ai21':
+      return { providerName: 'AI21 Labs', serviceName: 'AI21 Labs API' };
+    case 'zai':
+      return { providerName: 'Z.ai (Zhipu)', serviceName: 'Z.ai API' };
+    case 'writer':
+      return { providerName: 'Writer', serviceName: 'Writer API' };
+    case 'moonshot':
+      return { providerName: 'Moonshot AI', serviceName: 'Moonshot AI API' };
+    case 'minimax':
+      return { providerName: 'MiniMax', serviceName: 'MiniMax API' };
+    case 'vertex_partner':
+      return { providerName: 'Vertex AI Partner', serviceName: 'Vertex AI Partner Model API' };
   }
 }
 

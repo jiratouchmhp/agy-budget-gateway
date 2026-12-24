@@ -177,12 +177,12 @@ function WizardDialog({ wizard, onClose }: { wizard: ModelWizard; onClose: () =>
 }
 
 function WizardFooter({ wizard, onClose }: { wizard: ModelWizard; onClose: () => void }) {
-  const { step, goNext, goBack, check, publishing, canPublish, publish, isDraft, newKey } = wizard;
+  const { step, minStep, goNext, goBack, check, publishing, canPublish, publish, isDraft, newKey } = wizard;
   // The form for a new key has its own main button while it is open.
   const nextLook = step === 2 && newKey.open ? 'ledger-btn-secondary' : 'ledger-btn-primary';
   return (
     <footer className="flex items-center justify-between gap-3 border-t border-line bg-card px-4 py-3 sm:px-6">
-      {step > 1 ? (
+      {step > minStep ? (
         <button
           type="button"
           data-testid="model-wizard-back-btn"

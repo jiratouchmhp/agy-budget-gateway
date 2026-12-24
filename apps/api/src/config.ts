@@ -126,6 +126,10 @@ export interface AppConfig {
   recaptchaProjectId: string;
   /** Optional reCAPTCHA Enterprise site key (`RECAPTCHA_ENTERPRISE_SITE_KEY`) */
   recaptchaSiteKey: string;
+  /** Streamline `/models` UI to Vertex AI Model Garden MaaS only by default (`MODEL_GARDEN_MAAS_ONLY`, default true). */
+  modelGardenMaasOnly: boolean;
+  /** Allow 1-click in-app Vertex AI Model Garden enablement via Control Plane SA (`ENABLE_MODEL_GARDEN_MANAGEMENT`, default true). */
+  enableModelGardenManagement: boolean;
   /** Log level for Fastify */
   logLevel: string;
 }
@@ -572,6 +576,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       env.RECAPTCHA_PROJECT_ID?.trim() || env.RECAPTCHA_ENTERPRISE_PROJECT_ID?.trim() || '',
     recaptchaSiteKey:
       env.RECAPTCHA_ENTERPRISE_SITE_KEY?.trim() || env.RECAPTCHA_SITE_KEY?.trim() || '',
+    modelGardenMaasOnly: parseBool(env.MODEL_GARDEN_MAAS_ONLY, true),
+    enableModelGardenManagement: parseBool(env.ENABLE_MODEL_GARDEN_MANAGEMENT, true),
     logLevel: env.LOG_LEVEL?.trim() || (nodeEnv === 'test' ? 'silent' : 'info'),
   };
 

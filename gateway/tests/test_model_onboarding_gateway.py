@@ -1313,6 +1313,7 @@ class FilteredModelsListMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/agy-internal/model-probe", paths)
             self.assertIn("/agy-internal/secret-check", paths)
             self.assertIn("/agy-internal/cache-invalidate", paths)
+            self.assertIn("/agy-internal/pricing-hints", paths)
         finally:
             otel_ingest._routes_registered = prev_reg
 

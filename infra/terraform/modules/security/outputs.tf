@@ -9,14 +9,23 @@ output "gateway_sa_email" {
 }
 
 output "control_plane_sa_email" {
-  description = "Email of the least-privilege Control Plane & Token Broker service account (exported after project, secret & optional KMS IAM grants complete)."
+  description = "Email of the least-privilege Control Plane & Token Broker service account (exported after project, custom role, secret & optional KMS IAM grants complete)."
   value       = google_service_account.control_plane_sa.email
   depends_on = [
     google_project_iam_member.control_plane_iam,
+    google_project_iam_member.control_plane_model_garden_enabler,
     google_secret_manager_secret_iam_member.control_plane_secret_access,
     google_secret_manager_secret_iam_member.control_plane_external_provider_secret_viewer,
     google_secret_manager_secret_iam_member.control_plane_idp_client_secret_access,
     google_kms_crypto_key_iam_member.control_plane_soc_cmek_decrypter,
+  ]
+}
+
+output "model_garden_enabler_role_name" {
+  description = "Full project custom IAM role name for least-privilege Vertex AI Model Garden MaaS enablement (empty when enable_model_garden_management is false)."
+  value       = var.enable_model_garden_management ? google_project_iam_custom_role.model_garden_enabler[0].name : ""
+  depends_on = [
+    google_project_iam_member.control_plane_model_garden_enabler,
   ]
 }
 

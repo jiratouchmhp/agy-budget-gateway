@@ -6,6 +6,7 @@ import {
   Pencil,
   Radio,
   RefreshCw,
+  ShieldCheck,
   XCircle,
   type LucideIcon,
 } from 'lucide-react';
@@ -17,7 +18,13 @@ import { Card } from '../../ui/Card';
 import { Chip, IconTile } from '../../ui/Chip';
 import { Skeleton } from '../../ui/Page';
 import { TONE_FILL } from '../../ui/tones';
-import { CheckRow, ROW_LOOK } from './CheckRow';
+import {
+  EnableModelGardenDialog,
+  detectModelGardenEnablementAction,
+  parsePublisherAndSlug,
+  type EnableModelGardenTarget,
+} from '../EnableModelGardenDialog';
+import { CheckRow, ROW_LOOK, extractCheckErrorCode, type RichCheck } from './CheckRow';
 import { FORMAT_LABEL } from './constants';
 import { StepTitle } from './parts';
 import type { CheckState } from './useModelCheck';
@@ -35,9 +42,10 @@ export const STATE_ICON: Record<CheckState, LucideIcon> = {
 
 /** Step 4: one real request through the gateway, and everything around it. */
 export function CheckStep({ wizard }: { wizard: ModelWizard }) {
-  const { form, check, saveAsDraft } = wizard;
+  const { form, check, saveAsDraft, sources } = wizard;
   const { state, summary, running, result, counts, passed } = check;
   const [editing, setEditing] = useState(false);
+  const [enableTarget, setEnableTarget] = useState<EnableModelGardenTarget | null>(null);
   const parts = (['pass', 'warn', 'fail', 'skipped'] as const).map((status) => ({
     id: status,
     label: ROW_LOOK[status].label,
@@ -162,9 +170,62 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
             data-testid="model-wizard-preflight-checks"
             className={cn('divide-y divide-line border-t border-line transition-opacity', running && 'opacity-50')}
           >
-            {result.checks.map((row) => (
-              <CheckRow key={row.id} check={row} />
-            ))}
+            {result.checks.map((row) => {
+              const detected =
+                form.sourceChoice === 'vertex_model_garden_maas' &&
+                (row.status === 'fail' || row.status === 'warn')
+                  ? detectModelGardenEnablementAction({
+                      errorCode: extractCheckErrorCode(row as RichCheck),
+                      detail: row.detail,
+                      remediation: row.remediation,
+                      publisher: form.publisherId,
+                      provider: form.provider,
+                    })
+                  : null;
+              const parsed = detected
+                ? parsePublisherAndSlug({
+                    publisher: form.publisherId,
+                    provider: form.provider,
+                    upstreamModelId: form.upstreamModelId,
+                    modelId: form.modelId,
+                  })
+                : null;
+              return (
+                <CheckRow
+                  key={row.id}
+                  check={row}
+                  action={
+                    detected && parsed ? (
+                      <button
+                        type="button"
+                        data-testid="btn-wizard-enable-model-garden"
+                        onClick={() =>
+                          setEnableTarget({
+                            publisher: parsed.publisher,
+                            modelSlug: parsed.modelSlug,
+                            displayName: form.displayName.trim() || form.modelId.trim(),
+                            provider: form.provider,
+                            location: form.vertexLocation.trim() || 'global',
+                            projectId:
+                              form.vertexProject.trim() ||
+                              sources.readiness?.defaultGcpProjectId ||
+                              null,
+                            partnerServiceName: detected.partnerServiceName,
+                            requiresDataSharingProvider: detected.provider,
+                            requiredActionCode: detected.code,
+                            requiredActionMessage: row.remediation ?? row.detail,
+                          })
+                        }
+                        className="ledger-btn-primary ledger-btn-sm"
+                      >
+                        <ShieldCheck className="size-3.5" aria-hidden="true" />
+                        {detected.buttonLabel}
+                      </button>
+                    ) : undefined
+                  }
+                />
+              );
+            })}
           </ul>
         ) : null}
       </Card>
@@ -204,6 +265,16 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
           </button>
         </div>
       ) : null}
+
+      <EnableModelGardenDialog
+        open={enableTarget !== null}
+        target={enableTarget}
+        onClose={() => setEnableTarget(null)}
+        onEnabled={async () => {
+          setEnableTarget(null);
+          await check.run();
+        }}
+      />
     </div>
   );
 }

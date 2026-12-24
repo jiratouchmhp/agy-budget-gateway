@@ -1,17 +1,50 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { ModelCandidateTestResponse, ModelCatalogEntry } from '@agy/shared';
-import { ClipboardCheck, Clock, RefreshCw } from 'lucide-react';
+import type { ModelCandidateTestCheck, ModelCandidateTestResponse, ModelCatalogEntry } from '@agy/shared';
+import { ClipboardCheck, Clock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { promoteModelLifecycle, testCandidateModel } from '../../../api/client';
 import { useSession } from '../../../session';
 import { cn } from '../../../utils/cn';
 import { useToast } from '../../ToastProvider';
 import { Chip, IconTile } from '../../ui/Chip';
 import { Segmented } from '../../ui/KpiTabs';
+import {
+  EnableModelGardenDialog,
+  detectModelGardenEnablementAction,
+  extractModelGardenTargetFromModel,
+  type DetectedEnablementAction,
+  type EnableModelGardenTarget,
+} from '../EnableModelGardenDialog';
 import type { ModelWizardTeamOption } from '../ModelOnboardingWizard';
-import { CheckRow } from '../wizard/CheckRow';
+import { CheckRow, extractCheckErrorCode, type RichCheck } from '../wizard/CheckRow';
 import { formatCountdown, hashSecretFull } from '../wizard/logic';
 import { SecretInput } from '../wizard/parts';
 import { DEFAULT_TEST_PROMPT, backendOf, egressOf, wireProtocolOf } from './modelText';
+
+/** Detects whether a failed draft pre-flight check can be fixed directly via Model Garden enablement. */
+export function resolveDraftCheckEnablementAction(
+  model: ModelCatalogEntry,
+  check: ModelCandidateTestCheck,
+  defaultProjectId?: string | null,
+): { action: DetectedEnablementAction; target: EnableModelGardenTarget } | null {
+  if (check.status !== 'fail' && check.status !== 'warn') return null;
+  const action = detectModelGardenEnablementAction({
+    errorCode: extractCheckErrorCode(check as RichCheck),
+    detail: check.detail,
+    remediation: check.remediation,
+    publisher: model.publisherId,
+    provider: model.provider,
+  });
+  if (!action) return null;
+  const target = extractModelGardenTargetFromModel(model, action, defaultProjectId);
+  if (!target) return null;
+  return {
+    action,
+    target: {
+      ...target,
+      requiredActionMessage: check.remediation ?? check.detail,
+    },
+  };
+}
 
 /** A draft must pass its check before people can use it. */
 export function DraftCheck({
@@ -37,6 +70,7 @@ export function DraftCheck({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [enableTarget, setEnableTarget] = useState<EnableModelGardenTarget | null>(null);
 
   const external = egressOf(model) === 'external_egress';
   const showInlineKeyInput =
@@ -47,6 +81,7 @@ export function DraftCheck({
       JSON.stringify([
         model.modelId,
         model.provider,
+        model.publisherId ?? '',
         backendOf(model),
         wireProtocolOf(model),
         model.upstreamModelId ?? '',
@@ -98,6 +133,7 @@ export function DraftCheck({
         modelId: model.modelId,
         displayName: model.displayName,
         provider: model.provider,
+        publisherId: model.publisherId ?? null,
         tier: model.tier,
         deploymentBackend: backendOf(model),
         wireProtocol: wireProtocolOf(model),
@@ -208,9 +244,28 @@ export function DraftCheck({
             ) : null}
           </div>
           <ul className="anim-fade divide-y divide-line rounded-xl border border-line bg-card">
-            {result.checks.map((c) => (
-              <CheckRow key={c.id} check={c} />
-            ))}
+            {result.checks.map((c) => {
+              const fix = resolveDraftCheckEnablementAction(model, c, capabilities.gcpProjectId);
+              return (
+                <CheckRow
+                  key={c.id}
+                  check={c}
+                  action={
+                    fix ? (
+                      <button
+                        type="button"
+                        data-testid="btn-draft-enable-model-garden"
+                        onClick={() => setEnableTarget(fix.target)}
+                        className="ledger-btn-primary ledger-btn-sm"
+                      >
+                        <ShieldCheck className="size-3.5" aria-hidden="true" />
+                        {fix.action.buttonLabel}
+                      </button>
+                    ) : undefined
+                  }
+                />
+              );
+            })}
           </ul>
         </div>
       ) : null}
@@ -270,6 +325,16 @@ export function DraftCheck({
           </button>
         </div>
       ) : null}
+
+      <EnableModelGardenDialog
+        open={enableTarget !== null}
+        target={enableTarget}
+        onClose={() => setEnableTarget(null)}
+        onEnabled={async () => {
+          setEnableTarget(null);
+          await check();
+        }}
+      />
     </section>
   );
 }

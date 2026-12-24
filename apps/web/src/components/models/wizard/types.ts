@@ -1,5 +1,6 @@
 import type {
   ModelCatalogEntry,
+  ModelGardenPreset,
   ModelLifecycleStatus,
   ModelProvider,
   ModelTier,
@@ -17,6 +18,8 @@ export interface ModelWizardTeamOption {
 export interface ModelOnboardingWizardProps {
   open: boolean;
   onClose: () => void;
+  /** Optional Model Garden preset to pre-populate when customizing from the MaaS browser. */
+  initialPreset?: ModelGardenPreset | null;
   /** Models already in the catalog: for the cheaper model, the price comparison and the duplicate check. */
   existingModels?: ModelCatalogEntry[];
   /** Teams that can be picked for a pilot. */
@@ -29,16 +32,7 @@ export type WizardStep = 1 | 2 | 3 | 4 | 5;
 
 export type SourceChoice = 'vertex_model_garden_maas' | 'vertex_dedicated_endpoint' | 'external_provider_key';
 
-export type PresetFamilyKey =
-  | 'all'
-  | 'gemini'
-  | 'claude'
-  | 'gpt'
-  | 'xai'
-  | 'llama'
-  | 'deepseek'
-  | 'mistral'
-  | 'qwen';
+export type PresetFamilyKey = string;
 
 export interface HeaderRow {
   key: string;
@@ -49,6 +43,7 @@ export interface HeaderRow {
 export interface WizardForm {
   sourceChoice: SourceChoice;
   provider: ModelProvider;
+  publisherId: string;
   tier: ModelTier;
   modelId: string;
   displayName: string;

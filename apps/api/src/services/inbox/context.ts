@@ -45,6 +45,12 @@ export const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   openrouter: 'OpenRouter',
   azure_openai: 'Azure OpenAI',
   custom_openai: 'Custom provider',
+  ai21: 'AI21 Labs',
+  zai: 'Z.ai (Zhipu)',
+  writer: 'Writer',
+  moonshot: 'Moonshot AI',
+  minimax: 'MiniMax',
+  vertex_partner: 'Vertex AI Partner',
 };
 
 export const ROLE_DISPLAY_NAMES: Record<string, string> = {

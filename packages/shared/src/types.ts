@@ -125,7 +125,51 @@ export type ModelProvider =
   | 'aws_bedrock'
   | 'groq'
   | 'together'
-  | 'openrouter';
+  | 'openrouter'
+  | 'ai21'
+  | 'zai'
+  | 'writer'
+  | 'moonshot'
+  | 'minimax'
+  | 'vertex_partner';
+
+export type ModelGardenLaunchStage =
+  | 'GA'
+  | 'PUBLIC_PREVIEW'
+  | 'PRIVATE_PREVIEW'
+  | 'EXPERIMENTAL'
+  | 'UNKNOWN';
+
+export type ModelGardenPricingSource =
+  | 'litellm_live'
+  | 'catalog_override'
+  | 'fallback_estimate';
+
+export type ModelGardenEnablementStatus =
+  | 'ready_1p'
+  | 'enabled'
+  | 'needs_data_sharing'
+  | 'needs_eula'
+  | 'needs_partner_service'
+  | 'unknown';
+
+export type ModelGardenDataSharingProvider = 'ANTHROPIC';
+
+export type ModelGardenPricingHintsSource = 'gateway_litellm' | 'fallback';
+
+export type EnableModelGardenStepStatus = 'pass' | 'warn' | 'fail' | 'skipped';
+
+export type EnableModelGardenStatus =
+  | 'enabled'
+  | 'already_enabled'
+  | 'console_action_required'
+  | 'permission_denied'
+  | 'failed';
+
+export type ModelGardenEnablementActionCode =
+  | 'VERTEX_DATA_SHARING_REQUIRED'
+  | 'VERTEX_EULA_REQUIRED'
+  | 'VERTEX_PARTNER_SERVICE_DISABLED';
 
 export type ModelTier = 'flash_lite' | 'flash' | 'pro' | 'frontier';
 
@@ -570,6 +614,8 @@ export interface ModelCatalogEntry {
   modelId: string;
   displayName: string;
   provider: ModelProvider;
+  /** Exact Vertex AI Model Garden publisher slug (e.g. `google`, `anthropic`, `deepseek-ai`, `mistralai`, `zai-org`). */
+  publisherId?: string | null;
   tier: ModelTier;
   enabled: boolean;
   inputUsdPer1m: number;
@@ -620,6 +666,8 @@ export interface CreateModelCatalogInput {
   modelId: string;
   displayName: string;
   provider: ModelProvider;
+  /** Exact Vertex AI Model Garden publisher slug (e.g. `google`, `anthropic`, `deepseek-ai`, `mistralai`, `zai-org`). */
+  publisherId?: string | null;
   tier: ModelTier;
   enabled?: boolean;
   inputUsdPer1m: number;
@@ -679,6 +727,8 @@ export interface CreateModelCatalogInput {
 export interface UpdateModelCatalogInput {
   displayName?: string;
   provider?: ModelProvider;
+  /** Exact Vertex AI Model Garden publisher slug (e.g. `google`, `anthropic`, `deepseek-ai`, `mistralai`, `zai-org`). */
+  publisherId?: string | null;
   tier?: ModelTier;
   enabled?: boolean;
   inputUsdPer1m?: number;
@@ -865,6 +915,7 @@ export interface ModelCandidateTestInput {
   modelId: string;
   displayName?: string;
   provider: ModelProvider;
+  publisherId?: string | null;
   tier?: ModelTier;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
@@ -935,6 +986,20 @@ export interface ModelGardenPreset {
   description: string;
   isLiveDiscovered?: boolean;
   resourceName?: string;
+  /** Exact Vertex AI Model Garden publisher slug (e.g. `google`, `anthropic`, `deepseek-ai`, `zai-org`). */
+  publisher?: string;
+  /** Vertex AI publisher model version identifier (e.g. `default`, `001`, `20251001`). */
+  versionId?: string;
+  launchStage?: ModelGardenLaunchStage;
+  /** Live-discovered Vertex AI locations supporting this MaaS model (e.g. `['global', 'us-central1']`). */
+  supportedLocations?: string[];
+  pricingSource?: ModelGardenPricingSource;
+  gcpEnablementStatus?: ModelGardenEnablementStatus;
+  /** Partner Service Usage service name parsed from `supportedActions.requestAccess` (`*.cloudpartnerservices.goog`). */
+  partnerServiceName?: string | null;
+  consoleEnableUrl?: string | null;
+  requiresDataSharingProvider?: ModelGardenDataSharingProvider | null;
+  openSourceCategory?: string | null;
 }
 
 export interface ModelGardenDedicatedEndpoint {
@@ -959,6 +1024,95 @@ export interface ModelGardenDiscoveryResponse {
   liveDiscoveryMessage: string | null;
   presets: ModelGardenPreset[];
   dedicatedEndpoints: ModelGardenDedicatedEndpoint[];
+  serviceUsageChecked?: boolean;
+  pricingHintsSource?: ModelGardenPricingHintsSource;
+  discoveredPublishers?: string[];
+  cachedAt?: string | null;
+}
+
+export interface ModelGardenModelStatusQuery {
+  publisher: string;
+  modelSlug: string;
+  location?: string;
+  projectId?: string;
+  partnerServiceName?: string | null;
+}
+
+export interface ModelGardenModelStatusResponse {
+  publisher: string;
+  modelSlug: string;
+  location: string;
+  projectId: string | null;
+  gcpEnablementStatus: ModelGardenEnablementStatus;
+  eulaAccepted?: boolean | null;
+  partnerServiceName?: string | null;
+  partnerServiceEnabled?: boolean | null;
+  dataSharingEnabledProvider?: string | null;
+  consoleEnableUrl?: string | null;
+  cliCommand?: string | null;
+  canEnableInApp: boolean;
+  checkedAt: string;
+}
+
+export interface EnableModelGardenStep {
+  id: string;
+  label: string;
+  status: EnableModelGardenStepStatus;
+  detail: string;
+}
+
+export interface EnableModelGardenModelInput {
+  publisher: string;
+  modelSlug: string;
+  location?: string;
+  projectId?: string;
+  partnerServiceName?: string | null;
+  acceptEula?: boolean;
+  enablePartnerService?: boolean;
+  enableDataSharingProvider?: ModelGardenDataSharingProvider | null;
+  confirmDataSharingConsent?: boolean;
+}
+
+export interface EnableModelGardenModelResponse {
+  ok: boolean;
+  status: EnableModelGardenStatus;
+  steps: EnableModelGardenStep[];
+  consoleEnableUrl?: string | null;
+  cliCommand?: string | null;
+  message: string;
+}
+
+export interface QuickActivateModelGardenInput {
+  publisher: string;
+  modelSlug: string;
+  displayName?: string;
+  modelId?: string;
+  location?: string;
+  projectId?: string;
+  inputUsdPer1m?: number;
+  outputUsdPer1m?: number;
+  cachedInputUsdPer1m?: number;
+  thinkingOutputUsdPer1m?: number;
+  tier?: ModelTier;
+  lifecycleStatus?: 'active' | 'pilot';
+  pilotTeamIds?: string[];
+  downgradeTargetModelId?: string | null;
+}
+
+export interface ModelGardenEnablementActionRequired {
+  code: ModelGardenEnablementActionCode;
+  provider?: ModelGardenDataSharingProvider | null;
+  partnerServiceName?: string | null;
+  consoleEnableUrl?: string | null;
+  message: string;
+}
+
+export interface QuickActivateModelGardenResponse {
+  ok: boolean;
+  activated: boolean;
+  model?: ModelCatalogEntry;
+  probe: ModelCandidateTestResponse;
+  enablementActionRequired?: ModelGardenEnablementActionRequired | null;
 }
 
 export interface PromoteModelLifecycleInput {
@@ -2495,6 +2649,8 @@ export interface ModelLiveTestResponse {
     cacheSavingsUsd: number;
   };
   error?: string | null;
+  errorCode?: string | null;
+  remediation?: string | null;
 }
 
 export interface ApiErrorResponse {
@@ -2693,6 +2849,10 @@ export interface OpsCapabilities {
   scimBaseUrl?: string | null;
   /** True when Google IAP sits in front of the Control Plane, so callers without a Google identity are stopped first. */
   iapProtected?: boolean;
+  /** True when /models streamlines to Vertex AI Model Garden (MaaS) only by default (hiding external keys & dedicated endpoints). */
+  modelGardenMaasOnly?: boolean;
+  /** True when the Control Plane is configured to perform 1-click Vertex AI Model Garden enablement calls. */
+  canEnableModelGardenModels?: boolean;
 }
 
 export interface RevokePhase1KeysResponse {

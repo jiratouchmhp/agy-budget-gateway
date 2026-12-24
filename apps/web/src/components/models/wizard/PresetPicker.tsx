@@ -1,6 +1,6 @@
 import { RefreshCw, Search, Sparkles } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { ModelGardenPreset } from '@agy/shared';
+import type { ModelGardenEnablementStatus, ModelGardenPreset } from '@agy/shared';
 import { cn } from '../../../utils/cn';
 import { formatModelRate, formatProviderLabel, pluralize } from '../../../utils/format';
 import { ModelVendorIcon } from '../../icons/BrandIcons';
@@ -8,13 +8,33 @@ import { Card } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
 import { VendorMark } from '../../ui/Face';
 import { Skeleton, linkClass } from '../../ui/Page';
-import { PRESET_FAMILIES } from './constants';
+import type { Tone } from '../../ui/tones';
+import { buildDynamicPublisherFilters } from '../ModelGardenBrowser';
 import { isInCatalog, matchesPresetFamily, matchesPresetSearch, suggestUniqueAlias } from './logic';
 import { PickMark, pickable } from './parts';
 import type { PresetFamilyKey } from './types';
 import type { ModelWizard } from './useModelWizard';
 
 const INITIAL_SHOWN = 24;
+
+function presetEnablementChip(
+  status?: ModelGardenEnablementStatus,
+): { label: string; tone: Tone } | null {
+  switch (status) {
+    case 'ready_1p':
+      return { label: 'Ready (1P)', tone: 'blue' };
+    case 'enabled':
+      return { label: 'Enabled', tone: 'good' };
+    case 'needs_data_sharing':
+      return { label: 'Needs data sharing', tone: 'warn' };
+    case 'needs_eula':
+      return { label: 'Needs EULA', tone: 'warn' };
+    case 'needs_partner_service':
+      return { label: 'Needs enablement', tone: 'warn' };
+    default:
+      return null;
+  }
+}
 
 function PresetCard({
   preset,
@@ -33,6 +53,12 @@ function PresetCard({
   onSelect: () => void;
 }) {
   const share = highest > 0 ? (100 * preset.outputUsdPer1m) / highest : 0;
+  const enableChip = presetEnablementChip(preset.gcpEnablementStatus);
+  const locations =
+    preset.supportedLocations && preset.supportedLocations.length > 0
+      ? preset.supportedLocations
+      : [preset.defaultLocation || 'global'];
+
   return (
     <button
       type="button"
@@ -43,18 +69,38 @@ function PresetCard({
       className={cn('flex min-w-0 flex-col p-2.5', pickable(selected))}
     >
       <span className="flex w-full items-center gap-2.5">
-        <VendorMark provider={preset.provider} size={32} />
+        <VendorMark
+          provider={preset.provider !== 'vertex_partner' ? preset.provider : (preset.publisher ?? preset.provider)}
+          size={32}
+        />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-small font-semibold text-secondary-ink">{preset.displayName}</span>
           <span className="block truncate text-caption text-muted">
-            {formatProviderLabel(preset.provider)}, {preset.defaultLocation}
+            {formatProviderLabel(preset.provider !== 'vertex_partner' ? preset.provider : (preset.publisher ?? preset.provider))}
           </span>
         </span>
-        {preset.isLiveDiscovered ? <Chip tone="good">Live</Chip> : null}
+        {enableChip ? (
+          <Chip tone={enableChip.tone}>{enableChip.label}</Chip>
+        ) : preset.isLiveDiscovered ? (
+          <Chip tone="good">Live</Chip>
+        ) : null}
         {taken ? <Chip>In catalog</Chip> : null}
         <PickMark selected={selected} />
       </span>
-      <span className="mt-2.5 flex w-full items-center gap-2.5">
+      <span className="mt-2 flex w-full flex-wrap items-center gap-1">
+        {locations.slice(0, 3).map((loc) => (
+          <span
+            key={loc}
+            className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-caption text-mid"
+          >
+            {loc}
+          </span>
+        ))}
+        {locations.length > 3 ? (
+          <span className="font-mono-tabular text-caption text-muted">+{locations.length - 3}</span>
+        ) : null}
+      </span>
+      <span className="mt-2 flex w-full items-center gap-2.5">
         <span aria-hidden="true" className="h-1.5 min-w-6 flex-1 overflow-hidden rounded-full bg-well">
           <span
             style={{ width: `${Math.max(share, 1.5)}%` }}
@@ -77,9 +123,13 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
   const [family, setFamily] = useState<PresetFamilyKey>('all');
   const [showAll, setShowAll] = useState(false);
 
+  const dynamicFamilies = useMemo(() => buildDynamicPublisherFilters(presets), [presets]);
+  const activeFamily =
+    family === 'all' || dynamicFamilies.some((f) => f.key === family) ? family : 'all';
+
   const allMatches = useMemo(
-    () => presets.filter((p) => matchesPresetFamily(p, family) && matchesPresetSearch(p, search)),
-    [presets, family, search],
+    () => presets.filter((p) => matchesPresetFamily(p, activeFamily) && matchesPresetSearch(p, search)),
+    [presets, activeFamily, search],
   );
   const shown = useMemo(
     () => (showAll ? allMatches : allMatches.slice(0, INITIAL_SHOWN)),
@@ -127,7 +177,7 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
           type="button"
           data-testid="btn-discover-model-garden"
           disabled={discovering}
-          onClick={() => void discover(form.vertexProject, form.vertexLocation, true)}
+          onClick={() => void discover(form.vertexProject, form.vertexLocation, true, true)}
           className="ledger-btn-secondary"
         >
           <RefreshCw
@@ -138,22 +188,37 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
           {discovering ? 'Looking…' : 'Find models'}
         </button>
       </div>
-      <div role="group" aria-label="Model family" className="no-scrollbar mt-2.5 flex min-w-0 gap-1.5 overflow-x-auto p-px">
-        {PRESET_FAMILIES.map((fam) => (
+      <div role="group" aria-label="Model publisher" className="no-scrollbar mt-2.5 flex min-w-0 gap-1.5 overflow-x-auto p-px">
+        <button
+          type="button"
+          aria-pressed={activeFamily === 'all'}
+          onClick={() => setFamily('all')}
+          className={cn(
+            'inline-flex min-h-10 min-w-10 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-small font-medium transition-colors focus-visible:-outline-offset-2 sm:min-h-[30px]',
+            activeFamily === 'all'
+              ? 'border-plot bg-accent-subtle text-plot'
+              : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+          )}
+        >
+          All
+          <span className="font-mono-tabular text-caption opacity-80">{presets.length}</span>
+        </button>
+        {dynamicFamilies.map((fam) => (
           <button
             key={fam.key}
             type="button"
-            aria-pressed={family === fam.key}
+            aria-pressed={activeFamily === fam.key}
             onClick={() => setFamily(fam.key)}
             className={cn(
               'inline-flex min-h-10 min-w-10 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-small font-medium transition-colors focus-visible:-outline-offset-2 sm:min-h-[30px]',
-              family === fam.key
+              activeFamily === fam.key
                 ? 'border-plot bg-accent-subtle text-plot'
                 : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
             )}
           >
-            {fam.provider ? <ModelVendorIcon provider={fam.provider} size={13} /> : null}
+            <ModelVendorIcon provider={fam.provider} size={13} />
             {fam.label}
+            <span className="font-mono-tabular text-caption opacity-80">{fam.count}</span>
           </button>
         ))}
       </div>

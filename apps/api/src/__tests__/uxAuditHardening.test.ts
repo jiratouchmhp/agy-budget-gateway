@@ -654,22 +654,25 @@ describe('UX Audit Backend Hardening', () => {
       if (url.includes('metadata.google.internal')) {
         return jsonResponse({ access_token: 'mock-adc-token' });
       }
-      if (url.includes('/publishers/google/models')) {
+      if (url.includes('/publishers/*/models') || url.includes('/publishers/google/models')) {
         return jsonResponse({
           publisherModels: [
-            { name: 'publishers/google/models/gemini-4.5-experimental', displayName: 'Gemini 4.5 Experimental' },
-            { name: 'publishers/google/models/gemini-2.5-flash-tts', displayName: 'Gemini 2.5 Flash TTS' },
-            { name: 'publishers/google/models/gemini-2.5-flash-image', displayName: 'Gemini 2.5 Flash Image' },
-            { name: 'publishers/google/models/imagen-3.0-generate-002', displayName: 'Imagen 3' },
-            { name: 'publishers/google/models/veo-2.0-generate-001', displayName: 'Veo 2' },
-            { name: 'publishers/google/models/text-embedding-005', displayName: 'Text Embedding 005' },
-            { name: 'publishers/google/models/gemini-2.0-flash-live-native-audio', displayName: 'Gemini Live Audio' },
-            { name: 'publishers/google/models/chirp-2', displayName: 'Chirp 2' },
-            { name: 'publishers/google/models/lyria-002', displayName: 'Lyria 2' },
-            { name: 'publishers/google/models/medlm-large', displayName: 'MedLM Large' },
-            { name: 'publishers/google/models/translation-llm', displayName: 'Translation LLM' },
+            { name: 'publishers/google/models/gemini-4.5-experimental', displayName: 'Gemini 4.5 Experimental', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/gemini-2.5-flash-tts', displayName: 'Gemini 2.5 Flash TTS', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/gemini-2.5-flash-image', displayName: 'Gemini 2.5 Flash Image', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/imagen-3.0-generate-002', displayName: 'Imagen 3', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/veo-2.0-generate-001', displayName: 'Veo 2', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/text-embedding-005', displayName: 'Text Embedding 005', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/gemini-2.0-flash-live-native-audio', displayName: 'Gemini Live Audio', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/chirp-2', displayName: 'Chirp 2', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/lyria-002', displayName: 'Lyria 2', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/medlm-large', displayName: 'MedLM Large', supportedActions: { openGenerationAiStudio: {} } },
+            { name: 'publishers/google/models/translation-llm', displayName: 'Translation LLM', supportedActions: { openGenerationAiStudio: {} } },
           ],
         });
+      }
+      if (url.includes('serviceusage.googleapis.com')) {
+        return jsonResponse({ services: [] });
       }
       if (url.includes('/publishers/')) {
         return jsonResponse({ publisherModels: [] });

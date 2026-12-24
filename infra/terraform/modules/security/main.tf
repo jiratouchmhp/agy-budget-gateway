@@ -63,12 +63,13 @@ locals {
   ]
 
   control_plane_project_roles = [
-    "roles/aiplatform.viewer", # Read-only Model Garden & Dedicated Endpoint discovery (zero inference permissions)
-    "roles/cloudsql.client",   # Private Cloud SQL PostgreSQL connectivity
-    "roles/logging.logWriter", # Structured Cloud Logging
-    "roles/bigquery.jobUser",  # Execute FinOps reconciliation queries (dataset-level READER granted in observability)
-    "roles/cloudtrace.user",   # Read live Gateway OpenTelemetry spans in Trace Waterfall Drawer & System Health
-    "roles/modelarmor.viewer", # Read the Model Armor template for System Health (never prompts, never changes)
+    "roles/aiplatform.viewer",               # Read-only Model Garden & Dedicated Endpoint discovery (zero inference permissions)
+    "roles/serviceusage.serviceUsageViewer", # Read enabled *.cloudpartnerservices.goog partner services in 1 batch call for live MaaS status
+    "roles/cloudsql.client",                 # Private Cloud SQL PostgreSQL connectivity
+    "roles/logging.logWriter",               # Structured Cloud Logging
+    "roles/bigquery.jobUser",                # Execute FinOps reconciliation queries (dataset-level READER granted in observability)
+    "roles/cloudtrace.user",                 # Read live Gateway OpenTelemetry spans in Trace Waterfall Drawer & System Health
+    "roles/modelarmor.viewer",               # Read the Model Armor template for System Health (never prompts, never changes)
     # NOTE: Pub/Sub publish access is scoped strictly to the budget_alerts topic in modules/observability.
   ]
 
@@ -125,6 +126,34 @@ resource "google_project_iam_member" "control_plane_iam" {
   project  = var.project_id
   role     = each.value
   member   = "serviceAccount:${google_service_account.control_plane_sa.email}"
+}
+
+# Opt-in least-privilege custom IAM role allowing Control Plane org_admin users
+# to enable Vertex AI Model Garden MaaS models (EULA acceptance, partner Service
+# Usage activation, and setPublisherModelConfig data-sharing consent) without
+# granting broad roles/aiplatform.admin, roles/editor, or roles/owner.
+resource "google_project_iam_custom_role" "model_garden_enabler" {
+  count       = var.enable_model_garden_management ? 1 : 0
+  project     = var.project_id
+  role_id     = "agyModelGardenEnabler_${replace(var.environment, "-", "_")}"
+  title       = "Antigravity Model Garden MaaS Enabler (${var.environment})"
+  description = "Least-privilege role allowing the Antigravity Control Plane to accept Model Garden EULAs, enable partner MaaS services, and update publisher model data-sharing config."
+  permissions = [
+    "aiplatform.endpoints.get",
+    "aiplatform.endpoints.create",
+    "aiplatform.endpoints.fetchPublisherModelConfig",
+    "aiplatform.endpoints.setPublisherModelConfig",
+    "serviceusage.services.get",
+    "serviceusage.services.list",
+    "serviceusage.services.enable",
+  ]
+}
+
+resource "google_project_iam_member" "control_plane_model_garden_enabler" {
+  count   = var.enable_model_garden_management ? 1 : 0
+  project = var.project_id
+  role    = google_project_iam_custom_role.model_garden_enabler[0].name
+  member  = "serviceAccount:${google_service_account.control_plane_sa.email}"
 }
 
 resource "google_project_iam_member" "idp_sync_iam" {

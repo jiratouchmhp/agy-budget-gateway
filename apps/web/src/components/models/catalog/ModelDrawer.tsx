@@ -1,12 +1,20 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { ModelCatalogEntry } from '@agy/shared';
-import { ArrowUpFromLine, Play, UsersRound, Zap } from 'lucide-react';
+import { ArrowUpFromLine, Play, ShieldCheck, UsersRound, Zap } from 'lucide-react';
 import { Link } from '../../../router';
+import { useSession } from '../../../session';
 import { formatModelRate, formatProviderLabel, formatTierLabel } from '../../../utils/format';
 import { SlideOverDrawer } from '../../SlideOverDrawer';
 import { BarList } from '../../ui/Bars';
+import { Callout } from '../../ui/Callout';
 import { VendorMark } from '../../ui/Face';
 import { FactList } from '../../ui/Page';
+import {
+  EnableModelGardenDialog,
+  detectModelGardenEnablementAction,
+  extractModelGardenTargetFromModel,
+  type EnableModelGardenTarget,
+} from '../EnableModelGardenDialog';
 import { DraftCheck } from './DraftCheck';
 import { ModelEditForm } from './ModelEditForm';
 import { QuickCheck } from './QuickCheck';
@@ -91,11 +99,28 @@ function DrawerBody({
   onSaving: (saving: boolean) => void;
   onCanSaveChange: (canSave: boolean) => void;
 }) {
+  const { capabilities } = useSession();
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [enableTarget, setEnableTarget] = useState<EnableModelGardenTarget | null>(null);
   const { canManage, canOpenTest, names, teamNames } = catalog;
   const lifecycle = lifecycleOf(model);
   const { lowBudget, onError } = fallbacksOf(model, names);
+
+  const lastFailureFix = useMemo(() => {
+    if (!canManage || model.lastLiveTestStatus !== 'failed') return null;
+    const action = detectModelGardenEnablementAction({
+      detail: model.lastLiveTestError,
+      remediation: model.lastLiveTestRemediation,
+      publisher: model.publisherId,
+      provider: model.provider,
+    });
+    if (!action) return null;
+    const target = extractModelGardenTargetFromModel(model, action, capabilities.gcpProjectId);
+    if (!target) return null;
+    return { action, target };
+  }, [canManage, model, capabilities.gcpProjectId]);
+
   const actions = [
     canOpenTest && model.enabled && lifecycle !== 'draft' && model.lastLiveTestStatus !== 'failed' ? (
       <Link
@@ -153,6 +178,26 @@ function DrawerBody({
         <VendorMark provider={model.provider} size={38} />
         {actions}
       </div>
+      {lastFailureFix && !checking ? (
+        <Callout
+          tone="warn"
+          testId="drawer-enablement-fix-callout"
+          title="Vertex AI Model Garden enablement required"
+          action={
+            <button
+              type="button"
+              data-testid="btn-drawer-enable-model-garden"
+              onClick={() => setEnableTarget(lastFailureFix.target)}
+              className="ledger-btn-primary ledger-btn-sm shrink-0"
+            >
+              <ShieldCheck className="size-3.5" aria-hidden="true" />
+              {lastFailureFix.action.buttonLabel}
+            </button>
+          }
+        >
+          <p>{model.lastLiveTestRemediation ?? model.lastLiveTestError}</p>
+        </Callout>
+      ) : null}
       {checking ? (
         <QuickCheck
           model={model}
@@ -203,6 +248,19 @@ function DrawerBody({
           />
         </>
       )}
+
+      <EnableModelGardenDialog
+        open={enableTarget !== null}
+        target={enableTarget}
+        onClose={() => setEnableTarget(null)}
+        onEnabled={async () => {
+          setEnableTarget(null);
+          await catalog.reload();
+          if (lifecycle !== 'draft') {
+            setChecking(true);
+          }
+        }}
+      />
     </div>
   );
 }

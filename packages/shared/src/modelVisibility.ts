@@ -17,6 +17,7 @@ import type { ModelCatalogEntry, UpdateModelCatalogInput } from './types.js';
  */
 export const MODEL_ROUTING_FIELDS = [
   'provider',
+  'publisherId',
   'deploymentBackend',
   'wireProtocol',
   'upstreamModelId',

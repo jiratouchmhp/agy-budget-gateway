@@ -68,6 +68,7 @@ export const PAGES: Record<PageId, PageSpec> = {
     label: 'Models',
     views: [
       { id: 'catalog', label: 'Catalog' },
+      { id: 'garden', label: 'Model Garden MaaS' },
       { id: 'credentials', label: 'Provider keys' },
       { id: 'test', label: 'Test a model' },
     ],
@@ -396,6 +397,7 @@ export function translateOldAddress(search: string, hash = ''): Route | null {
       if (sub === 'console') return to('models', 'test');
       if (sub === 'health') return to('health');
       if (sub === 'ops') return oldSettingsAddress(settingsTab || viewParam);
+      if (viewParam === 'garden') return to('models', 'garden');
       return to('models', viewParam === 'vault' ? 'credentials' : null);
     case 'simulator':
     case 'console':
@@ -487,6 +489,8 @@ export interface AccessContext {
   role: UserRole | null;
   /** The live gateway or the local simulator is available for test calls. */
   canTestModels: boolean;
+  /** When true, streamlines `/models` to Model Garden MaaS only and hides Provider keys. */
+  modelGardenMaasOnly?: boolean;
 }
 
 /** The views of a page this person may open, in menu order. A page without views returns `[]`. */
@@ -498,8 +502,10 @@ export function allowedViews(page: PageId, ctx: AccessContext): PageView[] {
       case 'costs/requests':
       case 'costs/tools':
         return c.canViewFinopsAndToolAudit;
+      case 'models/garden':
+        return isAdmin;
       case 'models/credentials':
-        return c.canManageModelsAndVault;
+        return c.canManageModelsAndVault && ctx.modelGardenMaasOnly !== true;
       case 'models/test':
         return c.canUseGatewaySimulator && ctx.canTestModels;
       case 'access/sources':

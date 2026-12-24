@@ -97,6 +97,7 @@ module "security" {
   enable_test_vm                  = var.enable_test_vm
   admin_user_email                = var.admin_user_email
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
+  enable_model_garden_management  = var.enable_model_garden_management
   external_provider_secret_ids    = var.external_provider_secret_ids
   idp_client_secret_ids           = var.idp_client_secret_ids
 }
@@ -173,6 +174,8 @@ module "cloud_run" {
   allow_bootstrap_recovery        = var.allow_bootstrap_recovery
   enable_control_plane_iap        = local.effective_enable_cp_iap
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
+  enable_model_garden_management  = var.enable_model_garden_management
+  model_garden_maas_only          = var.model_garden_maas_only
   bq_billing_export_table         = var.bq_billing_export_table
   bq_agy_vertex_direct_table      = var.bq_agy_vertex_direct_table
   bq_agy_vertex_audit_table       = var.bq_agy_vertex_audit_table

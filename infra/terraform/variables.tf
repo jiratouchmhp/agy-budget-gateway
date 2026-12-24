@@ -612,6 +612,21 @@ variable "citizen_id_pepper_secret_id" {
 }
 
 # ------------------------------------------------------------------------------
+# Vertex AI Model Garden MaaS Discovery, 1-Click Enablement & Catalog Mode
+# ------------------------------------------------------------------------------
+variable "enable_model_garden_management" {
+  description = "When true (default), creates the least-privilege custom IAM role agyModelGardenEnabler_<env> (7 exact Vertex AI & Service Usage permissions) bound exclusively to control_plane_sa and sets ENABLE_MODEL_GARDEN_MANAGEMENT=true so org_admin users can accept Model Garden EULAs, enable partner MaaS services, and configure publisher data sharing in-platform. Set false for strictly read-only discovery (roles/aiplatform.viewer + roles/serviceusage.serviceUsageViewer)."
+  type        = bool
+  default     = true
+}
+
+variable "model_garden_maas_only" {
+  description = "When true (default), sets MODEL_GARDEN_MAAS_ONLY=true on the Control Plane to streamline /models to Active Catalog + Live Vertex AI Model Garden MaaS Browser + Test, hiding Provider keys and external key / dedicated endpoint wizard steps while keeping backend APIs non-breaking. Set false to expose external provider keys and Vertex Dedicated Endpoints."
+  type        = bool
+  default     = true
+}
+
+# ------------------------------------------------------------------------------
 # External Model Provider Secrets (Customer-Managed, Strictly `agy-ext-*`)
 # ------------------------------------------------------------------------------
 variable "external_provider_secret_ids" {

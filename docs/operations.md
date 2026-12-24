@@ -178,11 +178,11 @@ gcloud scheduler jobs describe "agy-maintenance-<ENV>" --location="<REGION>" --p
 
 An installation without Cloud Scheduler runs the same checks inside the Control Plane. Set `DISABLE_IN_PROCESS_MAINTENANCE=true` to turn that off when something else starts `node apps/api/dist/maintenanceJob.js` for you.
 
-## 2. Model Catalog, Live Onboarding, and Credential Rotation
+## 2. Model Catalog, Live Model Garden MaaS, and Credential Rotation
 
-Four first-party Gemini 4 models ship enabled in `gateway/config.yaml` for reliable cold starts. Seven Vertex AI Model Garden partner models ship pre-priced and disabled until onboarded via **Models** (`/models`, `store_model_in_db: true`, zero Cloud Run redeploy). Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` read this catalog.
+Four first-party Gemini 4 models ship active on Day 0 in `gateway/config.yaml` and `config/starter-bootstrap.json` for reliable cold starts, with zero pre-seeded disabled 3P draft rows. Partner and open-weight MaaS models are discovered dynamically at runtime from Vertex AI Model Garden and activated live via **Models** (`/models`, `store_model_in_db: true`, zero Cloud Run redeploy). Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` read active catalog rates, while newly discovered MaaS models automatically pull pricing hints from LiteLLM's upstream-maintained `litellm.model_cost` registry (`GET /agy-internal/pricing-hints`).
 
-### Canonical model catalog (December 2026 USD per 1M tokens)
+### Day-0 first-party Gemini catalog (USD per 1M tokens)
 
 | Model ID | Provider | Tier | Input / 1M | Output & Thinking / 1M | Cached / 1M | Long Context | 90% Downgrade Target |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -190,30 +190,30 @@ Four first-party Gemini 4 models ship enabled in `gateway/config.yaml` for relia
 | `gemini-4-neon` | `google` | `pro` | `$3.00` | `$15.00` | `$0.15` | 1M (`1.0x`) | `gemini-4-hydrogen` |
 | `gemini-4-carbon` | `google` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
 | `gemini-4-argon` | `google` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
-| `claude-haiku-5-5` | `anthropic` | `flash_lite` | `$0.10` | `$0.50` | `$0.01` | `>100K` (`5.0x`) | None (economy floor) |
-| `claude-sonnet-5-5` | `anthropic` | `pro` | `$2.00` | `$10.00` | `$0.10` | 1M (`1.0x`) | `gemini-4-hydrogen` |
-| `claude-opus-5-5` | `anthropic` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
-| `claude-fable-5-2` | `anthropic` | `frontier` | `$8.00` | `$40.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
-| `gpt-6.2-sol` | `openai` | `pro` | `$2.00` | `$10.00` | `$0.10` | `>272K` (`2.0x`) | `gemini-4-hydrogen` |
-| `gpt-6.3-astra` | `openai` | `frontier` | `$8.00` | `$40.00` | `$0.40` | `>272K` (`2.0x`) | `gemini-4-hydrogen` |
-| `grok-4.7` | `xai` | `pro` | `$2.00` | `$6.00` | `$0.50` | `>200K` (`2.0x`) | `gemini-4-hydrogen` |
 
-### Zero-redeploy model onboarding (`store_model_in_db: true`)
+All other Vertex AI Model Garden MaaS models (Anthropic Claude, Meta Llama, Mistral, DeepSeek, OpenAI OSS, xAI Grok, Zhipu GLM, Qwen, and future publishers) appear live in **Models → Model Garden MaaS** with dynamic token rate hints from LiteLLM (`pricingSource: "litellm_live"`) and can be overridden per model in **Active catalog** anytime.
+
+### Zero-maintenance live MaaS discovery and 1-click enablement (`store_model_in_db: true`)
 
 `gateway/config.yaml` enables `general_settings.store_model_in_db: true` and `allow_requests_on_db_unavailable: true`. Dynamic routes register through LiteLLM (`/model/new`, `/model/update`, `/model/delete`) with zero Cloud Run redeploys.
 
+- **Single-wildcard live discovery (`GET /api/v1/models/discover-model-garden`):** Queries `GET /v1beta1/publishers/*/models?pageSize=300&filter=is_hf_wildcard(false)` in parallel across `global`, `us-central1`, and the deployment region (5m cache, `?refresh=true` to bypass), cross-referenced with 1 batch Service Usage query (`GET /v1/projects/{project}/services?filter=state:ENABLED`) via `roles/serviceusage.serviceUsageViewer` and dynamic LiteLLM rates from `GET /agy-internal/pricing-hints`.
+- **Per-model live status & 1-click Enable in Vertex AI (`GET /api/v1/models/model-garden/status`, `POST /api/v1/models/model-garden/enable`):** `org_admin` users can check live EULA acceptance, `FetchPublisherModelConfig` (`dataSharingEnabledProvider`), and partner `*.cloudpartnerservices.goog` service status, then run idempotent 1-click enablement (EULA `:accept`, partner Service Usage `:enable`, and `:setPublisherModelConfig?updateMask=data_sharing_enabled_provider` with explicit consent). Every call is audited as `model.garden_enable`. When commercial Marketplace click-through is required or Terraform sets `enable_model_garden_management = false` (read-only viewer IAM), the endpoint returns the exact GCP Console `requestAccess` URL and a copyable `gcloud` / `curl` command.
+- **1-click Test & Activate (`POST /api/v1/models/model-garden/quick-activate`):** Executes the real Through-Gateway live probe (`POST /agy-internal/model-probe`) and activates the model in Control Plane PostgreSQL, LiteLLM Router, and Redis Pub/Sub in one call — returning structured remediation (`VERTEX_DATA_SHARING_REQUIRED`, `VERTEX_PARTNER_SERVICE_DISABLED`, `VERTEX_EULA_REQUIRED`) if GCP enablement is still required.
+- **Optional external provider keys & Dedicated Endpoints (`MODEL_GARDEN_MAAS_ONLY=false`):** By default, `model_garden_maas_only = true` (`MODEL_GARDEN_MAAS_ONLY="true"` in `deploy.env`) streamlines `/models` to **Active catalog**, **Model Garden MaaS**, and **Test**. Enterprises that also manage external provider API keys (`agy-ext-*`) or Vertex Dedicated Endpoints can set `model_garden_maas_only = false` and redeploy with `--skip-build` to surface the **Provider keys** tab and full 4-source onboarding wizard with zero backend API changes.
+
 | Backend Type | Egress & Billing | Auth & Discovery |
 | :--- | :--- | :--- |
-| `vertex_model_garden_maas` | `in_perimeter_gcp`, reconciled via `gcp_billing_export` | Keyless `agy-gateway-sa` ADC. Discover models via `GET /api/v1/models/discover-model-garden`. |
-| `vertex_dedicated_endpoint` | `in_perimeter_gcp` (`projects/<project>/locations/<region>/endpoints/<id>`) | Keyless `agy-gateway-sa` ADC. |
-| `external_provider_key` / `openai_compatible_custom` | `external_egress`, billed via `gateway_estimated_only` | **Provider Credentials** (GCP Secret Manager `agy-ext-*` or LiteLLM Encrypted Vault). |
+| `vertex_model_garden_maas` *(Default)* | `in_perimeter_gcp`, reconciled via `gcp_billing_export` | Keyless `agy-gateway-sa` ADC. Wildcard discovery (`publishers/*/models?filter=is_hf_wildcard(false)`), 1-call Service Usage status, dynamic LiteLLM pricing hints, and opt-in 7-permission custom role `agyModelGardenEnabler_<env>`. |
+| `vertex_dedicated_endpoint` *(When `MODEL_GARDEN_MAAS_ONLY=false`)* | `in_perimeter_gcp` (`projects/<project>/locations/<region>/endpoints/<id>`) | Keyless `agy-gateway-sa` ADC. |
+| `external_provider_key` / `openai_compatible_custom` *(When `MODEL_GARDEN_MAAS_ONLY=false`)* | `external_egress`, billed via `gateway_estimated_only` | **Provider keys** (GCP Secret Manager `agy-ext-*` or LiteLLM Encrypted Vault). |
 
 Model lifecycle rules:
-- **Pre-flight gate:** Creating or promoting a `pilot` or `active` model requires `POST /api/v1/models/test-candidate` (Step 4 of **+ Onboard Model**). The server validates router health, credentials, SSRF/interpolation safety (blocking `os.environ/` and `${...}`), pricing sanity, and a live completion, returning a 15-minute HMAC `verificationToken`. Missing tokens fail with `HTTP 412 PREFLIGHT_CHECK_INCOMPLETE`. Unverified entries can be saved as inactive `draft` rows.
+- **Pre-flight gate:** Creating, quick-activating, or promoting a `pilot` or `active` model requires passing the real Through-Gateway probe (`POST /api/v1/models/test-candidate` or `POST /api/v1/models/model-garden/quick-activate`). The server validates router health, credentials, SSRF/interpolation safety (blocking `os.environ/` and `${...}`), pricing sanity, and a live completion, returning a 15-minute HMAC `verificationToken`. Missing tokens fail with `HTTP 412 PREFLIGHT_CHECK_INCOMPLETE`. Unverified entries can be saved as inactive `draft` rows.
 - **Pilot, GA, and deprecation:** `lifecycleStatus: "pilot"` restricts access to selected pilot teams' `allowedModelIds`. Promote to GA with `POST /api/v1/models/:modelId/promote` (clears pilot scoping and syncs `agy:model:<modelId>`). Edit rates, downgrade targets, `deprecationNotice`, or `replacementModelId` via `PATCH /api/v1/models/:modelId`.
 - **Drift detection:** `GET /api/v1/models` reconciles Control Plane rows against LiteLLM `/model/info` and `/v1/models`. Missing routes display `DRIFT DETECTED` / `DRIFT — SYNC`; click **Sync Route** (`POST /api/v1/models/:modelId/sync-gateway`) to re-register live.
 
-### External Provider Credential Vaulting and Zero-Downtime Rotation
+### External Provider Credential Vaulting and Zero-Downtime Rotation (`MODEL_GARDEN_MAAS_ONLY=false`)
 
 Raw external API keys never enter Control Plane PostgreSQL, `GET` responses, admin audit logs, or `/api/v1/ops/export-config`. Manage credentials under **Models → Provider keys** (`/models/credentials`, `/api/v1/model-credentials`, `org_admin` only).
 
@@ -589,8 +589,10 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 | Directory sync reports `jit_claims_only` or 0 groups | Missing Google Admin **Groups Reader** on `agy-control-plane-sa-<env>`, unset `gcpCustomerId`, missing Entra consent (`GroupMember.Read.All` / `User.Read.All`), placeholder secret, or `generic_oidc` active | Call `GET /api/v1/identity/discover-groups` and follow `warning` / `actionRequired`; grant directory roles and upload the real client secret. |
 | OIDC callback fails (`?auth_error=...`) | `invalid_state` (10m timeout/origin mismatch), `token_exchange_failed`, `invalid_id_token`, `unmapped_group`, `duplicate_citizen` (`requireCitizenIdDedup`), or `cohort_expired` | Check `https://<HOST>/api/v1/auth/oidc/callback`, update `agy-oidc-client-secret-<env>`, verify Cloud NAT reaches `jwks_uri`, and inspect dedup/cohort state. |
 | `export_windows_scep_cert.ps1` says private key is non-exportable | Intune SCEP profile used TPM KSP or disabled "Key exportable" | Switch Intune SCEP profile to **Software KSP** with **Key exportable**, re-issue the cert, and re-run Proactive Remediation. |
-| Gateway `400` | Model Armor blocked prompt/response, or 3P model not enabled in Model Garden | Check `ag_audit_prompts.prompt_audit_events` for `BLOCKED`; verify 3P publisher enablement in Vertex AI Model Garden. |
-| Model create/promote `412` (`PREFLIGHT_CHECK_INCOMPLETE`) | Pre-flight test skipped, expired (`>15m`), or routing inputs changed afterward | Re-run Step 4 (**Status Check & Live Test**) or `POST /api/v1/models/test-candidate` for a fresh `verificationToken`. |
+| Gateway `400` | Model Armor blocked prompt/response, or 3P model not enabled in Model Garden | Check `ag_audit_prompts.prompt_audit_events` for `BLOCKED`; verify 3P enablement in **Models → Model Garden MaaS**. |
+| Model probe returns `VERTEX_DATA_SHARING_REQUIRED` or `VERTEX_PARTNER_SERVICE_DISABLED` | Publisher requires `PublisherModelConfig.data_sharing_enabled_provider` (e.g. Anthropic Claude) or `*.cloudpartnerservices.goog` partner service is disabled in the GCP project | Click **Enable in Vertex AI & re-test** inside the model drawer (requires `enable_model_garden_management = true`), or follow the returned Cloud Marketplace `requestAccess` link / `gcloud` command when running read-only IAM. |
+| **Enable in Vertex AI** returns `console_action_required` or `permission_denied` | Commercial Marketplace offer requires browser click-through, or Terraform set `enable_model_garden_management = false` | Open the exact GCP Console `requestAccess` link shown in the dialog (or apply Terraform with `enable_model_garden_management = true` to bind the 7-permission `agyModelGardenEnabler_<env>` custom role to `agy-control-plane-sa-<env>`). |
+| Model create/promote `412` (`PREFLIGHT_CHECK_INCOMPLETE`) | Pre-flight test skipped, expired (`>15m`), or routing inputs changed afterward | Re-run **Test & Activate** or `POST /api/v1/models/test-candidate` for a fresh `verificationToken`. |
 | External credential `403` (`MANAGED_VAULT_DISABLED`) | Org policy disables LiteLLM Encrypted Vault (`allowManagedVaultApiKeys: false`) | Use GCP Secret Manager (`agy-ext-*`), or enable **Allow Managed Encrypted Vault** in **Guardrails & Models**. |
 | Model row shows `DRIFT — SYNC` | Enabled/DB-managed model missing from live LiteLLM `/v1/models` | Click **Sync Route** (or **Sync Drift**) to re-register via `POST /api/v1/models/:modelId/sync-gateway` without redeploying. |
 | Gateway `429` | One of 5 budget scopes hit 100%, or Vertex AI quota exhausted | Inspect `triggered_scope`; approve a top-up (`POST /api/v1/topups/:id/decide`) or emergency override; check Vertex AI quotas if budgets have headroom. |

@@ -31,6 +31,12 @@ variable "enable_console_soc_audit_viewer" {
   default     = true
 }
 
+variable "enable_model_garden_management" {
+  description = "When true (default), creates the least-privilege custom IAM role agyModelGardenEnabler_<env> (7 exact Vertex AI & Service Usage permissions) bound exclusively to control_plane_sa for 1-click Model Garden MaaS enablement."
+  type        = bool
+  default     = true
+}
+
 variable "external_provider_secret_ids" {
   description = "Optional list of customer-managed Secret Manager secret IDs (strictly prefixed with 'agy-ext-') granted least-privilege roles/secretmanager.secretAccessor to gateway_sa and metadata-only roles/secretmanager.viewer to control_plane_sa."
   type        = list(string)

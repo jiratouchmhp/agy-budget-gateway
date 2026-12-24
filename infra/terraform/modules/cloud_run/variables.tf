@@ -82,6 +82,18 @@ variable "enable_console_soc_audit_viewer" {
   default     = true
 }
 
+variable "enable_model_garden_management" {
+  description = "When true (default), passes ENABLE_MODEL_GARDEN_MANAGEMENT=true to Control Plane so org_admin users can trigger 1-click Vertex AI Model Garden MaaS enablement."
+  type        = bool
+  default     = true
+}
+
+variable "model_garden_maas_only" {
+  description = "When true (default), passes MODEL_GARDEN_MAAS_ONLY=true to Control Plane to streamline /models to Active Catalog + Live Vertex AI Model Garden MaaS Browser + Test."
+  type        = bool
+  default     = true
+}
+
 variable "bq_billing_export_table" {
   description = "Optional BigQuery Standard Cloud Billing Export table FQN for real Cloud Billing reconciliation."
   type        = string

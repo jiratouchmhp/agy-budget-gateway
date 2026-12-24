@@ -455,6 +455,129 @@ export function OpenRouterIcon({ size = 16, className }: IconProps) {
   );
 }
 
+/** Clean geometric vector mark for AI21 Labs models. */
+export function Ai21Icon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M4 18L10 6l6 12" />
+      <path d="M6.5 14h7" />
+      <path d="M19 6v12" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Zhipu AI (GLM) models. */
+export function ZaiIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M5 6h14L5 18h14" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Writer (Palmyra) models. */
+export function WriterIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M4 6l3.5 12L12 8l4.5 10L20 6" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Moonshot (Kimi) models. */
+export function MoonshotIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for MiniMax models. */
+export function MiniMaxIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M4 18V7l5 6 3-4 3 4 5-6v11" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for dynamically discovered Vertex AI Model Garden partners. */
+export function VertexPartnerIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <polygon points="12 2.5 20 7 20 17 12 21.5 4 17 4 7 12 2.5" />
+      <circle cx="12" cy="12" r="2.5" fill="currentColor" />
+    </svg>
+  );
+}
+
 const KNOWN_MODEL_PROVIDERS: ReadonlySet<ModelProvider> = new Set<ModelProvider>([
   'google',
   'anthropic',
@@ -470,15 +593,32 @@ const KNOWN_MODEL_PROVIDERS: ReadonlySet<ModelProvider> = new Set<ModelProvider>
   'groq',
   'together',
   'openrouter',
+  'ai21',
+  'zai',
+  'writer',
+  'moonshot',
+  'minimax',
+  'vertex_partner',
 ]);
+
+const PUBLISHER_PROVIDER_ALIASES: Record<string, ModelProvider> = {
+  mistralai: 'mistral',
+  'deepseek-ai': 'deepseek',
+  'zai-org': 'zai',
+  moonshotai: 'moonshot',
+  minimaxai: 'minimax',
+};
 
 export function inferVendorFromModel(
   modelId?: string | null,
   provider?: ModelProvider | string | null,
 ): ModelProvider {
-  const p = (provider ?? '').toLowerCase() as ModelProvider;
-  if (KNOWN_MODEL_PROVIDERS.has(p)) {
-    return p;
+  const rawProvider = (provider ?? '').trim().toLowerCase();
+  if (rawProvider) {
+    const aliased = PUBLISHER_PROVIDER_ALIASES[rawProvider] ?? rawProvider;
+    if (KNOWN_MODEL_PROVIDERS.has(aliased as ModelProvider)) {
+      return aliased as ModelProvider;
+    }
   }
   const lower = (modelId ?? '').toLowerCase();
   if (lower.includes('bedrock')) {
@@ -517,6 +657,24 @@ export function inferVendorFromModel(
   if (lower.includes('deepseek')) {
     return 'deepseek';
   }
+  if (lower.includes('jamba') || lower.includes('ai21')) {
+    return 'ai21';
+  }
+  if (lower.includes('glm') || lower.includes('zai')) {
+    return 'zai';
+  }
+  if (lower.includes('palmyra') || lower.includes('writer')) {
+    return 'writer';
+  }
+  if (lower.includes('kimi') || lower.includes('moonshot')) {
+    return 'moonshot';
+  }
+  if (lower.includes('minimax')) {
+    return 'minimax';
+  }
+  if (rawProvider && rawProvider !== 'google') {
+    return 'vertex_partner';
+  }
   return 'google';
 }
 
@@ -550,8 +708,14 @@ export function ModelVendorIcon({
     groq: { text: 'text-[#f55036]', bg: 'bg-well' },
     together: { text: 'text-[#0284c7]', bg: 'bg-well' },
     openrouter: { text: 'text-[#64748b]', bg: 'bg-well' },
+    ai21: { text: 'text-[#7c3aed]', bg: 'bg-well' },
+    zai: { text: 'text-[#0ea5e9]', bg: 'bg-well' },
+    writer: { text: 'text-[#4f46e5]', bg: 'bg-well' },
+    moonshot: { text: 'text-[#0f766e]', bg: 'bg-well' },
+    minimax: { text: 'text-[#e11d48]', bg: 'bg-well' },
+    vertex_partner: { text: 'text-plot', bg: 'bg-well' },
   };
-  const palette = colorMap[resolved];
+  const palette = colorMap[resolved] ?? colorMap.vertex_partner;
 
   const icon =
     resolved === 'anthropic' ? (
@@ -580,6 +744,18 @@ export function ModelVendorIcon({
       <TogetherIcon size={size} className={palette.text} />
     ) : resolved === 'openrouter' ? (
       <OpenRouterIcon size={size} className={palette.text} />
+    ) : resolved === 'ai21' ? (
+      <Ai21Icon size={size} className={palette.text} />
+    ) : resolved === 'zai' ? (
+      <ZaiIcon size={size} className={palette.text} />
+    ) : resolved === 'writer' ? (
+      <WriterIcon size={size} className={palette.text} />
+    ) : resolved === 'moonshot' ? (
+      <MoonshotIcon size={size} className={palette.text} />
+    ) : resolved === 'minimax' ? (
+      <MiniMaxIcon size={size} className={palette.text} />
+    ) : resolved === 'vertex_partner' ? (
+      <VertexPartnerIcon size={size} className={palette.text} />
     ) : (
       <GeminiIcon size={size} className={palette.text} />
     );

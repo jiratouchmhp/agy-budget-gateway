@@ -153,6 +153,12 @@ export const ModelProviderSchema = z.enum([
   'groq',
   'together',
   'openrouter',
+  'ai21',
+  'zai',
+  'writer',
+  'moonshot',
+  'minimax',
+  'vertex_partner',
 ]);
 
 export const ModelProviderFilterSchema = z.enum([
@@ -171,6 +177,55 @@ export const ModelProviderFilterSchema = z.enum([
   'groq',
   'together',
   'openrouter',
+  'ai21',
+  'zai',
+  'writer',
+  'moonshot',
+  'minimax',
+  'vertex_partner',
+]);
+
+export const ModelGardenLaunchStageSchema = z.enum([
+  'GA',
+  'PUBLIC_PREVIEW',
+  'PRIVATE_PREVIEW',
+  'EXPERIMENTAL',
+  'UNKNOWN',
+]);
+
+export const ModelGardenPricingSourceSchema = z.enum([
+  'litellm_live',
+  'catalog_override',
+  'fallback_estimate',
+]);
+
+export const ModelGardenEnablementStatusSchema = z.enum([
+  'ready_1p',
+  'enabled',
+  'needs_data_sharing',
+  'needs_eula',
+  'needs_partner_service',
+  'unknown',
+]);
+
+export const ModelGardenDataSharingProviderSchema = z.enum(['ANTHROPIC']);
+
+export const ModelGardenPricingHintsSourceSchema = z.enum(['gateway_litellm', 'fallback']);
+
+export const EnableModelGardenStepStatusSchema = z.enum(['pass', 'warn', 'fail', 'skipped']);
+
+export const EnableModelGardenStatusSchema = z.enum([
+  'enabled',
+  'already_enabled',
+  'console_action_required',
+  'permission_denied',
+  'failed',
+]);
+
+export const ModelGardenEnablementActionCodeSchema = z.enum([
+  'VERTEX_DATA_SHARING_REQUIRED',
+  'VERTEX_EULA_REQUIRED',
+  'VERTEX_PARTNER_SERVICE_DISABLED',
 ]);
 
 export const ModelTierSchema = z.enum(['flash_lite', 'flash', 'pro', 'frontier']);
@@ -900,6 +955,19 @@ const OptionalNullableSafeHttpsUrlSchema = z
 export const GCP_PROJECT_ID_REGEX =
   /^(?:[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?:)?[a-z][a-z0-9-]{4,29}$/;
 
+/** Strictly validates Vertex AI Model Garden publisher slugs (e.g. `google`, `anthropic`, `deepseek-ai`, `zai-org`). */
+export const SAFE_PUBLISHER_SLUG_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+/** Strictly validates Vertex AI Model Garden model slugs (e.g. `gemini-4-neon`, `claude-fable-5-2`, `glm-5.2-maas`). */
+export const SAFE_MODEL_GARDEN_SLUG_REGEX = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
+/** Strictly validates Vertex AI locations (`global` or lowercase GCP region identifiers like `us-central1`). */
+export const SAFE_VERTEX_LOCATION_REGEX = /^[a-z][a-z0-9-]{1,63}$/;
+
+/** Strictly validates GCP Partner Service Usage names (`*.cloudpartnerservices.goog`) to prevent arbitrary API enablement / SSRF. */
+export const SAFE_PARTNER_SERVICE_NAME_REGEX =
+  /^[a-z0-9][a-z0-9.-]{1,120}\.cloudpartnerservices\.goog$/i;
+
 /** Strictly validates GCP Secret Manager resource references (`projects/<project>/secrets/<secret>[/versions/<num|latest>]`). */
 export const SAFE_SECRET_MANAGER_REF_REGEX =
   /^projects\/[a-z0-9-]{4,64}\/secrets\/[A-Za-z0-9_-]{3,128}(\/versions\/([0-9]+|latest))?$/;
@@ -1165,11 +1233,82 @@ const OptionalNullableVertexLocationSchema = z
       .max(64)
       .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
       .refine(
-        (v) => /^[a-z][a-z0-9-]{1,63}$/.test(v),
+        (v) => SAFE_VERTEX_LOCATION_REGEX.test(v),
         'Vertex location must be a valid GCP region or "global" (e.g. us-central1, global)',
       ),
   ])
   .transform((val) => (val === '' ? null : val));
+
+const SafePublisherSlugSchema = z
+  .string()
+  .refine((v) => !/[\r\n\0]/.test(v), 'publisher must not contain control characters')
+  .transform((v) => v.trim())
+  .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+  .refine(
+    (v) => SAFE_PUBLISHER_SLUG_REGEX.test(v) && !v.includes('..'),
+    'publisher must match /^[a-z0-9][a-z0-9._-]{0,63}$/i and contain no path traversal',
+  );
+
+const SafeModelGardenSlugSchema = z
+  .string()
+  .refine((v) => !/[\r\n\0]/.test(v), 'modelSlug must not contain control characters')
+  .transform((v) => v.trim())
+  .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+  .refine(
+    (v) => SAFE_MODEL_GARDEN_SLUG_REGEX.test(v) && !v.includes('..'),
+    'modelSlug must match /^[a-z0-9][a-z0-9._-]{0,127}$/i and contain no path traversal',
+  );
+
+const SafeVertexLocationParamSchema = z
+  .string()
+  .refine((v) => !/[\r\n\0]/.test(v), 'location must not contain control characters')
+  .transform((v) => v.trim())
+  .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+  .refine(
+    (v) => SAFE_VERTEX_LOCATION_REGEX.test(v),
+    'location must be a valid GCP region or "global" (e.g. global, us-central1)',
+  );
+
+const OptionalVertexProjectIdParamSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .refine((v) => !/[\r\n\0]/.test(v), 'projectId must not contain control characters')
+      .transform((v) => v.trim())
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => GCP_PROJECT_ID_REGEX.test(v),
+        'projectId must be a valid lowercase Google Cloud project ID',
+      ),
+  ])
+  .transform((val) => (val === '' || val === null ? undefined : val))
+  .optional();
+
+const OptionalNullablePublisherIdSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    SafePublisherSlugSchema.transform((v) => v.toLowerCase()),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullablePartnerServiceNameSchema = z.union([
+  z.null(),
+  z
+    .string()
+    .refine((v) => !/[\r\n\0]/.test(v), 'partnerServiceName must not contain control characters')
+    .transform((v) => v.trim())
+    .refine((v) => v === '' || !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+    .refine(
+      (v) =>
+        v === '' ||
+        (SAFE_PARTNER_SERVICE_NAME_REGEX.test(v) && !/\.\.|-\.|\.-/.test(v)),
+      'partnerServiceName must match /^[a-z0-9][a-z0-9.-]{1,120}\\.cloudpartnerservices\\.goog$/i',
+    )
+    .transform((v) => (v === '' ? null : v.toLowerCase())),
+]);
 
 const OptionalNullableVertexEndpointIdSchema = z
   .union([
@@ -1752,6 +1891,7 @@ export const ModelCatalogEntrySchema = z.object({
   modelId: SlugIdSchema,
   displayName: z.string().trim().min(2).max(120),
   provider: ModelProviderSchema,
+  publisherId: z.string().nullable().optional(),
   tier: ModelTierSchema,
   enabled: z.boolean(),
   inputUsdPer1m: z.number().min(0).max(10_000),
@@ -1800,6 +1940,7 @@ export const CreateModelCatalogInputSchema = z.object({
   modelId: CanonicalModelIdSchema,
   displayName: z.string().trim().min(2).max(120),
   provider: ModelProviderSchema,
+  publisherId: OptionalNullablePublisherIdSchema.optional(),
   tier: ModelTierSchema,
   enabled: z.boolean().default(true),
   inputUsdPer1m: z.number().min(0).max(10_000),
@@ -1848,6 +1989,7 @@ export const CreateModelCatalogInputSchema = z.object({
 export const UpdateModelCatalogInputSchema = z.object({
   displayName: z.string().trim().min(2).max(120).optional(),
   provider: ModelProviderSchema.optional(),
+  publisherId: OptionalNullablePublisherIdSchema.optional(),
   tier: ModelTierSchema.optional(),
   enabled: z.boolean().optional(),
   inputUsdPer1m: z.number().min(0).max(10_000).optional(),
@@ -2096,6 +2238,7 @@ export const ModelCandidateTestInputSchema = z.object({
   modelId: CanonicalModelIdSchema,
   displayName: z.string().trim().min(2).max(120).optional(),
   provider: ModelProviderSchema,
+  publisherId: OptionalNullablePublisherIdSchema.optional(),
   tier: ModelTierSchema.optional(),
   deploymentBackend: ModelDeploymentBackendSchema.default('vertex_model_garden_maas'),
   wireProtocol: ModelWireProtocolSchema.optional(),
@@ -2167,6 +2310,16 @@ export const ModelGardenPresetSchema = z.object({
   description: z.string(),
   isLiveDiscovered: z.boolean().optional(),
   resourceName: z.string().optional(),
+  publisher: z.string().min(1).optional(),
+  versionId: z.string().min(1).optional(),
+  launchStage: ModelGardenLaunchStageSchema.optional(),
+  supportedLocations: z.array(z.string().min(1)).optional(),
+  pricingSource: ModelGardenPricingSourceSchema.optional(),
+  gcpEnablementStatus: ModelGardenEnablementStatusSchema.optional(),
+  partnerServiceName: z.string().nullable().optional(),
+  consoleEnableUrl: z.string().nullable().optional(),
+  requiresDataSharingProvider: ModelGardenDataSharingProviderSchema.nullable().optional(),
+  openSourceCategory: z.string().nullable().optional(),
 });
 
 export const ModelGardenDedicatedEndpointSchema = z.object({
@@ -2195,6 +2348,105 @@ export const ModelGardenDiscoveryResponseSchema = z.object({
   liveDiscoveryMessage: z.string().nullable(),
   presets: z.array(ModelGardenPresetSchema),
   dedicatedEndpoints: z.array(ModelGardenDedicatedEndpointSchema),
+  serviceUsageChecked: z.boolean().optional(),
+  pricingHintsSource: ModelGardenPricingHintsSourceSchema.optional(),
+  discoveredPublishers: z.array(z.string().min(1)).optional(),
+  cachedAt: z.string().nullable().optional(),
+});
+
+export const ModelGardenModelStatusQuerySchema = z.object({
+  publisher: SafePublisherSlugSchema,
+  modelSlug: SafeModelGardenSlugSchema,
+  location: SafeVertexLocationParamSchema.default('global'),
+  projectId: OptionalVertexProjectIdParamSchema,
+  partnerServiceName: OptionalNullablePartnerServiceNameSchema.optional(),
+});
+
+export const ModelGardenModelStatusResponseSchema = z.object({
+  publisher: z.string().min(1),
+  modelSlug: z.string().min(1),
+  location: z.string().min(1),
+  projectId: z.string().nullable(),
+  gcpEnablementStatus: ModelGardenEnablementStatusSchema,
+  eulaAccepted: z.boolean().nullable().optional(),
+  partnerServiceName: z.string().nullable().optional(),
+  partnerServiceEnabled: z.boolean().nullable().optional(),
+  dataSharingEnabledProvider: z.string().nullable().optional(),
+  consoleEnableUrl: z.string().nullable().optional(),
+  cliCommand: z.string().nullable().optional(),
+  canEnableInApp: z.boolean(),
+  checkedAt: z.string().min(1),
+});
+
+export const EnableModelGardenStepSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  status: EnableModelGardenStepStatusSchema,
+  detail: z.string(),
+});
+
+export const EnableModelGardenModelInputSchema = z.object({
+  publisher: SafePublisherSlugSchema,
+  modelSlug: SafeModelGardenSlugSchema,
+  location: SafeVertexLocationParamSchema.default('global'),
+  projectId: OptionalVertexProjectIdParamSchema,
+  partnerServiceName: OptionalNullablePartnerServiceNameSchema.optional(),
+  acceptEula: z.boolean().optional(),
+  enablePartnerService: z.boolean().optional(),
+  enableDataSharingProvider: ModelGardenDataSharingProviderSchema.nullable().optional(),
+  confirmDataSharingConsent: z.boolean().optional(),
+});
+
+export const EnableModelGardenModelResponseSchema = z.object({
+  ok: z.boolean(),
+  status: EnableModelGardenStatusSchema,
+  steps: z.array(EnableModelGardenStepSchema),
+  consoleEnableUrl: z.string().nullable().optional(),
+  cliCommand: z.string().nullable().optional(),
+  message: z.string(),
+});
+
+export const QuickActivateModelGardenInputSchema = z
+  .object({
+    publisher: SafePublisherSlugSchema,
+    modelSlug: SafeModelGardenSlugSchema,
+    displayName: z.string().trim().min(2).max(120).optional(),
+    modelId: CanonicalModelIdSchema.optional(),
+    location: SafeVertexLocationParamSchema.optional(),
+    projectId: OptionalVertexProjectIdParamSchema,
+    inputUsdPer1m: z.number().min(0).max(10_000).optional(),
+    outputUsdPer1m: z.number().min(0).max(10_000).optional(),
+    cachedInputUsdPer1m: z.number().min(0).max(10_000).optional(),
+    thinkingOutputUsdPer1m: z.number().min(0).max(10_000).optional(),
+    tier: ModelTierSchema.optional(),
+    lifecycleStatus: z.enum(['active', 'pilot']).optional(),
+    pilotTeamIds: PilotTeamIdsSchema.optional(),
+    downgradeTargetModelId: OptionalNullableModelIdRefSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.lifecycleStatus === 'pilot' && val.pilotTeamIds && val.pilotTeamIds.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['pilotTeamIds'],
+        message: 'pilotTeamIds must contain at least one team when explicitly provided for pilot stage',
+      });
+    }
+  });
+
+export const ModelGardenEnablementActionRequiredSchema = z.object({
+  code: ModelGardenEnablementActionCodeSchema,
+  provider: ModelGardenDataSharingProviderSchema.nullable().optional(),
+  partnerServiceName: z.string().nullable().optional(),
+  consoleEnableUrl: z.string().nullable().optional(),
+  message: z.string().min(1),
+});
+
+export const QuickActivateModelGardenResponseSchema = z.object({
+  ok: z.boolean(),
+  activated: z.boolean(),
+  model: ModelCatalogEntrySchema.optional(),
+  probe: ModelCandidateTestResponseSchema,
+  enablementActionRequired: ModelGardenEnablementActionRequiredSchema.nullable().optional(),
 });
 
 export const PromoteModelLifecycleInputSchema = z
@@ -3519,6 +3771,8 @@ export const ModelLiveTestResponseSchema = z.object({
     cacheSavingsUsd: z.number().min(0),
   }),
   error: z.string().nullable().optional(),
+  errorCode: z.string().nullable().optional(),
+  remediation: z.string().nullable().optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -3796,6 +4050,8 @@ export const OpsCapabilitiesSchema = z.object({
     .optional(),
   scimBaseUrl: z.string().nullable().optional(),
   iapProtected: z.boolean().optional(),
+  modelGardenMaasOnly: z.boolean().optional(),
+  canEnableModelGardenModels: z.boolean().optional(),
 });
 
 export const MdmConfigProfileSchema = z.enum(['mtls', 'phase1', 'phase2', 'direct_paygo']);

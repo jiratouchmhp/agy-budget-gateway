@@ -435,7 +435,13 @@ function defaultWireProtocolForProvider(provider: string): ModelWireProtocol {
     normalized === 'together' ||
     normalized === 'openrouter' ||
     normalized === 'azure_openai' ||
-    normalized === 'custom_openai'
+    normalized === 'custom_openai' ||
+    normalized === 'ai21' ||
+    normalized === 'zai' ||
+    normalized === 'writer' ||
+    normalized === 'moonshot' ||
+    normalized === 'minimax' ||
+    normalized === 'vertex_partner'
   ) {
     return 'openai';
   }
@@ -533,6 +539,7 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
     modelId: String(r.model_id),
     displayName: String(r.display_name),
     provider: String(r.provider) as ModelProvider,
+    ...(r.publisher_id !== undefined ? { publisherId: toNullStr(r.publisher_id) } : {}),
     tier: String(r.tier) as ModelCatalogEntry['tier'],
     enabled: toBool(r.enabled),
     inputUsdPer1m: toNum(r.input_usd_per_1m),
@@ -2124,6 +2131,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         model_id                   TEXT PRIMARY KEY,
         display_name               TEXT NOT NULL,
         provider                   TEXT NOT NULL,
+        publisher_id               TEXT,
         tier                       TEXT NOT NULL,
         enabled                    BOOLEAN NOT NULL DEFAULT TRUE,
         input_usd_per_1m           NUMERIC(12, 6) NOT NULL,
@@ -2164,6 +2172,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         last_live_test_remediation TEXT,
         updated_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS publisher_id TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS deployment_backend TEXT NOT NULL DEFAULT 'vertex_model_garden_maas';
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS wire_protocol TEXT NOT NULL DEFAULT 'genai';
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS upstream_model_id TEXT;
@@ -3939,7 +3948,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const extraHeaders = normalizeExtraHeadersRecord(input.extraHeaders);
     await this.query(
       `INSERT INTO model_catalog (
-         model_id, display_name, provider, tier, enabled,
+         model_id, display_name, provider, publisher_id, tier, enabled,
          input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
          thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
          downgrade_target_model_id, fallback_model_ids_json,
@@ -3955,26 +3964,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          last_live_test_error, last_live_test_remediation,
          updated_at
        ) VALUES (
-         $1, $2, $3, $4, $5,
-         $6, $7, $8,
-         $9, $10, $11,
-         $12, $13::jsonb,
-         $14, $15, $16,
-         $17, $18, $19,
-         $20, $21, $22,
-         $23::jsonb, $24, $25, $26,
-         $27, $28,
-         $29, $30, $31,
-         $32::jsonb, $33, $34,
-         $35, $36::timestamptz,
-         $37::timestamptz, $38, $39,
-         $40, $41,
+         $1, $2, $3, $4, $5, $6,
+         $7, $8, $9,
+         $10, $11, $12,
+         $13, $14::jsonb,
+         $15, $16, $17,
+         $18, $19, $20,
+         $21, $22, $23,
+         $24::jsonb, $25, $26, $27,
+         $28, $29,
+         $30, $31, $32,
+         $33::jsonb, $34, $35,
+         $36, $37::timestamptz,
+         $38::timestamptz, $39, $40,
+         $41, $42,
          NOW()
        )`,
       [
         input.modelId,
         input.displayName,
         input.provider,
+        toTrimmedNull(input.publisherId),
         input.tier,
         input.enabled ?? true,
         input.inputUsdPer1m,
@@ -4044,27 +4054,30 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         : (existing.lastLiveTestLatencyMs ?? null);
     await this.query(
       `UPDATE model_catalog
-       SET display_name = $1, provider = $2, tier = $3, enabled = $4,
-           input_usd_per_1m = $5, output_usd_per_1m = $6, cached_input_usd_per_1m = $7,
-           thinking_output_usd_per_1m = $8, long_context_threshold = $9,
-           long_context_multiplier = $10, downgrade_target_model_id = $11,
-           fallback_model_ids_json = $12::jsonb,
-           deployment_backend = $13, wire_protocol = $14, upstream_model_id = $15,
-           vertex_project = $16, vertex_location = $17, vertex_endpoint_id = $18,
-           api_base = $19, api_version = $20, aws_region = $21,
-           extra_headers_json = $22::jsonb, auth_header_name = $23,
-           auth_header_prefix = $24, allow_keyless_auth = $25,
-           credential_id = $26, litellm_model_id = $27,
-           lifecycle_status = $28, egress_boundary = $29, billing_reconciliation = $30,
-           pilot_team_ids_json = $31::jsonb, deprecation_notice = $32, replacement_model_id = $33,
-           compliance_approved_by = $34, compliance_approved_at = $35::timestamptz,
-           last_live_test_at = $36::timestamptz, last_live_test_status = $37,
-           last_live_test_latency_ms = $38, last_live_test_error = $39,
-           last_live_test_remediation = $40, updated_at = NOW()
-       WHERE model_id = $41`,
+       SET display_name = $1, provider = $2, publisher_id = $3, tier = $4, enabled = $5,
+           input_usd_per_1m = $6, output_usd_per_1m = $7, cached_input_usd_per_1m = $8,
+           thinking_output_usd_per_1m = $9, long_context_threshold = $10,
+           long_context_multiplier = $11, downgrade_target_model_id = $12,
+           fallback_model_ids_json = $13::jsonb,
+           deployment_backend = $14, wire_protocol = $15, upstream_model_id = $16,
+           vertex_project = $17, vertex_location = $18, vertex_endpoint_id = $19,
+           api_base = $20, api_version = $21, aws_region = $22,
+           extra_headers_json = $23::jsonb, auth_header_name = $24,
+           auth_header_prefix = $25, allow_keyless_auth = $26,
+           credential_id = $27, litellm_model_id = $28,
+           lifecycle_status = $29, egress_boundary = $30, billing_reconciliation = $31,
+           pilot_team_ids_json = $32::jsonb, deprecation_notice = $33, replacement_model_id = $34,
+           compliance_approved_by = $35, compliance_approved_at = $36::timestamptz,
+           last_live_test_at = $37::timestamptz, last_live_test_status = $38,
+           last_live_test_latency_ms = $39, last_live_test_error = $40,
+           last_live_test_remediation = $41, updated_at = NOW()
+       WHERE model_id = $42`,
       [
         input.displayName ?? existing.displayName,
         input.provider ?? existing.provider,
+        input.publisherId !== undefined
+          ? toTrimmedNull(input.publisherId)
+          : (existing.publisherId ?? null),
         input.tier ?? existing.tier,
         input.enabled ?? existing.enabled,
         input.inputUsdPer1m ?? existing.inputUsdPer1m,

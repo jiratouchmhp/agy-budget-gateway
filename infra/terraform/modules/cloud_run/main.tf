@@ -762,6 +762,14 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.allow_phase1_static_keys ? "true" : "false"
       }
       env {
+        name  = "MODEL_GARDEN_MAAS_ONLY"
+        value = var.model_garden_maas_only ? "true" : "false"
+      }
+      env {
+        name  = "ENABLE_MODEL_GARDEN_MANAGEMENT"
+        value = var.enable_model_garden_management ? "true" : "false"
+      }
+      env {
         name  = "IDP_PROVIDER"
         value = var.idp_provider
       }

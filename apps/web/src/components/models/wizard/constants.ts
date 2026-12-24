@@ -75,6 +75,12 @@ export const VERTEX_MAAS_PROVIDERS: ModelProvider[] = [
   'deepseek',
   'mistral',
   'qwen',
+  'ai21',
+  'zai',
+  'writer',
+  'moonshot',
+  'minimax',
+  'vertex_partner',
 ];
 
 export const EXTERNAL_PROVIDERS: ModelProvider[] = [
@@ -119,6 +125,12 @@ export const EXTERNAL_UPSTREAM_PLACEHOLDERS: Record<ModelProvider, string> = {
   groq: 'llama-3.3-70b-versatile',
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   openrouter: 'anthropic/claude-sonnet-4',
+  ai21: 'jamba-large-1.7',
+  zai: 'glm-5.2-maas',
+  writer: 'palmyra-x5',
+  moonshot: 'kimi-k2-thinking',
+  minimax: 'minimax-m1',
+  vertex_partner: 'publisher/model-maas',
   custom_openai: 'org/custom-model-v1',
 };
 
@@ -183,6 +195,7 @@ export function emptyForm(): WizardForm {
   return {
     sourceChoice: 'vertex_model_garden_maas',
     provider: 'google',
+    publisherId: '',
     tier: 'pro',
     modelId: '',
     displayName: '',

@@ -3,23 +3,41 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { FastifyRequest } from 'fastify';
 import {
+  DEFAULT_MODEL_PRICING_MAP,
   GCP_PROJECT_ID_REGEX,
   SAFE_HTTP_HEADER_NAME_REGEX,
+  SAFE_MODEL_GARDEN_SLUG_REGEX,
+  SAFE_PARTNER_SERVICE_NAME_REGEX,
+  SAFE_PUBLISHER_SLUG_REGEX,
   SAFE_SECRET_MANAGER_REF_REGEX,
+  SAFE_VERTEX_LOCATION_REGEX,
   computeCostBreakdown,
   containsEnvInterpolation,
   isForbiddenCustomHeaderName,
   resolveModelAlias,
   validateModelApiBaseUrl,
+  type EnableModelGardenModelInput,
+  type EnableModelGardenModelResponse,
+  type EnableModelGardenStatus,
+  type EnableModelGardenStep,
   type ModelBillingReconciliation,
   type ModelCandidateTestCheck,
   type ModelCandidateTestInput,
   type ModelCandidateTestResponse,
+  type ModelCatalogEntry,
   type ModelDeploymentBackend,
   type ModelEgressBoundary,
+  type ModelGardenDataSharingProvider,
   type ModelGardenDedicatedEndpoint,
   type ModelGardenDiscoveryResponse,
+  type ModelGardenEnablementActionCode,
+  type ModelGardenEnablementActionRequired,
+  type ModelGardenEnablementStatus,
+  type ModelGardenLaunchStage,
+  type ModelGardenModelStatusQuery,
+  type ModelGardenModelStatusResponse,
   type ModelGardenPreset,
+  type ModelGardenPricingSource,
   type ModelLifecycleStatus,
   type ModelOnboardingReadinessCheck,
   type ModelOnboardingReadinessResponse,
@@ -34,19 +52,28 @@ import {
   type User,
 } from '@agy/shared';
 import { getAuthenticatedUser, type AppServices } from '../routes/context.js';
-import type { FetchImpl, LiteLlmRegisterModelPayload } from './litellmClient.js';
+import type {
+  FetchImpl,
+  LiteLlmPricingHint,
+  LiteLlmPricingHintsMap,
+  LiteLlmRegisterModelPayload,
+} from './litellmClient.js';
 
 const GCE_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
 const METADATA_TIMEOUT_MS = 2_000;
 const EXTERNAL_PROBE_TIMEOUT_MS = 10_000;
-const DISCOVERY_TIMEOUT_MS = 5_000;
+const DISCOVERY_TIMEOUT_MS = 8_000;
+const DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const LRO_POLL_MAX_WAIT_MS = 15_000;
 const DEFAULT_PREFLIGHT_TOKEN_TTL_SECONDS = 900; // 15 minutes
 const MVT_PREFIX = 'mvt2';
-const SAFE_VERTEX_LOCATION_REGEX = /^[a-z][a-z0-9-]{1,63}$/;
 const SAFE_SECRET_ID_REGEX = /^projects\/([a-z0-9-]{4,64})\/secrets\/([A-Za-z0-9_-]{3,128})(?:\/versions\/([0-9]+|latest))?$/;
 const VERTEX_ENDPOINT_PATH_REGEX =
   /^projects\/([a-z0-9-]{4,64})\/locations\/([a-z][a-z0-9-]{1,63})\/endpoints\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/;
+const SAFE_GCP_OPERATION_NAME_REGEX =
+  /^(?:projects\/[a-z0-9-]{4,64}\/locations\/[a-z][a-z0-9-]{1,63}\/)?operations\/[A-Za-z0-9._-]{1,256}$/;
+const ANTHROPIC_MANAGED_PARTNER_SERVICE = 'anthropic-managed-claude.cloudpartnerservices.goog';
 
 const DEFAULT_EXTERNAL_API_BASES: Partial<Record<ModelProvider, string>> = {
   openai: 'https://api.openai.com/v1',
@@ -62,19 +89,26 @@ const DEFAULT_EXTERNAL_API_BASES: Partial<Record<ModelProvider, string>> = {
   qwen: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
 };
 
-const MODEL_GARDEN_DISCOVERY_PUBLISHERS = [
-  'google',
-  'anthropic',
-  'meta',
-  'mistralai',
-  'deepseek-ai',
-  'qwen',
-  'openai',
-  'xai',
-] as const;
+const DISCOVERY_MAX_EXTRA_MODELS = 1_000;
+const DISCOVERY_MAX_PAGES_PER_HOST = 5;
+const SERVICE_USAGE_MAX_PAGES = 5;
 
-const DISCOVERY_MAX_EXTRA_MODELS = 200;
-const DISCOVERY_MAX_PAGES_PER_PUBLISHER = 5;
+interface DiscoveryCacheEntry {
+  epoch: number;
+  expiresAtMs: number;
+  response: ModelGardenDiscoveryResponse;
+}
+
+const discoveryCacheByServices = new WeakMap<object, Map<string, DiscoveryCacheEntry>>();
+let discoveryCacheEpoch = 0;
+
+/**
+ * Clears all cached Vertex AI Model Garden live discovery entries immediately
+ * (called automatically after in-app Model Garden enablement or quick activation).
+ */
+export function clearModelGardenDiscoveryCache(): void {
+  discoveryCacheEpoch += 1;
+}
 
 export type DnsLookupAllFn = (
   hostname: string,
@@ -100,20 +134,30 @@ export function isCredentialExpired(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Curated Model Garden Presets (1P Gemini 4 + 3P Vertex AI Model Garden MaaS)
+// 1. Minimal 1P Offline Fallback Model Garden Presets (Option A)
+//    All 3P MaaS models, supported locations, enablement statuses, and pricing
+//    hints are discovered dynamically at runtime via publishers/*/models.
 // ---------------------------------------------------------------------------
 
 export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
-  // 1P Google Gemini 4 (Vertex AI Model Garden, Native GenAI)
   {
     modelId: 'gemini-4-hydrogen',
     displayName: 'Gemini 4 Hydrogen',
     provider: 'google',
+    publisher: 'google',
     tier: 'flash',
     deploymentBackend: 'vertex_model_garden_maas',
     wireProtocol: 'genai',
     upstreamModelId: 'vertex_ai/gemini-4-hydrogen',
     defaultLocation: 'global',
+    supportedLocations: ['global', 'us-central1'],
+    launchStage: 'GA',
+    pricingSource: 'catalog_override',
+    gcpEnablementStatus: 'ready_1p',
+    partnerServiceName: null,
+    consoleEnableUrl:
+      'https://console.cloud.google.com/vertex-ai/publishers/google/model-garden/gemini-4-hydrogen',
+    requiresDataSharingProvider: null,
     inputUsdPer1m: 1.5,
     outputUsdPer1m: 7.5,
     cachedInputUsdPer1m: 0.075,
@@ -127,11 +171,20 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     modelId: 'gemini-4-neon',
     displayName: 'Gemini 4 Neon',
     provider: 'google',
+    publisher: 'google',
     tier: 'pro',
     deploymentBackend: 'vertex_model_garden_maas',
     wireProtocol: 'genai',
     upstreamModelId: 'vertex_ai/gemini-4-neon',
     defaultLocation: 'global',
+    supportedLocations: ['global', 'us-central1'],
+    launchStage: 'GA',
+    pricingSource: 'catalog_override',
+    gcpEnablementStatus: 'ready_1p',
+    partnerServiceName: null,
+    consoleEnableUrl:
+      'https://console.cloud.google.com/vertex-ai/publishers/google/model-garden/gemini-4-neon',
+    requiresDataSharingProvider: null,
     inputUsdPer1m: 3.0,
     outputUsdPer1m: 15.0,
     cachedInputUsdPer1m: 0.15,
@@ -145,11 +198,20 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     modelId: 'gemini-4-carbon',
     displayName: 'Gemini 4 Carbon',
     provider: 'google',
+    publisher: 'google',
     tier: 'frontier',
     deploymentBackend: 'vertex_model_garden_maas',
     wireProtocol: 'genai',
     upstreamModelId: 'vertex_ai/gemini-4-carbon',
     defaultLocation: 'global',
+    supportedLocations: ['global', 'us-central1'],
+    launchStage: 'GA',
+    pricingSource: 'catalog_override',
+    gcpEnablementStatus: 'ready_1p',
+    partnerServiceName: null,
+    consoleEnableUrl:
+      'https://console.cloud.google.com/vertex-ai/publishers/google/model-garden/gemini-4-carbon',
+    requiresDataSharingProvider: null,
     inputUsdPer1m: 4.0,
     outputUsdPer1m: 20.0,
     cachedInputUsdPer1m: 0.2,
@@ -163,11 +225,20 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     modelId: 'gemini-4-argon',
     displayName: 'Gemini 4 Argon',
     provider: 'google',
+    publisher: 'google',
     tier: 'frontier',
     deploymentBackend: 'vertex_model_garden_maas',
     wireProtocol: 'genai',
     upstreamModelId: 'vertex_ai/gemini-4-argon',
     defaultLocation: 'global',
+    supportedLocations: ['global', 'us-central1'],
+    launchStage: 'GA',
+    pricingSource: 'catalog_override',
+    gcpEnablementStatus: 'ready_1p',
+    partnerServiceName: null,
+    consoleEnableUrl:
+      'https://console.cloud.google.com/vertex-ai/publishers/google/model-garden/gemini-4-argon',
+    requiresDataSharingProvider: null,
     inputUsdPer1m: 4.0,
     outputUsdPer1m: 20.0,
     cachedInputUsdPer1m: 0.2,
@@ -176,188 +247,6 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     longContextMultiplier: 1.0,
     description:
       'Frontier 1P Gemini 4 deep-reasoning model for long-horizon analysis and verification workflows.',
-  },
-
-  // 3P Partner Models via Vertex AI Model Garden MaaS (in-perimeter GCP billing & ADC)
-  {
-    modelId: 'claude-haiku-5-5',
-    displayName: 'Claude Haiku 5.5',
-    provider: 'anthropic',
-    tier: 'flash_lite',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'anthropic',
-    upstreamModelId: 'vertex_ai/claude-haiku-5-5',
-    defaultLocation: 'global',
-    inputUsdPer1m: 0.1,
-    outputUsdPer1m: 0.5,
-    cachedInputUsdPer1m: 0.01,
-    thinkingOutputUsdPer1m: 0.5,
-    longContextThreshold: 100_000,
-    longContextMultiplier: 5.0,
-    description:
-      'Low-latency Anthropic Claude Haiku 5.5 served in-perimeter through Vertex AI Model Garden MaaS.',
-  },
-  {
-    modelId: 'claude-sonnet-5-5',
-    displayName: 'Claude Sonnet 5.5',
-    provider: 'anthropic',
-    tier: 'pro',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'anthropic',
-    upstreamModelId: 'vertex_ai/claude-sonnet-5-5',
-    defaultLocation: 'global',
-    inputUsdPer1m: 2.0,
-    outputUsdPer1m: 10.0,
-    cachedInputUsdPer1m: 0.1,
-    thinkingOutputUsdPer1m: 10.0,
-    longContextThreshold: 1_000_000,
-    longContextMultiplier: 1.0,
-    description:
-      'Anthropic Claude Sonnet 5.5 on Vertex AI Model Garden with unified GCP Cloud Billing and ADC auth.',
-  },
-  {
-    modelId: 'claude-opus-5-5',
-    displayName: 'Claude Opus 5.5',
-    provider: 'anthropic',
-    tier: 'frontier',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'anthropic',
-    upstreamModelId: 'vertex_ai/claude-opus-5-5',
-    defaultLocation: 'global',
-    inputUsdPer1m: 4.0,
-    outputUsdPer1m: 20.0,
-    cachedInputUsdPer1m: 0.2,
-    thinkingOutputUsdPer1m: 20.0,
-    longContextThreshold: 1_000_000,
-    longContextMultiplier: 1.0,
-    description:
-      'Frontier Anthropic Claude Opus 5.5 via Vertex AI Model Garden MaaS for high-complexity engineering.',
-  },
-  {
-    modelId: 'claude-fable-5-2',
-    displayName: 'Claude Fable 5.2',
-    provider: 'anthropic',
-    tier: 'frontier',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'anthropic',
-    upstreamModelId: 'vertex_ai/claude-fable-5-2',
-    defaultLocation: 'global',
-    inputUsdPer1m: 8.0,
-    outputUsdPer1m: 40.0,
-    cachedInputUsdPer1m: 0.2,
-    thinkingOutputUsdPer1m: 40.0,
-    longContextThreshold: 1_000_000,
-    longContextMultiplier: 1.0,
-    description:
-      'Maximum-capability Anthropic Claude Fable 5.2 served via Vertex AI Model Garden MaaS.',
-  },
-  {
-    modelId: 'gpt-6.2-sol',
-    displayName: 'GPT-6.2 Sol',
-    provider: 'openai',
-    tier: 'pro',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'openai',
-    upstreamModelId: 'vertex_ai/openai/gpt-6.2-sol',
-    defaultLocation: 'global',
-    inputUsdPer1m: 2.0,
-    outputUsdPer1m: 10.0,
-    cachedInputUsdPer1m: 0.1,
-    thinkingOutputUsdPer1m: 10.0,
-    longContextThreshold: 272_000,
-    longContextMultiplier: 2.0,
-    description:
-      'OpenAI GPT-6.2 Sol served through Vertex AI Model Garden MaaS with in-perimeter GCP billing.',
-  },
-  {
-    modelId: 'gpt-6.3-astra',
-    displayName: 'GPT-6.3 Astra',
-    provider: 'openai',
-    tier: 'frontier',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'openai',
-    upstreamModelId: 'vertex_ai/openai/gpt-6.3-astra',
-    defaultLocation: 'global',
-    inputUsdPer1m: 8.0,
-    outputUsdPer1m: 40.0,
-    cachedInputUsdPer1m: 0.4,
-    thinkingOutputUsdPer1m: 40.0,
-    longContextThreshold: 272_000,
-    longContextMultiplier: 2.0,
-    description:
-      'Frontier OpenAI GPT-6.3 Astra via Vertex AI Model Garden MaaS for high-stakes synthesis and coding.',
-  },
-  {
-    modelId: 'grok-4.7',
-    displayName: 'Grok 4.7',
-    provider: 'xai',
-    tier: 'pro',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'openai',
-    upstreamModelId: 'vertex_ai/xai/grok-4.7',
-    defaultLocation: 'global',
-    inputUsdPer1m: 2.0,
-    outputUsdPer1m: 6.0,
-    cachedInputUsdPer1m: 0.5,
-    thinkingOutputUsdPer1m: 6.0,
-    longContextThreshold: 200_000,
-    longContextMultiplier: 2.0,
-    description:
-      'xAI Grok 4.7 served in-perimeter via Vertex AI Model Garden MaaS using keyless GCP ADC.',
-  },
-  {
-    modelId: 'llama-4-maverick-maas',
-    displayName: 'Llama 4 Maverick (MaaS)',
-    provider: 'meta',
-    tier: 'flash',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'openai',
-    upstreamModelId: 'vertex_ai/meta/llama-4-maverick-17b-128e-instruct-maas',
-    defaultLocation: 'us-east5',
-    inputUsdPer1m: 0.35,
-    outputUsdPer1m: 1.15,
-    cachedInputUsdPer1m: 0.09,
-    thinkingOutputUsdPer1m: 1.15,
-    longContextThreshold: 200_000,
-    longContextMultiplier: 1.0,
-    description:
-      'Meta Llama 4 Maverick open-weight MoE hosted on Vertex AI Model Garden MaaS (OpenAI-compatible).',
-  },
-  {
-    modelId: 'deepseek-r1-maas',
-    displayName: 'DeepSeek R1 (MaaS)',
-    provider: 'deepseek',
-    tier: 'pro',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'openai',
-    upstreamModelId: 'vertex_ai/deepseek-ai/deepseek-r1-0528-maas',
-    defaultLocation: 'us-central1',
-    inputUsdPer1m: 1.35,
-    outputUsdPer1m: 5.4,
-    cachedInputUsdPer1m: 0.27,
-    thinkingOutputUsdPer1m: 5.4,
-    longContextThreshold: 128_000,
-    longContextMultiplier: 1.0,
-    description:
-      'DeepSeek R1 reasoning model hosted inside GCP VPC perimeter via Vertex AI Model Garden MaaS.',
-  },
-  {
-    modelId: 'mistral-large-maas',
-    displayName: 'Mistral Large (MaaS)',
-    provider: 'mistral',
-    tier: 'pro',
-    deploymentBackend: 'vertex_model_garden_maas',
-    wireProtocol: 'openai',
-    upstreamModelId: 'vertex_ai/mistralai/mistral-large-2411',
-    defaultLocation: 'us-central1',
-    inputUsdPer1m: 2.0,
-    outputUsdPer1m: 6.0,
-    cachedInputUsdPer1m: 0.5,
-    thinkingOutputUsdPer1m: 6.0,
-    longContextThreshold: 128_000,
-    longContextMultiplier: 1.0,
-    description:
-      'Mistral Large enterprise multilingual model hosted via Vertex AI Model Garden MaaS.',
   },
 ];
 
@@ -377,6 +266,7 @@ export interface CandidateSpecCredentialSnapshot {
 export interface CandidateSpecFingerprintInput {
   modelId: string;
   provider?: ModelProvider | null;
+  publisherId?: string | null;
   deploymentBackend?: ModelDeploymentBackend | null;
   wireProtocol?: ModelWireProtocol | null;
   upstreamModelId?: string | null;
@@ -420,6 +310,7 @@ export interface ModelBoundaryClassification {
 export interface LiteLlmModelPayloadSpec {
   modelId: string;
   provider: ModelProvider;
+  publisherId?: string | null;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
   upstreamModelId?: string | null;
@@ -458,11 +349,12 @@ export interface DiscoverModelGardenOptions {
   projectId?: string | null;
   location?: string | null;
   includeNonChat?: boolean;
+  refresh?: boolean;
   fetchImpl?: FetchImpl;
 }
 
 const NON_CHAT_MEDIA_MODEL_REGEX =
-  /(^|[-_])(tts|image|imagen|veo|embedding|chirp|lyria|audio|live-.*audio|medlm|translation)([-_]|$)/i;
+  /(?:^|[-_])(tts|image|imagen|veo|chirp|lyria|audio|transcribe|ocr|live|translate|translation|translategemma|medlm|robotics|virtual-try-on|alphagenome|computer-use)(?:[-_.]|$)|embedding/i;
 
 export function isNonChatSpecializedModel(modelId: string): boolean {
   return NON_CHAT_MEDIA_MODEL_REGEX.test(modelId.trim());
@@ -792,6 +684,7 @@ export function computeCandidateSpecFingerprint(spec: CandidateSpecFingerprintIn
   const canonical = {
     modelId: spec.modelId.trim().toLowerCase(),
     provider: spec.provider ?? null,
+    publisherId: normalizeNullableLower(spec.publisherId),
     deploymentBackend,
     wireProtocol,
     upstreamModelId: normalizeNullableString(spec.upstreamModelId),
@@ -1228,12 +1121,20 @@ function validateAndNormalizeExtraHeaders(
   return Object.keys(normalized).length > 0 ? normalized : null;
 }
 
-function resolveVertexMaasLiteLlmModelString(provider: ModelProvider, rawUpstream: string): string {
+function resolveVertexMaasLiteLlmModelString(
+  provider: ModelProvider,
+  rawUpstream: string,
+  publisherId?: string | null,
+): string {
   if (rawUpstream.startsWith('vertex_ai/')) {
     return rawUpstream;
   }
   if (rawUpstream.includes('/')) {
     return `vertex_ai/${rawUpstream}`;
+  }
+  const cleanPub = normalizeNullableLower(publisherId);
+  if (cleanPub && cleanPub !== 'google' && cleanPub !== 'anthropic') {
+    return `vertex_ai/${cleanPub}/${rawUpstream}`;
   }
   switch (provider) {
     case 'google':
@@ -1251,6 +1152,16 @@ function resolveVertexMaasLiteLlmModelString(provider: ModelProvider, rawUpstrea
       return `vertex_ai/openai/${rawUpstream}`;
     case 'xai':
       return `vertex_ai/xai/${rawUpstream}`;
+    case 'ai21':
+      return `vertex_ai/ai21/${rawUpstream}`;
+    case 'zai':
+      return `vertex_ai/zai-org/${rawUpstream}`;
+    case 'writer':
+      return `vertex_ai/writer/${rawUpstream}`;
+    case 'moonshot':
+      return `vertex_ai/moonshotai/${rawUpstream}`;
+    case 'minimax':
+      return `vertex_ai/minimaxai/${rawUpstream}`;
     default:
       return `vertex_ai/${rawUpstream}`;
   }
@@ -1379,7 +1290,11 @@ export function buildLiteLlmModelPayload(
       normalizeNullableString(spec.upstreamModelId) ??
       preset?.upstreamModelId ??
       spec.modelId.trim();
-    const litellmModel = resolveVertexMaasLiteLlmModelString(spec.provider, rawUpstream);
+    const litellmModel = resolveVertexMaasLiteLlmModelString(
+      spec.provider,
+      rawUpstream,
+      spec.publisherId,
+    );
     const vertexProject =
       normalizeNullableString(spec.vertexProject) ??
       normalizeNullableString(opts.defaultProjectId);
@@ -1829,28 +1744,46 @@ export async function checkModelOnboardingReadiness(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Vertex AI Model Garden & Dedicated Endpoint Live Discovery
+// 5. Vertex AI Model Garden Single-Wildcard Live Discovery, Per-Model Status
+//    & 1-Click Enablement (Zero-Maintenance MaaS Architecture)
 // ---------------------------------------------------------------------------
 
-function mapPublisherToModelProvider(publisher: string): ModelProvider {
-  const lower = publisher.toLowerCase();
+export function mapPublisherToModelProvider(publisher: string): ModelProvider {
+  const lower = publisher.trim().toLowerCase();
   if (lower === 'google') return 'google';
   if (lower === 'anthropic') return 'anthropic';
   if (lower === 'meta') return 'meta';
-  if (lower === 'mistralai' || lower === 'mistral') return 'mistral';
+  if (lower === 'mistralai' || lower === 'mistral-ai' || lower === 'mistral') return 'mistral';
   if (lower === 'deepseek-ai' || lower === 'deepseek') return 'deepseek';
   if (lower === 'qwen') return 'qwen';
   if (lower === 'openai') return 'openai';
   if (lower === 'xai') return 'xai';
-  return 'custom_openai';
+  if (lower === 'ai21') return 'ai21';
+  if (lower === 'zai-org' || lower === 'zai') return 'zai';
+  if (lower === 'writer') return 'writer';
+  if (lower === 'moonshotai' || lower === 'moonshot') return 'moonshot';
+  if (lower === 'minimaxai' || lower === 'minimax') return 'minimax';
+  return 'vertex_partner';
 }
 
-function inferTierFromModelSlug(slug: string): ModelTier {
+export function inferTierFromModelSlug(slug: string): ModelTier {
   const lower = slug.toLowerCase();
-  if (lower.includes('lite') || lower.includes('haiku') || lower.includes('mini')) {
+  if (
+    lower.includes('lite') ||
+    lower.includes('haiku') ||
+    lower.includes('mini') ||
+    lower.includes('nano') ||
+    lower.includes('scout')
+  ) {
     return 'flash_lite';
   }
-  if (lower.includes('flash') || lower.includes('hydrogen') || lower.includes('maverick')) {
+  if (
+    lower.includes('flash') ||
+    lower.includes('hydrogen') ||
+    lower.includes('maverick') ||
+    lower.includes('fast') ||
+    lower.includes('small')
+  ) {
     return 'flash';
   }
   if (
@@ -1858,11 +1791,381 @@ function inferTierFromModelSlug(slug: string): ModelTier {
     lower.includes('fable') ||
     lower.includes('carbon') ||
     lower.includes('argon') ||
-    lower.includes('astra')
+    lower.includes('astra') ||
+    lower.includes('ultra') ||
+    lower.includes('max') ||
+    lower.includes('r1') ||
+    lower.includes('thinking')
   ) {
     return 'frontier';
   }
   return 'pro';
+}
+
+export function buildModelGardenConsoleUrl(
+  publisher: string,
+  modelSlug: string,
+  projectId?: string | null,
+): string {
+  const base = `https://console.cloud.google.com/vertex-ai/publishers/${encodeURIComponent(publisher)}/model-garden/${encodeURIComponent(modelSlug)}`;
+  return projectId ? `${base}?project=${encodeURIComponent(projectId)}` : base;
+}
+
+function vertexApiHostForLocation(location: string): string {
+  return location === 'global'
+    ? 'https://aiplatform.googleapis.com'
+    : `https://${location}-aiplatform.googleapis.com`;
+}
+
+function parseLaunchStage(raw: unknown): ModelGardenLaunchStage {
+  if (typeof raw !== 'string') return 'UNKNOWN';
+  const upper = raw.trim().toUpperCase();
+  if (
+    upper === 'GA' ||
+    upper === 'PUBLIC_PREVIEW' ||
+    upper === 'PRIVATE_PREVIEW' ||
+    upper === 'EXPERIMENTAL'
+  ) {
+    return upper;
+  }
+  return 'UNKNOWN';
+}
+
+function isValidPartnerServiceName(val: string | null | undefined): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || hasControlChars(trimmed) || containsEnvInterpolation(trimmed)) return false;
+  if (/\.\.|-\.|\.-/.test(trimmed)) return false;
+  return SAFE_PARTNER_SERVICE_NAME_REGEX.test(trimmed);
+}
+
+function extractRequestAccessMetadata(
+  supportedActions: Record<string, unknown> | null,
+  publisher: string,
+  modelSlug: string,
+  projectId: string | null,
+): {
+  hasRequestAccess: boolean;
+  partnerServiceName: string | null;
+  consoleEnableUrl: string;
+} {
+  const fallbackUrl = buildModelGardenConsoleUrl(publisher, modelSlug, projectId);
+  if (!supportedActions || !supportedActions.requestAccess) {
+    return {
+      hasRequestAccess: false,
+      partnerServiceName: null,
+      consoleEnableUrl: fallbackUrl,
+    };
+  }
+  const reqAccess = supportedActions.requestAccess;
+  const candidateUris: string[] = [];
+
+  const collectUri = (val: unknown): void => {
+    if (typeof val === 'string' && val.trim()) {
+      candidateUris.push(val.trim());
+    } else if (val && typeof val === 'object') {
+      const rec = val as Record<string, unknown>;
+      if (typeof rec.uri === 'string' && rec.uri.trim()) {
+        candidateUris.push(rec.uri.trim());
+      }
+      if (typeof rec.url === 'string' && rec.url.trim()) {
+        candidateUris.push(rec.url.trim());
+      }
+    }
+  };
+
+  if (reqAccess && typeof reqAccess === 'object') {
+    const reqObj = reqAccess as Record<string, unknown>;
+    collectUri(reqObj);
+    const refs = reqObj.references;
+    if (Array.isArray(refs)) {
+      for (const item of refs) collectUri(item);
+    } else if (refs && typeof refs === 'object') {
+      for (const item of Object.values(refs as Record<string, unknown>)) {
+        collectUri(item);
+      }
+    }
+  }
+
+  let partnerServiceName: string | null = null;
+  let consoleEnableUrl: string | null = null;
+
+  for (const rawUri of candidateUris) {
+    if (!/^https:\/\//i.test(rawUri)) continue;
+    try {
+      const parsed = new URL(rawUri);
+      if (!consoleEnableUrl && parsed.hostname.endsWith('console.cloud.google.com')) {
+        if (projectId && !parsed.searchParams.has('project')) {
+          parsed.searchParams.set('project', projectId);
+        }
+        consoleEnableUrl = parsed.toString();
+      }
+      const svcParam = parsed.searchParams.get('service');
+      if (!partnerServiceName && svcParam && isValidPartnerServiceName(svcParam)) {
+        partnerServiceName = svcParam.trim().toLowerCase();
+      }
+    } catch {
+      // Ignore malformed URIs
+    }
+  }
+
+  return {
+    hasRequestAccess: true,
+    partnerServiceName,
+    consoleEnableUrl: consoleEnableUrl ?? fallbackUrl,
+  };
+}
+
+function tierFallbackPricing(tier: ModelTier): {
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m: number;
+  thinkingOutputUsdPer1m: number;
+} {
+  switch (tier) {
+    case 'flash_lite':
+      return {
+        inputUsdPer1m: 0.15,
+        outputUsdPer1m: 0.6,
+        cachedInputUsdPer1m: 0.015,
+        thinkingOutputUsdPer1m: 0.6,
+      };
+    case 'flash':
+      return {
+        inputUsdPer1m: 0.5,
+        outputUsdPer1m: 2.0,
+        cachedInputUsdPer1m: 0.05,
+        thinkingOutputUsdPer1m: 2.0,
+      };
+    case 'frontier':
+      return {
+        inputUsdPer1m: 4.0,
+        outputUsdPer1m: 20.0,
+        cachedInputUsdPer1m: 0.4,
+        thinkingOutputUsdPer1m: 20.0,
+      };
+    case 'pro':
+    default:
+      return {
+        inputUsdPer1m: 2.0,
+        outputUsdPer1m: 10.0,
+        cachedInputUsdPer1m: 0.2,
+        thinkingOutputUsdPer1m: 10.0,
+      };
+  }
+}
+
+function lookupPricingHint(
+  hints: LiteLlmPricingHintsMap | null,
+  publisher: string,
+  slug: string,
+  modelId: string,
+): LiteLlmPricingHint | null {
+  if (!hints) return null;
+  const pubLower = publisher.toLowerCase();
+  const slugLower = slug.toLowerCase();
+  const canonical = resolveModelAlias(slugLower).toLowerCase();
+  const candidates = [
+    `vertex_ai/${pubLower}/${slugLower}`,
+    `vertex_ai/${slugLower}`,
+    `${pubLower}/${slugLower}`,
+    slugLower,
+    modelId.toLowerCase(),
+    `vertex_ai/${pubLower}/${canonical}`,
+    `vertex_ai/${canonical}`,
+    `${pubLower}/${canonical}`,
+    canonical,
+  ];
+  for (const key of candidates) {
+    const found = hints[key];
+    if (found) return found;
+  }
+  return null;
+}
+
+function hydrateModelPricing(params: {
+  publisher: string;
+  slug: string;
+  modelId: string;
+  tier: ModelTier;
+  pricingHints: LiteLlmPricingHintsMap | null;
+  dbCatalogById: Map<string, ModelCatalogEntry>;
+}): {
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m: number;
+  thinkingOutputUsdPer1m: number;
+  longContextThreshold: number;
+  longContextMultiplier: number;
+  pricingSource: ModelGardenPricingSource;
+} {
+  const hint = lookupPricingHint(
+    params.pricingHints,
+    params.publisher,
+    params.slug,
+    params.modelId,
+  );
+  if (hint) {
+    return {
+      inputUsdPer1m: hint.inputUsdPer1m,
+      outputUsdPer1m: hint.outputUsdPer1m,
+      cachedInputUsdPer1m:
+        hint.cachedInputUsdPer1m !== undefined && hint.cachedInputUsdPer1m !== null
+          ? hint.cachedInputUsdPer1m
+          : Number((hint.inputUsdPer1m * 0.1).toFixed(6)),
+      thinkingOutputUsdPer1m:
+        hint.thinkingOutputUsdPer1m !== undefined && hint.thinkingOutputUsdPer1m !== null
+          ? hint.thinkingOutputUsdPer1m
+          : hint.outputUsdPer1m,
+      longContextThreshold: hint.maxInputTokens ?? 200_000,
+      longContextMultiplier: 1.0,
+      pricingSource: 'litellm_live',
+    };
+  }
+
+  const canonical = resolveModelAlias(params.slug);
+  const existing =
+    params.dbCatalogById.get(params.modelId.toLowerCase()) ??
+    params.dbCatalogById.get(canonical.toLowerCase()) ??
+    DEFAULT_MODEL_PRICING_MAP[params.modelId.toLowerCase()] ??
+    DEFAULT_MODEL_PRICING_MAP[canonical];
+  if (existing) {
+    return {
+      inputUsdPer1m: existing.inputUsdPer1m,
+      outputUsdPer1m: existing.outputUsdPer1m,
+      cachedInputUsdPer1m: existing.cachedInputUsdPer1m,
+      thinkingOutputUsdPer1m: existing.thinkingOutputUsdPer1m,
+      longContextThreshold: existing.longContextThreshold,
+      longContextMultiplier: existing.longContextMultiplier,
+      pricingSource: 'catalog_override',
+    };
+  }
+
+  const est = tierFallbackPricing(params.tier);
+  return {
+    ...est,
+    longContextThreshold: 200_000,
+    longContextMultiplier: 1.0,
+    pricingSource: 'fallback_estimate',
+  };
+}
+
+function sortSupportedLocations(locations: Iterable<string>): string[] {
+  const unique = Array.from(new Set(Array.from(locations).map((l) => l.trim().toLowerCase()).filter(Boolean)));
+  const rank = (loc: string): number => (loc === 'global' ? 0 : loc === 'us-central1' ? 1 : 2);
+  return unique.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+function chooseDefaultLocation(supportedLocations: string[], requestedLocation: string): string {
+  if (supportedLocations.includes('global')) return 'global';
+  if (supportedLocations.includes(requestedLocation)) return requestedLocation;
+  if (supportedLocations.includes('us-central1')) return 'us-central1';
+  return supportedLocations[0] ?? requestedLocation;
+}
+
+function cloneDiscoveryResponse(res: ModelGardenDiscoveryResponse): ModelGardenDiscoveryResponse {
+  return {
+    ...res,
+    presets: res.presets.map((p) => ({
+      ...p,
+      ...(p.supportedLocations ? { supportedLocations: [...p.supportedLocations] } : {}),
+    })),
+    dedicatedEndpoints: res.dedicatedEndpoints.map((ep) => ({
+      ...ep,
+      ...(ep.deployedModels ? { deployedModels: ep.deployedModels.map((d) => ({ ...d })) } : {}),
+    })),
+    ...(res.discoveredPublishers ? { discoveredPublishers: [...res.discoveredPublishers] } : {}),
+  };
+}
+
+function formatModelDisplayName(slug: string): string {
+  const versionNormalized = slug
+    .replace(/-maas$/i, '')
+    // Join compact major-minor version pairs (e.g. claude-fable-5-2 -> claude-fable-5.2)
+    // while keeping long release dates (e.g. 20250514) and parameter sizes (17b) intact.
+    .replace(/([a-z])-(\d{1,2})-(\d{1,2})(?=$|[-_])/gi, '$1-$2.$3');
+  const cleaned = versionNormalized
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((tok) => {
+      const lower = tok.toLowerCase();
+      if (lower === 'gpt' || lower === 'oss' || lower === 'glm' || lower === 'ai' || lower === 'r1') {
+        return tok.toUpperCase();
+      }
+      if (lower === 'deepseek') return 'DeepSeek';
+      if (lower === 'openai') return 'OpenAI';
+      if (lower === 'minimax') return 'MiniMax';
+      if (lower === 'ai21') return 'AI21';
+      if (/^\d+(?:\.\d+)?[bekm]$/i.test(tok)) {
+        return tok.toUpperCase();
+      }
+      return tok.charAt(0).toUpperCase() + tok.slice(1);
+    })
+    .join(' ');
+  return cleaned.length >= 2 ? cleaned.slice(0, 120) : slug.slice(0, 120);
+}
+
+async function fetchEnabledServiceUsageServices(
+  projectId: string,
+  token: string,
+  fetchFn: FetchImpl,
+): Promise<{ checked: boolean; enabledServices: Set<string> }> {
+  const enabledServices = new Set<string>();
+  let pageToken: string | null = null;
+  for (let page = 0; page < SERVICE_USAGE_MAX_PAGES; page += 1) {
+    const qs = new URLSearchParams({ filter: 'state:ENABLED', pageSize: '200' });
+    if (pageToken) {
+      qs.set('pageToken', pageToken);
+    }
+    const url = `https://serviceusage.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/services?${qs.toString()}`;
+    try {
+      const res = await fetchFn(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        await res.text().catch(() => '');
+        return page === 0 ? { checked: false, enabledServices } : { checked: true, enabledServices };
+      }
+      const body = (await res.json().catch(() => ({}))) as {
+        services?: unknown;
+        nextPageToken?: unknown;
+      };
+      const rawList = Array.isArray(body.services) ? body.services : [];
+      for (const rawSvc of rawList) {
+        if (!rawSvc || typeof rawSvc !== 'object') continue;
+        const svc = rawSvc as Record<string, unknown>;
+        const cfg =
+          svc.config && typeof svc.config === 'object'
+            ? (svc.config as Record<string, unknown>)
+            : null;
+        if (typeof cfg?.name === 'string' && cfg.name.trim()) {
+          enabledServices.add(cfg.name.trim().toLowerCase());
+        }
+        if (typeof svc.name === 'string' && svc.name.trim()) {
+          const fullName = svc.name.trim();
+          const idx = fullName.lastIndexOf('/services/');
+          const shortName = idx !== -1 ? fullName.slice(idx + '/services/'.length) : fullName;
+          if (shortName) {
+            enabledServices.add(shortName.toLowerCase());
+          }
+        }
+      }
+      const nextTok =
+        typeof body.nextPageToken === 'string' && body.nextPageToken.trim()
+          ? body.nextPageToken.trim()
+          : null;
+      if (!nextTok) break;
+      pageToken = nextTok;
+    } catch {
+      return page === 0 ? { checked: false, enabledServices } : { checked: true, enabledServices };
+    }
+  }
+  return { checked: true, enabledServices };
 }
 
 export async function discoverModelGardenCatalog(
@@ -1876,48 +2179,105 @@ export async function discoverModelGardenCatalog(
       : resolveDeploymentGcpProjectId(services);
 
   const rawLocation = normalizeNullableString(opts.location);
+  const configuredRegion = resolveDefaultGcpRegion();
   const location =
     rawLocation && SAFE_VERTEX_LOCATION_REGEX.test(rawLocation)
-      ? rawLocation
-      : resolveDefaultGcpRegion();
+      ? rawLocation.toLowerCase()
+      : configuredRegion;
 
-  const presets: ModelGardenPreset[] = CURATED_MODEL_GARDEN_PRESETS.map((p) => ({ ...p }));
+  const includeNonChat = Boolean(opts.includeNonChat);
+  const cacheKey = `${projectId ?? 'none'}|${location}|${includeNonChat}|${configuredRegion}`;
+  const nowMs = Date.now();
+
+  let svcCache = discoveryCacheByServices.get(services);
+  if (!opts.refresh && !opts.fetchImpl && svcCache) {
+    const cached = svcCache.get(cacheKey);
+    if (cached && cached.epoch === discoveryCacheEpoch && nowMs < cached.expiresAtMs) {
+      return cloneDiscoveryResponse(cached.response);
+    }
+  }
+
+  const [pricingHints, existingDbModels] = await Promise.all([
+    services.litellmClient.fetchPricingHints({ forceRefresh: Boolean(opts.refresh) }).catch(() => null),
+    services.repo.listModels().catch(() => [] as ModelCatalogEntry[]),
+  ]);
+  const pricingHintsSource: ModelGardenDiscoveryResponse['pricingHintsSource'] =
+    pricingHints && Object.keys(pricingHints).length > 0 ? 'gateway_litellm' : 'fallback';
+  const dbCatalogById = new Map<string, ModelCatalogEntry>();
+  for (const m of existingDbModels) {
+    dbCatalogById.set(m.modelId.toLowerCase(), m);
+  }
+
+  const buildBase1pPresets = (): ModelGardenPreset[] =>
+    CURATED_MODEL_GARDEN_PRESETS.map((p) => {
+      const hydrated = hydrateModelPricing({
+        publisher: 'google',
+        slug: p.modelId,
+        modelId: p.modelId,
+        tier: p.tier,
+        pricingHints,
+        dbCatalogById,
+      });
+      return {
+        ...p,
+        ...hydrated,
+        consoleEnableUrl: buildModelGardenConsoleUrl('google', p.modelId, projectId),
+        supportedLocations: [...(p.supportedLocations ?? ['global', 'us-central1'])],
+      };
+    });
+
+  const presets: ModelGardenPreset[] = buildBase1pPresets();
   const dedicatedEndpoints: ModelGardenDedicatedEndpoint[] = [];
+  const cachedAt = new Date().toISOString();
 
   if (!projectId) {
-    return {
+    const fallbackResponse: ModelGardenDiscoveryResponse = {
       projectId: null,
       location,
       liveDiscoveryStatus: 'presets_only',
       liveDiscoveryMessage:
-        'GCP project ID is not configured — showing curated Model Garden presets.',
+        'GCP project ID is not configured — showing 1P Gemini offline fallback presets.',
       presets,
       dedicatedEndpoints,
+      serviceUsageChecked: false,
+      pricingHintsSource,
+      discoveredPublishers: ['google'],
+      cachedAt,
     };
+    return fallbackResponse;
   }
 
   const fetchFn: FetchImpl = opts.fetchImpl ?? services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
   const tokenRes = await fetchGcpMetadataAccessToken(services, opts.fetchImpl);
   if (!tokenRes.token) {
-    return {
+    const fallbackResponse: ModelGardenDiscoveryResponse = {
       projectId,
       location,
       liveDiscoveryStatus: 'presets_only',
       liveDiscoveryMessage:
-        'GCP ADC metadata token is unavailable in this environment — showing curated Model Garden presets.',
+        'GCP ADC metadata token is unavailable in this environment — showing 1P Gemini offline fallback presets.',
       presets,
       dedicatedEndpoints,
+      serviceUsageChecked: false,
+      pricingHintsSource,
+      discoveredPublishers: ['google'],
+      cachedAt,
     };
+    return fallbackResponse;
   }
 
   const token = tokenRes.token;
-  const apiHost =
-    location === 'global'
-      ? 'https://aiplatform.googleapis.com'
-      : `https://${location}-aiplatform.googleapis.com`;
-  const endpointRegion = location === 'global' ? resolveDefaultGcpRegion() : location;
-  const endpointHost = `https://${endpointRegion}-aiplatform.googleapis.com`;
-  const publishers = MODEL_GARDEN_DISCOVERY_PUBLISHERS;
+  const endpointRegion = location === 'global' ? configuredRegion : location;
+  const endpointHost = vertexApiHostForLocation(endpointRegion);
+
+  // Query global + us-central1 + configured deployment region / requested location in parallel
+  const locationsToQuery: string[] = ['global', 'us-central1'];
+  if (configuredRegion && !locationsToQuery.includes(configuredRegion)) {
+    locationsToQuery.push(configuredRegion);
+  }
+  if (location && !locationsToQuery.includes(location)) {
+    locationsToQuery.push(location);
+  }
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
@@ -1925,28 +2285,21 @@ export async function discoverModelGardenCatalog(
     'x-goog-user-project': projectId,
   };
 
-  let anyLiveSuccess = false;
-  const failureNotes: string[] = [];
-
-  const fetchPublisherPages = async (
-    pub: string,
-    hostUrl: string,
+  const fetchWildcardHostPages = async (
+    targetLoc: string,
   ): Promise<{
-    pub: string;
+    location: string;
     ok: boolean;
     status: number;
     error?: string;
     models: Array<Record<string, unknown>>;
-    usedRegion: string;
   }> => {
+    const hostUrl = vertexApiHostForLocation(targetLoc);
     const collected: Array<Record<string, unknown>> = [];
     let pageToken: string | null = null;
-    for (let page = 0; page < DISCOVERY_MAX_PAGES_PER_PUBLISHER; page += 1) {
-      const qs = new URLSearchParams({ pageSize: '50' });
-      if (pageToken) {
-        qs.set('pageToken', pageToken);
-      }
-      const url = `${hostUrl}/v1beta1/publishers/${encodeURIComponent(pub)}/models?${qs.toString()}`;
+    for (let page = 0; page < DISCOVERY_MAX_PAGES_PER_HOST; page += 1) {
+      const tokenSuffix = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const url = `${hostUrl}/v1beta1/publishers/*/models?pageSize=300&filter=is_hf_wildcard(false)${tokenSuffix}`;
       try {
         const res = await fetchFn(url, {
           method: 'GET',
@@ -1954,8 +2307,9 @@ export async function discoverModelGardenCatalog(
           signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
         });
         if (!res.ok) {
+          await res.text().catch(() => '');
           if (page === 0) {
-            return { pub, ok: false, status: res.status, models: [], usedRegion: location };
+            return { location: targetLoc, ok: false, status: res.status, models: [] };
           }
           break;
         }
@@ -1985,45 +2339,27 @@ export async function discoverModelGardenCatalog(
       } catch (err) {
         if (page === 0) {
           return {
-            pub,
+            location: targetLoc,
             ok: false,
             status: 0,
             error: err instanceof Error ? err.message : 'request failed',
             models: [],
-            usedRegion: location,
           };
         }
         break;
       }
     }
     return {
-      pub,
+      location: targetLoc,
       ok: true,
       status: 200,
       models: collected,
-      usedRegion: hostUrl === endpointHost ? endpointRegion : location,
     };
   };
 
-  const [publisherResults, endpointsResult] = await Promise.all([
-    Promise.all(
-      publishers.map(async (pub) => {
-        const primary = await fetchPublisherPages(pub, apiHost);
-        // Regional fallback: if global returns 400/404 for a regional-only 3P publisher, retry in regional host
-        if (
-          !primary.ok &&
-          location === 'global' &&
-          (primary.status === 400 || primary.status === 404) &&
-          endpointHost !== apiHost
-        ) {
-          const fallback = await fetchPublisherPages(pub, endpointHost);
-          if (fallback.ok) {
-            return fallback;
-          }
-        }
-        return primary;
-      }),
-    ),
+  const [hostResults, serviceUsageResult, endpointsResult] = await Promise.all([
+    Promise.all(locationsToQuery.map((loc) => fetchWildcardHostPages(loc))),
+    fetchEnabledServiceUsageServices(projectId, token, fetchFn),
     (async () => {
       const url = `${endpointHost}/v1beta1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(endpointRegion)}/endpoints?pageSize=50`;
       try {
@@ -2033,6 +2369,7 @@ export async function discoverModelGardenCatalog(
           signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
         });
         if (!res.ok) {
+          await res.text().catch(() => '');
           return { ok: false as const, status: res.status, endpoints: [] as Array<Record<string, unknown>> };
         }
         const body = (await res.json().catch(() => ({}))) as { endpoints?: unknown };
@@ -2055,71 +2392,248 @@ export async function discoverModelGardenCatalog(
     })(),
   ]);
 
-  const presetById = new Map<string, ModelGardenPreset>();
-  for (const p of presets) {
-    presetById.set(p.modelId.toLowerCase(), p);
+  let anyLiveSuccess = false;
+  const failureNotes: string[] = [];
+
+  interface MergedLiveModel {
+    publisher: string;
+    slug: string;
+    modelId: string;
+    displayName: string;
+    resourceName: string;
+    versionId?: string;
+    launchStage: ModelGardenLaunchStage;
+    openSourceCategory: string | null;
+    locations: Set<string>;
+    hasRequestAccess: boolean;
+    partnerServiceName: string | null;
+    consoleEnableUrl: string;
   }
 
-  let extraAdded = 0;
-  for (const pubRes of publisherResults) {
-    if (!pubRes.ok) {
-      if (pubRes.status > 0) {
-        failureNotes.push(`publishers/${pubRes.pub} HTTP ${pubRes.status}`);
+  const mergedByKey = new Map<string, MergedLiveModel>();
+
+  for (const hostRes of hostResults) {
+    if (!hostRes.ok) {
+      if (hostRes.status > 0) {
+        failureNotes.push(`publishers/* (${hostRes.location}) HTTP ${hostRes.status}`);
       }
       continue;
     }
     anyLiveSuccess = true;
-    const mappedProvider = mapPublisherToModelProvider(pubRes.pub);
-    for (const item of pubRes.models) {
+    for (const item of hostRes.models) {
       const resourceName = typeof item.name === 'string' ? item.name.trim() : '';
       if (!resourceName) continue;
-      const slugMatch = /\/models\/([^/@]+)/.exec(resourceName);
-      const rawSlug = slugMatch ? slugMatch[1].trim() : '';
-      if (!rawSlug) continue;
-      const canonicalSlug = resolveModelAlias(rawSlug);
-      const existingPreset =
-        presetById.get(rawSlug.toLowerCase()) ?? presetById.get(canonicalSlug.toLowerCase());
-      if (existingPreset) {
-        existingPreset.isLiveDiscovered = true;
-        existingPreset.resourceName = resourceName;
+      const parsedName =
+        /^publishers\/([^/]+)\/models\/([^/@]+)(?:@([^/]+))?$/.exec(resourceName) ??
+        /publishers\/([^/]+)\/models\/([^/@]+)(?:@([^/]+))?/.exec(resourceName);
+      if (!parsedName) continue;
+      const publisher = parsedName[1].trim();
+      const rawSlug = parsedName[2].trim();
+      const versionFromName = parsedName[3]?.trim() || undefined;
+      if (!publisher || !rawSlug) continue;
+
+      const publisherLower = publisher.toLowerCase();
+      const slugLower = rawSlug.toLowerCase();
+      if (publisherLower.startsWith('internal-test-')) continue;
+      if (!SAFE_PUBLISHER_SLUG_REGEX.test(publisher) || !SAFE_MODEL_GARDEN_SLUG_REGEX.test(rawSlug)) {
         continue;
       }
-      if (!opts.includeNonChat && isNonChatSpecializedModel(rawSlug)) {
-        continue;
+
+      const sa =
+        item.supportedActions && typeof item.supportedActions === 'object'
+          ? (item.supportedActions as Record<string, unknown>)
+          : null;
+      const hasOpenGenerationAiStudio = Boolean(sa?.openGenerationAiStudio);
+      const hasRequestAccess = Boolean(sa?.requestAccess);
+      const hasSelfDeploy = Boolean(sa?.deploy || sa?.multiDeployVertex || sa?.deployGke);
+
+      // Pure metadata Serverless MaaS classification (zero hardcoded 3P model list)
+      const isServerlessMaas =
+        slugLower.endsWith('-maas') ||
+        hasOpenGenerationAiStudio ||
+        (hasRequestAccess && !hasSelfDeploy) ||
+        (publisherLower === 'google' && slugLower.startsWith('gemini-'));
+
+      if (!isServerlessMaas) continue;
+      if (!includeNonChat && isNonChatSpecializedModel(rawSlug)) continue;
+
+      const mergeKey = `${publisherLower}/${slugLower}`;
+      const reqAccessMeta = extractRequestAccessMetadata(sa, publisher, rawSlug, projectId);
+      const launchStage = parseLaunchStage(item.launchStage);
+      const versionId =
+        (typeof item.versionId === 'string' && item.versionId.trim()) || versionFromName;
+      const openSourceCategory =
+        typeof item.openSourceCategory === 'string' && item.openSourceCategory.trim()
+          ? item.openSourceCategory.trim()
+          : null;
+      const displayName =
+        typeof item.displayName === 'string' && item.displayName.trim()
+          ? item.displayName.trim()
+          : formatModelDisplayName(rawSlug);
+
+      const existing = mergedByKey.get(mergeKey);
+      if (existing) {
+        existing.locations.add(hostRes.location);
+        if (!existing.versionId && versionId) existing.versionId = versionId;
+        if (existing.launchStage === 'UNKNOWN' && launchStage !== 'UNKNOWN') {
+          existing.launchStage = launchStage;
+        }
+        if (!existing.openSourceCategory && openSourceCategory) {
+          existing.openSourceCategory = openSourceCategory;
+        }
+        if (!existing.partnerServiceName && reqAccessMeta.partnerServiceName) {
+          existing.partnerServiceName = reqAccessMeta.partnerServiceName;
+        }
+        if (reqAccessMeta.hasRequestAccess) {
+          existing.hasRequestAccess = true;
+          if (
+            reqAccessMeta.consoleEnableUrl.includes('service=') ||
+            !existing.consoleEnableUrl.includes('service=')
+          ) {
+            existing.consoleEnableUrl = reqAccessMeta.consoleEnableUrl;
+          }
+        }
+        if (
+          typeof item.displayName === 'string' &&
+          item.displayName.trim() &&
+          existing.displayName === formatModelDisplayName(rawSlug)
+        ) {
+          existing.displayName = item.displayName.trim();
+        }
+      } else {
+        if (mergedByKey.size >= DISCOVERY_MAX_EXTRA_MODELS) continue;
+        mergedByKey.set(mergeKey, {
+          publisher,
+          slug: rawSlug,
+          modelId: slugLower,
+          displayName,
+          resourceName: `publishers/${publisher}/models/${rawSlug}`,
+          ...(versionId ? { versionId } : {}),
+          launchStage,
+          openSourceCategory,
+          locations: new Set([hostRes.location]),
+          hasRequestAccess: reqAccessMeta.hasRequestAccess,
+          partnerServiceName: reqAccessMeta.partnerServiceName,
+          consoleEnableUrl: reqAccessMeta.consoleEnableUrl,
+        });
       }
-      if (extraAdded >= DISCOVERY_MAX_EXTRA_MODELS) continue;
-      if (!/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(rawSlug)) continue;
-      const boundaries = classifyModelBoundaries('vertex_model_garden_maas', mappedProvider);
-      const upstream =
-        pubRes.pub === 'google' || pubRes.pub === 'anthropic'
-          ? `vertex_ai/${rawSlug}`
-          : `vertex_ai/${pubRes.pub}/${rawSlug}`;
-      const discoveredPreset: ModelGardenPreset = {
-        modelId: rawSlug.toLowerCase(),
-        displayName:
-          typeof item.displayName === 'string' && item.displayName.trim()
-            ? item.displayName.trim()
-            : rawSlug,
-        provider: mappedProvider,
-        tier: inferTierFromModelSlug(rawSlug),
-        deploymentBackend: 'vertex_model_garden_maas',
-        wireProtocol: boundaries.defaultWireProtocol,
-        upstreamModelId: upstream,
-        defaultLocation: pubRes.usedRegion,
-        inputUsdPer1m: 2.0,
-        outputUsdPer1m: 10.0,
-        cachedInputUsdPer1m: 0.2,
-        thinkingOutputUsdPer1m: 10.0,
-        longContextThreshold: 200_000,
-        longContextMultiplier: 1.0,
-        description: `Live discovered Vertex AI Model Garden publisher model (${pubRes.pub}).`,
-        isLiveDiscovered: true,
-        resourceName,
-      };
-      presets.push(discoveredPreset);
-      presetById.set(discoveredPreset.modelId, discoveredPreset);
-      extraAdded += 1;
     }
+  }
+
+  const presetById = new Map<string, ModelGardenPreset>();
+  for (const p of presets) {
+    presetById.set(p.modelId.toLowerCase(), p);
+  }
+  const discoveredPublishersSet = new Set<string>(['google']);
+
+  for (const merged of mergedByKey.values()) {
+    const pubLower = merged.publisher.toLowerCase();
+    const slugLower = merged.slug.toLowerCase();
+    discoveredPublishersSet.add(pubLower);
+
+    const mappedProvider = mapPublisherToModelProvider(merged.publisher);
+    const wireProtocol: ModelWireProtocol =
+      pubLower === 'google' ? 'genai' : pubLower === 'anthropic' ? 'anthropic' : 'openai';
+    const upstreamModelId =
+      pubLower === 'google' || pubLower === 'anthropic'
+        ? `vertex_ai/${merged.slug}`
+        : `vertex_ai/${merged.publisher}/${merged.slug}`;
+    const supportedLocations = sortSupportedLocations(merged.locations);
+    const defaultLocation = chooseDefaultLocation(supportedLocations, location);
+
+    let gcpEnablementStatus: ModelGardenEnablementStatus;
+    if (pubLower === 'google') {
+      gcpEnablementStatus = 'ready_1p';
+    } else if (merged.partnerServiceName) {
+      if (serviceUsageResult.checked) {
+        gcpEnablementStatus = serviceUsageResult.enabledServices.has(merged.partnerServiceName)
+          ? 'enabled'
+          : 'needs_partner_service';
+      } else {
+        gcpEnablementStatus = 'unknown';
+      }
+    } else if (pubLower === 'anthropic' && serviceUsageResult.checked) {
+      gcpEnablementStatus = serviceUsageResult.enabledServices.has(ANTHROPIC_MANAGED_PARTNER_SERVICE)
+        ? 'enabled'
+        : 'needs_partner_service';
+    } else if (merged.hasRequestAccess) {
+      gcpEnablementStatus = 'needs_eula';
+    } else {
+      gcpEnablementStatus = 'unknown';
+    }
+
+    const requiresDataSharingProvider: ModelGardenDataSharingProvider | null =
+      pubLower === 'anthropic' &&
+      (slugLower.includes('fable') ||
+        merged.launchStage === 'PUBLIC_PREVIEW' ||
+        merged.launchStage === 'PRIVATE_PREVIEW' ||
+        merged.launchStage === 'EXPERIMENTAL')
+        ? 'ANTHROPIC'
+        : null;
+
+    const canonicalSlug = resolveModelAlias(merged.slug);
+    const existingPreset =
+      presetById.get(merged.modelId) ??
+      (pubLower === 'google' ? presetById.get(canonicalSlug.toLowerCase()) : undefined);
+
+    if (existingPreset && (existingPreset.publisher ?? existingPreset.provider) === pubLower) {
+      existingPreset.isLiveDiscovered = true;
+      existingPreset.resourceName = merged.resourceName;
+      existingPreset.publisher = merged.publisher;
+      existingPreset.supportedLocations = supportedLocations;
+      existingPreset.defaultLocation = defaultLocation;
+      existingPreset.launchStage = merged.launchStage;
+      existingPreset.gcpEnablementStatus = gcpEnablementStatus;
+      existingPreset.partnerServiceName = merged.partnerServiceName;
+      existingPreset.consoleEnableUrl = merged.consoleEnableUrl;
+      existingPreset.requiresDataSharingProvider = requiresDataSharingProvider;
+      if (merged.versionId) existingPreset.versionId = merged.versionId;
+      if (merged.openSourceCategory !== null) {
+        existingPreset.openSourceCategory = merged.openSourceCategory;
+      }
+      continue;
+    }
+
+    const tier = inferTierFromModelSlug(merged.slug);
+    const hydratedPricing = hydrateModelPricing({
+      publisher: merged.publisher,
+      slug: merged.slug,
+      modelId: merged.modelId,
+      tier,
+      pricingHints,
+      dbCatalogById,
+    });
+
+    const baseModelId = merged.modelId.slice(0, 64).replace(/[._-]+$/, '') || merged.modelId.slice(0, 64);
+    const uniqueModelId = presetById.has(baseModelId)
+      ? `${pubLower}-${baseModelId}`.slice(0, 64).replace(/[._-]+$/, '')
+      : baseModelId;
+
+    const discoveredPreset: ModelGardenPreset = {
+      modelId: uniqueModelId,
+      displayName: merged.displayName,
+      provider: mappedProvider,
+      publisher: merged.publisher,
+      ...(merged.versionId ? { versionId: merged.versionId } : {}),
+      launchStage: merged.launchStage,
+      tier,
+      deploymentBackend: 'vertex_model_garden_maas',
+      wireProtocol,
+      upstreamModelId,
+      defaultLocation,
+      supportedLocations,
+      ...hydratedPricing,
+      gcpEnablementStatus,
+      partnerServiceName: merged.partnerServiceName,
+      consoleEnableUrl: merged.consoleEnableUrl,
+      requiresDataSharingProvider,
+      openSourceCategory: merged.openSourceCategory,
+      description: `Live discovered Vertex AI Model Garden MaaS model (${merged.publisher}).`,
+      isLiveDiscovered: true,
+      resourceName: merged.resourceName,
+    };
+    presets.push(discoveredPreset);
+    presetById.set(discoveredPreset.modelId, discoveredPreset);
   }
 
   if (endpointsResult.ok) {
@@ -2174,27 +2688,1108 @@ export async function discoverModelGardenCatalog(
     failureNotes.push(`endpoints HTTP ${endpointsResult.status}`);
   }
 
-  if (anyLiveSuccess) {
-    return {
-      projectId,
-      location,
-      liveDiscoveryStatus: 'live',
-      liveDiscoveryMessage: `Live Vertex AI Model Garden discovery succeeded for project '${projectId}' (${location}); found ${dedicatedEndpoints.length} dedicated ${dedicatedEndpoints.length === 1 ? 'endpoint' : 'endpoints'}.`,
-      presets,
-      dedicatedEndpoints,
-    };
+  const discoveredPublishers = Array.from(discoveredPublishersSet).sort((a, b) =>
+    a === 'google' ? -1 : b === 'google' ? 1 : a.localeCompare(b),
+  );
+
+  const finalResponse: ModelGardenDiscoveryResponse = anyLiveSuccess
+    ? {
+        projectId,
+        location,
+        liveDiscoveryStatus: 'live',
+        liveDiscoveryMessage: `Live Vertex AI Model Garden wildcard discovery succeeded for project '${projectId}' across ${locationsToQuery.join(', ')}; discovered ${presets.length} MaaS ${presets.length === 1 ? 'model' : 'models'} across ${discoveredPublishers.length} ${discoveredPublishers.length === 1 ? 'publisher' : 'publishers'}.`,
+        presets,
+        dedicatedEndpoints,
+        serviceUsageChecked: serviceUsageResult.checked,
+        pricingHintsSource,
+        discoveredPublishers,
+        cachedAt,
+      }
+    : {
+        projectId,
+        location,
+        liveDiscoveryStatus: 'presets_only',
+        liveDiscoveryMessage:
+          failureNotes.length > 0
+            ? `Live Vertex AI discovery fell back to 1P presets (${failureNotes.join(', ')}). Ensure roles/aiplatform.viewer is granted on project '${projectId}'.`
+            : `Live Vertex AI discovery could not reach aiplatform.googleapis.com — showing 1P Gemini offline fallback presets.`,
+        presets,
+        dedicatedEndpoints,
+        serviceUsageChecked: serviceUsageResult.checked,
+        pricingHintsSource,
+        discoveredPublishers,
+        cachedAt,
+      };
+
+  if (anyLiveSuccess && !opts.fetchImpl) {
+    if (!svcCache) {
+      svcCache = new Map();
+      discoveryCacheByServices.set(services, svcCache);
+    }
+    svcCache.set(cacheKey, {
+      epoch: discoveryCacheEpoch,
+      expiresAtMs: Date.now() + DISCOVERY_CACHE_TTL_MS,
+      response: cloneDiscoveryResponse(finalResponse),
+    });
+  }
+
+  return finalResponse;
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Live Per-Model GCP Enablement Status & 1-Click Enablement APIs
+// ---------------------------------------------------------------------------
+
+function buildEnablementCliCommand(params: {
+  projectId: string | null;
+  location: string;
+  publisher: string;
+  modelSlug: string;
+  partnerServiceName?: string | null;
+  needsDataSharing?: boolean;
+  needsEula?: boolean;
+  needsPartnerService?: boolean;
+  dataSharingProvider?: ModelGardenDataSharingProvider | null;
+}): string | null {
+  const proj = params.projectId || '<PROJECT_ID>';
+  const host = vertexApiHostForLocation(params.location);
+  const parts: string[] = [];
+
+  if (params.needsPartnerService && params.partnerServiceName) {
+    parts.push(`gcloud services enable ${params.partnerServiceName} --project=${proj}`);
+  }
+  if (params.needsEula) {
+    parts.push(
+      `curl -X POST -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" "${host}/v1beta1/projects/${proj}/modelGardenEula:accept" -d '{"publisherModel":"publishers/${params.publisher}/models/${params.modelSlug}"}'`,
+    );
+  }
+  if (params.needsDataSharing) {
+    const prov = params.dataSharingProvider ?? 'ANTHROPIC';
+    parts.push(
+      `curl -X POST -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" "${host}/v1beta1/projects/${proj}/locations/${params.location}/publishers/${params.publisher}/models/${params.modelSlug}:setPublisherModelConfig?updateMask=data_sharing_enabled_provider" -d '{"publisherModelConfig":{"dataSharingEnabledProvider":"${prov}"}}'`,
+    );
+  }
+  return parts.length > 0 ? parts.join(' && ') : null;
+}
+
+async function fetchSinglePublisherModelMeta(params: {
+  host: string;
+  publisher: string;
+  modelSlug: string;
+  projectId: string;
+  token: string;
+  fetchFn: FetchImpl;
+}): Promise<{ partnerServiceName: string | null; consoleEnableUrl: string; hasRequestAccess: boolean } | null> {
+  const url = `${params.host}/v1beta1/publishers/${encodeURIComponent(params.publisher)}/models/${encodeURIComponent(params.modelSlug)}`;
+  try {
+    const res = await params.fetchFn(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${params.token}`,
+        Accept: 'application/json',
+        'x-goog-user-project': params.projectId,
+      },
+      signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      await res.text().catch(() => '');
+      return null;
+    }
+    const item = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!item || typeof item !== 'object') return null;
+    const sa =
+      item.supportedActions && typeof item.supportedActions === 'object'
+        ? (item.supportedActions as Record<string, unknown>)
+        : null;
+    return extractRequestAccessMetadata(sa, params.publisher, params.modelSlug, params.projectId);
+  } catch {
+    return null;
+  }
+}
+
+async function pollGcpLongRunningOperation(params: {
+  opUrl: string;
+  token: string;
+  projectId?: string | null;
+  fetchFn: FetchImpl;
+  maxWaitMs?: number;
+  pollIntervalMs?: number;
+}): Promise<{ done: boolean; ok: boolean; errorMessage?: string; errorCode?: number }> {
+  const maxWaitMs = params.maxWaitMs ?? LRO_POLL_MAX_WAIT_MS;
+  const pollIntervalMs = params.pollIntervalMs ?? 500;
+  const deadline = Date.now() + maxWaitMs;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${params.token}`,
+    Accept: 'application/json',
+    ...(params.projectId ? { 'x-goog-user-project': params.projectId } : {}),
+  };
+
+  while (Date.now() < deadline) {
+    try {
+      const res = await params.fetchFn(params.opUrl, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(Math.min(5_000, Math.max(1_000, deadline - Date.now()))),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        return {
+          done: true,
+          ok: false,
+          errorMessage: `Operation poll failed (HTTP ${res.status}): ${text.slice(0, 200)}`,
+          errorCode: res.status,
+        };
+      }
+      const body = (await res.json().catch(() => ({}))) as {
+        done?: boolean;
+        error?: { code?: number; message?: string };
+      };
+      if (body.done === true) {
+        if (body.error) {
+          return {
+            done: true,
+            ok: false,
+            errorMessage: body.error.message || 'Long-running operation failed.',
+            errorCode: typeof body.error.code === 'number' ? body.error.code : undefined,
+          };
+        }
+        return { done: true, ok: true };
+      }
+    } catch (err) {
+      return {
+        done: true,
+        ok: false,
+        errorMessage: err instanceof Error ? err.message : 'Operation polling failed',
+      };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
   }
 
   return {
+    done: false,
+    ok: false,
+    errorMessage: `GCP operation did not finish within ${Math.round(maxWaitMs / 1000)}s.`,
+  };
+}
+
+function isValidGcpOperationName(opName: string): boolean {
+  if (!opName || hasControlChars(opName) || opName.includes('..')) return false;
+  return SAFE_GCP_OPERATION_NAME_REGEX.test(opName);
+}
+
+function isValidModelGardenPathParams(publisher: string, modelSlug: string, location: string): boolean {
+  if (
+    hasControlChars(publisher) ||
+    hasControlChars(modelSlug) ||
+    hasControlChars(location) ||
+    publisher.includes('..') ||
+    modelSlug.includes('..') ||
+    containsEnvInterpolation(publisher) ||
+    containsEnvInterpolation(modelSlug) ||
+    containsEnvInterpolation(location)
+  ) {
+    return false;
+  }
+  return (
+    SAFE_PUBLISHER_SLUG_REGEX.test(publisher) &&
+    SAFE_MODEL_GARDEN_SLUG_REGEX.test(modelSlug) &&
+    SAFE_VERTEX_LOCATION_REGEX.test(location)
+  );
+}
+
+export async function checkModelGardenModelStatus(
+  services: AppServices,
+  query: ModelGardenModelStatusQuery,
+  opts: { fetchImpl?: FetchImpl } = {},
+): Promise<ModelGardenModelStatusResponse> {
+  const checkedAt = new Date().toISOString();
+  const publisher = query.publisher.trim();
+  const publisherLower = publisher.toLowerCase();
+  const modelSlug = query.modelSlug.trim();
+  const location = (query.location || 'global').trim().toLowerCase();
+  if (!isValidModelGardenPathParams(publisher, modelSlug, location)) {
+    throw new Error(
+      'Invalid publisher, modelSlug, or location for Vertex AI Model Garden status check.',
+    );
+  }
+  const projectId =
+    (query.projectId && GCP_PROJECT_ID_REGEX.test(query.projectId) ? query.projectId : null) ??
+    resolveDeploymentGcpProjectId(services);
+  const canEnableInApp = Boolean(services.config.enableModelGardenManagement && projectId);
+  let consoleEnableUrl = buildModelGardenConsoleUrl(publisher, modelSlug, projectId);
+  let partnerServiceName: string | null = isValidPartnerServiceName(query.partnerServiceName)
+    ? query.partnerServiceName.trim().toLowerCase()
+    : null;
+
+  if (publisherLower === 'google') {
+    return {
+      publisher,
+      modelSlug,
+      location,
+      projectId,
+      gcpEnablementStatus: 'ready_1p',
+      eulaAccepted: true,
+      partnerServiceName: null,
+      partnerServiceEnabled: null,
+      dataSharingEnabledProvider: null,
+      consoleEnableUrl,
+      cliCommand: null,
+      canEnableInApp,
+      checkedAt,
+    };
+  }
+
+  if (!projectId) {
+    return {
+      publisher,
+      modelSlug,
+      location,
+      projectId: null,
+      gcpEnablementStatus: 'unknown',
+      eulaAccepted: null,
+      partnerServiceName,
+      partnerServiceEnabled: null,
+      dataSharingEnabledProvider: null,
+      consoleEnableUrl,
+      cliCommand: buildEnablementCliCommand({
+        projectId: null,
+        location,
+        publisher,
+        modelSlug,
+        partnerServiceName,
+        needsPartnerService: Boolean(partnerServiceName),
+        needsDataSharing: publisherLower === 'anthropic',
+      }),
+      canEnableInApp: false,
+      checkedAt,
+    };
+  }
+
+  const fetchFn: FetchImpl = opts.fetchImpl ?? services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
+  const tokenRes = await fetchGcpMetadataAccessToken(services, opts.fetchImpl);
+  if (!tokenRes.token) {
+    return {
+      publisher,
+      modelSlug,
+      location,
+      projectId,
+      gcpEnablementStatus: 'unknown',
+      eulaAccepted: null,
+      partnerServiceName,
+      partnerServiceEnabled: null,
+      dataSharingEnabledProvider: null,
+      consoleEnableUrl,
+      cliCommand: buildEnablementCliCommand({
+        projectId,
+        location,
+        publisher,
+        modelSlug,
+        partnerServiceName,
+        needsPartnerService: Boolean(partnerServiceName),
+        needsDataSharing: publisherLower === 'anthropic',
+      }),
+      canEnableInApp,
+      checkedAt,
+    };
+  }
+
+  const token = tokenRes.token;
+  const host = vertexApiHostForLocation(location);
+  const vertexHeaders: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'x-goog-user-project': projectId,
+  };
+
+  const checkServiceUsage = async (svcName: string): Promise<boolean | null> => {
+    const svcUrl = `https://serviceusage.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/services/${encodeURIComponent(svcName)}`;
+    try {
+      const res = await fetchFn(svcUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        await res.text().catch(() => '');
+        return null;
+      }
+      const body = (await res.json().catch(() => ({}))) as { state?: unknown };
+      if (typeof body.state === 'string') {
+        return body.state.trim().toUpperCase() === 'ENABLED';
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const [eulaRes, configRes, directServiceRes, singleModelMeta] = await Promise.all([
+    // 1. EULA check
+    (async (): Promise<boolean | null> => {
+      const url = `${host}/v1beta1/projects/${encodeURIComponent(projectId)}/modelGardenEula:check`;
+      try {
+        const res = await fetchFn(url, {
+          method: 'POST',
+          headers: vertexHeaders,
+          body: JSON.stringify({ publisherModel: `publishers/${publisher}/models/${modelSlug}` }),
+          signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+        });
+        if (!res.ok) {
+          await res.text().catch(() => '');
+          return null;
+        }
+        const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        if (typeof body.accepted === 'boolean') return body.accepted;
+        if (typeof body.eulaAccepted === 'boolean') return body.eulaAccepted;
+        return null;
+      } catch {
+        return null;
+      }
+    })(),
+    // 2. PublisherModelConfig fetch (dataSharingEnabledProvider)
+    (async (): Promise<{ found: boolean; dataSharingEnabledProvider: string | null }> => {
+      const url = `${host}/v1beta1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/${encodeURIComponent(publisher)}/models/${encodeURIComponent(modelSlug)}:fetchPublisherModelConfig`;
+      try {
+        const res = await fetchFn(url, {
+          method: 'GET',
+          headers: vertexHeaders,
+          signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+        });
+        if (res.status === 404) {
+          await res.text().catch(() => '');
+          return { found: false, dataSharingEnabledProvider: null };
+        }
+        if (!res.ok) {
+          await res.text().catch(() => '');
+          return { found: false, dataSharingEnabledProvider: null };
+        }
+        const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        const nested =
+          body.publisherModelConfig && typeof body.publisherModelConfig === 'object'
+            ? (body.publisherModelConfig as Record<string, unknown>)
+            : null;
+        const rawProvider =
+          body.dataSharingEnabledProvider ??
+          body.data_sharing_enabled_provider ??
+          nested?.dataSharingEnabledProvider ??
+          nested?.data_sharing_enabled_provider;
+        const normalized =
+          typeof rawProvider === 'string' && rawProvider.trim() && rawProvider.trim() !== 'PROVIDER_UNSPECIFIED'
+            ? rawProvider.trim()
+            : null;
+        return { found: true, dataSharingEnabledProvider: normalized };
+      } catch {
+        return { found: false, dataSharingEnabledProvider: null };
+      }
+    })(),
+    // 3. Direct Service Usage check if partnerServiceName provided
+    partnerServiceName ? checkServiceUsage(partnerServiceName) : Promise.resolve(null),
+    // 4. Optional single-model metadata fetch when partnerServiceName was not supplied
+    partnerServiceName
+      ? Promise.resolve(null)
+      : fetchSinglePublisherModelMeta({
+          host,
+          publisher,
+          modelSlug,
+          projectId,
+          token,
+          fetchFn,
+        }),
+  ]);
+
+  let partnerServiceEnabled: boolean | null = directServiceRes;
+  if (!partnerServiceName && singleModelMeta) {
+    consoleEnableUrl = singleModelMeta.consoleEnableUrl;
+    if (singleModelMeta.partnerServiceName) {
+      partnerServiceName = singleModelMeta.partnerServiceName;
+      partnerServiceEnabled = await checkServiceUsage(partnerServiceName);
+    }
+  }
+  if (!partnerServiceName && publisherLower === 'anthropic') {
+    partnerServiceName = ANTHROPIC_MANAGED_PARTNER_SERVICE;
+    partnerServiceEnabled = await checkServiceUsage(partnerServiceName);
+  }
+
+  const dataSharingEnabledProvider = configRes.dataSharingEnabledProvider;
+  const likelyNeedsAnthropicDataSharing =
+    publisherLower === 'anthropic' && !dataSharingEnabledProvider;
+
+  let gcpEnablementStatus: ModelGardenEnablementStatus;
+  if (partnerServiceEnabled === false) {
+    gcpEnablementStatus = 'needs_partner_service';
+  } else if (eulaRes === false) {
+    gcpEnablementStatus = 'needs_eula';
+  } else if (likelyNeedsAnthropicDataSharing && modelSlug.toLowerCase().includes('fable')) {
+    gcpEnablementStatus = 'needs_data_sharing';
+  } else if (
+    partnerServiceEnabled === true ||
+    eulaRes === true ||
+    Boolean(dataSharingEnabledProvider)
+  ) {
+    gcpEnablementStatus = 'enabled';
+  } else {
+    gcpEnablementStatus = 'unknown';
+  }
+
+  const cliCommand = buildEnablementCliCommand({
     projectId,
     location,
-    liveDiscoveryStatus: 'presets_only',
-    liveDiscoveryMessage:
-      failureNotes.length > 0
-        ? `Live Vertex AI discovery fell back to curated presets (${failureNotes.join(', ')}). Ensure roles/aiplatform.viewer is granted on project '${projectId}'.`
-        : `Live Vertex AI discovery could not reach aiplatform.googleapis.com — showing curated Model Garden presets.`,
-    presets,
-    dedicatedEndpoints,
+    publisher,
+    modelSlug,
+    partnerServiceName,
+    needsPartnerService: gcpEnablementStatus === 'needs_partner_service',
+    needsEula: gcpEnablementStatus === 'needs_eula',
+    needsDataSharing:
+      gcpEnablementStatus === 'needs_data_sharing' ||
+      (publisherLower === 'anthropic' && !dataSharingEnabledProvider),
+    dataSharingProvider: publisherLower === 'anthropic' ? 'ANTHROPIC' : null,
+  });
+
+  return {
+    publisher,
+    modelSlug,
+    location,
+    projectId,
+    gcpEnablementStatus,
+    eulaAccepted: eulaRes,
+    partnerServiceName,
+    partnerServiceEnabled,
+    dataSharingEnabledProvider,
+    consoleEnableUrl,
+    cliCommand,
+    canEnableInApp,
+    checkedAt,
+  };
+}
+
+export async function enableModelGardenModel(
+  services: AppServices,
+  input: EnableModelGardenModelInput,
+  opts: { fetchImpl?: FetchImpl } = {},
+): Promise<EnableModelGardenModelResponse> {
+  const publisher = input.publisher.trim();
+  const modelSlug = input.modelSlug.trim();
+  const location = (input.location || 'global').trim().toLowerCase();
+  if (!isValidModelGardenPathParams(publisher, modelSlug, location)) {
+    return {
+      ok: false,
+      status: 'failed',
+      steps: [
+        {
+          id: 'validate_target',
+          label: 'Validate Model Garden Target',
+          status: 'fail',
+          detail: 'Invalid publisher, modelSlug, or location parameter.',
+        },
+      ],
+      consoleEnableUrl: null,
+      cliCommand: null,
+      message: 'Invalid Vertex AI Model Garden target parameters.',
+    };
+  }
+  const rawPartnerSvc = normalizeNullableString(input.partnerServiceName);
+  if (rawPartnerSvc && !isValidPartnerServiceName(rawPartnerSvc)) {
+    return {
+      ok: false,
+      status: 'failed',
+      steps: [
+        {
+          id: 'validate_partner_service',
+          label: 'Validate Partner Service Name',
+          status: 'fail',
+          detail: `Partner service '${rawPartnerSvc}' must match *.cloudpartnerservices.goog.`,
+        },
+      ],
+      consoleEnableUrl: null,
+      cliCommand: null,
+      message: 'Partner service name must match *.cloudpartnerservices.goog.',
+    };
+  }
+  const projectId =
+    (input.projectId && GCP_PROJECT_ID_REGEX.test(input.projectId) ? input.projectId : null) ??
+    resolveDeploymentGcpProjectId(services);
+  let partnerServiceName: string | null = rawPartnerSvc ? rawPartnerSvc.toLowerCase() : null;
+  let consoleEnableUrl = buildModelGardenConsoleUrl(publisher, modelSlug, projectId);
+
+  const buildCli = () =>
+    buildEnablementCliCommand({
+      projectId,
+      location,
+      publisher,
+      modelSlug,
+      partnerServiceName,
+      needsPartnerService: Boolean(input.enablePartnerService && partnerServiceName),
+      needsEula: Boolean(input.acceptEula),
+      needsDataSharing: Boolean(input.enableDataSharingProvider),
+      dataSharingProvider: input.enableDataSharingProvider ?? null,
+    });
+
+  if (input.enableDataSharingProvider && input.confirmDataSharingConsent !== true) {
+    return {
+      ok: false,
+      status: 'failed',
+      steps: [
+        {
+          id: 'enable_data_sharing',
+          label: 'Publisher Data-Sharing Consent',
+          status: 'fail',
+          detail:
+            'Explicit administrator consent (confirmDataSharingConsent=true) is required before enabling publisher data sharing.',
+        },
+      ],
+      consoleEnableUrl,
+      cliCommand: buildCli(),
+      message: 'Explicit consent confirmation is required before enabling publisher data sharing.',
+    };
+  }
+
+  if (!services.config.enableModelGardenManagement) {
+    return {
+      ok: false,
+      status: 'permission_denied',
+      steps: [
+        {
+          id: 'management_policy',
+          label: 'In-App Model Garden Enablement Policy',
+          status: 'fail',
+          detail:
+            'In-app Model Garden enablement is disabled on this deployment (ENABLE_MODEL_GARDEN_MANAGEMENT=false). Enable via Google Cloud Console or gcloud/curl.',
+        },
+      ],
+      consoleEnableUrl,
+      cliCommand: buildCli(),
+      message:
+        'In-app Model Garden enablement is disabled by deployment policy (read-only mode). Use the Google Cloud Console link or CLI command below.',
+    };
+  }
+
+  if (!projectId) {
+    return {
+      ok: false,
+      status: 'failed',
+      steps: [
+        {
+          id: 'gcp_project',
+          label: 'GCP Project Resolution',
+          status: 'fail',
+          detail: 'GCP_PROJECT_ID is not configured on this Control Plane.',
+        },
+      ],
+      consoleEnableUrl,
+      cliCommand: buildCli(),
+      message: 'Configure GCP_PROJECT_ID or pass projectId to enable Vertex AI Model Garden models.',
+    };
+  }
+
+  const fetchFn: FetchImpl = opts.fetchImpl ?? services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
+  const tokenRes = await fetchGcpMetadataAccessToken(services, opts.fetchImpl);
+  if (!tokenRes.token) {
+    return {
+      ok: false,
+      status: 'permission_denied',
+      steps: [
+        {
+          id: 'gcp_adc_token',
+          label: 'GCP ADC Authentication',
+          status: 'fail',
+          detail: `Could not acquire Control Plane GCP ADC access token (${tokenRes.error ?? 'metadata server unreachable'}).`,
+        },
+      ],
+      consoleEnableUrl,
+      cliCommand: buildCli(),
+      message:
+        'Control Plane GCP ADC token is unavailable in this environment. Enable via Google Cloud Console or CLI command below.',
+    };
+  }
+
+  const token = tokenRes.token;
+  const host = vertexApiHostForLocation(location);
+  const pollIntervalMs = services.config.nodeEnv === 'test' ? 10 : 1_000;
+  const vertexHeaders: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'x-goog-user-project': projectId,
+  };
+
+  // Discover requestAccess metadata if partnerServiceName wasn't supplied
+  if (input.enablePartnerService && !partnerServiceName) {
+    const meta = await fetchSinglePublisherModelMeta({
+      host,
+      publisher,
+      modelSlug,
+      projectId,
+      token,
+      fetchFn,
+    });
+    if (meta) {
+      consoleEnableUrl = meta.consoleEnableUrl;
+      if (meta.partnerServiceName) {
+        partnerServiceName = meta.partnerServiceName;
+      }
+    }
+    if (!partnerServiceName && publisher.toLowerCase() === 'anthropic') {
+      partnerServiceName = ANTHROPIC_MANAGED_PARTNER_SERVICE;
+    }
+  }
+
+  const steps: EnableModelGardenStep[] = [];
+  let hasPermissionDenied = false;
+  let needsConsoleAction = false;
+  let hasFailed = false;
+  let alreadyEnabledSteps = 0;
+  let requestedSteps = 0;
+
+  // Step 1: EULA Acceptance
+  if (input.acceptEula) {
+    requestedSteps += 1;
+    const url = `${host}/v1beta1/projects/${encodeURIComponent(projectId)}/modelGardenEula:accept`;
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: vertexHeaders,
+        body: JSON.stringify({ publisherModel: `publishers/${publisher}/models/${modelSlug}` }),
+        signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
+      });
+      const rawText = await res.text().catch(() => '');
+      if (res.ok) {
+        steps.push({
+          id: 'accept_eula',
+          label: 'Accept Model Garden EULA',
+          status: 'pass',
+          detail: `Accepted publisher EULA for publishers/${publisher}/models/${modelSlug}.`,
+        });
+      } else if (res.status === 409 || /already accepted/i.test(rawText)) {
+        alreadyEnabledSteps += 1;
+        steps.push({
+          id: 'accept_eula',
+          label: 'Accept Model Garden EULA',
+          status: 'pass',
+          detail: `Publisher EULA was already accepted for publishers/${publisher}/models/${modelSlug}.`,
+        });
+      } else if (res.status === 400 || /FAILED_PRECONDITION|MARKETPLACE|BILLING/i.test(rawText)) {
+        needsConsoleAction = true;
+        steps.push({
+          id: 'accept_eula',
+          label: 'Accept Model Garden EULA',
+          status: 'warn',
+          detail: `GCP requires Console click-through to complete EULA/terms acceptance (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+        });
+      } else if (res.status === 403) {
+        hasPermissionDenied = true;
+        steps.push({
+          id: 'accept_eula',
+          label: 'Accept Model Garden EULA',
+          status: 'fail',
+          detail: `Permission denied accepting Model Garden EULA (HTTP 403): ${rawText.slice(0, 220)}`,
+        });
+      } else {
+        hasFailed = true;
+        steps.push({
+          id: 'accept_eula',
+          label: 'Accept Model Garden EULA',
+          status: 'fail',
+          detail: `Model Garden EULA acceptance failed (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+        });
+      }
+    } catch (err) {
+      hasFailed = true;
+      steps.push({
+        id: 'accept_eula',
+        label: 'Accept Model Garden EULA',
+        status: 'fail',
+        detail: `Model Garden EULA request failed: ${err instanceof Error ? err.message : 'network error'}`,
+      });
+    }
+  }
+
+  // Step 2: Partner Service Usage Activation (*.cloudpartnerservices.goog)
+  if (input.enablePartnerService) {
+    requestedSteps += 1;
+    if (!partnerServiceName || !isValidPartnerServiceName(partnerServiceName)) {
+      needsConsoleAction = true;
+      steps.push({
+        id: 'enable_partner_service',
+        label: 'Enable Partner Model Service',
+        status: 'warn',
+        detail:
+          'No *.cloudpartnerservices.goog partner service name was discovered for this model. Complete enablement via Google Cloud Console.',
+      });
+    } else {
+      const enableUrl = `https://serviceusage.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/services/${encodeURIComponent(partnerServiceName)}:enable`;
+      try {
+        const res = await fetchFn(enableUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+          signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
+        });
+        const rawText = await res.text().catch(() => '');
+        let parsedBody: Record<string, unknown> = {};
+        try {
+          parsedBody = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+        } catch {
+          parsedBody = {};
+        }
+
+        if (res.ok) {
+          const opName = typeof parsedBody.name === 'string' ? parsedBody.name.trim() : '';
+          if (opName && parsedBody.done !== true) {
+            const cleanedOpName = opName.replace(/^\/+/, '');
+            if (!isValidGcpOperationName(cleanedOpName)) {
+              hasFailed = true;
+              steps.push({
+                id: 'enable_partner_service',
+                label: 'Enable Partner Model Service',
+                status: 'fail',
+                detail: `Service Usage returned an unexpected operation resource name '${opName.slice(0, 120)}'.`,
+              });
+            } else {
+              const pollRes = await pollGcpLongRunningOperation({
+                opUrl: `https://serviceusage.googleapis.com/v1/${cleanedOpName}`,
+                token,
+                fetchFn,
+                maxWaitMs: LRO_POLL_MAX_WAIT_MS,
+                pollIntervalMs,
+              });
+              if (pollRes.ok) {
+                steps.push({
+                  id: 'enable_partner_service',
+                  label: 'Enable Partner Model Service',
+                  status: 'pass',
+                  detail: `Enabled partner service '${partnerServiceName}' on project '${projectId}'.`,
+                });
+              } else if (
+                pollRes.errorCode === 9 ||
+                pollRes.errorCode === 400 ||
+                /FAILED_PRECONDITION|MARKETPLACE|BILLING|TERMS|SUBSCRIBE/i.test(
+                  pollRes.errorMessage ?? '',
+                )
+              ) {
+                needsConsoleAction = true;
+                steps.push({
+                  id: 'enable_partner_service',
+                  label: 'Enable Partner Model Service',
+                  status: 'warn',
+                  detail: `Partner service '${partnerServiceName}' requires Marketplace terms click-through in Google Cloud Console: ${pollRes.errorMessage}`,
+                });
+              } else if (
+                pollRes.errorCode === 7 ||
+                pollRes.errorCode === 403 ||
+                /serviceusage\.services\.enable/i.test(pollRes.errorMessage ?? '')
+              ) {
+                hasPermissionDenied = true;
+                steps.push({
+                  id: 'enable_partner_service',
+                  label: 'Enable Partner Model Service',
+                  status: 'fail',
+                  detail: `Permission denied enabling '${partnerServiceName}': ${pollRes.errorMessage}`,
+                });
+              } else {
+                hasFailed = true;
+                steps.push({
+                  id: 'enable_partner_service',
+                  label: 'Enable Partner Model Service',
+                  status: 'fail',
+                  detail: `Partner service '${partnerServiceName}' LRO failed: ${pollRes.errorMessage}`,
+                });
+              }
+            }
+          } else {
+            if (/already enabled/i.test(rawText) || opName.endsWith('/noop')) {
+              alreadyEnabledSteps += 1;
+            }
+            steps.push({
+              id: 'enable_partner_service',
+              label: 'Enable Partner Model Service',
+              status: 'pass',
+              detail: `Enabled partner service '${partnerServiceName}' on project '${projectId}'.`,
+            });
+          }
+        } else if (
+          res.status === 403 &&
+          /serviceusage\.services\.enable/i.test(rawText) &&
+          !/FAILED_PRECONDITION|MARKETPLACE|BILLING|TERMS|SUBSCRIBE/i.test(rawText)
+        ) {
+          hasPermissionDenied = true;
+          steps.push({
+            id: 'enable_partner_service',
+            label: 'Enable Partner Model Service',
+            status: 'fail',
+            detail: `Control Plane SA lacks serviceusage.services.enable for '${partnerServiceName}' (HTTP 403): ${rawText.slice(0, 220)}`,
+          });
+        } else if (
+          res.status === 400 ||
+          res.status === 403 ||
+          /FAILED_PRECONDITION|MARKETPLACE|BILLING|TERMS|SUBSCRIBE/i.test(rawText)
+        ) {
+          needsConsoleAction = true;
+          steps.push({
+            id: 'enable_partner_service',
+            label: 'Enable Partner Model Service',
+            status: 'warn',
+            detail: `Partner service '${partnerServiceName}' requires Google Cloud Console / Marketplace terms click-through (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+          });
+        } else {
+          hasFailed = true;
+          steps.push({
+            id: 'enable_partner_service',
+            label: 'Enable Partner Model Service',
+            status: 'fail',
+            detail: `Enabling '${partnerServiceName}' failed (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+          });
+        }
+      } catch (err) {
+        hasFailed = true;
+        steps.push({
+          id: 'enable_partner_service',
+          label: 'Enable Partner Model Service',
+          status: 'fail',
+          detail: `Service Usage enable request failed: ${err instanceof Error ? err.message : 'network error'}`,
+        });
+      }
+    }
+  }
+
+  // Step 3: Publisher Data-Sharing Opt-In (`setPublisherModelConfig?updateMask=data_sharing_enabled_provider`)
+  if (input.enableDataSharingProvider && input.confirmDataSharingConsent === true) {
+    requestedSteps += 1;
+    const setConfigUrl = `${host}/v1beta1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/${encodeURIComponent(publisher)}/models/${encodeURIComponent(modelSlug)}:setPublisherModelConfig?updateMask=data_sharing_enabled_provider`;
+    try {
+      const res = await fetchFn(setConfigUrl, {
+        method: 'POST',
+        headers: vertexHeaders,
+        body: JSON.stringify({
+          publisherModelConfig: {
+            dataSharingEnabledProvider: input.enableDataSharingProvider,
+          },
+        }),
+        signal: AbortSignal.timeout(EXTERNAL_PROBE_TIMEOUT_MS),
+      });
+      const rawText = await res.text().catch(() => '');
+      let parsedBody: Record<string, unknown> = {};
+      try {
+        parsedBody = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+      } catch {
+        parsedBody = {};
+      }
+
+      if (res.ok) {
+        const opName = typeof parsedBody.name === 'string' ? parsedBody.name.trim() : '';
+        if (opName && parsedBody.done !== true) {
+          const cleanedOpName = opName.replace(/^\/+/, '');
+          if (!isValidGcpOperationName(cleanedOpName)) {
+            hasFailed = true;
+            steps.push({
+              id: 'enable_data_sharing',
+              label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+              status: 'fail',
+              detail: `Vertex AI returned an unexpected operation resource name '${opName.slice(0, 120)}'.`,
+            });
+          } else {
+            const pollRes = await pollGcpLongRunningOperation({
+              opUrl: `${host}/v1beta1/${cleanedOpName}`,
+              token,
+              projectId,
+              fetchFn,
+              maxWaitMs: LRO_POLL_MAX_WAIT_MS,
+              pollIntervalMs,
+            });
+            if (pollRes.ok) {
+              steps.push({
+                id: 'enable_data_sharing',
+                label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+                status: 'pass',
+                detail: `Set PublisherModelConfig.dataSharingEnabledProvider='${input.enableDataSharingProvider}' for publishers/${publisher}/models/${modelSlug} (${location}).`,
+              });
+            } else if (pollRes.errorCode === 7 || pollRes.errorCode === 403) {
+              hasPermissionDenied = true;
+              steps.push({
+                id: 'enable_data_sharing',
+                label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+                status: 'fail',
+                detail: `Permission denied setting PublisherModelConfig: ${pollRes.errorMessage}`,
+              });
+            } else {
+              hasFailed = true;
+              steps.push({
+                id: 'enable_data_sharing',
+                label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+                status: 'fail',
+                detail: `setPublisherModelConfig LRO failed: ${pollRes.errorMessage}`,
+              });
+            }
+          }
+        } else {
+          steps.push({
+            id: 'enable_data_sharing',
+            label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+            status: 'pass',
+            detail: `Set PublisherModelConfig.dataSharingEnabledProvider='${input.enableDataSharingProvider}' for publishers/${publisher}/models/${modelSlug} (${location}).`,
+          });
+        }
+      } else if (res.status === 403) {
+        hasPermissionDenied = true;
+        steps.push({
+          id: 'enable_data_sharing',
+          label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+          status: 'fail',
+          detail: `Control Plane SA lacks aiplatform.endpoints.setPublisherModelConfig (HTTP 403): ${rawText.slice(0, 220)}`,
+        });
+      } else if (res.status === 400 || /FAILED_PRECONDITION/i.test(rawText)) {
+        needsConsoleAction = true;
+        steps.push({
+          id: 'enable_data_sharing',
+          label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+          status: 'warn',
+          detail: `Vertex AI returned precondition failure setting data sharing (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+        });
+      } else {
+        hasFailed = true;
+        steps.push({
+          id: 'enable_data_sharing',
+          label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+          status: 'fail',
+          detail: `setPublisherModelConfig failed (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+        });
+      }
+    } catch (err) {
+      hasFailed = true;
+      steps.push({
+        id: 'enable_data_sharing',
+        label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+        status: 'fail',
+        detail: `setPublisherModelConfig request failed: ${err instanceof Error ? err.message : 'network error'}`,
+      });
+    }
+  }
+
+  clearModelGardenDiscoveryCache();
+
+  let status: EnableModelGardenStatus;
+  let ok: boolean;
+  let message: string;
+
+  if (requestedSteps === 0) {
+    ok = true;
+    status = 'already_enabled';
+    message = 'No enablement actions were requested.';
+  } else if (hasPermissionDenied) {
+    ok = false;
+    status = 'permission_denied';
+    message =
+      'Control Plane service account lacks required Model Garden enablement IAM permissions. Grant agyModelGardenEnabler custom role or use the Console link / CLI command.';
+  } else if (needsConsoleAction) {
+    ok = false;
+    status = 'console_action_required';
+    message =
+      'Google Cloud Marketplace terms click-through or console action is required to finish enabling this model. Open the Console link or run the CLI command below.';
+  } else if (hasFailed) {
+    ok = false;
+    status = 'failed';
+    message = 'One or more Vertex AI Model Garden enablement steps failed. Review step details.';
+  } else if (alreadyEnabledSteps === requestedSteps) {
+    ok = true;
+    status = 'already_enabled';
+    message = `Model '${publisher}/${modelSlug}' was already enabled in GCP project '${projectId}'.`;
+  } else {
+    ok = true;
+    status = 'enabled';
+    message = `Successfully enabled '${publisher}/${modelSlug}' in GCP project '${projectId}' (${location}).`;
+  }
+
+  return {
+    ok,
+    status,
+    steps,
+    consoleEnableUrl,
+    cliCommand: buildCli(),
+    message,
+  };
+}
+
+export function extractEnablementActionFromProbe(
+  probe: ModelCandidateTestResponse,
+  context: {
+    publisher: string;
+    modelSlug: string;
+    projectId: string | null;
+    partnerServiceName?: string | null;
+    consoleEnableUrl?: string | null;
+  },
+): ModelGardenEnablementActionRequired | null {
+  const failingCheck =
+    probe.checks.find((c) => c.id === 'live_inference_smoke_test' && c.status === 'fail') ??
+    probe.checks.find((c) => c.status === 'fail');
+  if (!failingCheck) return null;
+
+  const combined = `${failingCheck.detail} ${failingCheck.remediation ?? ''}`;
+  let code: ModelGardenEnablementActionCode | null = null;
+
+  if (
+    /VERTEX_DATA_SHARING_REQUIRED|data_sharing_enabled_provider|setPublisherModelConfig|requires data sharing/i.test(
+      combined,
+    )
+  ) {
+    code = 'VERTEX_DATA_SHARING_REQUIRED';
+  } else if (
+    /VERTEX_PARTNER_SERVICE_DISABLED|cloudpartnerservices\.goog/i.test(combined)
+  ) {
+    code = 'VERTEX_PARTNER_SERVICE_DISABLED';
+  } else if (/VERTEX_EULA_REQUIRED/i.test(combined)) {
+    code = 'VERTEX_EULA_REQUIRED';
+  } else {
+    const httpMatch = /HTTP\s+(\d{3})/i.exec(failingCheck.detail);
+    const classified = classifyProbeError({
+      httpStatus: httpMatch ? Number(httpMatch[1]) : 403,
+      errorMessage: failingCheck.detail,
+      deploymentBackend: 'vertex_model_garden_maas',
+      provider: mapPublisherToModelProvider(context.publisher),
+    });
+    if (
+      classified.code === 'VERTEX_DATA_SHARING_REQUIRED' ||
+      classified.code === 'VERTEX_PARTNER_SERVICE_DISABLED' ||
+      classified.code === 'VERTEX_EULA_REQUIRED'
+    ) {
+      code = classified.code;
+    }
+  }
+
+  if (!code) return null;
+
+  const svcMatch = /([a-z0-9][a-z0-9.-]{1,120}\.cloudpartnerservices\.goog)/i.exec(combined);
+  const discoveredPartnerService =
+    (svcMatch && isValidPartnerServiceName(svcMatch[1]) ? svcMatch[1].toLowerCase() : null) ??
+    (isValidPartnerServiceName(context.partnerServiceName)
+      ? context.partnerServiceName.toLowerCase()
+      : null) ??
+    (context.publisher.toLowerCase() === 'anthropic' ? ANTHROPIC_MANAGED_PARTNER_SERVICE : null);
+
+  const provider: ModelGardenDataSharingProvider | null =
+    code === 'VERTEX_DATA_SHARING_REQUIRED' &&
+    (/anthropic/i.test(combined) || context.publisher.toLowerCase() === 'anthropic')
+      ? 'ANTHROPIC'
+      : null;
+
+  return {
+    code,
+    provider,
+    partnerServiceName: discoveredPartnerService,
+    consoleEnableUrl:
+      context.consoleEnableUrl ??
+      buildModelGardenConsoleUrl(context.publisher, context.modelSlug, context.projectId),
+    message: failingCheck.remediation || failingCheck.detail,
   };
 }
 
@@ -2807,6 +4402,20 @@ export function classifyProbeError(params: {
     };
   }
 
+  if (errorCode === 'VERTEX_DATA_SHARING_REQUIRED') {
+    return {
+      code: errorCode,
+      remediation:
+        'Enable publisher data sharing (PublisherModelConfig.data_sharing_enabled_provider) via "Enable in Vertex AI" or setPublisherModelConfig.',
+    };
+  }
+  if (errorCode === 'VERTEX_PARTNER_SERVICE_DISABLED') {
+    return {
+      code: errorCode,
+      remediation:
+        'Enable the partner Model Garden service (*.cloudpartnerservices.goog) via "Enable in Vertex AI" or GCP Service Usage.',
+    };
+  }
   if (errorCode === 'VERTEX_EULA_REQUIRED') {
     return {
       code: errorCode,
@@ -2865,6 +4474,27 @@ export function classifyProbeError(params: {
   }
 
   if (isVertex) {
+    if (
+      /data_sharing_enabled_provider|setpublishermodelconfig|requires data sharing/i.test(msg)
+    ) {
+      return {
+        code: 'VERTEX_DATA_SHARING_REQUIRED',
+        remediation:
+          'Enable publisher data sharing (PublisherModelConfig.data_sharing_enabled_provider) via "Enable in Vertex AI" or setPublisherModelConfig.',
+      };
+    }
+    if (
+      /cloudpartnerservices\.goog/i.test(msg) ||
+      ((httpStatus === 403 || upperMsg.includes('PERMISSION_DENIED') || upperMsg.includes('SERVICE_DISABLED')) &&
+        /service has not been used|is disabled|api has not been enabled/i.test(msg) &&
+        !/aiplatform\.googleapis\.com/i.test(msg))
+    ) {
+      return {
+        code: 'VERTEX_PARTNER_SERVICE_DISABLED',
+        remediation:
+          'Enable the partner Model Garden service (*.cloudpartnerservices.goog) via "Enable in Vertex AI" or GCP Service Usage.',
+      };
+    }
     if (upperMsg.includes('SERVICE_DISABLED') || upperMsg.includes('BILLING_DISABLED')) {
       return {
         code: upperMsg.includes('BILLING_DISABLED') ? 'BILLING_DISABLED' : 'SERVICE_DISABLED',
@@ -2873,7 +4503,7 @@ export function classifyProbeError(params: {
       };
     }
     if (upperMsg.includes('FAILED_PRECONDITION')) {
-      if (/EULA|TERMS|ENABLE|ACCEPT|MARKETPLACE|PUBLISHER/i.test(msg)) {
+      if (/EULA|TERMS|ENABLE|ACCEPT|MARKETPLACE|PUBLISHER|REQUEST ACCESS/i.test(msg)) {
         return {
           code: 'VERTEX_EULA_REQUIRED',
           remediation:
@@ -2908,7 +4538,7 @@ export function classifyProbeError(params: {
       };
     }
     if (upperMsg.includes('PERMISSION_DENIED') || httpStatus === 403) {
-      if (/EULA|TERMS|ACCEPT|ENABLE|PUBLISHER/i.test(msg)) {
+      if (/EULA|TERMS|ACCEPT|ENABLE|PUBLISHER|REQUEST ACCESS|NOT ENABLED/i.test(msg)) {
         return {
           code: 'VERTEX_EULA_REQUIRED',
           remediation:
@@ -3211,6 +4841,7 @@ export async function runModelCandidateLiveTest(
   const specFingerprint = computeCandidateSpecFingerprint({
     modelId: canonicalModelId,
     provider: input.provider,
+    publisherId: input.publisherId ?? null,
     deploymentBackend,
     wireProtocol: detectedWireProtocol,
     upstreamModelId: input.upstreamModelId ?? null,
@@ -3726,6 +5357,7 @@ export async function runModelCandidateLiveTest(
             {
               modelId: canonicalModelId,
               provider: input.provider,
+              publisherId: input.publisherId ?? null,
               deploymentBackend,
               wireProtocol: detectedWireProtocol,
               upstreamModelId: input.upstreamModelId,

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import {
   BootstrapConfigSchema,
+  DEFAULT_1P_MODEL_CATALOG,
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_MODEL_CATALOG,
   DEPRECATED_LEGACY_MODEL_IDS,
@@ -208,22 +209,33 @@ export async function bootstrapProductionData(
         }
       }
 
-      // 1b. Ensure canonical 11-model December 2026 catalog (live-verified Gemini 4 1P active & enabled;
-      //     3P catalog templates seeded as draft & disabled until verified through the live Gateway)
-      //     and refresh stale pre-Dec-2026 baseline rates / legacy downgrade targets on canonical rows.
+      // 1b. Seed ONLY the 4 active 1P Google Gemini 4 models on Day-0 bootstrap (Option A:
+      //     zero pre-seeded disabled 3P draft rows; 3P MaaS models are discovered dynamically at runtime
+      //     from Vertex AI Model Garden and activated on demand).
+      //     For any pre-existing canonical rows already present from earlier deployments, refresh
+      //     stale pre-Dec-2026 baseline rates / legacy downgrade targets without creating missing 3P drafts.
       let modelsEnsured = 0;
       let modelsRefreshed = 0;
+      const seed1pIds = new Set(DEFAULT_1P_MODEL_CATALOG.map((m) => m.modelId));
       for (const model of DEFAULT_MODEL_CATALOG) {
         const existing = await repo.getModel(model.modelId);
-        const isVerified1p = model.provider === 'google';
+        const isVerified1p = seed1pIds.has(model.modelId);
         if (!existing) {
+          if (!isVerified1p) {
+            continue;
+          }
           await repo.createModel({
             modelId: model.modelId,
             displayName: model.displayName,
             provider: model.provider,
+            publisherId: 'google',
             tier: model.tier,
-            enabled: isVerified1p,
-            lifecycleStatus: isVerified1p ? 'active' : 'draft',
+            enabled: true,
+            lifecycleStatus: 'active',
+            deploymentBackend: 'vertex_model_garden_maas',
+            wireProtocol: 'genai',
+            upstreamModelId: `vertex_ai/${model.modelId}`,
+            vertexLocation: 'global',
             inputUsdPer1m: model.inputUsdPer1m,
             outputUsdPer1m: model.outputUsdPer1m,
             cachedInputUsdPer1m: model.cachedInputUsdPer1m,

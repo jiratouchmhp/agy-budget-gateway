@@ -604,6 +604,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   ) {
     return ['org_admin', 'bu_admin'];
   }
+  // Model Garden live per-model GCP enablement inspection is strictly org_admin
+  if ((m === 'GET' || m === 'HEAD') && pathname === '/api/v1/models/model-garden/status') {
+    return ['org_admin'];
+  }
   // Provider Credential Vault metadata & management is strictly org_admin (GET/POST/PATCH/DELETE)
   if (
     pathname === '/api/v1/model-credentials' ||

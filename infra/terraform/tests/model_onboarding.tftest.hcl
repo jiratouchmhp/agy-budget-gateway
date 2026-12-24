@@ -1,4 +1,4 @@
-# Checks model onboarding IAM, external secret prefix enforcement, and Gateway Cloud NAT egress.
+# Checks model onboarding IAM, Model Garden MaaS enabler custom role, external secret prefix enforcement, and Gateway Cloud NAT egress.
 # Every provider is mocked, so this runs offline with no GCP project: terraform test
 
 mock_provider "google" {
@@ -16,6 +16,11 @@ mock_provider "google" {
     defaults = {
       name  = "projects/example-project/serviceAccounts/mock-sa@example-project.iam.gserviceaccount.com"
       email = "mock-sa@example-project.iam.gserviceaccount.com"
+    }
+  }
+  mock_resource "google_project_iam_custom_role" {
+    defaults = {
+      name = "projects/example-project/roles/agyModelGardenEnabler_pilot"
     }
   }
   mock_resource "google_kms_key_ring" {
@@ -193,5 +198,152 @@ run "gateway_uses_all_traffic_egress_in_internal_vpc_mode" {
   assert {
     condition     = google_cloud_run_v2_service.litellm_gateway.template[0].vpc_access[0].egress == "ALL_TRAFFIC"
     error_message = "LiteLLM Gateway must use ALL_TRAFFIC egress in internal_vpc mode."
+  }
+}
+
+run "model_garden_enabler_default_creates_exact_7_permission_custom_role" {
+  module {
+    source = "./modules/security"
+  }
+
+  assert {
+    condition = (
+      google_project_iam_member.control_plane_iam["roles/aiplatform.viewer"].role == "roles/aiplatform.viewer" &&
+      google_project_iam_member.control_plane_iam["roles/serviceusage.serviceUsageViewer"].role == "roles/serviceusage.serviceUsageViewer" &&
+      !contains(keys(google_project_iam_member.control_plane_iam), "roles/aiplatform.user")
+    )
+    error_message = "control_plane_sa must always hold read-only roles/aiplatform.viewer and roles/serviceusage.serviceUsageViewer without inference roles/aiplatform.user."
+  }
+
+  assert {
+    condition = (
+      length(google_project_iam_custom_role.model_garden_enabler) == 1 &&
+      google_project_iam_custom_role.model_garden_enabler[0].role_id == "agyModelGardenEnabler_pilot" &&
+      google_project_iam_custom_role.model_garden_enabler[0].title == "Antigravity Model Garden MaaS Enabler (pilot)"
+    )
+    error_message = "Default enable_model_garden_management = true must create custom IAM role agyModelGardenEnabler_<env>."
+  }
+
+  assert {
+    condition = (
+      length(google_project_iam_custom_role.model_garden_enabler[0].permissions) == 7 &&
+      toset(google_project_iam_custom_role.model_garden_enabler[0].permissions) == toset([
+        "aiplatform.endpoints.get",
+        "aiplatform.endpoints.create",
+        "aiplatform.endpoints.fetchPublisherModelConfig",
+        "aiplatform.endpoints.setPublisherModelConfig",
+        "serviceusage.services.get",
+        "serviceusage.services.list",
+        "serviceusage.services.enable",
+      ])
+    )
+    error_message = "agyModelGardenEnabler_<env> must contain only the 7 exact least-privilege Vertex AI Model Garden & Service Usage permissions."
+  }
+
+  assert {
+    condition = (
+      length(google_project_iam_member.control_plane_model_garden_enabler) == 1 &&
+      google_project_iam_member.control_plane_model_garden_enabler[0].role == google_project_iam_custom_role.model_garden_enabler[0].name &&
+      google_project_iam_member.control_plane_model_garden_enabler[0].member == "serviceAccount:${google_service_account.control_plane_sa.email}" &&
+      !contains(keys(google_project_iam_member.gateway_iam), google_project_iam_custom_role.model_garden_enabler[0].name)
+    )
+    error_message = "agyModelGardenEnabler_<env> must be bound strictly to control_plane_sa and never gateway_sa."
+  }
+}
+
+run "model_garden_enabler_sanitizes_hyphenated_environment_name" {
+  module {
+    source = "./modules/security"
+  }
+  variables {
+    environment = "prod-us"
+  }
+
+  assert {
+    condition = (
+      google_project_iam_custom_role.model_garden_enabler[0].role_id == "agyModelGardenEnabler_prod_us" &&
+      google_project_iam_custom_role.model_garden_enabler[0].title == "Antigravity Model Garden MaaS Enabler (prod-us)"
+    )
+    error_message = "Hyphens in environment must be replaced with underscores in custom IAM role_id while preserving title readability."
+  }
+}
+
+run "model_garden_enabler_opt_out_skips_custom_role_and_retains_viewers" {
+  module {
+    source = "./modules/security"
+  }
+  variables {
+    enable_model_garden_management = false
+  }
+
+  assert {
+    condition = (
+      length(google_project_iam_custom_role.model_garden_enabler) == 0 &&
+      length(google_project_iam_member.control_plane_model_garden_enabler) == 0 &&
+      output.model_garden_enabler_role_name == ""
+    )
+    error_message = "Setting enable_model_garden_management = false must skip creating and binding the custom Model Garden enabler role."
+  }
+
+  assert {
+    condition = (
+      google_project_iam_member.control_plane_iam["roles/aiplatform.viewer"].role == "roles/aiplatform.viewer" &&
+      google_project_iam_member.control_plane_iam["roles/serviceusage.serviceUsageViewer"].role == "roles/serviceusage.serviceUsageViewer"
+    )
+    error_message = "Opting out of Model Garden management must still retain read-only roles/aiplatform.viewer and roles/serviceusage.serviceUsageViewer."
+  }
+}
+
+run "cloud_run_defaults_model_garden_maas_env_vars" {
+  module {
+    source = "./modules/cloud_run"
+  }
+
+  assert {
+    condition = (
+      { for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name => e.value }["MODEL_GARDEN_MAAS_ONLY"] == "true" &&
+      { for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name => e.value }["ENABLE_MODEL_GARDEN_MANAGEMENT"] == "true"
+    )
+    error_message = "Control Plane Cloud Run service must default to MODEL_GARDEN_MAAS_ONLY=true and ENABLE_MODEL_GARDEN_MANAGEMENT=true."
+  }
+}
+
+run "cloud_run_supports_model_garden_opt_out_env_vars" {
+  module {
+    source = "./modules/cloud_run"
+  }
+  variables {
+    model_garden_maas_only         = false
+    enable_model_garden_management = false
+  }
+
+  assert {
+    condition = (
+      { for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name => e.value }["MODEL_GARDEN_MAAS_ONLY"] == "false" &&
+      { for e in google_cloud_run_v2_service.control_plane.template[0].containers[0].env : e.name => e.value }["ENABLE_MODEL_GARDEN_MANAGEMENT"] == "false"
+    )
+    error_message = "Control Plane Cloud Run service must propagate model_garden_maas_only = false and enable_model_garden_management = false."
+  }
+}
+
+run "root_wires_model_garden_defaults_and_opt_out" {
+  command = plan
+
+  assert {
+    condition     = var.enable_model_garden_management == true && var.model_garden_maas_only == true
+    error_message = "Root module must default enable_model_garden_management and model_garden_maas_only to true."
+  }
+}
+
+run "root_wires_model_garden_management_opt_out_into_security_module" {
+  command = plan
+  variables {
+    enable_model_garden_management = false
+    model_garden_maas_only         = false
+  }
+
+  assert {
+    condition     = module.security.model_garden_enabler_role_name == ""
+    error_message = "Setting root enable_model_garden_management = false must suppress the custom enabler role in module.security."
   }
 }

@@ -62,6 +62,8 @@ import type {
   DiscoveredIdpGroup,
   DisplayCurrency,
   EmergencyTopUpInput,
+  EnableModelGardenModelInput,
+  EnableModelGardenModelResponse,
   EnabledSsoSourceSummary,
   EnforcementScope,
   EnrollmentDeepLinks,
@@ -100,6 +102,7 @@ import type {
   ModelCandidateTestResponse,
   ModelCatalogEntry,
   ModelGardenDiscoveryResponse,
+  ModelGardenModelStatusResponse,
   ModelLiveTestInput,
   ModelLiveTestResponse,
   ModelOnboardingReadinessResponse,
@@ -134,6 +137,8 @@ import type {
   ProviderCredentialTestResponse,
   PublicLoginMethodsResponse,
   PublicTeamOption,
+  QuickActivateModelGardenInput,
+  QuickActivateModelGardenResponse,
   RevokePhase1KeysResponse,
   RevokeUserInput,
   RevokeUserResponse,
@@ -1215,13 +1220,55 @@ export async function discoverModelGarden(params?: {
   projectId?: string;
   location?: string;
   publisher?: string;
+  includeNonChat?: boolean;
+  refresh?: boolean;
 }): Promise<ModelGardenDiscoveryResponse> {
   const qs = toQueryString({
     projectId: params?.projectId?.trim() || undefined,
     location: params?.location?.trim() || undefined,
     publisher: params?.publisher?.trim() || undefined,
+    includeNonChat: params?.includeNonChat ? 'true' : undefined,
+    refresh: params?.refresh ? 'true' : undefined,
   });
   return requestJson<ModelGardenDiscoveryResponse>(`/api/v1/models/discover-model-garden${qs}`);
+}
+
+export async function getModelGardenStatus(params: {
+  publisher: string;
+  modelSlug: string;
+  location?: string;
+  projectId?: string;
+  partnerServiceName?: string | null;
+}): Promise<ModelGardenModelStatusResponse> {
+  const qs = toQueryString({
+    publisher: params.publisher.trim(),
+    modelSlug: params.modelSlug.trim(),
+    location: params.location?.trim() || undefined,
+    projectId: params.projectId?.trim() || undefined,
+    partnerServiceName: params.partnerServiceName?.trim() || undefined,
+  });
+  return requestJson<ModelGardenModelStatusResponse>(`/api/v1/models/model-garden/status${qs}`);
+}
+
+export async function enableModelGardenModel(
+  input: EnableModelGardenModelInput,
+): Promise<EnableModelGardenModelResponse> {
+  return requestJson<EnableModelGardenModelResponse>('/api/v1/models/model-garden/enable', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function quickActivateModelGardenModel(
+  input: QuickActivateModelGardenInput,
+): Promise<QuickActivateModelGardenResponse> {
+  return requestJson<QuickActivateModelGardenResponse>(
+    '/api/v1/models/model-garden/quick-activate',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
 }
 
 export async function testCandidateModel(

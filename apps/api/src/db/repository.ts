@@ -1735,7 +1735,13 @@ function defaultWireProtocolForProvider(provider: string): ModelWireProtocol {
     normalized === 'together' ||
     normalized === 'openrouter' ||
     normalized === 'azure_openai' ||
-    normalized === 'custom_openai'
+    normalized === 'custom_openai' ||
+    normalized === 'ai21' ||
+    normalized === 'zai' ||
+    normalized === 'writer' ||
+    normalized === 'moonshot' ||
+    normalized === 'minimax' ||
+    normalized === 'vertex_partner'
   ) {
     return 'openai';
   }
@@ -1828,6 +1834,7 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     modelId: toStr(r.model_id),
     displayName: toStr(r.display_name),
     provider: toStr(r.provider) as ModelProvider,
+    ...(r.publisher_id !== undefined ? { publisherId: toNullStr(r.publisher_id) } : {}),
     tier: toStr(r.tier) as ModelCatalogEntry['tier'],
     enabled: toBool(r.enabled),
     inputUsdPer1m: toNum(r.input_usd_per_1m),
@@ -3101,6 +3108,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         model_id                   TEXT PRIMARY KEY,
         display_name               TEXT NOT NULL,
         provider                   TEXT NOT NULL,
+        publisher_id               TEXT,
         tier                       TEXT NOT NULL,
         enabled                    INTEGER NOT NULL DEFAULT 1,
         input_usd_per_1m           REAL NOT NULL,
@@ -4032,6 +4040,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const modelCols = this.db.prepare('PRAGMA table_info(model_catalog)').all() as SqlRow[];
     const modelColNames = new Set(modelCols.map((c) => toStr(c.name)));
     const modelMigrations: Array<[string, string]> = [
+      ['publisher_id', 'ALTER TABLE model_catalog ADD COLUMN publisher_id TEXT;'],
       [
         'deployment_backend',
         "ALTER TABLE model_catalog ADD COLUMN deployment_backend TEXT NOT NULL DEFAULT 'vertex_model_garden_maas';",
@@ -5451,7 +5460,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare(
         `INSERT INTO model_catalog (
-           model_id, display_name, provider, tier, enabled,
+           model_id, display_name, provider, publisher_id, tier, enabled,
            input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
            thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
            downgrade_target_model_id, fallback_model_ids_json,
@@ -5467,7 +5476,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            last_live_test_error, last_live_test_remediation,
            updated_at
          ) VALUES (
-           ?, ?, ?, ?, ?,
+           ?, ?, ?, ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
            ?, ?,
@@ -5488,6 +5497,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.modelId,
         input.displayName,
         input.provider,
+        toTrimmedNull(input.publisherId),
         input.tier,
         (input.enabled ?? true) ? 1 : 0,
         input.inputUsdPer1m,
@@ -5553,7 +5563,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare(
         `UPDATE model_catalog
-         SET display_name = ?, provider = ?, tier = ?, enabled = ?,
+         SET display_name = ?, provider = ?, publisher_id = ?, tier = ?, enabled = ?,
              input_usd_per_1m = ?, output_usd_per_1m = ?, cached_input_usd_per_1m = ?,
              thinking_output_usd_per_1m = ?, long_context_threshold = ?,
              long_context_multiplier = ?, downgrade_target_model_id = ?, fallback_model_ids_json = ?,
@@ -5573,6 +5583,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .run(
         input.displayName ?? existing.displayName,
         input.provider ?? existing.provider,
+        input.publisherId !== undefined
+          ? toTrimmedNull(input.publisherId)
+          : (existing.publisherId ?? null),
         input.tier ?? existing.tier,
         (input.enabled ?? existing.enabled) ? 1 : 0,
         input.inputUsdPer1m ?? existing.inputUsdPer1m,

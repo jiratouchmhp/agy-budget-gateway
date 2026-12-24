@@ -98,6 +98,12 @@ const ALL_PROVIDERS: readonly ModelProvider[] = [
   'groq',
   'together',
   'openrouter',
+  'ai21',
+  'zai',
+  'writer',
+  'moonshot',
+  'minimax',
+  'vertex_partner',
   'custom_openai',
 ];
 const BACKENDS: ReadonlyArray<{ id: ModelDeploymentBackend; label: string }> = [
@@ -380,6 +386,7 @@ export function ModelEditForm({
         modelId: model.modelId,
         displayName: form.displayName.trim() || model.displayName,
         provider: form.provider,
+        publisherId: model.publisherId ?? null,
         tier: form.tier,
         deploymentBackend: form.deploymentBackend,
         wireProtocol: form.wireProtocol,

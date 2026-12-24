@@ -304,6 +304,22 @@ export const DEFAULT_MODEL_PRICING_MAP: Record<string, ModelCatalogEntry> = Obje
   DEFAULT_MODEL_CATALOG.map((entry) => [entry.modelId, entry]),
 );
 
+/**
+ * Clean 1P-only Google Gemini subset of `DEFAULT_MODEL_CATALOG` for Day-0 bootstrap seeding.
+ * Prevents pre-seeding disabled/untested 3P draft rows while keeping `DEFAULT_MODEL_CATALOG`
+ * intact for canonical reference pricing lookups and backwards-compatible tests.
+ */
+export const DEFAULT_1P_MODEL_CATALOG: readonly ModelCatalogEntry[] =
+  DEFAULT_MODEL_CATALOG.filter((entry) => entry.provider === 'google');
+
+/** Alias for `DEFAULT_1P_MODEL_CATALOG` (Day-0 1P Google Gemini seed models). */
+export const DEFAULT_1P_GEMINI_MODELS: readonly ModelCatalogEntry[] = DEFAULT_1P_MODEL_CATALOG;
+
+/** Canonical Day-0 1P Google Gemini model IDs. */
+export const CORE_1P_GEMINI_MODEL_IDS: readonly string[] = DEFAULT_1P_MODEL_CATALOG.map(
+  (entry) => entry.modelId,
+);
+
 const FALLBACK_PRICING: Pick<
   ModelCatalogEntry,
   | 'inputUsdPer1m'
@@ -372,7 +388,7 @@ export function resolveModelAlias(modelId: string): string {
   // Strip version suffixes like `@default` or `@001`
   normalized = normalized.replace(/@[a-z0-9._-]+$/i, '');
   normalized = normalized.replace(
-    /^(?:(?:vertex_ai|gemini|models|google|openai_compatible|openai|anthropic|xai|meta|mistralai|mistral|deepseek-ai|deepseek|azure|qwen|bedrock|groq|together_ai|together|openrouter)\/)+/i,
+    /^(?:(?:vertex_ai|gemini|models|google|openai_compatible|openai|anthropic|xai|meta|mistralai|mistral|deepseek-ai|deepseek|azure|qwen|bedrock|groq|together_ai|together|openrouter|ai21|zai-org|zai|writer|moonshotai|moonshot|minimaxai|minimax)\/)+/i,
     '',
   );
   return MODEL_ALIAS_MAP[normalized] ?? MODEL_ALIAS_MAP[normalized.toLowerCase()] ?? normalized;

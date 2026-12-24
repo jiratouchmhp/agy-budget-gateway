@@ -47,15 +47,17 @@ const NO_MODELS: NonNullable<ModelOnboardingWizardProps['existingModels']> = [];
 export function useModelWizard({
   open,
   onClose,
+  initialPreset = null,
   existingModels = NO_MODELS,
   teams: teamsProp,
   onCreated,
 }: ModelOnboardingWizardProps) {
   const { pushToast } = useToast();
   const { capabilities } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const wasOpen = useRef(false);
 
-  const [step, setStep] = useState<WizardStep>(1);
+  const [step, setStep] = useState<WizardStep>(modelGardenMaasOnly ? 2 : 1);
   const [stepError, setStepError] = useState<string | null>(null);
   const [form, setFormState] = useState<WizardForm>(emptyForm);
   const setForm = useCallback<SetForm>((patch) => {
@@ -119,24 +121,57 @@ export function useModelWizard({
       routableModels.find((m) => m.tier === 'flash' || m.tier === 'flash_lite');
     const firstTeam = teamsProp?.[0];
 
-    setStep(1);
+    const startStep: WizardStep = modelGardenMaasOnly || initialPreset ? 2 : 1;
+    setStep(startStep);
     setStepError(null);
-    setForm({
-      ...emptyForm(),
-      downgradeTarget: cheaper?.modelId ?? '',
-      pilotTeamIds: firstTeam ? [firstTeam.teamId] : [],
-    });
-    setPickedTwice(null);
+    if (initialPreset) {
+      const taken = isInCatalog(initialPreset.modelId, existingModels);
+      setForm({
+        ...emptyForm(),
+        sourceChoice: 'vertex_model_garden_maas',
+        provider: initialPreset.provider,
+        publisherId: initialPreset.publisher ?? '',
+        tier: initialPreset.tier,
+        modelId: taken
+          ? suggestUniqueAlias(initialPreset.modelId, existingModels)
+          : initialPreset.modelId,
+        displayName: taken ? `${initialPreset.displayName} (Pilot)` : initialPreset.displayName,
+        upstreamModelId: initialPreset.upstreamModelId,
+        vertexLocation:
+          initialPreset.defaultLocation || initialPreset.supportedLocations?.[0] || 'global',
+        wireProtocol: initialPreset.wireProtocol,
+        inputUsd: String(initialPreset.inputUsdPer1m),
+        outputUsd: String(initialPreset.outputUsdPer1m),
+        cachedUsd: String(initialPreset.cachedInputUsdPer1m),
+        thinkingUsd: String(initialPreset.thinkingOutputUsdPer1m),
+        longThreshold: String(initialPreset.longContextThreshold),
+        longMultiplier: String(initialPreset.longContextMultiplier),
+        downgradeTarget: cheaper?.modelId ?? '',
+        pilotTeamIds: firstTeam ? [firstTeam.teamId] : [],
+      });
+      setPickedTwice(taken ? initialPreset.modelId : null);
+    } else {
+      setForm({
+        ...emptyForm(),
+        downgradeTarget: cheaper?.modelId ?? '',
+        pilotTeamIds: firstTeam ? [firstTeam.teamId] : [],
+      });
+      setPickedTwice(null);
+    }
     setPublishError(null);
     setTeams(teamsProp ?? []);
     resetNewKey();
     resetCheck();
 
     void loadReadiness();
-    void loadCredentials();
+    if (!modelGardenMaasOnly) {
+      void loadCredentials();
+    }
     void discover('', 'global');
   }, [
     open,
+    initialPreset,
+    modelGardenMaasOnly,
     existingModels,
     teamsProp,
     setForm,
@@ -209,11 +244,12 @@ export function useModelWizard({
     const taken = isInCatalog(preset.modelId, existingModels);
     setForm({
       provider: preset.provider,
+      publisherId: preset.publisher ?? '',
       tier: preset.tier,
       modelId: taken ? suggestUniqueAlias(preset.modelId, existingModels) : preset.modelId,
       displayName: taken ? `${preset.displayName} (Pilot)` : preset.displayName,
       upstreamModelId: preset.upstreamModelId,
-      vertexLocation: preset.defaultLocation || 'global',
+      vertexLocation: preset.defaultLocation || preset.supportedLocations?.[0] || 'global',
       wireProtocol: preset.wireProtocol,
       inputUsd: String(preset.inputUsdPer1m),
       outputUsd: String(preset.outputUsdPer1m),
@@ -308,14 +344,17 @@ export function useModelWizard({
     }
   }
 
+  const minStep: WizardStep = modelGardenMaasOnly ? 2 : 1;
+
   function goBack() {
     setStepError(null);
     setDraftChosen(false);
-    setStep((now) => Math.max(1, now - 1) as WizardStep);
+    setStep((now) => Math.max(minStep, now - 1) as WizardStep);
   }
 
   const canJumpTo = (to: WizardStep) =>
-    to < step || (to === 2 && step === 1) || (to === 5 && (check.passed || check.draftChosen));
+    to >= minStep &&
+    (to < step || (to === 2 && step === 1) || (to === 5 && (check.passed || check.draftChosen)));
 
   function jumpTo(to: WizardStep) {
     if (to === step || !canJumpTo(to)) return;
@@ -372,6 +411,7 @@ export function useModelWizard({
         modelId: form.modelId.trim().toLowerCase(),
         displayName: form.displayName.trim(),
         provider: form.provider,
+        publisherId: form.publisherId.trim() || null,
         tier: form.tier,
         enabled: !isDraft,
         inputUsdPer1m: Number(form.inputUsd),
@@ -432,6 +472,8 @@ export function useModelWizard({
 
   return {
     step,
+    minStep,
+    modelGardenMaasOnly,
     stepError,
     form,
     setForm,

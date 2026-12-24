@@ -360,15 +360,21 @@ describe('role access rules, views, and start pages', () => {
   it('filters page views accurately by role and model-testing availability', () => {
     expect(allowedViews('models', ctx('org_admin', true)).map((v) => v.id)).toEqual([
       'catalog',
+      'garden',
       'credentials',
       'test',
     ]);
+    expect(
+      allowedViews('models', { role: 'org_admin', canTestModels: true, modelGardenMaasOnly: true }).map((v) => v.id),
+    ).toEqual(['catalog', 'garden', 'test']);
     expect(allowedViews('models', ctx('org_admin', false)).map((v) => v.id)).toEqual([
       'catalog',
+      'garden',
       'credentials',
     ]);
     expect(allowedViews('models', ctx('bu_admin', true)).map((v) => v.id)).toEqual([
       'catalog',
+      'garden',
       'test',
     ]);
     expect(allowedViews('models', ctx('finops_viewer', true)).map((v) => v.id)).toEqual([

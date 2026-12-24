@@ -264,6 +264,12 @@ function mapMdmProvider(provider: ModelCatalogEntry['provider']): 'google' | 'an
     case 'groq':
     case 'together':
     case 'openrouter':
+    case 'ai21':
+    case 'zai':
+    case 'writer':
+    case 'moonshot':
+    case 'minimax':
+    case 'vertex_partner':
       return 'openai';
   }
 }

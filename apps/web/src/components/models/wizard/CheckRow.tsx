@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { AlertTriangle, CheckCircle2, MinusCircle, XCircle, type LucideIcon } from 'lucide-react';
 import type { ModelCandidateTestCheck } from '@agy/shared';
 import { cn } from '../../../utils/cn';
@@ -14,11 +15,11 @@ export const ROW_LOOK: Record<ModelCandidateTestCheck['status'], { icon: LucideI
   skipped: { icon: MinusCircle, tone: 'plain', label: 'Skipped' },
 };
 
-type RichCheck = ModelCandidateTestCheck & {
+export type RichCheck = ModelCandidateTestCheck & {
   errorCode?: string | null;
 };
 
-function extractErrorCode(check: RichCheck): string | null {
+export function extractCheckErrorCode(check: RichCheck): string | null {
   if (typeof check.errorCode === 'string' && check.errorCode.trim()) return check.errorCode.trim();
   const match = /\b([A-Z][A-Z0-9_]{3,40})\b/.exec(check.detail);
   if (
@@ -33,11 +34,11 @@ function extractErrorCode(check: RichCheck): string | null {
 }
 
 /** One check of a model: its result, how long it took, error code, and remediation when it did not pass. */
-export function CheckRow({ check }: { check: RichCheck }) {
+export function CheckRow({ check, action }: { check: RichCheck; action?: ReactNode }) {
   const look = ROW_LOOK[check.status];
   const label = CHECK_LABEL[check.id] ?? check.label;
   const quiet = check.status === 'pass';
-  const errorCode = check.status === 'fail' || check.status === 'warn' ? extractErrorCode(check) : null;
+  const errorCode = check.status === 'fail' || check.status === 'warn' ? extractCheckErrorCode(check) : null;
 
   return (
     <li className="flex items-start gap-3 px-[18px] py-3">
@@ -62,16 +63,21 @@ export function CheckRow({ check }: { check: RichCheck }) {
           </span>
         </div>
         {quiet ? null : <p className="mt-0.5 text-small break-words text-mid">{check.detail}</p>}
-        {check.remediation ? (
-          <p
+        {check.remediation || action ? (
+          <div
             className={cn(
-              'mt-2 rounded-lg px-3 py-2 text-small break-words text-ink',
+              'mt-2 space-y-2 rounded-lg px-3 py-2 text-small break-words text-ink',
               check.status === 'fail' ? 'bg-bad-soft' : 'bg-warn-soft',
             )}
           >
-            <span className="font-semibold">What to do: </span>
-            {check.remediation}
-          </p>
+            {check.remediation ? (
+              <p>
+                <span className="font-semibold">What to do: </span>
+                {check.remediation}
+              </p>
+            ) : null}
+            {action ? <div className="flex flex-wrap items-center gap-2">{action}</div> : null}
+          </div>
         ) : null}
       </div>
     </li>

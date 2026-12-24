@@ -1,13 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelCatalogEntry, ModelLiveTestResponse } from '@agy/shared';
-import { Play } from 'lucide-react';
+import { Play, ShieldCheck } from 'lucide-react';
 import { testModelLive } from '../../../api/client';
+import { useSession } from '../../../session';
 import { formatDisplayCurrency, formatLatency, formatTokens } from '../../../utils/format';
 import { BudgetDecisionTag, ModelArmorVerdictTag } from '../../StatusTag';
 import { useToast } from '../../ToastProvider';
+import {
+  EnableModelGardenDialog,
+  detectModelGardenEnablementAction,
+  extractModelGardenTargetFromModel,
+  type EnableModelGardenTarget,
+} from '../EnableModelGardenDialog';
 import { DEFAULT_TEST_PROMPT } from './modelText';
 
 type RichLiveTestResponse = ModelLiveTestResponse & {
+  errorCode?: string | null;
   remediation?: string | null;
 };
 
@@ -24,10 +32,12 @@ export function QuickCheck({
   onChecked?: () => void | Promise<void>;
 }) {
   const { pushToast } = useToast();
+  const { capabilities } = useSession();
   const [prompt, setPrompt] = useState(DEFAULT_TEST_PROMPT);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<RichLiveTestResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [enableTarget, setEnableTarget] = useState<EnableModelGardenTarget | null>(null);
 
   async function run() {
     setRunning(true);
@@ -66,6 +76,29 @@ export function QuickCheck({
 
   const remediation = result && !result.ok ? (result.remediation ?? model.lastLiveTestRemediation ?? null) : null;
 
+  const enablementFix = useMemo(() => {
+    const failedDetail = error ?? (result && !result.ok ? (result.error ?? result.responseText) : null);
+    const failedRemediation = error ? model.lastLiveTestRemediation : remediation;
+    if (!failedDetail && !failedRemediation) return null;
+    const action = detectModelGardenEnablementAction({
+      errorCode: result?.errorCode,
+      detail: failedDetail,
+      remediation: failedRemediation,
+      publisher: model.publisherId,
+      provider: model.provider,
+    });
+    if (!action) return null;
+    const target = extractModelGardenTargetFromModel(model, action, capabilities.gcpProjectId);
+    if (!target) return null;
+    return {
+      action,
+      target: {
+        ...target,
+        requiredActionMessage: failedRemediation ?? failedDetail,
+      },
+    };
+  }, [error, result, remediation, model, capabilities.gcpProjectId]);
+
   return (
     <section className="anim-fade space-y-3 rounded-2xl border border-line bg-paper p-4 text-small">
       <div className="flex items-center justify-between gap-2">
@@ -82,13 +115,24 @@ export function QuickCheck({
         </button>
       </div>
       {error ? (
-        <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-bad">
+        <div role="alert" className="space-y-2 rounded-xl bg-bad-soft px-3 py-2 text-bad">
           <p>{error}</p>
           {model.lastLiveTestRemediation ? (
-            <p className="mt-1 text-caption text-ink">
+            <p className="text-caption text-ink">
               <span className="font-semibold">What to do: </span>
               {model.lastLiveTestRemediation}
             </p>
+          ) : null}
+          {enablementFix ? (
+            <button
+              type="button"
+              data-testid="btn-quickcheck-enable-model-garden"
+              onClick={() => setEnableTarget(enablementFix.target)}
+              className="ledger-btn-primary ledger-btn-sm"
+            >
+              <ShieldCheck className="size-3.5" aria-hidden="true" />
+              {enablementFix.action.buttonLabel}
+            </button>
           ) : null}
         </div>
       ) : result ? (
@@ -107,14 +151,39 @@ export function QuickCheck({
           >
             {result.ok ? result.responseText || 'Empty answer' : result.error || result.responseText || 'The request failed'}
           </div>
-          {remediation ? (
-            <p className="rounded-xl bg-bad-soft px-3 py-2 text-small text-ink">
-              <span className="font-semibold">What to do: </span>
-              {remediation}
-            </p>
+          {remediation || enablementFix ? (
+            <div className="space-y-2 rounded-xl bg-bad-soft px-3 py-2 text-small text-ink">
+              {remediation ? (
+                <p>
+                  <span className="font-semibold">What to do: </span>
+                  {remediation}
+                </p>
+              ) : null}
+              {enablementFix ? (
+                <button
+                  type="button"
+                  data-testid="btn-quickcheck-enable-model-garden"
+                  onClick={() => setEnableTarget(enablementFix.target)}
+                  className="ledger-btn-primary ledger-btn-sm"
+                >
+                  <ShieldCheck className="size-3.5" aria-hidden="true" />
+                  {enablementFix.action.buttonLabel}
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       ) : null}
+
+      <EnableModelGardenDialog
+        open={enableTarget !== null}
+        target={enableTarget}
+        onClose={() => setEnableTarget(null)}
+        onEnabled={async () => {
+          setEnableTarget(null);
+          await run();
+        }}
+      />
     </section>
   );
 }

@@ -268,7 +268,9 @@ export function formatRelativeTime(iso: string | null | undefined): string {
 }
 
 export function formatProviderLabel(provider: string): string {
-  switch (provider) {
+  const normalized = (provider ?? '').trim().toLowerCase();
+  if (!normalized) return 'Unknown';
+  switch (normalized) {
     case 'google':
       return 'Google';
     case 'anthropic':
@@ -280,8 +282,10 @@ export function formatProviderLabel(provider: string): string {
     case 'meta':
       return 'Meta Llama';
     case 'mistral':
+    case 'mistralai':
       return 'Mistral AI';
     case 'deepseek':
+    case 'deepseek-ai':
       return 'DeepSeek';
     case 'azure_openai':
       return 'Azure OpenAI';
@@ -297,8 +301,27 @@ export function formatProviderLabel(provider: string): string {
       return 'Together AI';
     case 'openrouter':
       return 'OpenRouter';
+    case 'ai21':
+      return 'AI21 Labs';
+    case 'zai':
+    case 'zai-org':
+      return 'Zhipu AI (GLM)';
+    case 'writer':
+      return 'Writer';
+    case 'moonshot':
+    case 'moonshotai':
+      return 'Moonshot (Kimi)';
+    case 'minimax':
+    case 'minimaxai':
+      return 'MiniMax';
+    case 'vertex_partner':
+      return 'Model Garden Partner';
     default:
-      return provider;
+      return provider
+        .trim()
+        .replace(/[_-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/\b\w/g, (ch) => ch.toUpperCase());
   }
 }
 

@@ -141,6 +141,16 @@ export interface GatewayDbReadinessResult {
   detail?: string;
 }
 
+export interface LiteLlmPricingHint {
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m?: number | null;
+  thinkingOutputUsdPer1m?: number | null;
+  maxInputTokens?: number | null;
+}
+
+export type LiteLlmPricingHintsMap = Record<string, LiteLlmPricingHint>;
+
 export interface InvokeNativeGenAiResult {
   ok: boolean;
   httpStatus: number;
@@ -182,6 +192,8 @@ export function makeKeyPrefix(rawKey: string): string {
 const GCP_METADATA_IDENTITY_BASE_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity';
 const ID_TOKEN_CACHE_TTL_MS = 45 * 60 * 1000; // 45 minutes (2700s)
+const PRICING_HINTS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const PRICING_HINTS_TIMEOUT_MS = 3_000;
 const METADATA_FETCH_TIMEOUT_MS = 5_000;
 
 export type FetchImpl = typeof fetch;
@@ -284,6 +296,7 @@ export class LiteLlmClient {
   private cachedIdToken: { token: string; audience: string; expiresAtMs: number } | null = null;
   private inflightIdToken: Promise<string> | null = null;
   private cachedServedModels: { expiresAtMs: number; models: Set<string> } | null = null;
+  private cachedPricingHints: { expiresAtMs: number; hints: LiteLlmPricingHintsMap } | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -304,6 +317,10 @@ export class LiteLlmClient {
 
   public invalidateServedModelsCache(): void {
     this.cachedServedModels = null;
+  }
+
+  public invalidatePricingHintsCache(): void {
+    this.cachedPricingHints = null;
   }
 
   /**
@@ -1972,6 +1989,88 @@ export class LiteLlmClient {
         models,
       };
       return models;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Fetches dynamic Vertex AI Model Garden pricing hints from LiteLLM Gateway's bundled
+   * `litellm.model_cost` registry via `GET /agy-internal/pricing-hints` (master-key + Cloud Run
+   * IAM OIDC authenticated, 3s timeout, 10m in-memory cache).
+   * Returns `null` gracefully when Gateway is local/offline, unreachable, or returns non-2xx.
+   */
+  public async fetchPricingHints(
+    opts: { forceRefresh?: boolean } = {},
+  ): Promise<LiteLlmPricingHintsMap | null> {
+    if (!this.isRemote) return null;
+    const nowMs = this.now();
+    if (!opts.forceRefresh && this.cachedPricingHints && nowMs < this.cachedPricingHints.expiresAtMs) {
+      return this.cachedPricingHints.hints;
+    }
+    try {
+      const res = await this.getLiteLlm('/agy-internal/pricing-hints', PRICING_HINTS_TIMEOUT_MS);
+      if (!res.ok) {
+        await res.text().catch(() => '');
+        return null;
+      }
+      const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return null;
+      }
+      const container = (
+        raw.hints && typeof raw.hints === 'object' && !Array.isArray(raw.hints)
+          ? raw.hints
+          : raw.pricingHints && typeof raw.pricingHints === 'object' && !Array.isArray(raw.pricingHints)
+            ? raw.pricingHints
+            : raw.models && typeof raw.models === 'object' && !Array.isArray(raw.models)
+              ? raw.models
+              : raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)
+                ? raw.data
+                : raw
+      ) as Record<string, unknown>;
+
+      const parsed: LiteLlmPricingHintsMap = {};
+      for (const [rawKey, rawVal] of Object.entries(container)) {
+        if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+        const rec = rawVal as Record<string, unknown>;
+        const inputVal = Number(rec.inputUsdPer1m ?? rec.input_usd_per_1m);
+        const outputVal = Number(rec.outputUsdPer1m ?? rec.output_usd_per_1m);
+        if (!Number.isFinite(inputVal) || inputVal < 0 || !Number.isFinite(outputVal) || outputVal < 0) {
+          continue;
+        }
+        const rawCached = rec.cachedInputUsdPer1m ?? rec.cached_input_usd_per_1m;
+        const cachedNum = rawCached !== undefined && rawCached !== null ? Number(rawCached) : null;
+        const rawThinking = rec.thinkingOutputUsdPer1m ?? rec.thinking_output_usd_per_1m;
+        const thinkingNum =
+          rawThinking !== undefined && rawThinking !== null ? Number(rawThinking) : null;
+        const rawMaxInput = rec.maxInputTokens ?? rec.max_input_tokens;
+        const maxInputNum =
+          rawMaxInput !== undefined && rawMaxInput !== null ? Number(rawMaxInput) : null;
+
+        const hint: LiteLlmPricingHint = {
+          inputUsdPer1m: Number(inputVal.toFixed(6)),
+          outputUsdPer1m: Number(outputVal.toFixed(6)),
+          ...(cachedNum !== null && Number.isFinite(cachedNum) && cachedNum >= 0
+            ? { cachedInputUsdPer1m: Number(cachedNum.toFixed(6)) }
+            : {}),
+          ...(thinkingNum !== null && Number.isFinite(thinkingNum) && thinkingNum >= 0
+            ? { thinkingOutputUsdPer1m: Number(thinkingNum.toFixed(6)) }
+            : {}),
+          ...(maxInputNum !== null && Number.isFinite(maxInputNum) && maxInputNum > 0
+            ? { maxInputTokens: Math.floor(maxInputNum) }
+            : {}),
+        };
+        const lowerKey = rawKey.trim().toLowerCase();
+        if (!lowerKey) continue;
+        parsed[lowerKey] = hint;
+      }
+
+      this.cachedPricingHints = {
+        expiresAtMs: this.now() + PRICING_HINTS_CACHE_TTL_MS,
+        hints: parsed,
+      };
+      return parsed;
     } catch {
       return null;
     }

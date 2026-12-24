@@ -33,7 +33,7 @@ export function isInCatalog(modelId: string, existing: readonly ModelCatalogEntr
   return wanted !== '' && existing.some((m) => m.modelId.toLowerCase() === wanted);
 }
 
-const FAMILY_WORD: Record<Exclude<PresetFamilyKey, 'all'>, [ModelProvider, string]> = {
+const LEGACY_FAMILY_WORD: Record<string, [ModelProvider, string]> = {
   gemini: ['google', 'gemini'],
   claude: ['anthropic', 'claude'],
   gpt: ['openai', 'gpt'],
@@ -45,18 +45,29 @@ const FAMILY_WORD: Record<Exclude<PresetFamilyKey, 'all'>, [ModelProvider, strin
 };
 
 export function matchesPresetFamily(preset: ModelGardenPreset, family: PresetFamilyKey): boolean {
-  if (family === 'all') return true;
-  const [provider, word] = FAMILY_WORD[family];
-  const hay = `${preset.modelId} ${preset.displayName} ${preset.provider} ${preset.upstreamModelId}`.toLowerCase();
-  return preset.provider === provider || hay.includes(word);
+  const key = family.trim().toLowerCase();
+  if (!key || key === 'all') return true;
+  const legacy = LEGACY_FAMILY_WORD[key];
+  if (legacy) {
+    const [provider, word] = legacy;
+    const hay = `${preset.modelId} ${preset.displayName} ${preset.provider} ${preset.publisher ?? ''} ${preset.upstreamModelId}`.toLowerCase();
+    return preset.provider === provider || hay.includes(word);
+  }
+  const pub = (preset.publisher ?? '').trim().toLowerCase();
+  return pub === key || preset.provider.toLowerCase() === key;
 }
 
 export function matchesPresetSearch(preset: ModelGardenPreset, search: string): boolean {
   const q = search.trim().toLowerCase();
   if (!q) return true;
-  return [preset.displayName, preset.modelId, preset.upstreamModelId, formatProviderLabel(preset.provider)].some(
-    (text) => text.toLowerCase().includes(q),
-  );
+  return [
+    preset.displayName,
+    preset.modelId,
+    preset.upstreamModelId,
+    preset.publisher ?? '',
+    formatProviderLabel(preset.provider),
+    ...(preset.supportedLocations ?? [preset.defaultLocation]),
+  ].some((text) => text.toLowerCase().includes(q));
 }
 
 export function slugifyModelAlias(raw: string): string {
