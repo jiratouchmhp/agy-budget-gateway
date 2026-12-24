@@ -53,6 +53,69 @@ const OIDC_STATE_TTL_SECONDS = 10 * 60; // 10 minutes
 const OIDC_STATE_ISSUER = 'agy-control-plane';
 const OIDC_STATE_AUDIENCE = 'agy-oidc-state';
 const OIDC_FETCH_TIMEOUT_MS = 8_000;
+const OIDC_JWKS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const OIDC_JWKS_CACHE_MAX_ENTRIES = 64;
+
+type CachedLocalJwks = {
+  jwks: ReturnType<typeof createLocalJWKSet>;
+  expiresAtMs: number;
+};
+
+const oidcJwksCachesByFetch = new WeakMap<FetchImpl, Map<string, CachedLocalJwks>>();
+
+function getOidcJwksCache(fetchImpl: FetchImpl): Map<string, CachedLocalJwks> {
+  let map = oidcJwksCachesByFetch.get(fetchImpl);
+  if (!map) {
+    map = new Map<string, CachedLocalJwks>();
+    oidcJwksCachesByFetch.set(fetchImpl, map);
+  }
+  return map;
+}
+
+async function getCachedOidcJwks(
+  jwksUri: string,
+  fetchImpl: FetchImpl,
+  options: { forceRefresh?: boolean } = {},
+): Promise<{ jwks: ReturnType<typeof createLocalJWKSet>; fromCache: boolean }> {
+  const cache = getOidcJwksCache(fetchImpl);
+  const nowMs = Date.now();
+  if (!options.forceRefresh) {
+    const existing = cache.get(jwksUri);
+    if (existing && nowMs < existing.expiresAtMs) {
+      cache.delete(jwksUri);
+      cache.set(jwksUri, existing);
+      return { jwks: existing.jwks, fromCache: true };
+    }
+  }
+  const jwksRes = await fetchImpl(jwksUri, {
+    method: 'GET',
+    signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
+  });
+  if (!jwksRes.ok) {
+    const err = new Error(`JWKS fetch failed (HTTP ${jwksRes.status})`) as Error & {
+      code?: string;
+    };
+    err.code = 'JWKS_FETCH_FAILED';
+    throw err;
+  }
+  const jwksDoc = (await jwksRes.json()) as JSONWebKeySet;
+  const localJwks = createLocalJWKSet(jwksDoc);
+  if (cache.has(jwksUri)) {
+    cache.delete(jwksUri);
+  } else if (cache.size >= OIDC_JWKS_CACHE_MAX_ENTRIES) {
+    for (const [k, entry] of cache) {
+      if (entry.expiresAtMs <= nowMs) cache.delete(k);
+      if (cache.size < OIDC_JWKS_CACHE_MAX_ENTRIES) break;
+    }
+    while (cache.size >= OIDC_JWKS_CACHE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+  cache.set(jwksUri, { jwks: localJwks, expiresAtMs: nowMs + OIDC_JWKS_CACHE_TTL_MS });
+  return { jwks: localJwks, fromCache: false };
+}
 
 interface OidcDiscoveryDoc {
   issuer?: string;
@@ -787,25 +850,35 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       return failCallback('token_exchange_failed');
     }
 
-    // Fetch JWKS and cryptographically verify id_token signature, issuer, audience, expiry & nonce
+    // Fetch JWKS (15-min TTL bounded cache) and cryptographically verify id_token signature, issuer, audience, expiry & nonce
     const expectedIssuer = doc.issuer || stateData.issuer;
     let verifiedPayload: Record<string, unknown>;
     try {
-      const jwksRes = await fetchImpl(doc.jwks_uri, {
-        method: 'GET',
-        signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
-      });
-      if (!jwksRes.ok) {
+      const fetched = await getCachedOidcJwks(doc.jwks_uri, fetchImpl);
+      try {
+        const { payload } = await jwtVerify(idToken, fetched.jwks, {
+          issuer: expectedIssuer,
+          audience: stateData.clientId,
+        });
+        verifiedPayload = payload as Record<string, unknown>;
+      } catch (verifyErr) {
+        if (!fetched.fromCache) {
+          throw verifyErr;
+        }
+        // Key rotation fallback: refresh cached JWKS once before failing
+        const refreshed = await getCachedOidcJwks(doc.jwks_uri, fetchImpl, {
+          forceRefresh: true,
+        });
+        const { payload } = await jwtVerify(idToken, refreshed.jwks, {
+          issuer: expectedIssuer,
+          audience: stateData.clientId,
+        });
+        verifiedPayload = payload as Record<string, unknown>;
+      }
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'JWKS_FETCH_FAILED') {
         return failCallback('jwks_failed');
       }
-      const jwksDoc = (await jwksRes.json()) as JSONWebKeySet;
-      const localJwks = createLocalJWKSet(jwksDoc);
-      const { payload } = await jwtVerify(idToken, localJwks, {
-        issuer: expectedIssuer,
-        audience: stateData.clientId,
-      });
-      verifiedPayload = payload as Record<string, unknown>;
-    } catch {
       return failCallback('invalid_id_token');
     }
 

@@ -180,6 +180,21 @@ export function activeView(route: Route): string | null {
   return route.view ?? defaultView(route.page);
 }
 
+/**
+ * Intersects the route's requested view with the views allowed for the current role.
+ * Prevents mounting unauthorized default sub-views (and firing 403 storms) before a
+ * route redirect effect runs.
+ */
+export function resolveActiveView(
+  route: Route,
+  views: readonly PageView[],
+  fallback = '',
+): string {
+  const raw = activeView(route);
+  if (raw && views.some((v) => v.id === raw)) return raw;
+  return views[0]?.id ?? fallback;
+}
+
 export function normalizeRoute(input: RouteInput): Route {
   const known = PAGES[input.page].views.some((v) => v.id === input.view);
   const view = known && input.view !== defaultView(input.page) ? (input.view as string) : null;

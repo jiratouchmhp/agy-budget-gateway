@@ -9,10 +9,11 @@ import {
   type FinOpsAnomalyStatus,
   type ModelCatalogEntry,
 } from '@agy/shared';
-import { Gauge, RefreshCw, Zap } from 'lucide-react';
+import { Download, Gauge, RefreshCw, Zap } from 'lucide-react';
 import {
   acknowledgeAllBudgetAlerts,
   acknowledgeBudgetAlert,
+  buildBudgetAlertsExportCsvUrl,
   getBudgetAlerts,
   listFinOpsAnomalies,
   updateFinOpsAnomalyStatus,
@@ -31,11 +32,80 @@ import { AlertList, AnomalyList, anomalyStatus } from './AlertLists';
 import { AuditTopRow, FilterRow, FilterSelect } from './AuditControls';
 import { DayChartCard } from './DayChartCard';
 import { RANGE_DAYS, anomalyDay, auditWindow, buildModelNameMap, dayOf, lastDays } from './auditUtils';
-import { useAuditFilters } from './useAuditFilters';
+import { useAuditFilters, usePage } from './useAuditFilters';
 
 const ALERT_LIMIT = 200;
 const ANOMALY_LIMIT = 100;
 const isOpenAnomaly = (a: FinOpsAnomaly) => a.status === 'open' || a.status === 'acked';
+
+function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  let str = String(value);
+  if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
+  return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
+
+function downloadAlertsCsv(alerts: readonly BudgetAlertEvent[], anomalies: readonly FinOpsAnomaly[]) {
+  const header = [
+    'kind',
+    'event_ts',
+    'scope_type',
+    'scope_name',
+    'user_email',
+    'model',
+    'threshold_or_severity',
+    'spend_usd',
+    'limit_or_baseline_usd',
+    'action_or_status',
+    'acknowledged',
+  ];
+  const lines = [header.join(',')];
+  for (const a of alerts) {
+    lines.push(
+      [
+        'budget_alert',
+        a.eventTs,
+        a.scopeType,
+        a.scopeName,
+        a.userEmail ?? '',
+        a.requestedModel,
+        `${a.thresholdPct}%`,
+        a.spendUsd.toFixed(4),
+        a.effectiveLimitUsd.toFixed(4),
+        a.actionTaken,
+        a.acknowledged ? 'true' : 'false',
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+  }
+  for (const an of anomalies) {
+    lines.push(
+      [
+        'spend_anomaly',
+        an.detectedAt,
+        an.scopeType,
+        an.scopeName,
+        '',
+        '',
+        an.severity,
+        an.observedUsd.toFixed(4),
+        an.baselineUsd.toFixed(4),
+        an.status,
+        an.status === 'open' ? 'false' : 'true',
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+  }
+  const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `agy-audit-alerts-${new Date().toISOString().slice(0, 10)}.csv`;
+  link.click();
+  URL.revokeObjectURL(url);
+}
 
 export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry[] }) {
   const { access, refreshInbox } = useSession();
@@ -51,7 +121,45 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
     !access.role || access.role === 'org_admin' || access.role === 'bu_admin' || access.role === 'security_auditor';
   const canRunSweep = !access.role || access.role === 'org_admin';
 
-  const alertLoad = useLoad('alerts', () => getBudgetAlerts({ limit: ALERT_LIMIT }), 'The budget alerts could not be read.');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [alertPageSize, setAlertPageSize] = useState(25);
+  const alertFilterKey = JSON.stringify([q, status, range, day, fromDate, toDate]);
+  const [alertPage, setAlertPage] = usePage(alertFilterKey);
+
+  const effectiveBounds = useMemo(() => {
+    const base = auditWindow(range, day, timeZone);
+    return {
+      from: fromDate ? `${fromDate}T00:00:00.000Z` : base.from,
+      to: toDate ? `${toDate}T23:59:59.999Z` : base.to,
+    };
+  }, [range, day, timeZone, fromDate, toDate]);
+
+  const alertLoad = useLoad(
+    `alerts:${JSON.stringify([effectiveBounds.from, effectiveBounds.to])}`,
+    () =>
+      getBudgetAlerts({
+        limit: ALERT_LIMIT,
+        from: effectiveBounds.from,
+        to: effectiveBounds.to,
+      }),
+    'The budget alerts could not be read.',
+  );
+  const pagedAlertLoad = useLoad(
+    `alerts-page:${JSON.stringify([status, q, effectiveBounds.from, effectiveBounds.to, alertPage, alertPageSize])}`,
+    () =>
+      getBudgetAlerts({
+        page: alertPage,
+        pageSize: alertPageSize,
+        limit: alertPageSize,
+        search: q.trim() || undefined,
+        acknowledged: status === 'open' ? false : status === 'closed' ? true : undefined,
+        from: effectiveBounds.from,
+        to: effectiveBounds.to,
+      }),
+    'The budget alerts could not be read.',
+    true,
+  );
   const anomalyLoad = useLoad(
     'anomalies',
     (signal) => listFinOpsAnomalies({ status: 'all', limit: ANOMALY_LIMIT }, { signal }),
@@ -169,10 +277,16 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
 
   // The period first, for the charts. Then the other filters, for the lists.
   const { periodAlerts, periodAnomalies } = useMemo(() => {
-    const from = Date.parse(auditWindow(range, null, timeZone).from ?? '');
-    const isIn = (iso: string) => !Number.isFinite(from) || Date.parse(iso) >= from;
+    const from = Date.parse(effectiveBounds.from ?? '');
+    const to = Date.parse(effectiveBounds.to ?? '');
+    const isIn = (iso: string) => {
+      const ms = Date.parse(iso);
+      if (Number.isFinite(from) && ms < from) return false;
+      if (Number.isFinite(to) && ms > to) return false;
+      return true;
+    };
     return { periodAlerts: alerts.filter((a) => isIn(a.eventTs)), periodAnomalies: anomalies.filter((a) => isIn(a.detectedAt)) };
-  }, [alerts, anomalies, range, timeZone]);
+  }, [alerts, anomalies, effectiveBounds.from, effectiveBounds.to]);
 
   const search = q.trim().toLowerCase();
   const matches = (...texts: Array<string | null>) => !search || texts.join(' ').toLowerCase().includes(search);
@@ -181,6 +295,26 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
       (!status || a.acknowledged === (status === 'closed')) &&
       (!day || dayOf(a.eventTs, timeZone) === day) &&
       matches(a.scopeName, a.scopeId, a.requestedModel, a.userEmail, a.actionTaken),
+  );
+  const serverPagedAlerts = useMemo(() => {
+    const raw = pagedAlertLoad.data?.alerts ?? [];
+    return raw.map((a) => (acked === 'all' || acked.has(a.alertId) ? { ...a, acknowledged: true } : a));
+  }, [pagedAlertLoad.data, acked]);
+  const useServerAlertPage = Boolean(pagedAlertLoad.data);
+  const displayedAlerts = useServerAlertPage
+    ? serverPagedAlerts
+    : shownAlerts.slice((alertPage - 1) * alertPageSize, alertPage * alertPageSize);
+  const displayedAlertTotal = useServerAlertPage ? (pagedAlertLoad.data?.total ?? 0) : shownAlerts.length;
+  const displayedAlertPages = Math.max(1, Math.ceil(displayedAlertTotal / alertPageSize));
+  const serverAlertsExportHref = useMemo(
+    () =>
+      buildBudgetAlertsExportCsvUrl({
+        search: q.trim() || undefined,
+        acknowledged: status === 'open' ? false : status === 'closed' ? true : undefined,
+        from: effectiveBounds.from,
+        to: effectiveBounds.to,
+      }),
+    [q, status, effectiveBounds.from, effectiveBounds.to],
   );
   const shownAnomalies = periodAnomalies.filter(
     (a) =>
@@ -217,6 +351,28 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
           Waiting in Inbox
         </Link>
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          {kind === 'budget' || shownAnomalies.length === 0 || displayedAlertTotal > shownAlerts.length ? (
+            <a
+              href={serverAlertsExportHref}
+              download
+              data-testid="audit-alerts-export-csv"
+              className="ledger-btn-secondary"
+            >
+              <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Export CSV
+            </a>
+          ) : (
+            <button
+              type="button"
+              data-testid="audit-alerts-export-csv"
+              disabled={shownAlerts.length === 0 && shownAnomalies.length === 0}
+              onClick={() => downloadAlertsCsv(shownAlerts, shownAnomalies)}
+              className="ledger-btn-secondary"
+            >
+              <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Export CSV
+            </button>
+          )}
           {canRunSweep ? (
             <button
               type="button"
@@ -352,6 +508,40 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
                 ]}
                 onChange={(next) => filters.set({ status: next })}
               />
+              <label className="inline-flex items-center gap-1.5 text-caption text-mid">
+                <span>From</span>
+                <input
+                  type="date"
+                  aria-label="Filter alerts from date"
+                  data-testid="audit-alerts-from-date"
+                  value={fromDate}
+                  onChange={(e) => setFromDate(e.target.value)}
+                  className="ledger-input h-9 w-auto font-mono-tabular text-small"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-caption text-mid">
+                <span>To</span>
+                <input
+                  type="date"
+                  aria-label="Filter alerts to date"
+                  data-testid="audit-alerts-to-date"
+                  value={toDate}
+                  onChange={(e) => setToDate(e.target.value)}
+                  className="ledger-input h-9 w-auto font-mono-tabular text-small"
+                />
+              </label>
+              {fromDate || toDate ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFromDate('');
+                    setToDate('');
+                  }}
+                  className="ledger-btn-secondary ledger-btn-sm"
+                >
+                  Clear dates
+                </button>
+              ) : null}
             </FilterRow>
       )}
 
@@ -364,15 +554,26 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             tone="hot"
             title="Budget limits"
             testId="gateway-alerts-table"
-            finding={alertLoad.data ? `**${countOf(shownAlerts.length, 'alert', 'alerts')}**${filters.hasFilters ? ' match' : ', newest first'}.` : null}
+            finding={alertLoad.data ? `**${countOf(displayedAlertTotal, 'alert', 'alerts')}**${filters.hasFilters || fromDate || toDate ? ' match' : ', newest first'}.` : null}
             info="Sent when a person, team, unit or the organization passes one of the limits set in Guardrails."
           >
             <AlertList
-              load={alertLoad}
-              alerts={shownAlerts}
+              load={useServerAlertPage ? pagedAlertLoad : alertLoad}
+              alerts={displayedAlerts}
               modelNames={modelNames}
               timeZone={timeZone}
-              filterKey={JSON.stringify([q, status, range, day])}
+              filterKey={alertFilterKey}
+              serverPagination={{
+                page: alertPage,
+                pageSize: alertPageSize,
+                total: displayedAlertTotal,
+                totalPages: displayedAlertPages,
+                onPageChange: setAlertPage,
+                onPageSizeChange: (size) => {
+                  setAlertPageSize(size);
+                  setAlertPage(1);
+                },
+              }}
               canAcknowledge={canAckBudgetAlerts}
               busyId={ackingId}
               onAcknowledge={(alert) => void handleAckAlert(alert)}

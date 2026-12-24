@@ -34,6 +34,10 @@ func (s *darwinKeychainStore) hasKeychainDir() bool {
 	return err == nil && info.IsDir()
 }
 
+func (s *darwinKeychainStore) refreshLockPath() string {
+	return DefaultRefreshLockPath(s.homeDir)
+}
+
 func (s *darwinKeychainStore) BackendName() string {
 	if s.hasKeychainDir() {
 		return "macos-keychain"

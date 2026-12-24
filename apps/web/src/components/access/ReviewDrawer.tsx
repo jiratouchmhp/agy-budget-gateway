@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { countOf } from '@agy/shared';
 import { Check, ShieldOff, UserMinus } from 'lucide-react';
 import {
+  ApiError,
+  bulkDecideAccessReviewItems,
   decideAccessReviewItem,
   getAccessReviewCampaign,
+  listAccessReviewItems,
   type EnrichedAccessReviewItem,
   type EnrichedAccessReviewWithItems,
+  type PaginatedAccessReviewItemsResponse,
 } from '../../api/client';
 import { formatDisplayCurrency, formatRoleLabel, pluralize } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
@@ -36,7 +40,7 @@ export const REVIEW_PARTS = [
 const TONES: Record<Decision, Tone> = { certify: 'good', downgrade: 'warn', revoke: 'bad', pending: 'plain' };
 const PAGE_SIZE = 25;
 
-/** Everyone in one access review, with the decision for each. */
+/** Everyone in one access review, with server pagination and bulk certification/revocation. */
 export function ReviewDrawer({
   reviewId,
   started,
@@ -53,14 +57,29 @@ export function ReviewDrawer({
 }) {
   const { pushToast } = useToast();
   const [review, setReview] = useState<EnrichedAccessReviewWithItems | null>(null);
+  const [serverItems, setServerItems] = useState<PaginatedAccessReviewItemsResponse | null>(null);
+  const [serverItemsSupported, setServerItemsSupported] = useState(true);
+  const [itemsLoading, setItemsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [filter, setFilter] = useState<'all' | Decision>('all');
   const [page, setPage] = useState(1);
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkConfirm, setBulkConfirm] = useState<'certify' | 'revoke' | null>(null);
   const [toConfirm, setToConfirm] = useState<{ item: EnrichedAccessReviewItem; decision: 'downgrade' | 'revoke' } | null>(null);
 
-  const load = useCallback(async (id: string, isCurrent: () => boolean) => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const loadCampaign = useCallback(async (id: string, isCurrent: () => boolean) => {
     setError(null);
     try {
       const full = await getAccessReviewCampaign(id);
@@ -70,25 +89,73 @@ export function ReviewDrawer({
     }
   }, []);
 
+  const loadServerPage = useCallback(
+    async (id: string, opts: { page: number; status: 'all' | Decision; search: string }, isCurrent: () => boolean) => {
+      setItemsLoading(true);
+      try {
+        const res = await listAccessReviewItems(id, {
+          page: opts.page,
+          pageSize: PAGE_SIZE,
+          status: opts.status,
+          search: opts.search || undefined,
+        });
+        if (isCurrent()) {
+          setServerItems(res);
+          setServerItemsSupported(true);
+        }
+      } catch (err) {
+        if (!isCurrent()) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setServerItemsSupported(false);
+          setServerItems(null);
+        }
+      } finally {
+        if (isCurrent()) setItemsLoading(false);
+      }
+    },
+    [],
+  );
+
   const startedRef = useRef(started);
   startedRef.current = started;
   useEffect(() => {
     setReview(null);
+    setServerItems(null);
+    setServerItemsSupported(true);
     setError(null);
     setSearch('');
+    setDebouncedSearch('');
     setFilter('all');
     setPage(1);
+    setSelectedIds(new Set());
     if (!reviewId) return;
     if (startedRef.current?.reviewId === reviewId) {
       setReview(startedRef.current);
       return;
     }
     let current = true;
-    void load(reviewId, () => current);
+    void loadCampaign(reviewId, () => current);
     return () => {
       current = false;
     };
-  }, [reviewId, load]);
+  }, [reviewId, loadCampaign]);
+
+  useEffect(() => {
+    if (!reviewId || !serverItemsSupported) return;
+    let current = true;
+    void loadServerPage(reviewId, { page, status: filter, search: debouncedSearch }, () => current);
+    return () => {
+      current = false;
+    };
+  }, [reviewId, serverItemsSupported, page, filter, debouncedSearch, loadServerPage]);
+
+  const refreshAll = useCallback(async () => {
+    if (!reviewId) return;
+    await loadCampaign(reviewId, () => true);
+    if (serverItemsSupported) {
+      await loadServerPage(reviewId, { page, status: filter, search: debouncedSearch }, () => true);
+    }
+  }, [reviewId, loadCampaign, serverItemsSupported, loadServerPage, page, filter, debouncedSearch]);
 
   async function decide(item: EnrichedAccessReviewItem, decision: Change) {
     if (!review || !canWrite) return;
@@ -99,7 +166,17 @@ export function ReviewDrawer({
         ...(decision === 'downgrade' ? { newRole: 'developer' } : {}),
       });
       setToConfirm(null);
-      setReview(res.review ?? (await getAccessReviewCampaign(review.reviewId)));
+      setSelectedIds((prev) => {
+        if (!prev.has(item.itemId)) return prev;
+        const next = new Set(prev);
+        next.delete(item.itemId);
+        return next;
+      });
+      if (res.review) setReview(res.review);
+      else await loadCampaign(review.reviewId, () => true);
+      if (serverItemsSupported) {
+        await loadServerPage(review.reviewId, { page, status: filter, search: debouncedSearch }, () => true);
+      }
       pushToast({
         variant: decision === 'revoke' ? 'warning' : 'success',
         title:
@@ -121,13 +198,79 @@ export function ReviewDrawer({
     }
   }
 
+  async function runBulkDecision(decision: 'certify' | 'revoke') {
+    if (!review || !canWrite || selectedIds.size === 0) return;
+    const itemIds = Array.from(selectedIds);
+    setBulkBusy(true);
+    try {
+      let decidedCount = 0;
+      let skippedCount = 0;
+      let revokedKeysCount = 0;
+      let revokedDevicesCount = 0;
+      try {
+        const res = await bulkDecideAccessReviewItems(review.reviewId, {
+          itemIds,
+          decision,
+        });
+        decidedCount = res.updatedCount ?? res.decidedCount ?? 0;
+        skippedCount = res.skippedCount ?? 0;
+        revokedKeysCount = res.revokedKeysCount ?? 0;
+        revokedDevicesCount = res.revokedDevicesCount ?? 0;
+        if (res.review) {
+          setReview((prev) => (prev ? { ...prev, ...res.review, items: prev.items } : prev));
+        }
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 404)) throw err;
+        // Graceful fallback when backend bulk endpoint is not yet deployed.
+        for (const itemId of itemIds) {
+          const single = await decideAccessReviewItem(review.reviewId, itemId, { decision });
+          decidedCount += 1;
+          revokedKeysCount += single.revokedKeysCount ?? 0;
+          revokedDevicesCount += single.revokedDevicesCount ?? 0;
+        }
+      }
+      setBulkConfirm(null);
+      setSelectedIds(new Set());
+      await refreshAll();
+      pushToast({
+        variant: decision === 'revoke' ? 'warning' : 'success',
+        title:
+          decision === 'certify'
+            ? `Certified ${pluralize(decidedCount, 'person', 'people')}`
+            : `Revoked access for ${pluralize(decidedCount, 'person', 'people')}`,
+        description:
+          decision === 'revoke'
+            ? `${pluralize(revokedKeysCount, 'key')} and ${pluralize(revokedDevicesCount, 'laptop')} revoked.${skippedCount > 0 ? ` ${pluralize(skippedCount, 'item')} skipped.` : ''}`
+            : skippedCount > 0
+              ? `Recorded in the audit log (${pluralize(skippedCount, 'item')} skipped).`
+              : 'All selected decisions are recorded in the audit log.',
+      });
+      onDecided();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Bulk decision could not complete',
+        description: err instanceof Error ? err.message : 'Try again in a moment.',
+      });
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
   const counts = useMemo(() => {
     const byDecision = new Map<Decision, number>();
+    if (serverItems?.counts) {
+      for (const p of REVIEW_PARTS) {
+        const n = serverItems.counts[p.id];
+        if (typeof n === 'number') byDecision.set(p.id, n);
+      }
+      return byDecision;
+    }
     for (const i of review?.items ?? []) byDecision.set(i.decision, (byDecision.get(i.decision) ?? 0) + 1);
     return byDecision;
-  }, [review]);
+  }, [review, serverItems]);
 
-  const shown = useMemo(() => {
+  const fallbackShown = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (review?.items ?? []).filter(
       (i) =>
@@ -135,10 +278,50 @@ export function ReviewDrawer({
         `${i.displayName} ${i.userEmail} ${i.currentRole} ${formatRoleLabel(i.currentRole)}`.toLowerCase().includes(q),
     );
   }, [review, search, filter]);
-  const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
+
+  const usingServer = serverItemsSupported && serverItems !== null;
+  const totalFiltered = usingServer ? serverItems.total : fallbackShown.length;
+  const pages = usingServer ? Math.max(1, serverItems.totalPages) : Math.max(1, Math.ceil(fallbackShown.length / PAGE_SIZE));
   const at = Math.min(page, pages);
-  const total = review?.items.length ?? 0;
+  const pageItems = usingServer
+    ? serverItems.items
+    : fallbackShown.slice((at - 1) * PAGE_SIZE, at * PAGE_SIZE);
+  const total =
+    review?.totalItems ??
+    Array.from(counts.values()).reduce((sum, n) => sum + n, 0) ??
+    review?.items.length ??
+    0;
+
+  const pendingOnPage = useMemo(
+    () => pageItems.filter((item) => item.decision === 'pending'),
+    [pageItems],
+  );
+  const allPendingOnPageSelected =
+    pendingOnPage.length > 0 && pendingOnPage.every((item) => selectedIds.has(item.itemId));
+
+  function toggleItemSelection(itemId: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  }
+
+  function toggleSelectAllOnPage() {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allPendingOnPageSelected) {
+        for (const item of pendingOnPage) next.delete(item.itemId);
+      } else {
+        for (const item of pendingOnPage) next.add(item.itemId);
+      }
+      return next;
+    });
+  }
+
   const confirming = toConfirm && savingId === toConfirm.item.itemId;
+  const campaignOpen = review?.status !== 'completed' && review?.status !== 'canceled';
 
   return (
     <>
@@ -151,7 +334,7 @@ export function ReviewDrawer({
         testId="access-review-detail-drawer"
       >
         {error && !review ? (
-          <LoadError what="Access review" detail={error} onRetry={() => reviewId && void load(reviewId, () => true)} />
+          <LoadError what="Access review" detail={error} onRetry={() => reviewId && void loadCampaign(reviewId, () => true)} />
         ) : !review ? (
           <div className="space-y-3" aria-busy="true">
             <Skeleton className="h-16 w-full" />
@@ -206,13 +389,69 @@ export function ReviewDrawer({
               />
             </div>
 
-            {shown.length === 0 ? (
+            {canWrite && campaignOpen && selectedIds.size > 0 ? (
+              <div
+                data-testid="access-review-bulk-bar"
+                className="anim-fade flex flex-wrap items-center justify-between gap-2 rounded-xl border border-plot/30 bg-accent-subtle px-3.5 py-2.5 text-small"
+              >
+                <span className="font-medium text-ink">
+                  {pluralize(selectedIds.size, 'person', 'people')} selected
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="btn-bulk-certify-review-items"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkDecision('certify')}
+                    className="ledger-btn-primary ledger-btn-sm"
+                  >
+                    <Check className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                    {bulkBusy ? 'Saving…' : 'Certify selected'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-bulk-revoke-review-items"
+                    disabled={bulkBusy}
+                    onClick={() => setBulkConfirm('revoke')}
+                    className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
+                  >
+                    <ShieldOff className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    Revoke selected
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() => setSelectedIds(new Set())}
+                    className="text-small text-mid hover:text-ink"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {pageItems.length === 0 && !itemsLoading ? (
               <EmptyArt size="sm" scene="search" title="No people match this filter" />
             ) : (
-              <div className="overflow-hidden rounded-xl border border-line bg-card">
+              <div className="overflow-hidden rounded-xl border border-line bg-card" aria-busy={itemsLoading || undefined}>
+                {canWrite && campaignOpen && pendingOnPage.length > 0 ? (
+                  <div className="flex items-center justify-between gap-2 border-b border-line bg-head/60 px-4 py-2 text-caption text-mid">
+                    <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink">
+                      <input
+                        type="checkbox"
+                        data-testid="access-review-select-all-page"
+                        checked={allPendingOnPageSelected}
+                        onChange={toggleSelectAllOnPage}
+                        className="size-4 accent-plot"
+                      />
+                      Select all waiting on this page ({pendingOnPage.length})
+                    </label>
+                  </div>
+                ) : null}
                 <ul className="divide-y divide-line">
-                  {shown.slice((at - 1) * PAGE_SIZE, at * PAGE_SIZE).map((item) => {
+                  {pageItems.map((item) => {
                     const saving = savingId === item.itemId;
+                    const isPending = item.decision === 'pending';
                     const facts = [
                       formatRoleLabel(item.currentRole),
                       pluralize(item.activeDeviceCount, 'laptop'),
@@ -229,6 +468,17 @@ export function ReviewDrawer({
                         data-testid={`access-review-item-${item.itemId}`}
                         className="flex flex-wrap items-center gap-3 px-4 py-3 transition-colors hover:bg-row-hover"
                       >
+                        {canWrite && campaignOpen ? (
+                          <input
+                            type="checkbox"
+                            data-testid={`access-review-select-${item.itemId}`}
+                            aria-label={`Select ${item.displayName}`}
+                            disabled={!isPending || bulkBusy}
+                            checked={selectedIds.has(item.itemId)}
+                            onChange={() => toggleItemSelection(item.itemId)}
+                            className="size-4 shrink-0 accent-plot disabled:opacity-30"
+                          />
+                        ) : null}
                         <Face name={item.displayName} size={34} />
                         <div className="min-w-0 flex-1 basis-52">
                           <p className="flex flex-wrap items-center gap-2 text-body font-medium text-ink">
@@ -244,12 +494,12 @@ export function ReviewDrawer({
                           </p>
                           <p className="text-caption text-mid">{facts.join(' · ')}</p>
                         </div>
-                        {canWrite ? (
+                        {canWrite && campaignOpen && isPending ? (
                           <div className="flex shrink-0 items-center gap-1">
                             <button
                               type="button"
                               data-testid={`btn-certify-${item.itemId}`}
-                              disabled={saving}
+                              disabled={saving || bulkBusy}
                               onClick={() => void decide(item, 'certify')}
                               className="ledger-btn-secondary ledger-btn-sm"
                             >
@@ -267,7 +517,7 @@ export function ReviewDrawer({
                                         label: 'Reduce to developer',
                                         hint: 'Takes away admin or manager access',
                                         icon: UserMinus,
-                                        disabled: saving,
+                                        disabled: saving || bulkBusy,
                                         onSelect: () => setToConfirm({ item, decision: 'downgrade' }),
                                       },
                                     ]
@@ -278,7 +528,7 @@ export function ReviewDrawer({
                                   hint: 'Suspends the account, revokes keys and laptops',
                                   icon: ShieldOff,
                                   danger: true,
-                                  disabled: saving,
+                                  disabled: saving || bulkBusy,
                                   onSelect: () => setToConfirm({ item, decision: 'revoke' }),
                                 },
                               ]}
@@ -289,8 +539,15 @@ export function ReviewDrawer({
                     );
                   })}
                 </ul>
-                {shown.length > PAGE_SIZE ? (
-                  <PaginationBar page={at} pageSize={PAGE_SIZE} total={shown.length} totalPages={pages} itemLabel="people" onPageChange={setPage} />
+                {totalFiltered > PAGE_SIZE || page > 1 ? (
+                  <PaginationBar
+                    page={at}
+                    pageSize={PAGE_SIZE}
+                    total={totalFiltered}
+                    totalPages={pages}
+                    itemLabel="people"
+                    onPageChange={setPage}
+                  />
                 ) : null}
               </div>
             )}
@@ -339,6 +596,37 @@ export function ReviewDrawer({
                 records it.
               </>
             )}
+          </p>
+        </Dialog>
+      ) : null}
+
+      {bulkConfirm === 'revoke' ? (
+        <Dialog
+          title={`Revoke access for ${pluralize(selectedIds.size, 'person', 'people')}?`}
+          icon={ShieldOff}
+          tone="bad"
+          busy={bulkBusy}
+          onClose={() => setBulkConfirm(null)}
+          testId="access-review-bulk-confirm-dialog"
+          footer={
+            <>
+              <button type="button" disabled={bulkBusy} onClick={() => setBulkConfirm(null)} className="ledger-btn-secondary">
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="btn-confirm-bulk-revoke"
+                disabled={bulkBusy}
+                onClick={() => void runBulkDecision('revoke')}
+                className="ledger-btn-danger"
+              >
+                {bulkBusy ? 'Revoking…' : `Revoke ${pluralize(selectedIds.size, 'person', 'people')}`}
+              </button>
+            </>
+          }
+        >
+          <p className="text-body text-mid">
+            This suspends all {pluralize(selectedIds.size, 'selected account')} and revokes their active keys and enrolled laptops immediately.
           </p>
         </Dialog>
       ) : null}

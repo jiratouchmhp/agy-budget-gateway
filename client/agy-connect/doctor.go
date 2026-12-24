@@ -278,7 +278,9 @@ func doctorCheckLocalProxy(port int, creds *StoredCredentials, fetchHealth func(
 	}
 	if health.LastErrorCode != "" {
 		switch strings.ToUpper(health.LastErrorCode) {
-		case "DEVICE_REVOKED", "COHORT_EXPIRED", "USER_INACTIVE", "TOKEN_REUSE_DETECTED", "BROKER_DISABLED":
+		case "DEVICE_REVOKED", "COHORT_EXPIRED", "USER_INACTIVE", "TOKEN_REUSE_DETECTED", "BROKER_DISABLED",
+			"LOCAL_AUTH_DISABLED", "TEAM_INACTIVE", "DEVICE_NOT_FOUND",
+			"CLIENT_VERSION_UNSUPPORTED", "CLIENT_UPGRADE_REQUIRED":
 			check.Status = DoctorStatusFail
 			check.Message = fmt.Sprintf("reachable at http://127.0.0.1:%d (device=%s), but last broker error is %s: %s", port, health.DeviceID, health.LastErrorCode, health.LastErrorMessage)
 			return check
@@ -287,6 +289,15 @@ func doctorCheckLocalProxy(port int, creds *StoredCredentials, fetchHealth func(
 			check.Message = fmt.Sprintf("reachable at http://127.0.0.1:%d (device=%s), recent warning %s: %s", port, health.DeviceID, health.LastErrorCode, health.LastErrorMessage)
 			return check
 		}
+	}
+	if health.UpgradeRequired {
+		check.Status = DoctorStatusWarn
+		hint := health.UpgradeHint
+		if hint == "" {
+			hint = fmt.Sprintf("client upgrade recommended (min version %s)", health.MinClientVersion)
+		}
+		check.Message = fmt.Sprintf("reachable at http://127.0.0.1:%d (device=%s), %s", port, health.DeviceID, hint)
+		return check
 	}
 
 	check.Status = DoctorStatusPass

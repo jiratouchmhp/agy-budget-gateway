@@ -2796,6 +2796,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_access_reviews_status ON access_reviews (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_review ON access_review_items (review_id, decision);
+      CREATE INDEX IF NOT EXISTS idx_pg_users_bu_status ON users (bu_id, status);
+      CREATE INDEX IF NOT EXISTS idx_pg_users_team_status ON users (team_id, status);
+      CREATE INDEX IF NOT EXISTS idx_pg_users_status ON users (status);
+      CREATE INDEX IF NOT EXISTS idx_pg_users_idp_provider_subject ON users (idp_provider, idp_subject);
+      CREATE INDEX IF NOT EXISTS idx_pg_users_lower_email ON users (LOWER(email));
+      CREATE INDEX IF NOT EXISTS idx_pg_topups_status_created ON topup_requests (status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_topups_scope ON topup_requests (scope_type, scope_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_topups_status_expires ON topup_requests (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_teams_bu_id ON teams (bu_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_bus_org_id ON business_units (org_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_alerts_ack_ts ON budget_alerts (acknowledged, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_alerts_scope ON budget_alerts (scope_type, scope_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_trace_id ON finops_events (trace_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_soc_bu_ts ON soc_audit_events (bu_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_soc_trace_id ON soc_audit_events (trace_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_soc_request_id ON soc_audit_events (request_id);
     `;
       const lockClient = this.bootstrapLockClient.getStore();
       if (lockClient) {
@@ -3256,6 +3272,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     teamId?: string;
     status?: UserStatus;
+    limit?: number;
   }): Promise<User[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -3276,11 +3293,69 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`status = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limitSql =
+      typeof filter?.limit === 'number' && filter.limit > 0
+        ? ` LIMIT ${Math.floor(filter.limit)}`
+        : '';
     const res = await this.query(
-      `SELECT * FROM users ${where} ORDER BY display_name ASC`,
+      `SELECT * FROM users ${where} ORDER BY display_name ASC${limitSql}`,
       params,
     );
     return res.rows.map(mapUserRow);
+  }
+
+  public async countUsersByTeamAndStatus(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+  }): Promise<Array<{ teamId: string; status: UserStatus; count: number }>> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.orgId) {
+      params.push(filter.orgId);
+      clauses.push(`org_id = $${params.length}`);
+    }
+    if (filter?.buId) {
+      params.push(filter.buId);
+      clauses.push(`bu_id = $${params.length}`);
+    }
+    if (filter?.teamId) {
+      params.push(filter.teamId);
+      clauses.push(`team_id = $${params.length}`);
+    }
+    if (filter?.userId) {
+      params.push(filter.userId);
+      clauses.push(`user_id::text = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await this.query(
+      `SELECT team_id, status, COUNT(*)::int AS cnt
+       FROM users
+       ${where}
+       GROUP BY team_id, status`,
+      params,
+    );
+    return res.rows.map((r) => ({
+      teamId: String(r.team_id),
+      status: String(r.status || 'active') as UserStatus,
+      count: Math.round(toNum(r.cnt, 0)),
+    }));
+  }
+
+  public async bulkUpdateUsersLastIdpSyncAt(
+    userIds: readonly string[],
+    syncedAt: string,
+  ): Promise<number> {
+    const uniqueIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+    const res = await this.query(
+      `UPDATE users
+       SET last_idp_sync_at = $1::timestamptz, updated_at = $1::timestamptz
+       WHERE user_id::text = ANY($2::text[])`,
+      [syncedAt, uniqueIds],
+    );
+    return res.rowCount ?? 0;
   }
 
   public async listIdentityConflictUsers(): Promise<User[]> {
@@ -3826,6 +3901,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   // Budget Policies
   public async listBudgetPolicies(): Promise<BudgetPolicy[]> {
     const res = await this.query('SELECT * FROM budget_policies');
+    return res.rows.map(mapPolicyRow);
+  }
+
+  public async listBudgetPoliciesByScopeIds(
+    scopeType: ScopeType,
+    scopeIds: readonly string[],
+  ): Promise<BudgetPolicy[]> {
+    const uniqueIds = Array.from(new Set(scopeIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const res = await this.query(
+      'SELECT * FROM budget_policies WHERE scope_type = $1 AND scope_id = ANY($2::text[])',
+      [scopeType, uniqueIds],
+    );
     return res.rows.map(mapPolicyRow);
   }
 
@@ -6269,22 +6357,41 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     });
   }
 
-  public async listUserIdentities(userId?: string): Promise<UserIdentityLink[]> {
-    const res = userId
-      ? await this.query(
-          `SELECT ui.*, s.name AS source_name
-           FROM user_identities ui
-           LEFT JOIN idp_sources s ON s.source_id = ui.source_id
-           WHERE ui.user_id::text = $1
-           ORDER BY ui.is_authoritative DESC, ui.created_at ASC`,
-          [userId],
-        )
-      : await this.query(
-          `SELECT ui.*, s.name AS source_name
-           FROM user_identities ui
-           LEFT JOIN idp_sources s ON s.source_id = ui.source_id
-           ORDER BY ui.user_id::text ASC, ui.is_authoritative DESC, ui.created_at ASC`,
-        );
+  public async listUserIdentities(
+    userIdOrFilter?: string | { userIds?: readonly string[] },
+  ): Promise<UserIdentityLink[]> {
+    if (typeof userIdOrFilter === 'string') {
+      const res = await this.query(
+        `SELECT ui.*, s.name AS source_name
+         FROM user_identities ui
+         LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+         WHERE ui.user_id::text = $1
+         ORDER BY ui.is_authoritative DESC, ui.created_at ASC`,
+        [userIdOrFilter],
+      );
+      return res.rows.map(mapUserIdentityRow);
+    }
+    if (userIdOrFilter && Array.isArray(userIdOrFilter.userIds)) {
+      const uniqueIds = Array.from(
+        new Set(userIdOrFilter.userIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (uniqueIds.length === 0) return [];
+      const res = await this.query(
+        `SELECT ui.*, s.name AS source_name
+         FROM user_identities ui
+         LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+         WHERE ui.user_id::text = ANY($1::text[])
+         ORDER BY ui.user_id::text ASC, ui.is_authoritative DESC, ui.created_at ASC`,
+        [uniqueIds],
+      );
+      return res.rows.map(mapUserIdentityRow);
+    }
+    const res = await this.query(
+      `SELECT ui.*, s.name AS source_name
+       FROM user_identities ui
+       LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+       ORDER BY ui.user_id::text ASC, ui.is_authoritative DESC, ui.created_at ASC`,
+    );
     return res.rows.map(mapUserIdentityRow);
   }
 
@@ -6558,6 +6665,68 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params,
     );
     return res.rows.map(mapIssuedKeyRow);
+  }
+
+  public async countActiveKeysByUser(filter?: {
+    userIds?: readonly string[];
+    authPhase?: AuthPhase;
+  }): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    const clauses = ['revoked_at IS NULL', 'expires_at > NOW()'];
+    const params: unknown[] = [];
+    if (filter?.userIds) {
+      const uniqueIds = Array.from(
+        new Set(filter.userIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (uniqueIds.length === 0) return counts;
+      params.push(uniqueIds);
+      clauses.push(`user_id::text = ANY($${params.length}::text[])`);
+    }
+    if (filter?.authPhase) {
+      params.push(filter.authPhase);
+      clauses.push(`auth_phase = $${params.length}`);
+    }
+    const res = await this.query(
+      `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
+       FROM issued_keys
+       WHERE ${clauses.join(' AND ')}
+       GROUP BY user_id`,
+      params,
+    );
+    for (const r of res.rows) {
+      counts.set(String(r.user_id), Math.round(toNum(r.cnt, 0)));
+    }
+    return counts;
+  }
+
+  public async countActivePhase1Keys(): Promise<number> {
+    const res = await this.query(
+      `SELECT COUNT(*)::int AS cnt
+       FROM issued_keys
+       WHERE revoked_at IS NULL AND expires_at > NOW() AND auth_phase = 'phase1_portal'`,
+    );
+    return Math.round(toNum(res.rows[0]?.cnt, 0));
+  }
+
+  public async getActiveKeyCountsSummary(): Promise<{
+    activePhase1Keys: number;
+    activeLoopbackKeys: number;
+    expiringWithin7dKeys: number;
+  }> {
+    const res = await this.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN auth_phase = 'phase1_portal' THEN 1 ELSE 0 END), 0)::int AS active_phase1,
+         COALESCE(SUM(CASE WHEN auth_phase = 'phase2_broker' THEN 1 ELSE 0 END), 0)::int AS active_phase2,
+         COALESCE(SUM(CASE WHEN expires_at <= NOW() + INTERVAL '7 days' THEN 1 ELSE 0 END), 0)::int AS expiring_7d
+       FROM issued_keys
+       WHERE revoked_at IS NULL AND expires_at > NOW()`,
+    );
+    const row = res.rows[0];
+    return {
+      activePhase1Keys: Math.round(toNum(row?.active_phase1, 0)),
+      activeLoopbackKeys: Math.round(toNum(row?.active_phase2, 0)),
+      expiringWithin7dKeys: Math.round(toNum(row?.expiring_7d, 0)),
+    };
   }
 
   public async getIssuedKeyById(keyId: string): Promise<IssuedKey | null> {
@@ -6891,6 +7060,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               COUNT(*)::int AS req_count
        FROM finops_events
        WHERE event_ts >= $1::timestamptz
+         AND ${EXCLUDE_MODEL_CHECKS_SQL}
        GROUP BY 1, provider
        ORDER BY usage_date ASC`,
       [sinceIso],
@@ -6916,6 +7086,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               SUM(cache_savings_usd)::double precision AS cache_savings_usd
        FROM finops_events
        WHERE event_ts >= $1::timestamptz
+         AND ${EXCLUDE_MODEL_CHECKS_SQL}
        GROUP BY served_model, provider
        ORDER BY cost_micro DESC`,
       [monthStartIso],
@@ -7071,7 +7242,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     filter: UsageAnalyticsFilter,
     thresholds: RunawayBurstThresholdOptions,
   ): Promise<RawRunawayBurstRow[]> {
-    const clauses: string[] = ['event_ts >= $1::timestamptz'];
+    const clauses: string[] = ['event_ts >= $1::timestamptz', EXCLUDE_MODEL_CHECKS_SQL];
     const args: unknown[] = [filter.sinceIso];
     const addParam = (val: unknown): string => {
       args.push(val);
@@ -7577,13 +7748,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async listSocTriageIds(
     statuses: readonly SocTriageStatus[],
-    options?: { sinceIso?: string; limit?: number },
+    options?: { sinceIso?: string; untilIso?: string; limit?: number },
   ): Promise<string[]> {
     const clauses = ['triage_status = ANY($1::text[])'];
     const args: unknown[] = [[...statuses]];
     if (options?.sinceIso) {
       args.push(options.sinceIso);
       clauses.push(`updated_at >= $${args.length}::timestamptz`);
+    }
+    if (options?.untilIso) {
+      args.push(options.untilIso);
+      clauses.push(`updated_at <= $${args.length}::timestamptz`);
     }
     const limitSql =
       options?.limit && options.limit > 0 ? ` ORDER BY updated_at DESC LIMIT ${Math.floor(options.limit)}` : '';
@@ -7774,6 +7949,25 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapFinOpsAnomalyRow(res.rows[0]) : null;
   }
 
+  public async getFinOpsAnomalyById(anomalyId: string): Promise<FinOpsAnomaly | null> {
+    const res = await this.query('SELECT * FROM finops_anomalies WHERE anomaly_id = $1', [
+      anomalyId,
+    ]);
+    return res.rows[0] ? mapFinOpsAnomalyRow(res.rows[0]) : null;
+  }
+
+  public async listFinOpsAnomaliesByIds(
+    anomalyIds: readonly string[],
+  ): Promise<FinOpsAnomaly[]> {
+    const uniqueIds = Array.from(new Set(anomalyIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const res = await this.query(
+      'SELECT * FROM finops_anomalies WHERE anomaly_id = ANY($1::text[])',
+      [uniqueIds],
+    );
+    return res.rows.map(mapFinOpsAnomalyRow);
+  }
+
   // Non-Human / Workload Identity Federation (WIF) Service Accounts
   public async listServiceAccounts(filter?: {
     orgId?: string;
@@ -7781,6 +7975,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     teamId?: string;
     status?: ServiceAccountStatus;
     wifIssuer?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<ServiceAccount[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -7804,12 +8001,72 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.wifIssuer);
       clauses.push(`wif_issuer = $${params.length}`);
     }
+    if (filter?.search?.trim()) {
+      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      const p = params.length;
+      clauses.push(
+        `(LOWER(name) LIKE $${p} OR LOWER(sa_id) LIKE $${p} OR LOWER(wif_issuer) LIKE $${p} OR LOWER(wif_subject_pattern) LIKE $${p} OR LOWER(COALESCE(description, '')) LIKE $${p})`,
+      );
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    let paginationSql = '';
+    if (typeof filter?.limit === 'number' && filter.limit > 0) {
+      params.push(Math.floor(filter.limit));
+      const limitP = params.length;
+      params.push(Math.max(0, Math.floor(filter.offset ?? 0)));
+      const offsetP = params.length;
+      paginationSql = ` LIMIT $${limitP} OFFSET $${offsetP}`;
+    }
     const res = await this.query(
-      `SELECT * FROM service_accounts ${where} ORDER BY created_at DESC`,
+      `SELECT * FROM service_accounts ${where} ORDER BY created_at DESC${paginationSql}`,
       params,
     );
     return res.rows.map(mapServiceAccountRow);
+  }
+
+  public async countServiceAccounts(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    status?: ServiceAccountStatus;
+    wifIssuer?: string;
+    search?: string;
+  }): Promise<number> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.orgId) {
+      params.push(filter.orgId);
+      clauses.push(`org_id = $${params.length}`);
+    }
+    if (filter?.buId) {
+      params.push(filter.buId);
+      clauses.push(`bu_id = $${params.length}`);
+    }
+    if (filter?.teamId) {
+      params.push(filter.teamId);
+      clauses.push(`team_id = $${params.length}`);
+    }
+    if (filter?.status) {
+      params.push(filter.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    if (filter?.wifIssuer) {
+      params.push(filter.wifIssuer);
+      clauses.push(`wif_issuer = $${params.length}`);
+    }
+    if (filter?.search?.trim()) {
+      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      const p = params.length;
+      clauses.push(
+        `(LOWER(name) LIKE $${p} OR LOWER(sa_id) LIKE $${p} OR LOWER(wif_issuer) LIKE $${p} OR LOWER(wif_subject_pattern) LIKE $${p} OR LOWER(COALESCE(description, '')) LIKE $${p})`,
+      );
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await this.query(
+      `SELECT COUNT(*)::int AS cnt FROM service_accounts ${where}`,
+      params,
+    );
+    return Math.round(toNum(res.rows[0]?.cnt, 0));
   }
 
   public async getServiceAccount(saId: string): Promise<ServiceAccount | null> {
@@ -8146,8 +8403,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async listBudgetAlerts(filter?: {
     limit?: number;
+    offset?: number;
     acknowledged?: boolean;
     sinceIso?: string;
+    fromIso?: string;
+    toIso?: string;
+    search?: string;
+    rbacScope?:
+      | { role: 'bu_admin'; buId: string }
+      | { role: 'team_manager'; teamId: string };
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -8155,9 +8419,53 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.acknowledged);
       clauses.push(`acknowledged = $${params.length}`);
     }
-    if (filter?.sinceIso) {
-      params.push(filter.sinceIso);
+    const effectiveFrom = filter?.fromIso ?? filter?.sinceIso;
+    if (effectiveFrom) {
+      params.push(effectiveFrom);
       clauses.push(`event_ts >= $${params.length}::timestamptz`);
+    }
+    if (filter?.toIso) {
+      params.push(filter.toIso);
+      clauses.push(`event_ts <= $${params.length}::timestamptz`);
+    }
+    if (filter?.search?.trim()) {
+      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      const p = params.length;
+      clauses.push(
+        `(LOWER(scope_name) LIKE $${p} OR LOWER(scope_id) LIKE $${p} OR LOWER(COALESCE(user_email, '')) LIKE $${p} OR LOWER(requested_model) LIKE $${p} OR LOWER(action_taken) LIKE $${p} OR LOWER(alert_id) LIKE $${p})`,
+      );
+    }
+    if (filter?.rbacScope?.role === 'team_manager') {
+      params.push(filter.rbacScope.teamId);
+      const t = `$${params.length}`;
+      clauses.push(
+        `(
+          (scope_type = 'team_monthly' AND scope_id = ${t})
+          OR (
+            scope_type IN ('user_monthly', 'user_daily')
+            AND (
+              scope_id IN (SELECT user_id::text FROM users WHERE team_id = ${t})
+              OR (user_email IS NOT NULL AND LOWER(user_email) IN (SELECT LOWER(email) FROM users WHERE team_id = ${t}))
+            )
+          )
+        )`,
+      );
+    } else if (filter?.rbacScope?.role === 'bu_admin') {
+      params.push(filter.rbacScope.buId);
+      const b = `$${params.length}`;
+      clauses.push(
+        `(
+          (scope_type = 'bu_monthly' AND scope_id = ${b})
+          OR (scope_type = 'team_monthly' AND scope_id IN (SELECT team_id FROM teams WHERE bu_id = ${b}))
+          OR (
+            scope_type IN ('user_monthly', 'user_daily')
+            AND (
+              scope_id IN (SELECT user_id::text FROM users WHERE bu_id = ${b})
+              OR (user_email IS NOT NULL AND LOWER(user_email) IN (SELECT LOWER(email) FROM users WHERE bu_id = ${b}))
+            )
+          )
+        )`,
+      );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const countRes = await this.query(
@@ -8165,9 +8473,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params,
     );
     const limit = filter?.limit ?? 50;
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
     const rowsRes = await this.query(
-      `SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1}`,
-      [...params, limit],
+      `SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
     );
     return {
       alerts: rowsRes.rows.map(mapAlertRow),
@@ -8503,6 +8812,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [userId],
     );
     return res.rows.map(mapEnrolledDeviceRecordRow);
+  }
+
+  public async countActiveDevicesByUser(): Promise<Map<string, number>> {
+    const res = await this.query(
+      `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
+       FROM enrolled_devices
+       WHERE status = 'active'
+       GROUP BY user_id`,
+    );
+    const counts = new Map<string, number>();
+    for (const r of res.rows) {
+      counts.set(String(r.user_id), Math.round(toNum(r.cnt, 0)));
+    }
+    return counts;
   }
 
   public async rotateDeviceRefreshToken(
@@ -9100,6 +9423,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     status?: AdminApiTokenStatus;
     ownerUserId?: string;
     buId?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<AdminApiToken[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -9115,12 +9441,67 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.buId);
       clauses.push(`bu_id = $${params.length}`);
     }
+    if (filter?.search?.trim()) {
+      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      const p = params.length;
+      clauses.push(
+        `(LOWER(name) LIKE $${p} OR LOWER(token_prefix) LIKE $${p} OR LOWER(token_id) LIKE $${p} OR LOWER(role) LIKE $${p})`,
+      );
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    let paginationSql = '';
+    if (typeof filter?.limit === 'number' && filter.limit > 0) {
+      params.push(Math.floor(filter.limit));
+      const limitP = params.length;
+      params.push(Math.max(0, Math.floor(filter.offset ?? 0)));
+      const offsetP = params.length;
+      paginationSql = ` LIMIT $${limitP} OFFSET $${offsetP}`;
+    }
     const res = await this.query(
-      `SELECT * FROM admin_api_tokens ${where} ORDER BY created_at DESC`,
+      `SELECT * FROM admin_api_tokens ${where} ORDER BY created_at DESC${paginationSql}`,
       params,
     );
     return res.rows.map(mapAdminApiTokenRow);
+  }
+
+  public async countAdminApiTokens(filter?: {
+    status?: AdminApiTokenStatus;
+    ownerUserId?: string;
+    buId?: string;
+    search?: string;
+  }): Promise<number> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status) {
+      params.push(filter.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    if (filter?.ownerUserId) {
+      params.push(filter.ownerUserId);
+      clauses.push(`owner_user_id = $${params.length}`);
+    }
+    if (filter?.buId) {
+      params.push(filter.buId);
+      clauses.push(`bu_id = $${params.length}`);
+    }
+    if (filter?.search?.trim()) {
+      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      const p = params.length;
+      clauses.push(
+        `(LOWER(name) LIKE $${p} OR LOWER(token_prefix) LIKE $${p} OR LOWER(token_id) LIKE $${p} OR LOWER(role) LIKE $${p})`,
+      );
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await this.query(
+      `SELECT COUNT(*)::int AS cnt FROM admin_api_tokens ${where}`,
+      params,
+    );
+    return Math.round(toNum(res.rows[0]?.cnt, 0));
+  }
+
+  public async getAdminApiTokenById(tokenId: string): Promise<AdminApiToken | null> {
+    const res = await this.query('SELECT * FROM admin_api_tokens WHERE token_id = $1', [tokenId]);
+    return res.rows[0] ? mapAdminApiTokenRow(res.rows[0]) : null;
   }
 
   public async createAdminApiToken(
@@ -9259,6 +9640,102 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params,
     );
     return res.rows.map(mapAccessReviewCampaignRow);
+  }
+
+  public async getAccessReviewCampaign(
+    reviewId: string,
+  ): Promise<AccessReviewCampaign | null> {
+    const campaignRes = await this.query(
+      `SELECT r.*,
+              COUNT(i.item_id)::int AS total_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END), 0)::int AS pending_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END), 0)::int AS certified_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END), 0)::int AS revoked_items,
+              COALESCE(SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END), 0)::int AS downgraded_items
+       FROM access_reviews r
+       LEFT JOIN access_review_items i ON i.review_id = r.review_id
+       WHERE r.review_id = $1
+       GROUP BY r.review_id`,
+      [reviewId],
+    );
+    return campaignRes.rows[0] ? mapAccessReviewCampaignRow(campaignRes.rows[0]) : null;
+  }
+
+  public async listAccessReviewItems(
+    reviewId: string,
+    filter?: {
+      buId?: string;
+      status?: AccessReviewItemDecision | 'all' | 'decided';
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+  ): Promise<{
+    items: AccessReviewItem[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+  }> {
+    const clauses: string[] = ['review_id = $1'];
+    const params: unknown[] = [reviewId];
+    if (filter?.buId) {
+      params.push(filter.buId);
+      clauses.push(`bu_id = $${params.length}`);
+    }
+    if (filter?.status && filter.status !== 'all') {
+      if (filter.status === 'decided') {
+        clauses.push("decision <> 'pending'");
+      } else {
+        params.push(filter.status);
+        clauses.push(`decision = $${params.length}`);
+      }
+    }
+    if (filter?.search?.trim()) {
+      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      const p = params.length;
+      clauses.push(
+        `(LOWER(user_email) LIKE $${p} OR LOWER(display_name) LIKE $${p} OR LOWER(user_id::text) LIKE $${p})`,
+      );
+    }
+    const where = `WHERE ${clauses.join(' AND ')}`;
+    const countRes = await this.query(
+      `SELECT COUNT(*)::int AS cnt FROM access_review_items ${where}`,
+      params,
+    );
+    const total = Math.round(toNum(countRes.rows[0]?.cnt, 0));
+    const pageSize = Math.min(200, Math.max(1, Math.floor(filter?.pageSize ?? 50)));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(Math.max(1, Math.floor(filter?.page ?? 1)), totalPages);
+    const offset = (page - 1) * pageSize;
+
+    const rowsRes = await this.query(
+      `SELECT * FROM access_review_items
+       ${where}
+       ORDER BY CASE WHEN decision = 'pending' THEN 0 ELSE 1 END ASC, user_email ASC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, pageSize, offset],
+    );
+    return {
+      items: rowsRes.rows.map(mapAccessReviewItemRow),
+      total,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
+
+  public async getAccessReviewItemsByIds(
+    reviewId: string,
+    itemIds: readonly string[],
+  ): Promise<AccessReviewItem[]> {
+    const uniqueIds = Array.from(new Set(itemIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const res = await this.query(
+      'SELECT * FROM access_review_items WHERE review_id = $1 AND item_id = ANY($2::text[])',
+      [reviewId, uniqueIds],
+    );
+    return res.rows.map(mapAccessReviewItemRow);
   }
 
   public async getAccessReviewWithItems(

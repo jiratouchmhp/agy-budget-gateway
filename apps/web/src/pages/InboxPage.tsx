@@ -70,7 +70,8 @@ const Columns = ({ children }: { children: ReactNode }) => (
 
 export function InboxPage() {
   const { route, setParams } = useRoute();
-  const { access, role, refreshInbox, reloadTree } = useSession();
+  const { access, capabilities, role, refreshInbox, reloadTree } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const isDesktop = useIsDesktop();
 
   const activeKind: InboxKind | null = isInboxKind(route.params.kind) ? route.params.kind : null;
@@ -120,7 +121,13 @@ export function InboxPage() {
     return () => ctrl.abort();
   }, [activeKind, page, listReloadKey]);
 
-  const items = list?.items ?? [];
+  const items = useMemo(
+    () =>
+      (list?.items ?? []).filter(
+        (it) => !modelGardenMaasOnly || !it.id.startsWith('access:credential:'),
+      ),
+    [list?.items, modelGardenMaasOnly],
+  );
 
   // Desktop defaults to showing the first item in the reading pane without mutating the URL.
   // Mobile shows the list first when no `?item=` is in the URL.

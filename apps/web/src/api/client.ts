@@ -8,6 +8,7 @@ import type {
   AccessReviewCampaign,
   AccessReviewCampaignStatus,
   AccessReviewItem,
+  AccessReviewItemDecision,
   AccessReviewScopeType,
   AccessReviewWithItems,
   AccountLinkingPolicy,
@@ -107,6 +108,7 @@ import type {
   ModelLiveTestResponse,
   ModelOnboardingReadinessResponse,
   ModelPricingHistoryEntry,
+  ModelProvider,
   MultiIdpConflictPolicy,
   OnboardingCompleteInput,
   OnboardingHierarchySummary,
@@ -197,6 +199,7 @@ import type {
   UpdateOrgInput,
   UpdatePartnerFederationInput,
   UpdateProviderCredentialInput,
+  UpdateServiceAccountInput,
   UpdateTeamInput,
   UpdateUserInput,
   UpsertBillingPeriodClosureInput,
@@ -402,7 +405,7 @@ export interface UsageAnalyticsParams {
   range?: UsageTimeRange;
   month?: string;
   source?: TelemetrySourceId;
-  provider?: 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
+  provider?: 'all' | ModelProvider | string;
   modelId?: string;
   clientSurface?: string;
   childSearch?: string;
@@ -1233,13 +1236,16 @@ export async function discoverModelGarden(params?: {
   return requestJson<ModelGardenDiscoveryResponse>(`/api/v1/models/discover-model-garden${qs}`);
 }
 
-export async function getModelGardenStatus(params: {
-  publisher: string;
-  modelSlug: string;
-  location?: string;
-  projectId?: string;
-  partnerServiceName?: string | null;
-}): Promise<ModelGardenModelStatusResponse> {
+export async function getModelGardenStatus(
+  params: {
+    publisher: string;
+    modelSlug: string;
+    location?: string;
+    projectId?: string;
+    partnerServiceName?: string | null;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<ModelGardenModelStatusResponse> {
   const qs = toQueryString({
     publisher: params.publisher.trim(),
     modelSlug: params.modelSlug.trim(),
@@ -1247,7 +1253,9 @@ export async function getModelGardenStatus(params: {
     projectId: params.projectId?.trim() || undefined,
     partnerServiceName: params.partnerServiceName?.trim() || undefined,
   });
-  return requestJson<ModelGardenModelStatusResponse>(`/api/v1/models/model-garden/status${qs}`);
+  return requestJson<ModelGardenModelStatusResponse>(`/api/v1/models/model-garden/status${qs}`, {
+    signal: options?.signal,
+  });
 }
 
 export async function enableModelGardenModel(
@@ -1410,15 +1418,42 @@ export async function getTopUps(params?: {
   return unwrapArray<TopUpRequest>(data, ['topups', 'requests', 'items', 'data']);
 }
 
+export function buildTopUpsExportCsvUrl(params?: {
+  status?: TopUpStatus;
+  scopeType?: TopUpScopeType;
+  search?: string;
+  from?: string;
+  to?: string;
+  day?: string;
+}): string {
+  const qs = toQueryString({
+    status: params?.status,
+    scopeType: params?.scopeType,
+    search: params?.search?.trim() || undefined,
+    from: params?.from,
+    to: params?.to,
+    day: params?.day,
+  });
+  return `/api/v1/topups/export.csv${qs}`;
+}
+
 export async function getTopUpsPage(params?: {
   status?: TopUpStatus;
   scopeType?: TopUpScopeType;
+  search?: string;
+  from?: string;
+  to?: string;
+  day?: string;
   page?: number;
   pageSize?: number;
 }): Promise<{ topups: TopUpRequest[]; total: number; page: number; pageSize: number; totalPages: number }> {
   const qs = toQueryString({
     status: params?.status,
     scopeType: params?.scopeType,
+    search: params?.search?.trim() || undefined,
+    from: params?.from,
+    to: params?.to,
+    day: params?.day,
     page: params?.page ?? 1,
     pageSize: params?.pageSize ?? 25,
   });
@@ -1644,18 +1679,68 @@ export interface ListServiceAccountsParams {
   buId?: string;
   teamId?: string;
   search?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface PaginatedServiceAccountsResponse {
+  serviceAccounts: ServiceAccount[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export async function listServiceAccountsPage(
+  params?: ListServiceAccountsParams,
+): Promise<PaginatedServiceAccountsResponse> {
+  const qs = toQueryString({
+    status: params?.status && params.status !== 'all' ? params.status : undefined,
+    buId: params?.buId,
+    teamId: params?.teamId,
+    search: params?.search?.trim() || undefined,
+    page: params?.page,
+    pageSize: params?.pageSize,
+  });
+  const data = await requestJson<{
+    serviceAccounts?: ServiceAccount[];
+    items?: ServiceAccount[];
+    data?: ServiceAccount[];
+    total?: number;
+    page?: number;
+    pageSize?: number;
+    totalPages?: number;
+  }>(`/api/v1/service-accounts${qs}`);
+  const serviceAccounts = unwrapArray<ServiceAccount>(data, ['serviceAccounts', 'items', 'data']);
+  const total = typeof data.total === 'number' ? data.total : serviceAccounts.length;
+  const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
+  const pageSize = typeof data.pageSize === 'number' ? data.pageSize : (params?.pageSize ?? Math.max(serviceAccounts.length, 25));
+  const totalPages =
+    typeof data.totalPages === 'number'
+      ? data.totalPages
+      : Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  return { serviceAccounts, total, page, pageSize, totalPages };
 }
 
 export async function listServiceAccounts(
   params?: ListServiceAccountsParams,
 ): Promise<ServiceAccount[]> {
-  const qs = toQueryString({
-    status: params?.status && params.status !== 'all' ? params.status : undefined,
-    buId: params?.buId,
-    teamId: params?.teamId,
-  });
-  const data = await requestJson<unknown>(`/api/v1/service-accounts${qs}`);
-  return unwrapArray<ServiceAccount>(data, ['serviceAccounts', 'items', 'data']);
+  const res = await listServiceAccountsPage(params);
+  return res.serviceAccounts;
+}
+
+export async function updateServiceAccount(
+  saId: string,
+  input: UpdateServiceAccountInput,
+): Promise<ServiceAccount> {
+  const res = await requestJson<{ serviceAccount?: ServiceAccount } & ServiceAccount>(
+    `/api/v1/service-accounts/${encodeURIComponent(saId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    },
+  );
+  return res.serviceAccount ?? res;
 }
 
 export async function createServiceAccount(
@@ -2324,23 +2409,64 @@ export async function getTraceDetail(traceId: string): Promise<TraceDetailRespon
   return requestJson<TraceDetailResponse>(`/api/v1/logs/traces/${encodeURIComponent(traceId)}`);
 }
 
-export async function getBudgetAlerts(params?: {
-  limit?: number;
+export function buildBudgetAlertsExportCsvUrl(params?: {
+  from?: string;
+  to?: string;
+  search?: string;
   acknowledged?: boolean;
-}): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
+}): string {
   const qs = toQueryString({
-    limit: params?.limit ?? 100,
+    from: params?.from,
+    to: params?.to,
+    search: params?.search?.trim() || undefined,
     acknowledged:
       params?.acknowledged === undefined ? undefined : params.acknowledged ? 'true' : 'false',
   });
-  const data = await requestJson<{ alerts?: BudgetAlertEvent[]; total?: number }>(
-    `/api/v1/logs/alerts${qs}`,
-  );
+  return `/api/v1/logs/alerts/export.csv${qs}`;
+}
+
+export async function getBudgetAlerts(params?: {
+  limit?: number;
+  page?: number;
+  pageSize?: number;
+  from?: string;
+  to?: string;
+  search?: string;
+  acknowledged?: boolean;
+}): Promise<{
+  alerts: BudgetAlertEvent[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}> {
+  const qs = toQueryString({
+    limit: params?.limit ?? params?.pageSize ?? 100,
+    page: params?.page,
+    pageSize: params?.pageSize,
+    from: params?.from,
+    to: params?.to,
+    search: params?.search?.trim() || undefined,
+    acknowledged:
+      params?.acknowledged === undefined ? undefined : params.acknowledged ? 'true' : 'false',
+  });
+  const data = await requestJson<{
+    alerts?: BudgetAlertEvent[];
+    total?: number;
+    page?: number;
+    pageSize?: number;
+    totalPages?: number;
+  }>(`/api/v1/logs/alerts${qs}`);
   const alerts = unwrapArray<BudgetAlertEvent>(data, ['alerts', 'items', 'data']);
-  return {
-    alerts,
-    total: typeof data.total === 'number' ? data.total : alerts.length,
-  };
+  const total = typeof data.total === 'number' ? data.total : alerts.length;
+  const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
+  const pageSize =
+    typeof data.pageSize === 'number' ? data.pageSize : (params?.pageSize ?? params?.limit ?? 100);
+  const totalPages =
+    typeof data.totalPages === 'number'
+      ? data.totalPages
+      : Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  return { alerts, total, page, pageSize, totalPages };
 }
 
 export async function acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent> {
@@ -2858,6 +2984,8 @@ export async function getFinOpsDigestPreview(
     scopeId: params.scopeId,
     range: params.range ?? '7d',
     month: params.month,
+    source: params.source,
+    provider: params.provider,
   });
   return requestJson<FinOpsDigestPayload>(`/api/v1/analytics/digest/preview${qs}`, {
     signal: options?.signal,
@@ -3228,17 +3356,58 @@ export interface CreateAdminApiTokenResponse {
   rawToken: string;
 }
 
-export async function listAdminApiTokens(
+export interface ListAdminApiTokensParams {
+  status?: AdminApiTokenStatus | 'all';
+  buId?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface PaginatedAdminApiTokensResponse {
+  tokens: AdminApiToken[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export async function listAdminApiTokensPage(
   params?: ListAdminApiTokensParams,
-): Promise<AdminApiToken[]> {
+): Promise<PaginatedAdminApiTokensResponse> {
   const qs = toQueryString({
     status: params?.status && params.status !== 'all' ? params.status : undefined,
     buId: params?.buId,
+    search: params?.search?.trim() || undefined,
+    page: params?.page,
+    pageSize: params?.pageSize,
   });
-  const data = await requestJson<{ tokens?: AdminApiToken[] } | AdminApiToken[]>(
-    `/api/v1/auth/api-tokens${qs}`,
-  );
-  return unwrapArray<AdminApiToken>(data, ['tokens', 'items', 'data']);
+  const data = await requestJson<{
+    tokens?: AdminApiToken[];
+    items?: AdminApiToken[];
+    data?: AdminApiToken[];
+    total?: number;
+    page?: number;
+    pageSize?: number;
+    totalPages?: number;
+  }>(`/api/v1/auth/api-tokens${qs}`);
+  const tokens = unwrapArray<AdminApiToken>(data, ['tokens', 'items', 'data']);
+  const total = typeof data.total === 'number' ? data.total : tokens.length;
+  const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
+  const pageSize =
+    typeof data.pageSize === 'number' ? data.pageSize : (params?.pageSize ?? Math.max(tokens.length, 25));
+  const totalPages =
+    typeof data.totalPages === 'number'
+      ? data.totalPages
+      : Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  return { tokens, total, page, pageSize, totalPages };
+}
+
+export async function listAdminApiTokens(
+  params?: ListAdminApiTokensParams,
+): Promise<AdminApiToken[]> {
+  const res = await listAdminApiTokensPage(params);
+  return res.tokens;
 }
 
 export async function createAdminApiToken(
@@ -3322,6 +3491,114 @@ export interface DecideAccessReviewItemResponse {
   review: EnrichedAccessReviewWithItems | null;
   revokedKeysCount?: number;
   revokedDevicesCount?: number;
+}
+
+export interface ListAccessReviewItemsParams {
+  page?: number;
+  pageSize?: number;
+  status?: AccessReviewItemDecision | 'all';
+  search?: string;
+}
+
+export interface PaginatedAccessReviewItemsResponse {
+  review?: AccessReviewCampaign;
+  items: EnrichedAccessReviewItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  counts?: Partial<Record<AccessReviewItemDecision, number>>;
+}
+
+export async function listAccessReviewItems(
+  reviewId: string,
+  params?: ListAccessReviewItemsParams,
+): Promise<PaginatedAccessReviewItemsResponse> {
+  const qs = toQueryString({
+    page: params?.page ?? 1,
+    pageSize: params?.pageSize ?? 25,
+    status: params?.status && params.status !== 'all' ? params.status : undefined,
+    search: params?.search?.trim() || undefined,
+  });
+  const data = await requestJson<{
+    review?: AccessReviewCampaign;
+    items?: EnrichedAccessReviewItem[];
+    total?: number;
+    page?: number;
+    pageSize?: number;
+    totalPages?: number;
+    counts?: Partial<Record<AccessReviewItemDecision, number>>;
+  }>(`/api/v1/access-reviews/${encodeURIComponent(reviewId)}/items${qs}`);
+  const items = unwrapArray<EnrichedAccessReviewItem>(data, ['items', 'data']);
+  const total = typeof data.total === 'number' ? data.total : items.length;
+  const page = typeof data.page === 'number' ? data.page : (params?.page ?? 1);
+  const pageSize = typeof data.pageSize === 'number' ? data.pageSize : (params?.pageSize ?? 25);
+  const totalPages =
+    typeof data.totalPages === 'number'
+      ? data.totalPages
+      : Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  const counts = data.counts;
+  return { review: data.review, items, total, page, pageSize, totalPages, counts };
+}
+
+export interface BulkDecideAccessReviewItemsInput {
+  itemIds: string[];
+  decision: Exclude<AccessReviewItemDecision, 'pending'>;
+  newRole?: UserRole | null;
+  rationale?: string | null;
+  decisionNote?: string | null;
+}
+
+export interface BulkDecideAccessReviewItemsResponse {
+  reviewId?: string;
+  decision?: Exclude<AccessReviewItemDecision, 'pending'>;
+  updatedCount: number;
+  decidedCount: number;
+  skippedCount: number;
+  revokedKeysCount?: number;
+  revokedDevicesCount?: number;
+  skipped?: Array<{ itemId: string; reason: string }>;
+  review?: AccessReviewCampaign | null;
+}
+
+export async function bulkDecideAccessReviewItems(
+  reviewId: string,
+  input: BulkDecideAccessReviewItemsInput,
+): Promise<BulkDecideAccessReviewItemsResponse> {
+  const data = await requestJson<
+    Partial<BulkDecideAccessReviewItemsResponse> & { failedCount?: number }
+  >(
+    `/api/v1/access-reviews/${encodeURIComponent(reviewId)}/items/bulk-decide`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+  const updatedCount =
+    typeof data.updatedCount === 'number'
+      ? data.updatedCount
+      : typeof data.decidedCount === 'number'
+        ? data.decidedCount
+        : 0;
+  const skippedCount =
+    typeof data.skippedCount === 'number'
+      ? data.skippedCount
+      : typeof data.failedCount === 'number'
+        ? data.failedCount
+        : Array.isArray(data.skipped)
+          ? data.skipped.length
+          : 0;
+  return {
+    reviewId: data.reviewId ?? reviewId,
+    decision: data.decision ?? input.decision,
+    updatedCount,
+    decidedCount: updatedCount,
+    skippedCount,
+    revokedKeysCount: data.revokedKeysCount ?? 0,
+    revokedDevicesCount: data.revokedDevicesCount ?? 0,
+    skipped: data.skipped ?? [],
+    review: data.review ?? null,
+  };
 }
 
 export async function decideAccessReviewItem(

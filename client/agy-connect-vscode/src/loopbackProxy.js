@@ -1,7 +1,6 @@
 'use strict';
 
 const http = require('node:http');
-const https = require('node:https');
 const {
   BROKER_TOKEN_PREFIX,
   createDpopProof,
@@ -13,14 +12,26 @@ const {
   extractRequestedModelFromPath,
   isInferenceRequest,
 } = require('./usageTracker');
+const { createOutboundRequest } = require('./netTransport');
+
+let PACKAGE_VERSION = '1.1.0';
+try {
+  const pkg = require('../package.json');
+  if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+    PACKAGE_VERSION = pkg.version.trim();
+  }
+} catch {
+  // Keep default fallback when loaded outside standard package layout
+}
 
 const DEFAULT_PORT = 8787;
-const DEFAULT_CLIENT_VERSION = '1.1.0';
+const DEFAULT_CLIENT_VERSION = PACKAGE_VERSION;
 const DEFAULT_REFRESH_LEAD_MS = 2 * 60 * 1000; // 2 minutes
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
 const DEFAULT_PERMANENT_ERROR_BACKOFF_MS = 60 * 1000; // 60 seconds
 const LOCAL_SECRET_HEADER = 'x-agy-local-secret';
+const MIN_CLIENT_VERSION_HEADER = 'x-agy-min-client-version';
 
 const PERMANENT_REFRESH_ERRORS = Object.freeze({
   DEVICE_REVOKED: Object.freeze({
@@ -31,6 +42,15 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
       portalUrl
         ? `This workstation's enrollment was revoked or expired. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
         : 'This workstation\'s enrollment was revoked or expired. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+  }),
+  DEVICE_NOT_FOUND: Object.freeze({
+    httpStatus: 401,
+    grpcStatus: 'UNAUTHENTICATED',
+    title: 'Workstation enrollment not found',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `This workstation enrollment was not found on the server. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
+        : 'This workstation enrollment was not found on the server. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
   }),
   TOKEN_REUSE_DETECTED: Object.freeze({
     httpStatus: 401,
@@ -59,6 +79,24 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
         ? `Your user account is currently inactive or suspended. Check your account status at ${portalUrl} or contact your organization administrator.`
         : 'Your user account is currently inactive or suspended. Contact your organization administrator.',
   }),
+  TEAM_INACTIVE: Object.freeze({
+    httpStatus: 403,
+    grpcStatus: 'PERMISSION_DENIED',
+    title: 'Team or business unit is inactive',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `Your team or business unit is currently inactive. Check ${portalUrl} or contact your organization administrator.`
+        : 'Your team or business unit is currently inactive. Contact your organization administrator.',
+  }),
+  LOCAL_AUTH_DISABLED: Object.freeze({
+    httpStatus: 403,
+    grpcStatus: 'PERMISSION_DENIED',
+    title: 'Organization switched to corporate SSO',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `Your organization switched to corporate SSO. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to sign in via SSO.`
+        : 'Your organization switched to corporate SSO. Run "Antigravity Connect: Sign In & Connect" to sign in via SSO.',
+  }),
   BROKER_DISABLED: Object.freeze({
     httpStatus: 403,
     grpcStatus: 'PERMISSION_DENIED',
@@ -67,6 +105,30 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
       portalUrl
         ? `The zero-key-exposure token broker is currently disabled by organization policy. Check ${portalUrl} or contact your administrator.`
         : 'The zero-key-exposure token broker is currently disabled by organization policy. Contact your administrator.',
+  }),
+  CLIENT_VERSION_UNSUPPORTED: Object.freeze({
+    httpStatus: 426,
+    grpcStatus: 'FAILED_PRECONDITION',
+    upgradeRequired: true,
+    title: 'Client upgrade required',
+    buildFix: (portalUrl, minVersion) => {
+      const verNote = minVersion ? ` (minimum supported version: v${minVersion})` : '';
+      return portalUrl
+        ? `Your Antigravity Connect extension is below the minimum supported version${verNote}. Download the latest version from ${portalUrl}.`
+        : `Your Antigravity Connect extension is below the minimum supported version${verNote}. Please install the latest Antigravity Connect update.`;
+    },
+  }),
+  CLIENT_UPGRADE_REQUIRED: Object.freeze({
+    httpStatus: 426,
+    grpcStatus: 'FAILED_PRECONDITION',
+    upgradeRequired: true,
+    title: 'Client upgrade required',
+    buildFix: (portalUrl, minVersion) => {
+      const verNote = minVersion ? ` (minimum supported version: v${minVersion})` : '';
+      return portalUrl
+        ? `Your Antigravity Connect extension is below the minimum supported version${verNote}. Download the latest version from ${portalUrl}.`
+        : `Your Antigravity Connect extension is below the minimum supported version${verNote}. Please install the latest Antigravity Connect update.`;
+    },
   }),
 });
 
@@ -166,7 +228,12 @@ class BrokerAuthError extends Error {
     this.fix = details.fix;
     this.portalUrl = details.portalUrl || '';
     this.brokerMessage = details.brokerMessage || '';
-    this.reEnrollRequired = true;
+    this.upgradeRequired = Boolean(details.upgradeRequired);
+    this.minClientVersion = details.minClientVersion || null;
+    this.reEnrollRequired =
+      details.reEnrollRequired !== undefined
+        ? Boolean(details.reEnrollRequired)
+        : !this.upgradeRequired;
     this.retryAfterSec =
       typeof details.retryAfterSec === 'number' && details.retryAfterSec > 0
         ? details.retryAfterSec
@@ -174,24 +241,108 @@ class BrokerAuthError extends Error {
   }
 }
 
+function compareSemverVersions(a, b) {
+  const parse = (raw) => {
+    const cleaned = String(raw || '').trim().replace(/^[vV]/, '').split('+')[0];
+    if (!cleaned) return null;
+    const [core, pre = ''] = cleaned.split('-', 2);
+    const parts = core.split('.');
+    if (parts.length < 1 || parts.length > 3) return null;
+    const nums = [0, 0, 0];
+    for (let i = 0; i < parts.length; i += 1) {
+      if (!/^\d+$/.test(parts[i])) return null;
+      nums[i] = Number.parseInt(parts[i], 10);
+    }
+    return { nums, pre: pre ? pre.split('.') : [] };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) {
+    const na = String(a || '').trim().replace(/^[vV]/, '');
+    const nb = String(b || '').trim().replace(/^[vV]/, '');
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  }
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] < pb.nums[i] ? -1 : 1;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  return pa.pre.join('.') < pb.pre.join('.') ? -1 : pa.pre.join('.') > pb.pre.join('.') ? 1 : 0;
+}
+
+function extractMinClientVersion(headers, json) {
+  if (headers && typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === MIN_CLIENT_VERSION_HEADER) {
+        const raw = Array.isArray(v) ? v[0] : v;
+        if (typeof raw === 'string' && raw.trim()) {
+          return raw.trim();
+        }
+      }
+    }
+  }
+  if (json && typeof json === 'object' && !Array.isArray(json)) {
+    for (const key of ['minClientVersion', 'minSupportedVersion', 'minimumVersion']) {
+      if (typeof json[key] === 'string' && json[key].trim()) {
+        return json[key].trim();
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Maps known permanent broker refresh error codes (`DEVICE_REVOKED`, `COHORT_EXPIRED`,
- * `USER_INACTIVE`, `TOKEN_REUSE_DETECTED`, `BROKER_DISABLED`) into a structured
- * `BrokerAuthError`, or returns `null` for transient / unrecognized errors.
+ * Maps known permanent broker refresh error codes (`DEVICE_REVOKED`, `DEVICE_NOT_FOUND`,
+ * `COHORT_EXPIRED`, `USER_INACTIVE`, `TEAM_INACTIVE`, `LOCAL_AUTH_DISABLED`,
+ * `TOKEN_REUSE_DETECTED`, `BROKER_DISABLED`, `CLIENT_VERSION_UNSUPPORTED`,
+ * `CLIENT_UPGRADE_REQUIRED`) into a structured `BrokerAuthError`, or returns `null`
+ * for transient / unrecognized errors.
  *
  * @param {string} errorCode
  * @param {string} brokerMessage
  * @param {string} portalUrl
  * @param {number} [retryAfterSec=60]
+ * @param {{ minClientVersion?: string | null, statusCode?: number }} [extra={}]
  * @returns {BrokerAuthError | null}
  */
-function mapPermanentBrokerError(errorCode, brokerMessage, portalUrl, retryAfterSec = 60) {
-  const normalizedCode = typeof errorCode === 'string' ? errorCode.trim().toUpperCase() : '';
-  if (!normalizedCode || !Object.prototype.hasOwnProperty.call(PERMANENT_REFRESH_ERRORS, normalizedCode)) {
+function mapPermanentBrokerError(
+  errorCode,
+  brokerMessage,
+  portalUrl,
+  retryAfterSec = 60,
+  extra = {},
+) {
+  let normalizedCode = typeof errorCode === 'string' ? errorCode.trim().toUpperCase() : '';
+  if (!normalizedCode && extra && extra.statusCode === 426) {
+    normalizedCode = 'CLIENT_VERSION_UNSUPPORTED';
+  }
+  if (
+    !normalizedCode ||
+    !Object.prototype.hasOwnProperty.call(PERMANENT_REFRESH_ERRORS, normalizedCode)
+  ) {
+    if (extra && extra.statusCode === 426) {
+      const spec = PERMANENT_REFRESH_ERRORS.CLIENT_VERSION_UNSUPPORTED;
+      const minVer = extra.minClientVersion || null;
+      return new BrokerAuthError({
+        code: normalizedCode || 'CLIENT_VERSION_UNSUPPORTED',
+        httpStatus: 426,
+        grpcStatus: 'FAILED_PRECONDITION',
+        title: spec.title,
+        fix: spec.buildFix(portalUrl || '', minVer),
+        portalUrl: portalUrl || '',
+        brokerMessage: brokerMessage || '',
+        upgradeRequired: true,
+        minClientVersion: minVer,
+        reEnrollRequired: false,
+        retryAfterSec,
+      });
+    }
     return null;
   }
   const spec = PERMANENT_REFRESH_ERRORS[normalizedCode];
-  const fix = spec.buildFix(portalUrl || '');
+  const minVer = (extra && extra.minClientVersion) || null;
+  const fix = spec.buildFix(portalUrl || '', minVer);
   return new BrokerAuthError({
     code: normalizedCode,
     httpStatus: spec.httpStatus,
@@ -200,6 +351,9 @@ function mapPermanentBrokerError(errorCode, brokerMessage, portalUrl, retryAfter
     fix,
     portalUrl: portalUrl || '',
     brokerMessage: brokerMessage || '',
+    upgradeRequired: Boolean(spec.upgradeRequired),
+    minClientVersion: minVer,
+    reEnrollRequired: !spec.upgradeRequired,
     retryAfterSec,
   });
 }
@@ -399,25 +553,28 @@ function sanitizeResponseHeaders(src) {
 }
 
 /**
- * Sends a small JSON HTTP(S) POST request using Node built-ins (zero external deps).
+ * Sends a small JSON HTTP(S) POST request using Node built-ins (zero external deps),
+ * honoring `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` and custom corporate CA bundles.
  * @param {string} targetUrl
  * @param {object} payload
  * @param {Record<string, string>} extraHeaders
  * @param {number} [timeoutMs=30000]
- * @returns {Promise<{ statusCode: number, bodyText: string, json: any }>}
+ * @param {{ env?: Record<string, string | undefined>, caCertPath?: string | null, adminSettingsPaths?: string[] }} [netOpts={}]
+ * @returns {Promise<{ statusCode: number, headers: Record<string, any>, bodyText: string, json: any }>}
  */
-function postJsonBuiltin(targetUrl, payload, extraHeaders = {}, timeoutMs = DEFAULT_BROKER_TIMEOUT_MS) {
+function postJsonBuiltin(
+  targetUrl,
+  payload,
+  extraHeaders = {},
+  timeoutMs = DEFAULT_BROKER_TIMEOUT_MS,
+  netOpts = {},
+) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(targetUrl);
-    const transport = parsed.protocol === 'https:' ? https : http;
     const bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8');
 
-    const req = transport.request(
+    const req = createOutboundRequest(
+      targetUrl,
       {
-        protocol: parsed.protocol,
-        hostname: parsed.hostname,
-        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-        path: `${parsed.pathname}${parsed.search}`,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -426,6 +583,7 @@ function postJsonBuiltin(targetUrl, payload, extraHeaders = {}, timeoutMs = DEFA
           ...extraHeaders,
         },
         timeout: timeoutMs,
+        ...(netOpts && typeof netOpts === 'object' ? netOpts : {}),
       },
       (res) => {
         const chunks = [];
@@ -447,6 +605,7 @@ function postJsonBuiltin(targetUrl, payload, extraHeaders = {}, timeoutMs = DEFA
           }
           resolve({
             statusCode: res.statusCode || 0,
+            headers: res.headers || {},
             bodyText,
             json,
           });
@@ -554,6 +713,14 @@ class LoopbackProxy {
       typeof options.onAuthRecovered === 'function' ? options.onAuthRecovered : null;
     this._onAllowedModels =
       typeof options.onAllowedModels === 'function' ? options.onAllowedModels : null;
+    this._onUpgradeRequired =
+      typeof options.onUpgradeRequired === 'function' ? options.onUpgradeRequired : null;
+    this._onUpstreamAlert =
+      typeof options.onUpstreamAlert === 'function' ? options.onUpstreamAlert : null;
+    this._caCertPath = options.caCertPath || null;
+    this._adminSettingsPaths = Array.isArray(options.adminSettingsPaths)
+      ? options.adminSettingsPaths
+      : undefined;
     this._refreshLeadMs =
       options.refreshLeadMs !== undefined ? options.refreshLeadMs : DEFAULT_REFRESH_LEAD_MS;
     this._permanentErrorBackoffMs =
@@ -580,6 +747,10 @@ class LoopbackProxy {
     this._permanentErrorExpiresAtMs = 0;
     this._lastErrorCode = null;
     this._lastErrorMessage = null;
+    this._minClientVersion = null;
+    this._upgradeRequired = false;
+    this._upgradeHint = null;
+    this._lastNotifiedMinVersion = null;
     this._refreshInFlight = null;
     this._server = null;
 
@@ -660,7 +831,50 @@ class LoopbackProxy {
       tokenExpiresInSec: remainingSec,
       lastErrorCode: this._lastErrorCode,
       lastErrorMessage: this._lastErrorMessage,
+      minClientVersion: this._minClientVersion,
+      upgradeRequired: this._upgradeRequired,
+      upgradeHint: this._upgradeHint,
     };
+  }
+
+  _recordMinClientVersion(minVersion, statusUpgradeRequired = false) {
+    const cleaned = typeof minVersion === 'string' ? minVersion.trim() : '';
+    if (!cleaned && !statusUpgradeRequired) return;
+    if (cleaned) {
+      this._minClientVersion = cleaned;
+    }
+    const needsUpgrade = Boolean(
+      statusUpgradeRequired ||
+        (cleaned && compareSemverVersions(this._clientVersion, cleaned) < 0),
+    );
+    if (needsUpgrade) {
+      this._upgradeRequired = true;
+      this._upgradeHint = cleaned
+        ? `Antigravity Connect v${this._clientVersion} is below minimum supported version v${cleaned}. Please install the latest update.`
+        : `Antigravity Connect v${this._clientVersion} requires an upgrade (HTTP 426 Upgrade Required).`;
+      const notifyKey = cleaned || '426';
+      if (this._onUpgradeRequired && this._lastNotifiedMinVersion !== notifyKey) {
+        this._lastNotifiedMinVersion = notifyKey;
+        try {
+          this._onUpgradeRequired({
+            currentVersion: this._clientVersion,
+            minClientVersion: cleaned || null,
+            upgradeHint: this._upgradeHint,
+            portalUrl: this._portalUrl,
+            hardBlock: Boolean(statusUpgradeRequired),
+          });
+        } catch (cbErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `onUpgradeRequired callback threw: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+            );
+          }
+        }
+      }
+    } else if (cleaned) {
+      this._upgradeRequired = false;
+      this._upgradeHint = null;
+    }
   }
 
   /**
@@ -763,7 +977,16 @@ class LoopbackProxy {
           ...(this._clientVersion ? { 'X-AGY-Client-Version': this._clientVersion } : {}),
         },
         this._brokerTimeoutMs,
+        {
+          caCertPath: this._caCertPath,
+          adminSettingsPaths: this._adminSettingsPaths,
+        },
       );
+
+      const minClientVer = extractMinClientVersion(resp.headers, resp.json);
+      if (minClientVer || resp.statusCode === 426) {
+        this._recordMinClientVersion(minClientVer, resp.statusCode === 426);
+      }
 
       if (resp.statusCode === 404 && i < candidatePaths.length - 1) {
         const domainCode =
@@ -788,6 +1011,10 @@ class LoopbackProxy {
           extracted.message,
           respPortalUrl,
           Math.ceil(this._permanentErrorBackoffMs / 1000),
+          {
+            minClientVersion: minClientVer,
+            statusCode: resp.statusCode,
+          },
         );
         if (permErr) {
           this._accessToken = null;
@@ -974,6 +1201,10 @@ class LoopbackProxy {
     this._permanentErrorExpiresAtMs = 0;
     this._lastErrorCode = null;
     this._lastErrorMessage = null;
+    this._minClientVersion = null;
+    this._upgradeRequired = false;
+    this._upgradeHint = null;
+    this._lastNotifiedMinVersion = null;
 
     const server = this._server;
     this._server = null;
@@ -1056,6 +1287,9 @@ class LoopbackProxy {
               tokenExpiresAt: snap.tokenExpiresAt,
               lastErrorCode: snap.lastErrorCode,
               lastErrorMessage: snap.lastErrorMessage,
+              minClientVersion: snap.minClientVersion,
+              upgradeRequired: snap.upgradeRequired,
+              upgradeHint: snap.upgradeHint,
             }
           : {
               ok: snap.ok,
@@ -1070,6 +1304,9 @@ class LoopbackProxy {
               tokenExpiresInSec: snap.tokenExpiresInSec,
               lastErrorCode: snap.lastErrorCode,
               lastErrorMessage: snap.lastErrorMessage,
+              minClientVersion: snap.minClientVersion,
+              upgradeRequired: snap.upgradeRequired,
+              upgradeHint: snap.upgradeHint,
             };
       writeJson(res, 200, body, { 'Cache-Control': 'no-store' });
       return;
@@ -1111,6 +1348,12 @@ class LoopbackProxy {
             stale: false,
           };
       writeJson(res, 200, snapshot, { 'Cache-Control': 'no-store' });
+      return;
+    }
+
+    // 5c. Authenticated local top-up action (exact shared contract with Go CLI daemon)
+    if (decodedPath === '/_agy_connect/topup') {
+      await this._handleLocalTopUp(req, res);
       return;
     }
 
@@ -1157,7 +1400,9 @@ class LoopbackProxy {
             status: err.grpcStatus,
             fix: err.fix,
             portalUrl: err.portalUrl,
-            reEnrollRequired: true,
+            upgradeRequired: err.upgradeRequired,
+            minClientVersion: err.minClientVersion,
+            reEnrollRequired: err.reEnrollRequired,
             retryAfterSec,
           },
           {
@@ -1173,7 +1418,8 @@ class LoopbackProxy {
       return;
     }
 
-    // 10. Build upstream target URL and fresh per-request ES256 DPoP proof (with `ath`)
+    // 10. Build upstream target URL & forward with fresh per-request ES256 DPoP proof (`ath`).
+    //     For idempotent GET/HEAD calls, retry once after HTTP 401 token invalidation/refresh.
     const targetWithoutQuery = `${this._gatewayUrl}/${cleanPath}`;
     const targetUrl = rawQueryPart ? `${targetWithoutQuery}?${rawQueryPart}` : targetWithoutQuery;
 
@@ -1186,135 +1432,355 @@ class LoopbackProxy {
     }
 
     const method = (req.method || 'POST').toUpperCase();
-    const dpopProof = createDpopProof({
-      privateJwk: this._privateJwk,
-      publicJwk: this._publicJwk,
-      method,
-      url: targetWithoutQuery,
-      accessToken,
-      nowSec: Math.floor(this._nowFn() / 1000),
-    });
-
-    const upstreamHeaders = sanitizeRequestHeaders(req.headers);
-    upstreamHeaders.Authorization = `Bearer ${accessToken}`;
-    upstreamHeaders.DPoP = dpopProof;
-    upstreamHeaders.Host = parsedTarget.host;
-
-    const transport = parsedTarget.protocol === 'https:' ? https : http;
-
-    // 11. Forward upstream and stream response unbuffered via Node pipe (SSE-safe)
+    const isIdempotentRead = method === 'GET' || method === 'HEAD';
     const requestStartedAtMs = this._nowFn();
     const requestedModelHint = extractRequestedModelFromPath(cleanPath);
-    await new Promise((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-      };
 
-      const upReq = transport.request(
-        {
-          protocol: parsedTarget.protocol,
-          hostname: parsedTarget.hostname,
-          port: parsedTarget.port || (parsedTarget.protocol === 'https:' ? 443 : 80),
-          path: `${parsedTarget.pathname}${parsedTarget.search}`,
-          method,
-          headers: upstreamHeaders,
-        },
-        (upRes) => {
-          const statusCode = upRes.statusCode || 502;
-          if (statusCode === 401) {
-            this.invalidateAccessToken(accessToken);
+    const forwardAttempt = async (currentToken, allowRetryOn401) => {
+      const dpopProof = createDpopProof({
+        privateJwk: this._privateJwk,
+        publicJwk: this._publicJwk,
+        method,
+        url: targetWithoutQuery,
+        accessToken: currentToken,
+        nowSec: Math.floor(this._nowFn() / 1000),
+      });
+
+      const upstreamHeaders = sanitizeRequestHeaders(req.headers);
+      upstreamHeaders.Authorization = `Bearer ${currentToken}`;
+      upstreamHeaders.DPoP = dpopProof;
+      upstreamHeaders.Host = parsedTarget.host;
+      if (this._clientVersion) {
+        upstreamHeaders['X-AGY-Client-Version'] = this._clientVersion;
+      }
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = (result) => {
+          if (!settled) {
+            settled = true;
+            resolve(result);
           }
+        };
 
-          const shouldTap = Boolean(
-            this._usageTracker && isInferenceRequest(method, cleanPath, upRes.headers),
-          );
-          const streamTap = shouldTap
-            ? this._usageTracker.createStreamTap({
-                requestedModel: requestedModelHint,
-                startedAtMs: requestStartedAtMs,
-                statusCode,
-                responseHeaders: upRes.headers,
-              })
-            : null;
+        const upReq = createOutboundRequest(
+          parsedTarget,
+          {
+            method,
+            headers: upstreamHeaders,
+            caCertPath: this._caCertPath,
+            adminSettingsPaths: this._adminSettingsPaths,
+          },
+          (upRes) => {
+            const statusCode = upRes.statusCode || 502;
+            const minVer = extractMinClientVersion(upRes.headers, null);
+            if (minVer || statusCode === 426) {
+              this._recordMinClientVersion(minVer, statusCode === 426);
+            }
 
-          if (streamTap) {
-            upRes.on('data', (chunk) => streamTap.onChunk(chunk));
-            upRes.on('end', () => streamTap.onEnd());
-          }
+            if (statusCode === 401) {
+              this.invalidateAccessToken(currentToken);
+              if (allowRetryOn401) {
+                upRes.resume();
+                done({ retry401: true });
+                return;
+              }
+            }
 
-          const outHeaders = sanitizeResponseHeaders(upRes.headers);
-          if (res.socket && typeof res.socket.setNoDelay === 'function') {
-            res.socket.setNoDelay(true);
-          }
-          res.writeHead(statusCode, outHeaders);
-          res.flushHeaders();
+            const shouldTap = Boolean(
+              this._usageTracker && isInferenceRequest(method, cleanPath, upRes.headers),
+            );
+            const streamTap = shouldTap
+              ? this._usageTracker.createStreamTap({
+                  requestedModel: requestedModelHint,
+                  startedAtMs: requestStartedAtMs,
+                  statusCode,
+                  responseHeaders: upRes.headers,
+                })
+              : null;
 
-          upRes.on('error', () => {
+            if ((statusCode === 429 || statusCode === 403) && this._onUpstreamAlert) {
+              const hdrGet = (name) => {
+                const v = upRes.headers[name];
+                const raw = Array.isArray(v) ? v[0] : v;
+                return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+              };
+              try {
+                this._onUpstreamAlert({
+                  statusCode,
+                  cleanPath,
+                  requestedModel: hdrGet('x-agy-requested-model') || requestedModelHint,
+                  servedModel: hdrGet('x-agy-served-model') || requestedModelHint,
+                  budgetAction:
+                    hdrGet('x-agy-budget-action') || (statusCode === 429 ? 'blocked' : 'denied'),
+                  triggeredScope: hdrGet('x-agy-triggered-scope'),
+                  portalUrl: this._portalUrl,
+                });
+              } catch {
+                // Never break proxy response streaming on UI alert callback errors
+              }
+            }
+
             if (streamTap) {
-              streamTap.onError();
+              upRes.on('data', (chunk) => streamTap.onChunk(chunk));
+              upRes.on('end', () => streamTap.onEnd());
             }
-            if (!res.writableEnded) {
-              res.end();
+
+            const outHeaders = sanitizeResponseHeaders(upRes.headers);
+            if (res.socket && typeof res.socket.setNoDelay === 'function') {
+              res.socket.setNoDelay(true);
             }
-            done();
-          });
-          res.on('finish', done);
-          upRes.pipe(res);
-        },
-      );
+            res.writeHead(statusCode, outHeaders);
+            res.flushHeaders();
 
-      upReq.on('error', (err) => {
-        if (!res.headersSent) {
-          writeJson(res, 502, {
-            error: `Upstream gateway request failed: ${err instanceof Error ? err.message : String(err)}`,
-          });
-        } else if (!res.writableEnded) {
-          res.end();
-        }
-        done();
-      });
+            upRes.on('error', () => {
+              if (streamTap) {
+                streamTap.onError();
+              }
+              if (!res.writableEnded) {
+                res.end();
+              }
+              done({ retry401: false });
+            });
+            res.on('finish', () => done({ retry401: false }));
+            upRes.pipe(res);
+          },
+        );
 
-      res.on('close', () => {
-        if (!res.writableEnded) {
-          upReq.destroy();
-          done();
-        }
-      });
-
-      // Stream inbound body while enforcing maxBodyBytes ceiling
-      let receivedBytes = 0;
-      let abortedForSize = false;
-      req.on('data', (chunk) => {
-        if (abortedForSize) return;
-        receivedBytes += chunk.length;
-        if (receivedBytes > this._maxBodyBytes) {
-          abortedForSize = true;
-          upReq.destroy();
+        upReq.on('error', (err) => {
           if (!res.headersSent) {
-            writeJson(res, 413, { error: 'Request body too large' });
+            writeJson(res, 502, {
+              error: `Upstream gateway request failed: ${err instanceof Error ? err.message : String(err)}`,
+            });
+          } else if (!res.writableEnded) {
+            res.end();
           }
-          done();
+          done({ retry401: false });
+        });
+
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            upReq.destroy();
+            done({ retry401: false });
+          }
+        });
+
+        if (isIdempotentRead) {
+          upReq.end();
           return;
         }
-        if (!upReq.write(chunk)) {
-          req.pause();
-          upReq.once('drain', () => req.resume());
+
+        // Stream inbound body while enforcing maxBodyBytes ceiling
+        let receivedBytes = 0;
+        let abortedForSize = false;
+        req.on('data', (chunk) => {
+          if (abortedForSize) return;
+          receivedBytes += chunk.length;
+          if (receivedBytes > this._maxBodyBytes) {
+            abortedForSize = true;
+            upReq.destroy();
+            if (!res.headersSent) {
+              writeJson(res, 413, { error: 'Request body too large' });
+            }
+            done({ retry401: false });
+            return;
+          }
+          if (!upReq.write(chunk)) {
+            req.pause();
+            upReq.once('drain', () => req.resume());
+          }
+        });
+        req.on('end', () => {
+          if (!abortedForSize) {
+            upReq.end();
+          }
+        });
+        req.on('error', () => {
+          upReq.destroy();
+          done({ retry401: false });
+        });
+      });
+    };
+
+    const firstResult = await forwardAttempt(accessToken, isIdempotentRead);
+    if (firstResult && firstResult.retry401 && !res.headersSent) {
+      let refreshedToken;
+      try {
+        refreshedToken = await this.getValidAccessToken();
+      } catch (err) {
+        if (err instanceof BrokerAuthError) {
+          const retryAfterSec =
+            typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
+              ? err.retryAfterSec
+              : Math.ceil(this._permanentErrorBackoffMs / 1000);
+          writeJson(
+            res,
+            err.httpStatus,
+            {
+              error: err.message,
+              code: err.code,
+              status: err.grpcStatus,
+              fix: err.fix,
+              portalUrl: err.portalUrl,
+              upgradeRequired: err.upgradeRequired,
+              minClientVersion: err.minClientVersion,
+              reEnrollRequired: err.reEnrollRequired,
+              retryAfterSec,
+            },
+            {
+              'Cache-Control': 'no-store',
+              'Retry-After': String(retryAfterSec),
+            },
+          );
+          return;
         }
+        writeJson(res, 502, {
+          error: `Unable to refresh broker access token after 401: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        return;
+      }
+      await forwardAttempt(refreshedToken, false);
+    }
+  }
+
+  async _handleLocalTopUp(req, res) {
+    if ((req.method || 'GET').toUpperCase() !== 'POST') {
+      writeJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+
+    const maxTopUpBody = 64 * 1024;
+    let bodyBuf;
+    try {
+      bodyBuf = await new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        req.on('data', (c) => {
+          total += c.length;
+          if (total > maxTopUpBody) {
+            reject(Object.assign(new Error('Top-up request body too large'), { statusCode: 413 }));
+            return;
+          }
+          chunks.push(c);
+        });
+        req.on('end', () => resolve(Buffer.concat(chunks)));
+        req.on('error', reject);
       });
-      req.on('end', () => {
-        if (!abortedForSize) {
-          upReq.end();
+    } catch (err) {
+      writeJson(res, err.statusCode || 400, { error: err.message || 'Failed to read request body' });
+      return;
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(bodyBuf.toString('utf8'));
+    } catch {
+      writeJson(res, 400, { error: 'Invalid JSON payload for top-up request' });
+      return;
+    }
+
+    const amount = Number(payload && payload.requestedUsd);
+    const scopeType = String((payload && payload.scopeType) || 'user').trim().toLowerCase();
+    const durationDays = Math.floor(Number((payload && payload.durationDays) || 7));
+    const justification = String((payload && payload.justification) || '').trim();
+
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) {
+      writeJson(res, 400, { error: 'requestedUsd must be a positive USD amount up to 100000' });
+      return;
+    }
+    if (!['user', 'team', 'bu'].includes(scopeType)) {
+      writeJson(res, 400, { error: 'scopeType must be user, team, or bu' });
+      return;
+    }
+    if (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > 31) {
+      writeJson(res, 400, { error: 'durationDays must be between 1 and 31' });
+      return;
+    }
+    if (justification.length < 5 || justification.length > 500) {
+      writeJson(res, 400, { error: 'justification must be between 5 and 500 characters' });
+      return;
+    }
+
+    const endpoint = `${this._brokerUrl}/me/topups`;
+    const wirePayload = {
+      scopeType,
+      requestedUsd: Math.round(amount * 100) / 100,
+      durationDays,
+      justification,
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let accessToken;
+      try {
+        accessToken = await this.getValidAccessToken();
+      } catch (err) {
+        if (err instanceof BrokerAuthError) {
+          writeJson(res, err.httpStatus, {
+            error: err.message,
+            code: err.code,
+            fix: err.fix,
+            portalUrl: err.portalUrl,
+            upgradeRequired: err.upgradeRequired,
+            reEnrollRequired: err.reEnrollRequired,
+          });
+          return;
         }
+        writeJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+
+      const dpopProof = createDpopProof({
+        privateJwk: this._privateJwk,
+        publicJwk: this._publicJwk,
+        method: 'POST',
+        url: endpoint,
+        accessToken,
+        nowSec: Math.floor(this._nowFn() / 1000),
       });
-      req.on('error', () => {
-        upReq.destroy();
-        done();
-      });
-    });
+
+      let resp;
+      try {
+        resp = await postJsonBuiltin(
+          endpoint,
+          wirePayload,
+          {
+            Authorization: `Bearer ${accessToken}`,
+            DPoP: dpopProof,
+            ...(this._clientVersion ? { 'X-AGY-Client-Version': this._clientVersion } : {}),
+          },
+          this._brokerTimeoutMs,
+          {
+            caCertPath: this._caCertPath,
+            adminSettingsPaths: this._adminSettingsPaths,
+          },
+        );
+      } catch (err) {
+        writeJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+
+      if (resp.statusCode === 401 && attempt === 0) {
+        this.invalidateAccessToken(accessToken);
+        continue;
+      }
+
+      if (resp.statusCode < 200 || resp.statusCode >= 300 || !resp.json) {
+        const extracted = extractBrokerErrorCodeAndMessage(resp.json, resp.bodyText, resp.statusCode);
+        writeJson(res, resp.statusCode >= 400 && resp.statusCode < 600 ? resp.statusCode : 502, {
+          error: extracted.message,
+          ...(extracted.code ? { code: extracted.code } : {}),
+        });
+        return;
+      }
+
+      const created =
+        resp.json.topup && typeof resp.json.topup === 'object' ? resp.json.topup : resp.json;
+      if (this._usageTracker && typeof this._usageTracker.refreshCloud === 'function') {
+        this._usageTracker.refreshCloud({ force: true }).catch(() => {});
+      }
+      writeJson(res, 201, created, { 'Cache-Control': 'no-store' });
+      return;
+    }
   }
 }
 
@@ -1329,8 +1795,10 @@ function createLoopbackProxy(options) {
 
 module.exports = {
   DEFAULT_PORT,
+  DEFAULT_CLIENT_VERSION,
   DEFAULT_REFRESH_LEAD_MS,
   DEFAULT_PERMANENT_ERROR_BACKOFF_MS,
+  MIN_CLIENT_VERSION_HEADER,
   PERMANENT_REFRESH_ERRORS,
   BrokerAuthError,
   resolvePortalUrl,

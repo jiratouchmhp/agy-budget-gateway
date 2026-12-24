@@ -257,7 +257,7 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                               onClick={() => setInspectingUser(user)}
                               className="ledger-btn-secondary ledger-btn-sm"
                             >
-                              {user.identityConflict ? 'Resolve' : 'Sign-ins'}
+                              {canManageIdentity && user.identityConflict ? 'Resolve' : 'Sign-ins'}
                             </button>
                             {canManageIdentity ? (
                               <MenuButton

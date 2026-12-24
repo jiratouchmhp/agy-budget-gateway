@@ -13,6 +13,7 @@ import {
   getBillingMonthBounds,
   getDefaultModelPricing,
   isModelVisibleToUser,
+  pickCheapestEconomyModel,
   resolveModelAlias,
   type DeveloperCoachingSummary,
   type IssueKeyResponse,
@@ -25,6 +26,10 @@ import {
   type User,
 } from '@agy/shared';
 import type { AuthMethod } from '@agy/shared';
+import {
+  CLIENT_LATEST_VERSION,
+  resolveEffectiveExtensionPublisherId,
+} from '../config.js';
 import {
   getLocalMidnightIsoInTz,
   getPeriodKeys,
@@ -364,8 +369,9 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           targetUser = await services.repo.getUserByEmail(iap.email);
         }
         if (!targetUser) {
-          const activeUsers = await services.repo.listUsers({ status: 'active' });
-          targetUser = activeUsers[0] ?? (await services.repo.listUsers())[0] ?? null;
+          const activeUsers = await services.repo.listUsers({ status: 'active', limit: 1 });
+          targetUser =
+            activeUsers[0] ?? (await services.repo.listUsers({ limit: 1 }))[0] ?? null;
         }
       }
 
@@ -708,23 +714,43 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
       coaching.topTools = topTools;
 
-      const extensionPublisherId = opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect';
+      const extensionPublisherId = resolveEffectiveExtensionPublisherId(
+        opsSettings.extensionPublisherId,
+        services.config,
+      );
+      const clientVersionTag = `v${(services.config.clientLatestVersion || CLIENT_LATEST_VERSION).replace(/^v/i, '')}`;
+      const enabledCatalogEntries = models.filter(
+        (m) => m.enabled && (m.lifecycleStatus ?? 'active') !== 'draft',
+      );
+      const allowedCatalogEntries = effectiveAllowedModels
+        .map((m) => catalogById.get(resolveModelAlias(m.modelId)))
+        .filter((m): m is (typeof models)[number] => Boolean(m));
+      const fallbackActiveModel =
+        pickCheapestEconomyModel(enabledCatalogEntries) ?? enabledCatalogEntries[0] ?? models[0];
       const snippetModels =
         effectiveAllowedModels.length > 0
           ? effectiveAllowedModels
-          : [
-              {
-                modelId: 'gemini-4-hydrogen',
-                displayName: 'Gemini 4 Hydrogen',
-                provider: 'google' as const,
-                tier: 'flash' as const,
-              },
-            ];
+          : fallbackActiveModel
+            ? [
+                {
+                  modelId: fallbackActiveModel.modelId,
+                  displayName: fallbackActiveModel.displayName,
+                  provider: fallbackActiveModel.provider,
+                  tier: fallbackActiveModel.tier,
+                },
+              ]
+            : [];
+      const cheapestAllowed = pickCheapestEconomyModel(allowedCatalogEntries);
       const defaultSnippetModel =
-        snippetModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
+        snippetModels.find((m) => m.tier === 'flash' && m.provider === 'google') ??
         snippetModels.find((m) => m.tier === 'flash') ??
+        (cheapestAllowed
+          ? snippetModels.find((m) => m.modelId === cheapestAllowed.modelId)
+          : undefined) ??
+        snippetModels.find((m) => m.tier === 'flash_lite') ??
         snippetModels[0];
-      const defaultModelId = defaultSnippetModel.modelId;
+      const defaultModelId =
+        defaultSnippetModel?.modelId ?? opsSettings.defaultDowngradeModelId ?? '';
       const snippetModelIdsCsv = snippetModels.map((m) => m.modelId).join(',');
       const flashTierIds = snippetModels.filter((m) => m.tier === 'flash').map((m) => m.modelId);
       const explicitFlashLiteIds = snippetModels
@@ -735,14 +761,18 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           ? explicitFlashLiteIds
           : flashTierIds.length > 0
             ? [flashTierIds[0]]
-            : [defaultModelId];
+            : defaultModelId
+              ? [defaultModelId]
+              : [];
       const proTierIds = snippetModels
         .filter((m) => m.tier === 'pro' || m.tier === 'frontier')
         .map((m) => m.modelId);
       const defaultFlashId = flashTierIds[0] ?? defaultModelId;
       const defaultFlashLiteId = flashLiteTierIds[0] ?? defaultModelId;
       const defaultProId =
-        proTierIds.find((id) => id === 'gemini-4-neon') ?? proTierIds[0] ?? defaultModelId;
+        snippetModels.find((m) => m.tier === 'pro' && m.provider === 'google')?.modelId ??
+        proTierIds[0] ??
+        defaultModelId;
       const snippetModelList = snippetModels.map((m) => ({
         modelId: m.modelId,
         displayName: m.displayName,
@@ -830,9 +860,9 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             `agy models`,
           ].join('\n'),
           macosLinux: [
-            `# Recommended v1.1.0 zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
+            `# Recommended ${clientVersionTag} zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
             `# Option A (IDE Extension): Install '${extensionPublisherId}' from ${publicEndpoints.setupBaseUrl}/extension.vsix and click "Sign In"`,
-            `# Option B (CLI v1.1.0): Enroll with ES256 + DPoP hardware-bound session:`,
+            `# Option B (CLI ${clientVersionTag}): Enroll with ES256 + DPoP hardware-bound session:`,
             `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
             `agy-connect usage`,
             ``,
@@ -847,9 +877,9 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             `agy models && agy --model ${defaultModelId} -p "What is 2 + 2? Answer with only the digit 4."`,
           ].join('\n'),
           windowsPowerShell: [
-            `# Recommended v1.1.0 zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
+            `# Recommended ${clientVersionTag} zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
             `# Option A (IDE Extension): Install '${extensionPublisherId}' from ${publicEndpoints.setupBaseUrl}/extension.vsix and click "Sign In"`,
-            `# Option B (CLI v1.1.0): Enroll with ES256 + DPoP hardware-bound session:`,
+            `# Option B (CLI ${clientVersionTag}): Enroll with ES256 + DPoP hardware-bound session:`,
             `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
             `agy-connect usage`,
             ``,
@@ -878,8 +908,8 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
                 list: snippetModelList,
                 tiers: {
                   flashLite: flashLiteTierIds,
-                  flash: flashTierIds.length > 0 ? flashTierIds : [defaultModelId],
-                  pro: proTierIds.length > 0 ? proTierIds : [defaultModelId],
+                  flash: flashTierIds.length > 0 ? flashTierIds : defaultModelId ? [defaultModelId] : [],
+                  pro: proTierIds.length > 0 ? proTierIds : defaultModelId ? [defaultModelId] : [],
                 },
               },
             },
@@ -887,9 +917,9 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             2,
           ),
           phase2Helper: [
-            `# v1.1.0 Zero-Key-Exposure ES256 + DPoP Broker (recommended):`,
+            `# ${clientVersionTag} Zero-Key-Exposure ES256 + DPoP Broker (recommended):`,
             `# Option A (Zero-Terminal): Install VS Code / Antigravity IDE VSIX (${extensionPublisherId}) from ${publicEndpoints.setupBaseUrl}/extension.vsix`,
-            `# Option B (CLI Daemon): Run agy-connect v1.1.0 local loopback proxy:`,
+            `# Option B (CLI Daemon): Run agy-connect ${clientVersionTag} local loopback proxy:`,
             `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
             `agy-connect proxy --daemon`,
             `agy-connect usage`,

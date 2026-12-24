@@ -1,7 +1,6 @@
 'use strict';
 
 const http = require('node:http');
-const https = require('node:https');
 const os = require('node:os');
 const vscode = require('vscode');
 const {
@@ -30,6 +29,7 @@ const {
   createLoopbackProxy,
   postJsonBuiltin,
 } = require('./loopbackProxy');
+const { createOutboundRequest } = require('./netTransport');
 const {
   ThresholdAlertEvaluator,
   computeAdaptivePollIntervalMs,
@@ -40,7 +40,17 @@ const {
   openUsagePanel,
 } = require('./usageWebview');
 
-const EXTENSION_VERSION = '1.1.0';
+let PACKAGE_VERSION = '1.1.0';
+try {
+  const pkg = require('../package.json');
+  if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+    PACKAGE_VERSION = pkg.version.trim();
+  }
+} catch {
+  // Keep fallback when loaded outside standard package directory
+}
+
+const EXTENSION_VERSION = PACKAGE_VERSION;
 const CREDENTIALS_SECRET_KEY = 'agyConnect.credentials.v1';
 const PROFILES_SECRET_KEY = 'agyConnect.profiles.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
@@ -51,6 +61,7 @@ const EXTERNAL_DAEMON_POLL_MAX_MS = 30 * 1000;
 const LIVE_SPEED_RECENCY_MS = 30 * 1000;
 const UPDATE_CHECK_DELAY_MS = 2000;
 const UPDATE_CHECK_TIMEOUT_MS = 8000;
+const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
 
 const BROKER_DOMAIN_404_CODES = new Set([
   'DEVICE_NOT_FOUND',
@@ -76,6 +87,7 @@ let externalAlertEvaluator = new ThresholdAlertEvaluator();
 let activeExtensionContext = null;
 let updateCheckDoneThisSession = false;
 let updateCheckTimer = null;
+let lastUpstreamAlertByKey = new Map();
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -626,6 +638,7 @@ async function switchProfile(context, profileName, options = {}) {
   await stopActiveProxy();
   lastAuthError = null;
   latestUsageSnapshot = null;
+  lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
 
   if (targetCreds) {
@@ -836,20 +849,15 @@ function resolveManifestUrl(creds = null, cfg = null) {
 
 function getJsonBuiltin(targetUrl, extraHeaders = {}, timeoutMs = UPDATE_CHECK_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let parsed;
     try {
-      parsed = new URL(targetUrl);
+      new URL(targetUrl);
     } catch (err) {
       reject(err);
       return;
     }
-    const transport = parsed.protocol === 'https:' ? https : http;
-    const req = transport.request(
+    const req = createOutboundRequest(
+      targetUrl,
       {
-        protocol: parsed.protocol,
-        hostname: parsed.hostname,
-        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-        path: `${parsed.pathname}${parsed.search}`,
         method: 'GET',
         headers: {
           Accept: 'application/json',
@@ -1007,6 +1015,36 @@ function formatStatusBarPresentation({
       tooltipText: 'Completing zero-key-exposure Antigravity enrollment...',
       tooltipMarkdown: null,
       backgroundColorId: null,
+      command: 'agyConnect.status',
+    };
+  }
+
+  if (
+    state === 'upgrade_required' ||
+    (state === 're_enroll' &&
+      authError &&
+      (authError.upgradeRequired ||
+        authError.code === 'CLIENT_VERSION_UNSUPPORTED' ||
+        authError.code === 'CLIENT_UPGRADE_REQUIRED'))
+  ) {
+    const err = authError;
+    const lines = ['Antigravity Zero-Key Connect — Upgrade Required'];
+    if (err && err.minClientVersion) {
+      lines.push(`Minimum Supported Version: v${err.minClientVersion} (current: v${EXTENSION_VERSION})`);
+    }
+    if (err && (err.fix || err.message || err.upgradeHint)) {
+      lines.push(err.fix || err.upgradeHint || err.message);
+    }
+    if (err && err.portalUrl) {
+      lines.push(`Download Portal: ${err.portalUrl}`);
+    }
+    lines.push('Click to view upgrade details.');
+
+    return {
+      text: '$(arrow-circle-up) AI Grant: Upgrade Required',
+      tooltipText: lines.join('\n'),
+      tooltipMarkdown: null,
+      backgroundColorId: 'statusBarItem.errorBackground',
       command: 'agyConnect.status',
     };
   }
@@ -1251,14 +1289,29 @@ function formatStatusBarPresentation({
   };
 }
 
+function isUpgradeRequiredError(err) {
+  return Boolean(
+    err &&
+      (err.upgradeRequired ||
+        err.code === 'CLIENT_VERSION_UNSUPPORTED' ||
+        err.code === 'CLIENT_UPGRADE_REQUIRED'),
+  );
+}
+
 function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = null) {
   if (!statusBarItem) return;
   const cfg = getExtensionConfig();
+  const effectiveAuthError =
+    authError || (state === 're_enroll' || state === 'upgrade_required' ? lastAuthError : null);
+  const effectiveState =
+    state === 're_enroll' && isUpgradeRequiredError(effectiveAuthError)
+      ? 'upgrade_required'
+      : state;
   const pres = formatStatusBarPresentation({
-    state,
+    state: effectiveState,
     creds,
     port,
-    authError: authError || (state === 're_enroll' ? lastAuthError : null),
+    authError: effectiveAuthError,
     snapshot: latestUsageSnapshot,
     externalDaemon: externalDaemonHealthy,
     format: cfg.statusBarFormat,
@@ -1287,12 +1340,93 @@ function refreshUsageUi() {
     usageViewProvider.refresh();
   }
   if (lastAuthError) {
-    updateStatusBar('re_enroll', activeCreds, activePort, lastAuthError);
+    updateStatusBar(
+      isUpgradeRequiredError(lastAuthError) ? 'upgrade_required' : 're_enroll',
+      activeCreds,
+      activePort,
+      lastAuthError,
+    );
   } else if (activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)) {
     updateStatusBar('connected', activeCreds, activePort);
   } else {
     updateStatusBar('disconnected', null, activePort);
   }
+}
+
+/**
+ * Surfaces a deduplicated clickable IDE warning toast when a live proxied request
+ * hits HTTP 429 (budget cap / rate limit) or HTTP 403 (model access / policy denied).
+ */
+function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
+  if (!alert || (alert.statusCode !== 429 && alert.statusCode !== 403)) {
+    return null;
+  }
+  const dedupKey = `${alert.statusCode}:${alert.triggeredScope || ''}:${alert.requestedModel || ''}`;
+  const lastFired = lastUpstreamAlertByKey.get(dedupKey) || 0;
+  if (nowMs - lastFired < UPSTREAM_ALERT_COOLDOWN_MS) {
+    return null;
+  }
+  lastUpstreamAlertByKey.set(dedupKey, nowMs);
+
+  const modelLabel = alert.requestedModel ? ` for ${alert.requestedModel}` : '';
+  const scopeLabel = alert.triggeredScope ? ` (${alert.triggeredScope} cap)` : '';
+  const message =
+    alert.statusCode === 429
+      ? `Antigravity request was rate-limited or reached its budget ceiling${scopeLabel}${modelLabel}.`
+      : `Antigravity access denied (HTTP 403)${modelLabel}. Check your allowed models or request additional budget.`;
+  const buttons =
+    alert.statusCode === 429 ? ['Request Top-Up', 'View Models'] : ['View Models', 'Request Top-Up'];
+
+  const openModelsPage = async () => {
+    const cfg = getExtensionConfig();
+    const creds = activeCreds || (context ? await loadStoredCredentials(context) : null);
+    let baseOrigin = '';
+    if (alert.portalUrl) {
+      baseOrigin = alert.portalUrl.replace(/\/+$/, '');
+    } else if (creds && creds.controlPlaneUrl) {
+      baseOrigin = creds.controlPlaneUrl.replace(/\/+$/, '');
+    } else if (creds && creds.brokerUrl) {
+      try {
+        baseOrigin = new URL(creds.brokerUrl).origin;
+      } catch {
+        baseOrigin = '';
+      }
+    } else if (cfg.defaultBrokerUrl) {
+      try {
+        baseOrigin = new URL(cfg.defaultBrokerUrl).origin;
+      } catch {
+        baseOrigin = '';
+      }
+    }
+    if (baseOrigin && vscode.env && typeof vscode.env.openExternal === 'function') {
+      try {
+        const validated = validateEndpointUrl(`${baseOrigin}/?mode=portal`, 'portalUrl', {
+          allowInsecureLocalhost: false,
+        });
+        await vscode.env.openExternal(vscode.Uri.parse(validated.url));
+        return;
+      } catch {
+        // Fall through to status quick pick
+      }
+    }
+    if (context) {
+      await handleStatus(context);
+    }
+  };
+
+  Promise.resolve(vscode.window.showWarningMessage(message, ...buttons))
+    .then((choice) => {
+      if (choice === 'Request Top-Up') {
+        return handleRequestTopUp(context, { scope: alert.triggeredScope || null });
+      }
+      if (choice === 'View Models') {
+        return openModelsPage();
+      }
+      return undefined;
+    })
+    .catch(() => {});
+
+  return { statusCode: alert.statusCode, message, buttons };
 }
 
 function maybeNotifyThresholdAlert(context, snapshot, evaluator = null) {
@@ -1383,9 +1517,11 @@ function startExternalUsagePoller(context, creds, port, homeDir, initialDelayMs 
 }
 
 async function pollExternalDaemonOnce(context, creds, port, homeDir, { refresh = false } = {}) {
-  let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-  if (!localSecret) {
-    localSecret = readConfiguredLocalSecret({ homeDir });
+  // Prefer ~/.gemini/config/config.json first so CLI/MDM-enrolled daemons work even if
+  // SecretStorage holds a stale secret from an older in-process VSIX session.
+  let localSecret = readConfiguredLocalSecret({ homeDir });
+  if (!localSecret && context && context.secrets && typeof context.secrets.get === 'function') {
+    localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
   }
   if (!localSecret) {
     return null;
@@ -1397,6 +1533,102 @@ async function pollExternalDaemonOnce(context, creds, port, homeDir, { refresh =
     maybeNotifyThresholdAlert(context, snap, externalAlertEvaluator);
   }
   return snap;
+}
+
+/**
+ * Probes an already-running CLI/MDM `agy-connect` daemon using `~/.gemini/config/config.json`
+ * (`readConfiguredGatewayInfo` / `readConfiguredLocalSecret`) when VS Code SecretStorage has
+ * no extension-owned credentials, adopting the daemon seamlessly without port collisions.
+ */
+async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } = {}) {
+  const gwInfo = readConfiguredGatewayInfo({ homeDir });
+  const configuredSecret = gwInfo && gwInfo.localSecret ? gwInfo.localSecret : null;
+  if (!configuredSecret) {
+    return { adopted: false };
+  }
+
+  const cfg = getExtensionConfig();
+  let targetPort = cfg.localPort;
+  if (gwInfo && gwInfo.url) {
+    try {
+      const parsed = new URL(gwInfo.url);
+      if (
+        (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+        parsed.port
+      ) {
+        const parsedPort = Number.parseInt(parsed.port, 10);
+        if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+          targetPort = parsedPort;
+        }
+      }
+    } catch {
+      // Keep configured localPort
+    }
+  }
+
+  const probe = await probeLocalHealth(targetPort);
+  if (!probe.healthy || !probe.data || !probe.data.deviceId) {
+    return { adopted: false };
+  }
+
+  const gwUrl =
+    typeof probe.data.gatewayUrl === 'string' && probe.data.gatewayUrl.trim()
+      ? probe.data.gatewayUrl.trim().replace(/\/+$/, '')
+      : '';
+  const adoptedCreds = {
+    deviceId: String(probe.data.deviceId),
+    userEmail: String(probe.data.userEmail || ''),
+    teamName: String(probe.data.teamName || ''),
+    gatewayUrl: gwUrl,
+    brokerUrl: gwUrl ? `${gwUrl}/agy-broker` : '',
+    controlPlaneUrl: null,
+    externalManaged: true,
+  };
+
+  externalDaemonHealthy = true;
+  activePort = targetPort;
+  activeCreds = adoptedCreds;
+  activeHomeDir = homeDir;
+  latestUsageSnapshot = null;
+
+  if (probe.data.upgradeRequired || probe.data.lastErrorCode) {
+    lastAuthError = {
+      code:
+        probe.data.lastErrorCode ||
+        (probe.data.upgradeRequired ? 'CLIENT_VERSION_UNSUPPORTED' : null),
+      message:
+        probe.data.lastErrorMessage ||
+        probe.data.upgradeHint ||
+        probe.data.lastErrorCode ||
+        'Action required',
+      upgradeRequired: Boolean(
+        probe.data.upgradeRequired ||
+          probe.data.lastErrorCode === 'CLIENT_VERSION_UNSUPPORTED' ||
+          probe.data.lastErrorCode === 'CLIENT_UPGRADE_REQUIRED',
+      ),
+      minClientVersion: probe.data.minClientVersion || null,
+      upgradeHint: probe.data.upgradeHint || null,
+    };
+    updateStatusBar(
+      isUpgradeRequiredError(lastAuthError) ? 'upgrade_required' : 're_enroll',
+      adoptedCreds,
+      targetPort,
+      lastAuthError,
+    );
+  } else {
+    lastAuthError = null;
+    updateStatusBar('connected', adoptedCreds, targetPort);
+  }
+
+  startExternalUsagePoller(context, adoptedCreds, targetPort, homeDir);
+  if (usageViewProvider) {
+    usageViewProvider.refresh();
+  }
+  logMessage(
+    'INFO',
+    `Adopted running CLI/MDM agy-connect daemon on 127.0.0.1:${targetPort} (deviceId=${adoptedCreds.deviceId})`,
+  );
+  return { adopted: true, port: targetPort, creds: adoptedCreds };
 }
 
 async function stopActiveProxy() {
@@ -1451,12 +1683,29 @@ async function ensureLoopbackProxyRunning(
         activeCreds = creds;
         activeHomeDir = homeDir;
         latestUsageSnapshot = null;
-        if (probe.data && probe.data.lastErrorCode) {
+        if (probe.data && (probe.data.lastErrorCode || probe.data.upgradeRequired)) {
           lastAuthError = {
-            code: probe.data.lastErrorCode,
-            message: probe.data.lastErrorMessage || probe.data.lastErrorCode,
+            code:
+              probe.data.lastErrorCode ||
+              (probe.data.upgradeRequired ? 'CLIENT_VERSION_UNSUPPORTED' : null),
+            message:
+              probe.data.lastErrorMessage ||
+              probe.data.upgradeHint ||
+              probe.data.lastErrorCode,
+            upgradeRequired: Boolean(
+              probe.data.upgradeRequired ||
+                probe.data.lastErrorCode === 'CLIENT_VERSION_UNSUPPORTED' ||
+                probe.data.lastErrorCode === 'CLIENT_UPGRADE_REQUIRED',
+            ),
+            minClientVersion: probe.data.minClientVersion || null,
+            upgradeHint: probe.data.upgradeHint || null,
           };
-          updateStatusBar('re_enroll', creds, localPort, lastAuthError);
+          updateStatusBar(
+            isUpgradeRequiredError(lastAuthError) ? 'upgrade_required' : 're_enroll',
+            creds,
+            localPort,
+            lastAuthError,
+          );
         } else {
           lastAuthError = null;
           updateStatusBar('connected', creds, localPort);
@@ -1533,10 +1782,41 @@ async function ensureLoopbackProxyRunning(
       onAuthFailure: (err) => {
         lastAuthError = err;
         logMessage('WARN', `Broker refresh failed [${err.code}]: ${err.message}`);
-        updateStatusBar('re_enroll', creds, (createdProxy && createdProxy.port) || activePort, err);
+        updateStatusBar(
+          isUpgradeRequiredError(err) ? 'upgrade_required' : 're_enroll',
+          creds,
+          (createdProxy && createdProxy.port) || activePort,
+          err,
+        );
         if (usageViewProvider) {
           usageViewProvider.refresh();
         }
+      },
+      onUpgradeRequired: (info) => {
+        if (!info) return;
+        logMessage('WARN', info.upgradeHint || 'Antigravity Connect upgrade required');
+        if (info.hardBlock) {
+          lastAuthError = {
+            code: 'CLIENT_VERSION_UNSUPPORTED',
+            message: info.upgradeHint || 'Client upgrade required',
+            upgradeRequired: true,
+            minClientVersion: info.minClientVersion || null,
+            portalUrl: info.portalUrl || '',
+          };
+          updateStatusBar(
+            'upgrade_required',
+            creds,
+            (createdProxy && createdProxy.port) || activePort,
+            lastAuthError,
+          );
+        }
+        vscode.window.showWarningMessage(
+          info.upgradeHint ||
+            `Antigravity Connect v${info.currentVersion} is below minimum supported version v${info.minClientVersion}. Please update.`,
+        );
+      },
+      onUpstreamAlert: (alert) => {
+        handleUpstreamAlert(context, alert);
       },
       onAuthRecovered: () => {
         if (lastAuthError) {
@@ -1872,7 +2152,7 @@ async function handleConnectWithCode(context, options = {}) {
       title: 'Antigravity Connect: Broker URL',
       prompt: 'Enter your organization or government program Token Broker URL (https://...)',
       value: cfg.defaultBrokerUrl,
-      placeHolder: 'https://ai-portal.example.go.th/api/v1/broker',
+      placeHolder: 'https://ai-portal.example.com/api/v1/broker',
       ignoreFocusOut: true,
       validateInput: (val) => {
         try {
@@ -2054,7 +2334,7 @@ async function handleConnectMenu(context) {
         (await vscode.window.showInputBox({
           title: 'Open AI Grant Portal',
           prompt: 'Enter your AI Grant Portal URL (https://...)',
-          placeHolder: 'https://ai-portal.example.go.th',
+          placeHolder: 'https://ai-portal.example.com',
           ignoreFocusOut: true,
         })) || '';
     }
@@ -2299,32 +2579,109 @@ async function refreshBrokerTokenDirect({
 }
 
 /**
+ * Attempts to route a top-up request through an active local loopback daemon's
+ * authenticated `POST /_agy_connect/topup` endpoint so the running daemon performs any
+ * single-flight token refresh without cross-process refresh-token races.
+ *
+ * Returns `{ handled: true, topup }` on 2xx, `{ handled: false }` if the daemon is
+ * unreachable or lacks `/_agy_connect/topup` (404/405), and throws on domain errors.
+ */
+function submitTopUpViaLocalDaemon({
+  port,
+  localSecret,
+  payload,
+  timeoutMs = 15 * 1000,
+}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return Promise.resolve({ handled: false });
+  }
+  if (typeof localSecret !== 'string' || !localSecret.trim()) {
+    return Promise.resolve({ handled: false });
+  }
+
+  return new Promise((resolve, reject) => {
+    const bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/_agy_connect/topup',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'Content-Length': String(bodyBuf.length),
+          'X-AGY-Local-Secret': localSecret.trim(),
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        const maxBytes = 2 * 1024 * 1024;
+        res.on('data', (c) => {
+          total += c.length;
+          if (total <= maxBytes) chunks.push(c);
+        });
+        res.on('end', () => {
+          const status = res.statusCode || 0;
+          if (status === 404 || status === 405) {
+            resolve({ handled: false });
+            return;
+          }
+          const bodyText = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = bodyText.trim() ? JSON.parse(bodyText) : null;
+          } catch {
+            json = null;
+          }
+          if (status < 200 || status >= 300 || !json || typeof json !== 'object') {
+            const errMsg =
+              (json && typeof json.error === 'string' && json.error) ||
+              (json &&
+                json.error &&
+                typeof json.error === 'object' &&
+                typeof json.error.message === 'string' &&
+                json.error.message) ||
+              (bodyText && bodyText.trim().slice(0, 300)) ||
+              `HTTP ${status}`;
+            reject(new Error(`Top-up request failed (${status}): ${errMsg}`));
+            return;
+          }
+          const topup = json.topup && typeof json.topup === 'object' ? json.topup : json;
+          const requestId = String(topup.requestId || topup.id || '').trim();
+          resolve({ handled: true, topup: { ...topup, requestId } });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ handled: false });
+    });
+    req.on('error', () => {
+      resolve({ handled: false });
+    });
+    req.end(bodyBuf);
+  });
+}
+
+/**
  * Submits a native DPoP-authenticated top-up request to `POST <brokerBase>/me/topups`
  * (which relays through `<gateway>/agy-broker/me/topups` under IAP).
- * Retries once on HTTP 401 after invalidating/refreshing the short-lived `agy_bt_` token.
- *
- * @param {{
- *   creds: Record<string, any>,
- *   requestedUsd: number,
- *   justification: string,
- *   scopeType?: 'user' | 'team' | 'bu',
- *   durationDays?: number,
- *   proxy?: { isRunning?: boolean, getValidAccessToken?: () => Promise<string>, invalidateAccessToken?: (tok: string) => void } | null,
- *   getAccessToken?: () => Promise<string>,
- *   invalidateAccessToken?: (tok: string) => void,
- *   context?: any,
- *   postJson?: typeof postJsonBuiltin,
- *   nowFn?: () => number,
- *   timeoutMs?: number
- * }} params
+ * Routes through an active local loopback daemon's `POST /_agy_connect/topup` endpoint
+ * whenever healthy (zero cross-process refresh-token races), falling back to single-flight
+ * proxy token acquisition or direct refresh only when no daemon is active.
  */
 async function submitBrokerTopUp({
-  creds,
+  creds = null,
   requestedUsd,
   justification,
   scopeType = 'user',
   durationDays = 7,
   proxy = null,
+  localDaemonPort = null,
+  localSecret = null,
   getAccessToken = null,
   invalidateAccessToken = null,
   context = null,
@@ -2352,6 +2709,33 @@ async function submitBrokerTopUp({
     throw new Error('Top-up durationDays must be an integer between 1 and 31');
   }
 
+  const payload = {
+    scopeType: normalizedScope,
+    requestedUsd: Math.round(amount * 100) / 100,
+    durationDays: parsedDays,
+    justification: cleanedReason,
+  };
+
+  // 1. Prefer routing through an active local loopback daemon (e.g. CLI/MDM Go daemon)
+  //    so we never race single-use refresh-token rotation across processes.
+  if (
+    !getAccessToken &&
+    !(proxy && proxy.isRunning) &&
+    Number.isInteger(localDaemonPort) &&
+    localDaemonPort >= 1 &&
+    localSecret
+  ) {
+    const viaDaemon = await submitTopUpViaLocalDaemon({
+      port: localDaemonPort,
+      localSecret,
+      payload,
+      timeoutMs,
+    });
+    if (viaDaemon && viaDaemon.handled) {
+      return viaDaemon.topup;
+    }
+  }
+
   if (!creds || !creds.privateJwk || !creds.publicJwk) {
     throw new Error('No enrolled DPoP device credentials available');
   }
@@ -2362,12 +2746,6 @@ async function submitBrokerTopUp({
   }
 
   const endpoint = `${brokerBase}/me/topups`;
-  const payload = {
-    scopeType: normalizedScope,
-    requestedUsd: Math.round(amount * 100) / 100,
-    durationDays: parsedDays,
-    justification: cleanedReason,
-  };
 
   const acquireToken = async () => {
     if (typeof getAccessToken === 'function') {
@@ -2479,14 +2857,21 @@ async function handleRequestTopUp(context, options = {}) {
     return true;
   };
 
+  const homeDirForDaemon = (options && options.homeDir) || activeHomeDir || os.homedir();
+  let daemonSecret = readConfiguredLocalSecret({ homeDir: homeDirForDaemon });
+  if (!daemonSecret && context && context.secrets && typeof context.secrets.get === 'function') {
+    daemonSecret = await context.secrets.get(LOCAL_SECRET_KEY);
+  }
+  const hasExternalDaemonTopUp = Boolean(externalDaemonHealthy && activePort && daemonSecret);
   const hasActiveDpopSession = Boolean(
-    creds &&
-      creds.deviceId &&
-      creds.privateJwk &&
-      creds.publicJwk &&
-      creds.refreshToken &&
-      resolveBrokerBaseUrl(creds) &&
-      ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy || options.forceNativePrompt),
+    hasExternalDaemonTopUp ||
+      (creds &&
+        creds.deviceId &&
+        creds.privateJwk &&
+        creds.publicJwk &&
+        creds.refreshToken &&
+        resolveBrokerBaseUrl(creds) &&
+        ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy || options.forceNativePrompt)),
   );
 
   if (!hasActiveDpopSession) {
@@ -2519,8 +2904,40 @@ async function handleRequestTopUp(context, options = {}) {
     return openInBrowser();
   }
 
+  // Step 1/4: Target budget scope (user / team / bu)
+  const defaultScope = normalizeTopUpScopeType(requestedScope);
+  const allScopeChoices = [
+    {
+      label: '$(account) Personal Budget (user)',
+      description: 'Temporary cap increase for your personal monthly/daily limit',
+      scopeType: 'user',
+    },
+    {
+      label: '$(organization) Team Pool (team)',
+      description: 'Temporary cap increase for your team monthly pool',
+      scopeType: 'team',
+    },
+    {
+      label: '$(briefcase) Business Unit Pool (bu)',
+      description: 'Temporary cap increase for your business unit pool',
+      scopeType: 'bu',
+    },
+  ];
+  allScopeChoices.sort((a, b) =>
+    a.scopeType === defaultScope ? -1 : b.scopeType === defaultScope ? 1 : 0,
+  );
+  const pickedScope = await vscode.window.showQuickPick(allScopeChoices, {
+    title: 'Request Budget Top-Up (1/4): Scope',
+    placeHolder: `Select target budget scope (default: ${defaultScope})`,
+  });
+  if (!pickedScope) {
+    return false;
+  }
+  const scopeType = normalizeTopUpScopeType(pickedScope.scopeType || defaultScope);
+
+  // Step 2/4: Amount (USD)
   const rawAmount = await vscode.window.showInputBox({
-    title: 'Request Budget Top-Up (1/2): Amount (USD)',
+    title: 'Request Budget Top-Up (2/4): Amount (USD)',
     prompt: 'Enter the additional budget amount in USD (e.g. 25)',
     placeHolder: '25',
     ignoreFocusOut: true,
@@ -2539,8 +2956,47 @@ async function handleRequestTopUp(context, options = {}) {
   }
   const requestedUsd = Number(String(rawAmount).trim().replace(/^\$/, ''));
 
+  // Step 3/4: Duration (1-31 days)
+  const durationChoices = [
+    { label: '$(calendar) 7 days', description: 'Recommended default temporary grant', durationDays: 7 },
+    { label: '$(calendar) 1 day', description: 'Short burst (24 hours)', durationDays: 1 },
+    { label: '$(calendar) 3 days', description: 'Sprint crunch / incident burst', durationDays: 3 },
+    { label: '$(calendar) 14 days', description: 'Two-week sprint cycle', durationDays: 14 },
+    { label: '$(calendar) 31 days', description: 'Full billing cycle (maximum)', durationDays: 31 },
+    { label: '$(edit) Custom duration (1-31 days)...', description: 'Enter an exact number of days', durationDays: null },
+  ];
+  const pickedDuration = await vscode.window.showQuickPick(durationChoices, {
+    title: 'Request Budget Top-Up (3/4): Duration',
+    placeHolder: 'Select temporary grant duration (1-31 days)',
+  });
+  if (!pickedDuration) {
+    return false;
+  }
+  let durationDays = pickedDuration.durationDays;
+  if (durationDays === null) {
+    const rawDays = await vscode.window.showInputBox({
+      title: 'Request Budget Top-Up (3/4): Custom Duration (Days)',
+      prompt: 'Enter number of days for the temporary top-up (integer between 1 and 31)',
+      value: '7',
+      placeHolder: '7',
+      ignoreFocusOut: true,
+      validateInput: (val) => {
+        const trimmed = String(val || '').trim();
+        if (!/^\d+$/.test(trimmed)) return 'Enter a whole number between 1 and 31';
+        const n = Number.parseInt(trimmed, 10);
+        if (n < 1 || n > 31) return 'Duration must be between 1 and 31 days';
+        return null;
+      },
+    });
+    if (!rawDays) {
+      return false;
+    }
+    durationDays = Number.parseInt(String(rawDays).trim(), 10);
+  }
+
+  // Step 4/4: Justification
   const rawReason = await vscode.window.showInputBox({
-    title: 'Request Budget Top-Up (2/2): Justification',
+    title: 'Request Budget Top-Up (4/4): Justification',
     prompt: 'Explain why this temporary budget increase is needed (5-500 characters)',
     placeHolder: 'Sprint release regression testing and large refactoring pass',
     ignoreFocusOut: true,
@@ -2559,20 +3015,22 @@ async function handleRequestTopUp(context, options = {}) {
     return false;
   }
 
-  const scopeType = normalizeTopUpScopeType(requestedScope);
   try {
     const created = await submitBrokerTopUp({
       creds,
       requestedUsd,
       justification: String(rawReason).trim(),
       scopeType,
+      durationDays,
       proxy: activeProxy,
+      localDaemonPort: externalDaemonHealthy ? activePort : null,
+      localSecret: externalDaemonHealthy ? daemonSecret : null,
       context,
     });
     const reqId = created.requestId || 'submitted';
     const statusLabel = created.status ? ` (${created.status})` : '';
     vscode.window.showInformationMessage(
-      `Antigravity Connect: Top-up request submitted for +$${requestedUsd.toFixed(2)} — Request ID: ${reqId}${statusLabel}.`,
+      `Antigravity Connect: Top-up request submitted for +$${requestedUsd.toFixed(2)} (${scopeType}, ${durationDays}d) — Request ID: ${reqId}${statusLabel}.`,
     );
     return { ok: true, mode: 'in_ide', topup: created };
   } catch (err) {
@@ -2585,11 +3043,12 @@ async function handleRequestTopUp(context, options = {}) {
 
 async function handleStatus(context) {
   const cfg = getExtensionConfig();
-  const creds = await loadStoredCredentials(context);
+  const storedCreds = await loadStoredCredentials(context);
+  const creds = storedCreds || (externalDaemonHealthy ? activeCreds : null);
   const currentPort =
     activeProxy && activeProxy.isRunning ? activeProxy.port : activePort || cfg.localPort;
   const health = await probeLocalHealth(currentPort);
-  const backup = getBackupStatus({ homeDir: os.homedir() });
+  const backup = getBackupStatus({ homeDir: activeHomeDir || os.homedir() });
 
   const items = [];
   if (creds) {
@@ -2735,6 +3194,7 @@ async function handleRevert(context, options = {}) {
   activeCreds = null;
   lastAuthError = null;
   latestUsageSnapshot = null;
+  lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
   activePort = cfg.localPort;
 
@@ -2784,8 +3244,10 @@ async function handleRevert(context, options = {}) {
  * VS Code / Antigravity IDE extension activation entry point.
  * @param {import('vscode').ExtensionContext} context
  */
-async function activate(context) {
+async function activate(context, options = {}) {
   activeExtensionContext = context;
+  const startupHomeDir = (options && options.homeDir) || os.homedir();
+  activeHomeDir = startupHomeDir;
   if (typeof vscode.window.createOutputChannel === 'function') {
     outputChannel = vscode.window.createOutputChannel('Antigravity Zero-Key Connect');
     context.subscriptions.push(outputChannel);
@@ -2797,6 +3259,7 @@ async function activate(context) {
   lastAuthError = null;
   latestUsageSnapshot = null;
   activeCreds = null;
+  lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator = new ThresholdAlertEvaluator();
   activePort = getExtensionConfig().localPort;
   updateStatusBar('disconnected');
@@ -2911,15 +3374,27 @@ async function activate(context) {
     ),
   );
 
-  // On startup: if credentials exist in SecretStorage, check if standalone agy-connect daemon
-  // is already healthy on 127.0.0.1:<port>/healthz with matching deviceId; if not, auto-start
-  // in-process loopbackProxy (falling back to an ephemeral port on deviceId conflict).
+  // On startup:
+  // 1. If credentials exist in SecretStorage, check if a standalone agy-connect daemon
+  //    is already healthy with matching deviceId; otherwise auto-start in-process loopbackProxy.
+  // 2. If SecretStorage is empty (e.g. developer enrolled via CLI `agy-connect login` or MDM),
+  //    probe 127.0.0.1:<port> using ~/.gemini/config/config.json FIRST and adopt the running
+  //    CLI/MDM daemon seamlessly instead of showing "Disconnected" or colliding on port 8787.
   let startupCreds = null;
   try {
     const existingCreds = await loadStoredCredentials(context);
     startupCreds = existingCreds;
     if (existingCreds) {
-      await ensureLoopbackProxyRunning(context, existingCreds);
+      await ensureLoopbackProxyRunning(context, existingCreds, null, 0, {
+        homeDir: startupHomeDir,
+      });
+    } else {
+      const adopted = await adoptExternalDaemonIfRunning(context, {
+        homeDir: startupHomeDir,
+      });
+      if (adopted && adopted.adopted) {
+        startupCreds = adopted.creds;
+      }
     }
   } catch (err) {
     const cfg = getExtensionConfig();
@@ -2957,6 +3432,7 @@ async function deactivate() {
   activeExtensionContext = null;
   lastAuthError = null;
   latestUsageSnapshot = null;
+  lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
   activePort = DEFAULT_PORT;
   if (usageViewProvider) {
@@ -3004,12 +3480,15 @@ module.exports = {
   completeBootstrapEnrollment,
   revokeDeviceBestEffort,
   ensureLoopbackProxyRunning,
+  adoptExternalDaemonIfRunning,
   performEnrollment,
   handleConnectWithCode,
   handleOpenUsageMonitor,
   handleRefreshUsage,
   handleRequestTopUp,
+  handleUpstreamAlert,
   buildTopUpPortalUrl,
+  submitTopUpViaLocalDaemon,
   submitBrokerTopUp,
   normalizeTopUpScopeType,
 };

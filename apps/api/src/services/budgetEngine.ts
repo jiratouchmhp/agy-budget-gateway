@@ -742,6 +742,15 @@ export function buildRedisOptions(
   return options;
 }
 
+export const REDIS_PIPELINE_CHUNK_SIZE = 500;
+
+const RELEASE_LOCK_LUA = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`;
+
 /**
  * Atomic 5-Scope Micro-USD Hierarchical Budget Engine.
  * Evaluates: `user_daily` -> `user_monthly` -> `team_monthly` -> `bu_monthly` -> `org_monthly`.
@@ -793,6 +802,97 @@ export class BudgetEngine {
 
   public get lastRedisError(): string | null {
     return this._lastRedisError;
+  }
+
+  /**
+   * Returns the shared ioredis client when connected (for health checks and background job locks),
+   * avoiding per-request TCP/TLS connection churn.
+   */
+  public getSharedRedisClient(): Redis | null {
+    return this.redis && this._redisConnected ? this.redis : null;
+  }
+
+  /**
+   * Acquires a Redis distributed lock (`SET agy:lock:<jobName> <token> NX EX <ttlSeconds>`).
+   * In single-node/local mode without Redis, returns `{ acquired: true, token: null }` (graceful no-op).
+   */
+  public async acquireDistributedLock(
+    jobName: string,
+    ttlSeconds = 300,
+  ): Promise<{ acquired: boolean; token: string | null }> {
+    if (!this.redis) {
+      return { acquired: true, token: null };
+    }
+    const safeJob = jobName.replace(/[^a-zA-Z0-9_:-]/g, '_');
+    const key = `agy:lock:${safeJob}`;
+    const token = `${process.pid}-${crypto.randomUUID()}`;
+    const ttl = Math.max(10, Math.floor(ttlSeconds));
+    try {
+      const res = await this.redis.set(key, token, 'EX', ttl, 'NX');
+      return { acquired: res === 'OK', token: res === 'OK' ? token : null };
+    } catch (err) {
+      console.warn(
+        `[BudgetEngine] Failed to acquire distributed lock '${key}' (failing open to local execution):`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return { acquired: true, token: null };
+    }
+  }
+
+  /** Releases a previously acquired Redis distributed lock only if the token still matches. */
+  public async releaseDistributedLock(jobName: string, token: string | null): Promise<void> {
+    if (!this.redis || !token) return;
+    const safeJob = jobName.replace(/[^a-zA-Z0-9_:-]/g, '_');
+    const key = `agy:lock:${safeJob}`;
+    try {
+      if (typeof this.redis.eval === 'function') {
+        await this.redis.eval(RELEASE_LOCK_LUA, 1, key, token);
+      } else {
+        const current = await this.redis.get(key);
+        if (current === token) {
+          await this.redis.del(key);
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[BudgetEngine] Non-fatal error releasing distributed lock '${key}':`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  private async runChunkedPipeline<T>(
+    items: readonly T[],
+    enqueue: (pipe: ReturnType<Redis['pipeline']>, item: T) => number,
+    errorContext: string,
+    maxOpsPerPipeline = REDIS_PIPELINE_CHUNK_SIZE,
+  ): Promise<void> {
+    if (!this.redis || items.length === 0) return;
+    const limit = Math.max(1, Math.floor(maxOpsPerPipeline));
+    let pipe = this.redis.pipeline();
+    let ops = 0;
+
+    const flush = async (): Promise<void> => {
+      if (ops === 0) return;
+      const results = await pipe.exec();
+      if (!results) {
+        throw new Error(`Redis pipeline returned null while ${errorContext}`);
+      }
+      for (const [cmdErr] of results) {
+        if (cmdErr) throw cmdErr;
+      }
+      pipe = this.redis!.pipeline();
+      ops = 0;
+    };
+
+    for (const item of items) {
+      const added = enqueue(pipe, item);
+      ops += added;
+      if (ops >= limit) {
+        await flush();
+      }
+    }
+    await flush();
   }
 
   public async init(): Promise<void> {
@@ -975,11 +1075,11 @@ export class BudgetEngine {
     }
   }
 
-  private async writePolicyToRedis(policy: BudgetPolicy): Promise<void> {
-    if (!this.redis) {
-      throw new Error('Redis client is not initialized');
-    }
-    const nowMs = Date.now();
+  private enqueuePolicyToPipeline(
+    pipe: ReturnType<Redis['pipeline']>,
+    policy: BudgetPolicy,
+    nowMs: number,
+  ): number {
     const topupExpEpoch = policy.tempTopupExpiresAt
       ? Math.floor(Date.parse(policy.tempTopupExpiresAt) / 1000)
       : 0;
@@ -992,7 +1092,6 @@ export class BudgetEngine {
     const activeTopupsJson = JSON.stringify(activeGrants);
     const activeTopupSumUsd = computeActiveTopupUsd(policy, new Date(nowMs));
     const baseKey = `agy:policy:${policy.scopeType}:${policy.scopeId}`;
-    const pipe = this.redis.pipeline();
     pipe.hset(baseKey, {
       limit_micro_usd: String(usdToMicroUsd(policy.monthlyUsdLimit)),
       monthly_uncapped: policy.monthlyUncapped ? '1' : '0',
@@ -1054,6 +1153,7 @@ export class BudgetEngine {
           : '',
       enforcement_mode: policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce',
     });
+    let ops = 1;
     if (policy.scopeType === 'user') {
       const dailyKey = `agy:policy:user_daily:${policy.scopeId}`;
       if (policy.dailyUsdLimit !== null && policy.dailyUsdLimit >= 0) {
@@ -1072,7 +1172,17 @@ export class BudgetEngine {
       } else {
         pipe.del(dailyKey);
       }
+      ops += 1;
     }
+    return ops;
+  }
+
+  private async writePolicyToRedis(policy: BudgetPolicy): Promise<void> {
+    if (!this.redis) {
+      throw new Error('Redis client is not initialized');
+    }
+    const pipe = this.redis.pipeline();
+    this.enqueuePolicyToPipeline(pipe, policy, Date.now());
     const results = await pipe.exec();
     if (!results) {
       throw new Error(
@@ -1116,9 +1226,13 @@ export class BudgetEngine {
   private async syncAllPoliciesToRedisInternal(): Promise<void> {
     if (!this.redis) return;
     const policies = await this.repo.listBudgetPolicies();
-    for (const p of policies) {
-      await this.writePolicyToRedis(p);
-    }
+    if (policies.length === 0) return;
+    const nowMs = Date.now();
+    await this.runChunkedPipeline(
+      policies,
+      (pipe, policy) => this.enqueuePolicyToPipeline(pipe, policy, nowMs),
+      'syncing budget policies',
+    );
   }
 
   public async syncAllPoliciesToRedis(): Promise<void> {
@@ -1294,22 +1408,30 @@ export class BudgetEngine {
     if (!this.redis) return;
     const models = await this.repo.listModels();
     const activeIds = new Set(models.map((m) => m.modelId));
-    const pipe = this.redis.pipeline();
-    for (const model of models) {
-      pipe.hset(`agy:model:${model.modelId}`, BudgetEngine.serializeModelForRedis(model));
-    }
+    type ModelOp =
+      | { kind: 'hset'; model: ModelCatalogEntry }
+      | { kind: 'del'; modelId: string };
+    const ops: ModelOp[] = models.map((model) => ({ kind: 'hset', model }));
     for (const legacyId of DEPRECATED_LEGACY_MODEL_IDS) {
       if (!activeIds.has(legacyId)) {
-        pipe.del(`agy:model:${legacyId}`);
+        ops.push({ kind: 'del', modelId: legacyId });
       }
     }
-    const results = await pipe.exec();
-    if (!results) {
-      throw new Error('Redis pipeline returned null while syncing models');
-    }
-    for (const [cmdErr] of results) {
-      if (cmdErr) throw cmdErr;
-    }
+    await this.runChunkedPipeline(
+      ops,
+      (pipe, op) => {
+        if (op.kind === 'hset') {
+          pipe.hset(
+            `agy:model:${op.model.modelId}`,
+            BudgetEngine.serializeModelForRedis(op.model),
+          );
+        } else {
+          pipe.del(`agy:model:${op.modelId}`);
+        }
+        return 1;
+      },
+      'syncing models',
+    );
   }
 
   public async syncAllModelsToRedis(): Promise<void> {
@@ -1470,20 +1592,18 @@ export class BudgetEngine {
 
     if (pendingRevocations.size === 0) return;
 
+    const entries = Array.from(pendingRevocations.entries());
     if (typeof this.redis.pipeline === 'function') {
-      const pipe = this.redis.pipeline();
-      for (const [deviceId, ttl] of pendingRevocations.entries()) {
-        pipe.set(`agy:revoked:device:${deviceId}`, '1', 'EX', ttl);
-      }
-      const results = await pipe.exec();
-      if (!results) {
-        throw new Error('Redis pipeline returned null while re-populating revoked devices');
-      }
-      for (const [cmdErr] of results) {
-        if (cmdErr) throw cmdErr;
-      }
+      await this.runChunkedPipeline(
+        entries,
+        (pipe, [deviceId, ttl]) => {
+          pipe.set(`agy:revoked:device:${deviceId}`, '1', 'EX', ttl);
+          return 1;
+        },
+        're-populating revoked devices',
+      );
     } else {
-      for (const [deviceId, ttl] of pendingRevocations.entries()) {
+      for (const [deviceId, ttl] of entries) {
         await this.redis.set(`agy:revoked:device:${deviceId}`, '1', 'EX', ttl);
       }
     }
@@ -1519,20 +1639,18 @@ export class BudgetEngine {
 
     if (pendingRevocations.size === 0) return;
 
+    const entries = Array.from(pendingRevocations.entries());
     if (typeof this.redis.pipeline === 'function') {
-      const pipe = this.redis.pipeline();
-      for (const [saId, ttl] of pendingRevocations.entries()) {
-        pipe.set(`agy:revoked:sa:${saId}`, '1', 'EX', ttl);
-      }
-      const results = await pipe.exec();
-      if (!results) {
-        throw new Error('Redis pipeline returned null while re-populating revoked service accounts');
-      }
-      for (const [cmdErr] of results) {
-        if (cmdErr) throw cmdErr;
-      }
+      await this.runChunkedPipeline(
+        entries,
+        (pipe, [saId, ttl]) => {
+          pipe.set(`agy:revoked:sa:${saId}`, '1', 'EX', ttl);
+          return 1;
+        },
+        're-populating revoked service accounts',
+      );
     } else {
-      for (const [saId, ttl] of pendingRevocations.entries()) {
+      for (const [saId, ttl] of entries) {
         await this.redis.set(`agy:revoked:sa:${saId}`, '1', 'EX', ttl);
       }
     }
@@ -1801,27 +1919,24 @@ export class BudgetEngine {
       policies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
     );
     const teamById = new Map(teams.map((t) => [t.teamId, t]));
-    const pipe = this.redis.pipeline();
-    for (const user of users) {
-      const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
-      const userIdKey = `agy:user_id:${user.userId}`;
-      const team = teamById.get(user.teamId);
-      const serialized = BudgetEngine.serializeUserIdentityForRedis(
-        user,
-        userPolicyById.get(user.userId),
-        team?.expiresAt ?? null,
-        team ? team.active : true,
-      );
-      pipe.set(emailKey, serialized);
-      pipe.set(userIdKey, serialized);
-    }
-    const results = await pipe.exec();
-    if (!results) {
-      throw new Error('Redis pipeline returned null while syncing user identities');
-    }
-    for (const [cmdErr] of results) {
-      if (cmdErr) throw cmdErr;
-    }
+    await this.runChunkedPipeline(
+      users,
+      (pipe, user) => {
+        const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
+        const userIdKey = `agy:user_id:${user.userId}`;
+        const team = teamById.get(user.teamId);
+        const serialized = BudgetEngine.serializeUserIdentityForRedis(
+          user,
+          userPolicyById.get(user.userId),
+          team?.expiresAt ?? null,
+          team ? team.active : true,
+        );
+        pipe.set(emailKey, serialized);
+        pipe.set(userIdKey, serialized);
+        return 2;
+      },
+      'syncing user identities',
+    );
   }
 
   public async syncAllUserIdentitiesToRedis(): Promise<void> {
@@ -1978,79 +2093,68 @@ export class BudgetEngine {
     );
     const rollup = await this.repo.getScopeSpendSummary({ monthStartIso, dayStartIso });
 
-    const pipe = this.redis.pipeline();
-    let ops = 0;
+    const spendOps: Array<{ key: string; value: string; ttl: number }> = [];
 
     for (const [userId, micro] of rollup.dailyByUser.entries()) {
       const rounded = Math.round(micro);
       if (rounded > 0) {
-        pipe.set(`agy:spend:user_daily:${userId}:${dayKey}`, String(rounded), 'EX', 172_800, 'NX');
-        ops += 1;
+        spendOps.push({
+          key: `agy:spend:user_daily:${userId}:${dayKey}`,
+          value: String(rounded),
+          ttl: 172_800,
+        });
       }
     }
     for (const [userId, agg] of rollup.monthlyByUser.entries()) {
       const rounded = Math.round(agg.spendMicroUsd);
       if (rounded > 0) {
-        pipe.set(
-          `agy:spend:user_monthly:${userId}:${monthKey}`,
-          String(rounded),
-          'EX',
-          3_888_000,
-          'NX',
-        );
-        ops += 1;
+        spendOps.push({
+          key: `agy:spend:user_monthly:${userId}:${monthKey}`,
+          value: String(rounded),
+          ttl: 3_888_000,
+        });
       }
     }
     for (const [teamId, agg] of rollup.monthlyByTeam.entries()) {
       const rounded = Math.round(agg.spendMicroUsd);
       if (rounded > 0) {
-        pipe.set(
-          `agy:spend:team_monthly:${teamId}:${monthKey}`,
-          String(rounded),
-          'EX',
-          3_888_000,
-          'NX',
-        );
-        ops += 1;
+        spendOps.push({
+          key: `agy:spend:team_monthly:${teamId}:${monthKey}`,
+          value: String(rounded),
+          ttl: 3_888_000,
+        });
       }
     }
     for (const [buId, agg] of rollup.monthlyByBu.entries()) {
       const rounded = Math.round(agg.spendMicroUsd);
       if (rounded > 0) {
-        pipe.set(
-          `agy:spend:bu_monthly:${buId}:${monthKey}`,
-          String(rounded),
-          'EX',
-          3_888_000,
-          'NX',
-        );
-        ops += 1;
+        spendOps.push({
+          key: `agy:spend:bu_monthly:${buId}:${monthKey}`,
+          value: String(rounded),
+          ttl: 3_888_000,
+        });
       }
     }
     for (const [orgId, agg] of rollup.monthlyByOrg.entries()) {
       const rounded = Math.round(agg.spendMicroUsd);
       if (rounded > 0) {
-        pipe.set(
-          `agy:spend:org_monthly:${orgId}:${monthKey}`,
-          String(rounded),
-          'EX',
-          3_888_000,
-          'NX',
-        );
-        ops += 1;
+        spendOps.push({
+          key: `agy:spend:org_monthly:${orgId}:${monthKey}`,
+          value: String(rounded),
+          ttl: 3_888_000,
+        });
       }
     }
 
-    if (ops === 0) return;
-    const results = await pipe.exec();
-    if (!results) {
-      throw new Error('Redis pipeline returned null while warming spend counters from SQL');
-    }
-    for (const [cmdErr] of results) {
-      if (cmdErr) {
-        throw cmdErr;
-      }
-    }
+    if (spendOps.length === 0) return;
+    await this.runChunkedPipeline(
+      spendOps,
+      (pipe, op) => {
+        pipe.set(op.key, op.value, 'EX', op.ttl, 'NX');
+        return 1;
+      },
+      'warming spend counters from SQL',
+    );
   }
 
   /**

@@ -43,11 +43,12 @@ export function PeopleCsvImportDialog({
   if (!open) return null;
 
   function handleInsertSample() {
+    const teamPlaceholder = sampleTeamId || '<team-id>';
     setCsvText(
       [
         'email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit',
-        `alex.chen@company.example.com,Alex Chen,${sampleTeamId},developer,200,25`,
-        `priya.patel@company.example.com,Priya Patel,${sampleTeamId},team_manager,350,40`,
+        `alex.chen@example.com,Alex Chen,${teamPlaceholder},developer,200,25`,
+        `priya.patel@example.com,Priya Patel,${teamPlaceholder},team_manager,350,40`,
       ].join('\n'),
     );
     setPreview(null);
@@ -213,7 +214,7 @@ export function PeopleCsvImportDialog({
               setPreview(null);
             }}
             placeholder={
-              'email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit\nalex@company.com,Alex Chen,team-platform,developer,200,25'
+              `email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit\nalex@example.com,Alex Chen,${sampleTeamId || '<team-id>'},developer,200,25`
             }
             className="ledger-input font-code text-caption leading-relaxed"
           />

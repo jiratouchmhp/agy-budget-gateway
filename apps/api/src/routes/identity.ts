@@ -1974,8 +1974,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
   app.delete<{ Params: { keyId: string }; Querystring: { reason?: string } }>(
     '/api/v1/keys/:keyId',
     async (req, reply) => {
-      const allKeys = await services.repo.listIssuedKeys({ activeOnly: false });
-      const target = allKeys.find((k) => k.keyId === req.params.keyId);
+      const target = await services.repo.getIssuedKeyById(req.params.keyId);
       if (!target) {
         return reply.code(404).send({ error: 'Virtual key not found', code: 'NOT_FOUND' });
       }

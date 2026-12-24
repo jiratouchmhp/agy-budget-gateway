@@ -1,5 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { isModelConnectionComplete, isModelSelectableForRouting } from '@agy/shared';
+import {
+  isModelConnectionComplete,
+  isModelSelectableForRouting,
+  pickCheapestEconomyModel,
+} from '@agy/shared';
 import { BadgeCheck, Download, Fingerprint, KeyRound, Laptop, MonitorDown, Puzzle, SquareTerminal } from 'lucide-react';
 import { getMdmConfig, getModels } from '../../api/client';
 import { useToast } from '../ToastProvider';
@@ -55,7 +59,7 @@ function setupText({
     `export AGY_LLM_GATEWAY_URL="${gateway}"`,
     'export AGY_LLM_GATEWAY_API_KEY="<PASTE_PERSONAL_KEY>"',
     'export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"',
-    `agy models && agy --model ${sampleModelId} -p "Hello"`,
+    `agy models && agy --model ${sampleModelId || '<MODEL_ID>'} -p "Hello"`,
   ].join('\n');
 }
 
@@ -79,7 +83,7 @@ export function LaptopsCard({
   const { pushToast } = useToast();
   const [os, setOs] = useState<Os>('macos');
   const [downloading, setDownloading] = useState(false);
-  const [sampleModelId, setSampleModelId] = useState('gemini-4-hydrogen');
+  const [sampleModelId, setSampleModelId] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -87,6 +91,7 @@ export function LaptopsCard({
       .then((list) => {
         if (!active) return;
         const firstLive =
+          pickCheapestEconomyModel(list) ??
           list.find((m) => isModelSelectableForRouting(m)) ??
           list.find((m) => isModelConnectionComplete(m));
         if (firstLive) setSampleModelId(firstLive.modelId);

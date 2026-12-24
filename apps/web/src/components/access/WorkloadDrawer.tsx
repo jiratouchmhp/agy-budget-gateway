@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { createServiceAccount } from '../../api/client';
+import type { ServiceAccount } from '@agy/shared';
+import { createServiceAccount, updateServiceAccount } from '../../api/client';
 import { useSession } from '../../session';
 import { formatDisplayCurrency } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
+import { SearchableSelect } from '../ui/SearchableSelect';
 
 const WIF_ISSUER_PRESETS = [
   {
@@ -55,10 +57,21 @@ export function useTeamOptions() {
   }, [tree]);
 }
 
-/** The form behind "Add workload". */
-export function WorkloadDrawer({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: () => void }) {
+/** The form behind "Add workload" and "Edit workload". */
+export function WorkloadDrawer({
+  open,
+  editing = null,
+  onClose,
+  onCreated,
+}: {
+  open: boolean;
+  editing?: ServiceAccount | null;
+  onClose: () => void;
+  onCreated: () => void;
+}) {
   const { pushToast } = useToast();
   const teamOptions = useTeamOptions();
+  const isEditing = Boolean(editing);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [selectedTeamId, setSelectedTeamId] = useState('');
@@ -71,15 +84,25 @@ export function WorkloadDrawer({ open, onClose, onCreated }: { open: boolean; on
 
   useEffect(() => {
     if (!open) return;
-    setName('');
-    setDescription('');
-    setSelectedTeamId(teamOptions[0]?.teamId ?? '');
-    setWifIssuer(WIF_ISSUER_PRESETS[0].issuer);
-    setWifSubjectPattern('');
-    setAllowedCidrsRaw('');
-    setMonthlyUsdLimit('100');
+    if (editing) {
+      setName(editing.name);
+      setDescription(editing.description ?? '');
+      setSelectedTeamId(editing.teamId);
+      setWifIssuer(editing.wifIssuer);
+      setWifSubjectPattern(editing.wifSubjectPattern);
+      setAllowedCidrsRaw(editing.allowedCidrs.join(', '));
+      setMonthlyUsdLimit(String(editing.monthlyUsdLimit));
+    } else {
+      setName('');
+      setDescription('');
+      setSelectedTeamId(teamOptions[0]?.teamId ?? '');
+      setWifIssuer(WIF_ISSUER_PRESETS[0].issuer);
+      setWifSubjectPattern('');
+      setAllowedCidrsRaw('');
+      setMonthlyUsdLimit('100');
+    }
     setFormError(null);
-  }, [open, teamOptions]);
+  }, [open, editing, teamOptions]);
 
   async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -106,38 +129,72 @@ export function WorkloadDrawer({ open, onClose, onCreated }: { open: boolean; on
 
     setCreating(true);
     try {
-      await createServiceAccount({
-        name: trimmedName,
-        description: description.trim() || null,
-        orgId: targetTeam.orgId,
-        buId: targetTeam.buId,
-        teamId: targetTeam.teamId,
-        wifIssuer: wifIssuer.trim(),
-        wifSubjectPattern: wifSubjectPattern.trim(),
-        allowedCidrs: cidrs,
-        monthlyUsdLimit: parsedLimit,
-      });
-      onClose();
-      pushToast({
-        variant: 'success',
-        title: `Added workload "${trimmedName}"`,
-        description: `Assigned to ${targetTeam.teamName} with a ${formatDisplayCurrency(parsedLimit)} monthly cap.`,
-      });
+      if (editing) {
+        await updateServiceAccount(editing.saId, {
+          name: trimmedName,
+          description: description.trim() || null,
+          buId: targetTeam.buId,
+          teamId: targetTeam.teamId,
+          wifIssuer: wifIssuer.trim(),
+          wifSubjectPattern: wifSubjectPattern.trim(),
+          allowedCidrs: cidrs,
+          monthlyUsdLimit: parsedLimit,
+        });
+        onClose();
+        pushToast({
+          variant: 'success',
+          title: `Saved workload "${trimmedName}"`,
+          description: `Assigned to ${targetTeam.teamName} with a ${formatDisplayCurrency(parsedLimit)} monthly cap.`,
+        });
+      } else {
+        await createServiceAccount({
+          name: trimmedName,
+          description: description.trim() || null,
+          orgId: targetTeam.orgId,
+          buId: targetTeam.buId,
+          teamId: targetTeam.teamId,
+          wifIssuer: wifIssuer.trim(),
+          wifSubjectPattern: wifSubjectPattern.trim(),
+          allowedCidrs: cidrs,
+          monthlyUsdLimit: parsedLimit,
+        });
+        onClose();
+        pushToast({
+          variant: 'success',
+          title: `Added workload "${trimmedName}"`,
+          description: `Assigned to ${targetTeam.teamName} with a ${formatDisplayCurrency(parsedLimit)} monthly cap.`,
+        });
+      }
       onCreated();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to add workload.');
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : isEditing
+            ? 'Unable to update workload.'
+            : 'Unable to add workload.',
+      );
     } finally {
       setCreating(false);
     }
   }
 
   const activePreset = WIF_ISSUER_PRESETS.find((p) => p.issuer === wifIssuer.trim());
+  const teamSelectOptions = useMemo(
+    () =>
+      teamOptions.map((tm) => ({
+        value: tm.teamId,
+        label: `${tm.buName} / ${tm.teamName}`,
+        searchText: `${tm.buName} ${tm.teamName} ${tm.teamId}`,
+      })),
+    [teamOptions],
+  );
 
   return (
     <SlideOverDrawer
       open={open}
       onClose={() => !creating && onClose()}
-      title="Add workload"
+      title={isEditing ? 'Edit workload' : 'Add workload'}
       subtitle="It signs in with its own identity, without a stored key."
       testId="create-workload-identity-drawer"
       footer={
@@ -157,7 +214,7 @@ export function WorkloadDrawer({ open, onClose, onCreated }: { open: boolean; on
             disabled={creating}
             className="ledger-btn-primary"
           >
-            {creating ? 'Adding…' : 'Add workload'}
+            {creating ? (isEditing ? 'Saving…' : 'Adding…') : isEditing ? 'Save changes' : 'Add workload'}
           </button>
         </>
       }
@@ -214,21 +271,16 @@ export function WorkloadDrawer({ open, onClose, onCreated }: { open: boolean; on
             <label htmlFor="wi-team" className="ledger-label">
               Owning team
             </label>
-            <select
+            <SearchableSelect
               id="wi-team"
-              data-testid="wi-team"
-              required
+              testId="wi-team"
+              ariaLabel="Owning team"
               value={selectedTeamId}
-              onChange={(e) => setSelectedTeamId(e.target.value)}
-              className="ledger-input"
-            >
-              <option value="">Select team…</option>
-              {teamOptions.map((tm) => (
-                <option key={tm.teamId} value={tm.teamId}>
-                  {tm.buName} / {tm.teamName}
-                </option>
-              ))}
-            </select>
+              onChange={setSelectedTeamId}
+              options={teamSelectOptions}
+              placeholder="Select team…"
+              searchPlaceholder="Search teams…"
+            />
           </div>
 
           <div>

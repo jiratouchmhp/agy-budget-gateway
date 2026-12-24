@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { cn } from '../../../utils/cn';
-import { formatCurrency, formatLatency, formatTokens } from '../../../utils/format';
+import { formatDisplayCurrency, formatLatency, formatTokens } from '../../../utils/format';
 import { SplitBar } from '../../ui/Bars';
 import { Card } from '../../ui/Card';
 import { Chip, IconTile } from '../../ui/Chip';
@@ -238,7 +238,7 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
           className={cn('transition-opacity [--i:1]', running && 'opacity-50')}
           finding={
             usage
-              ? `${formatTokens(usage.inputTokens)} tokens in, ${formatTokens(usage.outputTokens)} out, **${formatCurrency(usage.estimatedUsd, 6)}**`
+              ? `${formatTokens(usage.inputTokens)} tokens in, ${formatTokens(usage.outputTokens)} out, **${formatDisplayCurrency(usage.estimatedUsd, { decimals: 6 })}**`
               : null
           }
           action={<Chip>{FORMAT_LABEL[result.detectedWireProtocol] ?? result.detectedWireProtocol} format</Chip>}
@@ -270,7 +270,8 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
         open={enableTarget !== null}
         target={enableTarget}
         onClose={() => setEnableTarget(null)}
-        onEnabled={async () => {
+        afterEnabledActionLabel="Re-test now"
+        onAfterEnabledAction={async () => {
           setEnableTarget(null);
           await check.run();
         }}

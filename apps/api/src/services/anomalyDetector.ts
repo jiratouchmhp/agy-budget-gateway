@@ -316,15 +316,22 @@ export async function evaluateAndPersistSeasonalAnomalies(
   const scopeTypes = options.scopeTypes ?? (['org', 'bu', 'team', 'user'] as ScopeType[]);
   const scopeTypeSet = new Set<ScopeType>(scopeTypes);
 
-  const [buckets, orgs, bus, teams, users] = await Promise.all([
+  const [buckets, orgs, bus, teams] = await Promise.all([
     services.bqTelemetry.isFinOpsEnabled
       ? services.bqTelemetry.getUsageAnalyticsBuckets({ sinceIso }, timeZone)
       : services.repo.getUsageAnalyticsBuckets({ sinceIso }, timeZone),
     services.repo.listOrganizations(),
     services.repo.listBusinessUnits(),
     services.repo.listTeams(),
-    services.repo.listUsers(),
   ]);
+
+  const bucketUserIds = Array.from(
+    new Set(buckets.map((b) => b.userId).filter((id): id is string => Boolean(id))),
+  );
+  const users =
+    bucketUserIds.length > 0
+      ? await services.repo.listUsersByIdsOrEmails({ userIds: bucketUserIds })
+      : [];
 
   const orgNames = new Map(orgs.map((o) => [o.orgId, o.name]));
   const buNames = new Map(bus.map((b) => [b.buId, b.name]));
@@ -375,7 +382,16 @@ export async function evaluateAndPersistSeasonalAnomalies(
     );
   }
 
-  const rises: Rise[] = [];
+  // Phase 1 (pure in-memory): compute candidate spikes across all scopes and collect
+  // every deterministic anomalyId we need to check, avoiding N+1 per-scope SQL queries.
+  const detectedByScope: Array<{
+    key: string;
+    series: SpendSeries;
+    spikes: DetectedSeasonalAnomaly[];
+    sortedDates: string[];
+  }> = [];
+  const candidateAnomalyIds = new Set<string>();
+
   for (const [key, series] of seriesByScope) {
     const dailyPoints: DailySpendPoint[] = Array.from(series.byDate, ([date, spendUsd]) => ({
       date,
@@ -391,19 +407,31 @@ export async function evaluateAndPersistSeasonalAnomalies(
     });
     if (spikes.length === 0) continue;
 
-    const saved = new Map(
-      (
-        await services.repo.listFinOpsAnomalies({
-          anomalyType: 'daily_spike',
-          scopeType: series.scopeType,
-          scopeId: series.scopeId,
-          limit: 500,
-        })
-      ).map((anomaly) => [anomaly.anomalyId, anomaly]),
-    );
-    const savedOn = (date: string) =>
-      saved.get(buildSeasonalAnomalyId(series.scopeType, series.scopeId, date));
     const sortedDates = dailyPoints.map((p) => p.date).sort();
+    for (const spike of spikes) {
+      candidateAnomalyIds.add(buildSeasonalAnomalyId(series.scopeType, series.scopeId, spike.date));
+      for (const prevDate of precedingDays(sortedDates, spike.date)) {
+        candidateAnomalyIds.add(buildSeasonalAnomalyId(series.scopeType, series.scopeId, prevDate));
+      }
+    }
+    detectedByScope.push({ key, series, spikes, sortedDates });
+  }
+
+  // Phase 2: single batched SQL lookup for all candidate + preceding anomaly IDs
+  const savedAll = new Map<string, FinOpsAnomaly>();
+  if (candidateAnomalyIds.size > 0) {
+    const existingRows = await services.repo.listFinOpsAnomaliesByIds(
+      Array.from(candidateAnomalyIds),
+    );
+    for (const anomaly of existingRows) {
+      savedAll.set(anomaly.anomalyId, anomaly);
+    }
+  }
+
+  const rises: Rise[] = [];
+  for (const { key, series, spikes, sortedDates } of detectedByScope) {
+    const savedOn = (date: string) =>
+      savedAll.get(buildSeasonalAnomalyId(series.scopeType, series.scopeId, date));
     const reportedInThisRun = new Set<string>();
 
     for (const spike of spikes) {

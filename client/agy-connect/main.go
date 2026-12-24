@@ -27,12 +27,12 @@ import (
 var Version = "1.1.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
-// and *.suffix wildcards (e.g. "ai.agency.go.th,*.go.th") baked at compile time via:
+// and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
 //
-//	-ldflags "-X main.PinnedBrokerHosts=ai.agency.go.th"
+//	-ldflags "-X main.PinnedBrokerHosts=ai.example.com"
 //
-// When non-empty, `agy-connect enroll-uri` refuses any broker, gateway, or controlPlane
-// URL whose hostname does not match this allowlist.
+// When non-empty, `agy-connect login`, `agy-connect enroll-uri`, and headless workload
+// exchange refuse any broker, gateway, or controlPlane URL whose hostname does not match.
 var PinnedBrokerHosts = ""
 
 // Wire DTOs matching Control Plane / Gateway broker endpoints (camelCase).
@@ -311,6 +311,7 @@ func cmdLogin(args []string) error {
 			SAID:            strings.TrimSpace(*saIDFlag),
 			NoOtel:          *noOtel,
 			AsJSON:          *asJSON,
+			PinnedHostsCSV:  PinnedBrokerHosts,
 		})
 		if err != nil {
 			return err
@@ -343,6 +344,7 @@ func cmdLogin(args []string) error {
 		NoService:       *noService,
 		NoOtel:          *noOtel,
 		DeviceName:      strings.TrimSpace(*deviceNameFlag),
+		PinnedHostsCSV:  PinnedBrokerHosts,
 	})
 }
 
@@ -378,6 +380,30 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	}
 	if strings.TrimSpace(opts.BrokerURL) == "" {
 		return errors.New("broker URL is required")
+	}
+
+	effectivePinnedCSV := strings.TrimSpace(opts.PinnedHostsCSV)
+	if effectivePinnedCSV == "" {
+		effectivePinnedCSV = strings.TrimSpace(PinnedBrokerHosts)
+	}
+	pinnedPatterns, err := parsePinnedHostPatterns(effectivePinnedCSV)
+	if err != nil {
+		return err
+	}
+	if len(pinnedPatterns) > 0 {
+		if _, _, pinErr := validateEnrollEndpointURL("broker", opts.BrokerURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return fmt.Errorf("broker URL failed pinned host policy: %w", pinErr)
+		}
+		if strings.TrimSpace(opts.GatewayURL) != "" {
+			if _, _, pinErr := validateEnrollEndpointURL("gateway", opts.GatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+				return fmt.Errorf("gateway URL failed pinned host policy: %w", pinErr)
+			}
+		}
+		if strings.TrimSpace(opts.ControlPlaneURL) != "" {
+			if _, _, pinErr := validateEnrollEndpointURL("controlPlane", opts.ControlPlaneURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+				return fmt.Errorf("controlPlane URL failed pinned host policy: %w", pinErr)
+			}
+		}
 	}
 
 	stdout := opts.Stdout
@@ -488,11 +514,6 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		if err != nil {
 			return err
 		}
-	}
-
-	pinnedPatterns, err := parsePinnedHostPatterns(opts.PinnedHostsCSV)
-	if err != nil {
-		return err
 	}
 
 	finalBrokerURL := strings.TrimRight(strings.TrimSpace(opts.BrokerURL), "/")
@@ -1608,14 +1629,16 @@ type workloadExchangeResponse struct {
 }
 
 type workloadLoginOptions struct {
-	ControlPlaneURL string
-	BrokerURL       string
-	GatewayURL      string
-	OIDCToken       string
-	OIDCTokenEnv    string
-	SAID            string
-	NoOtel          bool
-	AsJSON          bool
+	ControlPlaneURL        string
+	BrokerURL              string
+	GatewayURL             string
+	OIDCToken              string
+	OIDCTokenEnv           string
+	SAID                   string
+	NoOtel                 bool
+	AsJSON                 bool
+	PinnedHostsCSV         string
+	AllowInsecureLocalhost bool
 
 	// Optional overrides for deterministic unit tests.
 	HomeDir    string
@@ -1720,9 +1743,37 @@ func resolveWorkloadOIDCToken(ctx context.Context, client *http.Client, opts wor
 }
 
 func runWorkloadLogin(ctx context.Context, opts workloadLoginOptions) (*workloadLoginResult, error) {
+	if strings.TrimSpace(opts.SAID) == "" {
+		return nil, errors.New("--sa-id <service-account-id> is required when using --oidc-token or --oidc-token-env")
+	}
+
 	exchangeURL, err := resolveWorkloadExchangeURL(opts.ControlPlaneURL, opts.BrokerURL, opts.GatewayURL)
 	if err != nil {
 		return nil, err
+	}
+
+	effectivePinnedCSV := strings.TrimSpace(opts.PinnedHostsCSV)
+	if effectivePinnedCSV == "" {
+		effectivePinnedCSV = strings.TrimSpace(PinnedBrokerHosts)
+	}
+	pinnedPatterns, err := parsePinnedHostPatterns(effectivePinnedCSV)
+	if err != nil {
+		return nil, err
+	}
+	if len(pinnedPatterns) > 0 {
+		if _, _, pinErr := validateEnrollEndpointURL("broker", exchangeURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return nil, fmt.Errorf("workload exchange URL failed pinned host policy: %w", pinErr)
+		}
+		if strings.TrimSpace(opts.GatewayURL) != "" {
+			if _, _, pinErr := validateEnrollEndpointURL("gateway", opts.GatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+				return nil, fmt.Errorf("gateway URL failed pinned host policy: %w", pinErr)
+			}
+		}
+		if strings.TrimSpace(opts.ControlPlaneURL) != "" {
+			if _, _, pinErr := validateEnrollEndpointURL("controlPlane", opts.ControlPlaneURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+				return nil, fmt.Errorf("controlPlane URL failed pinned host policy: %w", pinErr)
+			}
+		}
 	}
 
 	client := opts.HTTPClient
@@ -1776,6 +1827,11 @@ func runWorkloadLogin(ctx context.Context, opts workloadLoginOptions) (*workload
 	}
 	if finalGatewayURL == "" {
 		return nil, errors.New("workload exchange succeeded but gatewayUrl could not be determined")
+	}
+	if len(pinnedPatterns) > 0 {
+		if _, _, pinErr := validateEnrollEndpointURL("gateway", finalGatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return nil, fmt.Errorf("server-returned gatewayUrl failed pinned host policy: %w", pinErr)
+		}
 	}
 
 	homeDir := opts.HomeDir
@@ -1898,7 +1954,8 @@ func writeHeadlessWorkloadConfig(
 	envBuf.WriteString("export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'\n")
 	if !noOtel {
 		fmt.Fprintf(&envBuf, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(gatewayURL+"/agy-otel"))
-		envBuf.WriteString("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n")
+		envBuf.WriteString("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/json'\n")
+		fmt.Fprintf(&envBuf, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote("Authorization=Bearer "+workloadToken))
 	}
 	if err := writeFileAtomic(cfgMgr.GatewayEnvPath(), []byte(envBuf.String()), 0o600, 0o700); err != nil {
 		return fmt.Errorf("write %s: %w", cfgMgr.GatewayEnvPath(), err)

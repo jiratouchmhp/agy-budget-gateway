@@ -10,6 +10,7 @@ import {
 } from '@agy/shared';
 import { Building2, Download, IdCard, SlidersHorizontal, SquareTerminal, Star, type LucideIcon } from 'lucide-react';
 import { getSetupManifest } from '../../api/client';
+import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { Grid } from '../ui/Card';
 import { Chip } from '../ui/Chip';
@@ -301,6 +302,7 @@ function UrlField({
 
 export function SettingsDistributionView() {
   const { settings, canEdit } = useSettings();
+  const { capabilities } = useSession();
   const [manifest, setManifest] = useState<SetupManifestResponse | null>(null);
   const [turnOnShell, setTurnOnShell] = useState<(() => void) | null>(null);
   // The list of files depends on the saved settings.
@@ -317,7 +319,10 @@ export function SettingsDistributionView() {
   const ready = (manifest?.artifacts ?? []).filter((a) => a.available);
   const extension = ready.find((a) => a.kind === 'vsix');
   const installers = ready.filter((a) => a.kind === 'installer');
-  const publisher = settings.extensionPublisherId ?? DEFAULT_PUBLISHER;
+  const publisher =
+    settings.extensionPublisherId && settings.extensionPublisherId !== DEFAULT_PUBLISHER
+      ? settings.extensionPublisherId
+      : (capabilities.extensionPublisherId ?? settings.extensionPublisherId ?? DEFAULT_PUBLISHER);
 
   return (
     <div data-testid="gateway-distribution-channels-section">
@@ -385,7 +390,7 @@ export function SettingsDistributionView() {
             <UrlField
               id="ops-official-download-domain"
               label="Download address (optional)"
-              placeholder="https://downloads.example.com or https://github.com/org/repo/releases/download/v1.1.0"
+              placeholder="https://downloads.example.com or https://github.com/org/repo/releases/download/<version>"
               hint="Accepts a custom download domain or a static release URL (such as GitHub Releases)."
               value={v.domain}
               onChange={(domain) => set({ domain })}

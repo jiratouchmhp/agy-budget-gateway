@@ -14,13 +14,19 @@ import (
 )
 
 type linuxSecretStore struct {
+	homeDir  string
 	fallback *EncryptedFileStore
 }
 
 func newPlatformSecretStore(homeDir string) SecretStore {
 	return &linuxSecretStore{
+		homeDir:  homeDir,
 		fallback: NewEncryptedFileStore(homeDir),
 	}
+}
+
+func (s *linuxSecretStore) refreshLockPath() string {
+	return DefaultRefreshLockPath(s.homeDir)
 }
 
 func hasSecretTool() bool {

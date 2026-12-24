@@ -3306,7 +3306,16 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         },
         showQuickPick: async (items) => {
           quickPickCalls.push(items);
-          return items.find((i) => i.action === 'in_ide');
+          if (items.some((i) => i.action === 'in_ide')) {
+            return items.find((i) => i.action === 'in_ide');
+          }
+          if (items.some((i) => i.scopeType)) {
+            return items.find((i) => i.scopeType === 'user') || items[0];
+          }
+          if (items.some((i) => i.durationDays !== undefined)) {
+            return items.find((i) => i.durationDays === 7) || items[0];
+          }
+          return items[0];
         },
         showInputBox: async (opts) => {
           const val = inputBoxResponses[inputIdx++];
@@ -3426,8 +3435,10 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
       assert.equal(flowRes.ok, true);
       assert.equal(flowRes.mode, 'in_ide');
       assert.equal(flowRes.topup.requestId, 'topup-req-9876');
-      assert.equal(quickPickCalls.length, 1);
+      assert.equal(quickPickCalls.length, 3);
       assert.equal(quickPickCalls[0].length, 2);
+      assert.equal(quickPickCalls[1].length, 3);
+      assert.ok(quickPickCalls[2].some((i) => i.durationDays === 7));
       assert.equal(tokenRefreshCalls, 1);
       assert.equal(receivedRefreshClientVersion, ext.EXTENSION_VERSION);
       assert.deepEqual(receivedTopUpPayload, {
@@ -3775,6 +3786,545 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
       Module._load = origLoad;
       delete require.cache[require.resolve('../src/extension.js')];
       await new Promise((resolve) => manifestSrv.close(resolve));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. PR37 Audit Remediation Regression Tests (P0-1, P1-1..P1-7)
+// ---------------------------------------------------------------------------
+describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426, 401 GET retry, unified usage, proxy/CA, 429/403 toasts)', () => {
+  it('exposes agyConnect.switchProfile in package.json, reads EXTENSION_VERSION dynamically, and neutralizes *.go.th placeholders', () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
+    );
+    assert.ok(
+      pkg.contributes.commands.some((c) => c.command === 'agyConnect.switchProfile'),
+      'package.json must contribute agyConnect.switchProfile',
+    );
+    assert.equal(
+      JSON.stringify(pkg.contributes.configuration).includes('go.th'),
+      false,
+      'package.json configuration descriptions must not hardcode *.go.th',
+    );
+    assert.equal(loopbackProxy.DEFAULT_CLIENT_VERSION, pkg.version);
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') {
+        return {
+          StatusBarAlignment: { Right: 2 },
+          workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+          window: {},
+          commands: {},
+          env: {},
+          Uri: { parse: (s) => s },
+        };
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+      assert.equal(ext.EXTENSION_VERSION, pkg.version);
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+    }
+  });
+
+  it('classifies LOCAL_AUTH_DISABLED, TEAM_INACTIVE, DEVICE_NOT_FOUND, and HTTP 426 CLIENT_VERSION_UNSUPPORTED as permanent errors & retries idempotent GET on 401', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const localSecret = 'sec-p1-parity-426';
+    const staleToken = makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'stale-get');
+    const freshToken = makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'fresh-get');
+
+    // 1. Unit check mapPermanentBrokerError for all new codes
+    for (const [code, expectedStatus] of [
+      ['LOCAL_AUTH_DISABLED', 403],
+      ['TEAM_INACTIVE', 403],
+      ['DEVICE_NOT_FOUND', 401],
+      ['CLIENT_VERSION_UNSUPPORTED', 426],
+    ]) {
+      const err = loopbackProxy.mapPermanentBrokerError(
+        code,
+        'server rejected',
+        'https://portal.example.com',
+        60,
+        { minClientVersion: '2.0.0', statusCode: expectedStatus },
+      );
+      assert.ok(err instanceof loopbackProxy.BrokerAuthError, `Expected BrokerAuthError for ${code}`);
+      assert.equal(err.httpStatus, expectedStatus);
+      assert.equal(err.permanent, true);
+      if (expectedStatus === 426) {
+        assert.equal(err.upgradeRequired, true);
+        assert.equal(err.minClientVersion, '2.0.0');
+      }
+    }
+
+    // 2. End-to-end: GET /v1/models retries ONCE after upstream 401 + refresh, and records X-AGY-Min-Client-Version
+    let modelCalls = 0;
+    let refreshCalls = 0;
+    let return426OnRefresh = false;
+    let received429Alert = null;
+    let receivedUpgradeNotice = null;
+
+    const stubSrv = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      if (req.method === 'POST' && reqUrl.pathname === '/agy-broker/token') {
+        refreshCalls += 1;
+        if (return426OnRefresh) {
+          res.writeHead(426, {
+            'Content-Type': 'application/json',
+            'X-AGY-Min-Client-Version': '9.0.0',
+          });
+          res.end(JSON.stringify({ code: 'CLIENT_VERSION_UNSUPPORTED', error: 'Upgrade client' }));
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'X-AGY-Min-Client-Version': '2.5.0',
+        });
+        res.end(
+          JSON.stringify({
+            deviceId: 'dev-retry-1',
+            accessToken: freshToken,
+            refreshToken: 'rt-retry-2',
+            expiresIn: 900,
+            gatewayUrl: `http://127.0.0.1:${stubPort}`,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+        modelCalls += 1;
+        if (req.headers.authorization === `Bearer ${staleToken}`) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Token expired' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'gemini-4-hydrogen' }] }));
+        return;
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/v1beta/models/gemini-4-neon:generateContent') {
+        res.writeHead(429, {
+          'Content-Type': 'application/json',
+          'X-AGY-Budget-Action': 'blocked',
+          'X-AGY-Triggered-Scope': 'user_monthly',
+          'X-AGY-Requested-Model': 'gemini-4-neon',
+        });
+        res.end(JSON.stringify({ error: 'Monthly cap reached' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => stubSrv.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubSrv.address().port;
+
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret,
+      deviceId: 'dev-retry-1',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${stubPort}/agy-broker`,
+      gatewayUrl: `http://127.0.0.1:${stubPort}`,
+      refreshToken: 'rt-retry-1',
+      accessToken: staleToken,
+      accessTokenExpiresAt: Date.now() + 900_000,
+      onUpgradeRequired: (info) => {
+        receivedUpgradeNotice = info;
+      },
+      onUpstreamAlert: (alert) => {
+        received429Alert = alert;
+      },
+    });
+    const started = await proxy.start();
+
+    try {
+      // GET /v1/models transparently recovers from upstream 401 in a single caller call!
+      const modelsResp = await rawHttpRequest({
+        port: started.port,
+        path: '/v1/models',
+        method: 'GET',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
+      assert.equal(modelsResp.statusCode, 200);
+      assert.equal(modelCalls, 2, 'Expected idempotent GET to retry once after 401 refresh');
+      assert.equal(refreshCalls, 1);
+      assert.ok(receivedUpgradeNotice && receivedUpgradeNotice.minClientVersion === '2.5.0');
+
+      const healthResp = await rawHttpRequest({
+        port: started.port,
+        path: '/_agy_connect/health',
+        method: 'GET',
+      });
+      assert.equal(healthResp.json.upgradeRequired, true);
+      assert.equal(healthResp.json.minClientVersion, '2.5.0');
+
+      // POST hitting 429 fires onUpstreamAlert with triggeredScope + model
+      const blockedResp = await rawHttpRequest({
+        port: started.port,
+        path: '/v1beta/models/gemini-4-neon:generateContent',
+        method: 'POST',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: { contents: [] },
+      });
+      assert.equal(blockedResp.statusCode, 429);
+      assert.ok(received429Alert);
+      assert.equal(received429Alert.statusCode, 429);
+      assert.equal(received429Alert.triggeredScope, 'user_monthly');
+
+      // HTTP 426 on /token refresh returns 426 with upgradeRequired=true
+      return426OnRefresh = true;
+      proxy.invalidateAccessToken(freshToken);
+      const err426Resp = await rawHttpRequest({
+        port: started.port,
+        path: '/v1/models',
+        method: 'GET',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
+      assert.equal(err426Resp.statusCode, 426);
+      assert.equal(err426Resp.json.upgradeRequired, true);
+      assert.equal(err426Resp.json.minClientVersion, '9.0.0');
+    } finally {
+      await proxy.stop();
+      await new Promise((resolve) => stubSrv.close(resolve));
+    }
+  });
+
+  it('merges Go-formatted estimatedCostUsd/httpStatus usage records cleanly without displaying $0.00', () => {
+    const merged = usageWebview.mergeRecentCalls(
+      {
+        localSession: {
+          recentCalls: [
+            {
+              requestId: 'go-call-1',
+              timestamp: '2026-12-24T01:00:00Z',
+              requestedModel: 'claude-opus-4-6',
+              servedModel: 'claude-opus-4-6',
+              budgetAction: 'allowed',
+              httpStatus: 200,
+              inputTokens: 1000,
+              outputTokens: 500,
+              estimatedCostUsd: 0.0525,
+              latencyMs: 820,
+              tokensPerSec: 45,
+            },
+          ],
+        },
+      },
+      10,
+    );
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].costUsd, 0.0525);
+    assert.equal(merged[0].statusCode, 200);
+  });
+
+  it('supports HTTP_PROXY/NO_PROXY and corporate CA path resolution in netTransport.js', async () => {
+    const netTransport = require('../src/netTransport.js');
+
+    // NO_PROXY bypass rules
+    assert.equal(netTransport.isHostBypassedByNoProxy('api.corp.internal', 443, '.corp.internal'), true);
+    assert.equal(netTransport.isHostBypassedByNoProxy('gateway.example.com', 443, '.corp.internal'), false);
+    assert.equal(netTransport.isHostBypassedByNoProxy('127.0.0.1', 8787, '127.0.0.1,localhost'), true);
+
+    const resolved = netTransport.resolveProxyForUrl('https://gateway.example.com/v1/models', {
+      HTTPS_PROXY: 'http://alice:s3cr3t@proxy.corp.example:8080',
+      NO_PROXY: 'localhost,127.0.0.1',
+    });
+    assert.ok(resolved);
+    assert.equal(resolved.url.hostname, 'proxy.corp.example');
+    assert.equal(resolved.url.port, '8080');
+    assert.equal(
+      resolved.authHeader,
+      `Basic ${Buffer.from('alice:s3cr3t').toString('base64')}`,
+    );
+
+    // Real HTTP proxy forwarding test (no external deps)
+    let proxiedUrl = null;
+    let proxiedAuth = null;
+    const proxyStub = http.createServer((req, res) => {
+      proxiedUrl = req.url;
+      proxiedAuth = req.headers['proxy-authorization'] || null;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ proxied: true }));
+    });
+    await new Promise((resolve) => proxyStub.listen(0, '127.0.0.1', resolve));
+    const proxyPort = proxyStub.address().port;
+
+    try {
+      const resp = await loopbackProxy.postJsonBuiltin(
+        'http://target.example.invalid/agy-broker/token',
+        { hello: 'world' },
+        {},
+        5000,
+        {
+          env: {
+            HTTP_PROXY: `http://bot:pw@127.0.0.1:${proxyPort}`,
+            NO_PROXY: '',
+          },
+        },
+      );
+      assert.equal(resp.statusCode, 200);
+      assert.equal(resp.json.proxied, true);
+      assert.equal(proxiedUrl, 'http://target.example.invalid/agy-broker/token');
+      assert.equal(proxiedAuth, `Basic ${Buffer.from('bot:pw').toString('base64')}`);
+    } finally {
+      await new Promise((resolve) => proxyStub.close(resolve));
+    }
+
+    // Corporate CA resolution from admin_settings.json
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ca-test-'));
+    try {
+      const caPath = path.join(tmpDir, 'corp-ca.pem');
+      fs.writeFileSync(caPath, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n');
+      const adminPath = path.join(tmpDir, 'admin_settings.json');
+      fs.writeFileSync(adminPath, JSON.stringify({ caCertPath: caPath }));
+      netTransport.resetCorporateCaCacheForTests();
+      const loaded = netTransport.loadCorporateCaBundle({ env: {}, adminSettingsPaths: [adminPath] });
+      assert.ok(Array.isArray(loaded) && loaded.length > 0);
+      assert.ok(loaded[loaded.length - 1].includes('BEGIN CERTIFICATE'));
+    } finally {
+      netTransport.resetCorporateCaCacheForTests();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('adopts a running CLI/MDM Go daemon on activate() with empty SecretStorage, prefers config.json secret, routes topup via /_agy_connect/topup, and fires 429/403 warning toasts', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-adopt-cli-'));
+    const cliSecret = 'cli-mdm-fresh-local-secret-999';
+    let receivedTopUpSecret = null;
+    let receivedTopUpBody = null;
+
+    const goDaemonStub = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      if (reqUrl.pathname === '/_agy_connect/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            deviceId: 'dev-cli-mdm-42',
+            userEmail: 'cli-dev@example.com',
+            gatewayUrl: 'https://gw.example.com',
+            tokenExpiresInSec: 720,
+          }),
+        );
+        return;
+      }
+      if (reqUrl.pathname === '/_agy_connect/usage') {
+        if (req.headers['x-agy-local-secret'] !== cliSecret) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Wrong secret' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            source: 'local_only',
+            cloud: null,
+            localSession: {
+              startedAt: '2026-12-24T00:00:00Z',
+              requestCount: 1,
+              totalTokens: 1000,
+              inputTokens: 600,
+              cachedInputTokens: 0,
+              outputTokens: 400,
+              thinkingTokens: 0,
+              estimatedSpendUsd: 0.01,
+              liveTokensPerSec: 40,
+              lastModel: 'gemini-4-hydrogen',
+              lastBudgetAction: 'allowed',
+              recentCalls: [],
+            },
+            lastCloudSyncAt: null,
+            lastCloudError: null,
+            stale: false,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/_agy_connect/topup') {
+        receivedTopUpSecret = req.headers['x-agy-local-secret'];
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          receivedTopUpBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              requestId: 'topup-daemon-adopted-55',
+              scopeType: receivedTopUpBody.scopeType,
+              requestedUsd: receivedTopUpBody.requestedUsd,
+              durationDays: receivedTopUpBody.durationDays,
+              justification: receivedTopUpBody.justification,
+              status: 'pending',
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => goDaemonStub.listen(0, '127.0.0.1', resolve));
+    const daemonPort = goDaemonStub.address().port;
+
+    configBackup.applyGatewayConfig({
+      homeDir,
+      port: daemonPort,
+      localSecret: cliSecret,
+    });
+
+    const secretMap = new Map();
+    // Seed a STALE secret in SecretStorage to prove config.json secret wins!
+    secretMap.set('agyConnect.localSecret.v1', 'stale-vsix-secret-must-not-win');
+    const warnToasts = [];
+    const statusBar = {
+      text: '',
+      tooltip: '',
+      command: '',
+      backgroundColor: undefined,
+      show() {},
+      dispose() {},
+    };
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(val) {
+          this.value = val;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => (key === 'localPort' ? daemonPort : def),
+        }),
+      },
+      window: {
+        createStatusBarItem: () => statusBar,
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async (msg, ...items) => {
+          warnToasts.push({ msg, items });
+          return undefined;
+        },
+        showErrorMessage: async (msg) => {
+          throw new Error(`Unexpected error: ${msg}`);
+        },
+        showQuickPick: async (items) => {
+          if (items.some((i) => i.action === 'in_ide')) {
+            return items.find((i) => i.action === 'in_ide');
+          }
+          if (items.some((i) => i.scopeType === 'bu')) {
+            return items.find((i) => i.scopeType === 'bu');
+          }
+          if (items.some((i) => i.durationDays === 14)) {
+            return items.find((i) => i.durationDays === 14);
+          }
+          return items[0];
+        },
+        showInputBox: async (opts) => {
+          if (opts.title.includes('Amount')) return '75';
+          return 'Urgent production benchmark run';
+        },
+      },
+      commands: { registerCommand: () => ({ dispose() {} }), executeCommand: async () => {} },
+      env: { openExternal: async () => true },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+      const mockContext = {
+        subscriptions: [],
+        secrets: {
+          get: async (k) => secretMap.get(k),
+          store: async (k, v) => secretMap.set(k, v),
+          delete: async (k) => secretMap.delete(k),
+        },
+      };
+
+      // Activate with EMPTY credentials in SecretStorage -> seamlessly adopts CLI Go daemon!
+      await ext.activate(mockContext, { homeDir });
+      assert.equal(statusBar.text, '$(shield) AI Grant: Connected');
+
+      // Refresh usage uses config.json secret (NOT stale SecretStorage secret)
+      const usageSnap = await ext.handleRefreshUsage(mockContext, { force: true });
+      assert.ok(usageSnap && usageSnap.ok === true);
+
+      // In-IDE top-up routes cleanly through Go daemon /_agy_connect/topup with chosen scope=bu & days=14
+      const topUpRes = await ext.handleRequestTopUp(mockContext, { homeDir });
+      assert.equal(topUpRes.ok, true);
+      assert.equal(topUpRes.topup.requestId, 'topup-daemon-adopted-55');
+      assert.equal(receivedTopUpSecret, cliSecret);
+      assert.deepEqual(receivedTopUpBody, {
+        scopeType: 'bu',
+        requestedUsd: 75,
+        durationDays: 14,
+        justification: 'Urgent production benchmark run',
+      });
+
+      // Reactive 429 & 403 IDE warning toasts with clickable buttons + 60s dedup
+      const a429 = ext.handleUpstreamAlert(
+        mockContext,
+        { statusCode: 429, triggeredScope: 'user_monthly', requestedModel: 'gemini-4-neon' },
+        100_000,
+      );
+      assert.ok(a429);
+      assert.deepEqual(a429.buttons, ['Request Top-Up', 'View Models']);
+      const a429Dup = ext.handleUpstreamAlert(
+        mockContext,
+        { statusCode: 429, triggeredScope: 'user_monthly', requestedModel: 'gemini-4-neon' },
+        105_000,
+      );
+      assert.equal(a429Dup, null, 'Duplicate 429 alert within 60s must be suppressed');
+
+      const a403 = ext.handleUpstreamAlert(
+        mockContext,
+        { statusCode: 403, requestedModel: 'claude-opus-4-6' },
+        105_000,
+      );
+      assert.ok(a403);
+      assert.deepEqual(a403.buttons, ['View Models', 'Request Top-Up']);
+      assert.equal(warnToasts.length, 2);
+
+      // Upgrade Required status bar presentation check
+      const upgradePres = ext.formatStatusBarPresentation({
+        state: 'upgrade_required',
+        authError: {
+          code: 'CLIENT_VERSION_UNSUPPORTED',
+          upgradeRequired: true,
+          minClientVersion: '2.0.0',
+          fix: 'Please update to v2.0.0',
+        },
+      });
+      assert.equal(upgradePres.text, '$(arrow-circle-up) AI Grant: Upgrade Required');
+      assert.equal(upgradePres.backgroundColorId, 'statusBarItem.errorBackground');
+
+      await ext.deactivate();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      await new Promise((resolve) => goDaemonStub.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
     }
   });
 });

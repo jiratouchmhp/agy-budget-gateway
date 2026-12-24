@@ -20,7 +20,7 @@ import {
   type Team,
   type User,
 } from '@agy/shared';
-import type { AppConfig } from '../config.js';
+import { resolveEffectiveExtensionPublisherId, type AppConfig } from '../config.js';
 import { BrokerCryptoError, generateOpaqueToken } from '../services/brokerCrypto.js';
 import { runPartnerLiveConnectionTest } from '../services/idpLiveTest.js';
 import { buildSessionCookieHeader, createSessionToken } from '../services/sessionAuth.js';
@@ -38,7 +38,71 @@ const PARTNER_ASSERTION_MAX_TTL_SECONDS = 300;
 const PARTNER_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const PARTNER_SSO_CODE_TTL_MS = 60 * 1000; // 60 seconds single-use browser SSO code
 const PARTNER_JWKS_TIMEOUT_MS = 8_000;
+const PARTNER_JWKS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const PARTNER_JWKS_CACHE_MAX_ENTRIES = 64;
 const SAFE_ENROLLMENT_ID_REGEX = /^[A-Za-z0-9._-]{4,128}$/;
+
+type PartnerFetchFn = NonNullable<AppServices['oidcFetchImpl']>;
+type CachedPartnerJwks = {
+  jwks: ReturnType<typeof createLocalJWKSet>;
+  expiresAtMs: number;
+};
+
+const partnerJwksCachesByFetch = new WeakMap<PartnerFetchFn, Map<string, CachedPartnerJwks>>();
+
+function getPartnerJwksCache(fetchImpl: PartnerFetchFn): Map<string, CachedPartnerJwks> {
+  let map = partnerJwksCachesByFetch.get(fetchImpl);
+  if (!map) {
+    map = new Map<string, CachedPartnerJwks>();
+    partnerJwksCachesByFetch.set(fetchImpl, map);
+  }
+  return map;
+}
+
+async function getCachedPartnerJwks(
+  jwksUrl: string,
+  fetchImpl: PartnerFetchFn,
+  options: { forceRefresh?: boolean } = {},
+): Promise<{ jwks: ReturnType<typeof createLocalJWKSet>; fromCache: boolean }> {
+  const cache = getPartnerJwksCache(fetchImpl);
+  const nowMs = Date.now();
+  if (!options.forceRefresh) {
+    const existing = cache.get(jwksUrl);
+    if (existing && nowMs < existing.expiresAtMs) {
+      cache.delete(jwksUrl);
+      cache.set(jwksUrl, existing);
+      return { jwks: existing.jwks, fromCache: true };
+    }
+  }
+  const jwksRes = await fetchImpl(jwksUrl, {
+    method: 'GET',
+    signal: AbortSignal.timeout(PARTNER_JWKS_TIMEOUT_MS),
+  });
+  if (!jwksRes.ok) {
+    throw new PartnerAuthError(
+      `Failed to fetch partner JWKS (HTTP ${jwksRes.status})`,
+      'PARTNER_JWKS_UNAVAILABLE',
+      502,
+    );
+  }
+  const jwksDoc = (await jwksRes.json()) as JSONWebKeySet;
+  const localJwks = createLocalJWKSet(jwksDoc);
+  if (cache.has(jwksUrl)) {
+    cache.delete(jwksUrl);
+  } else if (cache.size >= PARTNER_JWKS_CACHE_MAX_ENTRIES) {
+    for (const [k, entry] of cache) {
+      if (entry.expiresAtMs <= nowMs) cache.delete(k);
+      if (cache.size < PARTNER_JWKS_CACHE_MAX_ENTRIES) break;
+    }
+    while (cache.size >= PARTNER_JWKS_CACHE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+  cache.set(jwksUrl, { jwks: localJwks, expiresAtMs: nowMs + PARTNER_JWKS_CACHE_TTL_MS });
+  return { jwks: localJwks, fromCache: false };
+}
 
 const ASYMMETRIC_JWT_ALGORITHMS = [
   'RS256',
@@ -237,25 +301,29 @@ export async function verifyPartnerAssertion(
         );
       }
       const fetchImpl = services.oidcFetchImpl ?? fetch;
-      const jwksRes = await fetchImpl(partner.jwksUrl, {
-        method: 'GET',
-        signal: AbortSignal.timeout(PARTNER_JWKS_TIMEOUT_MS),
-      });
-      if (!jwksRes.ok) {
-        throw new PartnerAuthError(
-          `Failed to fetch partner JWKS (HTTP ${jwksRes.status})`,
-          'PARTNER_JWKS_UNAVAILABLE',
-          502,
-        );
+      const fetched = await getCachedPartnerJwks(partner.jwksUrl, fetchImpl);
+      try {
+        const verified = await jwtVerify(token, fetched.jwks, {
+          issuer: partner.issuer,
+          audience: partner.audience,
+          algorithms: ASYMMETRIC_JWT_ALGORITHMS,
+        });
+        payload = verified.payload;
+      } catch (verifyErr) {
+        if (!fetched.fromCache) {
+          throw verifyErr;
+        }
+        // Key rotation fallback: force refresh cached JWKS once before failing
+        const refreshed = await getCachedPartnerJwks(partner.jwksUrl, fetchImpl, {
+          forceRefresh: true,
+        });
+        const verified = await jwtVerify(token, refreshed.jwks, {
+          issuer: partner.issuer,
+          audience: partner.audience,
+          algorithms: ASYMMETRIC_JWT_ALGORITHMS,
+        });
+        payload = verified.payload;
       }
-      const jwksDoc = (await jwksRes.json()) as JSONWebKeySet;
-      const localJwks = createLocalJWKSet(jwksDoc);
-      const verified = await jwtVerify(token, localJwks, {
-        issuer: partner.issuer,
-        audience: partner.audience,
-        algorithms: ASYMMETRIC_JWT_ALGORITHMS,
-      });
-      payload = verified.payload;
     } else if (partner.verificationMethod === 'public_key_pem') {
       if (!partner.publicKeyPem) {
         throw new PartnerAuthError(
@@ -878,7 +946,10 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         brokerUrl: endpoints.brokerPublicUrl,
         gatewayUrl: endpoints.gatewayPublicHost,
         controlPlaneUrl: endpoints.controlPlaneHost,
-        extensionPublisherId: opsSettings.extensionPublisherId,
+        extensionPublisherId: resolveEffectiveExtensionPublisherId(
+          opsSettings.extensionPublisherId,
+          services.config,
+        ),
       });
       const downloads: PartnerHandoffDownloads = {
         vsixUrl: `${endpoints.setupBaseUrl}/extension.vsix`,

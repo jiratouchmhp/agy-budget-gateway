@@ -8,6 +8,7 @@ import {
   WorkstationOsSchema,
   isModelSelectableForRouting,
   isModelVisibleToUser,
+  pickCheapestEconomyModel,
   resolveModelAlias,
   type MdmBundleResponse,
   type ModelCatalogEntry,
@@ -16,6 +17,10 @@ import {
   type SetupManifestResponse,
   type WorkstationOs,
 } from '@agy/shared';
+import {
+  CLIENT_LATEST_VERSION as CONFIG_CLIENT_LATEST_VERSION,
+  resolveEffectiveExtensionPublisherId,
+} from '../config.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -26,7 +31,76 @@ import {
 const BOOTSTRAP_CODE_REGEX = /^[A-Za-z0-9_-]{12,128}$/;
 
 const VSIX_FILENAME = 'agy-connect.vsix';
-const CLIENT_LATEST_VERSION = process.env.AGY_CONNECT_VERSION?.trim() || '1.1.0';
+export const CLIENT_LATEST_VERSION = CONFIG_CLIENT_LATEST_VERSION;
+
+const MAX_ARTIFACT_HASH_CACHE_ENTRIES = 128;
+
+interface CachedArtifactSha {
+  mtimeMs: number;
+  size: number;
+  sha256: string;
+}
+
+interface CachedChecksumsFile {
+  mtimeMs: number;
+  size: number;
+  index: Map<string, string>;
+}
+
+const artifactShaCache = new Map<string, CachedArtifactSha>();
+const checksumsFileCache = new Map<string, CachedChecksumsFile>();
+
+export function clearSetupArtifactHashCache(): void {
+  artifactShaCache.clear();
+  checksumsFileCache.clear();
+}
+
+async function computeFileSha256Async(filePath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+async function getCachedFileSha256(
+  filePath: string,
+  stat: fs.Stats,
+): Promise<string> {
+  const existing = artifactShaCache.get(filePath);
+  if (
+    existing &&
+    existing.mtimeMs === stat.mtimeMs &&
+    existing.size === stat.size
+  ) {
+    // LRU touch
+    artifactShaCache.delete(filePath);
+    artifactShaCache.set(filePath, existing);
+    return existing.sha256;
+  }
+  const sha256 = await computeFileSha256Async(filePath);
+  if (artifactShaCache.size >= MAX_ARTIFACT_HASH_CACHE_ENTRIES) {
+    const oldest = artifactShaCache.keys().next().value;
+    if (oldest !== undefined) artifactShaCache.delete(oldest);
+  }
+  artifactShaCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    sha256,
+  });
+  return sha256;
+}
+
+async function safeStatFile(filePath: string): Promise<fs.Stats | null> {
+  try {
+    const stat = await fs.promises.stat(filePath);
+    return stat.isFile() ? stat : null;
+  } catch {
+    return null;
+  }
+}
 
 interface PackageArtifactSpec {
   filename: string;
@@ -140,48 +214,56 @@ const BINARY_MANIFEST_SPECS: Array<{
   },
 ];
 
-function loadChecksumsIndex(downloadsDir: string): Map<string, string> {
-  const index = new Map<string, string>();
+async function loadChecksumsIndex(downloadsDir: string): Promise<Map<string, string>> {
   for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
     const candidatePath = path.resolve(downloadsDir, candidate);
-    if (
-      candidatePath.startsWith(downloadsDir + path.sep) &&
-      fs.existsSync(candidatePath) &&
-      fs.statSync(candidatePath).isFile()
-    ) {
-      const content = fs.readFileSync(candidatePath, 'utf8');
-      for (const rawLine of content.split(/\r?\n/)) {
-        const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(rawLine.trim());
-        if (match) {
-          index.set(match[2].trim(), match[1].toLowerCase());
-        }
-      }
-      break;
+    if (!candidatePath.startsWith(downloadsDir + path.sep)) continue;
+    const stat = await safeStatFile(candidatePath);
+    if (!stat) continue;
+
+    const cached = checksumsFileCache.get(candidatePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.index;
     }
+
+    const index = new Map<string, string>();
+    const content = await fs.promises.readFile(candidatePath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(rawLine.trim());
+      if (match) {
+        index.set(match[2].trim(), match[1].toLowerCase());
+      }
+    }
+    if (checksumsFileCache.size >= 32) {
+      const oldest = checksumsFileCache.keys().next().value;
+      if (oldest !== undefined) checksumsFileCache.delete(oldest);
+    }
+    checksumsFileCache.set(candidatePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      index,
+    });
+    return index;
   }
-  return index;
+  return new Map<string, string>();
 }
 
-function inspectDownloadArtifact(
+async function inspectDownloadArtifact(
   downloadsDir: string,
   filename: string,
   checksumsIndex: Map<string, string>,
-): { available: boolean; sizeBytes: number | null; sha256: string | null } {
+): Promise<{ available: boolean; sizeBytes: number | null; sha256: string | null }> {
   const filePath = path.resolve(downloadsDir, filename);
   if (!filePath.startsWith(downloadsDir + path.sep)) {
     return { available: false, sizeBytes: null, sha256: null };
   }
   try {
-    if (!fs.existsSync(filePath)) {
-      return { available: false, sizeBytes: null, sha256: null };
-    }
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
+    const stat = await safeStatFile(filePath);
+    if (!stat) {
       return { available: false, sizeBytes: null, sha256: null };
     }
     const sha256 =
-      checksumsIndex.get(filename) ??
-      crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+      checksumsIndex.get(filename) ?? (await getCachedFileSha256(filePath, stat));
     return {
       available: true,
       sizeBytes: stat.size,
@@ -742,7 +824,12 @@ function renderMacosMdmBundle(params: {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
 </dict>
 </plist>
 `;
@@ -870,10 +957,11 @@ function renderWindowsMdmBundle(params: {
   brokerUrl: string;
   gatewayUrl: string;
   setupBaseUrl: string;
+  clientLatestVersion: string;
 }): Omit<MdmBundleResponse, 'generatedAt'> {
   const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
   const targetPath = MTLS_DEFAULT_PATHS.windows.adminSettingsPath;
-  const safeClientVersion = CLIENT_LATEST_VERSION.replace(/'/g, '');
+  const safeClientVersion = (params.clientLatestVersion || CLIENT_LATEST_VERSION).replace(/'/g, '');
 
   const installScriptContent = `# Microsoft Intune Win32 Install Script — Antigravity MDM (${params.mode} mode, Windows)
 $ErrorActionPreference = 'Stop'
@@ -1084,6 +1172,20 @@ WantedBy=default.target
 `;
   const systemdUnitB64 = Buffer.from(systemdUnit, 'utf8').toString('base64');
 
+  const urlHandlerDesktop = `[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Antigravity Connect URL Handler
+Comment=Enroll workstation via agy-connect:// deep link
+Exec=/usr/local/bin/agy-connect enroll-uri %u
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+Categories=Network;Utility;
+MimeType=x-scheme-handler/agy-connect;
+`;
+  const urlHandlerDesktopB64 = Buffer.from(urlHandlerDesktop, 'utf8').toString('base64');
+
   const installScriptContent = `#!/usr/bin/env bash
 # Linux Enterprise MDM / Ansible Install Script — Antigravity (${params.mode} mode)
 # Bash 3.2 portable. Writes root-owned 0644 /etc/antigravity/admin_settings.json via install(1).
@@ -1126,11 +1228,23 @@ if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
   exit 1
 fi
 
-mkdir -p /usr/local/bin /etc/systemd/user
+mkdir -p /usr/local/bin /etc/systemd/user /usr/share/applications
 install -o root -g root -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" /usr/local/bin/agy-connect
 printf '%s' '${systemdUnitB64}' | base64 -d > "\${TMP_DIR}/agy-connect.service"
 install -o root -g root -m 0644 "\${TMP_DIR}/agy-connect.service" /etc/systemd/user/agy-connect.service
-echo "[OK] Verified SHA-256, installed /usr/local/bin/agy-connect, and deployed /etc/systemd/user/agy-connect.service"
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --global enable agy-connect.service >/dev/null 2>&1 || true
+fi
+if [ ! -e /etc/systemd/user/default.target.wants/agy-connect.service ]; then
+  mkdir -p /etc/systemd/user/default.target.wants
+  ln -sf /etc/systemd/user/agy-connect.service /etc/systemd/user/default.target.wants/agy-connect.service
+fi
+printf '%s' '${urlHandlerDesktopB64}' | base64 -d > "\${TMP_DIR}/agy-connect-url-handler.desktop"
+install -o root -g root -m 0644 "\${TMP_DIR}/agy-connect-url-handler.desktop" /usr/share/applications/agy-connect-url-handler.desktop
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+echo "[OK] Verified SHA-256, installed /usr/local/bin/agy-connect, enabled /etc/systemd/user/agy-connect.service, and registered agy-connect:// URL handler"
 `
       : ''
 }
@@ -1284,12 +1398,12 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const opsSettings = await services.repo.getOpsSettings();
     const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
-    const checksumsIndex = loadChecksumsIndex(downloadsDir);
+    const checksumsIndex = await loadChecksumsIndex(downloadsDir);
 
     const artifacts: SetupManifestArtifact[] = [];
 
     // Antigravity IDE Extension (.vsix)
-    const vsixMeta = inspectDownloadArtifact(downloadsDir, VSIX_FILENAME, checksumsIndex);
+    const vsixMeta = await inspectDownloadArtifact(downloadsDir, VSIX_FILENAME, checksumsIndex);
     artifacts.push({
       id: 'extension-vsix',
       kind: 'vsix',
@@ -1303,8 +1417,15 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     });
 
     // Signed OS Desktop Installers (.pkg, .msi, .deb, .rpm)
-    for (const [formatKey, spec] of Object.entries(PACKAGE_ALLOWLIST)) {
-      const meta = inspectDownloadArtifact(downloadsDir, spec.filename, checksumsIndex);
+    const packageEntries = Object.entries(PACKAGE_ALLOWLIST);
+    const packageMetas = await Promise.all(
+      packageEntries.map(([, spec]) =>
+        inspectDownloadArtifact(downloadsDir, spec.filename, checksumsIndex),
+      ),
+    );
+    for (let i = 0; i < packageEntries.length; i += 1) {
+      const [formatKey, spec] = packageEntries[i];
+      const meta = packageMetas[i];
       if (meta.available) {
         artifacts.push({
           id: formatKey,
@@ -1345,8 +1466,14 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     }
 
     // Standalone Cross-OS agy-connect Binaries
-    for (const binSpec of BINARY_MANIFEST_SPECS) {
-      const meta = inspectDownloadArtifact(downloadsDir, binSpec.filename, checksumsIndex);
+    const binaryMetas = await Promise.all(
+      BINARY_MANIFEST_SPECS.map((binSpec) =>
+        inspectDownloadArtifact(downloadsDir, binSpec.filename, checksumsIndex),
+      ),
+    );
+    for (let i = 0; i < BINARY_MANIFEST_SPECS.length; i += 1) {
+      const binSpec = BINARY_MANIFEST_SPECS[i];
+      const meta = binaryMetas[i];
       artifacts.push({
         id: binSpec.id,
         kind: 'binary',
@@ -1360,12 +1487,13 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
+    const latestVersion = services.config.clientLatestVersion || CLIENT_LATEST_VERSION;
     const response: SetupManifestResponse & {
       latestVersion: string;
       minSupportedVersion: string | null;
     } = {
       generatedAt: new Date().toISOString(),
-      latestVersion: CLIENT_LATEST_VERSION,
+      latestVersion,
       minSupportedVersion: opsSettings.minClientVersion ?? null,
       deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
       primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
@@ -1376,7 +1504,10 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         browserWorkspace: opsSettings.distBrowserWorkspaceEnabled ?? false,
         pipeToShell: opsSettings.allowPipeToShellInstallers ?? false,
       },
-      extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+      extensionPublisherId: resolveEffectiveExtensionPublisherId(
+        opsSettings.extensionPublisherId,
+        services.config,
+      ),
       extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
       officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
       hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
@@ -1402,14 +1533,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    if (!fs.existsSync(filePath)) {
-      return reply.code(404).send({
-        error: `IDE extension package '${VSIX_FILENAME}' is not available on this server`,
-        code: 'VSIX_NOT_FOUND',
-      });
-    }
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
+    const stat = await safeStatFile(filePath);
+    if (!stat) {
       return reply.code(404).send({
         error: `IDE extension package '${VSIX_FILENAME}' is not available on this server`,
         code: 'VSIX_NOT_FOUND',
@@ -1445,8 +1570,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         });
       }
 
-      const hasLocalFile = fs.existsSync(filePath) && fs.statSync(filePath).isFile();
-      if (!hasLocalFile) {
+      const stat = await safeStatFile(filePath);
+      if (!stat) {
         const opsSettings = await services.repo.getOpsSettings();
         const endpoints = resolvePublicEndpoints(
           opsSettings,
@@ -1462,7 +1587,6 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
           code: 'PACKAGE_NOT_FOUND',
         });
       }
-      const stat = fs.statSync(filePath);
 
       reply.header('Content-Disposition', `attachment; filename="${spec.filename}"`);
       reply.header('Content-Length', String(stat.size));
@@ -1478,18 +1602,16 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
     for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
       const candidatePath = path.resolve(downloadsDir, candidate);
-      if (
-        candidatePath.startsWith(downloadsDir + path.sep) &&
-        fs.existsSync(candidatePath) &&
-        fs.statSync(candidatePath).isFile()
-      ) {
+      if (!candidatePath.startsWith(downloadsDir + path.sep)) continue;
+      const stat = await safeStatFile(candidatePath);
+      if (stat) {
         reply.header('Cache-Control', 'public, max-age=60');
         reply.type('text/plain; charset=utf-8');
-        return fs.readFileSync(candidatePath, 'utf8');
+        return fs.promises.readFile(candidatePath, 'utf8');
       }
     }
 
-    // Fallback: compute SHA-256 dynamically for all present binaries, agy-connect.vsix, and PACKAGE_ALLOWLIST installers
+    // Fallback: compute SHA-256 asynchronously and cache by (filePath, mtimeMs, size)
     const hashTargets = [
       ...Object.values(BINARY_ALLOWLIST),
       VSIX_FILENAME,
@@ -1498,15 +1620,10 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const lines: string[] = [];
     for (const filename of hashTargets) {
       const binPath = path.resolve(downloadsDir, filename);
-      if (
-        binPath.startsWith(downloadsDir + path.sep) &&
-        fs.existsSync(binPath) &&
-        fs.statSync(binPath).isFile()
-      ) {
-        const digest = crypto
-          .createHash('sha256')
-          .update(fs.readFileSync(binPath))
-          .digest('hex');
+      if (!binPath.startsWith(downloadsDir + path.sep)) continue;
+      const stat = await safeStatFile(binPath);
+      if (stat) {
+        const digest = await getCachedFileSha256(binPath, stat);
         lines.push(`${digest}  ${filename}`);
       }
     }
@@ -1545,14 +1662,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         });
       }
 
-      if (!fs.existsSync(filePath)) {
-        return reply.code(404).send({
-          error: `Prebuilt binary '${filename}' is not installed on this server`,
-          code: 'BINARY_NOT_FOUND',
-        });
-      }
-      const stat = fs.statSync(filePath);
-      if (!stat.isFile()) {
+      const stat = await safeStatFile(filePath);
+      if (!stat) {
         return reply.code(404).send({
           error: `Prebuilt binary '${filename}' is not installed on this server`,
           code: 'BINARY_NOT_FOUND',
@@ -1726,7 +1837,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         return true;
       });
       const defaultFlash =
-        enabledModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
+        pickCheapestEconomyModel(enabledModels) ??
         enabledModels.find((m) => m.tier === 'flash') ??
         enabledModels[0];
 
@@ -1737,8 +1848,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       const flashLiteTier =
         explicitFlashLite.length > 0
           ? explicitFlashLite
-          : enabledModels.some((m) => m.modelId === 'gemini-4-hydrogen')
-            ? ['gemini-4-hydrogen']
+          : defaultFlash
+            ? [defaultFlash.modelId]
             : flashTier.slice(0, 1);
       const proTier = enabledModels
         .filter((m) => m.tier === 'pro' || m.tier === 'frontier')
@@ -1815,7 +1926,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
           enabled: true,
           url: 'http://127.0.0.1:8787',
           wireProtocol: 'genai',
-          apiKey: 'agy-connect-local-broker',
+          apiKey: 'local-broker-managed',
           routeWebFetch: explicitRouteWebFetch ?? false,
         };
       }
@@ -1824,7 +1935,10 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         ...(resolvedCaCertPath ? { caCertPath: resolvedCaCertPath } : {}),
         gateway: gatewayConfig,
         models: {
-          defaultModelId: defaultFlash?.modelId ?? 'gemini-4-hydrogen',
+          defaultModelId:
+            defaultFlash?.modelId ??
+            opsSettings.defaultDowngradeModelId ??
+            '',
           list: modelList,
           tiers: {
             flashLite: flashLiteTier,
@@ -1870,6 +1984,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
               brokerUrl: safeBrokerUrl,
               gatewayUrl: safeGatewayUrl,
               setupBaseUrl: safeSetupBaseUrl,
+              clientLatestVersion: services.config.clientLatestVersion || CLIENT_LATEST_VERSION,
             })
           : renderLinuxMdmBundle({
               mode,

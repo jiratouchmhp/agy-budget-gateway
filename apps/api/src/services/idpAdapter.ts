@@ -2022,6 +2022,7 @@ export class IdpAdapter {
     }
 
     // 3. Local revocation & alignment enforcement for all remaining users
+    const bulkSyncTimestampUserIds: string[] = [];
     for (const user of users) {
       if (processedUserIds.has(user.userId)) continue;
 
@@ -2044,7 +2045,7 @@ export class IdpAdapter {
           );
         }
         if (!dryRun) {
-          await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
+          bulkSyncTimestampUserIds.push(user.userId);
         }
         continue;
       }
@@ -2074,9 +2075,13 @@ export class IdpAdapter {
           usersUpdated += 1;
         }
       } else if (!dryRun) {
-        // No-op sync: refresh timestamp without inflating usersUpdated counter (ACC-05)
-        await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
+        // No-op sync: queue for bulk SQL timestamp refresh without inflating usersUpdated counter (ACC-05)
+        bulkSyncTimestampUserIds.push(user.userId);
       }
+    }
+
+    if (!dryRun && bulkSyncTimestampUserIds.length > 0) {
+      await repo.bulkUpdateUsersLastIdpSyncAt(bulkSyncTimestampUserIds, syncedAt);
     }
 
     if (!dryRun) {

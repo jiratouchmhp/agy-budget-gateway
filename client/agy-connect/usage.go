@@ -170,6 +170,8 @@ type BrokerPersonalUsageResponse struct {
 
 // LocalCallRecord holds metadata-only telemetry for a proxied LLM request.
 // Prompt text, response bodies, refresh tokens, and access tokens are NEVER stored.
+// Emits canonical `costUsd` and `statusCode` alongside backward-compatible
+// `estimatedCostUsd` and `httpStatus` aliases for seamless Go <-> VSIX interop.
 type LocalCallRecord struct {
 	RequestID         string  `json:"requestId"`
 	Timestamp         string  `json:"timestamp"`
@@ -177,16 +179,40 @@ type LocalCallRecord struct {
 	ServedModel       string  `json:"servedModel"`
 	BudgetAction      string  `json:"budgetAction"`
 	TriggeredScope    string  `json:"triggeredScope,omitempty"`
+	StatusCode        int     `json:"statusCode"`
 	HTTPStatus        int     `json:"httpStatus"`
 	InputTokens       int64   `json:"inputTokens"`
 	CachedInputTokens int64   `json:"cachedInputTokens"`
 	OutputTokens      int64   `json:"outputTokens"`
 	ThinkingTokens    int64   `json:"thinkingTokens"`
 	TotalTokens       int64   `json:"totalTokens"`
+	CostUsd           float64 `json:"costUsd"`
 	EstimatedCostUsd  float64 `json:"estimatedCostUsd"`
 	LatencyMs         int64   `json:"latencyMs"`
 	TokensPerSec      float64 `json:"tokensPerSec"`
 	TraceID           string  `json:"traceId,omitempty"`
+}
+
+// UnmarshalJSON accepts both canonical (`costUsd`, `statusCode`) and legacy
+// (`estimatedCostUsd`, `httpStatus`) fields from either a Go or VSIX proxy.
+func (r *LocalCallRecord) UnmarshalJSON(data []byte) error {
+	type alias LocalCallRecord
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.CostUsd == 0 && aux.EstimatedCostUsd != 0 {
+		aux.CostUsd = aux.EstimatedCostUsd
+	} else if aux.EstimatedCostUsd == 0 && aux.CostUsd != 0 {
+		aux.EstimatedCostUsd = aux.CostUsd
+	}
+	if aux.StatusCode == 0 && aux.HTTPStatus != 0 {
+		aux.StatusCode = aux.HTTPStatus
+	} else if aux.HTTPStatus == 0 && aux.StatusCode != 0 {
+		aux.HTTPStatus = aux.StatusCode
+	}
+	*r = LocalCallRecord(aux)
+	return nil
 }
 
 // LocalSessionUsage matches the shared /_agy_connect/usage `localSession` contract.
@@ -482,6 +508,17 @@ func minDuration(a, b time.Duration) time.Duration {
 		return a
 	}
 	return b
+}
+
+// TriggerDebouncedRefresh schedules a post-mutation debounced cloud usage refresh
+// when the background poller is running (e.g. after submitting a budget top-up).
+func (u *UsageTracker) TriggerDebouncedRefresh() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.scheduleDebouncedRefreshLocked()
+	u.mu.Unlock()
 }
 
 // RefreshNow performs a single-flight DPoP-authenticated GET <brokerUrl>/me/usage fetch.
@@ -936,12 +973,14 @@ func (o *StreamUsageObserver) Finish() {
 		ServedModel:       model,
 		BudgetAction:      o.budgetAction,
 		TriggeredScope:    o.triggeredScope,
+		StatusCode:        o.httpStatus,
 		HTTPStatus:        o.httpStatus,
 		InputTokens:       usage.InputTokens,
 		CachedInputTokens: usage.CachedInputTokens,
 		OutputTokens:      usage.OutputTokens,
 		ThinkingTokens:    usage.ThinkingTokens,
 		TotalTokens:       usage.TotalTokens,
+		CostUsd:           estCost,
 		EstimatedCostUsd:  estCost,
 		LatencyMs:         latencyMs,
 		TokensPerSec:      tokPerSec,
@@ -1340,15 +1379,17 @@ func estimateTokenCostUSD(model string, uncachedIn, cachedIn, out, thinking int6
 		return 0
 	}
 	m := strings.ToLower(strings.TrimSpace(model))
-	// Per-1M token fallback rates (USD) for local session estimation before cloud sync.
-	inRate, cachedRate, outRate := 0.50, 0.125, 2.50
+	// Per-1M token fallback rates (USD) aligned with VSIX usageTracker.js.
+	inRate, cachedRate, outRate := 0.50, 0.125, 3.00
 	switch {
 	case strings.Contains(m, "hydrogen") || strings.Contains(m, "flash"):
 		inRate, cachedRate, outRate = 0.30, 0.075, 2.50
 	case strings.Contains(m, "neon") || strings.Contains(m, "pro"):
 		inRate, cachedRate, outRate = 1.25, 0.3125, 10.00
-	case strings.Contains(m, "carbon") || strings.Contains(m, "argon") || strings.Contains(m, "opus"):
+	case strings.Contains(m, "carbon") || strings.Contains(m, "argon"):
 		inRate, cachedRate, outRate = 2.50, 0.625, 15.00
+	case strings.Contains(m, "opus"):
+		inRate, cachedRate, outRate = 15.00, 1.50, 75.00
 	case strings.Contains(m, "sonnet"):
 		inRate, cachedRate, outRate = 3.00, 0.30, 15.00
 	}
@@ -1617,22 +1658,49 @@ type BrokerTopUpResponse struct {
 
 // TopUpCLIOptions provides optional dependency injection for deterministic testing of `agy-connect topup`.
 type TopUpCLIOptions struct {
-	Store       SecretStore
-	Credentials *StoredCredentials
-	HTTPClient  *http.Client
-	NowFn       func() time.Time
-	Stdin       io.Reader
-	Stdout      io.Writer
-	Stderr      io.Writer
-	IsTTY       *bool
+	Store        SecretStore
+	Credentials  *StoredCredentials
+	HTTPClient   *http.Client
+	NowFn        func() time.Time
+	Stdin        io.Reader
+	Stdout       io.Writer
+	Stderr       io.Writer
+	IsTTY        *bool
+	HomeDir      string
+	Port         int
+	LocalBaseURL string // optional test override for local daemon /_agy_connect/topup
+}
+
+type topUpValidationError struct {
+	msg string
+}
+
+func (e *topUpValidationError) Error() string { return e.msg }
+
+// BrokerHTTPError preserves the upstream HTTP status code & error code for local proxy forwarding.
+type BrokerHTTPError struct {
+	StatusCode int
+	Endpoint   string
+	Code       string
+	Message    string
+}
+
+func (e *BrokerHTTPError) Error() string {
+	if e.Message != "" && e.Code != "" {
+		return fmt.Sprintf("HTTP %d from %s [%s]: %s", e.StatusCode, e.Endpoint, e.Code, e.Message)
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("HTTP %d from %s: %s", e.StatusCode, e.Endpoint, e.Message)
+	}
+	return fmt.Sprintf("HTTP %d from %s", e.StatusCode, e.Endpoint)
 }
 
 func validateTopUpAmount(amount float64) error {
 	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
-		return errors.New("--amount must be a positive USD amount (e.g. --amount 25)")
+		return &topUpValidationError{msg: "--amount must be a positive USD amount (e.g. --amount 25)"}
 	}
 	if amount > 100000 {
-		return errors.New("--amount must be <= 100000 USD")
+		return &topUpValidationError{msg: "--amount must be <= 100000 USD"}
 	}
 	return nil
 }
@@ -1646,17 +1714,17 @@ func validateTopUpScope(raw string) (string, error) {
 	case "user", "team", "bu":
 		return scope, nil
 	default:
-		return "", fmt.Errorf("invalid --scope %q (expected user, team, or bu)", raw)
+		return "", &topUpValidationError{msg: fmt.Sprintf("invalid --scope %q (expected user, team, or bu)", raw)}
 	}
 }
 
 func validateTopUpReason(raw string) (string, error) {
 	reason := strings.TrimSpace(raw)
 	if len(reason) < 5 {
-		return "", errors.New("--reason must be at least 5 characters")
+		return "", &topUpValidationError{msg: "--reason must be at least 5 characters"}
 	}
 	if len(reason) > 500 {
-		return "", errors.New("--reason must be 500 characters or fewer")
+		return "", &topUpValidationError{msg: "--reason must be 500 characters or fewer"}
 	}
 	return reason, nil
 }
@@ -1703,7 +1771,7 @@ func SubmitBrokerTopUp(
 		days = 7
 	}
 	if days < 1 || days > 31 {
-		return nil, fmt.Errorf("--days must be between 1 and 31 (got %d)", days)
+		return nil, &topUpValidationError{msg: fmt.Sprintf("--days must be between 1 and 31 (got %d)", days)}
 	}
 
 	if httpClient == nil {
@@ -1794,13 +1862,97 @@ func SubmitBrokerTopUp(
 
 func formatBrokerHTTPError(statusCode int, endpoint string, body []byte) error {
 	code, msg := extractBrokerErrorCodeAndMsg(body)
-	if msg != "" && code != "" {
-		return fmt.Errorf("HTTP %d from %s [%s]: %s", statusCode, endpoint, code, msg)
+	if msg == "" {
+		msg = strings.TrimSpace(string(body))
 	}
-	if msg != "" {
-		return fmt.Errorf("HTTP %d from %s: %s", statusCode, endpoint, msg)
+	return &BrokerHTTPError{
+		StatusCode: statusCode,
+		Endpoint:   endpoint,
+		Code:       code,
+		Message:    msg,
 	}
-	return fmt.Errorf("HTTP %d from %s: %s", statusCode, endpoint, strings.TrimSpace(string(body)))
+}
+
+// submitTopUpViaLocalDaemon attempts to submit a top-up request through a healthy local
+// loopback daemon's POST /_agy_connect/topup endpoint so the running daemon performs any
+// single-flight token refresh without cross-process refresh-token races.
+// Returns (resp, true, err) if the daemon handled the request (success or domain error),
+// or (nil, false, nil) if no compatible daemon is running and direct fallback should be used.
+func submitTopUpViaLocalDaemon(
+	ctx context.Context,
+	localBaseURL string,
+	localSecret string,
+	expectedDeviceID string,
+	httpClient *http.Client,
+	payload BrokerTopUpCreateRequest,
+) (*BrokerTopUpResponse, bool, error) {
+	base := strings.TrimRight(strings.TrimSpace(localBaseURL), "/")
+	secret := strings.TrimSpace(localSecret)
+	if base == "" || secret == "" {
+		return nil, false, nil
+	}
+
+	client := httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+
+	// Verify daemon health & deviceId ownership before delegating.
+	healthCtx, healthCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	var health HealthResponse
+	healthErr := getJSON(healthCtx, client, base+"/_agy_connect/health", &health)
+	healthCancel()
+	if healthErr != nil || health.Status != "ok" {
+		return nil, false, nil
+	}
+	if expectedDeviceID != "" && health.DeviceID != "" && health.DeviceID != expectedDeviceID {
+		return nil, false, nil
+	}
+
+	encodedBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, true, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/_agy_connect/topup", bytes.NewReader(encodedBody))
+	if err != nil {
+		return nil, false, nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set(LocalSecretHeaderName, secret)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false, nil
+	}
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	resp.Body.Close()
+	if readErr != nil {
+		return nil, true, fmt.Errorf("read local daemon /_agy_connect/topup response: %w", readErr)
+	}
+	// Older daemons without /_agy_connect/topup return 404 or 405 -> fall back to locked direct refresh.
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return nil, false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, true, formatBrokerHTTPError(resp.StatusCode, base+"/_agy_connect/topup", bodyBytes)
+	}
+
+	var wrapped struct {
+		TopUp *BrokerTopUpResponse `json:"topup"`
+	}
+	if err := json.Unmarshal(bodyBytes, &wrapped); err == nil && wrapped.TopUp != nil && wrapped.TopUp.RequestID != "" {
+		return wrapped.TopUp, true, nil
+	}
+	var parsed BrokerTopUpResponse
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		return nil, true, fmt.Errorf("parse local daemon /_agy_connect/topup response: %w", err)
+	}
+	if parsed.RequestID == "" {
+		return nil, true, errors.New("local daemon /_agy_connect/topup response missing requestId")
+	}
+	return &parsed, true, nil
 }
 
 func cmdTopUp(args []string) error {
@@ -1922,8 +2074,14 @@ func runTopUpCommand(args []string, opts TopUpCLIOptions) error {
 		}
 	}
 
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+
 	store := opts.Store
 	creds := opts.Credentials
+	var loadErr error
 	if creds == nil {
 		if store == nil {
 			store, err = DefaultSecretStore()
@@ -1931,40 +2089,89 @@ func runTopUpCommand(args []string, opts TopUpCLIOptions) error {
 				return err
 			}
 		}
-		creds, err = store.Load()
-		if err != nil {
-			if errors.Is(err, ErrCredentialsNotFound) {
-				return errors.New("not logged in; run `agy-connect login --control-plane <URL>` first")
-			}
-			return fmt.Errorf("load credentials: %w", err)
-		}
+		creds, loadErr = store.Load()
 	}
 
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = newUpstreamHTTPClient()
-		httpClient.Timeout = 20 * time.Second
-	}
-
-	tm, err := NewTokenManager(store, creds, httpClient)
-	if err != nil {
-		return err
-	}
-	if opts.NowFn != nil {
-		tm.nowFn = opts.NowFn
+	payload := BrokerTopUpCreateRequest{
+		ScopeType:     scope,
+		RequestedUsd:  amount,
+		DurationDays:  *daysFlag,
+		Justification: reason,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	created, err := SubmitBrokerTopUp(ctx, tm, httpClient, BrokerTopUpCreateRequest{
-		ScopeType:     scope,
-		RequestedUsd:  amount,
-		DurationDays:  *daysFlag,
-		Justification: reason,
-	}, opts.NowFn)
-	if err != nil {
-		return err
+	// 1. Prefer routing through the active local loopback daemon's /_agy_connect/topup
+	//    endpoint whenever healthy so we never trigger an out-of-band /token rotation.
+	port := opts.Port
+	localSecret := ""
+	expectedDeviceID := ""
+	if creds != nil {
+		expectedDeviceID = creds.DeviceID
+		if port == 0 && creds.Port >= 1 && creds.Port <= 65535 {
+			port = creds.Port
+		}
+		localSecret = strings.TrimSpace(creds.LocalSecret)
+	}
+	if (localSecret == "" || port == 0) && homeDir != "" {
+		cfgPort, cfgSecret := readLocalProxyConfigFromGeminiConfig(homeDir)
+		if port == 0 && cfgPort > 0 {
+			port = cfgPort
+		}
+		if localSecret == "" && cfgSecret != "" {
+			localSecret = cfgSecret
+		}
+	}
+	if port == 0 {
+		port = DefaultListenPort
+	}
+
+	localBase := strings.TrimRight(strings.TrimSpace(opts.LocalBaseURL), "/")
+	if localBase == "" && localSecret != "" && (opts.HTTPClient == nil || opts.Port > 0) {
+		localBase = fmt.Sprintf("http://127.0.0.1:%d", port)
+	}
+
+	var created *BrokerTopUpResponse
+	var handledByDaemon bool
+	if localBase != "" && localSecret != "" {
+		var daemonClient *http.Client
+		if opts.LocalBaseURL != "" {
+			daemonClient = opts.HTTPClient
+		}
+		created, handledByDaemon, err = submitTopUpViaLocalDaemon(ctx, localBase, localSecret, expectedDeviceID, daemonClient, payload)
+		if handledByDaemon && err != nil {
+			return err
+		}
+	}
+
+	// 2. Fallback to locked direct refresh only when no compatible local daemon is running.
+	if !handledByDaemon {
+		if creds == nil {
+			if loadErr == nil || errors.Is(loadErr, ErrCredentialsNotFound) {
+				return errors.New("not logged in; run `agy-connect login --control-plane <URL>` first")
+			}
+			return fmt.Errorf("load credentials: %w", loadErr)
+		}
+
+		httpClient := opts.HTTPClient
+		if httpClient == nil {
+			httpClient = newUpstreamHTTPClient()
+			httpClient.Timeout = 20 * time.Second
+		}
+
+		tm, err := NewTokenManager(store, creds, httpClient)
+		if err != nil {
+			return err
+		}
+		if opts.NowFn != nil {
+			tm.nowFn = opts.NowFn
+		}
+
+		created, err = SubmitBrokerTopUp(ctx, tm, httpClient, payload, opts.NowFn)
+		if err != nil {
+			return err
+		}
 	}
 
 	if *asJSON {

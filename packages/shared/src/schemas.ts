@@ -3885,6 +3885,15 @@ export const TopUpsQuerySchema = z.object({
   status: TopUpStatusSchema.optional(),
   scopeType: TopUpScopeTypeSchema.optional(),
   requesterUserId: z.string().trim().max(128).optional(),
+  search: z.string().trim().max(128).optional(),
+  q: z.string().trim().max(128).optional(),
+  from: z.string().trim().max(64).optional(),
+  to: z.string().trim().max(64).optional(),
+  day: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'day must be YYYY-MM-DD')
+    .optional(),
   page: z.coerce.number().int().min(1).optional(),
   pageSize: z.coerce.number().int().min(1).max(200).optional(),
 });
@@ -5371,3 +5380,72 @@ export const DecideAccessReviewItemInputSchema = z.object({
 });
 
 export const DecideAccessReviewItemSchema = DecideAccessReviewItemInputSchema;
+
+export const BulkDecideAccessReviewItemsInputSchema = z.object({
+  itemIds: z
+    .array(z.string().trim().min(1).max(128))
+    .min(1)
+    .max(500)
+    .transform((arr) => Array.from(new Set(arr))),
+  decision: z
+    .enum([
+      'certify',
+      'certified',
+      'revoke',
+      'revoked',
+      'downgrade',
+      'demoted',
+      'role_downgraded',
+    ])
+    .transform((val): 'certify' | 'revoke' | 'downgrade' => {
+      if (val === 'certified' || val === 'certify') return 'certify';
+      if (val === 'demoted' || val === 'downgrade' || val === 'role_downgraded') {
+        return 'downgrade';
+      }
+      return 'revoke';
+    }),
+  newRole: UserRoleSchema.nullable().optional(),
+  rationale: z
+    .union([z.literal(''), z.null(), z.string().trim().max(1000)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  decisionNote: z
+    .union([z.literal(''), z.null(), z.string().trim().max(1000)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+});
+
+export const ListAccessReviewItemsQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+  status: z
+    .enum([
+      'all',
+      'pending',
+      'decided',
+      'certify',
+      'certified',
+      'revoke',
+      'revoked',
+      'downgrade',
+      'demoted',
+      'role_downgraded',
+    ])
+    .optional(),
+  decision: z
+    .enum([
+      'all',
+      'pending',
+      'decided',
+      'certify',
+      'certified',
+      'revoke',
+      'revoked',
+      'downgrade',
+      'demoted',
+      'role_downgraded',
+    ])
+    .optional(),
+  search: z.string().trim().max(128).optional(),
+  q: z.string().trim().max(128).optional(),
+});

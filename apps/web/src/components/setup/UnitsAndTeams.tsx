@@ -1,6 +1,6 @@
 import { Plus, Trash2 } from 'lucide-react';
 import { cn } from '../../utils/cn';
-import { formatCurrency } from '../../utils/format';
+import { formatDisplayCurrency } from '../../utils/format';
 import { colorFor } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Field, MoneyFrame, TextField } from './parts';
@@ -131,7 +131,7 @@ function NewTeamRow({ team, onRemove }: { team: PendingNewTeamRow; onRemove: () 
         <p className="font-semibold text-ink">{team.name}</p>
         {team.managerEmail ? <p className="text-caption break-all text-mid">{team.managerEmail}</p> : null}
       </div>
-      <span className="font-mono-tabular text-small font-semibold text-ink">{formatCurrency(Number(team.monthlyUsdLimit), 0)}</span>
+      <span className="font-mono-tabular text-small font-semibold text-ink">{formatDisplayCurrency(Number(team.monthlyUsdLimit), { decimals: 0 })}</span>
       <button
         type="button"
         aria-label={`Remove new team ${team.name}`}

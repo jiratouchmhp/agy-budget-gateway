@@ -85,7 +85,7 @@ When the token broker returns a permanent error, the proxy responds with plain-l
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `agyConnect.trustedBrokerHosts` | `[]` | Optional allowlist of trusted broker hostnames (exact match or `*.go.th` wildcard suffix) |
+| `agyConnect.trustedBrokerHosts` | `[]` | Optional allowlist of trusted broker hostnames (exact match or `*.example.com` wildcard suffix) |
 | `agyConnect.defaultBrokerUrl` | `""` | Default Token Broker base URL |
 | `agyConnect.defaultGatewayUrl` | `""` | Optional default Gateway base URL override |
 | `agyConnect.localPort` | `8787` | Local `127.0.0.1` loopback proxy port (matches `agy-connect` default) |

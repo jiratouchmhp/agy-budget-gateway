@@ -47,6 +47,15 @@ function ScopeLead({ scopeType, name, icon, tone }: { scopeType: string; name: s
   );
 }
 
+export interface ServerPaginationProps {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange?: (size: number) => void;
+}
+
 /** The part both lists share: loading, errors, nothing found and pages. */
 function ListFrame<T>({
   load,
@@ -54,6 +63,7 @@ function ListFrame<T>({
   items,
   filterKey,
   itemLabel,
+  serverPagination,
   children,
 }: {
   load: Loaded<unknown>;
@@ -61,6 +71,7 @@ function ListFrame<T>({
   items: readonly T[];
   filterKey: string;
   itemLabel: string;
+  serverPagination?: ServerPaginationProps;
   children: (page: readonly T[]) => ReactNode;
 }) {
   const [page, setPage] = usePage(filterKey);
@@ -73,6 +84,24 @@ function ListFrame<T>({
   }
   if (!load.data) return <TimelineSkeleton rows={4} />;
   if (items.length === 0) return <EmptyArt size="sm" scene="done" title="Nothing here for these filters" className="border-t border-line" />;
+  if (serverPagination) {
+    return (
+      <>
+        {children(items)}
+        {serverPagination.total > serverPagination.pageSize || serverPagination.page > 1 ? (
+          <PaginationBar
+            page={serverPagination.page}
+            pageSize={serverPagination.pageSize}
+            total={serverPagination.total}
+            totalPages={serverPagination.totalPages}
+            itemLabel={itemLabel}
+            onPageChange={serverPagination.onPageChange}
+            onPageSizeChange={serverPagination.onPageSizeChange}
+          />
+        ) : null}
+      </>
+    );
+  }
   return (
     <>
       {children(items.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE))}
@@ -89,6 +118,7 @@ export function AlertList({
   modelNames,
   timeZone,
   filterKey,
+  serverPagination,
   canAcknowledge,
   busyId,
   onAcknowledge,
@@ -98,12 +128,20 @@ export function AlertList({
   modelNames: ReadonlyMap<string, string>;
   timeZone: string;
   filterKey: string;
+  serverPagination?: ServerPaginationProps;
   canAcknowledge: boolean;
   busyId: string | null;
   onAcknowledge: (alert: BudgetAlertEvent) => void;
 }) {
   return (
-    <ListFrame load={load} what="Budget alerts" items={alerts} filterKey={filterKey} itemLabel="alerts">
+    <ListFrame
+      load={load}
+      what="Budget alerts"
+      items={alerts}
+      filterKey={filterKey}
+      itemLabel="alerts"
+      serverPagination={serverPagination}
+    >
       {(page) => (
         <Timeline label="Budget alerts" items={page} dayFor={(a) => dayOf(a.eventTs, timeZone)} timeZone={timeZone}>
           {(alert) => {

@@ -49,7 +49,7 @@ export function readLaptopConnection(
   };
   const order: PrimaryDistributionChannel[] = ['ide_extension', 'desktop_installer', 'browser_workspace', 'pipe_to_shell'];
   return {
-    gatewayUrl: manifest?.gatewayUrl ?? me.gatewayPublicHost ?? 'https://agy-gateway.corp.internal',
+    gatewayUrl: manifest?.gatewayUrl ?? me.gatewayPublicHost ?? 'https://gateway.example.com',
     controlPlaneUrl,
     brokerUrl:
       manifest?.brokerUrl ?? me.brokerPublicUrl ?? capabilities.brokerPublicUrl ?? `${trimSlash(controlPlaneUrl)}/api/v1/broker`,

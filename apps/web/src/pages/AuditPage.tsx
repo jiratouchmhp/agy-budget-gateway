@@ -8,7 +8,7 @@ import { AuditSecurityView } from '../components/audit/AuditSecurityView';
 import { ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { useRoute } from '../router';
-import { activeView, allowedViews } from '../routes';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export function AuditPage() {
@@ -16,7 +16,7 @@ export function AuditPage() {
   const { access } = useSession();
 
   const views = useMemo(() => allowedViews('audit', access), [access]);
-  const view = activeView(route) ?? views[0]?.id ?? 'security';
+  const view = resolveActiveView(route, views, 'alerts');
 
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const modelsFetchedRef = useRef(false);
@@ -50,9 +50,9 @@ export function AuditPage() {
         <AuditRequestsView />
       ) : view === 'changes' ? (
         <AuditChangesView />
-      ) : (
+      ) : view === 'security' ? (
         <AuditSecurityView models={models} />
-      )}
+      ) : null}
     </div>
   );
 }

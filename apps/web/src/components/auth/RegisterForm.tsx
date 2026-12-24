@@ -4,6 +4,7 @@ import { getAuthTeams, registerUser } from '../../api/client';
 import type { PortalCopy } from '../../i18n/portalCopy';
 import { cn } from '../../utils/cn';
 import { Callout } from '../ui/Callout';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { PasswordInput } from './PasswordInput';
 
 const MIN_PASSWORD = 10;
@@ -147,22 +148,21 @@ export function RegisterForm({
         <label htmlFor="auth-register-team" className="ledger-label">
           {t.teamLabel}
         </label>
-        <select
+        <SearchableSelect
           id="auth-register-team"
-          data-testid="auth-register-team"
-          required
+          testId="auth-register-team"
+          ariaLabel={t.teamLabel}
           disabled={!teams?.length}
           value={teamId}
-          onChange={(e) => setTeamId(e.target.value)}
-          className="ledger-input"
-        >
-          {!teams?.length ? <option value="">{teams ? t.noActiveTeams : t.loadingTeams}</option> : null}
-          {teams?.map((team) => (
-            <option key={team.teamId} value={team.teamId}>
-              {team.name} · {team.buName}
-            </option>
-          ))}
-        </select>
+          onChange={setTeamId}
+          options={(teams ?? []).map((team) => ({
+            value: team.teamId,
+            label: `${team.name} · ${team.buName}`,
+            searchText: `${team.name} ${team.buName} ${team.teamId}`,
+          }))}
+          placeholder={teams ? t.noActiveTeams : t.loadingTeams}
+          searchPlaceholder="Search teams…"
+        />
       </div>
       {capabilities.selfServeInviteRequired ? (
         <div>

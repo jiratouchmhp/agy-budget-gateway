@@ -56,8 +56,8 @@ function isDeepLinkEnrollInput(rawInput) {
 /**
  * Checks whether a hostname matches a single trusted host rule:
  * - Exact hostname match (case-insensitive)
- * - Wildcard subdomain suffix `'*.suffix'` (e.g. `'*.go.th'` matches `'ai.go.th'` and
- *   `'portal.dga.go.th'`, but NOT `'go.th'`, `'evil-go.th'`, or `'go.th.evil.com'`)
+ * - Wildcard subdomain suffix `'*.suffix'` (e.g. `'*.example.com'` matches `'ai.example.com'` and
+ *   `'portal.eng.example.com'`, but NOT `'example.com'`, `'evil-example.com'`, or `'example.com.evil.net'`)
  *
  * @param {string} hostname
  * @param {string[]} trustedBrokerHosts

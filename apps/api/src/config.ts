@@ -120,6 +120,10 @@ export interface AppConfig {
   clientDownloadsDir: string;
   /** Optional HTTPS base URL for externally hosted installer releases (`CLIENT_RELEASE_BASE_URL`) */
   clientReleaseBaseUrl: string;
+  /** Latest `agy-connect` client version advertised in setup manifest & portal snippets (`AGY_CONNECT_VERSION`) */
+  clientLatestVersion: string;
+  /** Default IDE extension publisher ID (`CLIENT_EXTENSION_PUBLISHER_ID`), retaining `gov-agy.agy-connect` compatibility */
+  clientExtensionPublisherId: string;
   /** Optional JSON map of partner HMAC secrets (`PARTNER_HMAC_SECRETS_JSON`) so HS256 secrets stay out of DB */
   partnerHmacSecretsJson: string;
   /** Optional GCP project ID for reCAPTCHA Enterprise assessment (`RECAPTCHA_PROJECT_ID`) */
@@ -136,6 +140,47 @@ export interface AppConfig {
   brokerRelaySecret: string;
   /** Log level for Fastify */
   logLevel: string;
+}
+
+export const DEFAULT_CLIENT_LATEST_VERSION = '1.1.0';
+export const CLIENT_LATEST_VERSION =
+  (process.env.AGY_CONNECT_VERSION?.trim() || DEFAULT_CLIENT_LATEST_VERSION).replace(/^v/i, '');
+export const LEGACY_EXTENSION_PUBLISHER_ID = 'gov-agy.agy-connect';
+const EXTENSION_PUBLISHER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}\.[a-z0-9][a-z0-9-]{0,63}$/i;
+
+export function parseClientLatestVersion(raw: string | undefined): string {
+  const cleaned = (raw ?? '').trim().replace(/^v/i, '');
+  return cleaned || DEFAULT_CLIENT_LATEST_VERSION;
+}
+
+export function parseClientExtensionPublisherId(raw: string | undefined): string {
+  const cleaned = (raw ?? '').trim();
+  if (cleaned && EXTENSION_PUBLISHER_ID_RE.test(cleaned)) {
+    return cleaned;
+  }
+  return LEGACY_EXTENSION_PUBLISHER_ID;
+}
+
+/**
+ * Resolves the effective IDE extension publisher ID:
+ * - Explicit non-legacy value saved in `opsSettings` wins.
+ * - Otherwise falls back to env-configured `config.clientExtensionPublisherId` (which defaults
+ *   to `gov-agy.agy-connect` for backward compatibility with existing VSIX installs).
+ */
+export function resolveEffectiveExtensionPublisherId(
+  opsPublisherId: string | null | undefined,
+  config: Pick<AppConfig, 'clientExtensionPublisherId'>,
+): string {
+  const saved = (opsPublisherId ?? '').trim();
+  const envConfigured = parseClientExtensionPublisherId(config.clientExtensionPublisherId);
+  if (
+    saved &&
+    EXTENSION_PUBLISHER_ID_RE.test(saved) &&
+    saved !== LEGACY_EXTENSION_PUBLISHER_ID
+  ) {
+    return saved;
+  }
+  return envConfigured;
 }
 
 function findRepoRoot(): string {
@@ -468,6 +513,12 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     overrides.clientReleaseBaseUrl !== undefined
       ? parseHttpsBaseUrl(overrides.clientReleaseBaseUrl)
       : parseHttpsBaseUrl(env.CLIENT_RELEASE_BASE_URL);
+  const clientLatestVersion = parseClientLatestVersion(
+    overrides.clientLatestVersion ?? env.AGY_CONNECT_VERSION,
+  );
+  const clientExtensionPublisherId = parseClientExtensionPublisherId(
+    overrides.clientExtensionPublisherId ?? env.CLIENT_EXTENSION_PUBLISHER_ID,
+  );
 
   const legacyAllowedSas =
     overrides.oidcAllowedServiceAccounts ??
@@ -594,6 +645,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     citizenIdPepper,
     clientDownloadsDir,
     clientReleaseBaseUrl,
+    clientLatestVersion,
+    clientExtensionPublisherId,
     partnerHmacSecretsJson: env.PARTNER_HMAC_SECRETS_JSON?.trim() ?? '',
     recaptchaProjectId:
       env.RECAPTCHA_PROJECT_ID?.trim() || env.RECAPTCHA_ENTERPRISE_PROJECT_ID?.trim() || '',
@@ -615,6 +668,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     mfaEncryptionKey,
     bootstrapForcePasswordChange,
     clientReleaseBaseUrl,
+    clientLatestVersion,
+    clientExtensionPublisherId,
     oidcAllowedServiceAccounts,
     oidcServiceAccountRoles,
     trustedProxyHops:

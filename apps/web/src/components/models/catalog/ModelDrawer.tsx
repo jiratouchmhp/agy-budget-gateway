@@ -254,12 +254,17 @@ function DrawerBody({
         target={enableTarget}
         onClose={() => setEnableTarget(null)}
         onEnabled={async () => {
-          setEnableTarget(null);
           await catalog.reload();
-          if (lifecycle !== 'draft') {
-            setChecking(true);
-          }
         }}
+        afterEnabledActionLabel={lifecycle !== 'draft' ? 'Re-test now' : undefined}
+        onAfterEnabledAction={
+          lifecycle !== 'draft'
+            ? () => {
+                setEnableTarget(null);
+                setChecking(true);
+              }
+            : undefined
+        }
       />
     </div>
   );

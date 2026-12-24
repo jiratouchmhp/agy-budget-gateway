@@ -23,6 +23,10 @@ const ListServiceAccountsQuerySchema = z.object({
   buId: z.string().trim().max(128).optional(),
   teamId: z.string().trim().max(128).optional(),
   status: ServiceAccountStatusSchema.optional(),
+  search: z.string().trim().max(128).optional(),
+  q: z.string().trim().max(128).optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  pageSize: z.coerce.number().int().min(1).max(200).optional(),
 });
 
 interface BudgetEngineRedisBridge {
@@ -195,16 +199,53 @@ export function registerServiceAccountRoutes(
         : query.buId;
     const effectiveTeamId =
       auth.authUser?.role === 'team_manager' ? auth.authUser.teamId : query.teamId;
+    const effectiveSearch = (query.search || query.q || '').trim() || undefined;
+    const isPaginated = query.page !== undefined || query.pageSize !== undefined;
+
+    if (isPaginated) {
+      const pageSize = query.pageSize ?? 50;
+      const requestedPage = query.page ?? 1;
+      const total = await services.repo.countServiceAccounts({
+        buId: effectiveBuId,
+        teamId: effectiveTeamId,
+        status: query.status,
+        search: effectiveSearch,
+      });
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * pageSize;
+      const items = await services.repo.listServiceAccounts({
+        buId: effectiveBuId,
+        teamId: effectiveTeamId,
+        status: query.status,
+        search: effectiveSearch,
+        limit: pageSize,
+        offset,
+      });
+      return {
+        serviceAccounts: items,
+        items,
+        total,
+        page,
+        pageSize,
+        totalPages,
+      };
+    }
+
     const items = await services.repo.listServiceAccounts({
       buId: effectiveBuId,
       teamId: effectiveTeamId,
       status: query.status,
+      search: effectiveSearch,
     });
 
     return {
       serviceAccounts: items,
       items,
       total: items.length,
+      page: 1,
+      pageSize: Math.max(items.length, 50),
+      totalPages: 1,
     };
   });
 

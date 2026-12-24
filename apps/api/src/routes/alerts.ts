@@ -648,8 +648,7 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
         });
       }
 
-      const existingList = await services.repo.listFinOpsAnomalies({ limit: MAX_ANOMALIES });
-      const existing = existingList.find((a) => a.anomalyId === req.params.anomalyId);
+      const existing = await services.repo.getFinOpsAnomalyById(req.params.anomalyId);
       if (!existing) {
         return reply.code(404).send({
           error: 'FinOps anomaly not found',

@@ -21,7 +21,7 @@ import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
-import { activeView, allowedViews } from '../routes';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export type ChildSort = NonNullable<UsageAnalyticsParams['childSort']>;
@@ -37,7 +37,8 @@ export function AdoptionPage() {
   const scopeId = scope?.scopeId;
   const { range } = period;
   const month = period.month ?? undefined;
-  const tools = (activeView(route) ?? 'people') === 'tools';
+  const views = useMemo(() => allowedViews('adoption', access), [access]);
+  const tools = resolveActiveView(route, views, 'people') === 'tools';
 
   // Search and filters live in the address. The order and the page of a table do not.
   const search = route.params.q ?? '';
@@ -158,7 +159,7 @@ export function AdoptionPage() {
         scopeLabel={scopeLabel}
         actions={exportItems.length > 0 ? <MenuButton label="Export" items={exportItems} testId="adoption-export-menu" /> : undefined}
       />
-      <ViewTabs page="adoption" views={allowedViews('adoption', access)} active={tools ? 'tools' : 'people'} params={carried} />
+      <ViewTabs page="adoption" views={views} active={tools ? 'tools' : 'people'} params={carried} />
 
       {shown.error && !shown.data ? (
         <LoadError what={tools ? 'Tool use' : 'Adoption and value'} detail={shown.error} onRetry={shown.reload} />

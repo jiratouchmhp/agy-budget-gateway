@@ -1,8 +1,16 @@
 import { useEffect, useState } from 'react';
-import { isModelSelectableForRouting, type ModelCatalogEntry } from '@agy/shared';
+import {
+  isModelSelectableForRouting,
+  pickCheapestEconomyModel,
+  type ModelCatalogEntry,
+} from '@agy/shared';
 import { createRateCard, getModels } from '../../api/client';
 import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
+
+function formatDiscountedRate(baseUsd: number, discountFraction: number): string {
+  return (baseUsd * (1 - discountFraction)).toFixed(4).replace(/\.?0+$/, '');
+}
 
 /** Records a negotiated price for a model. The model list loads when the dialog opens. */
 export function AddRateCardDialog({
@@ -20,6 +28,8 @@ export function AddRateCardDialog({
   const [discountPct, setDiscountPct] = useState('15');
   const [inputUsd, setInputUsd] = useState('1.50');
   const [outputUsd, setOutputUsd] = useState('7.50');
+  const [cachedInputUsd, setCachedInputUsd] = useState('0.15');
+  const [thinkingOutputUsd, setThinkingOutputUsd] = useState('7.50');
   const [pricingCategory, setPricingCategory] = useState('Committed');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
@@ -32,16 +42,21 @@ export function AddRateCardDialog({
         if (!active) return;
         const nonDrafts = list.filter((m) => (m.lifecycleStatus ?? 'active') !== 'draft');
         setModels(nonDrafts);
-        const preferred = nonDrafts.find((m) => isModelSelectableForRouting(m)) ?? nonDrafts[0];
+        const preferred =
+          nonDrafts.find((m) => isModelSelectableForRouting(m)) ??
+          pickCheapestEconomyModel(nonDrafts) ??
+          nonDrafts[0];
         if (preferred) {
           setModelId(preferred.modelId);
           const disc = 0.15;
-          setInputUsd((preferred.inputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
-          setOutputUsd((preferred.outputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
+          setInputUsd(formatDiscountedRate(preferred.inputUsdPer1m, disc));
+          setOutputUsd(formatDiscountedRate(preferred.outputUsdPer1m, disc));
+          setCachedInputUsd(formatDiscountedRate(preferred.cachedInputUsdPer1m, disc));
+          setThinkingOutputUsd(formatDiscountedRate(preferred.thinkingOutputUsdPer1m, disc));
         }
       })
       .catch(() => {
-        // Fallback option below handles offline/failed catalog load gracefully.
+        // Handled cleanly by disabled submit when catalog is unavailable.
       })
       .finally(() => {
         if (active) setLoadingModels(false);
@@ -55,17 +70,34 @@ export function AddRateCardDialog({
     const entry = models.find((m) => m.modelId === nextModelId);
     if (!entry) return;
     const disc = Math.max(0, Math.min(100, Number(nextDiscountStr) || 0)) / 100;
-    setInputUsd((entry.inputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
-    setOutputUsd((entry.outputUsdPer1m * (1 - disc)).toFixed(4).replace(/\.?0+$/, ''));
+    setInputUsd(formatDiscountedRate(entry.inputUsdPer1m, disc));
+    setOutputUsd(formatDiscountedRate(entry.outputUsdPer1m, disc));
+    setCachedInputUsd(formatDiscountedRate(entry.cachedInputUsdPer1m, disc));
+    setThinkingOutputUsd(formatDiscountedRate(entry.thinkingOutputUsdPer1m, disc));
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const targetId = modelId || models[0]?.modelId || 'gemini-4-hydrogen';
+    const targetId = modelId || models[0]?.modelId || '';
+    if (!targetId) {
+      setError('Select a model from the catalog.');
+      return;
+    }
     const inRate = Number(inputUsd);
     const outRate = Number(outputUsd);
+    const cachedRate = Number(cachedInputUsd);
+    const thinkingRate = Number(thinkingOutputUsd);
     const disc = Number(discountPct);
-    if (!Number.isFinite(inRate) || !Number.isFinite(outRate) || inRate < 0 || outRate < 0) {
+    if (
+      !Number.isFinite(inRate) ||
+      !Number.isFinite(outRate) ||
+      !Number.isFinite(cachedRate) ||
+      !Number.isFinite(thinkingRate) ||
+      inRate < 0 ||
+      outRate < 0 ||
+      cachedRate < 0 ||
+      thinkingRate < 0
+    ) {
       setError('Enter valid non-negative rates per 1M tokens.');
       return;
     }
@@ -77,6 +109,8 @@ export function AddRateCardDialog({
         effectiveFrom,
         inputUsdPer1m: inRate,
         outputUsdPer1m: outRate,
+        cachedInputUsdPer1m: cachedRate,
+        thinkingOutputUsdPer1m: thinkingRate,
         contractedDiscountPct: Number.isFinite(disc) ? Math.max(0, Math.min(100, disc)) : 0,
         pricingCategory,
         note: note.trim() || null,
@@ -111,7 +145,7 @@ export function AddRateCardDialog({
             type="submit"
             form="add-rate-card-form"
             data-testid="btn-save-rate-card"
-            disabled={saving || loadingModels}
+            disabled={saving || loadingModels || models.length === 0}
             className="ledger-btn-primary"
           >
             {saving ? 'Saving…' : 'Save rate card'}
@@ -159,7 +193,7 @@ export function AddRateCardDialog({
                   );
                 })
               ) : (
-                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
+                <option value="">{loadingModels ? 'Loading models…' : 'No models available'}</option>
               )}
             </select>
           </div>
@@ -225,6 +259,41 @@ export function AddRateCardDialog({
               required
               value={outputUsd}
               onChange={(e) => setOutputUsd(e.target.value)}
+              className="ledger-input font-mono-tabular"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div>
+            <label htmlFor="rc-cached-usd" className="ledger-label">
+              Cached input / 1M
+            </label>
+            <input
+              id="rc-cached-usd"
+              data-testid="rc-cached-usd"
+              type="number"
+              min="0"
+              step="any"
+              required
+              value={cachedInputUsd}
+              onChange={(e) => setCachedInputUsd(e.target.value)}
+              className="ledger-input font-mono-tabular"
+            />
+          </div>
+          <div>
+            <label htmlFor="rc-thinking-usd" className="ledger-label">
+              Reasoning output / 1M
+            </label>
+            <input
+              id="rc-thinking-usd"
+              data-testid="rc-thinking-usd"
+              type="number"
+              min="0"
+              step="any"
+              required
+              value={thinkingOutputUsd}
+              onChange={(e) => setThinkingOutputUsd(e.target.value)}
               className="ledger-input font-mono-tabular"
             />
           </div>

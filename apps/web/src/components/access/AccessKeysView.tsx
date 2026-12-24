@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { AdminKeyRecord, PaginatedKeysResponse } from '@agy/shared';
+import type { AdminKeyRecord, PaginatedKeysResponse, UserRole } from '@agy/shared';
 import { KeyRound, ShieldOff } from 'lucide-react';
 import { getAdminKeys, revokeAdminKey } from '../../api/client';
 import { useRoute } from '../../router';
+import { useSession } from '../../session';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
 import { Legend } from '../ui/Bars';
@@ -20,8 +21,10 @@ import {
   RefreshButton,
   SearchField,
   Toolbar,
+  canRevokeForTargetRole,
   daysTone,
   describeRevokeReason,
+  useElevatedRoleLookup,
   useSearchBox,
 } from './controls';
 import { useAccessSummary } from './useAccessSummary';
@@ -100,9 +103,11 @@ function KeyMixCard({ summary }: { summary: PaginatedKeysResponse['summary'] | u
 
 export function AccessKeysView() {
   const { route, setParams } = useRoute();
+  const { role } = useSession();
   const { pushToast } = useToast();
   const when = useWhen();
   const summary = useAccessSummary();
+  const elevatedRoles = useElevatedRoleLookup(role);
 
   const query = route.params.q ?? '';
   const status: Status = pick(STATUSES, route.params.status, 'active');
@@ -256,7 +261,14 @@ export function AccessKeysView() {
                 </tr>
               </thead>
               <tbody>
-                {data.items.map((item) => (
+                {data.items.map((item) => {
+                  const targetRole =
+                    (item as AdminKeyRecord & { userRole?: UserRole }).userRole ??
+                    elevatedRoles.get(item.userId);
+                  const canRevokeRow =
+                    (item.status === 'active' || item.status === 'expiring_soon') &&
+                    canRevokeForTargetRole(role, targetRole);
+                  return (
                   <tr key={item.keyId} data-testid={`key-row-${item.keyId}`}>
                     <td className="max-w-[240px]">
                       <PersonCell name={item.userDisplayName} email={item.userEmail} />
@@ -297,7 +309,7 @@ export function AccessKeysView() {
                       )}
                     </td>
                     <td className="text-right whitespace-nowrap">
-                      {item.status === 'active' || item.status === 'expiring_soon' ? (
+                      {canRevokeRow ? (
                         <button
                           type="button"
                           data-testid={`revoke-key-${item.keyId}`}
@@ -311,7 +323,8 @@ export function AccessKeysView() {
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </Table>
           )}

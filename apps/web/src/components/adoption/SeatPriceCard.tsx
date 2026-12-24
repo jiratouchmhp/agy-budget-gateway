@@ -1,7 +1,6 @@
 import { Armchair, Settings } from 'lucide-react';
 import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
 import { Link } from '../../router';
-import { canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { BarList } from '../ui/Bars';
 import { Card } from '../ui/Card';
@@ -10,10 +9,10 @@ import { formatMoney } from '../viz';
 
 /** What the same people would have cost with a price per seat. Only when someone has entered a real seat price. */
 export function SeatPriceCard({ data }: { data: ExtendedTokenUsageAnalyticsResponse }) {
-  const { access } = useSession();
+  const { can } = useSession();
   const { roi, summary, adoption } = data;
   const active = adoption?.activeUsersCount ?? summary.activeUsersCount;
-  const maySet = canOpenPage('settings', access);
+  const maySet = can.canManageSettingsAndGuardrails;
   const seats = roi?.equivalentSeatCostUsd;
   const less = roi?.paygVsSeatsSavingsUsd;
 

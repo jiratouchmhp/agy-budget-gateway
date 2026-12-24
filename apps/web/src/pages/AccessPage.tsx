@@ -11,14 +11,14 @@ import { consumeSsoTestResultFromBrowser, type SsoTestBannerResult } from '../co
 import { PageBar } from '../components/ui/PageBar';
 import { ViewTabs } from '../components/ui/Page';
 import { useRoute } from '../router';
-import { activeView, allowedViews } from '../routes';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export function AccessPage() {
   const { route } = useRoute();
   const { access, can, role } = useSession();
   const views = useMemo(() => allowedViews('access', access), [access]);
-  const view = activeView(route) ?? views[0]?.id ?? 'sources';
+  const view = resolveActiveView(route, views, 'roles');
   const isAdmin = !role || role === 'org_admin' || role === 'bu_admin';
 
   const [ssoTestBanner, setSsoTestBanner] = useState<SsoTestBannerResult | null>(() =>
@@ -69,13 +69,13 @@ export function AccessPage() {
         <AccessTokensView {...form('tokens')} />
       ) : view === 'reviews' ? (
         <AccessReviewsView {...form('reviews')} />
-      ) : (
+      ) : view === 'sources' ? (
         <AccessSignInView
           connectWizardRequestNonce={connectRequest}
           ssoTestBanner={ssoTestBanner}
           onDismissSsoTestBanner={() => setSsoTestBanner(null)}
         />
-      )}
+      ) : null}
     </div>
   );
 }

@@ -1072,12 +1072,23 @@ function redactSpendMetrics(metrics: ScopeBudgetMetrics): ScopeBudgetMetrics {
 
 export async function buildHierarchyTree(
   services: AppServices,
-  options: { includeUsers?: boolean; authUser?: User } = {},
+  options: {
+    includeUsers?: boolean;
+    authUser?: User;
+    preloaded?: {
+      opsSettings?: OpsSettings;
+      policies?: BudgetPolicy[];
+      sqlRollup?: ScopeSpendRollup;
+      bqRollup?: ScopeSpendRollup;
+      now?: Date;
+    };
+  } = {},
 ): Promise<HierarchyTreeResponse> {
   const includeUsers = options.includeUsers !== false;
   const authUser = options.authUser;
-  const now = new Date();
-  const opsSettings = await services.repo.getOpsSettings();
+  const preloaded = options.preloaded;
+  const now = preloaded?.now ?? new Date();
+  const opsSettings = preloaded?.opsSettings ?? (await services.repo.getOpsSettings());
   const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
   const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
   const {
@@ -1086,26 +1097,52 @@ export async function buildHierarchyTree(
     dayStartIso,
   } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
-  const [orgs, allBus, allTeams, allUsers, policies, rollup, bqRollup, activeKeys] = await Promise.all([
-    services.repo.listOrganizations(),
-    services.repo.listBusinessUnits(),
-    services.repo.listTeams(),
-    services.repo.listUsers(),
-    services.repo.listBudgetPolicies(),
-    services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
-    services.bqTelemetry.isFinOpsEnabled
-      ? services.bqTelemetry
-          .getScopeSpendSummary({ monthStartIso, dayStartIso })
-          .catch((err) => {
-            console.error(
-              '[buildHierarchyTree] BigQuery scope summary failed (falling back to SQL/Redis):',
-              err instanceof Error ? err.message : String(err),
-            );
-            return emptyRollup();
-          })
-      : Promise.resolve(emptyRollup()),
-    includeUsers ? services.repo.listIssuedKeys({ activeOnly: true }) : Promise.resolve([]),
-  ]);
+  const userScopeFilter =
+    authUser?.role === 'developer'
+      ? { userId: authUser.userId }
+      : authUser?.role === 'team_manager'
+        ? { teamId: authUser.teamId }
+        : authUser?.role === 'bu_admin'
+          ? { buId: authUser.buId }
+          : undefined;
+
+  const [orgs, allBus, allTeams, usersOrCounts, policies, rollup, bqRollup, keyCountByUser] =
+    await Promise.all([
+      services.repo.listOrganizations(),
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+      includeUsers
+        ? services.repo.listUsers(
+            authUser?.role === 'team_manager'
+              ? { teamId: authUser.teamId }
+              : authUser?.role === 'bu_admin'
+                ? { buId: authUser.buId }
+                : undefined,
+          )
+        : services.repo.countUsersByTeamAndStatus(userScopeFilter),
+      preloaded?.policies
+        ? Promise.resolve(preloaded.policies)
+        : services.repo.listBudgetPolicies(),
+      preloaded?.sqlRollup
+        ? Promise.resolve(preloaded.sqlRollup)
+        : services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+      preloaded?.bqRollup
+        ? Promise.resolve(preloaded.bqRollup)
+        : services.bqTelemetry.isFinOpsEnabled
+          ? services.bqTelemetry
+              .getScopeSpendSummary({ monthStartIso, dayStartIso })
+              .catch((err) => {
+                console.error(
+                  '[buildHierarchyTree] BigQuery scope summary failed (falling back to SQL/Redis):',
+                  err instanceof Error ? err.message : String(err),
+                );
+                return emptyRollup();
+              })
+          : Promise.resolve(emptyRollup()),
+      includeUsers
+        ? services.repo.countActiveKeysByUser()
+        : Promise.resolve(new Map<string, number>()),
+    ]);
 
   // Scope isolation for bu_admin, team_manager, and developer callers
   const bus =
@@ -1120,14 +1157,16 @@ export async function buildHierarchyTree(
       : authUser?.role === 'bu_admin'
         ? allTeams.filter((t) => t.buId === authUser.buId)
         : allTeams;
-  const users =
-    authUser?.role === 'developer'
+  const allUsers = includeUsers ? (usersOrCounts as User[]) : [];
+  const users = includeUsers
+    ? authUser?.role === 'developer'
       ? allUsers.filter((u) => u.userId === authUser.userId)
       : authUser?.role === 'team_manager'
         ? allUsers.filter((u) => u.teamId === authUser.teamId)
         : authUser?.role === 'bu_admin'
           ? allUsers.filter((u) => u.buId === authUser.buId)
-          : allUsers;
+          : allUsers
+    : [];
 
   const hideOrgSpend =
     authUser?.role === 'bu_admin' ||
@@ -1156,13 +1195,8 @@ export async function buildHierarchyTree(
   const getPolicy = (scopeType: ScopeType, scopeId: string): BudgetPolicy =>
     policyMap.get(`${scopeType}:${scopeId}`) ?? makeFallbackPolicy(scopeType, scopeId);
 
-  const keyCountByUser = new Map<string, number>();
-  for (const k of activeKeys) {
-    keyCountByUser.set(k.userId, (keyCountByUser.get(k.userId) ?? 0) + 1);
-  }
-
   const totals: HierarchyTreeTotals = {
-    totalUsers: users.length,
+    totalUsers: 0,
     activeUsers: 0,
     suspendedUsers: 0,
     offboardedUsers: 0,
@@ -1174,45 +1208,45 @@ export async function buildHierarchyTree(
 
   const userNodesByTeam = new Map<string, UserNode[]>();
   const userCountByTeam = new Map<string, number>();
-  for (const u of users) {
-    if (u.status === 'active') totals.activeUsers += 1;
-    else if (u.status === 'suspended') totals.suspendedUsers += 1;
-    else totals.offboardedUsers += 1;
 
-    userCountByTeam.set(u.teamId, (userCountByTeam.get(u.teamId) ?? 0) + 1);
+  if (includeUsers) {
+    totals.totalUsers = users.length;
+    for (const u of users) {
+      if (u.status === 'active') totals.activeUsers += 1;
+      else if (u.status === 'suspended') totals.suspendedUsers += 1;
+      else totals.offboardedUsers += 1;
 
-    const metrics = buildMetrics({
-      policy: getPolicy('user', u.userId),
-      agg: mergeScopeAggregate(
-        rollup.monthlyByUser.get(u.userId),
-        bqRollup.monthlyByUser.get(u.userId),
-        includeUsers ? (redisSnap.monthlyByUser.get(u.userId) ?? 0) : 0,
-      ),
-      dailyMicroUsd: Math.max(
-        rollup.dailyByUser.get(u.userId) ?? 0,
-        bqRollup.dailyByUser.get(u.userId) ?? 0,
-        includeUsers ? (redisSnap.dailyByUser.get(u.userId) ?? 0) : 0,
-      ),
-      inflightMicroUsd: includeUsers
-        ? Math.max(
-            services.budgetEngine.getLocalInflightMicroUsd(
-              'user_monthly',
-              u.userId,
-              now,
-              billingCycleStartDay,
-            ),
-            redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
-          )
-        : 0,
-      now,
-    });
+      userCountByTeam.set(u.teamId, (userCountByTeam.get(u.teamId) ?? 0) + 1);
 
-    if (metrics.status === 'healthy') totals.healthyCount += 1;
-    else if (metrics.status === 'alert') totals.alertCount += 1;
-    else if (metrics.status === 'downgraded') totals.downgradedCount += 1;
-    else totals.blockedCount += 1;
+      const metrics = buildMetrics({
+        policy: getPolicy('user', u.userId),
+        agg: mergeScopeAggregate(
+          rollup.monthlyByUser.get(u.userId),
+          bqRollup.monthlyByUser.get(u.userId),
+          redisSnap.monthlyByUser.get(u.userId) ?? 0,
+        ),
+        dailyMicroUsd: Math.max(
+          rollup.dailyByUser.get(u.userId) ?? 0,
+          bqRollup.dailyByUser.get(u.userId) ?? 0,
+          redisSnap.dailyByUser.get(u.userId) ?? 0,
+        ),
+        inflightMicroUsd: Math.max(
+          services.budgetEngine.getLocalInflightMicroUsd(
+            'user_monthly',
+            u.userId,
+            now,
+            billingCycleStartDay,
+          ),
+          redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+        ),
+        now,
+      });
 
-    if (includeUsers) {
+      if (metrics.status === 'healthy') totals.healthyCount += 1;
+      else if (metrics.status === 'alert') totals.alertCount += 1;
+      else if (metrics.status === 'downgraded') totals.downgradedCount += 1;
+      else totals.blockedCount += 1;
+
       const { status: userStatus, ...userRest } = u;
       const node: UserNode = {
         ...userRest,
@@ -1224,6 +1258,66 @@ export async function buildHierarchyTree(
       arr.push(node);
       userNodesByTeam.set(u.teamId, arr);
     }
+  } else {
+    // O(teams) SQL COUNT(*) GROUP BY team_id, status — avoids hydrating 10,000+ user rows.
+    const countRows = usersOrCounts as Array<{ teamId: string; status: UserStatus; count: number }>;
+    for (const row of countRows) {
+      totals.totalUsers += row.count;
+      if (row.status === 'active') totals.activeUsers += row.count;
+      else if (row.status === 'suspended') totals.suspendedUsers += row.count;
+      else totals.offboardedUsers += row.count;
+      userCountByTeam.set(row.teamId, (userCountByTeam.get(row.teamId) ?? 0) + row.count);
+    }
+
+    // Only users with recorded spend or a strict $0 cap can have a non-'healthy' budget status.
+    const candidateUserIds = new Set<string>();
+    for (const uid of rollup.monthlyByUser.keys()) candidateUserIds.add(uid);
+    for (const uid of bqRollup.monthlyByUser.keys()) candidateUserIds.add(uid);
+    for (const uid of rollup.dailyByUser.keys()) candidateUserIds.add(uid);
+    for (const uid of bqRollup.dailyByUser.keys()) candidateUserIds.add(uid);
+    for (const p of policies) {
+      if (
+        p.scopeType === 'user' &&
+        ((!p.monthlyUncapped && p.monthlyUsdLimit === 0) || p.dailyUsdLimit === 0)
+      ) {
+        candidateUserIds.add(p.scopeId);
+      }
+    }
+
+    if (candidateUserIds.size > 0) {
+      const candidateUsers = await services.repo.listUsersByIdsOrEmails({
+        userIds: Array.from(candidateUserIds),
+      });
+      const visibleTeamIds = new Set(teams.map((t) => t.teamId));
+      for (const u of candidateUsers) {
+        if (authUser?.role === 'developer' && u.userId !== authUser.userId) continue;
+        if (authUser?.role === 'team_manager' && u.teamId !== authUser.teamId) continue;
+        if (authUser?.role === 'bu_admin' && u.buId !== authUser.buId) continue;
+        if (visibleTeamIds.size > 0 && !visibleTeamIds.has(u.teamId)) continue;
+
+        const metrics = buildMetrics({
+          policy: getPolicy('user', u.userId),
+          agg: mergeScopeAggregate(
+            rollup.monthlyByUser.get(u.userId),
+            bqRollup.monthlyByUser.get(u.userId),
+            0,
+          ),
+          dailyMicroUsd: Math.max(
+            rollup.dailyByUser.get(u.userId) ?? 0,
+            bqRollup.dailyByUser.get(u.userId) ?? 0,
+          ),
+          inflightMicroUsd: 0,
+          now,
+        });
+        if (metrics.status === 'alert') totals.alertCount += 1;
+        else if (metrics.status === 'downgraded') totals.downgradedCount += 1;
+        else if (metrics.status === 'blocked') totals.blockedCount += 1;
+      }
+    }
+    totals.healthyCount = Math.max(
+      0,
+      totals.totalUsers - totals.alertCount - totals.downgradedCount - totals.blockedCount,
+    );
   }
 
   const teamNodesByBu = new Map<string, TeamNode[]>();

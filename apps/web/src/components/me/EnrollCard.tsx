@@ -6,6 +6,7 @@ import { fill, type PortalCopy } from '../../i18n/portalCopy';
 import { useSession } from '../../session';
 import { useToast } from '../ToastProvider';
 import { Card } from '../ui/Card';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import type { MyFormat } from './format';
 
 /** For someone the company's proxy let in who has no account in the console yet: choose a team and start. */
@@ -63,20 +64,21 @@ export function EnrollCard({
     >
       <div className="flex flex-wrap items-center gap-2.5">
         {teams.length > 0 ? (
-          <select
+          <SearchableSelect
             id="portal-enroll-team-select"
-            data-testid="portal-enroll-team-select"
-            aria-label={tp.iapEnrollTeamAria}
+            testId="portal-enroll-team-select"
+            ariaLabel={tp.iapEnrollTeamAria}
             value={teamId}
-            onChange={(e) => setPicked(e.target.value)}
-            className="ledger-input w-full sm:w-72"
-          >
-            {teams.map((t) => (
-              <option key={t.teamId} value={t.teamId}>
-                {t.name} ({t.buName})
-              </option>
-            ))}
-          </select>
+            onChange={setPicked}
+            options={teams.map((t) => ({
+              value: t.teamId,
+              label: `${t.name} (${t.buName})`,
+              searchText: `${t.name} ${t.buName} ${t.teamId}`,
+            }))}
+            placeholder={tp.iapEnrollTeamAria}
+            searchPlaceholder="Search teams…"
+            className="w-full sm:w-72"
+          />
         ) : null}
         <button
           type="button"

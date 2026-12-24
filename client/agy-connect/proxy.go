@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,18 +94,37 @@ type TokenManager struct {
 	refreshBefore    time.Duration
 	permanentBackoff time.Duration
 	configMgr        *ConfigManager
+	lockPath         string
 
-	accessToken       string
-	expiresAt         time.Time
-	inFlight          *refreshCall
-	lastErrorCode     string
-	lastErrorMessage  string
-	permanentErr      *BrokerRefreshError
-	permanentErrUntil time.Time
-	minClientVersion  string
-	upgradeRequired   bool
-	upgradeHint       string
-	lastLoggedMinVer  string
+	accessToken          string
+	expiresAt            time.Time
+	lastInvalidatedToken string
+	inFlight             *refreshCall
+	lastErrorCode        string
+	lastErrorMessage     string
+	permanentErr         *BrokerRefreshError
+	permanentErrUntil    time.Time
+	minClientVersion     string
+	upgradeRequired      bool
+	upgradeHint          string
+	lastLoggedMinVer     string
+}
+
+type refreshLockPathProvider interface {
+	refreshLockPath() string
+}
+
+func resolveTokenManagerLockPath(store SecretStore) string {
+	if store == nil {
+		return ""
+	}
+	if p, ok := store.(refreshLockPathProvider); ok {
+		return p.refreshLockPath()
+	}
+	if _, isMem := store.(*MemorySecretStore); isMem {
+		return ""
+	}
+	return DefaultRefreshLockPath("")
 }
 
 func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *http.Client) (*TokenManager, error) {
@@ -124,6 +146,7 @@ func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *ht
 		nowFn:            func() time.Time { return time.Now().UTC() },
 		refreshBefore:    DefaultRefreshLeadTime,
 		permanentBackoff: DefaultPermanentErrorBackoff,
+		lockPath:         resolveTokenManagerLockPath(store),
 	}, nil
 }
 
@@ -241,6 +264,9 @@ func (m *TokenManager) RecordMinClientVersion(minVersion string, statusUpgradeRe
 func (m *TokenManager) Invalidate(failedToken string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if failedToken != "" {
+		m.lastInvalidatedToken = failedToken
+	}
 	if failedToken == "" || m.accessToken == failedToken {
 		m.accessToken = ""
 		m.expiresAt = time.Time{}
@@ -291,15 +317,93 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 	deviceID := m.creds.DeviceID
 	refreshToken := m.creds.RefreshToken
 	portalURL := m.resolvePortalURLUnlocked()
+	lockPath := m.lockPath
+	refreshLead := m.refreshBefore
+	invalidatedTok := m.lastInvalidatedToken
 	m.mu.Unlock()
 
 	// Run refresh with bounded context so one cancelled caller cannot starve waiting callers.
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// Acquire cross-process OS file lock (~/.config/antigravity/refresh.lock) BEFORE checking
+	// persisted credentials and calling POST /token so concurrent CLI/daemon processes never
+	// race single-use refresh-token rotation and trigger TOKEN_REUSE_DETECTED.
+	unlockFile, lockErr := AcquireRefreshFileLock(refreshCtx, lockPath)
+	if lockErr != nil {
+		m.mu.Lock()
+		m.lastErrorCode = "REFRESH_LOCK_FAILED"
+		m.lastErrorMessage = lockErr.Error()
+		call.err = lockErr
+		m.inFlight = nil
+		close(call.done)
+		m.mu.Unlock()
+		return "", lockErr
+	}
+	defer unlockFile()
+
+	// Always reload credentials from secure storage under the lock first:
+	// 1. If another process already refreshed a valid access token, reuse it without calling /token.
+	// 2. Even when expired or invalidated, always send the latest rotated refreshToken.
+	if m.store != nil {
+		if fresh, loadErr := m.store.Load(); loadErr == nil && fresh != nil &&
+			(fresh.DeviceID == "" || fresh.DeviceID == deviceID) {
+			if strings.TrimSpace(fresh.RefreshToken) != "" {
+				refreshToken = strings.TrimSpace(fresh.RefreshToken)
+			}
+			if strings.TrimSpace(fresh.BrokerURL) != "" {
+				brokerURL = strings.TrimSpace(fresh.BrokerURL)
+			}
+			if strings.TrimSpace(fresh.ControlPlaneURL) != "" {
+				portalURL = strings.TrimRight(strings.TrimSpace(fresh.ControlPlaneURL), "/")
+			}
+
+			nowCheck := m.now()
+			reusable := strings.TrimSpace(fresh.AccessToken) != "" &&
+				strings.TrimSpace(fresh.AccessToken) != invalidatedTok &&
+				!fresh.AccessTokenExpired(refreshLead, nowCheck)
+
+			m.mu.Lock()
+			if fresh.RefreshToken != "" {
+				m.creds.RefreshToken = fresh.RefreshToken
+			}
+			if fresh.BrokerURL != "" {
+				m.creds.BrokerURL = fresh.BrokerURL
+			}
+			if fresh.GatewayURL != "" {
+				m.creds.GatewayURL = strings.TrimRight(fresh.GatewayURL, "/")
+			}
+			if fresh.OTLPEndpoint != "" {
+				m.creds.OTLPEndpoint = fresh.OTLPEndpoint
+			}
+			if fresh.ControlPlaneURL != "" {
+				m.creds.ControlPlaneURL = fresh.ControlPlaneURL
+			}
+			if fresh.AccessToken != "" {
+				m.creds.AccessToken = fresh.AccessToken
+				m.creds.AccessTokenExpiresAt = fresh.AccessTokenExpiresAt
+			}
+			if reusable {
+				exp, _ := fresh.ResolvedAccessTokenExpiry()
+				m.accessToken = strings.TrimSpace(fresh.AccessToken)
+				m.expiresAt = exp
+				m.lastInvalidatedToken = ""
+				m.lastErrorCode = ""
+				m.lastErrorMessage = ""
+				m.permanentErr = nil
+				m.permanentErrUntil = time.Time{}
+				call.token = m.accessToken
+				m.inFlight = nil
+				close(call.done)
+				m.mu.Unlock()
+				return call.token, nil
+			}
+			m.mu.Unlock()
+		}
+	}
+
 	resp, err := m.executeTokenRefresh(refreshCtx, brokerURL, deviceID, refreshToken, portalURL)
 
-	m.mu.Lock()
 	if err == nil {
 		now := m.now()
 		ttl := time.Duration(resp.ExpiresIn) * time.Second
@@ -310,48 +414,55 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 		if jwtExp, parseErr := ParseBrokerTokenExpiry(resp.AccessToken); parseErr == nil && jwtExp.Before(exp) {
 			exp = jwtExp
 		}
+
+		m.mu.Lock()
 		m.accessToken = resp.AccessToken
 		m.expiresAt = exp
+		m.lastInvalidatedToken = ""
 		m.lastErrorCode = ""
 		m.lastErrorMessage = ""
 		m.permanentErr = nil
 		m.permanentErrUntil = time.Time{}
 
-		rotated := false
+		m.creds.AccessToken = resp.AccessToken
+		m.creds.AccessTokenExpiresAt = exp.UTC().Format(time.RFC3339)
 		if resp.RefreshToken != "" && resp.RefreshToken != m.creds.RefreshToken {
 			m.creds.RefreshToken = resp.RefreshToken
-			rotated = true
 		}
 		if resp.GatewayURL != "" && strings.TrimRight(resp.GatewayURL, "/") != strings.TrimRight(m.creds.GatewayURL, "/") {
 			m.creds.GatewayURL = strings.TrimRight(resp.GatewayURL, "/")
-			rotated = true
 		}
 		if resp.OTLPEndpoint != "" && resp.OTLPEndpoint != m.creds.OTLPEndpoint {
 			m.creds.OTLPEndpoint = resp.OTLPEndpoint
-			rotated = true
 		}
 		var credsToPersist *StoredCredentials
-		if rotated && m.store != nil {
+		if m.store != nil {
 			m.creds.UpdatedAt = now.Format(time.RFC3339)
 			credsToPersist = m.creds.Clone()
 		}
 		cfgMgr := m.configMgr
 		allowedModels := resp.AllowedModels
+		m.mu.Unlock()
+
+		// Persist rotated refresh token & fresh access token while STILL holding the
+		// cross-process file lock so waiting processes immediately read the rotated state.
+		if credsToPersist != nil {
+			_ = m.store.Save(credsToPersist)
+		}
+
+		m.mu.Lock()
 		call.token = resp.AccessToken
 		m.inFlight = nil
 		close(call.done)
 		m.mu.Unlock()
 
-		// Persist rotated refresh token & sync allowedModels outside the lock so I/O never stalls readers.
-		if credsToPersist != nil {
-			_ = m.store.Save(credsToPersist)
-		}
 		if len(allowedModels) > 0 && cfgMgr != nil {
 			_, _ = cfgMgr.SyncAllowedModels(allowedModels)
 		}
 		return call.token, nil
 	}
 
+	m.mu.Lock()
 	var brokerErr *BrokerRefreshError
 	if errors.As(err, &brokerErr) {
 		m.lastErrorCode = brokerErr.Code
@@ -587,6 +698,35 @@ func classifyBrokerRefreshError(httpStatus int, rawBody []byte, portalURL string
 			ControlPlaneURL: portalURL,
 			Permanent:       true,
 		}
+	case "LOCAL_AUTH_DISABLED":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusForbidden,
+			GRPCStatus:      "PERMISSION_DENIED",
+			Code:            code,
+			Message:         "Your organization switched to corporate SSO — run 'agy-connect login' to sign in via SSO." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "TEAM_INACTIVE":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusForbidden,
+			GRPCStatus:      "PERMISSION_DENIED",
+			Code:            code,
+			Message:         "Your team or business unit is currently inactive. Contact your administrator to reactivate access." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "DEVICE_NOT_FOUND":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusUnauthorized,
+			GRPCStatus:      "UNAUTHENTICATED",
+			Code:            code,
+			Message:         "This workstation enrollment was not found on the server. Run 'agy-connect login' to re-enroll this device." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "CLIENT_VERSION_UNSUPPORTED", "CLIENT_UPGRADE_REQUIRED":
+		return classifyUpgradeRequiredError(extractMinClientVersionFromBody(rawBody), rawBody, portalURL)
 	default:
 		if code != "" {
 			msg := serverMsg
@@ -645,7 +785,89 @@ func (p *LoopbackProxy) Close() {
 	}
 }
 
+func defaultAdminSettingsPaths() []string {
+	switch runtime.GOOS {
+	case "darwin":
+		return []string{
+			"/Library/Application Support/Antigravity/admin_settings.json",
+			"/etc/antigravity/admin_settings.json",
+		}
+	case "windows":
+		progData := strings.TrimSpace(os.Getenv("ProgramData"))
+		if progData == "" {
+			progData = `C:\ProgramData`
+		}
+		return []string{
+			filepath.Join(progData, "Antigravity", "admin_settings.json"),
+		}
+	default:
+		return []string{
+			"/etc/antigravity/admin_settings.json",
+		}
+	}
+}
+
+func resolveCorporateCACertPath(envBundlePath string, adminSettingsPaths []string) string {
+	if envPath := strings.TrimSpace(envBundlePath); envPath != "" {
+		return envPath
+	}
+	for _, cfgPath := range adminSettingsPaths {
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			continue
+		}
+		var parsed struct {
+			CACertPath string `json:"caCertPath"`
+			Gateway    *struct {
+				CACertPath string `json:"caCertPath"`
+			} `json:"gateway"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			continue
+		}
+		if p := strings.TrimSpace(parsed.CACertPath); p != "" {
+			return p
+		}
+		if parsed.Gateway != nil {
+			if p := strings.TrimSpace(parsed.Gateway.CACertPath); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// loadCorporateRootCAsFromPaths loads a custom corporate CA PEM bundle from AGY_CORP_CA_BUNDLE
+// or MDM admin_settings.json (`caCertPath`) and appends it to the OS system cert pool.
+// Returns (nil, nil) when no custom CA bundle is configured (preserving default system roots).
+func loadCorporateRootCAsFromPaths(envBundlePath string, adminSettingsPaths []string) (*x509.CertPool, error) {
+	caPath := resolveCorporateCACertPath(envBundlePath, adminSettingsPaths)
+	if caPath == "" {
+		return nil, nil
+	}
+	pemBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("read corporate CA bundle %s: %w", caPath, err)
+	}
+	pool, poolErr := x509.SystemCertPool()
+	if poolErr != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("no valid PEM certificates found in corporate CA bundle %s", caPath)
+	}
+	return pool, nil
+}
+
 func newUpstreamHTTPClient() *http.Client {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if pool, err := loadCorporateRootCAsFromPaths(os.Getenv("AGY_CORP_CA_BUNDLE"), defaultAdminSettingsPaths()); err != nil {
+		fmt.Fprintf(os.Stderr, "[WARN] Corporate CA bundle ignored: %v\n", err)
+	} else if pool != nil {
+		tlsCfg.RootCAs = pool
+	}
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -660,9 +882,7 @@ func newUpstreamHTTPClient() *http.Client {
 		ResponseHeaderTimeout: 120 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		DisableCompression:    true,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
+		TLSClientConfig:       tlsCfg,
 	}
 	// No total Timeout on client so long-running SSE inference streams never time out mid-turn.
 	return &http.Client{Transport: transport}
@@ -725,6 +945,13 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 5b. Loopback personal usage endpoint (guarded by Host, Origin/CSRF, and X-AGY-Local-Secret).
 	if r.URL.Path == "/_agy_connect/usage" {
 		p.usage.HandleUsageEndpoint(w, r)
+		return
+	}
+
+	// 5c. Authenticated local top-up proxy action so CLI/VSIX processes route through the
+	//     running daemon's single-flight TokenManager instead of racing refresh-token rotation.
+	if r.URL.Path == "/_agy_connect/topup" {
+		p.handleLocalTopUpEndpoint(w, r)
 		return
 	}
 
@@ -1035,6 +1262,71 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func (p *LoopbackProxy) handleLocalTopUpEndpoint(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	const maxTopUpBody = 64 * 1024
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxTopUpBody+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Failed to read top-up request body")
+		return
+	}
+	if len(rawBody) > maxTopUpBody {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "Top-up request body too large")
+		return
+	}
+	var payload BrokerTopUpCreateRequest
+	if err := json.Unmarshal(rawBody, &payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid JSON payload for top-up request")
+		return
+	}
+
+	created, err := SubmitBrokerTopUp(r.Context(), p.tokens, p.httpClient, payload, p.tokens.now)
+	if err != nil {
+		var brokerErr *BrokerRefreshError
+		if errors.As(err, &brokerErr) && brokerErr.Permanent {
+			writeGoogleAPIError(
+				w,
+				brokerErr.HTTPStatus,
+				brokerErr.GRPCStatus,
+				brokerErr.Code,
+				brokerErr.Message,
+				brokerErr.ControlPlaneURL,
+			)
+			return
+		}
+		var httpErr *BrokerHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 600 {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(httpErr.StatusCode)
+			respObj := map[string]any{"error": httpErr.Message}
+			if httpErr.Code != "" {
+				respObj["code"] = httpErr.Code
+			}
+			_ = json.NewEncoder(w).Encode(respObj)
+			return
+		}
+		var valErr *topUpValidationError
+		if errors.As(err, &valErr) {
+			writeJSONError(w, http.StatusBadRequest, valErr.Error())
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	if p.usage != nil {
+		p.usage.TriggerDebouncedRefresh()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(created)
 }
 
 func writeGoogleAPIError(w http.ResponseWriter, httpStatus int, grpcStatus, reason, message, controlPlaneURL string) {

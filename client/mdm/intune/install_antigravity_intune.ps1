@@ -347,6 +347,11 @@ try {
             $exportArgs = @{
                 OutputDir = $CertDir
             }
+            $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            if ($currentIdentity -match "^NT AUTHORITY\\SYSTEM$") {
+                $exportArgs["StoreLocation"]    = "LocalMachine"
+                $exportArgs["KeyReadPrincipal"] = "BUILTIN\Users"
+            }
             if (-not [string]::IsNullOrWhiteSpace($CertIssuerMatch)) { $exportArgs["IssuerMatch"] = $CertIssuerMatch }
             if (-not [string]::IsNullOrWhiteSpace($SanEmailDomain))  { $exportArgs["SanEmailDomain"] = $SanEmailDomain }
             Write-Log "INFO" "Running SCEP certificate export helper ($exportScript)..."

@@ -11,14 +11,14 @@ import { Chip } from '../components/ui/Chip';
 import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { useRoute } from '../router';
-import { activeView, allowedViews } from '../routes';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export function SettingsPage() {
   const { route } = useRoute();
   const { access, can, capabilities, refresh, reloadTree } = useSession();
-  const view = activeView(route) ?? 'general';
   const views = useMemo(() => allowedViews('settings', access), [access]);
+  const view = resolveActiveView(route, views, 'general');
   const canEdit = can.canManageSettingsAndGuardrails || capabilities.authMode === 'dev_open';
   const { store, error, reload, unsaved } = useSettingsSource(canEdit);
 

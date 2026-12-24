@@ -184,6 +184,11 @@ function mergeRecentCalls(snapshot, limit = 12) {
     const promptDenom = inputTokens + cachedInputTokens;
     const cachePct = promptDenom > 0 ? Math.round((cachedInputTokens / promptDenom) * 100) : 0;
 
+    const resolvedCostUsd =
+      raw.costUsd !== undefined && raw.costUsd !== null ? raw.costUsd : raw.estimatedCostUsd;
+    const resolvedStatusCode =
+      raw.statusCode !== undefined && raw.statusCode !== null ? raw.statusCode : raw.httpStatus;
+
     merged.push({
       requestId: reqId || `${source}-${merged.length}`,
       timestamp: String(raw.timestamp || ''),
@@ -191,13 +196,14 @@ function mergeRecentCalls(snapshot, limit = 12) {
       requestedModel: String(raw.requestedModel || raw.servedModel || 'unknown'),
       servedModel: String(raw.servedModel || raw.requestedModel || 'unknown'),
       budgetAction: String(raw.budgetAction || 'allowed').toLowerCase(),
+      statusCode: Math.max(0, Math.round(toSafeNumber(resolvedStatusCode, 200))),
       inputTokens,
       cachedInputTokens,
       outputTokens,
       thinkingTokens,
       totalTokens,
       cachePct,
-      costUsd: Math.max(0, toSafeNumber(raw.costUsd, 0)),
+      costUsd: Math.max(0, toSafeNumber(resolvedCostUsd, 0)),
       latencyMs: Math.max(0, Math.round(toSafeNumber(raw.latencyMs, 0))),
       tokensPerSec: Math.max(0, toSafeNumber(raw.tokensPerSec, 0)),
       source,

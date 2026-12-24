@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   isModelSelectableForRouting,
+  pickCheapestEconomyModel,
   type ModelBillingReconciliation,
   type ModelEgressBoundary,
   type ModelGardenDedicatedEndpoint,
@@ -117,8 +118,9 @@ export function useModelWizard({
 
     const routableModels = existingModels.filter((m) => isModelSelectableForRouting(m));
     const cheaper =
-      routableModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
-      routableModels.find((m) => m.tier === 'flash' || m.tier === 'flash_lite');
+      pickCheapestEconomyModel(routableModels) ??
+      routableModels.find((m) => m.tier === 'flash' || m.tier === 'flash_lite') ??
+      routableModels[0];
     const firstTeam = teamsProp?.[0];
 
     const startStep: WizardStep = modelGardenMaasOnly || initialPreset ? 2 : 1;

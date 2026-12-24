@@ -405,7 +405,7 @@ export function PeoplePage() {
       />
       <PeopleCsvImportDialog
         open={importOpen}
-        sampleTeamId={(manageableTeams.find((t) => t.active) ?? manageableTeams[0])?.teamId ?? 'team-core'}
+        sampleTeamId={(manageableTeams.find((t) => t.active) ?? manageableTeams[0])?.teamId ?? ''}
         onClose={() => setImportOpen(false)}
         onImported={() => void refresh(false)}
       />

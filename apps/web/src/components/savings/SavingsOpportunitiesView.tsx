@@ -87,11 +87,14 @@ function PotentialCard({ efficiency, longRequests }: { efficiency: FinOpsEfficie
     [efficiency],
   );
   const { kpis, thresholds } = efficiency;
+  const routingNote =
+    efficiency.recommendations.find((r) => r.category === 'model_routing')?.assumptionLabel ??
+    'Economy tier shift';
   const notes: Partial<Record<FinOpsRecommendation['category'], string>> = {
     prompt_cache: `${Math.round(kpis.cacheHitRatePct)}% → ${thresholds.cacheTargetPct}%`,
     long_context: `${longRequests.toLocaleString('en-US')} prompts`,
     thinking_tax: `${Math.round(kpis.thinkingCostSharePct)}% of output`,
-    model_routing: '40% of frontier',
+    model_routing: routingNote,
   };
   const shown = parts
     .map((p) => ({ ...p, id: p.category, label: PART_LOOK[p.category]?.label ?? 'Other', color: PART_LOOK[p.category]?.color ?? 'var(--viz-0)' }))

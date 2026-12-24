@@ -4,7 +4,7 @@ import type { TopUpScopeType, UserRole } from '@agy/shared';
 import { applyEmergencyTopUp, createTopUp, getPortalMe } from '../api/client';
 import { PORTAL_COPY, fill, type PortalLocale } from '../i18n/portalCopy';
 import { cn } from '../utils/cn';
-import { formatUsdSubtitle } from '../utils/format';
+import { formatDisplayCurrency, formatUsdSubtitle } from '../utils/format';
 import { myTopUpScopes } from './me/topUpTargets';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { useToast } from './ToastProvider';
@@ -150,7 +150,7 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
           <button type="button" id="topup-drawer-cancel" onClick={onClose} className="ledger-btn-secondary" disabled={saving}>
             {copy.common.cancel}
           </button>
-          {userRole !== 'finops_viewer' ? (
+          {userRole !== 'finops_viewer' && userRole !== 'security_auditor' ? (
             <button
               type="submit"
               form="topup-drawer-form"
@@ -245,7 +245,7 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
                     amount === preset ? 'border-plot bg-accent-subtle text-plot' : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
                   )}
                 >
-                  +${preset}
+                  +{formatDisplayCurrency(Number(preset), { decimals: 0 })}
                 </button>
               ))}
             </div>

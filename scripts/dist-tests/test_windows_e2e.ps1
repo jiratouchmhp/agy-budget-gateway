@@ -26,7 +26,7 @@
          (`broker`, `mtls`, `direct_paygo`) and their detect scripts.
       6. Tests `client/setup/setup_laptop_windows.ps1` (`env`, `broker`, `-Reset`) plus hosted
          `/api/v1/setup/install.ps1` and `/uninstall.ps1` (including post-delete fallback restore).
-      7. Validates `packaging/winget/ThailandGov.AgyConnect.yaml` via Python `yaml.safe_load`.
+      7. Validates `packaging/winget/Antigravity.AgyConnect.yaml` via Python `yaml.safe_load`.
 #>
 [CmdletBinding()]
 param(
@@ -586,9 +586,9 @@ exit 0
     # --------------------------------------------------------------------------
     # 7. Validate Winget manifest YAML
     # --------------------------------------------------------------------------
-    Write-Host "`n==> [Windows 7/7] Validating packaging/winget/ThailandGov.AgyConnect.yaml..." -ForegroundColor Cyan
+    Write-Host "`n==> [Windows 7/7] Validating packaging/winget/Antigravity.AgyConnect.yaml..." -ForegroundColor Cyan
     $pyCmd = if (Get-Command 'python' -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
-    & $pyCmd -c "import pathlib, yaml; d = yaml.safe_load(pathlib.Path('packaging/winget/ThailandGov.AgyConnect.yaml').read_text(encoding='utf-8')); assert d['ManifestType'] == 'singleton' and len(d['Installers']) == 2; print('[PASS] Validated Winget YAML manifest')"
+    & $pyCmd -c "import pathlib, yaml; d = yaml.safe_load(pathlib.Path('packaging/winget/Antigravity.AgyConnect.yaml').read_text(encoding='utf-8')); assert d['ManifestType'] == 'singleton' and len(d['Installers']) == 2; print('[PASS] Validated Winget YAML manifest')"
     if ($LASTEXITCODE -ne 0) { throw "Winget YAML validation failed" }
 
     Write-Host "`n[ALL PASS] Windows full E2E distribution suite succeeded!" -ForegroundColor Green

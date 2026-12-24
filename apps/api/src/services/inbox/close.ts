@@ -178,8 +178,7 @@ export async function closeInboxItem(
       );
     }
 
-    const allAnomalies = await services.repo.listFinOpsAnomalies({ limit: 5_000 });
-    const anomaly = allAnomalies.find((a) => a.anomalyId === subId);
+    const anomaly = await services.repo.getFinOpsAnomalyById(subId);
     if (anomaly?.scopeType === 'user') {
       await hydrateUsersIntoContext(services, ctx, { userIds: [anomaly.scopeId] });
     }

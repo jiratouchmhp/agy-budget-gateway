@@ -103,9 +103,8 @@ export async function getSpendItemDetail(
   anomalyId: string,
   authUser?: User,
 ): Promise<InboxItemDetail | null> {
-  const openList = await services.repo.listFinOpsAnomalies({ status: 'open', limit: 500 });
-  const anomaly = openList.find((a) => a.anomalyId === anomalyId);
-  if (!anomaly) return null;
+  const anomaly = await services.repo.getFinOpsAnomalyById(anomalyId);
+  if (!anomaly || anomaly.status !== 'open') return null;
   if (anomaly.scopeType === 'user') {
     await hydrateUsersIntoContext(services, ctx, { userIds: [anomaly.scopeId] });
   }

@@ -247,8 +247,15 @@ function Console() {
       role: unenrolled ? 'developer' : role,
       canTestModels:
         capabilities?.liveGatewayConnected === true || capabilities?.enableGatewaySimulator !== false,
+      modelGardenMaasOnly: capabilities?.modelGardenMaasOnly !== false,
     }),
-    [unenrolled, role, capabilities?.liveGatewayConnected, capabilities?.enableGatewaySimulator],
+    [
+      unenrolled,
+      role,
+      capabilities?.liveGatewayConnected,
+      capabilities?.enableGatewaySimulator,
+      capabilities?.modelGardenMaasOnly,
+    ],
   );
   const can = getRoleCapabilities(access.role);
   const usesConsole = ready && !approvingDevice && can.canViewOrgAndFinops;

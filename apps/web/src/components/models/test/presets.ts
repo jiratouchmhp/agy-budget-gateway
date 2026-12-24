@@ -2,7 +2,8 @@
 export interface PromptPreset {
   id: string;
   label: string;
-  recommendedModelId?: string;
+  /** Selects a matching tier dynamically from the live catalog rather than hardcoding model IDs. */
+  recommendedTier?: 'economy' | 'pro';
   prompt: string;
   inputTokens: number;
   cachedTokens: number;
@@ -14,7 +15,7 @@ export const TEST_PRESETS: PromptPreset[] = [
   {
     id: 'quick-check',
     label: 'Quick answer',
-    recommendedModelId: 'gemini-4-hydrogen',
+    recommendedTier: 'economy',
     prompt: 'Confirm the model is ready in one short sentence.',
     inputTokens: 16_000,
     cachedTokens: 10_000,
@@ -24,7 +25,7 @@ export const TEST_PRESETS: PromptPreset[] = [
   {
     id: 'budget-downgrade',
     label: 'Cheaper model',
-    recommendedModelId: 'gemini-4-neon',
+    recommendedTier: 'pro',
     prompt:
       'Compare prompt caching and automatic 90% model switching for keeping monthly AI spending predictable in three short bullet points.',
     inputTokens: 120_000,

@@ -24,7 +24,11 @@ import {
   type TenantConfigImportResult,
   type User,
 } from '@agy/shared';
-import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
+import {
+  isExternalIdpProvider,
+  isStandaloneIdpProvider,
+  resolveEffectiveExtensionPublisherId,
+} from '../config.js';
 import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
 import {
   assertSafeModelApiBaseWithDns,
@@ -1073,7 +1077,10 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
         allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
-        extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+        extensionPublisherId: resolveEffectiveExtensionPublisherId(
+          opsSettings.extensionPublisherId,
+          services.config,
+        ),
         extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
         officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
         hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,

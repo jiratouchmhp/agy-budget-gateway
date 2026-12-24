@@ -5,6 +5,7 @@ import { useSession } from '../../session';
 import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { formatMoney } from '../viz';
 
 type TargetKind = 'bu' | 'team' | 'user';
@@ -239,41 +240,41 @@ export function ApplyPolicyDialog({
                   : 'Person'}
             </label>
             {applyTargetKind === 'bu' ? (
-              <select
+              <SearchableSelect
                 id="whatif-target-id"
-                data-testid="whatif-target-id"
+                testId="whatif-target-id"
+                ariaLabel="Business unit"
                 value={applyTargetId}
-                onChange={(e) => {
-                  setApplyTargetId(e.target.value);
+                onChange={(next) => {
+                  setApplyTargetId(next);
                   setApplyPreview(null);
                 }}
-                className="ledger-input"
-              >
-                <option value="">Choose a unit…</option>
-                {buOptions.map((b) => (
-                  <option key={b.buId} value={b.buId}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
+                options={buOptions.map((b) => ({
+                  value: b.buId,
+                  label: b.name,
+                  searchText: `${b.name} ${b.buId}`,
+                }))}
+                placeholder="Choose a unit…"
+                searchPlaceholder="Search units…"
+              />
             ) : applyTargetKind === 'team' ? (
-              <select
+              <SearchableSelect
                 id="whatif-target-id"
-                data-testid="whatif-target-id"
+                testId="whatif-target-id"
+                ariaLabel="Team"
                 value={applyTargetId}
-                onChange={(e) => {
-                  setApplyTargetId(e.target.value);
+                onChange={(next) => {
+                  setApplyTargetId(next);
                   setApplyPreview(null);
                 }}
-                className="ledger-input"
-              >
-                <option value="">Choose a team…</option>
-                {teamOptions.map((t) => (
-                  <option key={t.teamId} value={t.teamId}>
-                    {t.buName} / {t.name}
-                  </option>
-                ))}
-              </select>
+                options={teamOptions.map((t) => ({
+                  value: t.teamId,
+                  label: `${t.buName} / ${t.name}`,
+                  searchText: `${t.buName} ${t.name} ${t.teamId}`,
+                }))}
+                placeholder="Choose a team…"
+                searchPlaceholder="Search teams…"
+              />
             ) : (
               <input
                 id="whatif-target-id"

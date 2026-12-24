@@ -6,6 +6,7 @@ import { formatDisplayCurrency } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
 import { Segmented } from '../ui/KpiTabs';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { formatCapMoney, type FlatTeam } from './budgetsUtils';
 
 export interface RebalanceBudgetDialogProps {
@@ -14,17 +15,57 @@ export interface RebalanceBudgetDialogProps {
   onApplied: () => void;
   units: readonly BusinessUnitNode[];
   teams: readonly FlatTeam[];
+  defaultLevel?: 'team' | 'bu';
 }
 
-interface MoveOption {
+export interface RebalanceScopeOption {
   id: string;
   label: string;
+  shortLabel: string;
+  /** Canonical base monthly cap (`policy.monthlyUsdLimit`), excluding temporary top-ups. */
   limitUsd: number;
   usedUsd: number;
+  /** Rebalanceable headroom strictly against base `policy.monthlyUsdLimit - monthlySpendUsd`. */
+  leftUsd: number;
+}
+
+/**
+ * Matches backend `finopsAdvanced.ts` rebalance validation strictly:
+ * headroom is drawn against the base `policy.monthlyUsdLimit` minus `monthlySpendUsd`
+ * (never inflated by temporary emergency/approved top-ups).
+ */
+export function computeRebalanceHeadroomUsd(
+  baseMonthlyUsdLimit: number,
+  monthlySpendUsd: number,
+): number {
+  const limit = Number.isFinite(baseMonthlyUsdLimit) ? baseMonthlyUsdLimit : 0;
+  const spend = Number.isFinite(monthlySpendUsd) ? monthlySpendUsd : 0;
+  return Math.max(0, limit - spend);
+}
+
+export function validateRebalanceAmount(
+  amountUsd: number,
+  from: Pick<RebalanceScopeOption, 'limitUsd' | 'usedUsd' | 'leftUsd'> | undefined,
+): string | null {
+  if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
+    return 'Enter an amount greater than zero.';
+  }
+  if (from && amountUsd > from.leftUsd) {
+    return `Only ${formatCapMoney(from.leftUsd)} of base monthly cap headroom is available to move (${formatCapMoney(from.limitUsd)} base cap minus ${formatCapMoney(from.usedUsd)} spent).`;
+  }
+  return null;
 }
 
 /** Both caps drawn to the same scale, as they would be after the move. */
-function MovePicture({ from, to, amountUsd }: { from?: MoveOption; to?: MoveOption; amountUsd: number }) {
+function MovePicture({
+  from,
+  to,
+  amountUsd,
+}: {
+  from?: RebalanceScopeOption;
+  to?: RebalanceScopeOption;
+  amountUsd: number;
+}) {
   if (!from || !to || from.id === to.id) return null;
   const rows = [
     { ...from, after: Math.max(0, from.limitUsd - amountUsd) },
@@ -42,19 +83,28 @@ function MovePicture({ from, to, amountUsd }: { from?: MoveOption; to?: MoveOpti
                 {r.label}
               </span>
               <span className="shrink-0 font-mono-tabular text-muted">
-                {formatCapMoney(r.limitUsd)} → <b className="font-semibold text-ink">{formatCapMoney(r.after)}</b>
+                {formatCapMoney(r.limitUsd)} →{' '}
+                <b className="font-semibold text-ink">{formatCapMoney(r.after)}</b>
               </span>
             </p>
             <div className="mt-1.5 h-2.5 w-full rounded-full">
-              <div className="relative h-full overflow-hidden rounded-full bg-line-strong/50 transition-[width] duration-300 ease-smooth" style={{ width: `${Math.max(1, (100 * r.after) / widest)}%` }}>
+              <div
+                className="relative h-full overflow-hidden rounded-full bg-line-strong/50 transition-[width] duration-300 ease-smooth"
+                style={{ width: `${Math.max(1, (100 * r.after) / widest)}%` }}
+              >
                 <div
                   className="h-full rounded-full transition-[width,background-color] duration-300"
-                  style={{ width: `${r.after > 0 ? Math.min(100, (100 * r.usedUsd) / r.after) : 100}%`, background: over ? 'var(--bad-fill)' : 'var(--viz-1)' }}
+                  style={{
+                    width: `${r.after > 0 ? Math.min(100, (100 * r.usedUsd) / r.after) : 100}%`,
+                    background: over ? 'var(--bad-fill)' : 'var(--viz-1)',
+                  }}
                 />
               </div>
             </div>
             <p className={`mt-1 text-caption ${over ? 'font-medium text-status-blocked' : 'text-muted'}`}>
-              {over ? `${formatCapMoney(r.usedUsd - r.after)} more is already spent` : `${formatCapMoney(r.after - r.usedUsd)} left`}
+              {over
+                ? `${formatCapMoney(r.usedUsd - r.after)} more is already spent`
+                : `${formatCapMoney(r.after - r.usedUsd)} base headroom left`}
             </p>
           </div>
         );
@@ -69,9 +119,10 @@ export function RebalanceBudgetDialog({
   onApplied,
   units,
   teams,
+  defaultLevel,
 }: RebalanceBudgetDialogProps) {
   const { pushToast } = useToast();
-  const [level, setLevel] = useState<'team' | 'bu'>('team');
+  const [level, setLevel] = useState<'team' | 'bu'>(defaultLevel ?? 'team');
   const [fromScopeId, setFromScopeId] = useState('');
   const [toScopeId, setToScopeId] = useState('');
   const [amountUsd, setAmountUsd] = useState('500');
@@ -81,32 +132,32 @@ export function RebalanceBudgetDialog({
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const cappedTeams = useMemo(
+  const cappedTeams = useMemo<RebalanceScopeOption[]>(
     () =>
       teams
-        .filter((t) => t.active && !t.policy.monthlyUncapped && t.effectiveLimitUsd > 0)
+        .filter((t) => t.active && !t.policy.monthlyUncapped && t.policy.monthlyUsdLimit > 0)
         .map((t) => ({
           id: t.teamId,
           label: `${t.name} (${t.buName})`,
           shortLabel: t.name,
-          limitUsd: t.effectiveLimitUsd,
+          limitUsd: t.policy.monthlyUsdLimit,
           usedUsd: t.monthlySpendUsd,
-          leftUsd: Math.max(0, t.effectiveLimitUsd - t.monthlySpendUsd),
+          leftUsd: computeRebalanceHeadroomUsd(t.policy.monthlyUsdLimit, t.monthlySpendUsd),
         })),
     [teams],
   );
 
-  const cappedUnits = useMemo(
+  const cappedUnits = useMemo<RebalanceScopeOption[]>(
     () =>
       units
-        .filter((u) => u.active && !u.policy.monthlyUncapped && u.effectiveLimitUsd > 0)
+        .filter((u) => u.active && !u.policy.monthlyUncapped && u.policy.monthlyUsdLimit > 0)
         .map((u) => ({
           id: u.buId,
           label: u.name,
           shortLabel: u.name,
-          limitUsd: u.effectiveLimitUsd,
+          limitUsd: u.policy.monthlyUsdLimit,
           usedUsd: u.monthlySpendUsd,
-          leftUsd: Math.max(0, u.effectiveLimitUsd - u.monthlySpendUsd),
+          leftUsd: computeRebalanceHeadroomUsd(u.policy.monthlyUsdLimit, u.monthlySpendUsd),
         })),
     [units],
   );
@@ -115,18 +166,40 @@ export function RebalanceBudgetDialog({
 
   useEffect(() => {
     if (!open) return;
-    const initialLevel: 'team' | 'bu' = cappedTeams.length >= 2 ? 'team' : 'bu';
-    const opts = initialLevel === 'team' ? cappedTeams : cappedUnits;
-    setLevel(initialLevel);
-    setFromScopeId(opts[0]?.id ?? '');
-    setToScopeId(opts[1]?.id ?? '');
+    const preferred: 'team' | 'bu' =
+      defaultLevel === 'bu'
+        ? cappedUnits.length >= 2
+          ? 'bu'
+          : 'team'
+        : cappedTeams.length >= 2
+          ? 'team'
+          : 'bu';
+    const opts = preferred === 'team' ? cappedTeams : cappedUnits;
+    const byHeadroom = [...opts].sort((a, b) => b.leftUsd - a.leftUsd);
+    const defaultFrom = byHeadroom[0]?.id ?? '';
+    const defaultTo =
+      [...opts]
+        .sort(
+          (a, b) =>
+            (b.limitUsd > 0 ? b.usedUsd / b.limitUsd : 0) -
+            (a.limitUsd > 0 ? a.usedUsd / a.limitUsd : 0),
+        )
+        .find((o) => o.id !== defaultFrom)?.id ??
+      opts[1]?.id ??
+      '';
+    setLevel(preferred);
+    setFromScopeId(defaultFrom);
+    setToScopeId(defaultTo);
     setAmountUsd('500');
     setReason('');
     setPreview(null);
     setError(null);
-  }, [open, cappedTeams, cappedUnits]);
+  }, [open, defaultLevel, cappedTeams, cappedUnits]);
 
   if (!open) return null;
+
+  const fromOption = options.find((o) => o.id === fromScopeId);
+  const toOption = options.find((o) => o.id === toScopeId);
 
   function switchLevel(next: 'team' | 'bu') {
     setLevel(next);
@@ -144,8 +217,9 @@ export function RebalanceBudgetDialog({
       setError('Choose two different scopes to move budget between.');
       return;
     }
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setError('Enter an amount greater than $0.');
+    const amountProblem = validateRebalanceAmount(amt, fromOption);
+    if (amountProblem) {
+      setError(amountProblem);
       return;
     }
     if (reason.trim().length < 3) {
@@ -200,9 +274,23 @@ export function RebalanceBudgetDialog({
     }
   }
 
+  const fromSelectOptions = options.map((opt) => ({
+    value: opt.id,
+    label: `${opt.shortLabel} · ${formatDisplayCurrency(opt.leftUsd, { decimals: 0 })} base room left`,
+    hint: opt.label !== opt.shortLabel ? `${opt.label} · base cap ${formatDisplayCurrency(opt.limitUsd, { decimals: 0 })}` : `Base cap ${formatDisplayCurrency(opt.limitUsd, { decimals: 0 })}`,
+    searchText: opt.label,
+  }));
+
+  const toSelectOptions = options.map((opt) => ({
+    value: opt.id,
+    label: `${opt.shortLabel} · base cap ${formatDisplayCurrency(opt.limitUsd, { decimals: 0 })}`,
+    hint: opt.label !== opt.shortLabel ? opt.label : undefined,
+    searchText: opt.label,
+  }));
+
   return (
     <Dialog
-      title="Move budget between teams"
+      title={level === 'bu' ? 'Move budget between units' : 'Move budget between teams'}
       icon={ArrowLeftRight}
       busy={previewing || applying}
       onClose={onClose}
@@ -240,7 +328,7 @@ export function RebalanceBudgetDialog({
     >
       <div className="space-y-4">
         <p className="text-small text-mid">
-          The organization total stays the same.
+          The organization total stays the same. Headroom is measured against each base monthly cap.
         </p>
 
         {error ? (
@@ -276,48 +364,42 @@ export function RebalanceBudgetDialog({
           <>
             <div>
               <label htmlFor="rebalance-from" className="ledger-label">
-                From (has room left)
+                From (has base room left)
               </label>
-              <select
+              <SearchableSelect
                 id="rebalance-from"
-                data-testid="rebalance-from"
+                testId="rebalance-from"
+                ariaLabel="Source scope"
                 value={fromScopeId}
-                onChange={(e) => {
-                  setFromScopeId(e.target.value);
+                onChange={(next) => {
+                  setFromScopeId(next);
                   setPreview(null);
+                  setError(null);
                 }}
-                className="ledger-input"
-              >
-                <option value="">Choose source…</option>
-                {options.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.shortLabel} · {formatDisplayCurrency(opt.leftUsd, { decimals: 0 })} left
-                  </option>
-                ))}
-              </select>
+                options={fromSelectOptions}
+                placeholder="Choose source…"
+                searchPlaceholder={`Search ${level === 'team' ? 'teams' : 'business units'}…`}
+              />
             </div>
 
             <div>
               <label htmlFor="rebalance-to" className="ledger-label">
                 To (needs more room)
               </label>
-              <select
+              <SearchableSelect
                 id="rebalance-to"
-                data-testid="rebalance-to"
+                testId="rebalance-to"
+                ariaLabel="Destination scope"
                 value={toScopeId}
-                onChange={(e) => {
-                  setToScopeId(e.target.value);
+                onChange={(next) => {
+                  setToScopeId(next);
                   setPreview(null);
+                  setError(null);
                 }}
-                className="ledger-input"
-              >
-                <option value="">Choose destination…</option>
-                {options.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.shortLabel} · cap {formatDisplayCurrency(opt.limitUsd, { decimals: 0 })}
-                  </option>
-                ))}
-              </select>
+                options={toSelectOptions}
+                placeholder="Choose destination…"
+                searchPlaceholder={`Search ${level === 'team' ? 'teams' : 'business units'}…`}
+              />
             </div>
 
             <div>
@@ -334,14 +416,15 @@ export function RebalanceBudgetDialog({
                 onChange={(e) => {
                   setAmountUsd(e.target.value);
                   setPreview(null);
+                  setError(null);
                 }}
                 className="ledger-input font-mono-tabular"
               />
             </div>
 
             <MovePicture
-              from={options.find((o) => o.id === fromScopeId)}
-              to={options.find((o) => o.id === toScopeId)}
+              from={fromOption}
+              to={toOption}
               amountUsd={Math.max(0, Number(amountUsd) || 0)}
             />
 

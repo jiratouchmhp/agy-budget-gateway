@@ -7,6 +7,7 @@ import {
   type FinOpsStatusClass,
   type HierarchyTreeResponse,
   type ModelCatalogEntry,
+  type ModelProvider,
   type TelemetrySourceId,
   type ToolCategory,
   type ToolExecutionStatus,
@@ -17,20 +18,59 @@ import type { Tone } from '../ui/tones';
 import {
   formatDisplayCurrency,
   formatProviderLabel,
+  getActiveDisplayCurrency,
   isLocalDisplayCurrencyActive,
 } from '../../utils/format';
 
 export { formatClientSurfaceLabel, formatToolCategoryLabel } from '@agy/shared';
 
-export type ProviderFilter = 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
+export type ProviderFilter = 'all' | ModelProvider | (string & {});
 
-export const PROVIDER_FILTER_OPTIONS: ReadonlyArray<{ id: ProviderFilter; label: string }> = [
-  { id: 'all', label: 'All providers' },
-  { id: 'google', label: 'Google' },
-  { id: 'anthropic', label: 'Anthropic' },
-  { id: 'openai', label: 'OpenAI' },
-  { id: 'xai', label: 'xAI' },
+export const MODEL_GARDEN_PROVIDER_IDS: readonly ModelProvider[] = [
+  'google',
+  'anthropic',
+  'openai',
+  'xai',
+  'meta',
+  'deepseek',
+  'mistral',
+  'qwen',
+  'ai21',
+  'zai',
+  'writer',
+  'moonshot',
+  'minimax',
+  'vertex_partner',
 ];
+
+const PROVIDER_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/i;
+
+/**
+ * Builds dynamic provider filter options covering all Model Garden MaaS publishers
+ * plus any additional providers present in the active model catalog.
+ */
+export function buildProviderFilterOptions(
+  models?: readonly Pick<ModelCatalogEntry, 'provider'>[],
+  includeAll = true,
+): ReadonlyArray<{ id: ProviderFilter; label: string }> {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const add = (raw: string | null | undefined) => {
+    const normalized = (raw ?? '').trim().toLowerCase();
+    if (!normalized || normalized === 'all' || seen.has(normalized)) return;
+    seen.add(normalized);
+    ordered.push(normalized);
+  };
+  for (const m of models ?? []) add(m.provider);
+  for (const p of MODEL_GARDEN_PROVIDER_IDS) add(p);
+  return [
+    ...(includeAll ? [{ id: 'all' as ProviderFilter, label: 'All providers' }] : []),
+    ...ordered.map((id) => ({ id: id as ProviderFilter, label: formatProviderLabel(id) })),
+  ];
+}
+
+export const PROVIDER_FILTER_OPTIONS: ReadonlyArray<{ id: ProviderFilter; label: string }> =
+  buildProviderFilterOptions();
 
 export const TELEMETRY_SOURCE_OPTIONS: ReadonlyArray<{
   id: TelemetrySourceId;
@@ -48,10 +88,9 @@ export const TELEMETRY_SOURCE_OPTIONS: ReadonlyArray<{
 ];
 
 export function parseProviderFilter(raw?: string): ProviderFilter {
-  if (raw === 'google' || raw === 'anthropic' || raw === 'openai' || raw === 'xai') {
-    return raw;
-  }
-  return 'all';
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (!normalized || normalized === 'all') return 'all';
+  return PROVIDER_SLUG_RE.test(normalized) ? normalized : 'all';
 }
 
 export function parseTelemetrySource(raw?: string): TelemetrySourceId {
@@ -70,15 +109,26 @@ export function providerFilterLabel(provider: ProviderFilter): string {
   return formatProviderLabel(provider);
 }
 
-/** Money for a single request row: keeps sub-cent precision below $1. */
+/** Money for a single request row: keeps sub-cent precision below 1 unit in both USD and local currencies. */
 export function formatMoneyRequest(usd: number | null | undefined): string {
   const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
+  const abs = Math.abs(safe);
+  if (abs === 0) return formatDisplayCurrency(0, { decimals: 0 });
   if (isLocalDisplayCurrencyActive()) {
+    const { rate } = getActiveDisplayCurrency();
+    const localAbs = abs * rate;
+    if (localAbs < 0.0001) {
+      return `under ${formatDisplayCurrency(0.0001 / rate, { decimals: 4 })}`;
+    }
+    if (localAbs < 1) {
+      return formatDisplayCurrency(safe, { decimals: 4 });
+    }
+    if (localAbs < 100) {
+      return formatDisplayCurrency(safe, { decimals: 2 });
+    }
     return formatDisplayCurrency(safe);
   }
-  const abs = Math.abs(safe);
-  if (abs === 0) return '$0';
-  if (abs < 0.0001) return 'under $0.0001';
+  if (abs < 0.0001) return `under ${formatDisplayCurrency(0.0001, { decimals: 4 })}`;
   if (abs < 1) return formatDisplayCurrency(safe, { decimals: 4 });
   return formatDisplayCurrency(safe, { decimals: 2 });
 }

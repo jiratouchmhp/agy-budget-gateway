@@ -138,14 +138,18 @@ INSTALLED_BIN="/usr/local/bin/agy-connect"
 SYSTEMD_USER_DIR="/etc/systemd/user"
 SYSTEMD_UNIT_PATH="${SYSTEMD_USER_DIR}/agy-connect.service"
 SYSTEMD_WANTS_LINK="${SYSTEMD_USER_DIR}/default.target.wants/agy-connect.service"
+DESKTOP_HANDLER_PATH="/usr/share/applications/agy-connect-url-handler.desktop"
 
 if [[ "${UNINSTALL}" == "true" ]]; then
   echo "==> Uninstalling Antigravity Enterprise Gateway Linux MDM configuration..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --global disable agy-connect.service >/dev/null 2>&1 || true
   fi
-  rm -f "${SYSTEMD_WANTS_LINK}" "${SYSTEMD_UNIT_PATH}" "${INSTALLED_BIN}" "${MDM_SETTINGS}"
-  echo "[OK] Removed ${SYSTEMD_UNIT_PATH}, ${INSTALLED_BIN}, and ${MDM_SETTINGS}."
+  rm -f "${SYSTEMD_WANTS_LINK}" "${SYSTEMD_UNIT_PATH}" "${INSTALLED_BIN}" "${MDM_SETTINGS}" "${DESKTOP_HANDLER_PATH}"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  fi
+  echo "[OK] Removed ${SYSTEMD_UNIT_PATH}, ${DESKTOP_HANDLER_PATH}, ${INSTALLED_BIN}, and ${MDM_SETTINGS}."
   echo "     Note: individual users can restore their personal ~/.gemini/config/config.json backup via setup_laptop_unix.sh --reset."
   exit 0
 fi
@@ -253,10 +257,10 @@ if [[ "${MODE}" == "broker" ]]; then
     fi
 
     echo "==> Downloading checksums from ${CHECKSUMS_URL}..."
-    curl -fsSL --max-time 30 "${CURL_CA[@]}" "${CHECKSUMS_URL}" -o "${CHECKSUMS_FILE}"
+    curl -fsSL --max-time 30 ${CURL_CA[@]+"${CURL_CA[@]}"} "${CHECKSUMS_URL}" -o "${CHECKSUMS_FILE}"
 
     echo "==> Downloading agy-connect (linux/${BIN_ARCH}) from ${BINARY_URL}..."
-    curl -fsSL --max-time 120 "${CURL_CA[@]}" "${BINARY_URL}" -o "${BIN_TMP}"
+    curl -fsSL --max-time 120 ${CURL_CA[@]+"${CURL_CA[@]}"} "${BINARY_URL}" -o "${BIN_TMP}"
 
     EXPECTED_SHA="$(awk -v arch="${BIN_ARCH}" '
       {
@@ -323,6 +327,28 @@ EOF
     ln -sf "${SYSTEMD_UNIT_PATH}" "${SYSTEMD_WANTS_LINK}"
   fi
   echo "[OK] Installed and enabled global systemd user unit ${SYSTEMD_UNIT_PATH}"
+
+  # Register agy-connect:// URL handler desktop entry for 1-click browser deep-link enrollment.
+  STAGED_DESKTOP="${TMP_DIR}/agy-connect-url-handler.desktop"
+  cat <<EOF >"${STAGED_DESKTOP}"
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Antigravity Connect URL Handler
+Comment=Enroll workstation via agy-connect:// deep link
+Exec=${INSTALLED_BIN} enroll-uri %u
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+Categories=Network;Utility;
+MimeType=x-scheme-handler/agy-connect;
+EOF
+  install -d -m 0755 -o root -g root /usr/share/applications
+  install -m 0644 -o root -g root "${STAGED_DESKTOP}" "${DESKTOP_HANDLER_PATH}"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  fi
+  echo "[OK] Registered agy-connect:// URL handler at ${DESKTOP_HANDLER_PATH}"
 
   # Broker-mode admin_settings.json (omits gateway.customHeaders so each user's
   # owner-only X-AGY-Local-Secret in ~/.gemini/config/config.json is never overridden).

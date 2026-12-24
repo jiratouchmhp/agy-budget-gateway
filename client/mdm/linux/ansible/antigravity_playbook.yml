@@ -41,9 +41,12 @@
         that:
           - agy_mode in ['broker', 'mtls']
           - agy_gateway_url is match('^https?://')
+          - (agy_gateway_url | regex_replace('/+$', '')) != 'https://agy-gateway.company.com'
           - agy_broker_port | int >= 1
           - agy_broker_port | int <= 65535
-        fail_msg: "Invalid agy_mode ({{ agy_mode }}), agy_gateway_url ({{ agy_gateway_url }}), or agy_broker_port."
+        fail_msg: >-
+          Invalid agy_mode ({{ agy_mode }}), agy_gateway_url ({{ agy_gateway_url }}), or agy_broker_port.
+          Override the placeholder agy_gateway_url via -e agy_gateway_url="https://<your-gateway-host>".
 
     - name: Resolve normalized Linux binary architecture
       ansible.builtin.set_fact:

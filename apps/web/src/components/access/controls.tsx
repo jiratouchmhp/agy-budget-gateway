@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import type { UserRole } from '@agy/shared';
 import { Check, ChevronDown, Copy, RefreshCw, Search, X, type LucideIcon } from 'lucide-react';
+import { getPaginatedUsers } from '../../api/client';
 import { cn } from '../../utils/cn';
 import { IconTile } from '../ui/Chip';
 import { Face } from '../ui/Face';
@@ -335,4 +337,60 @@ const REVOKE_REASONS: Record<string, string> = {
 /** Why a laptop or key lost access. */
 export function describeRevokeReason(reason: string): string {
   return REVOKE_REASONS[reason] ?? reason.replace(/_/g, ' ');
+}
+
+/**
+ * Enforces anti-escalation hierarchy for device/key revocation buttons:
+ * - org_admin (or dev_open null): can revoke any user's device/key
+ * - bu_admin: cannot revoke org_admin
+ * - team_manager: cannot revoke org_admin or bu_admin
+ * - read-only/developer roles: cannot revoke via admin tables
+ */
+export function canRevokeForTargetRole(
+  actorRole: UserRole | null | undefined,
+  targetRole: UserRole | null | undefined,
+): boolean {
+  if (!actorRole || actorRole === 'org_admin') return true;
+  if (actorRole === 'bu_admin') return targetRole !== 'org_admin';
+  if (actorRole === 'team_manager') {
+    return targetRole !== 'org_admin' && targetRole !== 'bu_admin';
+  }
+  return false;
+}
+
+/**
+ * Looks up higher-privileged user roles in scope so bu_admin and team_manager
+ * never see dead Revoke buttons on org_admin / bu_admin rows.
+ */
+export function useElevatedRoleLookup(role: UserRole | null): ReadonlyMap<string, UserRole> {
+  const [map, setMap] = useState<Map<string, UserRole>>(() => new Map());
+
+  useEffect(() => {
+    if (role !== 'bu_admin' && role !== 'team_manager') {
+      setMap(new Map());
+      return;
+    }
+    let active = true;
+    const rolesToFetch: UserRole[] =
+      role === 'bu_admin' ? ['org_admin'] : ['org_admin', 'bu_admin'];
+    Promise.all(
+      rolesToFetch.map((r) =>
+        getPaginatedUsers({ role: r, page: 1, pageSize: 200 })
+          .then((res) => res.items)
+          .catch(() => []),
+      ),
+    ).then((groups) => {
+      if (!active) return;
+      const next = new Map<string, UserRole>();
+      for (const list of groups) {
+        for (const u of list) next.set(u.userId, u.role);
+      }
+      setMap(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [role]);
+
+  return map;
 }

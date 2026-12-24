@@ -8,8 +8,8 @@
     over HTTPS (100% Vertex AI Pay-As-You-Go — no Gemini Enterprise seat license and
     no Antigravity Google Cloud / WIF sign-in required):
       - Automatic pre-install backup: Snapshots `%USERPROFILE%\.gemini\config\config.json`
-        into `%LOCALAPPDATA%\Antigravity\backups\original-config.json` (owner-only ACL,
-        never overwritten on repeated runs) before making any changes.
+        into `%USERPROFILE%\.config\antigravity\backups\original-config.json` (owner-only ACL,
+        never overwritten on repeated runs; aligned with `agy-connect` & VSIX) before making any changes.
       - `broker` mode (Zero-Key-Exposure ES256 + RFC 9449 DPoP, zero Admin elevation):
         Downloads and SHA-256 verifies `agy-connect.exe` from `<GatewayUrl>/agy-broker/setup/`,
         installs into `%LOCALAPPDATA%\Antigravity\bin\agy-connect.exe`, runs
@@ -26,7 +26,7 @@
       - `-Reset`: Cleanly stops and removes the `AntigravityConnect` Scheduled Task (if
         present), revokes local `agy-connect` credentials, clears User AGY_LLM_GATEWAY_*
         env vars, and restores the exact pre-install backup from
-        `%LOCALAPPDATA%\Antigravity\backups\original-config.json`.
+        `%USERPROFILE%\.config\antigravity\backups\original-config.json`.
 
 .PARAMETER GatewayUrl
     HTTPS URL of the Antigravity Enterprise Gateway (required unless -Reset is specified).
@@ -63,7 +63,7 @@
 
 .PARAMETER Reset
     Stop `AntigravityConnect` scheduled task, clear User gateway env vars, and restore
-    `%LOCALAPPDATA%\Antigravity\backups\original-config.json` cleanly.
+    `%USERPROFILE%\.config\antigravity\backups\original-config.json` cleanly.
 
 .EXAMPLE
     .\client\setup\setup_laptop_windows.ps1 `
@@ -136,13 +136,16 @@ $UserConfigPath     = Join-Path $UserConfigDir "config.json"
 $LocalAppBase       = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
 $LocalAgyDir        = Join-Path $LocalAppBase "Antigravity"
 $LocalBinDir        = Join-Path $LocalAgyDir "bin"
-$BackupDir          = Join-Path $LocalAgyDir "backups"
+$UserAgyConfigDir   = Join-Path (Join-Path $env:USERPROFILE ".config") "antigravity"
+$BackupDir          = Join-Path $UserAgyConfigDir "backups"
 $BackupConfigPath   = Join-Path $BackupDir "original-config.json"
 $BackupMetaPath     = Join-Path $BackupDir "metadata.json"
 $BackupAbsentPath   = Join-Path $BackupDir "original-config.absent"
-$AltAgyBackupConfig = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".config") "antigravity") "backups\original-config.json"
-$AltAgyBackupMeta   = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".config") "antigravity") "backups\metadata.json"
-$UserGatewayEnvFile = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".config") "antigravity") "gateway.env"
+$LegacyBackupDir    = Join-Path $LocalAgyDir "backups"
+$AltAgyBackupConfig = Join-Path $LegacyBackupDir "original-config.json"
+$AltAgyBackupMeta   = Join-Path $LegacyBackupDir "metadata.json"
+$AltAgyBackupAbsent = Join-Path $LegacyBackupDir "original-config.absent"
+$UserGatewayEnvFile = Join-Path $UserAgyConfigDir "gateway.env"
 $DpapiCredFile      = Join-Path (Join-Path $LocalAgyDir "agy-connect") "credentials.dpapi"
 
 $AllGatewayEnvNames = @(
@@ -419,7 +422,8 @@ if ($Reset) {
         Remove-Item -LiteralPath $UserGatewayEnvFile -Force -ErrorAction SilentlyContinue
     }
 
-    # 3. Restore original backup cleanly from %LOCALAPPDATA%\Antigravity\backups\original-config.json
+    # 3. Restore original backup cleanly from %USERPROFILE%\.config\antigravity\backups\original-config.json
+    #    (with backward-compatible fallback to legacy %LOCALAPPDATA%\Antigravity\backups\original-config.json)
     $restoredFromBackup = $false
     foreach ($candidateBackup in @($BackupConfigPath, $AltAgyBackupConfig)) {
         if (Test-Path -LiteralPath $candidateBackup) {
@@ -436,7 +440,7 @@ if ($Reset) {
     }
 
     if (-not $restoredFromBackup) {
-        $wasAbsent = Test-Path -LiteralPath $BackupAbsentPath
+        $wasAbsent = (Test-Path -LiteralPath $BackupAbsentPath) -or (Test-Path -LiteralPath $AltAgyBackupAbsent)
         if (-not $wasAbsent -and (Test-Path -LiteralPath $BackupMetaPath)) {
             try {
                 $m = Get-Content -LiteralPath $BackupMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -454,7 +458,7 @@ if ($Reset) {
         Strip-GatewayKeysFromConfig -RemoveIfEmpty $wasAbsent
     }
 
-    foreach ($stale in @($BackupMetaPath, $BackupAbsentPath, $AltAgyBackupMeta)) {
+    foreach ($stale in @($BackupMetaPath, $BackupAbsentPath, $AltAgyBackupMeta, $AltAgyBackupAbsent)) {
         if (Test-Path -LiteralPath $stale) {
             Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
         }
@@ -545,7 +549,7 @@ function Test-IsAdministrator {
 }
 
 if ($Mode -eq "broker") {
-    # Back up pre-install config into %LOCALAPPDATA%\Antigravity\backups\original-config.json FIRST
+    # Back up pre-install config into %USERPROFILE%\.config\antigravity\backups\original-config.json FIRST
     Backup-OriginalUserConfig
 
     $effectiveBrokerUrl = if (-not [string]::IsNullOrWhiteSpace($BrokerUrl)) { $BrokerUrl } else { "$GatewayUrl/agy-broker" }

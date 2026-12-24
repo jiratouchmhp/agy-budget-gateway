@@ -57,7 +57,7 @@ import {
   type User,
   type WorkstationOs,
 } from '@agy/shared';
-import { isExternalIdpProvider } from '../config.js';
+import { isExternalIdpProvider, resolveEffectiveExtensionPublisherId } from '../config.js';
 import { CredentialInUseError } from '../db/repository.js';
 import {
   describeAlertDelivery,
@@ -649,7 +649,7 @@ export async function buildOpsCapabilities(
     idpConfig,
     allIdpSources,
     controlPlaneServiceAccountEmail,
-    activePhase1Keys,
+    activePhase1KeyCount,
     activeEnrolledDevices,
   ] = await Promise.all([
     services.repo.getOpsSettings(),
@@ -660,8 +660,8 @@ export async function buildOpsCapabilities(
       ? services.idpDirectorySync.getControlPlaneServiceAccountEmail()
       : Promise.resolve(null),
     includeSensitive
-      ? services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' })
-      : Promise.resolve([]),
+      ? services.repo.countActivePhase1Keys()
+      : Promise.resolve(0),
     includeSensitive
       ? services.repo.listEnrolledDevices({ status: 'active', page: 1, pageSize: 1 })
       : Promise.resolve({ items: [], total: 0, page: 1, pageSize: 1 }),
@@ -769,7 +769,7 @@ export async function buildOpsCapabilities(
     mtlsEnabled: services.config.mtlsEnabled,
     ...(includeSensitive
       ? {
-          activePhase1KeyCount: activePhase1Keys.length,
+          activePhase1KeyCount,
           activeEnrolledDeviceCount: activeEnrolledDevices.total,
         }
       : {}),
@@ -787,7 +787,10 @@ export async function buildOpsCapabilities(
     distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
     allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
     primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
-    extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+    extensionPublisherId: resolveEffectiveExtensionPublisherId(
+      opsSettings.extensionPublisherId,
+      services.config,
+    ),
     extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
     officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
     hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
@@ -942,6 +945,12 @@ async function scanExpiringProviderCredentials(services: AppServices): Promise<{
 
   for (const cred of credentials) {
     if (cred.status === 'disabled' || !cred.expiresAt) continue;
+    const isBoundToActiveModel = activeBoundCredentialIds.has(cred.credentialId);
+    // When streamlined to Vertex AI Model Garden MaaS only, suppress noise from unbound/unused
+    // legacy external provider credentials while still surfacing actively bound expiring keys.
+    if (services.config.modelGardenMaasOnly && !isBoundToActiveModel) {
+      continue;
+    }
     const expMs = Date.parse(cred.expiresAt);
     if (!Number.isFinite(expMs)) continue;
     const diffMs = expMs - nowMs;
@@ -958,7 +967,7 @@ async function scanExpiringProviderCredentials(services: AppServices): Promise<{
       daysRemaining,
     };
     expiringCredentials.push(entry);
-    if (expired && activeBoundCredentialIds.has(cred.credentialId)) {
+    if (expired && isBoundToActiveModel) {
       expiredBoundToActiveModels.push(entry);
     }
   }
@@ -3138,7 +3147,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         }
       }
       if (!actorUser) {
-        const activeUsers = await services.repo.listUsers({ status: 'active' });
+        const activeUsers = await services.repo.listUsers({ status: 'active', limit: 1 });
         actorUser = activeUsers[0] ?? null;
       }
       if (!actorUser) {
@@ -4790,10 +4799,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         }
       }
 
-      const [opsSettings, idpConfig, allKeys, localSlo24h, credScan] = await Promise.all([
+      const [opsSettings, idpConfig, keyCounts, localSlo24h, credScan] = await Promise.all([
         services.repo.getOpsSettings(),
         services.repo.getIdpConfig(),
-        services.repo.listIssuedKeys({ activeOnly: false }),
+        services.repo.getActiveKeyCountsSummary(),
         probes.bqSlo24h !== null ? Promise.resolve(null) : computeLocalSqlSlo24h(since24hIso),
         scanExpiringProviderCredentials(services),
       ]);
@@ -5011,17 +5020,11 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         ...(await describeAlertDelivery(services, opsSettings)),
       });
 
-      const nowMs = Date.now();
       const [activeDevicesRes] = await Promise.all([
         services.repo.listEnrolledDevices({ status: 'active', page: 1, pageSize: 1 }),
       ]);
       const activeEnrolledDevices = activeDevicesRes.total;
-      const activeKeys = allKeys.filter((k) => !k.revokedAt && Date.parse(k.expiresAt) > nowMs);
-      const activePhase1Keys = activeKeys.filter((k) => k.authPhase === 'phase1_portal').length;
-      const activeLoopbackKeys = activeKeys.filter((k) => k.authPhase === 'phase2_broker').length;
-      const expiringWithin7dKeys = activeKeys.filter(
-        (k) => Date.parse(k.expiresAt) - nowMs <= 7 * 86_400_000,
-      ).length;
+      const { activePhase1Keys, activeLoopbackKeys, expiringWithin7dKeys } = keyCounts;
 
       const criticalDown =
         components.some((c) => c.id === 'postgres' && c.status === 'down') ||

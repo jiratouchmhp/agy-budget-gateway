@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -14,17 +15,38 @@ import (
 )
 
 type windowsDPAPIStore struct {
+	homeDir  string
 	filePath string
 }
 
 func newPlatformSecretStore(homeDir string) SecretStore {
-	baseDir := os.Getenv("LOCALAPPDATA")
-	if strings.TrimSpace(baseDir) == "" {
-		baseDir = filepath.Join(homeDir, ".config")
+	dpapiPath, err := ProfileDPAPIFilePath(homeDir, DefaultProfileName)
+	if err != nil {
+		baseDir := os.Getenv("LOCALAPPDATA")
+		if strings.TrimSpace(baseDir) == "" {
+			baseDir = filepath.Join(homeDir, ".config")
+		}
+		dpapiPath = filepath.Join(baseDir, "Antigravity", "agy-connect", "credentials.dpapi")
 	}
 	return &windowsDPAPIStore{
-		filePath: filepath.Join(baseDir, "Antigravity", "agy-connect", "credentials.dpapi"),
+		homeDir:  homeDir,
+		filePath: dpapiPath,
 	}
+}
+
+func newWindowsNamedProfileStore(homeDir, profile string) SecretStore {
+	dpapiPath, err := ProfileDPAPIFilePath(homeDir, profile)
+	if err != nil {
+		return nil
+	}
+	return &windowsDPAPIStore{
+		homeDir:  homeDir,
+		filePath: dpapiPath,
+	}
+}
+
+func (s *windowsDPAPIStore) refreshLockPath() string {
+	return DefaultRefreshLockPath(s.homeDir)
 }
 
 func (s *windowsDPAPIStore) BackendName() string {
@@ -58,7 +80,9 @@ func (s *windowsDPAPIStore) Save(creds *StoredCredentials) error {
 		"[Console]::Out.Write([Convert]::ToBase64String($protected))",
 	}, "; ")
 
-	cmd := exec.Command(findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
+	ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
 	cmd.Stdin = strings.NewReader(plainB64)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -100,7 +124,9 @@ func (s *windowsDPAPIStore) Load() (*StoredCredentials, error) {
 		"[Console]::Out.Write([Convert]::ToBase64String($plain))",
 	}, "; ")
 
-	cmd := exec.Command(findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
+	ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
 	cmd.Stdin = strings.NewReader(protectedB64)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -134,5 +160,7 @@ func lockWindowsFileOwnerACL(path string) {
 	if strings.TrimSpace(domain) != "" {
 		principal = domain + `\` + user
 	}
-	_ = exec.Command("icacls", path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", principal+":(F)").Run()
+	ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "icacls", path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", principal+":(F)").Run()
 }

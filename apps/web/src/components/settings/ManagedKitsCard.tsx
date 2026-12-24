@@ -4,6 +4,7 @@ import { Download, Laptop, LaptopMinimalCheck, Monitor, Terminal, type LucideIco
 import { getMdmBundle } from '../../api/client';
 import { useSession } from '../../session';
 import { useToast } from '../ToastProvider';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { CopyButton, Field, SettingsCard, SwitchRow } from './SettingsCard';
 import { downloadTextFile } from './SettingsShared';
 import { useSettings, useSettingsCard } from './settingsStore';
@@ -132,20 +133,19 @@ export function ManagedKitsCard() {
                 </select>
               </Field>
               <Field label="Models of" htmlFor="mdm-kit-scope">
-                <select
+                <SearchableSelect
                   id="mdm-kit-scope"
-                  data-testid="mdm-kit-scope"
+                  testId="mdm-kit-scope"
+                  ariaLabel="Models scope"
                   value={scope}
-                  onChange={(e) => choose(setScope)(e.target.value)}
-                  className="ledger-input"
-                >
-                  <option value="">{role === 'bu_admin' ? 'My unit' : 'The organization'}</option>
-                  {scopes.map((s) => (
-                    <option key={s.value} value={s.value}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
+                  onChange={choose(setScope)}
+                  options={[
+                    { value: '', label: role === 'bu_admin' ? 'My unit' : 'The organization' },
+                    ...scopes.map((s) => ({ value: s.value, label: s.label })),
+                  ]}
+                  placeholder={role === 'bu_admin' ? 'My unit' : 'The organization'}
+                  searchPlaceholder="Search units or teams…"
+                />
               </Field>
               {mode === 'direct_paygo' ? (
                 <Field label="Google Cloud project ID" htmlFor="mdm-kit-gcp-project">

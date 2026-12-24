@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Redis } from 'ioredis';
 import { resolveModelAlias, type ComponentHealthCheck, type ModelCatalogEntry } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
@@ -22,6 +23,8 @@ const DEFAULT_POLL_INTERVAL_MS = MINUTE_MS;
 
 const LAST_RUN_REDIS_KEY = 'agy:maintenance:last_run';
 const LAST_RUN_AUDIT_ACTION = 'maintenance.run';
+const MAINTENANCE_LOCK_JOB = 'maintenance';
+const MAINTENANCE_LOCK_TTL_SECONDS = 300;
 
 export type MaintenanceServices = Pick<AppServices, 'config' | 'repo' | 'bqTelemetry'> &
   Partial<Pick<AppServices, 'litellmClient' | 'budgetEngine'>>;
@@ -394,9 +397,24 @@ export async function runMaintenance(
 // ---------------------------------------------------------------------------
 
 async function withRedis<T>(
-  config: MaintenanceServices['config'],
+  services: Pick<MaintenanceServices, 'config' | 'budgetEngine'>,
   use: (redis: Redis) => Promise<T>,
 ): Promise<T | null> {
+  // Reuse the long-lived BudgetEngine Redis connection whenever available instead of
+  // opening a new TCP/TLS connection on every health check or scheduler poll.
+  const shared = services.budgetEngine?.getSharedRedisClient();
+  if (shared) {
+    try {
+      return await use(shared);
+    } catch (err) {
+      console.warn(
+        '[Maintenance] Shared Redis client call failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    }
+  }
+  const config = services.config;
   if (!config.redisUrl) return null;
   const redis = new Redis(config.redisUrl, {
     ...buildRedisOptions(config),
@@ -427,7 +445,7 @@ async function withRedis<T>(
  * removed or closed, and stands in for Redis where there is none.
  */
 async function saveRun(services: MaintenanceServices, run: MaintenanceRun): Promise<void> {
-  const savedInRedis = await withRedis(services.config, (redis) =>
+  const savedInRedis = await withRedis(services, (redis) =>
     redis.set(LAST_RUN_REDIS_KEY, JSON.stringify(run)),
   );
   const changedData = run.tasks.some((task) => task.id !== 'spend_check' && task.count > 0);
@@ -464,10 +482,10 @@ function parseRun(raw: string | null | undefined): MaintenanceRun | null {
 
 /** Returns the latest run of any process, or null when the checks have never run. */
 export async function getLastMaintenanceRun(
-  services: Pick<MaintenanceServices, 'config' | 'repo'>,
+  services: Pick<MaintenanceServices, 'config' | 'repo' | 'budgetEngine'>,
 ): Promise<MaintenanceRun | null> {
   const [fromRedis, audit] = await Promise.all([
-    withRedis(services.config, (redis) => redis.get(LAST_RUN_REDIS_KEY)),
+    withRedis(services, (redis) => redis.get(LAST_RUN_REDIS_KEY)),
     services.repo.listAdminAuditEvents({ action: LAST_RUN_AUDIT_ACTION, limit: 1 }),
   ]);
   return [parseRun(fromRedis), parseRun(audit.events[0]?.afterJson)].reduce(
@@ -543,7 +561,8 @@ export function describeScheduledChecks(
 
 /**
  * Runs the checks unless any process already ran them within the last hour. Returns the latest run,
- * whether it is new or not.
+ * whether it is new or not. Uses a Redis distributed lock (`agy:lock:maintenance`) in multi-replica
+ * deployments so concurrent Cloud Run instances never duplicate hourly sweeps.
  */
 export async function runMaintenanceIfDue(
   services: MaintenanceServices,
@@ -553,7 +572,62 @@ export async function runMaintenanceIfDue(
   if (last && now.getTime() - Date.parse(last.finishedAt) < MAINTENANCE_INTERVAL_MS) {
     return last;
   }
-  return runMaintenance(services, { now });
+
+  if (services.budgetEngine) {
+    const lock = await services.budgetEngine.acquireDistributedLock(
+      MAINTENANCE_LOCK_JOB,
+      MAINTENANCE_LOCK_TTL_SECONDS,
+    );
+    if (!lock.acquired) {
+      return (
+        (await getLastMaintenanceRun(services)) ?? {
+          ok: true,
+          startedAt: now.toISOString(),
+          finishedAt: now.toISOString(),
+          tasks: [],
+        }
+      );
+    }
+    try {
+      const rechecked = await getLastMaintenanceRun(services);
+      if (rechecked && now.getTime() - Date.parse(rechecked.finishedAt) < MAINTENANCE_INTERVAL_MS) {
+        return rechecked;
+      }
+      return await runMaintenance(services, { now });
+    } finally {
+      await services.budgetEngine.releaseDistributedLock(MAINTENANCE_LOCK_JOB, lock.token);
+    }
+  }
+
+  // Standalone fallback (no budgetEngine injected, e.g., Cloud Run job with REDIS_URL)
+  const lockKey = `agy:lock:${MAINTENANCE_LOCK_JOB}`;
+  const lockToken = `${process.pid}-${crypto.randomUUID()}`;
+  const acquiredStandalone = await withRedis(services, (redis) =>
+    redis.set(lockKey, lockToken, 'EX', MAINTENANCE_LOCK_TTL_SECONDS, 'NX'),
+  );
+  if (services.config.redisUrl && acquiredStandalone !== null && acquiredStandalone !== 'OK') {
+    return (
+      (await getLastMaintenanceRun(services)) ?? {
+        ok: true,
+        startedAt: now.toISOString(),
+        finishedAt: now.toISOString(),
+        tasks: [],
+      }
+    );
+  }
+  try {
+    return await runMaintenance(services, { now });
+  } finally {
+    if (acquiredStandalone === 'OK') {
+      await withRedis(services, async (redis) => {
+        const current = await redis.get(lockKey);
+        if (current === lockToken) {
+          await redis.del(lockKey);
+        }
+        return true;
+      });
+    }
+  }
 }
 
 export interface StartMaintenanceSchedulerOptions {

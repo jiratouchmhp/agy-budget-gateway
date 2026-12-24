@@ -1,6 +1,7 @@
-import { useState } from 'react';
-import type { CommitmentType } from '@agy/shared';
-import { createCommitment, deleteCommitment, type EnrichedCommitmentPool } from '../../api/client';
+import { useEffect, useMemo, useState } from 'react';
+import type { CommitmentType, ModelCatalogEntry } from '@agy/shared';
+import { createCommitment, deleteCommitment, getModels, type EnrichedCommitmentPool } from '../../api/client';
+import { buildProviderFilterOptions } from '../costs/costsUtils';
 import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
 
@@ -13,6 +14,7 @@ export function AddCommitmentDialog({
   onSaved: () => void;
 }) {
   const { pushToast } = useToast();
+  const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [name, setName] = useState('');
   const [provider, setProvider] = useState('google');
   const [commitmentType, setCommitmentType] = useState<CommitmentType>('gcp_cud');
@@ -24,6 +26,20 @@ export function AddCommitmentDialog({
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getModels()
+      .then((list) => {
+        if (active) setModels(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const providerOptions = useMemo(() => buildProviderFilterOptions(models, false), [models]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -131,9 +147,11 @@ export function AddCommitmentDialog({
               onChange={(e) => setProvider(e.target.value)}
               className="ledger-input"
             >
-              <option value="google">Google (Vertex AI)</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="openai">OpenAI</option>
+              {providerOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.id === 'google' ? 'Google (Vertex AI)' : opt.label}
+                </option>
+              ))}
               <option value="all">All providers</option>
             </select>
           </div>

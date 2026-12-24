@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AdminSetUserPasswordInputSchema,
@@ -66,6 +67,23 @@ import {
   wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
+
+const BULK_CONCURRENCY_BATCH_SIZE = 25;
+
+async function runInBatches<T, R>(
+  items: readonly T[],
+  batchSize: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const size = Math.max(1, Math.floor(batchSize));
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += size) {
+    const chunk = items.slice(i, i + size);
+    const chunkResults = await Promise.all(chunk.map((item) => fn(item)));
+    results.push(...chunkResults);
+  }
+  return results;
+}
 
 interface ParsedUsersQuery {
   q?: string;
@@ -258,7 +276,8 @@ async function queryUsersWithMultiIdp(
         ? authUser.buId
         : query.buId || undefined;
 
-  const [orgs, bus, teams, users, policies, rollup, bqRollup, allIdentities, allSources] =
+  const needsAllIdentitiesUpfront = Boolean(query.idpProvider || query.sourceId);
+  const [orgs, bus, teams, users, policies, rollup, bqRollup, upfrontIdentities, allSources] =
     await Promise.all([
       services.repo.listOrganizations(),
       services.repo.listBusinessUnits(),
@@ -274,11 +293,13 @@ async function queryUsersWithMultiIdp(
             .getScopeSpendSummary({ monthStartIso, dayStartIso })
             .catch(() => emptyRollup())
         : Promise.resolve(emptyRollup()),
-      services.repo.listUserIdentities(),
+      needsAllIdentitiesUpfront
+        ? services.repo.listUserIdentities()
+        : Promise.resolve([] as UserIdentityLink[]),
       services.repo.listIdpSources(),
     ]);
 
-  const index = buildMultiIdpIndex(allIdentities, allSources);
+  const upfrontIndex = buildMultiIdpIndex(upfrontIdentities, allSources);
   const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
   const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
   const policyByKey = new Map(policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
@@ -375,7 +396,7 @@ async function queryUsersWithMultiIdp(
     if (query.budgetStatus && budgetStatus !== query.budgetStatus) continue;
     if (query.minSpendUsd !== undefined && metrics.monthlySpendUsd < query.minSpendUsd) continue;
     if (query.maxSpendUsd !== undefined && metrics.monthlySpendUsd >= query.maxSpendUsd) continue;
-    if (!matchesMultiIdpFilters(u, query, index)) continue;
+    if (!matchesMultiIdpFilters(u, query, upfrontIndex)) continue;
 
     const buName = buNameById.get(u.buId) ?? u.buId;
     const teamName = teamNameById.get(u.teamId) ?? u.teamId;
@@ -419,7 +440,7 @@ async function queryUsersWithMultiIdp(
   const pageSlice = candidates.slice(startIdx, startIdx + query.pageSize);
 
   const sliceIds = pageSlice.map((c) => c.user.userId);
-  const [redisSnap, sliceKeyArrays] = await Promise.all([
+  const [redisSnap, activeKeyCountByUser, sliceIdentities] = await Promise.all([
     sliceIds.length > 0
       ? services.budgetEngine.getLiveRedisSpendSnapshot(
           { orgIds: [], buIds: [], teamIds: [], userIds: sliceIds },
@@ -436,12 +457,19 @@ async function queryUsersWithMultiIdp(
           inflightMonthlyByTeam: new Map<string, number>(),
           inflightMonthlyByUser: new Map<string, number>(),
         }),
-    Promise.all(
-      sliceIds.map((uid) => services.repo.listIssuedKeys({ userId: uid, activeOnly: true })),
-    ),
+    sliceIds.length > 0
+      ? services.repo.countActiveKeysByUser({ userIds: sliceIds })
+      : Promise.resolve(new Map<string, number>()),
+    !needsAllIdentitiesUpfront && sliceIds.length > 0
+      ? services.repo.listUserIdentities({ userIds: sliceIds })
+      : Promise.resolve(upfrontIdentities),
   ]);
 
-  const items = pageSlice.map((entry, idx) => {
+  const pageIndex = needsAllIdentitiesUpfront
+    ? upfrontIndex
+    : buildMultiIdpIndex(sliceIdentities, allSources);
+
+  const items = pageSlice.map((entry) => {
     const u = entry.user;
     const hydratedMetrics = buildMetrics({
       policy: entry.metrics.policy,
@@ -471,9 +499,9 @@ async function queryUsersWithMultiIdp(
     return {
       ...userRest,
       ...hydratedMetrics,
-      ...buildUserMultiIdpFields(u, index),
+      ...buildUserMultiIdpFields(u, pageIndex),
       userStatus,
-      activeKeyCount: sliceKeyArrays[idx]?.length ?? 0,
+      activeKeyCount: activeKeyCountByUser.get(u.userId) ?? 0,
       status: resolvePersonBudgetStatus(hydratedEffective.effectiveStatus, hydratedMetrics.status),
       // These two include the caps above the person, so a screen can add "Team at 72%".
       limitingScope: hydratedEffective.limitingScope,
@@ -590,7 +618,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     return queryUsersWithMultiIdp(services, parsed, authUser);
   });
 
-  // Full unpaginated People & Budgets CSV export (respects caller RBAC + active filters)
+  // Single-pass streaming People & Budgets CSV export (1 BigQuery rollup + 1 GROUP BY active-key count; zero N+1)
   app.get('/api/v1/users/export.csv', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
     if (authUser?.role === 'developer') {
@@ -608,6 +636,238 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
     };
 
+    const now = new Date();
+    const opsSettings = await services.repo.getOpsSettings();
+    const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+    const localInflightMicroUsd = (scope: EnforcementScope, scopeId: string): number =>
+      services.budgetEngine.getLocalInflightMicroUsd(scope, scopeId, now, billingCycleStartDay);
+
+    const effectiveTeamId =
+      authUser?.role === 'team_manager' ? authUser.teamId : parsed.teamId || undefined;
+    const effectiveBuId =
+      authUser?.role === 'team_manager'
+        ? undefined
+        : authUser?.role === 'bu_admin'
+          ? authUser.buId
+          : parsed.buId || undefined;
+    const needsMultiIdpFilter = Boolean(parsed.idpProvider || parsed.sourceId);
+
+    const [
+      orgs,
+      bus,
+      teams,
+      users,
+      policies,
+      rollup,
+      bqRollup,
+      activeKeyCountByUser,
+      allIdentities,
+      allSources,
+    ] = await Promise.all([
+      services.repo.listOrganizations(),
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+      services.repo.listUsers({
+        buId: effectiveBuId,
+        teamId: effectiveTeamId,
+        status: parsed.userStatus,
+      }),
+      services.repo.listBudgetPolicies(),
+      services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+      services.bqTelemetry.isFinOpsEnabled
+        ? services.bqTelemetry
+            .getScopeSpendSummary({ monthStartIso, dayStartIso })
+            .catch(() => emptyRollup())
+        : Promise.resolve(emptyRollup()),
+      services.repo.countActiveKeysByUser(),
+      needsMultiIdpFilter
+        ? services.repo.listUserIdentities()
+        : Promise.resolve([] as UserIdentityLink[]),
+      needsMultiIdpFilter
+        ? services.repo.listIdpSources()
+        : Promise.resolve([] as IdpSourceConfig[]),
+    ]);
+
+    const multiIdpIndex = needsMultiIdpFilter
+      ? buildMultiIdpIndex(allIdentities, allSources)
+      : null;
+    const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
+    const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
+    const policyByKey = new Map(policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
+    const getPolicy = (scopeType: ScopeType, scopeId: string): BudgetPolicy =>
+      policyByKey.get(`${scopeType}:${scopeId}`) ?? makeFallbackPolicy(scopeType, scopeId);
+
+    const orgMetricsById = new Map<string, ScopeBudgetMetrics>();
+    for (const o of orgs) {
+      orgMetricsById.set(
+        o.orgId,
+        buildMetrics({
+          policy: getPolicy('org', o.orgId),
+          agg: mergeScopeAggregate(
+            rollup.monthlyByOrg.get(o.orgId),
+            bqRollup.monthlyByOrg.get(o.orgId),
+            0,
+          ),
+          dailyMicroUsd: 0,
+          inflightMicroUsd: localInflightMicroUsd('org_monthly', o.orgId),
+          now,
+        }),
+      );
+    }
+    const buMetricsById = new Map<string, ScopeBudgetMetrics>();
+    for (const b of bus) {
+      buMetricsById.set(
+        b.buId,
+        buildMetrics({
+          policy: getPolicy('bu', b.buId),
+          agg: mergeScopeAggregate(
+            rollup.monthlyByBu.get(b.buId),
+            bqRollup.monthlyByBu.get(b.buId),
+            0,
+          ),
+          dailyMicroUsd: 0,
+          inflightMicroUsd: localInflightMicroUsd('bu_monthly', b.buId),
+          now,
+        }),
+      );
+    }
+    const teamMetricsById = new Map<string, ScopeBudgetMetrics>();
+    for (const t of teams) {
+      teamMetricsById.set(
+        t.teamId,
+        buildMetrics({
+          policy: getPolicy('team', t.teamId),
+          agg: mergeScopeAggregate(
+            rollup.monthlyByTeam.get(t.teamId),
+            bqRollup.monthlyByTeam.get(t.teamId),
+            0,
+          ),
+          dailyMicroUsd: 0,
+          inflightMicroUsd: localInflightMicroUsd('team_monthly', t.teamId),
+          now,
+        }),
+      );
+    }
+
+    const redisSnap =
+      users.length > 0
+        ? await services.budgetEngine.getLiveRedisSpendSnapshot(
+            {
+              orgIds: [],
+              buIds: [],
+              teamIds: [],
+              userIds: users.map((u) => u.userId),
+            },
+            now,
+          )
+        : {
+            monthlyByOrg: new Map<string, number>(),
+            monthlyByBu: new Map<string, number>(),
+            monthlyByTeam: new Map<string, number>(),
+            monthlyByUser: new Map<string, number>(),
+            dailyByUser: new Map<string, number>(),
+            inflightMonthlyByOrg: new Map<string, number>(),
+            inflightMonthlyByBu: new Map<string, number>(),
+            inflightMonthlyByTeam: new Map<string, number>(),
+            inflightMonthlyByUser: new Map<string, number>(),
+          };
+
+    const qLower = parsed.q?.trim().toLowerCase() ?? '';
+    const exportRows: Array<{
+      user: User;
+      buName: string;
+      teamName: string;
+      metrics: ScopeBudgetMetrics;
+      status: BudgetStatus;
+      limitingScope: EnforcementScope | null;
+      activeKeyCount: number;
+    }> = [];
+
+    for (const u of users) {
+      if (parsed.userStatus && u.status !== parsed.userStatus) continue;
+      if (parsed.role && u.role !== parsed.role) continue;
+      if (parsed.hasConflict !== undefined && Boolean(u.identityConflict) !== parsed.hasConflict) {
+        continue;
+      }
+      if (multiIdpIndex && !matchesMultiIdpFilters(u, parsed, multiIdpIndex)) continue;
+
+      const buName = buNameById.get(u.buId) ?? u.buId;
+      const teamName = teamNameById.get(u.teamId) ?? u.teamId;
+      if (qLower) {
+        const hay = `${u.displayName} ${u.email} ${u.userId} ${teamName} ${buName}`.toLowerCase();
+        if (!hay.includes(qLower)) continue;
+      }
+
+      const metrics = buildMetrics({
+        policy: getPolicy('user', u.userId),
+        agg: mergeScopeAggregate(
+          rollup.monthlyByUser.get(u.userId),
+          bqRollup.monthlyByUser.get(u.userId),
+          redisSnap.monthlyByUser.get(u.userId) ?? 0,
+        ),
+        dailyMicroUsd: Math.max(
+          rollup.dailyByUser.get(u.userId) ?? 0,
+          bqRollup.dailyByUser.get(u.userId) ?? 0,
+          redisSnap.dailyByUser.get(u.userId) ?? 0,
+        ),
+        inflightMicroUsd: Math.max(
+          localInflightMicroUsd('user_monthly', u.userId),
+          redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+        ),
+        now,
+      });
+
+      const effective = computeEffectiveUserStatus({
+        userMetrics: metrics,
+        teamMetrics: teamMetricsById.get(u.teamId),
+        buMetrics: buMetricsById.get(u.buId),
+        orgMetrics: orgMetricsById.get(u.orgId),
+      });
+      const status = resolvePersonBudgetStatus(effective.effectiveStatus, metrics.status);
+
+      if (parsed.budgetStatus && status !== parsed.budgetStatus) continue;
+      if (parsed.minSpendUsd !== undefined && metrics.monthlySpendUsd < parsed.minSpendUsd) continue;
+      if (parsed.maxSpendUsd !== undefined && metrics.monthlySpendUsd >= parsed.maxSpendUsd) continue;
+
+      exportRows.push({
+        user: u,
+        buName,
+        teamName,
+        metrics,
+        status,
+        limitingScope: effective.limitingScope,
+        activeKeyCount: activeKeyCountByUser.get(u.userId) ?? 0,
+      });
+    }
+
+    exportRows.sort((a, b) => {
+      switch (parsed.sortBy) {
+        case 'utilization_desc':
+          return (
+            b.metrics.utilizationPct - a.metrics.utilizationPct ||
+            b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+            a.user.displayName.localeCompare(b.user.displayName)
+          );
+        case 'requests_desc':
+          return (
+            b.metrics.requestCount - a.metrics.requestCount ||
+            b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd
+          );
+        case 'name_asc':
+          return a.user.displayName.localeCompare(b.user.displayName);
+        case 'spend_desc':
+        default:
+          return (
+            b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+            b.metrics.utilizationPct - a.metrics.utilizationPct ||
+            a.user.displayName.localeCompare(b.user.displayName)
+          );
+      }
+    });
+
+    const cappedRows = exportRows.slice(0, 25_000);
     const header = [
       'user_id',
       'display_name',
@@ -626,64 +886,65 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       'requests_mtd',
       'active_keys',
     ].join(',');
-    const lines: string[] = [header];
 
-    let currentPage = 1;
-    let totalPages = 1;
-    const maxPages = 250; // up to 25,000 users safely
-    while (currentPage <= totalPages && currentPage <= maxPages) {
-      const batch = await queryUsersWithMultiIdp(
-        services,
-        { ...parsed, page: currentPage, pageSize: 100 },
-        authUser,
-      );
-      totalPages = batch.totalPages;
-      for (const u of batch.items) {
-        lines.push(
-          [
-            u.userId,
-            u.displayName,
-            u.email,
-            u.role,
-            u.userStatus,
-            u.buName,
-            u.teamName,
-            u.status,
-            u.limitingScope ?? '',
-            u.monthlySpendUsd.toFixed(4),
-            u.policy.monthlyUncapped ? 'UNCAPPED' : u.effectiveLimitUsd.toFixed(2),
-            u.utilizationPct.toFixed(1),
-            u.dailySpendUsd.toFixed(4),
-            u.dailyLimitUsd !== null ? u.dailyLimitUsd.toFixed(2) : '',
-            u.requestCount,
-            u.activeKeyCount,
-          ]
-            .map(escapeCsv)
-            .join(','),
-        );
-      }
-      currentPage += 1;
-    }
-
-    const today = new Date().toISOString().slice(0, 10);
+    const today = now.toISOString().slice(0, 10);
     await recordAdminAudit(services, req, {
       action: 'logs.export',
       targetType: 'users_csv',
-      targetId: authUser?.role === 'team_manager'
-        ? authUser.teamId
-        : authUser?.role === 'bu_admin'
-          ? authUser.buId
-          : 'org',
-      summary: `Exported People & Budgets CSV (${lines.length - 1} rows)`,
+      targetId:
+        authUser?.role === 'team_manager'
+          ? authUser.teamId
+          : authUser?.role === 'bu_admin'
+            ? authUser.buId
+            : 'org',
+      summary: `Exported People & Budgets CSV (${cappedRows.length} rows)`,
       after: {
-        rows: lines.length - 1,
+        rows: cappedRows.length,
         buId: authUser?.role === 'bu_admin' ? authUser.buId : (parsed.buId ?? null),
         teamId: authUser?.role === 'team_manager' ? authUser.teamId : (parsed.teamId ?? null),
       },
     });
+
+    function* csvChunkGenerator(): Generator<string> {
+      yield `${header}\n`;
+      const BATCH_LINES = 250;
+      for (let i = 0; i < cappedRows.length; i += BATCH_LINES) {
+        const end = Math.min(i + BATCH_LINES, cappedRows.length);
+        const chunkLines: string[] = [];
+        for (let j = i; j < end; j += 1) {
+          const row = cappedRows[j];
+          chunkLines.push(
+            [
+              row.user.userId,
+              row.user.displayName,
+              row.user.email,
+              row.user.role,
+              row.user.status,
+              row.buName,
+              row.teamName,
+              row.status,
+              row.limitingScope ?? '',
+              row.metrics.monthlySpendUsd.toFixed(4),
+              row.metrics.policy.monthlyUncapped
+                ? 'UNCAPPED'
+                : row.metrics.effectiveLimitUsd.toFixed(2),
+              row.metrics.utilizationPct.toFixed(1),
+              row.metrics.dailySpendUsd.toFixed(4),
+              row.metrics.dailyLimitUsd !== null ? row.metrics.dailyLimitUsd.toFixed(2) : '',
+              row.metrics.requestCount,
+              row.activeKeyCount,
+            ]
+              .map(escapeCsv)
+              .join(','),
+          );
+        }
+        yield `${chunkLines.join('\n')}\n`;
+      }
+    }
+
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="agy-people-budgets-${today}.csv"`);
-    return reply.send(lines.join('\n') + '\n');
+    return reply.send(Readable.from(csvChunkGenerator()));
   });
 
   // Wave 3: Bulk CSV User & Budget Importer (org_admin / BU-scoped bu_admin)
@@ -829,6 +1090,22 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       let updatedCount = 0;
       let skippedCount = 0;
 
+      // Batch-fetch all existing users referenced in CSV once instead of N sequential lookups
+      const csvEmails = dataRows
+        .map((cols) =>
+          emailIdx >= 0 && emailIdx < cols.length
+            ? stripCsvFormulaPrefix(cols[emailIdx].trim()).toLowerCase()
+            : '',
+        )
+        .filter((e) => e.length > 0 && EMAIL_RE.test(e));
+      const existingUsersList =
+        csvEmails.length > 0
+          ? await services.repo.listUsersByIdsOrEmails({ emails: csvEmails })
+          : [];
+      const existingUserByEmail = new Map(
+        existingUsersList.map((u) => [u.email.toLowerCase(), u]),
+      );
+
       for (let i = 0; i < dataRows.length; i += 1) {
         const cols = dataRows[i];
         const rowNumber = i + 2; // 1-indexed line number including header
@@ -930,7 +1207,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           }
         }
 
-        const existingUser = await services.repo.getUserByEmail(email);
+        const existingUser = existingUserByEmail.get(email) ?? null;
 
         if (existingUser) {
           if (authUser?.role === 'bu_admin') {
@@ -1082,6 +1359,16 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (!dryRun && actions.length > 0) {
         const policiesToSync: BudgetPolicy[] = [];
         const usersToSync: User[] = [];
+        const litellmKeySyncTargets: Array<{ userId: string; policy: BudgetPolicy }> = [];
+
+        const updateActionUserIds = actions
+          .filter((a) => a.kind === 'update' && a.existingUser)
+          .map((a) => a.existingUser!.userId);
+        const existingPoliciesByUserId = new Map(
+          (
+            await services.repo.listBudgetPoliciesByScopeIds('user', updateActionUserIds)
+          ).map((p) => [p.scopeId, p]),
+        );
 
         for (const act of actions) {
           if (act.kind === 'create' && act.team) {
@@ -1125,9 +1412,10 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
                 : act.existingUser;
             usersToSync.push(updatedUser);
 
+            const existingPol = existingPoliciesByUserId.get(updatedUser.userId);
+            let effectivePol = existingPol ?? makeFallbackPolicy('user', updatedUser.userId);
             if (act.monthlyUsdLimit !== undefined || act.dailyUsdLimit !== undefined) {
-              const existingPol = await services.repo.getBudgetPolicy('user', updatedUser.userId);
-              const policy = await services.repo.upsertBudgetPolicy('user', updatedUser.userId, {
+              effectivePol = await services.repo.upsertBudgetPolicy('user', updatedUser.userId, {
                 monthlyUsdLimit:
                   act.monthlyUsdLimit ??
                   existingPol?.monthlyUsdLimit ??
@@ -1138,18 +1426,34 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
                     ? act.dailyUsdLimit
                     : (existingPol?.dailyUsdLimit ?? opsSettings.defaultUserDailyUsdLimit ?? 25),
                 downgradeMap: existingPol?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+                tpmLimit: existingPol?.tpmLimit ?? null,
+                rpmLimit: existingPol?.rpmLimit ?? null,
+                maxParallelRequests: existingPol?.maxParallelRequests ?? null,
+                allowedModelIds: existingPol?.allowedModelIds ?? null,
                 updatedBy: actorEmail,
               });
-              policiesToSync.push(policy);
+              policiesToSync.push(effectivePol);
+            }
+            if (
+              act.team !== undefined ||
+              act.monthlyUsdLimit !== undefined ||
+              act.dailyUsdLimit !== undefined
+            ) {
+              litellmKeySyncTargets.push({ userId: updatedUser.userId, policy: effectivePol });
             }
           }
         }
 
-        for (const pol of policiesToSync) {
-          await services.budgetEngine.syncPolicyToRedis(pol);
-        }
-        for (const u of usersToSync) {
-          await services.budgetEngine.syncUserIdentityToRedis(u);
+        await runInBatches(policiesToSync, BULK_CONCURRENCY_BATCH_SIZE, (pol) =>
+          services.budgetEngine.syncPolicyToRedis(pol),
+        );
+        await runInBatches(usersToSync, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
+          services.budgetEngine.syncUserIdentityToRedis(u),
+        );
+        if (litellmKeySyncTargets.length > 0) {
+          await runInBatches(litellmKeySyncTargets, BULK_CONCURRENCY_BATCH_SIZE, ({ userId, policy }) =>
+            syncUserKeyLimitsToLiteLlm(services, userId, policy),
+          );
         }
 
         await recordAdminAudit(services, req, {
@@ -1426,11 +1730,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     if (deleteResult.affectedUserIds.length > 0) {
-      const affectedUsers = (
-        await Promise.all(deleteResult.affectedUserIds.map((uid) => services.repo.getUser(uid)))
-      ).filter((u): u is User => u !== null);
-      await Promise.all(
-        affectedUsers.map((u) => services.budgetEngine.syncUserIdentityToRedis(u)),
+      const affectedUsers = await services.repo.listUsersByIdsOrEmails({
+        userIds: deleteResult.affectedUserIds,
+      });
+      await runInBatches(affectedUsers, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
+        services.budgetEngine.syncUserIdentityToRedis(u),
       );
     }
     await services.budgetEngine.deletePolicyFromRedis('bu', bu.buId);
@@ -1547,8 +1851,8 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         teamId: refreshed.teamId,
       });
       const activeTeamUsers = teamUsers.filter((u) => u.status === 'active');
-      await Promise.all(
-        activeTeamUsers.map((u) => services.budgetEngine.syncUserIdentityToRedis(u)),
+      await runInBatches(activeTeamUsers, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
+        services.budgetEngine.syncUserIdentityToRedis(u),
       );
 
       if (before.active && !refreshed.active) {
@@ -1719,11 +2023,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       if (deleteResult.affectedUserIds.length > 0) {
-        const affectedUsers = (
-          await Promise.all(deleteResult.affectedUserIds.map((uid) => services.repo.getUser(uid)))
-        ).filter((u): u is User => u !== null);
-        await Promise.all(
-          affectedUsers.map((u) => services.budgetEngine.syncUserIdentityToRedis(u)),
+        const affectedUsers = await services.repo.listUsersByIdsOrEmails({
+          userIds: deleteResult.affectedUserIds,
+        });
+        await runInBatches(affectedUsers, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
+          services.budgetEngine.syncUserIdentityToRedis(u),
         );
       }
       await services.budgetEngine.deletePolicyFromRedis('team', team.teamId);
@@ -2620,10 +2924,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     const nextMonthlyUncapped = Boolean(input.monthlyUncapped);
 
     if (input.dryRun === true) {
-      const [opsSettings, existingPolicies] = await Promise.all([
+      const [opsSettings, existingPolicyList] = await Promise.all([
         services.repo.getOpsSettings(),
-        Promise.all(targetUsers.map((u) => services.repo.getBudgetPolicy('user', u.userId))),
+        services.repo.listBudgetPoliciesByScopeIds(
+          'user',
+          targetUsers.map((u) => u.userId),
+        ),
       ]);
+      const existingPolicyByUserId = new Map(existingPolicyList.map((p) => [p.scopeId, p]));
       const defaultMonthly = opsSettings.defaultUserMonthlyUsdLimit ?? 100;
       const defaultDaily = opsSettings.defaultUserDailyUsdLimit ?? null;
       let customCapsOverriddenCount = 0;
@@ -2640,7 +2948,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
       for (let i = 0; i < targetUsers.length; i += 1) {
         const u = targetUsers[i];
-        const existing = existingPolicies[i];
+        const existing = existingPolicyByUserId.get(u.userId) ?? null;
         const curMonthly = existing?.monthlyUsdLimit ?? defaultMonthly;
         const curUncapped = Boolean(existing?.monthlyUncapped);
         const curDaily = existing?.dailyUsdLimit ?? null;
@@ -2688,11 +2996,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     const actorEmail = resolveActorEmail(req, 'ops-admin');
-    let updatedCount = 0;
-    let syncedRedisCount = 0;
+    const existingPolicyList = await services.repo.listBudgetPoliciesByScopeIds(
+      'user',
+      targetUsers.map((u) => u.userId),
+    );
+    const existingPolicyByUserId = new Map(existingPolicyList.map((p) => [p.scopeId, p]));
 
+    const savedTargets: Array<{ userId: string; policy: BudgetPolicy }> = [];
     for (const u of targetUsers) {
-      const existing = await services.repo.getBudgetPolicy('user', u.userId);
+      const existing = existingPolicyByUserId.get(u.userId);
       const nextDaily = resolveNextDaily(existing?.dailyUsdLimit);
       const saved = await services.repo.upsertBudgetPolicy('user', u.userId, {
         monthlyUsdLimit: nextMonthlyLimit,
@@ -2709,10 +3021,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         allowedModelIds: existing?.allowedModelIds ?? null,
         updatedBy: actorEmail,
       });
-      updatedCount += 1;
-      await services.budgetEngine.syncPolicyToRedis(saved);
-      syncedRedisCount += 1;
+      savedTargets.push({ userId: u.userId, policy: saved });
     }
+
+    await runInBatches(savedTargets, BULK_CONCURRENCY_BATCH_SIZE, async ({ userId, policy }) => {
+      await services.budgetEngine.syncPolicyToRedis(policy);
+      await syncUserKeyLimitsToLiteLlm(services, userId, policy);
+    });
+    const updatedCount = savedTargets.length;
+    const syncedRedisCount = savedTargets.length;
 
     await recordAdminAudit(services, req, {
       action: 'budget.bulk_apply',

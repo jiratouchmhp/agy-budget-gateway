@@ -72,6 +72,7 @@ function PersonalKeys({ user, models, keys, onKeysChanged, connection, copy, for
   const [busy, setBusy] = useState(false);
   const [made, setMade] = useState<IssueKeyResponse | null>(null);
   const [os, setOs] = useState<ManualOs>('unix');
+  const [showAllKeys, setShowAllKeys] = useState(false);
   const failed = (title: string, err: unknown) =>
     pushToast({ variant: 'error', title, description: err instanceof Error ? err.message : tp.toastTryAgain });
 
@@ -201,14 +202,26 @@ function PersonalKeys({ user, models, keys, onKeysChanged, connection, copy, for
       </div>
 
       <div>
-        <p className="text-small font-semibold text-ink">
-          {tp.legacyIssuedListTitle} ({keys.length})
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-small font-semibold text-ink">
+            {tp.legacyIssuedListTitle} ({keys.length})
+          </p>
+          {keys.length > 5 ? (
+            <button
+              type="button"
+              data-testid="portal-toggle-all-legacy-keys"
+              onClick={() => setShowAllKeys((prev) => !prev)}
+              className="text-small font-medium text-plot hover:underline"
+            >
+              {showAllKeys ? 'Show less' : `Show all (${keys.length})`}
+            </button>
+          ) : null}
+        </div>
         {keys.length === 0 ? (
           <p className="mt-1 text-small text-muted">{tp.legacyIssuedEmpty}</p>
         ) : (
           <ul className="mt-1 divide-y divide-line text-small">
-            {keys.slice(0, 5).map((k) => (
+            {(showAllKeys ? keys : keys.slice(0, 5)).map((k) => (
               <li key={k.keyId} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                 <span className="flex min-w-0 flex-wrap items-center gap-2">
                   <TerminalSquare className="size-4 text-muted" strokeWidth={1.75} aria-hidden="true" />

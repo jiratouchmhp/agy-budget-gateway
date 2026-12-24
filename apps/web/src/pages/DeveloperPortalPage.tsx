@@ -53,16 +53,18 @@ export function DeveloperPortalPage() {
     [copy, format],
   );
 
+  const canRequestTopUp = role !== 'finops_viewer' && role !== 'security_auditor';
+
   // Links from the command line, the editor extension and "over budget" answers open the request form.
   const { action, scope } = route.params;
   useEffect(() => {
     if (!me) return;
     const asked = topUpFromAddress({ action, scope }, window.location.hash);
     if (!asked) return;
-    setTopUp(myTopUpTarget(me, asked.kind));
+    if (canRequestTopUp) setTopUp(myTopUpTarget(me, asked.kind));
     if (action || scope) setParams({ action: undefined, scope: undefined });
     if (asked.fromHash) window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
-  }, [me, action, scope, setParams]);
+  }, [me, canRequestTopUp, action, scope, setParams]);
 
   const profile = manifest?.deploymentProfile ?? me?.deploymentProfile ?? capabilities.deploymentProfile ?? 'enterprise';
   const keysAllowed =
@@ -127,7 +129,7 @@ export function DeveloperPortalPage() {
               userId={user.userId}
               initial={devices}
               max={me.maxDevicesPerUser ?? capabilities.maxDevicesPerUser ?? 2}
-              canDisconnect={role !== 'finops_viewer'}
+              canDisconnect={role !== 'finops_viewer' && role !== 'security_auditor'}
               onChanged={() => void load(true, user.userId)}
             />
           ) : null}
@@ -174,7 +176,7 @@ export function DeveloperPortalPage() {
                 </div>
               ) : null}
               <PortalLocaleToggle locale={locale} onChange={setLocale} />
-              {me ? (
+              {me && canRequestTopUp ? (
                 <button
                   type="button"
                   id="portal-request-topup-btn"

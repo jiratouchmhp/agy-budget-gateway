@@ -12,7 +12,7 @@ on:
         type: string
         default: ""
       pinned_broker_hosts:
-        description: "Optional comma-separated compile-time PinnedBrokerHosts allowlist (e.g. ai.agency.go.th,*.go.th)"
+        description: "Optional comma-separated compile-time PinnedBrokerHosts allowlist (e.g. ai.example.com,*.example.com)"
         required: false
         type: string
         default: ""
@@ -22,7 +22,7 @@ on:
         type: string
         default: ""
       winget_package_id:
-        description: "Winget PackageIdentifier (default: Antigravity.AgyConnect; override via AGY_WINGET_PACKAGE_ID or input, e.g. ThailandGov.AgyConnect)"
+        description: "Winget PackageIdentifier (default: Antigravity.AgyConnect; override via AGY_WINGET_PACKAGE_ID or input, e.g. Contoso.AgyConnect)"
         required: false
         type: string
         default: ""
@@ -539,18 +539,41 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/linux-signing-key.asc"
 
       - name: Build and verify Antigravity IDE extension (.vsix)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/release-dist"
+          python3 - "${RELEASE_VERSION}" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          release_version = sys.argv[1].strip()
+          pkg_path = pathlib.Path("client/agy-connect-vscode/package.json")
+          pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+          if release_version and pkg.get("version") != release_version:
+              pkg["version"] = release_version
+              pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+              print(f"[OK] Synced client/agy-connect-vscode/package.json version -> {release_version}")
+          else:
+              print(f"[OK] client/agy-connect-vscode/package.json already at {pkg.get('version')}")
+          PY
           node --test client/agy-connect-vscode/test/extension.test.mjs
           node client/agy-connect-vscode/scripts/build_vsix.mjs --out "${DIST_DIR}/agy-connect.vsix"
-          python3 - "${DIST_DIR}/agy-connect.vsix" <<'PY'
-          import sys, zipfile
+          python3 - "${DIST_DIR}/agy-connect.vsix" "${RELEASE_VERSION}" <<'PY'
+          import json, sys, zipfile
           with zipfile.ZipFile(sys.argv[1], "r") as zf:
               assert zf.testzip() is None
               names = set(zf.namelist())
               assert "extension.vsixmanifest" in names and "extension/src/extension.js" in names
-              print(f"[OK] Verified release VSIX ({len(names)} entries)")
+              pkg = json.loads(zf.read("extension/package.json").decode("utf-8"))
+              expected_ver = sys.argv[2].strip()
+              if expected_ver:
+                  assert pkg.get("version") == expected_ver, f"VSIX version mismatch: {pkg.get('version')} != {expected_ver}"
+                  manifest_xml = zf.read("extension.vsixmanifest").decode("utf-8")
+                  assert f'Version="{expected_ver}"' in manifest_xml, f"extension.vsixmanifest missing Version={expected_ver}"
+              print(f"[OK] Verified release VSIX v{pkg.get('version')} ({len(names)} entries)")
           PY
 
       - name: Generate unified SHA256SUMS & render Winget / Homebrew manifests
@@ -601,9 +624,9 @@ jobs:
               if len(parts) >= 2:
                   sums[parts[1].lstrip("*")] = parts[0].lower()
 
-          winget_tpl_path = pathlib.Path("packaging/winget/AgyConnect.yaml")
+          winget_tpl_path = pathlib.Path("packaging/winget/Antigravity.AgyConnect.yaml")
           if not winget_tpl_path.exists():
-              winget_tpl_path = pathlib.Path("packaging/winget/ThailandGov.AgyConnect.yaml")
+              winget_tpl_path = pathlib.Path("packaging/winget/AgyConnect.yaml")
           winget_tpl = winget_tpl_path.read_text(encoding="utf-8")
           winget_out = (
               winget_tpl

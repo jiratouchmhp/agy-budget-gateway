@@ -6,6 +6,7 @@ import { formatDisplayCurrency, pluralize } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
 import { Face } from '../ui/Face';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import type { DirectoryPerson, FlatTeam } from './budgetsUtils';
 
 export interface BulkApplyCapDrawerProps {
@@ -324,31 +325,35 @@ export function BulkApplyCapDrawer({
             <label htmlFor="bulk-parent-id" className="ledger-label">
               {targetType === 'users_in_team' ? 'Team' : 'Business unit'}
             </label>
-            <select
+            <SearchableSelect
               id="bulk-parent-id"
+              testId="bulk-parent-id"
+              ariaLabel={targetType === 'users_in_team' ? 'Team' : 'Business unit'}
               value={parentId}
-              onChange={(e) => {
-                setParentId(e.target.value);
+              onChange={(next) => {
+                setParentId(next);
                 setPreview(null);
               }}
-              required
-              className="ledger-input"
-            >
-              {targetType === 'users_in_team'
-                ? manageableTeams
-                    .filter((t) => !isTeamManager || t.teamId === userTeamId)
-                    .map((t) => (
-                      <option key={t.teamId} value={t.teamId}>
-                        {t.name} ({t.buName} · {pluralize(t.userCount, 'person', 'people')})
-                      </option>
-                    ))
-                : manageableUnits.map((u) => (
-                    <option key={u.buId} value={u.buId}>
-                      {u.name} ({pluralize(u.teamCount, 'team')} ·{' '}
-                      {pluralize(u.userCount, 'person', 'people')})
-                    </option>
-                  ))}
-            </select>
+              options={
+                targetType === 'users_in_team'
+                  ? manageableTeams
+                      .filter((t) => !isTeamManager || t.teamId === userTeamId)
+                      .map((t) => ({
+                        value: t.teamId,
+                        label: `${t.name} (${t.buName})`,
+                        hint: pluralize(t.userCount, 'person', 'people'),
+                        searchText: `${t.name} ${t.buName} ${t.teamId}`,
+                      }))
+                  : manageableUnits.map((u) => ({
+                      value: u.buId,
+                      label: u.name,
+                      hint: `${pluralize(u.teamCount, 'team')} · ${pluralize(u.userCount, 'person', 'people')}`,
+                      searchText: `${u.name} ${u.buId}`,
+                    }))
+              }
+              placeholder={targetType === 'users_in_team' ? 'Choose a team…' : 'Choose a unit…'}
+              searchPlaceholder={targetType === 'users_in_team' ? 'Search teams…' : 'Search units…'}
+            />
           </div>
         )}
 

@@ -11,12 +11,17 @@ export interface Plan {
 
 export type PresetId = 'balanced' | 'stronger' | 'cache';
 
-const CHEAP_MODEL = 'gemini-4-hydrogen';
+export function pickDefaultEconomyTargetId(baseline: WhatIfBaseline): string {
+  const candidates = [...(baseline.targetEconomyModels ?? [])].sort(
+    (a, b) => a.outputUsdPer1m - b.outputUsdPer1m || a.inputUsdPer1m - b.inputUsdPer1m,
+  );
+  return candidates[0]?.modelId ?? baseline.models[0]?.modelId ?? '';
+}
 
 export function firstPlan(baseline: WhatIfBaseline): Plan {
   return {
     shiftPct: 30,
-    targetModelId: baseline.targetEconomyModels.find((m) => m.modelId === CHEAP_MODEL)?.modelId ?? baseline.targetEconomyModels[0]?.modelId ?? CHEAP_MODEL,
+    targetModelId: pickDefaultEconomyTargetId(baseline),
     cachePct: Math.min(85, Math.max(Math.round(baseline.currentCacheHitRatePct), 70)),
     reasoningPct: 20,
     capOn: false,

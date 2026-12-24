@@ -19,6 +19,7 @@ const messageOf = (err: unknown) => (err instanceof Error ? err.message : 'Pleas
 export function GuardrailsPage() {
   const { can, capabilities, tree, reloadTree } = useSession();
   const canEdit = can.canManageSettingsAndGuardrails || capabilities.authMode === 'dev_open';
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const org = tree?.organizations[0] ?? null;
 
   const [settings, setSettings] = useState<OpsSettings | null>(null);
@@ -76,7 +77,7 @@ export function GuardrailsPage() {
             <BudgetSafetyCard {...card} org={org} models={models} />
             <ApprovalsCard {...card} />
             <SpendAlertsCard {...card} />
-            <KeyPolicyCard {...card} />
+            {!modelGardenMaasOnly ? <KeyPolicyCard {...card} /> : null}
           </>
         ) : error ? (
           <div data-span={4} style={{ '--span': 4 } as CSSProperties}>

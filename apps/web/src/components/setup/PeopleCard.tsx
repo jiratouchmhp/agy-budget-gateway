@@ -1,6 +1,6 @@
 import type { OnboardingHierarchySummary } from '@agy/shared';
 import { Search, Users } from 'lucide-react';
-import { formatCurrency, formatRoleLabel } from '../../utils/format';
+import { formatDisplayCurrency, formatRoleLabel } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { UserStatusTag } from '../StatusTag';
 import { Card } from '../ui/Card';
@@ -29,7 +29,7 @@ export function PeopleCard({
         email: u.email,
         team: `${u.teamName} (${u.buName})`,
         role: u.role,
-        cap: u.monthlyUncapped ? 'No cap' : formatCurrency(u.effectiveLimitUsd, 0),
+        cap: u.monthlyUncapped ? 'No cap' : formatDisplayCurrency(u.effectiveLimitUsd, { decimals: 0 }),
         status: u.userStatus,
       }))
     : (summary?.users ?? [])

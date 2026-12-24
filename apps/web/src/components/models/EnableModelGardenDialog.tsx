@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   EnableModelGardenModelResponse,
   EnableModelGardenStatus,
@@ -396,6 +396,7 @@ export function evaluateEnablementSubmitState(input: {
   confirmDataSharingConsent: boolean;
   submitting: boolean;
   resultStatus?: EnableModelGardenStatus | null;
+  effectiveEnablementStatus?: ModelGardenEnablementStatus;
 }): EnablementSubmitState {
   const selectedStepCount =
     Number(input.acceptEula) + Number(input.enablePartnerService) + Number(input.enableDataSharing);
@@ -403,10 +404,14 @@ export function evaluateEnablementSubmitState(input: {
   const consentSatisfied = !requiresConsent || input.confirmDataSharingConsent;
   const canSubmit =
     input.canEnableInApp && !input.submitting && selectedStepCount > 0 && consentSatisfied;
+  const alreadyEnabled =
+    input.effectiveEnablementStatus === 'enabled' || input.effectiveEnablementStatus === 'ready_1p';
+  const needsManualFallback = selectedStepCount === 0 && !alreadyEnabled;
   const showConsoleFallback =
     !input.canEnableInApp ||
     input.resultStatus === 'console_action_required' ||
-    input.resultStatus === 'permission_denied';
+    input.resultStatus === 'permission_denied' ||
+    needsManualFallback;
 
   return {
     selectedStepCount,
@@ -468,6 +473,16 @@ export function EnableModelGardenDialog({
   const [result, setResult] = useState<EnableModelGardenModelResponse | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
   const [runningFollowUp, setRunningFollowUp] = useState(false);
+  const statusAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusAbortRef.current?.abort();
+    };
+  }, []);
 
   const effectiveProjectId =
     liveStatus?.projectId ?? target?.projectId ?? capabilities.gcpProjectId ?? null;
@@ -521,19 +536,27 @@ export function EnableModelGardenDialog({
 
   const loadStatus = useCallback(
     async (t: EnableModelGardenTarget) => {
+      statusAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      statusAbortRef.current = ctrl;
       setLoadingStatus(true);
       setStatusError(null);
       try {
-        const res = await getModelGardenStatus({
-          publisher: t.publisher,
-          modelSlug: t.modelSlug,
-          location: t.location || 'global',
-          projectId: t.projectId || undefined,
-          partnerServiceName: t.partnerServiceName || undefined,
-        });
+        const res = await getModelGardenStatus(
+          {
+            publisher: t.publisher,
+            modelSlug: t.modelSlug,
+            location: t.location || 'global',
+            projectId: t.projectId || undefined,
+            partnerServiceName: t.partnerServiceName || undefined,
+          },
+          { signal: ctrl.signal },
+        );
+        if (!mountedRef.current || ctrl.signal.aborted) return;
         setLiveStatus(res);
         applyRecommendedSelections(t, res);
       } catch (err) {
+        if (!mountedRef.current || ctrl.signal.aborted) return;
         setStatusError(
           err instanceof Error
             ? err.message
@@ -541,7 +564,9 @@ export function EnableModelGardenDialog({
         );
         applyRecommendedSelections(t, null);
       } finally {
-        setLoadingStatus(false);
+        if (mountedRef.current && !ctrl.signal.aborted) {
+          setLoadingStatus(false);
+        }
       }
     },
     [applyRecommendedSelections],
@@ -549,6 +574,7 @@ export function EnableModelGardenDialog({
 
   useEffect(() => {
     if (!open || !target) {
+      statusAbortRef.current?.abort();
       setLiveStatus(null);
       setStatusError(null);
       setResult(null);
@@ -562,6 +588,9 @@ export function EnableModelGardenDialog({
     setCopiedCli(false);
     applyRecommendedSelections(target, null);
     void loadStatus(target);
+    return () => {
+      statusAbortRef.current?.abort();
+    };
   }, [open, target, applyRecommendedSelections, loadStatus]);
 
   const submitState = evaluateEnablementSubmitState({
@@ -572,9 +601,12 @@ export function EnableModelGardenDialog({
     confirmDataSharingConsent,
     submitting,
     resultStatus: result?.status ?? null,
+    effectiveEnablementStatus,
   });
 
   if (!open || !target) return null;
+
+  const publisherLabel = formatProviderLabel(target.provider ?? target.publisher);
 
   const succeeded = Boolean(
     result?.ok && (result.status === 'enabled' || result.status === 'already_enabled'),
@@ -801,10 +833,12 @@ export function EnableModelGardenDialog({
                     <Chip tone="good" icon={CheckCircle2}>
                       Enabled
                     </Chip>
-                  ) : (
+                  ) : liveStatus?.partnerServiceEnabled === false ? (
                     <Chip tone="warn" icon={AlertTriangle}>
                       Disabled
                     </Chip>
+                  ) : (
+                    <Chip tone="plain">Unknown</Chip>
                   )
                 ) : (
                   <Chip tone="plain">Not required</Chip>
@@ -839,7 +873,7 @@ export function EnableModelGardenDialog({
                   {liveStatus.dataSharingEnabledProvider}
                 </p>
               ) : needsDataSharingOption ? (
-                <p className="mt-1 truncate font-code text-caption text-muted">Anthropic</p>
+                <p className="mt-1 truncate font-code text-caption text-muted">{publisherLabel}</p>
               ) : null}
             </div>
           </div>
@@ -913,14 +947,14 @@ export function EnableModelGardenDialog({
                   />
                   <span className="min-w-0">
                     <span className="block font-semibold text-ink">
-                      Enable Publisher Data Sharing (Anthropic)
+                      Enable Publisher Data Sharing ({publisherLabel})
                     </span>
                     <span className="block text-caption text-mid">
                       Sets{' '}
                       <code className="font-code">
-                        PublisherModelConfig.data_sharing_enabled_provider = ANTHROPIC
+                        PublisherModelConfig.data_sharing_enabled_provider
                       </code>{' '}
-                      in {effectiveLocation} while preserving existing logging settings.
+                      for {publisherLabel} in {effectiveLocation} while preserving existing logging settings.
                     </span>
                   </span>
                 </label>
@@ -945,7 +979,7 @@ export function EnableModelGardenDialog({
                       </span>
                       <span className="mt-0.5 block text-small text-ink">
                         I confirm our organization approves sharing prompts/responses for this model
-                        with Anthropic under Vertex AI Model Garden terms.
+                        with {publisherLabel} under Vertex AI Model Garden terms.
                       </span>
                     </span>
                   </label>
@@ -955,8 +989,9 @@ export function EnableModelGardenDialog({
 
             {!showEulaOption && !showPartnerServiceOption && !needsDataSharingOption ? (
               <p className="text-small text-mid">
-                No pending Vertex AI enablement steps were detected for this model. You can close
-                this dialog and run Test &amp; Activate directly.
+                {effectiveEnablementStatus === 'enabled' || effectiveEnablementStatus === 'ready_1p'
+                  ? 'No pending Vertex AI enablement steps were detected for this model. You can close this dialog and run Test & Activate directly.'
+                  : `Automated in-app enablement steps are not available for ${publisherLabel}. Use the Google Cloud Console link or CLI command below to enable this model.`}
               </p>
             ) : null}
           </div>

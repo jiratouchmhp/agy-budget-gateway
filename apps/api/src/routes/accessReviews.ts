@@ -3,12 +3,16 @@ import { z } from 'zod';
 import {
   AccessReviewCampaignStatusSchema,
   AccessReviewScopeTypeSchema,
+  BulkDecideAccessReviewItemsInputSchema,
   CreateAccessReviewCampaignInputSchema,
+  ListAccessReviewItemsQuerySchema,
   UserRoleSchema,
   type AccessReviewItem,
   type AccessReviewItemDecision,
   type AccessReviewScopeType,
   type AccessReviewWithItems,
+  type BulkDecideAccessReviewItemsResponse,
+  type PaginatedAccessReviewItemsResponse,
   type User,
   type UserRole,
 } from '@agy/shared';
@@ -89,28 +93,46 @@ function assertWriteAccess(
   return { allowed: true, authUser };
 }
 
+async function enrichItemsWithCaps(
+  services: AppServices,
+  items: readonly AccessReviewItem[],
+): Promise<EnrichedAccessReviewItem[]> {
+  if (items.length === 0) return [];
+  const policies = await services.repo.listBudgetPoliciesByScopeIds(
+    'user',
+    items.map((i) => i.userId),
+  );
+  const userPolicyById = new Map(policies.map((p) => [p.scopeId, p]));
+
+  return items.map((item) => {
+    const pol = userPolicyById.get(item.userId);
+    return {
+      ...item,
+      monthlyUsdLimit: pol ? pol.monthlyUsdLimit : null,
+      monthlyUncapped: pol ? Boolean(pol.monthlyUncapped) : false,
+    };
+  });
+}
+
 async function enrichReviewItemsWithCaps(
   services: AppServices,
   review: AccessReviewWithItems,
 ): Promise<EnrichedAccessReviewWithItems> {
-  const policies = await services.repo.listBudgetPolicies();
-  const userPolicyById = new Map(
-    policies
-      .filter((p) => p.scopeType === 'user')
-      .map((p) => [p.scopeId, p]),
-  );
-
   return {
     ...review,
-    items: review.items.map((item) => {
-      const pol = userPolicyById.get(item.userId);
-      return {
-        ...item,
-        monthlyUsdLimit: pol ? pol.monthlyUsdLimit : null,
-        monthlyUncapped: pol ? Boolean(pol.monthlyUncapped) : false,
-      };
-    }),
+    items: await enrichItemsWithCaps(services, review.items),
   };
+}
+
+function normalizeReviewItemStatusFilter(
+  raw: string | undefined,
+): AccessReviewItemDecision | 'all' | 'decided' | undefined {
+  if (!raw || raw === 'all') return undefined;
+  if (raw === 'pending' || raw === 'decided') return raw;
+  if (raw === 'certify' || raw === 'certified') return 'certify';
+  if (raw === 'revoke' || raw === 'revoked') return 'revoke';
+  if (raw === 'downgrade' || raw === 'demoted' || raw === 'role_downgraded') return 'downgrade';
+  return undefined;
 }
 
 export function registerAccessReviewRoutes(app: FastifyInstance, services: AppServices): void {
@@ -260,34 +282,10 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
         ? activeUsers.filter((u) => u.orgId === scopeId)
         : activeUsers;
 
-    const nowMs = Date.now();
-    const allKeys = await services.repo.listIssuedKeys();
-    const activeDevices: Array<{ userId: string; status: string }> = [];
-    let devPage = 1;
-    let devTotalPages = 1;
-    while (devPage <= devTotalPages && devPage <= 100) {
-      const batch = await services.repo.listEnrolledDevices({
-        status: 'active',
-        page: devPage,
-        pageSize: 200,
-      });
-      activeDevices.push(...batch.items);
-      devTotalPages = batch.totalPages;
-      devPage += 1;
-    }
-
-    const activeKeyCountByUser = new Map<string, number>();
-    for (const k of allKeys) {
-      if (!k.revokedAt && Date.parse(k.expiresAt) > nowMs) {
-        activeKeyCountByUser.set(k.userId, (activeKeyCountByUser.get(k.userId) ?? 0) + 1);
-      }
-    }
-    const activeDeviceCountByUser = new Map<string, number>();
-    for (const d of activeDevices) {
-      if (d.status === 'active') {
-        activeDeviceCountByUser.set(d.userId, (activeDeviceCountByUser.get(d.userId) ?? 0) + 1);
-      }
-    }
+    const [activeKeyCountByUser, activeDeviceCountByUser] = await Promise.all([
+      services.repo.countActiveKeysByUser(),
+      services.repo.countActiveDevicesByUser(),
+    ]);
 
     const itemSeeds: CreateAccessReviewItemSeed[] = scopedActiveUsers.map((u) => ({
       userId: u.userId,
@@ -373,6 +371,304 @@ export function registerAccessReviewRoutes(app: FastifyInstance, services: AppSe
       }
 
       return enrichReviewItemsWithCaps(services, review);
+    },
+  );
+
+  // High-scale server-paginated items endpoint for 1,000-10,000+ user access certification campaigns
+  app.get<{ Params: { reviewId: string } }>(
+    '/api/v1/access-reviews/:reviewId/items',
+    async (req, reply) => {
+      const auth = assertReadAccess(req, reply);
+      if (!auth.allowed) return;
+
+      const query = parseOrReply(ListAccessReviewItemsQuerySchema, req.query ?? {}, reply);
+      if (!query) return;
+
+      const campaign = await services.repo.getAccessReviewCampaign(req.params.reviewId);
+      if (!campaign) {
+        return reply.code(404).send({
+          error: `Access review campaign '${req.params.reviewId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+
+      let buFilter: string | undefined;
+      if (auth.authUser?.role === 'bu_admin') {
+        if (campaign.scopeType === 'bu' && campaign.scopeId !== auth.authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins cannot inspect access reviews outside their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (campaign.scopeType === 'team') {
+          const team = await services.repo.getTeam(campaign.scopeId);
+          if (team && team.buId !== auth.authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins cannot inspect access reviews outside their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+        }
+        buFilter = auth.authUser.buId;
+      }
+
+      const statusFilter = normalizeReviewItemStatusFilter(query.status ?? query.decision);
+      const searchFilter = (query.search || query.q || '').trim() || undefined;
+
+      const pageRes = await services.repo.listAccessReviewItems(campaign.reviewId, {
+        buId: buFilter,
+        status: statusFilter,
+        search: searchFilter,
+        page: query.page,
+        pageSize: query.pageSize,
+      });
+
+      const enrichedItems = await enrichItemsWithCaps(services, pageRes.items);
+      const response: PaginatedAccessReviewItemsResponse = {
+        review: campaign,
+        items: enrichedItems,
+        total: pageRes.total,
+        page: pageRes.page,
+        pageSize: pageRes.pageSize,
+        totalPages: pageRes.totalPages,
+        ...(!buFilter
+          ? {
+              counts: {
+                pending: campaign.pendingItems,
+                certify: campaign.certifiedItems,
+                downgrade: campaign.downgradedItems,
+                revoke: campaign.revokedItems,
+              },
+            }
+          : {}),
+      };
+      return response;
+    },
+  );
+
+  // Bulk certification decision for up to 500 access review items (org_admin / BU-scoped bu_admin)
+  app.post<{ Params: { reviewId: string } }>(
+    '/api/v1/access-reviews/:reviewId/items/bulk-decide',
+    async (req, reply) => {
+      const auth = assertWriteAccess(req, reply);
+      if (!auth.allowed) return;
+
+      const input = parseOrReply(BulkDecideAccessReviewItemsInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+
+      const campaign = await services.repo.getAccessReviewCampaign(req.params.reviewId);
+      if (!campaign) {
+        return reply.code(404).send({
+          error: `Access review campaign '${req.params.reviewId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+
+      if (campaign.status === 'completed' || campaign.status === 'canceled') {
+        return reply.code(409).send({
+          error: `Access review campaign '${campaign.reviewId}' is already '${campaign.status}' and cannot be modified`,
+          code: 'ACCESS_REVIEW_CLOSED',
+        });
+      }
+
+      if (input.decision === 'downgrade') {
+        const nextRole: UserRole = input.newRole ?? 'developer';
+        if (nextRole === 'org_admin') {
+          return reply.code(400).send({
+            error: 'Downgrade decision cannot assign the org_admin role',
+            code: 'INVALID_ROLE_DOWNGRADE',
+          });
+        }
+      }
+
+      const foundItems = await services.repo.getAccessReviewItemsByIds(
+        campaign.reviewId,
+        input.itemIds,
+      );
+      const itemById = new Map(foundItems.map((i) => [i.itemId, i]));
+
+      // Validate BU scope & role-escalation before applying any mutations
+      if (auth.authUser?.role === 'bu_admin') {
+        for (const item of foundItems) {
+          if (item.buId !== auth.authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins can only decide access review items within their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+          if (item.currentRole === 'org_admin' && input.decision !== 'certify') {
+            return reply.code(403).send({
+              error: 'BU admins cannot demote or revoke organization administrators',
+              code: 'FORBIDDEN_ROLE_ESCALATION',
+            });
+          }
+        }
+      }
+
+      const actorEmail = resolveActorEmail(req, 'ops-admin');
+      const decisionNote = input.rationale ?? input.decisionNote ?? null;
+      const targetRole: UserRole | null =
+        input.decision === 'downgrade' ? (input.newRole ?? 'developer') : null;
+
+      let updatedCount = 0;
+      let revokedKeysCount = 0;
+      let revokedDevicesCount = 0;
+      const skipped: Array<{ itemId: string; reason: string }> = [];
+      const decidedItemIds: string[] = [];
+
+      for (const reqItemId of input.itemIds) {
+        const item = itemById.get(reqItemId);
+        if (!item) {
+          skipped.push({ itemId: reqItemId, reason: 'not_found' });
+          continue;
+        }
+        if (item.decision !== 'pending') {
+          skipped.push({ itemId: item.itemId, reason: 'already_decided' });
+          continue;
+        }
+
+        const targetUser = await services.repo.getUser(item.userId);
+        if (input.decision === 'downgrade' && targetUser && targetRole) {
+          if (
+            await wouldLeaveZeroActiveOrgAdmins(
+              services,
+              targetUser.userId,
+              targetRole,
+              targetUser.status,
+            )
+          ) {
+            skipped.push({ itemId: item.itemId, reason: 'last_org_admin_protected' });
+            continue;
+          }
+          const updatedUser = await services.repo.updateUser(targetUser.userId, {
+            role: targetRole,
+          });
+          await services.repo.bumpUserSessionVersion(targetUser.userId);
+          if (updatedUser) {
+            await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
+          }
+        } else if (input.decision === 'revoke') {
+          if (auth.authUser && auth.authUser.userId === item.userId) {
+            skipped.push({ itemId: item.itemId, reason: 'self_offboard_forbidden' });
+            continue;
+          }
+          if (targetUser) {
+            if (
+              await wouldLeaveZeroActiveOrgAdmins(
+                services,
+                targetUser.userId,
+                targetUser.role,
+                'suspended',
+              )
+            ) {
+              skipped.push({ itemId: item.itemId, reason: 'last_org_admin_protected' });
+              continue;
+            }
+            const suspended = await services.repo.updateUser(targetUser.userId, {
+              status: 'suspended',
+              statusSource: 'admin',
+            });
+            await services.repo.bumpUserSessionVersion(targetUser.userId);
+            const revokedDevices = await services.repo.revokeAllDevicesForUser(
+              targetUser.userId,
+              'access_review_revoked',
+            );
+            revokedDevicesCount += revokedDevices.length;
+            await services.budgetEngine.revokeUserInRedis(
+              targetUser.userId,
+              revokedDevices.map((d) => d.deviceId),
+            );
+            if (suspended) {
+              await services.budgetEngine.syncUserIdentityToRedis(suspended);
+            }
+            const revokedKeys = await services.repo.revokeAllUserKeys(
+              targetUser.userId,
+              'access_review_revoked',
+            );
+            revokedKeysCount += revokedKeys.length;
+            for (const k of revokedKeys) {
+              try {
+                await services.litellmClient.deleteKey(k.litellmKeyHash);
+              } catch (err) {
+                req.log.warn(
+                  {
+                    userId: targetUser.userId,
+                    keyId: k.keyId,
+                    err: err instanceof Error ? err.message : String(err),
+                  },
+                  'Non-fatal LiteLLM /key/delete failure during bulk access review revocation',
+                );
+              }
+            }
+          }
+        }
+
+        try {
+          const saved = await services.repo.decideAccessReviewItem(
+            campaign.reviewId,
+            item.itemId,
+            {
+              decision: input.decision,
+              newRole: targetRole,
+              reviewerEmail: actorEmail,
+              decisionNote,
+            },
+          );
+          if (saved) {
+            updatedCount += 1;
+            decidedItemIds.push(saved.itemId);
+          } else {
+            skipped.push({ itemId: item.itemId, reason: 'not_found' });
+          }
+        } catch (err) {
+          const conflictCode = (err as { code?: unknown })?.code;
+          if (conflictCode === 'ACCESS_REVIEW_CLOSED') {
+            return reply.code(409).send({
+              error: err instanceof Error ? err.message : 'Access review campaign is closed',
+              code: 'ACCESS_REVIEW_CLOSED',
+            });
+          }
+          if (conflictCode === 'ACCESS_REVIEW_ITEM_ALREADY_DECIDED') {
+            skipped.push({ itemId: item.itemId, reason: 'already_decided' });
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const updatedCampaign = await services.repo.getAccessReviewCampaign(campaign.reviewId);
+
+      await recordAdminAudit(services, req, {
+        action: 'access_review.items_bulk_decided',
+        targetType: 'access_review',
+        targetId: campaign.reviewId,
+        buId: auth.authUser?.role === 'bu_admin' ? auth.authUser.buId : null,
+        summary: `Access review '${campaign.name}': bulk ${input.decision} ${updatedCount} item(s) (${skipped.length} skipped)${targetRole ? ` -> ${targetRole}` : ''}`,
+        after: {
+          reviewId: campaign.reviewId,
+          decision: input.decision,
+          newRole: targetRole,
+          rationale: decisionNote,
+          updatedCount,
+          skippedCount: skipped.length,
+          decidedItemIds,
+          revokedKeysCount,
+          revokedDevicesCount,
+          campaignStatus: updatedCampaign?.status ?? campaign.status,
+        },
+      });
+
+      const response: BulkDecideAccessReviewItemsResponse = {
+        reviewId: campaign.reviewId,
+        decision: input.decision,
+        updatedCount,
+        skippedCount: skipped.length,
+        revokedKeysCount,
+        revokedDevicesCount,
+        skipped,
+        review: updatedCampaign,
+      };
+      return reply.code(200).send(response);
     },
   );
 

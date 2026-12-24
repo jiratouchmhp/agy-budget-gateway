@@ -4,6 +4,7 @@ import { createAccessReviewCampaign, type EnrichedAccessReviewWithItems } from '
 import { useSession } from '../../session';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
+import { SearchableSelect } from '../ui/SearchableSelect';
 
 function getDefaultQuarterLabel(): string {
   const now = new Date();
@@ -205,40 +206,40 @@ export function ReviewStartDrawer({
               <label htmlFor="ar-scope-bu" className="ledger-label">
                 Business unit
               </label>
-              <select
+              <SearchableSelect
                 id="ar-scope-bu"
-                required
+                testId="ar-scope-bu"
+                ariaLabel="Business unit"
                 value={scopeId}
-                onChange={(e) => setScopeId(e.target.value)}
-                className="ledger-input"
-              >
-                <option value="">Select unit…</option>
-                {buOptions.map((b) => (
-                  <option key={b.buId} value={b.buId}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setScopeId}
+                options={buOptions.map((b) => ({
+                  value: b.buId,
+                  label: b.name,
+                  searchText: `${b.name} ${b.buId}`,
+                }))}
+                placeholder="Select unit…"
+                searchPlaceholder="Search business units…"
+              />
             </div>
           ) : scopeType === 'team' ? (
             <div>
               <label htmlFor="ar-scope-team" className="ledger-label">
                 Team
               </label>
-              <select
+              <SearchableSelect
                 id="ar-scope-team"
-                required
+                testId="ar-scope-team"
+                ariaLabel="Team"
                 value={scopeId}
-                onChange={(e) => setScopeId(e.target.value)}
-                className="ledger-input"
-              >
-                <option value="">Select team…</option>
-                {teamOptions.map((t) => (
-                  <option key={t.teamId} value={t.teamId}>
-                    {t.buName} / {t.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setScopeId}
+                options={teamOptions.map((t) => ({
+                  value: t.teamId,
+                  label: `${t.buName} / ${t.name}`,
+                  searchText: `${t.buName} ${t.name} ${t.teamId}`,
+                }))}
+                placeholder="Select team…"
+                searchPlaceholder="Search teams…"
+              />
             </div>
           ) : null}
         </div>

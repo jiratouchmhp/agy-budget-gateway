@@ -59,6 +59,10 @@
         "title": "Antigravity Connect: Connect with Enrollment Code"
       },
       {
+        "command": "agyConnect.switchProfile",
+        "title": "Antigravity Connect: Switch Gateway Profile"
+      },
+      {
         "command": "agyConnect.status",
         "title": "Antigravity Connect: Connection & Grant Status"
       },
@@ -88,12 +92,12 @@
             "type": "string"
           },
           "default": [],
-          "description": "Allowed Token Broker hostnames for antigravity:// deep-link enrollment (supports exact hostnames or '*.go.th' wildcard suffixes)."
+          "description": "Allowed Token Broker hostnames for antigravity:// deep-link enrollment (supports exact hostnames or '*.example.com' wildcard suffixes)."
         },
         "agyConnect.defaultBrokerUrl": {
           "type": "string",
           "default": "",
-          "description": "Default Token Broker base URL (for example, https://ai-portal.example.go.th/api/v1/broker)."
+          "description": "Default Token Broker base URL (for example, https://ai-portal.example.com/api/v1/broker)."
         },
         "agyConnect.defaultGatewayUrl": {
           "type": "string",

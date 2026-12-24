@@ -83,19 +83,7 @@ const BQ_MAX_RESULT_PAGES = 200;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
 const BQ_SOC_FINDINGS_CACHE_TTL_MS = 60_000;
 const BQ_BILLING_RECON_CACHE_TTL_MS = 5 * 60 * 1000;
-const BQ_CACHE_MAX_ENTRIES = 256;
-
-function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries = BQ_CACHE_MAX_ENTRIES): void {
-  if (cache.has(key)) {
-    cache.delete(key);
-  } else if (cache.size >= maxEntries) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) {
-      cache.delete(oldestKey);
-    }
-  }
-  cache.set(key, value);
-}
+export const BQ_CACHE_MAX_ENTRIES = 256;
 
 export interface GroupedSocFindingRecord {
   auditId: string;
@@ -427,6 +415,66 @@ function parseBqRows(
 }
 
 /**
+ * Bounded LRU cache (Map insertion-order LRU) with optional TTL eviction.
+ * Prevents unbounded heap growth on multi-tenant / high-cardinality filter queries.
+ */
+export class BoundedTtlLruCache<V extends { expiresAtMs: number }> {
+  private readonly store = new Map<string, V>();
+
+  constructor(private readonly maxEntries = BQ_CACHE_MAX_ENTRIES) {}
+
+  public get size(): number {
+    return this.store.size;
+  }
+
+  public has(key: string): boolean {
+    return this.store.has(key);
+  }
+
+  public get(key: string): V | undefined {
+    const val = this.store.get(key);
+    if (val === undefined) return undefined;
+    // Refresh recency
+    this.store.delete(key);
+    this.store.set(key, val);
+    return val;
+  }
+
+  public set(key: string, value: V): this {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      const nowMs = Date.now();
+      for (const [k, entry] of this.store) {
+        if (entry.expiresAtMs <= nowMs) {
+          this.store.delete(k);
+        }
+        if (this.store.size < this.maxEntries) break;
+      }
+      while (this.store.size >= this.maxEntries) {
+        const oldestKey = this.store.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.store.delete(oldestKey);
+      }
+    }
+    this.store.set(key, value);
+    return this;
+  }
+
+  public delete(key: string): boolean {
+    return this.store.delete(key);
+  }
+
+  public clear(): void {
+    this.store.clear();
+  }
+
+  public [Symbol.iterator](): IterableIterator<[string, V]> {
+    return this.store.entries();
+  }
+}
+
+/**
  * Lightweight, zero-dependency BigQuery REST API v2 telemetry reader.
  * Queries live Plane A (`ag_finops.inference_usage_events`), Plane B CMEK
  * (`ag_audit_prompts.prompt_audit_events`), and optional Cloud Billing export tables
@@ -445,53 +493,53 @@ export class BigQueryTelemetryService {
   private readonly defaultVertexAuditTable: string;
   private cachedToken: { token: string; expiresAtMs: number } | null = null;
   private inflightToken: Promise<string> | null = null;
-  private readonly scopeSummaryCache = new Map<
-    string,
-    { expiresAtMs: number; value: ScopeSpendRollup }
-  >();
+  private readonly scopeSummaryCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: ScopeSpendRollup;
+  }>(BQ_CACHE_MAX_ENTRIES);
   private readonly scopeSummaryInflight = new Map<string, Promise<ScopeSpendRollup>>();
-  private readonly dailySeriesCache = new Map<
-    string,
-    { expiresAtMs: number; value: DailySpendAggregateRow[] }
-  >();
+  private readonly dailySeriesCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: DailySpendAggregateRow[];
+  }>(BQ_CACHE_MAX_ENTRIES);
   private readonly dailySeriesInflight = new Map<string, Promise<DailySpendAggregateRow[]>>();
-  private readonly efficiencySignalCache = new Map<
-    string,
-    { expiresAtMs: number; value: EfficiencySignalRow[] }
-  >();
-  private readonly runawayBurstCache = new Map<
-    string,
-    { expiresAtMs: number; value: RawRunawayBurstRow[] }
-  >();
-  private readonly toolUsageCache = new Map<
-    string,
-    { expiresAtMs: number; value: ToolUsageEvent[] }
-  >();
-  private readonly toolRollupCache = new Map<
-    string,
-    { expiresAtMs: number; value: BigQueryToolAnalyticsRollup }
-  >();
-  private readonly monthlyRollupCache = new Map<
-    string,
-    { expiresAtMs: number; value: MonthlyUsageRollupRow[] }
-  >();
-  private readonly attributionOutcomesCache = new Map<
-    string,
-    { expiresAtMs: number; value: AttributionAndOutcomes }
-  >();
-  private readonly seriesCache = new Map<
-    string,
-    { expiresAtMs: number; value: Promise<Array<Record<string, unknown>>> }
-  >();
-  private readonly socFindingsCache = new Map<
-    string,
-    { expiresAtMs: number; value: GroupedSocFindingBucket[] }
-  >();
+  private readonly efficiencySignalCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: EfficiencySignalRow[];
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly runawayBurstCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: RawRunawayBurstRow[];
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly toolUsageCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: ToolUsageEvent[];
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly toolRollupCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: BigQueryToolAnalyticsRollup;
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly monthlyRollupCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: MonthlyUsageRollupRow[];
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly attributionOutcomesCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: AttributionAndOutcomes;
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly seriesCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: Promise<Array<Record<string, unknown>>>;
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly socFindingsCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: GroupedSocFindingBucket[];
+  }>(BQ_CACHE_MAX_ENTRIES);
   private readonly socFindingsInflight = new Map<string, Promise<GroupedSocFindingBucket[]>>();
-  private readonly billingReconCache = new Map<
-    string,
-    { expiresAtMs: number; value: Map<string, number> }
-  >();
+  private readonly billingReconCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: Map<string, number>;
+  }>(BQ_CACHE_MAX_ENTRIES);
 
   constructor(
     private readonly config: Pick<
@@ -3552,7 +3600,7 @@ export class BigQueryTelemetryService {
         billedByDate.set(date, toNum(r.gcp_billed_net_usd));
       }
     }
-    setBoundedCache(this.billingReconCache, cacheKey, {
+    this.billingReconCache.set(cacheKey, {
       expiresAtMs: this.now() + BQ_BILLING_RECON_CACHE_TTL_MS,
       value: new Map(billedByDate),
     });

@@ -1,10 +1,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const http = require('node:http');
-const https = require('node:https');
 const zlib = require('node:zlib');
 const { createDpopProof } = require('./dpopCrypto');
+const { createOutboundRequest } = require('./netTransport');
 
 const DEFAULT_IDLE_POLL_MS = 300 * 1000; // 5 minutes
 const MIN_POLL_MS = 30 * 1000; // 30 seconds
@@ -65,23 +64,18 @@ function toFiniteInt(val) {
  * @param {number} [timeoutMs=15000]
  * @returns {Promise<{ statusCode: number, headers: Record<string, any>, bodyText: string, json: any }>}
  */
-function getJsonBuiltin(targetUrl, extraHeaders = {}, timeoutMs = DEFAULT_USAGE_TIMEOUT_MS) {
+function getJsonBuiltin(targetUrl, extraHeaders = {}, timeoutMs = DEFAULT_USAGE_TIMEOUT_MS, netOpts = {}) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(targetUrl);
-    const transport = parsed.protocol === 'https:' ? https : http;
-
-    const req = transport.request(
+    const req = createOutboundRequest(
+      targetUrl,
       {
-        protocol: parsed.protocol,
-        hostname: parsed.hostname,
-        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-        path: `${parsed.pathname}${parsed.search}`,
         method: 'GET',
         headers: {
           Accept: 'application/json',
           ...extraHeaders,
         },
         timeout: timeoutMs,
+        ...(netOpts && typeof netOpts === 'object' ? netOpts : {}),
       },
       (res) => {
         const chunks = [];
@@ -1457,7 +1451,8 @@ function createUsageTracker(options) {
       localSession.lastBudgetAction = effectiveBudgetAction;
       localSession.lastCallAt = timestampIso;
 
-      // Strictly metadata-only call record (ZERO prompt/response content, ZERO tokens/secrets)
+      // Strictly metadata-only call record (ZERO prompt/response content, ZERO tokens/secrets).
+      // Emits canonical `costUsd`/`statusCode` alongside Go-compatible `estimatedCostUsd`/`httpStatus`.
       const record = {
         requestId: parsedHeaders.requestId || `local-${crypto.randomUUID()}`,
         timestamp: timestampIso,
@@ -1466,12 +1461,14 @@ function createUsageTracker(options) {
         budgetAction: effectiveBudgetAction,
         triggeredScope: parsedHeaders.triggeredScope,
         statusCode,
+        httpStatus: statusCode,
         inputTokens: usage.inputTokens,
         cachedInputTokens: usage.cachedInputTokens,
         outputTokens: usage.outputTokens,
         thinkingTokens: usage.thinkingTokens,
         totalTokens: usage.totalTokens,
         costUsd: callCostUsd,
+        estimatedCostUsd: callCostUsd,
         latencyMs,
         tokensPerSec,
         clientSurface: 'antigravity-ide',

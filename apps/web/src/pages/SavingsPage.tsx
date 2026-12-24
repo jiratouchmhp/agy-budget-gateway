@@ -8,7 +8,7 @@ import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
-import { activeView, allowedViews } from '../routes';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export function SavingsPage() {
@@ -16,7 +16,8 @@ export function SavingsPage() {
   const { access } = useSession();
   const scope = useScope();
   const period = usePeriod();
-  const view = activeView(route) ?? 'opportunities';
+  const views = allowedViews('savings', access);
+  const view = resolveActiveView(route, views, 'opportunities');
 
   const query = {
     scopeType: scope?.scopeType,
@@ -38,7 +39,7 @@ export function SavingsPage() {
   return (
     <div className="space-y-5" data-testid="savings-page">
       <PageBar title="Savings" scope="all" scopeLabel={scopeLabel} />
-      <ViewTabs page="savings" views={allowedViews('savings', access)} active={view} params={route.params} />
+      <ViewTabs page="savings" views={views} active={view} params={route.params} />
 
       {data ? (
         <div aria-busy={efficiency.loading} className={efficiency.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>

@@ -10,8 +10,8 @@ import {
   type TopUpRequest,
   type TopUpStatus,
 } from '@agy/shared';
-import { CircleCheckBig, Clock, Wallet } from 'lucide-react';
-import { cancelOrRevokeTopUp, getTopUpsPage } from '../../api/client';
+import { CircleCheckBig, Clock, Download, Wallet } from 'lucide-react';
+import { buildTopUpsExportCsvUrl, cancelOrRevokeTopUp, getTopUpsPage } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatDisplayCurrency } from '../../utils/format';
@@ -30,7 +30,7 @@ import { BudgetRequestDrawer } from './BudgetRequestDrawer';
 import { DayChartCard } from './DayChartCard';
 import { RequestsTable } from './RequestsTable';
 import { TimelineSkeleton } from './Timeline';
-import { dayOf, lastDays } from './auditUtils';
+import { auditWindow, dayOf, lastDays } from './auditUtils';
 import { useAuditFilters, usePage } from './useAuditFilters';
 
 /** The most the server gives at once. The charts are drawn from these. */
@@ -61,30 +61,41 @@ export function AuditRequestsView() {
 
   const newest = useLoad('newest', () => getTopUpsPage({ page: 1, pageSize: NEWEST }), 'The budget requests could not be read.', true);
   const known = useMemo(() => newest.data?.topups ?? [], [newest.data]);
-  // Nearly always everything fits in one answer. Only a longer history is paged by the server.
   const hasMore = newest.data !== null && newest.data.total > known.length;
-  const useServer = hasMore && !q && !day;
+  const dayBounds = useMemo(() => (day ? auditWindow('all', day, timeZone) : {}), [day, timeZone]);
+
+  // Always drive table results from server pagination with search & day filters forwarded.
+  const useServer = true;
   const paged = useLoad(
-    useServer ? JSON.stringify([status, page, pageSize]) : null,
-    () => getTopUpsPage({ status: status ?? undefined, page, pageSize }),
+    JSON.stringify([status, q, day, dayBounds.from, dayBounds.to, page, pageSize]),
+    () =>
+      getTopUpsPage({
+        status: status ?? undefined,
+        search: q.trim() || undefined,
+        day: day ?? undefined,
+        from: dayBounds.from,
+        to: dayBounds.to,
+        page,
+        pageSize,
+      }),
     'The budget requests could not be read.',
     true,
   );
 
-  const search = q.trim().toLowerCase();
-  const matching = known.filter(
-    (r) =>
-      (!status || r.status === status) &&
-      (!day || dayOf(r.createdAt, timeZone) === day) &&
-      (!search ||
-        [r.scopeName, r.requesterName, r.requesterEmail, r.approverEmail ?? '', r.justification, r.decisionNote ?? '']
-          .join(' ')
-          .toLowerCase()
-          .includes(search)),
+  const list = paged;
+  const total = paged.data?.total ?? 0;
+  const rows = paged.data?.topups ?? [];
+  const exportCsvHref = useMemo(
+    () =>
+      buildTopUpsExportCsvUrl({
+        status: status ?? undefined,
+        search: q.trim() || undefined,
+        day: day ?? undefined,
+        from: dayBounds.from,
+        to: dayBounds.to,
+      }),
+    [status, q, day, dayBounds.from, dayBounds.to],
   );
-  const list = useServer ? paged : newest;
-  const total = useServer ? (paged.data?.total ?? 0) : matching.length;
-  const rows = useServer ? (paged.data?.topups ?? []) : matching.slice((page - 1) * pageSize, page * pageSize);
 
   const [confirmTarget, setConfirmTarget] = useState<TopUpRequest | null>(null);
   const [revokeReason, setRevokeReason] = useState('');
@@ -144,6 +155,15 @@ export function AuditRequestsView() {
           {waiting > 0 ? `${waiting.toLocaleString('en-US')} waiting in Inbox` : 'Open Inbox'}
         </Link>
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          <a
+            href={exportCsvHref}
+            download
+            data-testid="audit-requests-export-csv"
+            className="ledger-btn-secondary"
+          >
+            <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            Export CSV
+          </a>
           <RefreshButton loading={list.loading} onClick={reload} />
           {canRequest ? (
             <button type="button" data-testid="btn-new-topup-request" onClick={() => setDrawerMode('request')} className="ledger-btn-secondary">
@@ -216,7 +236,7 @@ export function AuditRequestsView() {
           tone="plain"
           title="Budget requests"
           finding={list.data && total > 0 ? `**${countOf(total, 'request', 'requests')}**${filters.hasFilters ? ' match' : ', newest first'}.` : null}
-          info={hasMore ? `Searching and choosing a day look through the newest ${NEWEST} requests.` : undefined}
+          info={hasMore ? `Charts summarize the newest ${NEWEST} requests; table search and filters page across the full history.` : undefined}
         >
           {isEmpty ? null : (
             <FilterRow filters={filters}>

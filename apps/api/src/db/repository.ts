@@ -886,7 +886,15 @@ export interface ControlPlaneRepository {
     buId?: string;
     teamId?: string;
     status?: UserStatus;
+    limit?: number;
   }): Promise<User[]>;
+  countUsersByTeamAndStatus(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+  }): Promise<Array<{ teamId: string; status: UserStatus; count: number }>>;
+  bulkUpdateUsersLastIdpSyncAt(userIds: readonly string[], syncedAt: string): Promise<number>;
   listIdentityConflictUsers(): Promise<User[]>;
   listUsersByIdsOrEmails(filter: {
     userIds?: readonly string[];
@@ -932,6 +940,10 @@ export interface ControlPlaneRepository {
 
   // Budget Policies
   listBudgetPolicies(): Promise<BudgetPolicy[]>;
+  listBudgetPoliciesByScopeIds(
+    scopeType: ScopeType,
+    scopeIds: readonly string[],
+  ): Promise<BudgetPolicy[]>;
   getBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<BudgetPolicy | null>;
   upsertBudgetPolicy(
     scopeType: ScopeType,
@@ -1055,7 +1067,9 @@ export interface ControlPlaneRepository {
   ): Promise<IdpSourceConfig | null>;
   findIdpSourceByScimTokenHash(tokenHash: string): Promise<IdpSourceConfig | null>;
   deleteIdpSource(sourceId: string): Promise<boolean>;
-  listUserIdentities(userId?: string): Promise<UserIdentityLink[]>;
+  listUserIdentities(
+    userIdOrFilter?: string | { userIds?: readonly string[] },
+  ): Promise<UserIdentityLink[]>;
   getUserIdentityByProviderSubject(
     provider: IdpProvider,
     subject: string,
@@ -1084,6 +1098,16 @@ export interface ControlPlaneRepository {
     activeOnly?: boolean;
     authPhase?: AuthPhase;
   }): Promise<IssuedKey[]>;
+  countActiveKeysByUser(filter?: {
+    userIds?: readonly string[];
+    authPhase?: AuthPhase;
+  }): Promise<Map<string, number>>;
+  countActivePhase1Keys(): Promise<number>;
+  getActiveKeyCountsSummary(): Promise<{
+    activePhase1Keys: number;
+    activeLoopbackKeys: number;
+    expiringWithin7dKeys: number;
+  }>;
   getIssuedKeyById(keyId: string): Promise<IssuedKey | null>;
   getIssuedKeyByHash(keyHash: string): Promise<IssuedKey | null>;
   createIssuedKey(input: CreateIssuedKeyRecordInput): Promise<IssuedKey>;
@@ -1214,7 +1238,7 @@ export interface ControlPlaneRepository {
   /** Findings someone has given this status. Findings nobody has looked at have no row and are not listed. */
   listSocTriageIds(
     statuses: readonly SocTriageStatus[],
-    options?: { sinceIso?: string; limit?: number },
+    options?: { sinceIso?: string; untilIso?: string; limit?: number },
   ): Promise<string[]>;
   upsertSocTriage(
     auditId: string,
@@ -1226,6 +1250,8 @@ export interface ControlPlaneRepository {
 
   // FinOps Spend Anomalies
   upsertFinOpsAnomaly(input: UpsertFinOpsAnomalyInput): Promise<FinOpsAnomaly>;
+  getFinOpsAnomalyById(anomalyId: string): Promise<FinOpsAnomaly | null>;
+  listFinOpsAnomaliesByIds(anomalyIds: readonly string[]): Promise<FinOpsAnomaly[]>;
   listFinOpsAnomalies(filter?: {
     status?: FinOpsAnomalyStatus;
     severity?: FinOpsAnomalySeverity;
@@ -1248,7 +1274,18 @@ export interface ControlPlaneRepository {
     teamId?: string;
     status?: ServiceAccountStatus;
     wifIssuer?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<ServiceAccount[]>;
+  countServiceAccounts(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    status?: ServiceAccountStatus;
+    wifIssuer?: string;
+    search?: string;
+  }): Promise<number>;
   getServiceAccount(saId: string): Promise<ServiceAccount | null>;
   createServiceAccount(input: CreateServiceAccountInput): Promise<ServiceAccount>;
   updateServiceAccount(
@@ -1298,8 +1335,15 @@ export interface ControlPlaneRepository {
   ): Promise<BudgetAlertEvent | null>;
   listBudgetAlerts(filter?: {
     limit?: number;
+    offset?: number;
     acknowledged?: boolean;
     sinceIso?: string;
+    fromIso?: string;
+    toIso?: string;
+    search?: string;
+    rbacScope?:
+      | { role: 'bu_admin'; buId: string }
+      | { role: 'team_manager'; teamId: string };
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }>;
   acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null>;
   acknowledgeBudgetAlertsByIds(alertIds: string[]): Promise<number>;
@@ -1309,6 +1353,7 @@ export interface ControlPlaneRepository {
   getEnrolledDevice(deviceId: string): Promise<EnrolledDeviceRecord | null>;
   listEnrolledDevices(filter?: ListEnrolledDevicesFilter): Promise<ListEnrolledDevicesResult>;
   listActiveDevicesForUser(userId: string): Promise<EnrolledDeviceRecord[]>;
+  countActiveDevicesByUser(): Promise<Map<string, number>>;
   rotateDeviceRefreshToken(
     deviceId: string,
     input: RotateDeviceRefreshTokenInput,
@@ -1399,7 +1444,17 @@ export interface ControlPlaneRepository {
     status?: AdminApiTokenStatus;
     ownerUserId?: string;
     buId?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<AdminApiToken[]>;
+  countAdminApiTokens(filter?: {
+    status?: AdminApiTokenStatus;
+    ownerUserId?: string;
+    buId?: string;
+    search?: string;
+  }): Promise<number>;
+  getAdminApiTokenById(tokenId: string): Promise<AdminApiToken | null>;
   createAdminApiToken(input: CreateAdminApiTokenRecordInput): Promise<AdminApiToken>;
   revokeAdminApiToken(tokenId: string): Promise<AdminApiToken | null>;
   findActiveAdminApiTokenByHash(hash: string): Promise<AdminApiToken | null>;
@@ -1412,6 +1467,27 @@ export interface ControlPlaneRepository {
     scopeId?: string;
   }): Promise<AccessReviewCampaign[]>;
   listOpenAccessReviewsForInbox(buId?: string): Promise<AccessReviewCampaign[]>;
+  getAccessReviewCampaign(reviewId: string): Promise<AccessReviewCampaign | null>;
+  listAccessReviewItems(
+    reviewId: string,
+    filter?: {
+      buId?: string;
+      status?: AccessReviewItemDecision | 'all' | 'decided';
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+  ): Promise<{
+    items: AccessReviewItem[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+  }>;
+  getAccessReviewItemsByIds(
+    reviewId: string,
+    itemIds: readonly string[],
+  ): Promise<AccessReviewItem[]>;
   getAccessReviewWithItems(reviewId: string): Promise<AccessReviewWithItems | null>;
   createAccessReviewCampaign(
     input: CreateAccessReviewCampaignRecordInput,
@@ -3657,6 +3733,22 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_access_reviews_status ON access_reviews (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_access_review_items_review ON access_review_items (review_id, decision);
+      CREATE INDEX IF NOT EXISTS idx_users_bu_status ON users (bu_id, status);
+      CREATE INDEX IF NOT EXISTS idx_users_team_status ON users (team_id, status);
+      CREATE INDEX IF NOT EXISTS idx_users_status ON users (status);
+      CREATE INDEX IF NOT EXISTS idx_users_idp_provider_subject ON users (idp_provider, idp_subject);
+      CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email));
+      CREATE INDEX IF NOT EXISTS idx_topups_status_created ON topup_requests (status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_topups_scope ON topup_requests (scope_type, scope_id);
+      CREATE INDEX IF NOT EXISTS idx_topups_status_expires ON topup_requests (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_teams_bu_id ON teams (bu_id);
+      CREATE INDEX IF NOT EXISTS idx_bus_org_id ON business_units (org_id);
+      CREATE INDEX IF NOT EXISTS idx_alerts_ack_ts ON budget_alerts (acknowledged, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_alerts_scope ON budget_alerts (scope_type, scope_id);
+      CREATE INDEX IF NOT EXISTS idx_finops_trace_id ON finops_events (trace_id);
+      CREATE INDEX IF NOT EXISTS idx_soc_bu_ts ON soc_audit_events (bu_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_soc_trace_id ON soc_audit_events (trace_id);
+      CREATE INDEX IF NOT EXISTS idx_soc_request_id ON soc_audit_events (request_id);
     `);
 
     // Idempotent column migrations for existing local SQLite databases
@@ -4708,9 +4800,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     teamId?: string;
     status?: UserStatus;
+    limit?: number;
   }): Promise<User[]> {
     const clauses: string[] = [];
-    const params: string[] = [];
+    const params: Array<string | number> = [];
     if (filter?.orgId) {
       clauses.push('org_id = ?');
       params.push(filter.orgId);
@@ -4728,10 +4821,75 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.status);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limitSql =
+      typeof filter?.limit === 'number' && filter.limit > 0
+        ? ` LIMIT ${Math.floor(filter.limit)}`
+        : '';
     const rows = this.conn()
-      .prepare(`SELECT * FROM users ${where} ORDER BY display_name ASC`)
+      .prepare(`SELECT * FROM users ${where} ORDER BY display_name ASC${limitSql}`)
       .all(...params) as SqlRow[];
     return rows.map(mapUserRow);
+  }
+
+  public async countUsersByTeamAndStatus(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+  }): Promise<Array<{ teamId: string; status: UserStatus; count: number }>> {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.orgId) {
+      clauses.push('org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter?.userId) {
+      clauses.push('user_id = ?');
+      params.push(filter.userId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(
+        `SELECT team_id, status, COUNT(*) AS cnt
+         FROM users
+         ${where}
+         GROUP BY team_id, status`,
+      )
+      .all(...params) as SqlRow[];
+    return rows.map((r) => ({
+      teamId: toStr(r.team_id),
+      status: toStr(r.status, 'active') as UserStatus,
+      count: Math.round(toNum(r.cnt, 0)),
+    }));
+  }
+
+  public async bulkUpdateUsersLastIdpSyncAt(
+    userIds: readonly string[],
+    syncedAt: string,
+  ): Promise<number> {
+    const uniqueIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+    let updated = 0;
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const res = this.conn()
+        .prepare(
+          `UPDATE users SET last_idp_sync_at = ?, updated_at = ? WHERE user_id IN (${placeholders})`,
+        )
+        .run(syncedAt, syncedAt, ...chunk);
+      updated += Number(res.changes ?? 0);
+    }
+    return updated;
   }
 
   public async listIdentityConflictUsers(): Promise<User[]> {
@@ -5316,6 +5474,29 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async listBudgetPolicies(): Promise<BudgetPolicy[]> {
     const rows = this.conn().prepare('SELECT * FROM budget_policies').all() as SqlRow[];
     return rows.map(mapPolicyRow);
+  }
+
+  public async listBudgetPoliciesByScopeIds(
+    scopeType: ScopeType,
+    scopeIds: readonly string[],
+  ): Promise<BudgetPolicy[]> {
+    const uniqueIds = Array.from(new Set(scopeIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const results: BudgetPolicy[] = [];
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.conn()
+        .prepare(
+          `SELECT * FROM budget_policies WHERE scope_type = ? AND scope_id IN (${placeholders})`,
+        )
+        .all(scopeType, ...chunk) as SqlRow[];
+      for (const r of rows) {
+        results.push(mapPolicyRow(r));
+      }
+    }
+    return results;
   }
 
   public async getBudgetPolicy(
@@ -7812,25 +7993,54 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     });
   }
 
-  public async listUserIdentities(userId?: string): Promise<UserIdentityLink[]> {
-    const rows = userId
-      ? (this.conn()
+  public async listUserIdentities(
+    userIdOrFilter?: string | { userIds?: readonly string[] },
+  ): Promise<UserIdentityLink[]> {
+    if (typeof userIdOrFilter === 'string') {
+      const rows = this.conn()
+        .prepare(
+          `SELECT ui.*, s.name AS source_name
+           FROM user_identities ui
+           LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+           WHERE ui.user_id = ?
+           ORDER BY ui.is_authoritative DESC, ui.created_at ASC`,
+        )
+        .all(userIdOrFilter) as SqlRow[];
+      return rows.map(mapUserIdentityRow);
+    }
+    if (userIdOrFilter && Array.isArray(userIdOrFilter.userIds)) {
+      const uniqueIds = Array.from(
+        new Set(userIdOrFilter.userIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (uniqueIds.length === 0) return [];
+      const results: UserIdentityLink[] = [];
+      const chunkSize = 400;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.conn()
           .prepare(
             `SELECT ui.*, s.name AS source_name
              FROM user_identities ui
              LEFT JOIN idp_sources s ON s.source_id = ui.source_id
-             WHERE ui.user_id = ?
-             ORDER BY ui.is_authoritative DESC, ui.created_at ASC`,
-          )
-          .all(userId) as SqlRow[])
-      : (this.conn()
-          .prepare(
-            `SELECT ui.*, s.name AS source_name
-             FROM user_identities ui
-             LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+             WHERE ui.user_id IN (${placeholders})
              ORDER BY ui.user_id ASC, ui.is_authoritative DESC, ui.created_at ASC`,
           )
-          .all() as SqlRow[]);
+          .all(...chunk) as SqlRow[];
+        for (const row of rows) {
+          results.push(mapUserIdentityRow(row));
+        }
+      }
+      return results;
+    }
+    const rows = this.conn()
+      .prepare(
+        `SELECT ui.*, s.name AS source_name
+         FROM user_identities ui
+         LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+         ORDER BY ui.user_id ASC, ui.is_authoritative DESC, ui.created_at ASC`,
+      )
+      .all() as SqlRow[];
     return rows.map(mapUserIdentityRow);
   }
 
@@ -8109,6 +8319,98 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .all(...params) as SqlRow[];
     return rows.map(mapIssuedKeyRow);
+  }
+
+  public async countActiveKeysByUser(filter?: {
+    userIds?: readonly string[];
+    authPhase?: AuthPhase;
+  }): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    const nowIso = new Date().toISOString();
+    if (filter?.userIds) {
+      const uniqueIds = Array.from(
+        new Set(filter.userIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (uniqueIds.length === 0) return counts;
+      const chunkSize = 400;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const clauses = ['revoked_at IS NULL', 'expires_at > ?', `user_id IN (${placeholders})`];
+        const params: string[] = [nowIso, ...chunk];
+        if (filter.authPhase) {
+          clauses.push('auth_phase = ?');
+          params.push(filter.authPhase);
+        }
+        const rows = this.conn()
+          .prepare(
+            `SELECT user_id, COUNT(*) AS cnt
+             FROM issued_keys
+             WHERE ${clauses.join(' AND ')}
+             GROUP BY user_id`,
+          )
+          .all(...params) as SqlRow[];
+        for (const r of rows) {
+          counts.set(toStr(r.user_id), Math.round(toNum(r.cnt, 0)));
+        }
+      }
+      return counts;
+    }
+    const clauses = ['revoked_at IS NULL', 'expires_at > ?'];
+    const params: string[] = [nowIso];
+    if (filter?.authPhase) {
+      clauses.push('auth_phase = ?');
+      params.push(filter.authPhase);
+    }
+    const rows = this.conn()
+      .prepare(
+        `SELECT user_id, COUNT(*) AS cnt
+         FROM issued_keys
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY user_id`,
+      )
+      .all(...params) as SqlRow[];
+    for (const r of rows) {
+      counts.set(toStr(r.user_id), Math.round(toNum(r.cnt, 0)));
+    }
+    return counts;
+  }
+
+  public async countActivePhase1Keys(): Promise<number> {
+    const nowIso = new Date().toISOString();
+    const row = this.conn()
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM issued_keys
+         WHERE revoked_at IS NULL AND expires_at > ? AND auth_phase = 'phase1_portal'`,
+      )
+      .get(nowIso) as SqlRow | undefined;
+    return Math.round(toNum(row?.cnt, 0));
+  }
+
+  public async getActiveKeyCountsSummary(): Promise<{
+    activePhase1Keys: number;
+    activeLoopbackKeys: number;
+    expiringWithin7dKeys: number;
+  }> {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const sevenDaysIso = new Date(nowMs + 7 * 86_400_000).toISOString();
+    const row = this.conn()
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN auth_phase = 'phase1_portal' THEN 1 ELSE 0 END), 0) AS active_phase1,
+           COALESCE(SUM(CASE WHEN auth_phase = 'phase2_broker' THEN 1 ELSE 0 END), 0) AS active_phase2,
+           COALESCE(SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END), 0) AS expiring_7d
+         FROM issued_keys
+         WHERE revoked_at IS NULL AND expires_at > ?`,
+      )
+      .get(sevenDaysIso, nowIso) as SqlRow | undefined;
+    return {
+      activePhase1Keys: Math.round(toNum(row?.active_phase1, 0)),
+      activeLoopbackKeys: Math.round(toNum(row?.active_phase2, 0)),
+      expiringWithin7dKeys: Math.round(toNum(row?.expiring_7d, 0)),
+    };
   }
 
   public async getIssuedKeyById(keyId: string): Promise<IssuedKey | null> {
@@ -8446,6 +8748,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                 COUNT(*) AS req_count
          FROM finops_events
          WHERE event_ts >= ?
+           AND ${EXCLUDE_MODEL_CHECKS_SQL}
          GROUP BY substr(event_ts, 1, 10), provider
          ORDER BY usage_date ASC`,
       )
@@ -8472,6 +8775,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                 SUM(cache_savings_usd) AS cache_savings_usd
          FROM finops_events
          WHERE event_ts >= ?
+           AND ${EXCLUDE_MODEL_CHECKS_SQL}
          GROUP BY served_model, provider
          ORDER BY cost_micro DESC`,
       )
@@ -8650,7 +8954,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     filter: UsageAnalyticsFilter,
     thresholds: RunawayBurstThresholdOptions,
   ): Promise<RawRunawayBurstRow[]> {
-    const clauses: string[] = ['event_ts >= ?'];
+    const clauses: string[] = ['event_ts >= ?', EXCLUDE_MODEL_CHECKS_SQL];
     const args: Array<string | number> = [filter.sinceIso];
     if (filter.untilIso) {
       clauses.push('event_ts < ?');
@@ -9179,13 +9483,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async listSocTriageIds(
     statuses: readonly SocTriageStatus[],
-    options?: { sinceIso?: string; limit?: number },
+    options?: { sinceIso?: string; untilIso?: string; limit?: number },
   ): Promise<string[]> {
     const clauses = [`triage_status IN (${statuses.map(() => '?').join(', ')})`];
     const args: Array<string | number> = [...statuses];
     if (options?.sinceIso) {
       clauses.push('updated_at >= ?');
       args.push(options.sinceIso);
+    }
+    if (options?.untilIso) {
+      clauses.push('updated_at <= ?');
+      args.push(options.untilIso);
     }
     const limitSql =
       options?.limit && options.limit > 0 ? ` ORDER BY updated_at DESC LIMIT ${Math.floor(options.limit)}` : '';
@@ -9405,6 +9713,33 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return row ? mapFinOpsAnomalyRow(row) : null;
   }
 
+  public async getFinOpsAnomalyById(anomalyId: string): Promise<FinOpsAnomaly | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM finops_anomalies WHERE anomaly_id = ?')
+      .get(anomalyId) as SqlRow | undefined;
+    return row ? mapFinOpsAnomalyRow(row) : null;
+  }
+
+  public async listFinOpsAnomaliesByIds(
+    anomalyIds: readonly string[],
+  ): Promise<FinOpsAnomaly[]> {
+    const uniqueIds = Array.from(new Set(anomalyIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const results: FinOpsAnomaly[] = [];
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.conn()
+        .prepare(`SELECT * FROM finops_anomalies WHERE anomaly_id IN (${placeholders})`)
+        .all(...chunk) as SqlRow[];
+      for (const r of rows) {
+        results.push(mapFinOpsAnomalyRow(r));
+      }
+    }
+    return results;
+  }
+
   // -------------------------------------------------------------------------
   // Non-Human / Workload Identity Federation (WIF) Service Accounts
   // -------------------------------------------------------------------------
@@ -9415,6 +9750,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     teamId?: string;
     status?: ServiceAccountStatus;
     wifIssuer?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<ServiceAccount[]> {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -9438,11 +9776,69 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('wif_issuer = ?');
       params.push(filter.wifIssuer);
     }
+    if (filter?.search?.trim()) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      clauses.push(
+        "(LOWER(name) LIKE ? OR LOWER(sa_id) LIKE ? OR LOWER(wif_issuer) LIKE ? OR LOWER(wif_subject_pattern) LIKE ? OR LOWER(COALESCE(description, '')) LIKE ?)",
+      );
+      params.push(q, q, q, q, q);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const paginationSql =
+      typeof filter?.limit === 'number' && filter.limit > 0
+        ? ' LIMIT ? OFFSET ?'
+        : '';
+    if (paginationSql) {
+      params.push(Math.floor(filter!.limit!), Math.max(0, Math.floor(filter?.offset ?? 0)));
+    }
     const rows = this.conn()
-      .prepare(`SELECT * FROM service_accounts ${where} ORDER BY created_at DESC`)
+      .prepare(`SELECT * FROM service_accounts ${where} ORDER BY created_at DESC${paginationSql}`)
       .all(...params) as SqlRow[];
     return rows.map(mapServiceAccountRow);
+  }
+
+  public async countServiceAccounts(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    status?: ServiceAccountStatus;
+    wifIssuer?: string;
+    search?: string;
+  }): Promise<number> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.orgId) {
+      clauses.push('org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.wifIssuer) {
+      clauses.push('wif_issuer = ?');
+      params.push(filter.wifIssuer);
+    }
+    if (filter?.search?.trim()) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      clauses.push(
+        "(LOWER(name) LIKE ? OR LOWER(sa_id) LIKE ? OR LOWER(wif_issuer) LIKE ? OR LOWER(wif_subject_pattern) LIKE ? OR LOWER(COALESCE(description, '')) LIKE ?)",
+      );
+      params.push(q, q, q, q, q);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const row = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM service_accounts ${where}`)
+      .get(...params) as SqlRow | undefined;
+    return Math.round(toNum(row?.cnt, 0));
   }
 
   public async getServiceAccount(saId: string): Promise<ServiceAccount | null> {
@@ -9796,8 +10192,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async listBudgetAlerts(filter?: {
     limit?: number;
+    offset?: number;
     acknowledged?: boolean;
     sinceIso?: string;
+    fromIso?: string;
+    toIso?: string;
+    search?: string;
+    rbacScope?:
+      | { role: 'bu_admin'; buId: string }
+      | { role: 'team_manager'; teamId: string };
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -9805,18 +10208,63 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('acknowledged = ?');
       params.push(filter.acknowledged ? 1 : 0);
     }
-    if (filter?.sinceIso) {
+    const effectiveFrom = filter?.fromIso ?? filter?.sinceIso;
+    if (effectiveFrom) {
       clauses.push('event_ts >= ?');
-      params.push(filter.sinceIso);
+      params.push(effectiveFrom);
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= ?');
+      params.push(filter.toIso);
+    }
+    if (filter?.search?.trim()) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      clauses.push(
+        "(LOWER(scope_name) LIKE ? OR LOWER(scope_id) LIKE ? OR LOWER(COALESCE(user_email, '')) LIKE ? OR LOWER(requested_model) LIKE ? OR LOWER(action_taken) LIKE ? OR LOWER(alert_id) LIKE ?)",
+      );
+      params.push(q, q, q, q, q, q);
+    }
+    if (filter?.rbacScope?.role === 'team_manager') {
+      const tid = filter.rbacScope.teamId;
+      clauses.push(
+        `(
+          (scope_type = 'team_monthly' AND scope_id = ?)
+          OR (
+            scope_type IN ('user_monthly', 'user_daily')
+            AND (
+              scope_id IN (SELECT user_id FROM users WHERE team_id = ?)
+              OR (user_email IS NOT NULL AND LOWER(user_email) IN (SELECT LOWER(email) FROM users WHERE team_id = ?))
+            )
+          )
+        )`,
+      );
+      params.push(tid, tid, tid);
+    } else if (filter?.rbacScope?.role === 'bu_admin') {
+      const bid = filter.rbacScope.buId;
+      clauses.push(
+        `(
+          (scope_type = 'bu_monthly' AND scope_id = ?)
+          OR (scope_type = 'team_monthly' AND scope_id IN (SELECT team_id FROM teams WHERE bu_id = ?))
+          OR (
+            scope_type IN ('user_monthly', 'user_daily')
+            AND (
+              scope_id IN (SELECT user_id FROM users WHERE bu_id = ?)
+              OR (user_email IS NOT NULL AND LOWER(user_email) IN (SELECT LOWER(email) FROM users WHERE bu_id = ?))
+            )
+          )
+        )`,
+      );
+      params.push(bid, bid, bid, bid);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const countRow = this.conn()
       .prepare(`SELECT COUNT(*) AS cnt FROM budget_alerts ${where}`)
       .get(...params) as SqlRow;
     const limit = filter?.limit ?? 50;
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
     const rows = this.conn()
-      .prepare(`SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT ?`)
-      .all(...params, limit) as SqlRow[];
+      .prepare(`SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as SqlRow[];
     return {
       alerts: rows.map(mapAlertRow),
       total: toNum(countRow?.cnt, 0),
@@ -10169,6 +10617,22 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .all(userId) as SqlRow[];
     return rows.map(mapEnrolledDeviceRecordRow);
+  }
+
+  public async countActiveDevicesByUser(): Promise<Map<string, number>> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT user_id, COUNT(*) AS cnt
+         FROM enrolled_devices
+         WHERE status = 'active'
+         GROUP BY user_id`,
+      )
+      .all() as SqlRow[];
+    const counts = new Map<string, number>();
+    for (const r of rows) {
+      counts.set(toStr(r.user_id), Math.round(toNum(r.cnt, 0)));
+    }
+    return counts;
   }
 
   public async rotateDeviceRefreshToken(
@@ -10803,9 +11267,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     status?: AdminApiTokenStatus;
     ownerUserId?: string;
     buId?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<AdminApiToken[]> {
     const clauses: string[] = [];
-    const params: Array<string> = [];
+    const params: Array<string | number> = [];
     if (filter?.status) {
       clauses.push('status = ?');
       params.push(filter.status);
@@ -10818,11 +11285,66 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('bu_id = ?');
       params.push(filter.buId);
     }
+    if (filter?.search?.trim()) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(name) LIKE ? OR LOWER(token_prefix) LIKE ? OR LOWER(token_id) LIKE ? OR LOWER(role) LIKE ?)',
+      );
+      params.push(q, q, q, q);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const paginationSql =
+      typeof filter?.limit === 'number' && filter.limit > 0
+        ? ' LIMIT ? OFFSET ?'
+        : '';
+    if (paginationSql) {
+      params.push(Math.floor(filter!.limit!), Math.max(0, Math.floor(filter?.offset ?? 0)));
+    }
     const rows = this.conn()
-      .prepare(`SELECT * FROM admin_api_tokens ${where} ORDER BY created_at DESC`)
+      .prepare(`SELECT * FROM admin_api_tokens ${where} ORDER BY created_at DESC${paginationSql}`)
       .all(...params) as SqlRow[];
     return rows.map(mapAdminApiTokenRow);
+  }
+
+  public async countAdminApiTokens(filter?: {
+    status?: AdminApiTokenStatus;
+    ownerUserId?: string;
+    buId?: string;
+    search?: string;
+  }): Promise<number> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.ownerUserId) {
+      clauses.push('owner_user_id = ?');
+      params.push(filter.ownerUserId);
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.search?.trim()) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(name) LIKE ? OR LOWER(token_prefix) LIKE ? OR LOWER(token_id) LIKE ? OR LOWER(role) LIKE ?)',
+      );
+      params.push(q, q, q, q);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const row = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM admin_api_tokens ${where}`)
+      .get(...params) as SqlRow | undefined;
+    return Math.round(toNum(row?.cnt, 0));
+  }
+
+  public async getAdminApiTokenById(tokenId: string): Promise<AdminApiToken | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM admin_api_tokens WHERE token_id = ?')
+      .get(tokenId) as SqlRow | undefined;
+    return row ? mapAdminApiTokenRow(row) : null;
   }
 
   public async createAdminApiToken(
@@ -10970,6 +11492,113 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .all(...params) as SqlRow[];
     return rows.map(mapAccessReviewCampaignRow);
+  }
+
+  public async getAccessReviewCampaign(
+    reviewId: string,
+  ): Promise<AccessReviewCampaign | null> {
+    const campaignRow = this.conn()
+      .prepare(
+        `SELECT r.*,
+                COUNT(i.item_id) AS total_items,
+                SUM(CASE WHEN i.decision = 'pending' THEN 1 ELSE 0 END) AS pending_items,
+                SUM(CASE WHEN i.decision = 'certify' THEN 1 ELSE 0 END) AS certified_items,
+                SUM(CASE WHEN i.decision = 'revoke' THEN 1 ELSE 0 END) AS revoked_items,
+                SUM(CASE WHEN i.decision = 'downgrade' THEN 1 ELSE 0 END) AS downgraded_items
+         FROM access_reviews r
+         LEFT JOIN access_review_items i ON i.review_id = r.review_id
+         WHERE r.review_id = ?
+         GROUP BY r.review_id`,
+      )
+      .get(reviewId) as SqlRow | undefined;
+    return campaignRow ? mapAccessReviewCampaignRow(campaignRow) : null;
+  }
+
+  public async listAccessReviewItems(
+    reviewId: string,
+    filter?: {
+      buId?: string;
+      status?: AccessReviewItemDecision | 'all' | 'decided';
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+  ): Promise<{
+    items: AccessReviewItem[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+  }> {
+    const clauses: string[] = ['review_id = ?'];
+    const params: Array<string | number> = [reviewId];
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.status && filter.status !== 'all') {
+      if (filter.status === 'decided') {
+        clauses.push("decision <> 'pending'");
+      } else {
+        clauses.push('decision = ?');
+        params.push(filter.status);
+      }
+    }
+    if (filter?.search?.trim()) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(user_email) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(user_id) LIKE ?)',
+      );
+      params.push(q, q, q);
+    }
+    const where = `WHERE ${clauses.join(' AND ')}`;
+    const countRow = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM access_review_items ${where}`)
+      .get(...params) as SqlRow | undefined;
+    const total = Math.round(toNum(countRow?.cnt, 0));
+    const pageSize = Math.min(200, Math.max(1, Math.floor(filter?.pageSize ?? 50)));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(Math.max(1, Math.floor(filter?.page ?? 1)), totalPages);
+    const offset = (page - 1) * pageSize;
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT * FROM access_review_items
+         ${where}
+         ORDER BY CASE WHEN decision = 'pending' THEN 0 ELSE 1 END ASC, user_email ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, pageSize, offset) as SqlRow[];
+    return {
+      items: rows.map(mapAccessReviewItemRow),
+      total,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
+
+  public async getAccessReviewItemsByIds(
+    reviewId: string,
+    itemIds: readonly string[],
+  ): Promise<AccessReviewItem[]> {
+    const uniqueIds = Array.from(new Set(itemIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const results: AccessReviewItem[] = [];
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.conn()
+        .prepare(
+          `SELECT * FROM access_review_items WHERE review_id = ? AND item_id IN (${placeholders})`,
+        )
+        .all(reviewId, ...chunk) as SqlRow[];
+      for (const r of rows) {
+        results.push(mapAccessReviewItemRow(r));
+      }
+    }
+    return results;
   }
 
   public async getAccessReviewWithItems(

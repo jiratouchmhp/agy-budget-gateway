@@ -169,20 +169,22 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     };
 
     let billingQueryError: string | null = null;
+    // Fetch shared policies & spend rollups ONCE and pass into buildHierarchyTree
+    // to eliminate triple fan-out across SQL, BigQuery, and budget_policies.
     const [
-      tree,
       scopedUsers,
+      allPolicies,
       sqlRollup,
       bqRollup,
       catalog,
       alertsRes,
       pendingTopups,
     ] = await Promise.all([
-      buildHierarchyTree(services, { includeUsers: false, authUser }),
       services.repo.listUsers({
         buId: scopeFilter.buId,
         teamId: scopeFilter.teamId,
       }),
+      services.repo.listBudgetPolicies(),
       services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
       useBigQueryFinOps
         ? services.bqTelemetry
@@ -205,6 +207,18 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       listMergedBudgetAlerts(services, { limit: 20, authUser }),
       services.repo.listTopUpRequests({ status: 'pending' }),
     ]);
+
+    const tree = await buildHierarchyTree(services, {
+      includeUsers: false,
+      authUser,
+      preloaded: {
+        opsSettings,
+        policies: allPolicies,
+        sqlRollup,
+        bqRollup,
+        now,
+      },
+    });
 
     const primaryOrg = tree.organizations[0];
     const activeScopedUsers = scopedUsers.filter((u) => u.status === 'active');
@@ -588,7 +602,6 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         ? Number(activeSpendValues[Math.floor(activeSpendValues.length / 2)].toFixed(2))
         : 0;
 
-    const allPolicies = await services.repo.listBudgetPolicies();
     const policyByUserId = new Map(
       allPolicies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
     );

@@ -19,7 +19,7 @@ import { Callout } from '../components/ui/Callout';
 import { IconTile } from '../components/ui/Chip';
 import { LoadError, Skeleton } from '../components/ui/Page';
 import { useSession } from '../session';
-import { formatCurrency, formatIdpProviderLabel } from '../utils/format';
+import { formatDisplayCurrency, formatIdpProviderLabel } from '../utils/format';
 
 const FORM_ID = 'setup-form';
 
@@ -177,7 +177,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
     done: Object.fromEntries(STEPS.map((s) => [s.step, finishedBefore || Boolean(stepsDone[String(s.step)])])) as Record<WizardStep, boolean>,
     summary: {
       1: local ? 'Platform sign-in' : formatIdpProviderLabel(form.activeProvider),
-      2: `${formatCurrency(Number(budgets.form.orgCap) || 0, 0)} a month, ${budgets.teams.length} ${budgets.teams.length === 1 ? 'team' : 'teams'}`,
+      2: `${formatDisplayCurrency(Number(budgets.form.orgCap) || 0, { decimals: 0 })} a month, ${budgets.teams.length} ${budgets.teams.length === 1 ? 'team' : 'teams'}`,
       3: !local && roles.mode === 'idp_group_mapped' ? `${roles.rules.length} group ${roles.rules.length === 1 ? 'rule' : 'rules'}` : 'Set in this console',
       4: `${activePeople.toLocaleString('en-US')} ${activePeople === 1 ? 'person' : 'people'}`,
     } satisfies Record<WizardStep, string>,

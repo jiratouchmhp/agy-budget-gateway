@@ -61,9 +61,10 @@ async function readTriageIds(
   services: AppServices,
   status: SocTriageStatus | undefined,
   sinceIso?: string,
+  untilIso?: string,
 ): Promise<{ ids: string[]; exclude: boolean } | undefined> {
   if (!status) return undefined;
-  const options = { sinceIso, limit: 5000 };
+  const options = { sinceIso, untilIso, limit: 5000 };
   // A finding nobody has looked at has no status yet and counts as open.
   if (status === 'open') {
     const closed = await services.repo.listSocTriageIds(
@@ -83,10 +84,15 @@ async function readNames(services: AppServices, emails: string[]): Promise<Map<s
 
 const AlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
+  page: z.coerce.number().int().min(1).optional(),
+  offset: z.coerce.number().int().min(0).optional(),
   acknowledged: z
     .enum(['true', 'false'])
     .transform((v) => v === 'true')
     .optional(),
+  search: z.string().trim().max(128).optional(),
+  from: z.string().trim().max(64).optional(),
+  to: z.string().trim().max(64).optional(),
 });
 
 function buildCloudTraceUrl(traceId: string, projectId: string | null): string {
@@ -374,46 +380,103 @@ async function filterAlertsForUser(
   });
 }
 
+function matchesAlertSearchAndDates(
+  alert: BudgetAlertEvent,
+  filter?: { search?: string; fromIso?: string; toIso?: string; acknowledged?: boolean },
+): boolean {
+  if (filter?.acknowledged !== undefined && alert.acknowledged !== filter.acknowledged) {
+    return false;
+  }
+  const evMs = Date.parse(alert.eventTs);
+  if (filter?.fromIso) {
+    const fromMs = Date.parse(filter.fromIso);
+    if (Number.isFinite(fromMs) && Number.isFinite(evMs) && evMs < fromMs) return false;
+  }
+  if (filter?.toIso) {
+    const toMs = Date.parse(filter.toIso);
+    if (Number.isFinite(toMs) && Number.isFinite(evMs) && evMs > toMs) return false;
+  }
+  if (filter?.search?.trim()) {
+    const q = filter.search.trim().toLowerCase();
+    const hay = `${alert.scopeName} ${alert.scopeId} ${alert.userEmail ?? ''} ${alert.requestedModel} ${alert.actionTaken} ${alert.alertId}`.toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+
 /**
- * Merges SQL budget alerts with real live Gateway alerts stored in Redis `agy:alerts:recent`,
- * deduplicated by `alertId` and sorted newest-first.
+ * Merges SQL budget alerts (RBAC-filtered in SQL BEFORE `LIMIT`) with real live Gateway alerts
+ * stored in Redis `agy:alerts:recent`, deduplicated by `alertId` and sorted newest-first.
  */
 export async function listMergedBudgetAlerts(
   services: AppServices,
-  filter?: { limit?: number; acknowledged?: boolean; authUser?: User },
+  filter?: {
+    limit?: number;
+    offset?: number;
+    acknowledged?: boolean;
+    search?: string;
+    fromIso?: string;
+    toIso?: string;
+    authUser?: User;
+  },
 ): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
   const limit = filter?.limit ?? 50;
-  const fetchWindow = Math.max(limit, 200);
-  const [sqlRes, redisAlerts] = await Promise.all([
-    services.repo.listBudgetAlerts({ limit: fetchWindow }),
-    services.budgetEngine.listRecentRedisAlerts(fetchWindow),
+  const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
+  const rbacScope =
+    filter?.authUser?.role === 'team_manager'
+      ? ({ role: 'team_manager', teamId: filter.authUser.teamId } as const)
+      : filter?.authUser?.role === 'bu_admin'
+        ? ({ role: 'bu_admin', buId: filter.authUser.buId } as const)
+        : undefined;
+
+  const sqlFetchLimit = offset + limit;
+  const [sqlRes, rawRedisAlerts] = await Promise.all([
+    services.repo.listBudgetAlerts({
+      limit: sqlFetchLimit,
+      offset: 0,
+      acknowledged: filter?.acknowledged,
+      fromIso: filter?.fromIso,
+      toIso: filter?.toIso,
+      search: filter?.search,
+      rbacScope,
+    }),
+    services.budgetEngine.listRecentRedisAlerts(200),
   ]);
 
+  let scopedRedisAlerts = rawRedisAlerts;
+  if (scopedRedisAlerts.length > 0 && filter?.authUser) {
+    scopedRedisAlerts = await filterAlertsForUser(services, scopedRedisAlerts, filter.authUser);
+  }
+
+  // Merge ack updates from Redis onto matching SQL rows, and add Redis-only live alerts
+  const sqlIds = new Set(sqlRes.alerts.map((a) => a.alertId));
   const mergedById = new Map<string, BudgetAlertEvent>();
   for (const alert of sqlRes.alerts) {
     mergedById.set(alert.alertId, alert);
   }
-  for (const alert of redisAlerts) {
+  let redisOnlyMatchingCount = 0;
+  for (const alert of scopedRedisAlerts) {
     const existing = mergedById.get(alert.alertId);
-    if (!existing) {
+    if (existing) {
+      if (alert.acknowledged && !existing.acknowledged) {
+        if (filter?.acknowledged === false) {
+          mergedById.delete(alert.alertId);
+        } else {
+          mergedById.set(alert.alertId, { ...existing, acknowledged: true });
+        }
+      }
+    } else if (!sqlIds.has(alert.alertId) && matchesAlertSearchAndDates(alert, filter)) {
       mergedById.set(alert.alertId, alert);
-    } else if (alert.acknowledged && !existing.acknowledged) {
-      mergedById.set(alert.alertId, { ...existing, acknowledged: true });
+      redisOnlyMatchingCount += 1;
     }
   }
 
-  let combined = Array.from(mergedById.values());
-  if (filter?.authUser) {
-    combined = await filterAlertsForUser(services, combined, filter.authUser);
-  }
-  if (filter?.acknowledged !== undefined) {
-    combined = combined.filter((a) => a.acknowledged === filter.acknowledged);
-  }
-
+  const combined = Array.from(mergedById.values());
   combined.sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs));
+  const total = Math.max(combined.length, sqlRes.total + redisOnlyMatchingCount);
   return {
-    alerts: combined.slice(0, limit),
-    total: combined.length,
+    alerts: combined.slice(offset, offset + limit),
+    total,
   };
 }
 
@@ -604,7 +667,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
           ...effectiveFilter,
           maxLimit: MAX_LOG_EXPORT_ROWS,
           exportMode: true,
-          triage: await readTriageIds(services, query.triageStatus, effectiveFilter.fromIso),
+          triage: await readTriageIds(
+            services,
+            query.triageStatus,
+            effectiveFilter.fromIso,
+            effectiveFilter.toIso,
+          ),
         })
       : await services.repo.listSocAuditEvents(effectiveFilter);
 
@@ -672,7 +740,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
           ...effectiveFilter,
           maxLimit: MAX_LOG_EXPORT_ROWS,
           exportMode: true,
-          triage: await readTriageIds(services, query.triageStatus, effectiveFilter.fromIso),
+          triage: await readTriageIds(
+            services,
+            query.triageStatus,
+            effectiveFilter.fromIso,
+            effectiveFilter.toIso,
+          ),
         })
       : await services.repo.listSocAuditEvents(effectiveFilter);
 
@@ -1231,14 +1304,109 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     return reply.code(404).send({ error: 'Trace not found', code: 'TRACE_NOT_FOUND' });
   });
 
-  // Deduplicated Budget Threshold Alerts (SQL + live Redis Gateway alerts, role-scoped)
+  // Deduplicated Budget Threshold Alerts (SQL RBAC push-down + live Redis Gateway alerts, searchable & paginated)
   app.get('/api/v1/logs/alerts', async (req, reply) => {
     const query = parseOrReply(AlertsQuerySchema, req.query, reply);
     if (!query) return;
-    return listMergedBudgetAlerts(services, {
-      ...query,
+    const offset =
+      query.offset !== undefined
+        ? query.offset
+        : query.page !== undefined
+          ? (query.page - 1) * query.limit
+          : 0;
+    const res = await listMergedBudgetAlerts(services, {
+      limit: query.limit,
+      offset,
+      acknowledged: query.acknowledged,
+      search: query.search,
+      fromIso: query.from,
+      toIso: query.to,
       authUser: getAuthenticatedUser(req),
     });
+    return {
+      ...res,
+      page: query.page ?? Math.floor(offset / query.limit) + 1,
+      limit: query.limit,
+    };
+  });
+
+  // Server-side Budget Threshold Alerts CSV Export (formula-safe, role-scoped, up to 25,000 rows)
+  app.get('/api/v1/logs/alerts/export.csv', async (req, reply) => {
+    const query = parseOrReply(AlertsQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const authUser = getAuthenticatedUser(req);
+    const res = await listMergedBudgetAlerts(services, {
+      limit: MAX_LOG_EXPORT_ROWS,
+      offset: 0,
+      acknowledged: query.acknowledged,
+      search: query.search,
+      fromIso: query.from,
+      toIso: query.to,
+      authUser,
+    });
+
+    const header = [
+      'alert_id',
+      'event_ts',
+      'scope_type',
+      'scope_id',
+      'scope_name',
+      'threshold_pct',
+      'actual_pct',
+      'spend_usd',
+      'effective_limit_usd',
+      'requested_model',
+      'action_taken',
+      'user_email',
+      'acknowledged',
+    ];
+    const lines = [header.join(',')];
+    for (const a of res.alerts) {
+      lines.push(
+        [
+          a.alertId,
+          a.eventTs,
+          a.scopeType,
+          a.scopeId,
+          a.scopeName,
+          a.thresholdPct,
+          a.actualPct.toFixed(1),
+          a.spendUsd.toFixed(4),
+          a.effectiveLimitUsd.toFixed(2),
+          a.requestedModel,
+          a.actionTaken,
+          a.userEmail ?? '',
+          a.acknowledged ? 'true' : 'false',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    }
+
+    await recordAdminAudit(services, req, {
+      action: 'logs.export',
+      targetType: 'budget_alerts_csv',
+      targetId:
+        authUser?.role === 'team_manager'
+          ? authUser.teamId
+          : authUser?.role === 'bu_admin'
+            ? authUser.buId
+            : 'org',
+      buId: authUser?.role === 'bu_admin' ? authUser.buId : null,
+      summary: `Exported budget alerts CSV (${res.alerts.length} rows)`,
+      after: {
+        rows: res.alerts.length,
+        acknowledged: query.acknowledged ?? null,
+        search: query.search ?? null,
+        from: query.from ?? null,
+        to: query.to ?? null,
+      },
+    });
+
+    return reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header('Content-Disposition', 'attachment; filename="agy-budget-alerts.csv"')
+      .send(`${lines.join('\n')}\n`);
   });
 
   // Acknowledge a Budget Alert (persists in SQL and/or Redis `agy:alerts:acked`, role-scoped)

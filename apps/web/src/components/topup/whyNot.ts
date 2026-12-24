@@ -9,7 +9,7 @@ export function whyNoTopUp(
   t: PortalCopy['topUp'],
 ): string | null {
   if (!target) return null;
-  if (actor.role === 'finops_viewer') return t.blockViewer;
+  if (actor.role === 'finops_viewer' || actor.role === 'security_auditor') return t.blockViewer;
   if (target.mode !== 'emergency' || !actor.role) return null;
   if (!getRoleCapabilities(actor.role).canIssueEmergencyTopUp) return t.blockRole;
   if (actor.role !== 'bu_admin') return null;

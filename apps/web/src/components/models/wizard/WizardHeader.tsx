@@ -8,23 +8,41 @@ import type { Tone } from '../../ui/tones';
 import { READINESS_LABEL, WIZARD_STEPS } from './constants';
 import type { ModelWizard } from './useModelWizard';
 
-/** The five steps on one line that fills up as they are done. */
+/** Steps shown in the rail (4 steps starting at Model Garden when `minStep === 2`, else 5). */
+export function visibleWizardSteps(minStep: number) {
+  return WIZARD_STEPS.filter((item) => item.step >= minStep);
+}
+
+/** The steps on one line that fills up as they are done. */
 export function StepRail({ wizard }: { wizard: ModelWizard }) {
-  const { step, canJumpTo, jumpTo, check } = wizard;
-  const lastGap = WIZARD_STEPS.length - 1;
+  const { step, minStep, canJumpTo, jumpTo, check } = wizard;
+  const steps = visibleWizardSteps(minStep);
+  const lastGap = Math.max(1, steps.length - 1);
+  const activeIndex = Math.max(
+    0,
+    steps.findIndex((item) => item.step === step),
+  );
+  const isFourStep = steps.length === 4;
   return (
     <nav aria-label="Steps" className="border-b border-line px-2 py-3 sm:px-6">
-      <ol className="relative grid grid-cols-5">
+      <ol className={cn('relative grid', isFourStep ? 'grid-cols-4' : 'grid-cols-5')}>
         {/* The line runs from the middle of the first step to the middle of the last one. */}
-        <li aria-hidden="true" className="absolute top-[19px] right-[10%] left-[10%] h-0.5 rounded-full bg-line sm:top-[15px]">
+        <li
+          aria-hidden="true"
+          className={cn(
+            'absolute top-[19px] h-0.5 rounded-full bg-line sm:top-[15px]',
+            isFourStep ? 'right-[12.5%] left-[12.5%]' : 'right-[10%] left-[10%]',
+          )}
+        >
           <span
-            style={{ transform: `scaleX(${(step - 1) / lastGap})` }}
+            style={{ transform: `scaleX(${activeIndex / lastGap})` }}
             className="block h-full origin-left rounded-full bg-plot-fill transition-transform duration-500 ease-smooth"
           />
         </li>
-        {WIZARD_STEPS.map((item) => {
+        {steps.map((item, idx) => {
           const current = item.step === step;
           const done = item.step < step;
+          const displayNumber = idx + 1;
           // A draft can get to step 5 without a passed check.
           const open = item.step === 4 && done && !check.passed;
           return (
@@ -55,7 +73,7 @@ export function StepRail({ wizard }: { wizard: ModelWizard }) {
                     ) : done ? (
                       <Check className="anim-pop size-4" strokeWidth={2.25} aria-hidden="true" />
                     ) : (
-                      item.step
+                      displayNumber
                     )}
                   </span>
                 </span>
@@ -86,7 +104,10 @@ const READY_LOOK: Record<ModelOnboardingReadinessCheck['status'], { tone: Tone; 
 /** Whether the gateway and what it depends on can take a new model right now. */
 export function ReadinessStrip({ wizard }: { wizard: ModelWizard }) {
   const { readiness, loadingReadiness, loadReadiness } = wizard.sources;
-  const open = readiness?.checks.filter((c) => c.status !== 'pass') ?? [];
+  const visibleChecks = (readiness?.checks ?? []).filter(
+    (chk) => !wizard.modelGardenMaasOnly || chk.id !== 'credential_vault',
+  );
+  const open = visibleChecks.filter((c) => c.status !== 'pass');
   return (
     <section
       aria-label="Is the gateway ready"
@@ -108,7 +129,7 @@ export function ReadinessStrip({ wizard }: { wizard: ModelWizard }) {
             aria-label="What was checked"
             className="no-scrollbar flex min-w-0 items-center gap-1.5 overflow-x-auto rounded-full"
           >
-            {readiness.checks.map((chk) => {
+            {visibleChecks.map((chk) => {
               const look = READY_LOOK[chk.status];
               const name = READINESS_LABEL[chk.id] ?? chk.label;
               return (

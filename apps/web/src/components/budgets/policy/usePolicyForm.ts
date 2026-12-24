@@ -4,6 +4,7 @@ import {
   isModelConnectionComplete,
   isModelSelectableForRouting,
   isModelVisibleToUser,
+  pickCheapestEconomyModel,
   type BudgetEnforcementMode,
   type BudgetPolicy,
   type BudgetStatus,
@@ -180,13 +181,20 @@ export function usePolicyForm({
   }, [routableCatalogModels]);
 
   const fallbackOptions = useMemo(() => {
+    const cheapest = pickCheapestEconomyModel(routableCatalogModels);
     const flash = routableCatalogModels.filter((m) => m.tier === 'flash' || m.tier === 'flash_lite');
     const ids =
       flash.length > 0
-        ? flash.map((m) => m.modelId)
+        ? [
+            ...(cheapest ? [cheapest.modelId] : []),
+            ...flash.map((m) => m.modelId),
+          ]
         : routableCatalogModels.length > 0
-          ? routableCatalogModels.map((m) => m.modelId)
-          : ['gemini-4-hydrogen'];
+          ? [
+              ...(cheapest ? [cheapest.modelId] : []),
+              ...routableCatalogModels.map((m) => m.modelId),
+            ]
+          : [];
     return Array.from(new Set(ids));
   }, [routableCatalogModels]);
 

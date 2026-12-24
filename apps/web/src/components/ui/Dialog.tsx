@@ -85,7 +85,7 @@ export function Dialog({
     };
   }, []);
 
-  return createPortal(
+  const content = (
     <div
       ref={rootRef}
       className="anim-scrim fixed inset-0 z-50 flex items-end justify-center bg-scrim p-3 sm:items-center sm:p-4"
@@ -128,7 +128,8 @@ export function Dialog({
           <div className="flex flex-wrap justify-end gap-2 border-t border-line bg-paper/60 px-5 py-3">{footer}</div>
         ) : null}
       </div>
-    </div>,
-    document.body,
+    </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 }

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { CircleAlert, Info, KeyRound, RefreshCw } from 'lucide-react';
 import { Link } from '../../../router';
+import { useSession } from '../../../session';
 import { cn } from '../../../utils/cn';
 import { formatProviderLabel, pluralize } from '../../../utils/format';
 import { InfoButton } from '../../ui/Card';
@@ -45,12 +46,29 @@ function Notice({
   );
 }
 
+/** Returns true when provider-key expiry alerts should be surfaced in CatalogNotices. */
+export function shouldShowProviderKeyAlerts(opts: {
+  modelGardenMaasOnly: boolean;
+  canManageModelsAndVault: boolean;
+}): boolean {
+  return !opts.modelGardenMaasOnly && opts.canManageModelsAndVault;
+}
+
 /** Only shown when something about the catalog needs a look. */
 export function CatalogNotices({ catalog }: { catalog: ModelCatalogState }) {
+  const { can, capabilities } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
+  const showProviderKeys = shouldShowProviderKeyAlerts({
+    modelGardenMaasOnly,
+    canManageModelsAndVault: can.canManageModelsAndVault,
+  });
   const { drifted, canManage, readiness, refreshing, reload, syncAll, syncingAll } = catalog;
-  const failures = (readiness?.checks ?? []).filter((c) => c.status === 'fail');
-  const warnings = (readiness?.checks ?? []).filter((c) => c.status === 'warn');
-  const expiring = readiness?.expiringCredentials ?? [];
+  const checks = (readiness?.checks ?? []).filter(
+    (c) => !modelGardenMaasOnly || c.id !== 'credential_vault',
+  );
+  const failures = checks.filter((c) => c.status === 'fail');
+  const warnings = checks.filter((c) => c.status === 'warn');
+  const expiring = showProviderKeys ? (readiness?.expiringCredentials ?? []) : [];
   const expiredKeys = expiring.filter((k) => k.expired);
   const soonKeys = expiring.filter((k) => !k.expired);
   const hasKeyExpiryWarning =

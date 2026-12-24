@@ -122,6 +122,35 @@ func ProfileCredentialsFilePath(homeDir, profile string) (string, error) {
 	return filepath.Join(homeDir, ".config", "antigravity", fmt.Sprintf("credentials.%s.enc", norm)), nil
 }
 
+// ProfileDPAPIFilePath returns %LOCALAPPDATA%\Antigravity\agy-connect\credentials.dpapi for
+// "default" and %LOCALAPPDATA%\Antigravity\agy-connect\credentials.<profile>.dpapi for named profiles.
+func ProfileDPAPIFilePath(homeDir, profile string) (string, error) {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return "", err
+	}
+	baseDir := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if baseDir == "" {
+		baseDir = filepath.Join(homeDir, ".config")
+	}
+	if norm == DefaultProfileName {
+		return filepath.Join(baseDir, "Antigravity", "agy-connect", "credentials.dpapi"), nil
+	}
+	return filepath.Join(baseDir, "Antigravity", "agy-connect", fmt.Sprintf("credentials.%s.dpapi", norm)), nil
+}
+
+func dpapiCandidateDirs(homeDir string) []string {
+	var dirs []string
+	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+		dirs = appendUniqueString(dirs, filepath.Join(localApp, "Antigravity", "agy-connect"))
+	}
+	if strings.TrimSpace(homeDir) != "" {
+		dirs = appendUniqueString(dirs, filepath.Join(homeDir, "AppData", "Local", "Antigravity", "agy-connect"))
+		dirs = appendUniqueString(dirs, filepath.Join(homeDir, ".config", "Antigravity", "agy-connect"))
+	}
+	return dirs
+}
+
 // ActiveProfileFilePath returns ~/.config/antigravity/active_profile.
 func ActiveProfileFilePath(homeDir string) string {
 	return filepath.Join(homeDir, ".config", "antigravity", "active_profile")
@@ -300,6 +329,37 @@ func ListProfiles(homeDir string) ([]ProfileInfo, error) {
 		}
 	}
 
+	// Scan %LOCALAPPDATA%\Antigravity\agy-connect\ for credentials.dpapi and credentials.<profile>.dpapi
+	dpapiProfiles := map[string]string{}
+	for _, dpapiDir := range dpapiCandidateDirs(homeDir) {
+		entries, readErr := os.ReadDir(dpapiDir)
+		if readErr != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			fname := entry.Name()
+			if fname == "credentials.dpapi" {
+				names[DefaultProfileName] = struct{}{}
+				if _, exists := dpapiProfiles[DefaultProfileName]; !exists {
+					dpapiProfiles[DefaultProfileName] = filepath.Join(dpapiDir, fname)
+				}
+				continue
+			}
+			if strings.HasPrefix(fname, "credentials.") && strings.HasSuffix(fname, ".dpapi") {
+				cand := strings.TrimSuffix(strings.TrimPrefix(fname, "credentials."), ".dpapi")
+				if norm, vErr := ValidateProfileName(cand); vErr == nil {
+					names[norm] = struct{}{}
+					if _, exists := dpapiProfiles[norm]; !exists {
+						dpapiProfiles[norm] = filepath.Join(dpapiDir, fname)
+					}
+				}
+			}
+		}
+	}
+
 	sortedNames := make([]string, 0, len(names))
 	for n := range names {
 		sortedNames = append(sortedNames, n)
@@ -318,6 +378,13 @@ func ListProfiles(homeDir string) ([]ProfileInfo, error) {
 	for _, n := range sortedNames {
 		svcName, _ := ProfileKeychainServiceName(n)
 		filePath, _ := ProfileCredentialsFilePath(homeDir, n)
+		if dpapiPath, hasDPAPI := dpapiProfiles[n]; hasDPAPI {
+			filePath = dpapiPath
+		} else if runtime.GOOS == "windows" {
+			if dp, dpErr := ProfileDPAPIFilePath(homeDir, n); dpErr == nil {
+				filePath = dp
+			}
+		}
 		info := ProfileInfo{
 			Name:     n,
 			Active:   n == active,
@@ -333,16 +400,21 @@ func ListProfiles(homeDir string) ([]ProfileInfo, error) {
 				info.Enrolled = true
 			}
 		}
-		if _, statErr := os.Stat(filePath); statErr == nil {
+		if _, hasDPAPI := dpapiProfiles[n]; hasDPAPI {
 			info.Enrolled = true
-			if !info.Enrolled || info.DeviceID == "" {
-				if encStore, sErr := NewEncryptedFileStoreForProfile(homeDir, n); sErr == nil {
-					if loaded, lErr := encStore.Load(); lErr == nil && loaded != nil {
-						info.Enrolled = true
-						info.GatewayURL = loaded.GatewayURL
-						info.UserEmail = loaded.UserEmail
-						info.TeamName = loaded.TeamName
-						info.DeviceID = loaded.DeviceID
+		}
+		if encPath, encErr := ProfileCredentialsFilePath(homeDir, n); encErr == nil {
+			if _, statErr := os.Stat(encPath); statErr == nil {
+				info.Enrolled = true
+				if info.DeviceID == "" {
+					if encStore, sErr := NewEncryptedFileStoreForProfile(homeDir, n); sErr == nil {
+						if loaded, lErr := encStore.Load(); lErr == nil && loaded != nil {
+							info.Enrolled = true
+							info.GatewayURL = loaded.GatewayURL
+							info.UserEmail = loaded.UserEmail
+							info.TeamName = loaded.TeamName
+							info.DeviceID = loaded.DeviceID
+						}
 					}
 				}
 			}
@@ -355,12 +427,17 @@ func ListProfiles(homeDir string) ([]ProfileInfo, error) {
 // ErrCredentialsNotFound is returned when no agy-connect credentials are stored in the OS keychain.
 var ErrCredentialsNotFound = errors.New("agy-connect credentials not found")
 
-// StoredCredentials holds non-ephemeral device enrollment state saved in OS secure storage.
-// Short-lived `agy_bt_` access tokens are NEVER persisted here (they live strictly in RAM).
+// StoredCredentials holds device enrollment state saved in OS secure storage
+// (OS Keychain / Windows DPAPI / 0600 AES-256-GCM encrypted file).
+// AccessToken / AccessTokenExpiresAt are optional short-lived cache entries written
+// strictly inside the encrypted credential store under the cross-process refresh lock
+// so concurrent CLI processes reuse a fresh token instead of racing single-use refresh rotation.
 type StoredCredentials struct {
 	DevicePrivateKeyPKCS8 string `json:"devicePrivateKeyPkcs8"`
 	DeviceID              string `json:"deviceId"`
 	RefreshToken          string `json:"refreshToken"`
+	AccessToken           string `json:"accessToken,omitempty"`
+	AccessTokenExpiresAt  string `json:"accessTokenExpiresAt,omitempty"`
 	ControlPlaneURL       string `json:"controlPlaneUrl,omitempty"`
 	BrokerURL             string `json:"brokerUrl"`
 	GatewayURL            string `json:"gatewayUrl"`
@@ -372,6 +449,44 @@ type StoredCredentials struct {
 	LocalSecret           string `json:"localSecret"`
 	Port                  int    `json:"port,omitempty"`
 	UpdatedAt             string `json:"updatedAt,omitempty"`
+}
+
+// ResolvedAccessTokenExpiry returns the effective UTC expiry time of the cached
+// short-lived access token (taking the earliest of AccessTokenExpiresAt and the JWT `exp` claim).
+func (c *StoredCredentials) ResolvedAccessTokenExpiry() (time.Time, bool) {
+	if c == nil || !strings.HasPrefix(strings.TrimSpace(c.AccessToken), BrokerTokenPrefix) {
+		return time.Time{}, false
+	}
+	var exp time.Time
+	var hasExp bool
+	if raw := strings.TrimSpace(c.AccessTokenExpiresAt); raw != "" {
+		if parsed, err := parseFlexibleTimestamp(raw); err == nil {
+			exp = parsed
+			hasExp = true
+		}
+	}
+	if jwtExp, err := ParseBrokerTokenExpiry(strings.TrimSpace(c.AccessToken)); err == nil {
+		if !hasExp || jwtExp.Before(exp) {
+			exp = jwtExp
+			hasExp = true
+		}
+	}
+	return exp, hasExp
+}
+
+// AccessTokenExpired reports whether the cached access token is missing or within `lead` of expiry.
+func (c *StoredCredentials) AccessTokenExpired(lead time.Duration, now time.Time) bool {
+	if c == nil || !strings.HasPrefix(strings.TrimSpace(c.AccessToken), BrokerTokenPrefix) {
+		return true
+	}
+	exp, ok := c.ResolvedAccessTokenExpiry()
+	if !ok {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return !now.Add(lead).Before(exp)
 }
 
 // PrivateKey parses the stored P-256 device private key.
@@ -440,11 +555,14 @@ func NewEncryptedFileStoreForProfile(homeDir, profile string) (*EncryptedFileSto
 }
 
 // namedProfileSecretStore isolates non-default profiles into dedicated OS keychain service
-// namespaces (`com.antigravity.connect.<profile>`) and `~/.config/antigravity/credentials.<profile>.enc`.
+// namespaces (`com.antigravity.connect.<profile>`), Windows DPAPI files
+// (`%LOCALAPPDATA%\Antigravity\agy-connect\credentials.<profile>.dpapi`), and
+// `~/.config/antigravity/credentials.<profile>.enc`.
 type namedProfileSecretStore struct {
 	homeDir     string
 	profile     string
 	serviceName string
+	winStore    SecretStore
 	fallback    *EncryptedFileStore
 }
 
@@ -461,8 +579,24 @@ func newNamedProfileSecretStore(homeDir, profile string) (SecretStore, error) {
 		homeDir:     homeDir,
 		profile:     profile,
 		serviceName: svcName,
+		winStore:    newWindowsNamedProfileStore(homeDir, profile),
 		fallback:    fb,
 	}, nil
+}
+
+func (s *namedProfileSecretStore) refreshLockPath() string {
+	return DefaultRefreshLockPath(s.homeDir)
+}
+
+func (s *namedProfileSecretStore) hasMacOSKeychainDir() bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	if strings.TrimSpace(s.homeDir) == "" {
+		return true
+	}
+	info, err := os.Stat(filepath.Join(s.homeDir, "Library", "Keychains"))
+	return err == nil && info.IsDir()
 }
 
 func (s *namedProfileSecretStore) hasLinuxSecretTool() bool {
@@ -476,7 +610,15 @@ func (s *namedProfileSecretStore) hasLinuxSecretTool() bool {
 func (s *namedProfileSecretStore) BackendName() string {
 	switch runtime.GOOS {
 	case "darwin":
-		return fmt.Sprintf("macos-keychain (service=%s)", s.serviceName)
+		if s.hasMacOSKeychainDir() {
+			return fmt.Sprintf("macos-keychain (service=%s)", s.serviceName)
+		}
+		return fmt.Sprintf("%s (profile=%s)", s.fallback.BackendName(), s.profile)
+	case "windows":
+		if s.winStore != nil {
+			return fmt.Sprintf("%s (profile=%s)", s.winStore.BackendName(), s.profile)
+		}
+		return fmt.Sprintf("%s (profile=%s)", s.fallback.BackendName(), s.profile)
 	case "linux":
 		if s.hasLinuxSecretTool() {
 			return fmt.Sprintf("linux-libsecret (service=%s, encrypted-file fallback)", s.serviceName)
@@ -494,22 +636,32 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 	}
 	switch runtime.GOOS {
 	case "darwin":
-		encoded := base64.StdEncoding.EncodeToString(raw)
-		stdinCmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
-			s.serviceName, keychainAccountName, encoded)
-		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
-		cmd.Stdin = strings.NewReader(stdinCmd)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err == nil {
-			_ = s.fallback.Delete()
-			_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
-			return nil
+		if s.hasMacOSKeychainDir() {
+			encoded := base64.StdEncoding.EncodeToString(raw)
+			stdinCmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
+				s.serviceName, keychainAccountName, encoded)
+			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
+			cmd.Stdin = strings.NewReader(stdinCmd)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err == nil {
+				_ = s.fallback.Delete()
+				_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
+				return nil
+			}
 		}
 		// Headless SSH, locked keychain, or isolated HOME without a login keychain:
 		// fall back cleanly to 0600 AES-256-GCM encrypted file store instead of hanging.
+	case "windows":
+		if s.winStore != nil {
+			if err := s.winStore.Save(creds); err == nil {
+				_ = s.fallback.Delete()
+				_ = RecordProfileMetadata(s.homeDir, s.profile, creds)
+				return nil
+			}
+		}
 	case "linux":
 		if s.hasLinuxSecretTool() {
 			encoded := base64.StdEncoding.EncodeToString(raw)
@@ -538,31 +690,44 @@ func (s *namedProfileSecretStore) Save(creds *StoredCredentials) error {
 func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 	switch runtime.GOOS {
 	case "darwin":
-		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password",
-			"-s", s.serviceName,
-			"-a", keychainAccountName,
-			"-w",
-		)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return s.fallback.Load()
+		if s.hasMacOSKeychainDir() {
+			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password",
+				"-s", s.serviceName,
+				"-a", keychainAccountName,
+				"-w",
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err == nil {
+				payload := strings.TrimSpace(stdout.String())
+				if payload != "" {
+					if strings.HasPrefix(payload, "{") {
+						return unmarshalCredentials([]byte(payload))
+					}
+					decoded, decErr := base64.StdEncoding.DecodeString(payload)
+					if decErr != nil {
+						return nil, fmt.Errorf("decode macOS Keychain payload: %w", decErr)
+					}
+					return unmarshalCredentials(decoded)
+				}
+			}
 		}
-		payload := strings.TrimSpace(stdout.String())
-		if payload == "" {
-			return s.fallback.Load()
+	case "windows":
+		if s.winStore != nil {
+			if creds, err := s.winStore.Load(); err == nil && creds != nil {
+				return creds, nil
+			} else if err != nil && !errors.Is(err, ErrCredentialsNotFound) {
+				// Fall back to encrypted file store only if DPAPI file doesn't exist;
+				// surface real DPAPI decryption errors unless fallback exists.
+				if fbCreds, fbErr := s.fallback.Load(); fbErr == nil && fbCreds != nil {
+					return fbCreds, nil
+				}
+				return nil, err
+			}
 		}
-		if strings.HasPrefix(payload, "{") {
-			return unmarshalCredentials([]byte(payload))
-		}
-		decoded, decErr := base64.StdEncoding.DecodeString(payload)
-		if decErr != nil {
-			return nil, fmt.Errorf("decode macOS Keychain payload: %w", decErr)
-		}
-		return unmarshalCredentials(decoded)
 	case "linux":
 		if s.hasLinuxSecretTool() {
 			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
@@ -594,12 +759,18 @@ func (s *namedProfileSecretStore) Load() (*StoredCredentials, error) {
 func (s *namedProfileSecretStore) Delete() error {
 	switch runtime.GOOS {
 	case "darwin":
-		ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
-		defer cancel()
-		_ = exec.CommandContext(ctx, "/usr/bin/security", "delete-generic-password",
-			"-s", s.serviceName,
-			"-a", keychainAccountName,
-		).Run()
+		if s.hasMacOSKeychainDir() {
+			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+			defer cancel()
+			_ = exec.CommandContext(ctx, "/usr/bin/security", "delete-generic-password",
+				"-s", s.serviceName,
+				"-a", keychainAccountName,
+			).Run()
+		}
+	case "windows":
+		if s.winStore != nil {
+			_ = s.winStore.Delete()
+		}
 	case "linux":
 		if s.hasLinuxSecretTool() {
 			ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
@@ -706,6 +877,13 @@ func NewEncryptedFileStore(homeDir string) *EncryptedFileStore {
 
 func (s *EncryptedFileStore) BackendName() string {
 	return "encrypted-file (AES-256-GCM)"
+}
+
+func (s *EncryptedFileStore) refreshLockPath() string {
+	if strings.TrimSpace(s.FilePath) == "" {
+		return DefaultRefreshLockPath("")
+	}
+	return filepath.Join(filepath.Dir(s.FilePath), "refresh.lock")
 }
 
 func (s *EncryptedFileStore) deriveKey(salt []byte, iterations int) []byte {

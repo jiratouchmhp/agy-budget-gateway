@@ -179,7 +179,8 @@ export function QuickCheck({
         open={enableTarget !== null}
         target={enableTarget}
         onClose={() => setEnableTarget(null)}
-        onEnabled={async () => {
+        afterEnabledActionLabel="Re-test now"
+        onAfterEnabledAction={async () => {
           setEnableTarget(null);
           await run();
         }}

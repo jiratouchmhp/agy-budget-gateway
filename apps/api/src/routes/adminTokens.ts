@@ -26,6 +26,10 @@ const BU_ADMIN_ALLOWED_TOKEN_ROLES = new Set<UserRole>([
 const ListAdminApiTokensQuerySchema = z.object({
   status: AdminApiTokenStatusSchema.optional(),
   buId: z.string().trim().min(1).max(128).optional(),
+  search: z.string().trim().max(128).optional(),
+  q: z.string().trim().max(128).optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  pageSize: z.coerce.number().int().min(1).max(200).optional(),
 });
 
 export function hashAdminApiToken(rawToken: string): string {
@@ -57,14 +61,45 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
 
     const effectiveBuId =
       auth.authUser?.role === 'bu_admin' ? auth.authUser.buId : query.buId;
+    const effectiveSearch = (query.search || query.q || '').trim() || undefined;
+    const isPaginated = query.page !== undefined || query.pageSize !== undefined;
+
+    if (isPaginated) {
+      const pageSize = query.pageSize ?? 50;
+      const requestedPage = query.page ?? 1;
+      const total = await services.repo.countAdminApiTokens({
+        status: query.status,
+        buId: effectiveBuId,
+        search: effectiveSearch,
+      });
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * pageSize;
+      const tokens = await services.repo.listAdminApiTokens({
+        status: query.status,
+        buId: effectiveBuId,
+        search: effectiveSearch,
+        limit: pageSize,
+        offset,
+      });
+      reply.header('Cache-Control', 'no-store');
+      return { tokens, total, page, pageSize, totalPages };
+    }
 
     const tokens = await services.repo.listAdminApiTokens({
       status: query.status,
       buId: effectiveBuId,
+      search: effectiveSearch,
     });
 
     reply.header('Cache-Control', 'no-store');
-    return { tokens, total: tokens.length };
+    return {
+      tokens,
+      total: tokens.length,
+      page: 1,
+      pageSize: Math.max(tokens.length, 50),
+      totalPages: 1,
+    };
   });
 
   app.post('/api/v1/auth/api-tokens', async (req, reply) => {
@@ -209,8 +244,7 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
         return reply.code(400).send({ error: 'tokenId is required', code: 'VALIDATION_ERROR' });
       }
 
-      const allTokens = await services.repo.listAdminApiTokens();
-      const existing = allTokens.find((t) => t.tokenId === tokenId) ?? null;
+      const existing = await services.repo.getAdminApiTokenById(tokenId);
       if (!existing) {
         return reply.code(404).send({
           error: `Admin API token '${tokenId}' not found`,

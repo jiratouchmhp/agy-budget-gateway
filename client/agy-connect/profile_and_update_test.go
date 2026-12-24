@@ -657,11 +657,24 @@ func TestHeadlessCICDWorkloadExchangeLogin(t *testing.T) {
 		t.Fatalf("expected exchanged GitHub Actions JWT, got %q", seenBody.OIDCToken)
 	}
 
-	// 3. Reject non-agy_bt_ token returned by workload-exchange.
+	// 3. Reject missing --sa-id before hitting the network.
+	_, err = runWorkloadLogin(context.Background(), workloadLoginOptions{
+		GatewayURL: gwSrv.URL,
+		OIDCToken:  expectedOIDC,
+		HomeDir:    home,
+		HTTPClient: gwSrv.Client(),
+		Stdout:     &bytes.Buffer{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "--sa-id") {
+		t.Fatalf("expected --sa-id validation error before network call, got: %v", err)
+	}
+
+	// 4. Reject non-agy_bt_ token returned by workload-exchange.
 	returnBadToken = true
 	_, err = runWorkloadLogin(context.Background(), workloadLoginOptions{
 		GatewayURL: gwSrv.URL,
 		OIDCToken:  expectedOIDC,
+		SAID:       "sa-github-ci-01",
 		HomeDir:    home,
 		HTTPClient: gwSrv.Client(),
 		Stdout:     &bytes.Buffer{},

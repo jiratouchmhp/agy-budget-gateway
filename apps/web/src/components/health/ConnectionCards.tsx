@@ -18,7 +18,9 @@ const WINDOW_DAYS = 30;
 
 /** Keys that have expired or will soon. Not shown when there are none. */
 export function KeyWarningsCard({ summary, timeZone }: { summary: ExtendedOpsHealthSummaryResponse; timeZone: string }) {
-  const { can } = useSession();
+  const { can, capabilities } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
+  if (modelGardenMaasOnly) return null;
   const provider = [...(summary.expiringCredentials ?? [])].sort((a, b) => a.daysRemaining - b.daysRemaining);
   const laptopKeys = summary.workstationAuth.expiringWithin7dKeys;
   if (provider.length === 0 && laptopKeys === 0) return null;

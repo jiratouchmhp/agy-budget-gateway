@@ -19,9 +19,19 @@ import { useSession } from '../session';
 
 const OUTLOOK_ICON: Record<HealthTone, LucideIcon> = { good: Check, warn: TriangleAlert, bad: OctagonAlert, blue: FlaskConical };
 
+export function filterHealthComponentsForPosture<T extends { id: string }>(
+  components: readonly T[],
+  modelGardenMaasOnly: boolean,
+): T[] {
+  return modelGardenMaasOnly
+    ? components.filter((c) => c.id !== 'provider_credentials')
+    : [...components];
+}
+
 export function SystemHealthPage() {
-  const { can, role, tree } = useSession();
+  const { can, capabilities, role, tree } = useSession();
   const { route, setParams } = useRoute();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   // "Run checks" asks the services again. Otherwise an answer from the last half minute is good enough.
   const [round, setRound] = useState(0);
   const summaryLoad = useLoad(`checks:${round}`, () => getOpsHealthSummary(round > 0), 'The checks could not be completed.', true);
@@ -45,22 +55,27 @@ export function SystemHealthPage() {
   const results = hours ? resultsFromSeries(hours) : hoursError ? overall : null;
   const requests = overall ? totalOf(overall) : 0;
 
-  const isLocal = summary ? isLocalSetup(summary.components) : false;
+  const visibleComponents = summary
+    ? filterHealthComponentsForPosture(summary.components, modelGardenMaasOnly)
+    : [];
+  const isLocal = summary ? isLocalSetup(visibleComponents) : false;
   const answer =
     summary && overall
       ? describeHealth({
-          checks: summary.components,
-          labelOf: (id) => serviceInfo({ id, label: summary.components.find((c) => c.id === id)?.label }).label,
+          checks: visibleComponents,
+          labelOf: (id) => serviceInfo({ id, label: visibleComponents.find((c) => c.id === id)?.label }).label,
           detailOf: (check) => {
-            const comp = summary.components.find((c) => c.id === check.id);
+            const comp = visibleComponents.find((c) => c.id === check.id);
             return comp ? formatComponentDetail(comp, timeZone) : check.detail;
           },
-          expiredKeys: (summary.expiringCredentials ?? []).filter((c) => c.expired).length,
+          expiredKeys: modelGardenMaasOnly
+            ? 0
+            : (summary.expiringCredentials ?? []).filter((c) => c.expired).length,
           requests,
           failed: overall.failed,
         })
       : null;
-  const aboutService = answer && summary?.components.some((c) => c.id === answer.about) ? answer.about : null;
+  const aboutService = answer && visibleComponents.some((c) => c.id === answer.about) ? answer.about : null;
   const openService = (id: string | null) => setParams({ item: id ?? undefined }, { replace: id === null });
 
   return (
@@ -97,7 +112,7 @@ export function SystemHealthPage() {
 
           <Grid>
             <RequestPathCard summary={summary} requests={requests} isLocal={isLocal} checking={checking} onRunChecks={() => setRound((n) => n + 1)} />
-            <KeyWarningsCard summary={summary} timeZone={timeZone} />
+            {!modelGardenMaasOnly ? <KeyWarningsCard summary={summary} timeZone={timeZone} /> : null}
 
             {requests > 0 ? (
               <>
@@ -119,7 +134,7 @@ export function SystemHealthPage() {
             )}
             <ConnectionsCard summary={summary} />
 
-            <ServicesCard components={summary.components} isLocal={isLocal} timeZone={timeZone} openId={route.params.item ?? null} onOpen={openService} />
+            <ServicesCard components={visibleComponents} isLocal={isLocal} timeZone={timeZone} openId={route.params.item ?? null} onOpen={openService} />
           </Grid>
         </>
       )}

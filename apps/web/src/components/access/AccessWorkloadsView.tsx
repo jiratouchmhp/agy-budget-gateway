@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { describeWorkloadBudgets, type SeriesResponse, type ServiceAccount, type ServiceAccountStatus } from '@agy/shared';
 import { Bot, ChartNoAxesColumn, Gauge, ShieldOff } from 'lucide-react';
-import { listServiceAccounts, revokeServiceAccount } from '../../api/client';
+import { listServiceAccountsPage, revokeServiceAccount, type PaginatedServiceAccountsResponse } from '../../api/client';
 import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import { formatShortDate } from '../../utils/format';
+import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
 import { CapMeter, Legend } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
@@ -159,13 +160,18 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
   const query = route.params.q ?? '';
   const status = toStatus(route.params.status);
 
-  const [accounts, setAccounts] = useState<ServiceAccount[] | null>(null);
+  const [pageData, setPageData] = useState<PaginatedServiceAccountsResponse | null>(null);
+  const [place, setPlace] = useState({ page: 1, size: 25, of: '' });
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
+  const [editing, setEditing] = useState<ServiceAccount | null>(null);
   const [toRevoke, setToRevoke] = useState<ServiceAccount | null>(null);
   const [revoking, setRevoking] = useState(false);
   const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
+  const filters = `${status}|${query}`;
+  const page = place.of === filters ? place.page : 1;
+  const accounts = pageData?.serviceAccounts ?? null;
   const spend = useWorkloadSpend(accounts, tick);
   const reload = useCallback(() => setTick((t) => t + 1), []);
 
@@ -173,26 +179,29 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
     let current = true;
     setBusy(true);
     setError(null);
-    listServiceAccounts({ status })
-      .then((list) => current && setAccounts(list))
+    listServiceAccountsPage({
+      status,
+      search: query.trim() || undefined,
+      page,
+      pageSize: place.size,
+    })
+      .then((res) => current && setPageData(res))
       .catch((err) => current && setError(err instanceof Error ? err.message : 'Unable to load workloads.'))
       .finally(() => current && setBusy(false));
     return () => {
       current = false;
     };
-  }, [status, tick]);
+  }, [status, query, page, place.size, tick]);
 
   const teamNames = useMemo(() => new Map(teams.map((t) => [t.teamId, t])), [teams]);
   const teamText = (id: string) => {
     const team = teamNames.get(id);
     return team ? `${team.buName} / ${team.teamName}` : id;
   };
-  const shown = (accounts ?? []).filter((a) =>
-    [a.name, a.saId, a.description ?? '', a.wifIssuer, a.wifSubjectPattern, teamText(a.teamId), ...a.allowedCidrs]
-      .join(' ')
-      .toLowerCase()
-      .includes(query.trim().toLowerCase()),
-  );
+  const totalCount = pageData?.total ?? 0;
+  const totalPages = Math.max(1, pageData?.totalPages ?? Math.ceil(totalCount / place.size));
+  const currentPage = Math.min(page, totalPages);
+  const shown = accounts ?? [];
 
   async function revoke() {
     if (!toRevoke) return;
@@ -270,7 +279,24 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
               }
             />
           ) : (
-            <Table bare label="Workloads" minWidth={940}>
+            <Table
+              bare
+              label="Workloads"
+              minWidth={940}
+              footer={
+                totalCount > place.size || currentPage > 1 ? (
+                  <PaginationBar
+                    page={currentPage}
+                    pageSize={place.size}
+                    total={totalCount}
+                    totalPages={totalPages}
+                    itemLabel="workloads"
+                    onPageChange={(next) => setPlace((p) => ({ ...p, page: next, of: filters }))}
+                    onPageSizeChange={(size) => setPlace({ page: 1, size, of: filters })}
+                  />
+                ) : null
+              }
+            >
               <thead>
                 <tr>
                   <Th>Workload</Th>
@@ -347,14 +373,24 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
                       <td className="whitespace-nowrap text-mid">{a.lastUsedAt ? when.time(a.lastUsedAt) : 'Not used yet'}</td>
                       <td className="text-right whitespace-nowrap">
                         {canManage && a.status === 'active' ? (
-                          <button
-                            type="button"
-                            data-testid={`revoke-workload-${a.saId}`}
-                            onClick={() => setToRevoke(a)}
-                            className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
-                          >
-                            Revoke
-                          </button>
+                          <span className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid={`edit-workload-${a.saId}`}
+                              onClick={() => setEditing(a)}
+                              className="ledger-btn-secondary ledger-btn-sm"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`revoke-workload-${a.saId}`}
+                              onClick={() => setToRevoke(a)}
+                              className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
+                            >
+                              Revoke
+                            </button>
+                          </span>
                         ) : (
                           <span className="text-muted">–</span>
                         )}
@@ -368,7 +404,18 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
         </Card>
       </Grid>
 
-      <WorkloadDrawer open={open} onClose={onClose} onCreated={reload} />
+      <WorkloadDrawer
+        open={open || editing !== null}
+        editing={editing}
+        onClose={() => {
+          setEditing(null);
+          onClose();
+        }}
+        onCreated={() => {
+          setEditing(null);
+          reload();
+        }}
+      />
 
       {toRevoke ? (
         <Dialog

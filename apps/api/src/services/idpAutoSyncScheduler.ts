@@ -5,6 +5,8 @@ import { extractOktaBaseUrl } from './idpDirectorySync.js';
 
 const DEFAULT_SYNC_INTERVAL_MINUTES = 15;
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
+const IDP_AUTO_SYNC_LOCK_JOB = 'idp_auto_sync';
+const IDP_AUTO_SYNC_LOCK_TTL_SECONDS = 300;
 
 export interface DirectorySyncableProviderContext {
   oidcIssuerUrl?: string | null;
@@ -118,14 +120,27 @@ export async function runScheduledIdpSyncTick(
     return null;
   }
 
-  const result = await services.idpAdapter.runDirectorySync(
-    services.repo,
-    services.litellmClient,
-    services.budgetEngine,
-    services.config,
-    services.idpDirectorySync,
-    { syncAllSources: true },
+  const lock = await services.budgetEngine.acquireDistributedLock(
+    IDP_AUTO_SYNC_LOCK_JOB,
+    IDP_AUTO_SYNC_LOCK_TTL_SECONDS,
   );
+  if (!lock.acquired) {
+    return null;
+  }
+
+  let result: DetailedIdpSyncResult;
+  try {
+    result = await services.idpAdapter.runDirectorySync(
+      services.repo,
+      services.litellmClient,
+      services.budgetEngine,
+      services.config,
+      services.idpDirectorySync,
+      { syncAllSources: true },
+    );
+  } finally {
+    await services.budgetEngine.releaseDistributedLock(IDP_AUTO_SYNC_LOCK_JOB, lock.token);
+  }
 
   if (result.usersCreated > 0 || result.usersOffboarded > 0 || result.keysRevoked > 0) {
     try {

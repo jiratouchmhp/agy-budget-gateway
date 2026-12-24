@@ -30,6 +30,7 @@ import {
   type User,
 } from '@agy/shared';
 import type { EnrolledDeviceRecord } from '../db/repository.js';
+import { resolveEffectiveExtensionPublisherId } from '../config.js';
 import {
   BROKER_TOKEN_AUDIENCE,
   BROKER_TOKEN_ISSUER,
@@ -1193,7 +1194,10 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       brokerUrl: endpoints.brokerPublicUrl,
       gatewayUrl: endpoints.gatewayPublicHost,
       controlPlaneUrl: endpoints.controlPlaneHost,
-      extensionPublisherId: opsSettings.extensionPublisherId,
+      extensionPublisherId: resolveEffectiveExtensionPublisherId(
+        opsSettings.extensionPublisherId,
+        services.config,
+      ),
     });
 
     const response: SelfBootstrapResponse = {

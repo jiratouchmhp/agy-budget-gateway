@@ -13,8 +13,8 @@ import { CostsPeopleView } from '../components/costs/CostsPeopleView';
 import { CostsRequestsView } from '../components/costs/CostsRequestsView';
 import { CostsToolsView } from '../components/costs/CostsToolsView';
 import {
-  PROVIDER_FILTER_OPTIONS,
   TELEMETRY_SOURCE_OPTIONS,
+  buildProviderFilterOptions,
   computePeriodIsoBounds,
   formatClientSurfaceLabel,
   getTodayUtcYmd,
@@ -30,7 +30,7 @@ import { LoadError, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
-import { activeView, allowedViews } from '../routes';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export function CostsPage() {
@@ -38,8 +38,8 @@ export function CostsPage() {
   const { access, can, capabilities, treeError, reloadTree } = useSession();
   const scope = useScope();
   const period = usePeriod();
-  const view = activeView(route) ?? 'overview';
   const views = useMemo(() => allowedViews('costs', access), [access]);
+  const view = resolveActiveView(route, views, 'overview');
 
   const [resolvedScopeName, setResolvedScopeName] = useState<string | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
@@ -56,9 +56,9 @@ export function CostsPage() {
     }
   }, [scope?.scopeType, scope?.scopeId]);
 
-  // Fetch model catalog once when entering Requests or Tool calls so models show by display name
+  // Fetch model catalog once so provider filters and model display names stay dynamic.
   useEffect(() => {
-    if (view !== 'requests' && view !== 'tools') return;
+    if (view !== 'overview' && view !== 'requests' && view !== 'tools') return;
     if (modelsFetchedRef.current) return;
     modelsFetchedRef.current = true;
     let active = true;
@@ -73,6 +73,8 @@ export function CostsPage() {
       active = false;
     };
   }, [view]);
+
+  const providerOptions = useMemo(() => buildProviderFilterOptions(models), [models]);
 
   const provider = view === 'overview' ? parseProviderFilter(route.params.kind) : 'all';
   const telemetrySource =
@@ -188,7 +190,7 @@ export function CostsPage() {
   const filterMenuItems = useMemo<MenuItem[]>(() => {
     const items: MenuItem[] = [];
     if (view === 'overview') {
-      for (const opt of PROVIDER_FILTER_OPTIONS) {
+      for (const opt of providerOptions) {
         const active = provider === opt.id;
         items.push({
           id: `provider-${opt.id}`,
@@ -212,7 +214,7 @@ export function CostsPage() {
       }
     }
     return items;
-  }, [view, provider, telemetrySource, setParams]);
+  }, [view, provider, providerOptions, telemetrySource, setParams]);
 
   const hasMenu = view === 'overview' || view === 'people';
   const pills = [

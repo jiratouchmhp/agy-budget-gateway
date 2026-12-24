@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { describeSecurityFinding, isModelConnectionComplete } from '@agy/shared';
+import {
+  describeSecurityFinding,
+  isModelVisibleToUser,
+  pickCheapestEconomyModel,
+} from '@agy/shared';
 import type {
   BusinessUnitNode,
   GatewaySimulateResult,
@@ -44,19 +48,19 @@ export function modelDisplayName(models: readonly ModelCatalogEntry[], modelId: 
 /** Everything behind "Test a model": who, which model, the request, and what came back. */
 export function useModelTest() {
   const { route, setParams } = useRoute();
-  const { capabilities, email, tree, reloadTree } = useSession();
+  const { capabilities, email, role, teamId: sessionTeamId, tree, reloadTree } = useSession();
   const { pushToast } = useToast();
 
   const isLiveGateway = capabilities.liveGatewayConnected === true;
   const queryModelId = route.params.q?.trim() ?? '';
 
-  const [models, setModels] = useState<ModelCatalogEntry[]>([]);
+  const [catalogModels, setCatalogModels] = useState<ModelCatalogEntry[]>([]);
   const [selfUser, setSelfUser] = useState<UserNode | null>(null);
   const [selectedUser, setSelectedUser] = useState<UserNode | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [selectedModelId, setSelectedModelId] = useState(queryModelId || 'gemini-4-hydrogen');
+  const [selectedModelId, setSelectedModelId] = useState(queryModelId);
   const [prompt, setPrompt] = useState(TEST_PRESETS[0].prompt);
   const [inputTokens, setInputTokens] = useState(TEST_PRESETS[0].inputTokens);
   const [cachedTokens, setCachedTokens] = useState(TEST_PRESETS[0].cachedTokens);
@@ -95,14 +99,12 @@ export function useModelTest() {
         }),
       ]);
 
-      const availableModels = modelsList
-        .filter((item) => isModelConnectionComplete(item))
-        .sort((a, b) => {
-          if (a.provider === 'google' && b.provider !== 'google') return -1;
-          if (a.provider !== 'google' && b.provider === 'google') return 1;
-          return a.displayName.localeCompare(b.displayName);
-        });
-      setModels(availableModels);
+      const sortedCatalog = [...modelsList].sort((a, b) => {
+        if (a.provider === 'google' && b.provider !== 'google') return -1;
+        if (a.provider !== 'google' && b.provider === 'google') return 1;
+        return a.displayName.localeCompare(b.displayName);
+      });
+      setCatalogModels(sortedCatalog);
 
       // If searching by self email yielded no matches (e.g. dev account), fall back to top active user
       let resolvedUsers = usersPage.items;
@@ -120,14 +122,23 @@ export function useModelTest() {
         : null;
       if (foundSelf) setSelfUser(foundSelf);
 
+      const effectiveUser =
+        selectedUserRef.current ??
+        foundSelf ??
+        resolvedUsers.find((u) => u.userStatus === 'active') ??
+        resolvedUsers[0] ??
+        null;
       if (!selectedUserRef.current) {
-        const preferred =
-          foundSelf ??
-          resolvedUsers.find((u) => u.userStatus === 'active') ??
-          resolvedUsers[0] ??
-          null;
-        setSelectedUser(preferred);
+        setSelectedUser(effectiveUser);
       }
+
+      const effectiveTeamId =
+        role === 'team_manager'
+          ? sessionTeamId
+          : (effectiveUser?.teamId ?? sessionTeamId);
+      const availableModels = sortedCatalog.filter((item) =>
+        isModelVisibleToUser(item, { teamId: effectiveTeamId, allowPilot: true }),
+      );
 
       setSelectedModelId((prev) => {
         if (queryModelRef.current && availableModels.some((item) => item.modelId === queryModelRef.current)) {
@@ -135,7 +146,7 @@ export function useModelTest() {
         }
         if (availableModels.some((item) => item.modelId === prev)) return prev;
         return (
-          availableModels.find((item) => item.modelId === 'gemini-4-hydrogen')?.modelId ??
+          pickCheapestEconomyModel(availableModels)?.modelId ??
           availableModels[0]?.modelId ??
           ''
         );
@@ -145,7 +156,28 @@ export function useModelTest() {
     } finally {
       setLoading(false);
     }
-  }, [email]);
+  }, [email, role, sessionTeamId]);
+
+  const effectiveTeamId =
+    role === 'team_manager'
+      ? sessionTeamId
+      : (selectedUser?.teamId ?? sessionTeamId);
+
+  const models = useMemo(
+    () =>
+      catalogModels.filter((item) =>
+        isModelVisibleToUser(item, { teamId: effectiveTeamId, allowPilot: true }),
+      ),
+    [catalogModels, effectiveTeamId],
+  );
+
+  useEffect(() => {
+    if (models.length === 0) return;
+    if (!models.some((m) => m.modelId === selectedModelId)) {
+      const next = pickCheapestEconomyModel(models)?.modelId ?? models[0]?.modelId ?? '';
+      if (next) setSelectedModelId(next);
+    }
+  }, [models, selectedModelId]);
 
   useEffect(() => {
     void loadInitial();
@@ -192,10 +224,7 @@ export function useModelTest() {
         }
       }
     }
-    const org = tree.organizations[0];
-    const bu = org?.businessUnits[0];
-    const team = bu?.teams[0];
-    return org && bu && team ? { user: selectedUser, team, bu, org } : null;
+    return null;
   }, [tree, selectedUser]);
 
   function applyPreset(preset: PromptPreset) {
@@ -204,9 +233,15 @@ export function useModelTest() {
     setCachedTokens(preset.cachedTokens);
     setOutputTokens(preset.outputTokens);
     setThinkingTokens(preset.thinkingTokens);
-    if (preset.recommendedModelId && models.some((m) => m.modelId === preset.recommendedModelId)) {
-      setSelectedModelId(preset.recommendedModelId);
-      setParams({ q: preset.recommendedModelId });
+    if (preset.recommendedTier && models.length > 0) {
+      const target =
+        preset.recommendedTier === 'economy'
+          ? (pickCheapestEconomyModel(models) ?? models[0])
+          : (models.find((m) => m.tier === 'pro' || m.tier === 'frontier') ?? models[0]);
+      if (target) {
+        setSelectedModelId(target.modelId);
+        setParams({ q: target.modelId });
+      }
     }
   }
 

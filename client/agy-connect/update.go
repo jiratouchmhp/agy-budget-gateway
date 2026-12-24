@@ -489,11 +489,17 @@ func atomicReplaceBinary(targetPath string, newBytes []byte) error {
 
 	dir := filepath.Dir(resolvedPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return formatUnwritableUpdatePathError(resolvedPath, err)
+		}
 		return fmt.Errorf("ensure binary directory %s: %w", dir, err)
 	}
 
 	tmpFile, err := os.CreateTemp(dir, ".agy-connect-update-*")
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return formatUnwritableUpdatePathError(resolvedPath, err)
+		}
 		return fmt.Errorf("create temp update file in %s: %w", dir, err)
 	}
 	tmpPath := tmpFile.Name()
@@ -537,6 +543,9 @@ func atomicReplaceBinary(targetPath string, newBytes []byte) error {
 	}
 
 	if err := os.Rename(tmpPath, resolvedPath); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return formatUnwritableUpdatePathError(resolvedPath, err)
+		}
 		return fmt.Errorf("atomically replace %s: %w", resolvedPath, err)
 	}
 	cleanupTmp = false
@@ -544,17 +553,84 @@ func atomicReplaceBinary(targetPath string, newBytes []byte) error {
 	return nil
 }
 
+func formatUnwritableUpdatePathError(targetPath string, cause error) error {
+	hint := "Re-run with elevated permissions (e.g. `sudo agy-connect update`) or upgrade through your system package manager (brew/apt/dnf/MDM)."
+	lower := strings.ToLower(targetPath)
+	switch {
+	case runtime.GOOS == "windows":
+		hint = "Re-run PowerShell as Administrator or upgrade via Winget (`winget upgrade Antigravity.AgyConnect`), MSI, or Intune."
+	case strings.Contains(lower, "homebrew") || strings.Contains(lower, "/cellar/"):
+		hint = "This binary is managed by Homebrew — upgrade with `brew upgrade agy-connect` (or re-run with `sudo`)."
+	case strings.HasPrefix(lower, "/usr/bin/"):
+		hint = "This binary is managed by a system package — upgrade via apt/dnf/rpm or re-run with `sudo agy-connect update`."
+	case strings.HasPrefix(lower, "/applications/"):
+		hint = "This app bundle is installed in /Applications — upgrade with the latest .pkg installer or re-run with `sudo agy-connect update`."
+	}
+	return fmt.Errorf("cannot overwrite %s (permission denied: %w). %s", targetPath, cause, hint)
+}
+
+// restartManagedUserService restarts an installed LaunchAgent / systemd user unit / Windows Scheduled Task
+// after a successful self-update so the running local proxy immediately uses the new binary.
+func restartManagedUserService(homeDir string) (restarted bool, note string) {
+	if strings.TrimSpace(homeDir) == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			homeDir = h
+		}
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		userPlist := macOSLaunchAgentPath(homeDir)
+		hasUser := systemFileExists(userPlist)
+		hasMDM := systemFileExists(systemMacOSLaunchAgentPath)
+		if !hasUser && !hasMDM {
+			return false, ""
+		}
+		target := fmt.Sprintf("gui/%d/%s", serviceGetUID(), macOSLaunchAgentLabel)
+		if out, err := serviceRunCmd("launchctl", "kickstart", "-k", target); err != nil {
+			return false, fmt.Sprintf("LaunchAgent restart failed (%s); restart manually with `launchctl kickstart -k %s`", cmdErrDetail(err, out), target)
+		}
+		return true, "restarted macOS LaunchAgent (" + macOSLaunchAgentLabel + ")"
+
+	case "linux":
+		userUnit := linuxSystemdUnitPath(homeDir)
+		if !systemFileExists(userUnit) && !systemFileExists(systemLinuxSystemdUnitPath) {
+			return false, ""
+		}
+		if _, err := serviceLookPath("systemctl"); err != nil {
+			return false, "systemctl not found; restart `agy-connect serve` manually"
+		}
+		if out, err := serviceRunCmd("systemctl", "--user", "restart", linuxSystemdUnitName); err != nil {
+			return false, fmt.Sprintf("systemd user service restart skipped (%s); restart `agy-connect serve` manually", cmdErrDetail(err, out))
+		}
+		return true, "restarted systemd user service (" + linuxSystemdUnitName + ")"
+
+	case "windows":
+		if !windowsScheduledTaskExists() {
+			return false, ""
+		}
+		_, _ = serviceRunCmd("schtasks", "/End", "/TN", windowsTaskName)
+		if out, err := serviceRunCmd("schtasks", "/Run", "/TN", windowsTaskName); err != nil {
+			return false, fmt.Sprintf("Scheduled Task restart skipped (%s); restart task %s manually", cmdErrDetail(err, out), windowsTaskName)
+		}
+		return true, "restarted Windows Scheduled Task (" + windowsTaskName + ")"
+	}
+	return false, ""
+}
+
 // UpdateOptions configures RunSelfUpdate for CLI execution and deterministic unit tests.
 type UpdateOptions struct {
-	GatewayURL     string
-	CheckOnly      bool
-	Force          bool
-	CurrentVersion string
-	GOOS           string
-	GOARCH         string
-	ExecutablePath string
-	HTTPClient     *http.Client
-	Stdout         io.Writer
+	GatewayURL       string
+	CheckOnly        bool
+	Force            bool
+	CurrentVersion   string
+	GOOS             string
+	GOARCH           string
+	ExecutablePath   string
+	HomeDir          string
+	RestartService   bool
+	RestartServiceFn func(homeDir string) (bool, string)
+	HTTPClient       *http.Client
+	Stdout           io.Writer
 }
 
 // UpdateResult summarizes the outcome of a version check or signed self-update.
@@ -565,6 +641,8 @@ type UpdateResult struct {
 	UpdateAvailable     bool   `json:"updateAvailable"`
 	BelowMinimum        bool   `json:"belowMinimum"`
 	Updated             bool   `json:"updated"`
+	ServiceRestarted    bool   `json:"serviceRestarted,omitempty"`
+	ServiceRestartNote  string `json:"serviceRestartNote,omitempty"`
 	ManifestURL         string `json:"manifestUrl"`
 	ChecksumsURL        string `json:"checksumsUrl,omitempty"`
 	DownloadURL         string `json:"downloadUrl,omitempty"`
@@ -680,6 +758,16 @@ func RunSelfUpdate(ctx context.Context, opts UpdateOptions) (*UpdateResult, erro
 		return res, err
 	}
 	res.Updated = true
+
+	if opts.RestartService || opts.RestartServiceFn != nil {
+		restartFn := opts.RestartServiceFn
+		if restartFn == nil {
+			restartFn = restartManagedUserService
+		}
+		restarted, note := restartFn(opts.HomeDir)
+		res.ServiceRestarted = restarted
+		res.ServiceRestartNote = note
+	}
 	return res, nil
 }
 
@@ -728,6 +816,7 @@ func cmdUpdate(args []string) error {
 		CheckOnly:      *checkOnly,
 		Force:          *force,
 		CurrentVersion: Version,
+		RestartService: true,
 	})
 	if err != nil {
 		return err
@@ -751,6 +840,11 @@ func cmdUpdate(args []string) error {
 	switch {
 	case res.Updated:
 		fmt.Printf("[OK] Verified SHA-256 (%s) and updated %s to %s\n", res.SHA256[:16]+"...", res.TargetPath, res.LatestVersion)
+		if res.ServiceRestarted && res.ServiceRestartNote != "" {
+			fmt.Printf("[OK] %s\n", res.ServiceRestartNote)
+		} else if res.ServiceRestartNote != "" {
+			fmt.Printf("[WARN] %s\n", res.ServiceRestartNote)
+		}
 	case res.BelowMinimum:
 		fmt.Printf("[WARN] Current version %s is below minimum supported version %s. Run `agy-connect update --gateway %s` to upgrade.\n",
 			res.CurrentVersion, res.MinSupportedVersion, gwURL)

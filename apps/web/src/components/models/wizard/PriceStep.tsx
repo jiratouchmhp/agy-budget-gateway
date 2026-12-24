@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import type { ModelCatalogEntry, ModelProvider } from '@agy/shared';
 import { computeCostBreakdown, isModelConnectionComplete, isModelSelectableForRouting } from '@agy/shared';
 import { cn } from '../../../utils/cn';
-import { formatCurrency, formatModelRate, formatTierLabel, pluralize } from '../../../utils/format';
+import { formatDisplayCurrency, formatModelRate, formatTierLabel, pluralize } from '../../../utils/format';
 import { ModelVendorIcon } from '../../icons/BrandIcons';
 import { BarList, Legend, SplitBar, type BarItem } from '../../ui/Bars';
 import { Card } from '../../ui/Card';
@@ -147,7 +147,7 @@ function SampleRequest({ wizard }: { wizard: ModelWizard }) {
     { id: 'input', label: 'New input', value: cost.inputCostUsd, color: INPUT_COLOR },
     { id: 'cached', label: 'Cached input', value: cost.cachedInputCostUsd, color: CACHED_COLOR },
     { id: 'output', label: 'Output', value: cost.outputCostUsd, color: OUTPUT_COLOR },
-  ].map((p) => ({ ...p, display: formatCurrency(p.value, 4) }));
+  ].map((p) => ({ ...p, display: formatDisplayCurrency(p.value, { decimals: 4 }) }));
   return (
     <Card
       icon={Receipt}
@@ -161,11 +161,11 @@ function SampleRequest({ wizard }: { wizard: ModelWizard }) {
     >
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-mono-tabular text-display font-semibold tracking-[-0.025em] text-secondary-ink">
-          {formatCurrency(cost.costUsd, 4)}
+          {formatDisplayCurrency(cost.costUsd, { decimals: 4 })}
         </span>
         {cost.cacheSavingsUsd > 0 ? (
           <Chip tone="good" icon={TrendingDown}>
-            {formatCurrency(cost.cacheSavingsUsd, 4)} saved by the cache
+            {formatDisplayCurrency(cost.cacheSavingsUsd, { decimals: 4 })} saved by the cache
           </Chip>
         ) : null}
       </div>

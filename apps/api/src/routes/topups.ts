@@ -378,47 +378,128 @@ async function withAutoApproveTargetLock<T>(targetKey: string, fn: () => Promise
   }
 }
 
+function escapeTopUpCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  let str = String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
+
+async function listScopedFilteredTopUps(
+  services: AppServices,
+  authUser: User | undefined,
+  query: {
+    status?: TopUpRequest['status'];
+    scopeType?: TopUpRequest['scopeType'];
+    requesterUserId?: string;
+    search?: string;
+    q?: string;
+    from?: string;
+    to?: string;
+    day?: string;
+  },
+): Promise<{
+  scoped: TopUpRequest[];
+  userById: Map<string, User> | null;
+  teamBuById: Map<string, string> | null;
+}> {
+  const effectiveQuery =
+    authUser && authUser.role === 'developer'
+      ? { status: query.status, scopeType: query.scopeType, requesterUserId: authUser.userId }
+      : { status: query.status, scopeType: query.scopeType, requesterUserId: query.requesterUserId };
+
+  const allRaw = await services.repo.listTopUpRequests(effectiveQuery);
+
+  let scoped: TopUpRequest[] = allRaw;
+  let userById: Map<string, User> | null = null;
+  let teamBuById: Map<string, string> | null = null;
+
+  if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+    const [allUsers, allTeams] = await Promise.all([
+      services.repo.listUsers(),
+      services.repo.listTeams(),
+    ]);
+    userById = new Map(allUsers.map((u) => [u.userId, u]));
+    teamBuById = new Map(allTeams.map((t) => [t.teamId, t.buId]));
+
+    if (authUser.role === 'team_manager') {
+      scoped = allRaw.filter((t) => {
+        if (t.scopeType === 'bu') return false;
+        if (t.scopeType === 'team') return t.scopeId === authUser.teamId;
+        const targetUser = userById!.get(t.scopeId);
+        return targetUser?.teamId === authUser.teamId;
+      });
+    } else if (authUser.role === 'bu_admin') {
+      scoped = allRaw.filter((t) => {
+        if (t.scopeType === 'bu') return t.scopeId === authUser.buId;
+        if (t.scopeType === 'team') return teamBuById!.get(t.scopeId) === authUser.buId;
+        const targetUser = userById!.get(t.scopeId);
+        return targetUser?.buId === authUser.buId;
+      });
+    }
+  }
+
+  const fromMs = query.from ? Date.parse(query.from) : NaN;
+  const toMs = query.to ? Date.parse(query.to) : NaN;
+  const dayPrefix = query.day?.trim() || '';
+  const searchNeedle = (query.search || query.q || '').trim().toLowerCase();
+
+  if (Number.isFinite(fromMs) || Number.isFinite(toMs) || dayPrefix || searchNeedle) {
+    scoped = scoped.filter((t) => {
+      const createdMs = Date.parse(t.createdAt);
+      if (Number.isFinite(fromMs) && (!Number.isFinite(createdMs) || createdMs < fromMs)) {
+        return false;
+      }
+      if (Number.isFinite(toMs) && (!Number.isFinite(createdMs) || createdMs > toMs)) {
+        return false;
+      }
+      if (
+        dayPrefix &&
+        !Number.isFinite(fromMs) &&
+        !Number.isFinite(toMs) &&
+        !t.createdAt.startsWith(dayPrefix)
+      ) {
+        return false;
+      }
+      if (searchNeedle) {
+        const haystack = [
+          t.requestId,
+          t.requesterEmail ?? '',
+          t.requesterName ?? '',
+          t.scopeName,
+          t.scopeId,
+          t.scopeType,
+          t.justification,
+          t.decisionNote ?? '',
+          t.approverEmail ?? '',
+          t.status,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(searchNeedle)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  return { scoped, userById, teamBuById };
+}
+
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
-  // List Top-Up requests with role-scoped visibility, server-computed `canDecide`, and pagination
+  // List Top-Up requests with role-scoped visibility, search/date filters, server-computed `canDecide`, and pagination
   app.get('/api/v1/topups', async (req, reply) => {
     const query = parseOrReply(TopUpsQuerySchema, req.query, reply);
     if (!query) return;
     const authUser = getAuthenticatedUser(req);
-    const effectiveQuery =
-      authUser && authUser.role === 'developer'
-        ? { status: query.status, scopeType: query.scopeType, requesterUserId: authUser.userId }
-        : { status: query.status, scopeType: query.scopeType, requesterUserId: query.requesterUserId };
-
-    const allRaw = await services.repo.listTopUpRequests(effectiveQuery);
-
-    let scoped: TopUpRequest[] = allRaw;
-    let userById: Map<string, User> | null = null;
-    let teamBuById: Map<string, string> | null = null;
-
-    if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
-      const [allUsers, allTeams] = await Promise.all([
-        services.repo.listUsers(),
-        services.repo.listTeams(),
-      ]);
-      userById = new Map(allUsers.map((u) => [u.userId, u]));
-      teamBuById = new Map(allTeams.map((t) => [t.teamId, t.buId]));
-
-      if (authUser.role === 'team_manager') {
-        scoped = allRaw.filter((t) => {
-          if (t.scopeType === 'bu') return false;
-          if (t.scopeType === 'team') return t.scopeId === authUser.teamId;
-          const targetUser = userById!.get(t.scopeId);
-          return targetUser?.teamId === authUser.teamId;
-        });
-      } else if (authUser.role === 'bu_admin') {
-        scoped = allRaw.filter((t) => {
-          if (t.scopeType === 'bu') return t.scopeId === authUser.buId;
-          if (t.scopeType === 'team') return teamBuById!.get(t.scopeId) === authUser.buId;
-          const targetUser = userById!.get(t.scopeId);
-          return targetUser?.buId === authUser.buId;
-        });
-      }
-    }
+    const { scoped, userById, teamBuById } = await listScopedFilteredTopUps(
+      services,
+      authUser,
+      query,
+    );
 
     const opsSettings = await services.repo.getOpsSettings();
     const canDecideCtx: TopUpCanDecideContext = {
@@ -430,8 +511,9 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const computeCanDecide = (t: TopUpRequest): boolean => canDecideTopUp(t, canDecideCtx);
 
     const total = scoped.length;
-    const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 200;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(query.page ?? 1, totalPages);
     const offset = (page - 1) * pageSize;
     const rawSlice = scoped.slice(offset, offset + pageSize);
 
@@ -529,8 +611,88 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       total,
       page,
       pageSize,
-      totalPages: Math.max(1, Math.ceil(total / pageSize)),
+      totalPages,
     };
+  });
+
+  // Server-side role-scoped Budget Top-Up Requests CSV Export (formula-safe, up to 25,000 rows)
+  app.get('/api/v1/topups/export.csv', async (req, reply) => {
+    const query = parseOrReply(TopUpsQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const authUser = getAuthenticatedUser(req);
+    const { scoped } = await listScopedFilteredTopUps(services, authUser, query);
+    const rows = scoped.slice(0, 25_000);
+
+    const header = [
+      'request_id',
+      'created_at',
+      'status',
+      'scope_type',
+      'scope_id',
+      'scope_name',
+      'requester_email',
+      'requested_usd',
+      'approved_usd',
+      'duration_days',
+      'justification',
+      'approver_email',
+      'decided_at',
+      'expires_at',
+      'decision_note',
+    ];
+    const lines = [header.join(',')];
+    for (const t of rows) {
+      lines.push(
+        [
+          t.requestId,
+          t.createdAt,
+          t.status,
+          t.scopeType,
+          t.scopeId,
+          t.scopeName,
+          t.requesterEmail ?? '',
+          t.requestedUsd.toFixed(2),
+          typeof t.approvedUsd === 'number' ? t.approvedUsd.toFixed(2) : '',
+          t.durationDays,
+          t.justification,
+          t.approverEmail ?? '',
+          t.decidedAt ?? '',
+          t.expiresAt ?? '',
+          t.decisionNote ?? '',
+        ]
+          .map(escapeTopUpCsvCell)
+          .join(','),
+      );
+    }
+
+    await recordAdminAudit(services, req, {
+      action: 'topups.export',
+      targetType: 'topup_requests_csv',
+      targetId:
+        authUser?.role === 'developer'
+          ? authUser.userId
+          : authUser?.role === 'team_manager'
+            ? authUser.teamId
+            : authUser?.role === 'bu_admin'
+              ? authUser.buId
+              : 'org',
+      buId: authUser?.role === 'bu_admin' ? authUser.buId : null,
+      summary: `Exported budget top-up requests CSV (${rows.length} rows)`,
+      after: {
+        rows: rows.length,
+        status: query.status ?? null,
+        scopeType: query.scopeType ?? null,
+        search: (query.search || query.q || '').trim() || null,
+        from: query.from ?? null,
+        to: query.to ?? null,
+        day: query.day ?? null,
+      },
+    });
+
+    return reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header('Content-Disposition', 'attachment; filename="agy-budget-requests.csv"')
+      .send(`${lines.join('\n')}\n`);
   });
 
   // Submit a new Top-Up request

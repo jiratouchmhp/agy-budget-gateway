@@ -29,6 +29,7 @@ import {
   Power,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Tag,
   Trash2,
   TriangleAlert,
@@ -51,8 +52,15 @@ import { Legend, SplitBar } from '../../ui/Bars';
 import { Chip } from '../../ui/Chip';
 import { colorFor } from '../../ui/colors';
 import { Dialog } from '../../ui/Dialog';
+import {
+  EnableModelGardenDialog,
+  detectModelGardenEnablementAction,
+  inferVertexPublisherSlug,
+  parsePublisherAndSlug,
+  type EnableModelGardenTarget,
+} from '../EnableModelGardenDialog';
 import type { ModelWizardTeamOption } from '../ModelOnboardingWizard';
-import { CheckRow } from '../wizard/CheckRow';
+import { CheckRow, extractCheckErrorCode, type RichCheck } from '../wizard/CheckRow';
 import {
   AWS_BEDROCK_REGIONS,
   DEFAULT_API_VERSION,
@@ -149,11 +157,13 @@ export function ModelEditForm({
 }) {
   const { pushToast } = useToast();
   const { capabilities } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const lifecycle = lifecycleOf(model);
   const initialBackend = backendOf(model);
 
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
   const [keysAllowed, setKeysAllowed] = useState(Boolean(capabilities.allowManagedVaultApiKeys ?? true));
+  const [enableTarget, setEnableTarget] = useState<EnableModelGardenTarget | null>(null);
 
   const [form, setForm] = useState({
     displayName: model.displayName,
@@ -172,6 +182,15 @@ export function ModelEditForm({
     // Connection & Routing fields
     deploymentBackend: initialBackend,
     provider: model.provider,
+    publisherId:
+      model.publisherId ??
+      (initialBackend === 'vertex_model_garden_maas'
+        ? parsePublisherAndSlug({
+            provider: model.provider,
+            upstreamModelId: model.upstreamModelId,
+            modelId: model.modelId,
+          }).publisher
+        : ''),
     wireProtocol: wireProtocolOf(model),
     upstreamModelId: model.upstreamModelId ?? '',
     vertexProject: model.vertexProject ?? '',
@@ -203,6 +222,12 @@ export function ModelEditForm({
   const set = (change: Partial<typeof form>) => setForm((f) => ({ ...f, ...change }));
 
   useEffect(() => {
+    if (modelGardenMaasOnly) {
+      setCredentials([]);
+      return () => {
+        setForm((f) => ({ ...f, inlineApiKey: '' }));
+      };
+    }
     let active = true;
     getProviderCredentials()
       .then((res) => {
@@ -215,7 +240,17 @@ export function ModelEditForm({
       active = false;
       setForm((f) => ({ ...f, inlineApiKey: '' }));
     };
-  }, []);
+  }, [modelGardenMaasOnly]);
+
+  const availableBackends = useMemo(() => {
+    if (!modelGardenMaasOnly) return BACKENDS;
+    const maas = BACKENDS.filter((b) => b.id === 'vertex_model_garden_maas');
+    if (initialBackend !== 'vertex_model_garden_maas') {
+      const existing = BACKENDS.find((b) => b.id === initialBackend);
+      if (existing) return [existing, ...maas];
+    }
+    return maas;
+  }, [modelGardenMaasOnly, initialBackend]);
 
   const allowPrivateVpc = Boolean(readiness?.allowPrivateVpcEndpoints ?? capabilities.allowPrivateVpcEndpoints);
   const allowedPrivateHosts = capabilities.allowedPrivateEndpointHosts;
@@ -248,6 +283,10 @@ export function ModelEditForm({
     () => ({
       deploymentBackend: form.deploymentBackend,
       provider: form.provider,
+      publisherId:
+        form.deploymentBackend === 'vertex_model_garden_maas'
+          ? form.publisherId.trim() || inferVertexPublisherSlug(form.provider)
+          : form.publisherId.trim() || null,
       wireProtocol: form.wireProtocol,
       upstreamModelId: form.upstreamModelId.trim() || null,
       vertexProject: isExternalBackend ? null : form.vertexProject.trim() || null,
@@ -286,6 +325,7 @@ export function ModelEditForm({
         model.modelId,
         routingPatch.deploymentBackend,
         routingPatch.provider,
+        routingPatch.publisherId ?? '',
         routingPatch.wireProtocol,
         routingPatch.upstreamModelId ?? '',
         routingPatch.vertexProject ?? '',
@@ -386,7 +426,7 @@ export function ModelEditForm({
         modelId: model.modelId,
         displayName: form.displayName.trim() || model.displayName,
         provider: form.provider,
-        publisherId: model.publisherId ?? null,
+        publisherId: routingPatch.publisherId ?? null,
         tier: form.tier,
         deploymentBackend: form.deploymentBackend,
         wireProtocol: form.wireProtocol,
@@ -650,6 +690,7 @@ export function ModelEditForm({
                 <select
                   id="model-backend-select"
                   data-testid="model-backend-select"
+                  disabled={modelGardenMaasOnly && initialBackend !== 'vertex_model_garden_maas'}
                   value={form.deploymentBackend}
                   onChange={(e) => {
                     const nextBackend = e.target.value as ModelDeploymentBackend;
@@ -658,6 +699,15 @@ export function ModelEditForm({
                     set({
                       deploymentBackend: nextBackend,
                       ...(nextBackend === 'openai_compatible_custom' ? { provider: 'custom_openai' } : {}),
+                      ...(nextBackend === 'vertex_model_garden_maas'
+                        ? {
+                            publisherId: parsePublisherAndSlug({
+                              provider: form.provider,
+                              upstreamModelId: form.upstreamModelId,
+                              modelId: model.modelId,
+                            }).publisher,
+                          }
+                        : {}),
                       ...(!nextExternal ? { credentialId: '', inlineApiKey: '', allowKeylessAuth: false } : {}),
                       ...(nextBackend !== 'openai_compatible_custom' ? { allowKeylessAuth: false } : {}),
                       ...(nextBackend === 'vertex_dedicated_endpoint' && form.vertexLocation === 'global'
@@ -665,9 +715,9 @@ export function ModelEditForm({
                         : {}),
                     });
                   }}
-                  className="ledger-input"
+                  className="ledger-input disabled:bg-well disabled:text-mid"
                 >
-                  {BACKENDS.map((b) => (
+                  {availableBackends.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.label}
                     </option>
@@ -685,6 +735,9 @@ export function ModelEditForm({
                     const matchingCred = credentials.find((c) => isCredentialSelectable(c, nextProvider, keysAllowed));
                     set({
                       provider: nextProvider,
+                      ...(form.deploymentBackend === 'vertex_model_garden_maas'
+                        ? { publisherId: inferVertexPublisherSlug(nextProvider) }
+                        : {}),
                       ...(isExternalBackend
                         ? {
                             credentialId: matchingCred?.credentialId ?? '',
@@ -716,7 +769,21 @@ export function ModelEditForm({
                   type="text"
                   spellCheck={false}
                   value={form.upstreamModelId}
-                  onChange={(e) => set({ upstreamModelId: e.target.value })}
+                  onChange={(e) => {
+                    const nextUpstream = e.target.value;
+                    set({
+                      upstreamModelId: nextUpstream,
+                      ...(form.deploymentBackend === 'vertex_model_garden_maas'
+                        ? {
+                            publisherId: parsePublisherAndSlug({
+                              provider: form.provider,
+                              upstreamModelId: nextUpstream,
+                              modelId: model.modelId,
+                            }).publisher,
+                          }
+                        : {}),
+                    });
+                  }}
                   className="ledger-input font-mono-tabular"
                 />
               </Field>
@@ -1064,9 +1131,63 @@ export function ModelEditForm({
 
                 {testResult ? (
                   <ul className="divide-y divide-line rounded-xl border border-line bg-card">
-                    {testResult.checks.map((c) => (
-                      <CheckRow key={c.id} check={c} />
-                    ))}
+                    {testResult.checks.map((c) => {
+                      const detected =
+                        form.deploymentBackend === 'vertex_model_garden_maas' &&
+                        (c.status === 'fail' || c.status === 'warn')
+                          ? detectModelGardenEnablementAction({
+                              errorCode: extractCheckErrorCode(c as RichCheck),
+                              detail: c.detail,
+                              remediation: c.remediation,
+                              publisher: form.publisherId,
+                              provider: form.provider,
+                            })
+                          : null;
+                      const parsed = detected
+                        ? parsePublisherAndSlug({
+                            publisher: form.publisherId,
+                            provider: form.provider,
+                            upstreamModelId: form.upstreamModelId,
+                            modelId: model.modelId,
+                          })
+                        : null;
+                      return (
+                        <CheckRow
+                          key={c.id}
+                          check={c}
+                          action={
+                            detected && parsed ? (
+                              <button
+                                type="button"
+                                data-testid="btn-edit-enable-model-garden"
+                                onClick={() =>
+                                  setEnableTarget({
+                                    publisher: parsed.publisher,
+                                    modelSlug: parsed.modelSlug,
+                                    displayName: form.displayName.trim() || model.displayName,
+                                    provider: form.provider,
+                                    location: form.vertexLocation.trim() || 'global',
+                                    projectId:
+                                      form.vertexProject.trim() ||
+                                      readiness?.defaultGcpProjectId ||
+                                      capabilities.gcpProjectId ||
+                                      null,
+                                    partnerServiceName: detected.partnerServiceName,
+                                    requiresDataSharingProvider: detected.provider,
+                                    requiredActionCode: detected.code,
+                                    requiredActionMessage: c.remediation ?? c.detail,
+                                  })
+                                }
+                                className="ledger-btn-primary ledger-btn-sm"
+                              >
+                                <ShieldCheck className="size-3.5" aria-hidden="true" />
+                                {detected.buttonLabel}
+                              </button>
+                            ) : undefined
+                          }
+                        />
+                      );
+                    })}
                   </ul>
                 ) : null}
 
@@ -1302,6 +1423,16 @@ export function ModelEditForm({
           <p className="text-body text-mid">{downgradeConflict}</p>
         </Dialog>
       ) : null}
+      <EnableModelGardenDialog
+        open={enableTarget !== null}
+        target={enableTarget}
+        onClose={() => setEnableTarget(null)}
+        afterEnabledActionLabel="Re-test now"
+        onAfterEnabledAction={async () => {
+          setEnableTarget(null);
+          await runConnectionCheck();
+        }}
+      />
     </>
   );
 }

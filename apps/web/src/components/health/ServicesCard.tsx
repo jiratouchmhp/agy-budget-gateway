@@ -83,14 +83,15 @@ export function ServicesCard({
 }
 
 function ServiceDrawer({ comp, status, timeZone, onClose }: { comp: HealthComponent; status: HealthComponent['status']; timeZone: string; onClose: () => void }) {
-  const { can } = useSession();
+  const { can, capabilities } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const info = serviceInfo(comp);
   const words = STATUS_WORDS[status];
   const step = nextStep(comp, status);
   const link = actionLinkForComponent(
     { ...comp, status },
     can.canManageSettingsAndGuardrails || can.canViewSettingsReadOnly,
-    can.canManageModelsAndVault,
+    can.canManageModelsAndVault && !modelGardenMaasOnly,
     can.canManageIdentityAndSync || can.canViewIdentityReadOnly,
   );
   return (

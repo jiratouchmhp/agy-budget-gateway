@@ -246,7 +246,17 @@ export async function listAccessItems(
       }
     }
 
-    const expiringCreds = filterExpiringCredentials(credentials, ctx.now.getTime());
+    const rawExpiringCreds = filterExpiringCredentials(credentials, ctx.now.getTime());
+    let expiringCreds = rawExpiringCreds;
+    if (services.config.modelGardenMaasOnly && rawExpiringCreds.length > 0) {
+      const models = await services.repo.listModels();
+      const activeBoundCredIds = new Set(
+        models
+          .filter((m) => m.enabled && (m.lifecycleStatus ?? 'active') !== 'draft' && m.credentialId)
+          .map((m) => m.credentialId!),
+      );
+      expiringCreds = rawExpiringCreds.filter((c) => activeBoundCredIds.has(c.credentialId));
+    }
     for (const cred of expiringCreds) {
       items.push(buildExpiringCredentialItem(ctx, cred));
     }
@@ -425,6 +435,12 @@ export async function getAccessItemDetail(
     }
     const item = buildExpiringCredentialItem(ctx, cred);
     const boundModels = await services.repo.listModelsByCredential(cred.credentialId);
+    if (
+      services.config.modelGardenMaasOnly &&
+      !boundModels.some((m) => m.enabled && (m.lifecycleStatus ?? 'active') !== 'draft')
+    ) {
+      return null;
+    }
     const expMs = Date.parse(cred.expiresAt!);
     const expired = expMs <= ctx.now.getTime();
     const daysLeft = expired ? 0 : Math.max(1, Math.ceil((expMs - ctx.now.getTime()) / DAY_MS));

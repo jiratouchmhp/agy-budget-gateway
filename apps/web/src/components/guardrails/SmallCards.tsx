@@ -1,3 +1,7 @@
+import {
+  DEFAULT_RUNAWAY_HOURLY_REQ_THRESHOLD,
+  DEFAULT_RUNAWAY_HOURLY_USD_THRESHOLD,
+} from '@agy/shared';
 import { DollarSign, KeyRound, MessagesSquare, Network, Siren, Vault } from 'lucide-react';
 import { Link } from '../../router';
 import { useSession } from '../../session';
@@ -14,7 +18,10 @@ export function SpendAlertsCard({ settings, canEdit, onSaved, onStale }: Guardra
   const { pushToast } = useToast();
   const { saving, run } = useSave(onStale);
   const { draft, dirty, set, discard } = useDraft(
-    { usd: String(settings.runawayHourlyUsdThreshold ?? 15), requests: String(settings.runawayHourlyReqThreshold ?? 30) },
+    {
+      usd: String(settings.runawayHourlyUsdThreshold ?? DEFAULT_RUNAWAY_HOURLY_USD_THRESHOLD),
+      requests: String(settings.runawayHourlyReqThreshold ?? DEFAULT_RUNAWAY_HOURLY_REQ_THRESHOLD),
+    },
     canEdit,
   );
 
@@ -93,7 +100,8 @@ function parsePrivateHosts(raw: string): string[] {
 
 /** Where keys of vendors outside Google Cloud may be kept, and private VPC endpoint policy. */
 export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: GuardrailCardProps) {
-  const { can, refresh } = useSession();
+  const { can, capabilities, refresh } = useSession();
+  const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const { saving, run } = useSave(onStale);
   const { draft, dirty, set, discard } = useDraft(
     {
@@ -103,6 +111,8 @@ export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: Guardrail
     },
     canEdit,
   );
+
+  if (modelGardenMaasOnly) return null;
 
   const save = () =>
     void run(async () => {

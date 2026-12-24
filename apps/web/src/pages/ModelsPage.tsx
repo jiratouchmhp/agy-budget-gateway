@@ -7,27 +7,26 @@ import { ProviderKeys } from '../components/models/ProviderKeys';
 import { ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { Link, useRoute } from '../router';
-import { activeView, allowedViews } from '../routes';
+import { activeView, allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export function ModelsPage() {
   const { route, navigate } = useRoute();
   const { access, can, capabilities } = useSession();
   const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
-  const view = activeView(route) ?? 'catalog';
+  const rawView = activeView(route) ?? 'catalog';
   const views = useMemo(
     () => allowedViews('models', { ...access, modelGardenMaasOnly }),
     [access, modelGardenMaasOnly],
   );
+  const effectiveView = resolveActiveView(route, views, 'catalog');
   const [adding, setAdding] = useState<'model' | 'key' | null>(null);
 
   useEffect(() => {
-    if (view === 'credentials' && modelGardenMaasOnly) {
+    if (rawView === 'credentials' && modelGardenMaasOnly) {
       navigate({ page: 'models' }, { replace: true });
     }
-  }, [view, modelGardenMaasOnly, navigate]);
-
-  const effectiveView = view === 'credentials' && modelGardenMaasOnly ? 'catalog' : view;
+  }, [rawView, modelGardenMaasOnly, navigate]);
 
   const action = (id: string, label: string, what: 'model' | 'key', primary = true) => (
     <button

@@ -259,18 +259,19 @@ jobs:
         run: |
           set -euo pipefail
           PKG_OUT="${RUNNER_TEMP}/linux-pkgs"
+          PKG_VERSION="$(python3 -c 'import json; print(json.load(open("client/agy-connect-vscode/package.json"))["version"])')"
           mkdir -p "${PKG_OUT}"
           (
             cd client/agy-connect
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
               -trimpath \
-              -ldflags "-s -w -X main.Version=1.0.0" \
+              -ldflags "-s -w -X main.Version=${PKG_VERSION}" \
               -o "${PKG_OUT}/agy-connect-linux-amd64" .
           )
           node packaging/linux/build_linux_pkgs.mjs \
             --binary "${PKG_OUT}/agy-connect-linux-amd64" \
             --arch amd64 \
-            --version 1.0.0 \
+            --version "${PKG_VERSION}" \
             --out-dir "${PKG_OUT}"
 
           DEB_FILE="${PKG_OUT}/agy-connect-linux-amd64.deb"

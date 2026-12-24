@@ -18,20 +18,21 @@ function byTier(models: Models) {
   const flashLite = ids('flash_lite');
   const flash = ids('flash');
   const pro = ids('pro', 'frontier');
-  const first = flash[0] ?? flashLite[0] ?? all[0] ?? 'gemini-4-hydrogen';
+  const first = flash[0] ?? flashLite[0] ?? all[0] ?? '';
   return {
-    all: all.length > 0 ? all : [first],
+    all,
     first,
     tiers: {
-      flashLite: flashLite.length > 0 ? flashLite : [first],
-      flash: flash.length > 0 ? flash : [first],
-      pro: pro.length > 0 ? pro : [all[all.length - 1] ?? first],
+      flashLite: flashLite.length > 0 ? flashLite : first ? [first] : [],
+      flash: flash.length > 0 ? flash : first ? [first] : [],
+      pro: pro.length > 0 ? pro : all[all.length - 1] ? [all[all.length - 1]] : first ? [first] : [],
     },
   };
 }
 
 /** Commands that set a laptop up by hand. */
 export function manualSetup({ gatewayUrl, apiKey = PLACEHOLDER_KEY, models }: Input): Record<ManualOs, { label: string; code: string }> {
+  const modelList = byTier(models).all;
   return {
     unix: {
       label: 'macOS / Linux',
@@ -47,7 +48,7 @@ export function manualSetup({ gatewayUrl, apiKey = PLACEHOLDER_KEY, models }: In
         `AGY_LLM_GATEWAY_URL=${gatewayUrl}`,
         `AGY_LLM_GATEWAY_API_KEY=${apiKey}`,
         'AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai',
-        `AGY_LLM_GATEWAY_MODELS=${byTier(models).all.join(',')}`,
+        ...(modelList.length > 0 ? [`AGY_LLM_GATEWAY_MODELS=${modelList.join(',')}`] : []),
       ].join('\n'),
     },
   };
@@ -59,11 +60,13 @@ export function userConfig({ gatewayUrl, apiKey = PLACEHOLDER_KEY, models }: Inp
   return {
     gateway: { enabled: true, url: gatewayUrl, apiKey, wireProtocol: 'genai', routeWebFetch: false },
     models: {
-      defaultModelId: first,
-      list:
-        models.length > 0
-          ? models.map((m) => ({ modelId: m.modelId, displayName: m.displayName, provider: m.provider, supportsThinking: m.tier !== 'flash_lite' }))
-          : [{ modelId: first, displayName: first, provider: 'google', supportsThinking: true }],
+      defaultModelId: first || null,
+      list: models.map((m) => ({
+        modelId: m.modelId,
+        displayName: m.displayName,
+        provider: m.provider,
+        supportsThinking: m.tier !== 'flash_lite',
+      })),
       tiers,
     },
   };

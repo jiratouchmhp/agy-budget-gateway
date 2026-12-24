@@ -22,6 +22,26 @@ const CURRENCIES: ReadonlyArray<{ code: DisplayCurrency; name: string; symbol: s
   { code: 'AUD', name: 'Australian dollars', symbol: 'A$', usualRate: 1.53 },
 ];
 
+/**
+ * Resolves the next display currency and exchange rate when changing the selector.
+ * Preserves a custom non-1 rate only when keeping the same non-USD currency; switching to
+ * any other currency always resets to that currency's standard rate (preventing e.g. THB 35 -> SGD 35).
+ */
+export function resolveCurrencySelection(
+  current: { currency: string; rate: string },
+  nextCode: string,
+): { currency: DisplayCurrency; rate: string } {
+  const next = CURRENCIES.find((c) => c.code === nextCode) ?? CURRENCIES[0];
+  const now = Number(current.rate);
+  const keep =
+    next.code === current.currency &&
+    next.code !== 'USD' &&
+    Number.isFinite(now) &&
+    now > 0 &&
+    now !== 1;
+  return { currency: next.code, rate: keep ? current.rate : String(next.usualRate) };
+}
+
 const wholeMoney = (usd: number) => formatDisplayCurrency(usd, { decimals: usd % 1 ? 2 : 0 });
 
 function isTimeZone(name: string): boolean {
@@ -114,10 +134,7 @@ function CurrencyCard() {
   const valid = Number.isFinite(amount) && amount > 0;
 
   function choose(code: string) {
-    const next = CURRENCIES.find((c) => c.code === code) ?? CURRENCIES[0];
-    const now = Number(rate);
-    const keep = next.code !== 'USD' && Number.isFinite(now) && now > 0 && now !== 1;
-    card.set({ currency: next.code, rate: keep ? rate : String(next.usualRate) });
+    card.set(resolveCurrencySelection(card.value, code));
   }
 
   return (

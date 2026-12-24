@@ -1,5 +1,5 @@
 import { Building2, FileSpreadsheet, Network, Plus, RefreshCw, TriangleAlert } from 'lucide-react';
-import { formatCurrency } from '../../utils/format';
+import { formatDisplayCurrency } from '../../utils/format';
 import { SplitBar } from '../ui/Bars';
 import { Callout } from '../ui/Callout';
 import { Card } from '../ui/Card';
@@ -17,7 +17,8 @@ const LIMIT_COLORS = {
   stop: 'var(--bad-fill)',
 } as const;
 
-const money = (value: number) => formatCurrency(value, Number.isInteger(value) ? 0 : 2);
+const money = (value: number) =>
+  formatDisplayCurrency(value, { decimals: Number.isInteger(value) ? 0 : 2 });
 
 export function SetupStepBilling({
   formId,

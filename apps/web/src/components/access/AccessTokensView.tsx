@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { describeTokenExpiry, type AdminApiToken, type AdminApiTokenStatus } from '@agy/shared';
 import { Activity, Check, Clock, Copy, KeyRound, ShieldAlert, ShieldOff, X } from 'lucide-react';
-import { listAdminApiTokens, revokeAdminApiToken } from '../../api/client';
+import { listAdminApiTokensPage, revokeAdminApiToken, type PaginatedAdminApiTokensResponse } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import { formatRoleLabel } from '../../utils/format';
+import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
 import { BarList, Legend } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
@@ -161,7 +162,8 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
   const query = route.params.q ?? '';
   const status = toStatus(route.params.status);
 
-  const [tokens, setTokens] = useState<AdminApiToken[] | null>(null);
+  const [pageData, setPageData] = useState<PaginatedAdminApiTokensResponse | null>(null);
+  const [place, setPlace] = useState({ page: 1, size: 25, of: '' });
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
@@ -169,32 +171,38 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
   const [revoking, setRevoking] = useState(false);
   const [created, setCreated] = useState<NewToken | null>(null);
   const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
+  const filters = `${status}|${query}`;
+  const page = place.of === filters ? place.page : 1;
+  const tokens = pageData?.tokens ?? null;
   const reload = useCallback(() => setTick((t) => t + 1), []);
 
   useEffect(() => {
     let current = true;
     setBusy(true);
     setError(null);
-    listAdminApiTokens({ status })
-      .then((list) => current && setTokens(list))
+    listAdminApiTokensPage({
+      status,
+      search: query.trim() || undefined,
+      page,
+      pageSize: place.size,
+    })
+      .then((res) => current && setPageData(res))
       .catch((err) => current && setError(err instanceof Error ? err.message : 'Unable to load API tokens.'))
       .finally(() => current && setBusy(false));
     return () => {
       current = false;
     };
-  }, [status, tick]);
+  }, [status, query, page, place.size, tick]);
 
   const units = useMemo(
     () => new Map((tree?.organizations ?? []).flatMap((o) => o.businessUnits).map((b) => [b.buId, b.name])),
     [tree],
   );
   const unitText = (id: string | null) => (id ? (units.get(id) ?? id) : 'Whole organization');
-  const shown = (tokens ?? []).filter((t) =>
-    [t.name, t.tokenPrefix, t.role, formatRoleLabel(t.role), t.buId ?? '', unitText(t.buId), ...t.scopes]
-      .join(' ')
-      .toLowerCase()
-      .includes(query.trim().toLowerCase()),
-  );
+  const totalCount = pageData?.total ?? 0;
+  const totalPages = Math.max(1, pageData?.totalPages ?? Math.ceil(totalCount / place.size));
+  const currentPage = Math.min(page, totalPages);
+  const shown = tokens ?? [];
   const inUse = (tokens ?? []).filter((t) => t.status === 'active');
 
   async function revoke() {
@@ -289,7 +297,24 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
               }
             />
           ) : (
-            <Table bare label="API tokens" minWidth={860}>
+            <Table
+              bare
+              label="API tokens"
+              minWidth={860}
+              footer={
+                totalCount > place.size || currentPage > 1 ? (
+                  <PaginationBar
+                    page={currentPage}
+                    pageSize={place.size}
+                    total={totalCount}
+                    totalPages={totalPages}
+                    itemLabel="tokens"
+                    onPageChange={(next) => setPlace((p) => ({ ...p, page: next, of: filters }))}
+                    onPageSizeChange={(size) => setPlace({ page: 1, size, of: filters })}
+                  />
+                ) : null
+              }
+            >
               <thead>
                 <tr>
                   <Th>Token</Th>

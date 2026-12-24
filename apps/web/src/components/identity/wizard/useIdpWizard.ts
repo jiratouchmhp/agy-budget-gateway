@@ -20,6 +20,7 @@ import {
   updateIdpMapping,
   updateIdpSource,
 } from '../../../api/client';
+import { useSession } from '../../../session';
 import { isLocalProvider, type DetailedIdpSyncResult } from '../../access/signInData';
 import { useToast } from '../../ToastProvider';
 import {
@@ -73,6 +74,7 @@ export function useIdpWizard({
   onApplied,
 }: IdpSetupWizardProps) {
   const { pushToast } = useToast();
+  const { tree } = useSession();
   const editing = mode === 'edit' ? existingSource : null;
   const authMode = capabilities?.authMode ?? status?.authMode;
   const iapProtected = Boolean(capabilities?.iapProtected || authMode === 'gcp_identity');
@@ -121,7 +123,11 @@ export function useIdpWizard({
     form.provider === 'generic_oidc' && oktaPreset ? 'okta' : form.provider;
   const domains = useMemo(() => parseDomains(form.allowedDomains), [form.allowedDomains]);
   const teamById = useMemo(() => new Map(allTeamsFlat.map((t) => [t.teamId, t])), [allTeamsFlat]);
-  const orgId = businessUnits[0]?.orgId ?? existingMappings[0]?.orgId ?? 'org-enterprise';
+  const orgId =
+    tree?.organizations[0]?.orgId ??
+    businessUnits[0]?.orgId ??
+    existingMappings[0]?.orgId ??
+    '';
 
   // Fills the wizard once, when it opens. Later changes of the lists behind it must not undo what was typed.
   const wasOpen = useRef(false);

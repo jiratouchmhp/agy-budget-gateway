@@ -4921,3 +4921,59 @@ export interface DecideAccessReviewItemInput {
   reviewerEmail?: string;
   decisionNote?: string | null;
 }
+
+export interface AccessReviewItemWithCap extends AccessReviewItem {
+  monthlyUsdLimit: number | null;
+  monthlyUncapped: boolean;
+}
+
+export interface PaginatedAccessReviewItemsResponse {
+  review: AccessReviewCampaign;
+  items: AccessReviewItemWithCap[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  counts?: Partial<Record<AccessReviewItemDecision, number>>;
+}
+
+export interface BulkDecideAccessReviewItemsInput {
+  itemIds: string[];
+  decision:
+    | Exclude<AccessReviewItemDecision, 'pending'>
+    | 'certified'
+    | 'revoked'
+    | 'demoted'
+    | 'role_downgraded';
+  newRole?: UserRole | null;
+  rationale?: string | null;
+  decisionNote?: string | null;
+}
+
+export interface BulkDecideAccessReviewItemsResponse {
+  reviewId: string;
+  decision: Exclude<AccessReviewItemDecision, 'pending'>;
+  updatedCount: number;
+  skippedCount: number;
+  revokedKeysCount: number;
+  revokedDevicesCount: number;
+  skipped: Array<{ itemId: string; reason: string }>;
+  review: AccessReviewCampaign | null;
+}
+
+export interface PaginatedServiceAccountsResponse {
+  serviceAccounts: ServiceAccount[];
+  items: ServiceAccount[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface PaginatedAdminApiTokensResponse {
+  tokens: AdminApiToken[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}

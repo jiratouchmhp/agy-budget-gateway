@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { describeDeviceVersions, describeLastSeen, type EnrolledDevice, type PaginatedDevicesResponse } from '@agy/shared';
+import { describeDeviceVersions, describeLastSeen, type EnrolledDevice, type PaginatedDevicesResponse, type UserRole } from '@agy/shared';
 import { Clock, Package } from 'lucide-react';
 import { getBrokerDevices } from '../../api/client';
 import { Link, useRoute } from '../../router';
@@ -15,7 +15,7 @@ import { LoadError, Skeleton } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
 import { ColumnChart, GaugeChart, formatCount } from '../viz';
 import { SystemsCard } from './SummaryCards';
-import { FilterSelect, PersonCell, RefreshButton, SearchField, Toolbar, describeRevokeReason, useSearchBox } from './controls';
+import { FilterSelect, PersonCell, RefreshButton, SearchField, Toolbar, canRevokeForTargetRole, describeRevokeReason, useElevatedRoleLookup, useSearchBox } from './controls';
 import { RevokeDeviceDialog, describeSystem, shortFingerprint, systemIcon } from './deviceParts';
 import { useAccessSummary, type AccessSummaryState } from './useAccessSummary';
 import { useWhen } from './useWhen';
@@ -125,7 +125,7 @@ export function AccessDevicesView() {
   const filters = `${status}|${query}`;
   const page = place.of === filters ? place.page : 1;
   const filtered = Boolean(query) || status !== 'active';
-  const canRevoke = role !== 'finops_viewer';
+  const elevatedRoles = useElevatedRoleLookup(role);
 
   useEffect(() => {
     const stop = new AbortController();
@@ -266,6 +266,10 @@ export function AccessDevicesView() {
               <tbody>
                 {data.items.map((dev) => {
                   const active = dev.status === 'active';
+                  const targetRole =
+                    (dev as EnrolledDevice & { userRole?: UserRole }).userRole ??
+                    elevatedRoles.get(dev.userId);
+                  const canRevokeRow = active && canRevokeForTargetRole(role, targetRole);
                   return (
                     <tr key={dev.deviceId} data-testid={`device-row-${dev.deviceId}`}>
                       <td className="max-w-[260px]">
@@ -305,7 +309,7 @@ export function AccessDevicesView() {
                         )}
                       </td>
                       <td className="text-right whitespace-nowrap">
-                        {active && canRevoke ? (
+                        {canRevokeRow ? (
                           <button
                             type="button"
                             data-testid={`admin-revoke-device-${dev.deviceId}`}

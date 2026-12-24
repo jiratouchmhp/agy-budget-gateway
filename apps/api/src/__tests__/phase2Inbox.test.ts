@@ -400,7 +400,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
       lastLiveTestAt: nowIso,
       lastLiveTestSummary: 'Directory credentials were rejected.',
     });
-    // 4. Provider credential expiring in 5 days
+    // 4. Provider credential expiring in 5 days (actively bound to enabled model so it surfaces even under modelGardenMaasOnly)
     await repo.createProviderCredential({
       credentialId: 'cred-expiring-5d',
       name: 'Anthropic Production Key',
@@ -410,6 +410,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
       status: 'verified',
       expiresAt: new Date(now.getTime() + 5 * 86_400_000).toISOString(),
     });
+    await repo.updateModel('claude-sonnet-5-5', { credentialId: 'cred-expiring-5d' });
 
     const cookies = {
       org_admin: await cookieFor(built, orgAdmin),
