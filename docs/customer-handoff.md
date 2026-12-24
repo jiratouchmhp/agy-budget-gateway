@@ -42,7 +42,7 @@ Google Cloud Model Armor runs Regional Endpoints (REPs) in a subset of GCP regio
 
 - **In-country APAC options:** Singapore, Japan (Tokyo or Osaka), South Korea (Seoul), India (Mumbai), and Australia (Sydney or Melbourne) keep compute, databases, audit logs, KMS keys, and Model Armor/DLP scanning inside the same country.
 - **Cross-border Model Armor review:** Deployments in Indonesia (`asia-southeast2`), Taiwan (`asia-east1`), or Hong Kong (`asia-east2`) route inline prompt and response inspection through `asia-southeast1` (Singapore) by default. Pass `--model-armor-location` (for example, `asia-northeast1`) if compliance requires another supported REP.
-- **Vertex AI model endpoint:** Default Gemini 4 routes call `VERTEX_AI_LOCATION=global` for availability and throughput. If regulators require single-region LLM inference, set `vertex_location` in `gateway/config.yaml` and `VERTEX_AI_LOCATION` in Terraform to a regional endpoint hosting your approved models.
+- **Vertex AI model endpoint:** Default Day-0 Gemini 4 routes in `gateway/config.yaml` read `VERTEX_DEFAULT_LOCATION` (defaulting to `global` in `gateway/entrypoint.sh`) for availability and throughput, while Model Garden discovery queries `global`, `us-central1`, and your deployment's `GCP_REGION`. If regulators require single-region LLM inference, set each model's `vertexLocation` in the Admin Console (**Models → Active catalog** or **Model Garden MaaS**) to an approved regional endpoint (for example, your `GCP_REGION`), and override `VERTEX_DEFAULT_LOCATION` on `agy-litellm-gateway-<env>` (or set `vertex_location` in `gateway/config.yaml`) for the Day-0 Gemini 4 routes.
 
 ## 2. Monthly GCP Infrastructure Cost Estimate
 

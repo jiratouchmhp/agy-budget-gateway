@@ -149,14 +149,14 @@ Edit `environments/pilot/deploy.env` and set `PROJECT_ID`, `REGION`, `ENV_NAME`,
 Terraform defaults match Platform Auth First (`access_mode = "multi_device"`, `auth_mode = "local_pilot"`, `idp_provider = "standalone_local"`, `enable_control_plane_iap = false`, `oidc_issuer_url = ""`, `oidc_client_id = ""`, `bootstrap_skip_wizard = false`, `allow_bootstrap_recovery = false`). Teams using Terraform Cloud, Atlantis, or custom CI can bypass `deploy.sh` and drive Terraform directly:
 
 1. **Configure remote state.** Copy [infra/terraform/backend.tf.example](../infra/terraform/backend.tf.example) to `infra/terraform/backend.tf` for a versioned GCS backend. Isolate each environment with `-backend-config="prefix=agy/<PROJECT_ID>/<ENV>"`, or use `terraform workspace select -or-create <ENV>` for local state.
-2. **Bootstrap the project once.** Run `bootstrap_gcp.sh` to enable APIs, create Artifact Registry, and configure Cloud DLP and Model Armor templates (auto-mapping `MODEL_ARMOR_LOCATION` when needed). It also initializes the 10 Secret Manager secrets:
+2. **Bootstrap the project once.** Run `bootstrap_gcp.sh` to enable APIs, create Artifact Registry, and configure Cloud DLP and Model Armor templates (auto-mapping `MODEL_ARMOR_LOCATION` when needed). It also initializes the 11 Secret Manager secrets:
 
    ```bash
    GCP_PROJECT_ID=my-gcp-project GCP_REGION=us-central1 ENV_NAME=prod \
      bash infra/scripts/bootstrap_gcp.sh
    ```
 
-   The bootstrap script creates these 10 secret shells (leaving `agy-oidc-client-secret` empty on Day 0 when OIDC is not yet configured so no misleading placeholder secret is mounted):
+   The bootstrap script creates these 11 secret shells (leaving `agy-oidc-client-secret` empty on Day 0 when OIDC is not yet configured so no misleading placeholder secret is mounted):
 
    | Secret Name | Purpose |
    | :--- | :--- |
@@ -165,6 +165,7 @@ Terraform defaults match Platform Auth First (`access_mode = "multi_device"`, `a
    | `agy-pg-password` | Cloud SQL PostgreSQL password |
    | `agy-oidc-client-secret` | Optional OIDC client secret shell (left empty on Day 0 until populated for an OIDC IdP; additional per-source secrets use `agy-idp-*` via `idp_client_secret_ids`) |
    | `agy-session-secret` | Control Plane browser session signing secret |
+   | `agy-mfa-encryption-key` | Dedicated AES-256-GCM key (`MFA_ENCRYPTION_KEY`) encrypting enrolled TOTP 2FA secrets at rest independently of `SESSION_SECRET` |
    | `agy-bootstrap-admin-password` | One-time Day-0 bootstrap admin password (rotated on first sign-in) |
    | `agy-self-serve-invite-code` | Optional self-registration invite code |
    | `agy-broker-signing-key` | Signing key for short-lived workstation broker tokens |
@@ -178,7 +179,7 @@ Terraform defaults match Platform Auth First (`access_mode = "multi_device"`, `a
    ```
 
    Build and push both images with Cloud Build (`./gateway` for the Gateway; repo root `.` with `-f apps/api/Dockerfile` for the Control Plane) and pin their `@sha256:` digests. `bootstrap_gcp.sh` prints the exact `gcloud builds submit` commands.
-4. **Import secrets and apply.** Copy `infra/terraform/terraform.tfvars.example` to `environments/<env>/overrides.tfvars`, initialize the state prefix or workspace, import all 10 secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply` with `-var-file`.
+4. **Import secrets and apply.** Copy `infra/terraform/terraform.tfvars.example` to `environments/<env>/overrides.tfvars`, initialize the state prefix or workspace, import all 11 secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply` with `-var-file`.
 5. **Add per-source IdP secrets later with zero redeploy.** When connecting Entra ID, Okta, or ThaID in Stage 2, upload the secret to `agy-oidc-client-secret-<env>` (already readable by `control_plane_sa`) or create a dedicated `agy-idp-<provider>-<env>` secret, list it in `idp_client_secret_ids`, apply Terraform, and enter its Secret Manager resource path in the UI's `clientSecretRef` field. The Control Plane reads Secret Manager live (5-minute cache) with no revision roll needed.
 
 Never commit `environments/<env>/*`, `infra/terraform/terraform.tfvars`, `*.tfstate*`, or `.terraform/`.

@@ -18,6 +18,11 @@ output "tool_usage_table_fqn" {
   value       = "${var.project_id}.${google_bigquery_table.tool_usage_events.dataset_id}.${google_bigquery_table.tool_usage_events.table_id}"
 }
 
+output "tool_usage_unified_view_fqn" {
+  description = "Fully-qualified BigQuery view name coalescing Layer 1 gateway_wire and Layer 2 client_otlp tool events."
+  value       = "${var.project_id}.${google_bigquery_table.v_tool_usage_unified.dataset_id}.${google_bigquery_table.v_tool_usage_unified.table_id}"
+}
+
 output "soc_audit_table_fqn" {
   description = "Fully-qualified BigQuery table name for Model Armor SDP-redacted SOC prompt audit inserts."
   value       = "${var.project_id}.${google_bigquery_table.prompt_audit_events.dataset_id}.${google_bigquery_table.prompt_audit_events.table_id}"
@@ -28,7 +33,6 @@ output "budget_alerts_topic_id" {
   value       = google_pubsub_topic.budget_alerts.id
   depends_on = [
     google_pubsub_topic_iam_member.gateway_budget_alerts_publisher,
-    google_pubsub_topic_iam_member.control_plane_budget_alerts_publisher,
   ]
 }
 

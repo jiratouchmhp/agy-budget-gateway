@@ -55,8 +55,11 @@ locals {
     )
   )
 
-  default_gateway_url = (var.enable_gateway_mtls && var.mtls_alb_scheme == "external" && var.mtls_gateway_domain != "") ? "https://${var.mtls_gateway_domain}" : (var.access_mode == "multi_device" ? "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://agy-gateway.corp.internal")
-  default_cp_url      = var.access_mode == "multi_device" ? "https://${local.control_plane_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://ai-portal.corp.internal"
+  internal_dns_domain    = trimsuffix(trimspace(var.internal_dns_domain), ".")
+  effective_test_vm_zone = coalesce(trimspace(var.test_vm_zone), "${var.region}-b")
+
+  default_gateway_url = (var.enable_gateway_mtls && var.mtls_alb_scheme == "external" && var.mtls_gateway_domain != "") ? "https://${var.mtls_gateway_domain}" : (var.access_mode == "multi_device" ? "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://agy-gateway.${local.internal_dns_domain}")
+  default_cp_url      = var.access_mode == "multi_device" ? "https://${local.control_plane_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://ai-portal.${local.internal_dns_domain}"
 
   effective_gateway_public_url       = var.gateway_public_url != "" ? var.gateway_public_url : local.default_gateway_url
   effective_control_plane_public_url = var.control_plane_public_url != "" ? var.control_plane_public_url : local.default_cp_url
@@ -78,6 +81,7 @@ module "networking" {
   control_plane_public_url         = local.effective_control_plane_public_url
   internal_alb_ssl_certificate_id  = var.internal_alb_ssl_certificate_id
   create_self_signed_internal_cert = var.create_self_signed_internal_cert
+  internal_dns_domain              = local.internal_dns_domain
   enable_gateway_mtls              = var.enable_gateway_mtls
   mtls_alb_scheme                  = var.mtls_alb_scheme
   mtls_trust_anchor_pem            = local.mtls_trust_anchor_pem
@@ -132,24 +136,28 @@ module "data" {
 module "observability" {
   source = "./modules/observability"
 
-  project_id                      = var.project_id
-  region                          = var.region
-  environment                     = var.environment
-  gateway_sa_email                = module.security.gateway_sa_email
-  control_plane_sa_email          = module.security.control_plane_sa_email
-  finops_viewer_group_email       = var.finops_viewer_group_email
-  soc_audit_group_email           = var.soc_audit_group_email
-  admin_user_email                = var.admin_user_email
-  soc_audit_cmek_key_id           = module.security.soc_audit_cmek_key_id
-  prompt_audit_retention_days     = var.prompt_audit_retention_days
-  enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
-  enable_monitoring_alerts        = var.enable_monitoring_alerts
-  alert_notification_email        = var.alert_notification_email
-  alert_webhook_channel_url       = var.alert_webhook_channel_url
-  gateway_service_name            = local.gateway_service_name
-  control_plane_service_name      = local.control_plane_service_name
-  idp_sync_job_name               = "agy-idp-directory-sync-job-${var.environment}"
-  maintenance_job_name            = module.cloud_run.maintenance_job_name
+  project_id                       = var.project_id
+  region                           = var.region
+  environment                      = var.environment
+  gateway_sa_email                 = module.security.gateway_sa_email
+  control_plane_sa_email           = module.security.control_plane_sa_email
+  finops_viewer_group_email        = var.finops_viewer_group_email
+  soc_audit_group_email            = var.soc_audit_group_email
+  admin_user_email                 = var.admin_user_email
+  soc_audit_cmek_key_id            = module.security.soc_audit_cmek_key_id
+  prompt_audit_retention_days      = var.prompt_audit_retention_days
+  bq_deletion_protection           = var.bq_deletion_protection
+  bq_finops_retention_days         = var.bq_finops_retention_days
+  bq_billing_export_table          = var.bq_billing_export_table
+  gateway_p99_latency_threshold_ms = var.gateway_p99_latency_threshold_ms
+  enable_console_soc_audit_viewer  = var.enable_console_soc_audit_viewer
+  enable_monitoring_alerts         = var.enable_monitoring_alerts
+  alert_notification_email         = var.alert_notification_email
+  alert_webhook_channel_url        = var.alert_webhook_channel_url
+  gateway_service_name             = local.gateway_service_name
+  control_plane_service_name       = local.control_plane_service_name
+  idp_sync_job_name                = "agy-idp-directory-sync-job-${var.environment}"
+  maintenance_job_name             = module.cloud_run.maintenance_job_name
 
   # Not a cycle: the Cloud Run services use the topic, and only the subscription uses the Gateway address.
   # For the same reason, never add a module-level depends_on between observability and cloud_run.
@@ -195,6 +203,21 @@ module "cloud_run" {
   control_plane_secret_ids        = module.security.control_plane_secret_ids
   broker_signing_key_secret_id    = var.broker_signing_key_secret_id != "" ? var.broker_signing_key_secret_id : module.security.broker_signing_key_secret_id
   citizen_id_pepper_secret_id     = var.citizen_id_pepper_secret_id != "" ? var.citizen_id_pepper_secret_id : module.security.citizen_id_pepper_secret_id
+  mfa_encryption_key_secret_id    = var.mfa_encryption_key_secret_id != "" ? var.mfa_encryption_key_secret_id : module.security.mfa_encryption_key_secret_id
+  broker_relay_secret_id          = var.broker_relay_secret_id
+  client_release_base_url         = var.client_release_base_url
+  client_extension_publisher_id   = var.client_extension_publisher_id
+  trusted_proxy_hops              = var.trusted_proxy_hops
+  gateway_min_instances           = var.gateway_min_instances
+  gateway_max_instances           = var.gateway_max_instances
+  gateway_max_concurrency         = var.gateway_max_concurrency
+  gateway_cpu                     = var.gateway_cpu
+  gateway_memory                  = var.gateway_memory
+  litellm_workers                 = var.litellm_workers
+  control_plane_min_instances     = var.control_plane_min_instances
+  control_plane_max_instances     = var.control_plane_max_instances
+  control_plane_cpu               = var.control_plane_cpu
+  control_plane_memory            = var.control_plane_memory
   cloud_sql_private_ip            = module.data.cloud_sql_private_ip
   litellm_db_name                 = module.data.litellm_db_name
   control_plane_db_name           = module.data.control_plane_db_name
@@ -248,7 +271,7 @@ module "test_vm" {
   source = "./modules/test_vm"
 
   project_id                = var.project_id
-  zone                      = var.test_vm_zone
+  zone                      = local.effective_test_vm_zone
   environment               = var.environment
   machine_type              = var.test_vm_machine_type
   vpc_id                    = module.networking.vpc_id

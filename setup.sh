@@ -396,8 +396,11 @@ IDP_CLIENT_SECRET_IDS=$(sh_q "${IDP_CLIENT_SECRET_IDS}")
 ALLOWED_DOMAINS=$(sh_q "${ALLOWED_DOMAINS}")
 SELF_SERVE_REQUIRE_INVITE_CODE='false'
 ENABLE_CONSOLE_SOC_AUDIT_VIEWER='true'
+MODEL_GARDEN_MAAS_ONLY='true'
+ENABLE_MODEL_GARDEN_MANAGEMENT='true'
 ENABLE_BOOTSTRAP_RESET_JOB='false'
 OIDC_SERVICE_ACCOUNT_ROLES=''
+CLIENT_RELEASE_BASE_URL=''
 # Production pinning (INFRA-06): resolve an immutable linux/amd64 @sha256 digest before ha_prod builds:
 #   crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable
 LITELLM_BASE_IMAGE='ghcr.io/berriai/litellm:main-stable'

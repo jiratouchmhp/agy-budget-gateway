@@ -51,11 +51,12 @@ fi
 
 PROJECT_ID="${PROJECT_ID:-}"
 CREATE_PROJECT="${CREATE_PROJECT:-false}"
-REGION="${REGION:-asia-southeast1}"
+REGION="${REGION:-us-central1}"
 MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-}"
 ZONE="${ZONE:-}"
 ENV_NAME="${ENV_NAME:-pilot}"
 MODE="${MODE:-multi_device}"
+INTERNAL_DNS_DOMAIN="${INTERNAL_DNS_DOMAIN:-corp.internal}"
 AUTH_MODE="${AUTH_MODE:-local_pilot}"
 ENABLE_CONTROL_PLANE_IAP="${ENABLE_CONTROL_PLANE_IAP:-}"
 BOOTSTRAP_SKIP_WIZARD="${BOOTSTRAP_SKIP_WIZARD:-false}"
@@ -66,6 +67,9 @@ BOOTSTRAP_CONFIG="${BOOTSTRAP_CONFIG:-}"
 ALLOWED_DOMAINS="${ALLOWED_DOMAINS:-}"
 SELF_SERVE_REQUIRE_INVITE_CODE="${SELF_SERVE_REQUIRE_INVITE_CODE:-false}"
 BQ_BILLING_EXPORT_TABLE="${BQ_BILLING_EXPORT_TABLE:-}"
+BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-}"
+BQ_FINOPS_RETENTION_DAYS="${BQ_FINOPS_RETENTION_DAYS:-}"
+REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE:-}"
 ENABLE_CONSOLE_SOC_AUDIT_VIEWER="${ENABLE_CONSOLE_SOC_AUDIT_VIEWER:-true}"
 ENABLE_MODEL_GARDEN_MANAGEMENT="${ENABLE_MODEL_GARDEN_MANAGEMENT:-true}"
 MODEL_GARDEN_MAAS_ONLY="${MODEL_GARDEN_MAAS_ONLY:-true}"
@@ -73,6 +77,11 @@ SIZING="${SIZING:-pilot}"
 IAP_MEMBERS="${IAP_MEMBERS:-}"
 GATEWAY_URL="${GATEWAY_URL:-}"
 PORTAL_URL="${PORTAL_URL:-}"
+CLIENT_RELEASE_BASE_URL="${CLIENT_RELEASE_BASE_URL:-}"
+CLIENT_EXTENSION_PUBLISHER_ID="${CLIENT_EXTENSION_PUBLISHER_ID:-}"
+TRUSTED_PROXY_HOPS="${TRUSTED_PROXY_HOPS:-}"
+GATEWAY_MAX_CONCURRENCY="${GATEWAY_MAX_CONCURRENCY:-}"
+LITELLM_WORKERS="${LITELLM_WORKERS:-}"
 PINNED_BROKER_HOSTS="${PINNED_BROKER_HOSTS:-}"
 OIDC_ENFORCE="${OIDC_ENFORCE:-}"
 ENABLE_TEST_VM="${ENABLE_TEST_VM:-false}"
@@ -122,7 +131,7 @@ Required (one of):
   --create-project                Auto-discover GCP organization & open billing account, then create/link project.
 
 Deployment Options:
-  --region <REGION>               Primary GCP region (default: asia-southeast1).
+  --region <REGION>               Primary GCP region (default: us-central1).
   --model-armor-location <LOC>    Model Armor & Cloud DLP location (optional; auto-mapped to the
                                   nearest supported APAC regional endpoint if REGION lacks a REP).
   --zone <ZONE>                   Compute zone for optional test VM (default: <region>-b).
@@ -130,7 +139,8 @@ Deployment Options:
   --mode <multi_device|internal_vpc>
                                   Deployment access mode (default: multi_device).
                                   - multi_device : Zero-VM Cloud Run Admin Console + direct HTTPS Gateway.
-                                  - internal_vpc : Private VPC + Regional Internal HTTPS ALB (*.corp.internal).
+                                  - internal_vpc : Private VPC + Regional Internal HTTPS ALB (*.<internal-dns-domain>).
+  --internal-dns-domain <DOMAIN>  Private Cloud DNS domain for internal_vpc mode (default: corp.internal).
   --auth-mode <local_pilot|oidc_sso|gcp_identity>
                                   Control Plane authentication mode (default: local_pilot — Platform Auth First).
                                   - local_pilot  : (Default) Zero IdP/IAP prereqs on Day 0; forced first-login password
@@ -170,6 +180,10 @@ Deployment Options:
                                   Terraform derives deterministic *.run.app URL).
   --portal-url <URL>              Optional custom HTTPS Admin Console URL (default: empty in multi_device
                                   so Terraform derives deterministic *.run.app URL).
+  --client-release-base-url <URL> Optional HTTPS base URL for externally hosted agy-connect installers & VSIX
+                                  (sets CLIENT_RELEASE_BASE_URL on Control Plane).
+  --gateway-max-concurrency <N>   Optional max concurrent requests per Cloud Run Gateway instance (1-1000).
+  --litellm-workers <N>           Optional number of LiteLLM Uvicorn workers per Gateway container (1-16).
   --pinned-broker-hosts "<csv>"   Optional comma-separated compile-time PinnedBrokerHosts allowlist baked into
                                   downloaded agy-connect binaries (auto-derived from gateway/portal hosts when omitted).
   --oidc-enforce <true|false>     Enforce cryptographic OIDC verification on Control Plane
@@ -201,7 +215,10 @@ Environment Overrides:
   AR_REPO, MODEL_ARMOR_TEMPLATE_ID, IDP_PROVIDER, GCP_DIRECTORY_CUSTOMER_ID,
   OIDC_ISSUER_URL, OIDC_CLIENT_ID,
   AUTH_MODE, SEED_MODE, BOOTSTRAP_CONFIG, ALLOWED_DOMAINS, SELF_SERVE_REQUIRE_INVITE_CODE,
-  BQ_BILLING_EXPORT_TABLE, ENABLE_CONSOLE_SOC_AUDIT_VIEWER,
+  BQ_BILLING_EXPORT_TABLE, BQ_DELETION_PROTECTION, BQ_FINOPS_RETENTION_DAYS,
+  REDIS_ENABLE_RDB_PERSISTENCE, ENABLE_CONSOLE_SOC_AUDIT_VIEWER,
+  CLIENT_RELEASE_BASE_URL, CLIENT_EXTENSION_PUBLISHER_ID, TRUSTED_PROXY_HOPS,
+  GATEWAY_MAX_CONCURRENCY, LITELLM_WORKERS, INTERNAL_DNS_DOMAIN,
   ENABLE_MODEL_GARDEN_MANAGEMENT (default: true), MODEL_GARDEN_MAAS_ONLY (default: true),
   FINOPS_VIEWER_GROUP_EMAIL, SOC_AUDIT_GROUP_EMAIL, ADMIN_USER_EMAIL,
   INTERNAL_ALB_SSL_CERT_ID, PROMPT_AUDIT_RETENTION_DAYS, ORG_ID, FOLDER_ID, BILLING_ACCOUNT_ID
@@ -284,6 +301,10 @@ while [[ $# -gt 0 ]]; do
       MODE="${2:?Missing value for --mode}"
       shift 2
       ;;
+    --internal-dns-domain)
+      INTERNAL_DNS_DOMAIN="${2:?Missing value for --internal-dns-domain}"
+      shift 2
+      ;;
     --auth-mode)
       AUTH_MODE="${2:?Missing value for --auth-mode}"
       shift 2
@@ -346,6 +367,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --portal-url)
       PORTAL_URL="${2:?Missing value for --portal-url}"
+      shift 2
+      ;;
+    --client-release-base-url)
+      CLIENT_RELEASE_BASE_URL="${2:?Missing value for --client-release-base-url}"
+      shift 2
+      ;;
+    --gateway-max-concurrency)
+      GATEWAY_MAX_CONCURRENCY="${2:?Missing value for --gateway-max-concurrency}"
+      shift 2
+      ;;
+    --litellm-workers)
+      LITELLM_WORKERS="${2:?Missing value for --litellm-workers}"
       shift 2
       ;;
     --pinned-broker-hosts)
@@ -516,6 +549,31 @@ if [[ "${MODEL_GARDEN_MAAS_ONLY}" != "true" && "${MODEL_GARDEN_MAAS_ONLY}" != "f
   exit 1
 fi
 
+if [[ -n "${CLIENT_RELEASE_BASE_URL}" && "${CLIENT_RELEASE_BASE_URL}" != https://* ]]; then
+  echo "ERROR: CLIENT_RELEASE_BASE_URL must start with 'https://' (got '${CLIENT_RELEASE_BASE_URL}')." >&2
+  exit 1
+fi
+
+if [[ -n "${GATEWAY_MAX_CONCURRENCY}" ]] && ( [[ ! "${GATEWAY_MAX_CONCURRENCY}" =~ ^[0-9]+$ ]] || [[ "${GATEWAY_MAX_CONCURRENCY}" -lt 1 ]] || [[ "${GATEWAY_MAX_CONCURRENCY}" -gt 1000 ]] ); then
+  echo "ERROR: GATEWAY_MAX_CONCURRENCY must be an integer between 1 and 1000 (got '${GATEWAY_MAX_CONCURRENCY}')." >&2
+  exit 1
+fi
+
+if [[ -n "${LITELLM_WORKERS}" ]] && ( [[ ! "${LITELLM_WORKERS}" =~ ^[0-9]+$ ]] || [[ "${LITELLM_WORKERS}" -lt 1 ]] || [[ "${LITELLM_WORKERS}" -gt 16 ]] ); then
+  echo "ERROR: LITELLM_WORKERS must be an integer between 1 and 16 (got '${LITELLM_WORKERS}')." >&2
+  exit 1
+fi
+
+if [[ -n "${TRUSTED_PROXY_HOPS}" ]] && ( [[ ! "${TRUSTED_PROXY_HOPS}" =~ ^[0-9]+$ ]] || [[ "${TRUSTED_PROXY_HOPS}" -lt 1 ]] || [[ "${TRUSTED_PROXY_HOPS}" -gt 10 ]] ); then
+  echo "ERROR: TRUSTED_PROXY_HOPS must be an integer between 1 and 10 (got '${TRUSTED_PROXY_HOPS}')." >&2
+  exit 1
+fi
+
+if [[ -n "${BQ_FINOPS_RETENTION_DAYS}" && ! "${BQ_FINOPS_RETENTION_DAYS}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: BQ_FINOPS_RETENTION_DAYS must be a non-negative integer (got '${BQ_FINOPS_RETENTION_DAYS}')." >&2
+  exit 1
+fi
+
 if [[ "${SKIP_BUILD}" != "true" ]]; then
   case "${LITELLM_BASE_IMAGE}" in
     *REPLACE_WITH*|*PINNED_SHA256*|*\<*|*\>*)
@@ -557,6 +615,8 @@ if [[ "${SIZING}" == "ha_prod" ]]; then
   PG_DELETION_PROTECTION="true"
   REDIS_TIER="STANDARD_HA"
   REDIS_MEMORY_SIZE_GB="4"
+  REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE:-true}"
+  BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-true}"
   PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-90}"
 else
   PG_AVAILABILITY_TYPE="ZONAL"
@@ -564,7 +624,19 @@ else
   PG_DELETION_PROTECTION="false"
   REDIS_TIER="BASIC"
   REDIS_MEMORY_SIZE_GB="1"
+  REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE:-false}"
+  BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-false}"
   PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-30}"
+fi
+
+if [[ "${REDIS_ENABLE_RDB_PERSISTENCE}" != "true" && "${REDIS_ENABLE_RDB_PERSISTENCE}" != "false" ]]; then
+  echo "ERROR: REDIS_ENABLE_RDB_PERSISTENCE must be 'true' or 'false' (got '${REDIS_ENABLE_RDB_PERSISTENCE}')." >&2
+  exit 1
+fi
+
+if [[ "${BQ_DELETION_PROTECTION}" != "true" && "${BQ_DELETION_PROTECTION}" != "false" ]]; then
+  echo "ERROR: BQ_DELETION_PROTECTION must be 'true' or 'false' (got '${BQ_DELETION_PROTECTION}')." >&2
+  exit 1
 fi
 
 if [[ "${AUTH_MODE}" == "gcp_identity" && -z "${OIDC_ISSUER_URL}" ]]; then
@@ -602,8 +674,8 @@ else
   else
     CREATE_SELF_SIGNED_CERT="true"
   fi
-  GATEWAY_PUBLIC_URL="${GATEWAY_URL:-https://agy-gateway.corp.internal}"
-  CONTROL_PLANE_PUBLIC_URL="${PORTAL_URL:-https://ai-portal.corp.internal}"
+  GATEWAY_PUBLIC_URL="${GATEWAY_URL:-https://agy-gateway.${INTERNAL_DNS_DOMAIN}}"
+  CONTROL_PLANE_PUBLIC_URL="${PORTAL_URL:-https://ai-portal.${INTERNAL_DNS_DOMAIN}}"
 fi
 
 if [[ "${ENABLE_CONTROL_PLANE_IAP}" != "true" && "${ENABLE_CONTROL_PLANE_IAP}" != "false" ]]; then
@@ -1213,10 +1285,13 @@ control_plane_image = "${CP_IMAGE}"
 
 gateway_public_url       = "${GATEWAY_PUBLIC_URL}"
 control_plane_public_url = "${CONTROL_PLANE_PUBLIC_URL}"
+internal_dns_domain      = "${INTERNAL_DNS_DOMAIN}"
+client_release_base_url  = "${CLIENT_RELEASE_BASE_URL}"
 
 model_armor_location        = "${MODEL_ARMOR_LOCATION}"
 model_armor_template_id     = "${MODEL_ARMOR_TEMPLATE_ID}"
 prompt_audit_retention_days = ${PROMPT_AUDIT_RETENTION_DAYS}
+bq_deletion_protection      = ${BQ_DELETION_PROTECTION}
 
 finops_viewer_group_email = "${FINOPS_VIEWER_GROUP_EMAIL}"
 soc_audit_group_email     = "${SOC_AUDIT_GROUP_EMAIL}"
@@ -1246,6 +1321,7 @@ pg_tier                          = "${PG_TIER}"
 pg_deletion_protection           = ${PG_DELETION_PROTECTION}
 redis_tier                       = "${REDIS_TIER}"
 redis_memory_size_gb             = ${REDIS_MEMORY_SIZE_GB}
+redis_enable_rdb_persistence     = ${REDIS_ENABLE_RDB_PERSISTENCE}
 argolis_require_invoker_iam      = true
 internal_alb_ssl_certificate_id  = "${INTERNAL_ALB_SSL_CERT_ID}"
 create_self_signed_internal_cert = ${CREATE_SELF_SIGNED_CERT}
@@ -1253,6 +1329,22 @@ enable_bootstrap_reset_job       = ${ENABLE_BOOTSTRAP_RESET_JOB}
 enable_test_vm                   = ${ENABLE_TEST_VM}
 test_vm_zone                     = "${ZONE}"
 EOF
+
+if [[ -n "${CLIENT_EXTENSION_PUBLISHER_ID}" ]]; then
+  printf 'client_extension_publisher_id = "%s"\n' "${CLIENT_EXTENSION_PUBLISHER_ID}" >>"${GENERATED_TFVARS}"
+fi
+if [[ -n "${TRUSTED_PROXY_HOPS}" ]]; then
+  printf 'trusted_proxy_hops = %s\n' "${TRUSTED_PROXY_HOPS}" >>"${GENERATED_TFVARS}"
+fi
+if [[ -n "${GATEWAY_MAX_CONCURRENCY}" ]]; then
+  printf 'gateway_max_concurrency = %s\n' "${GATEWAY_MAX_CONCURRENCY}" >>"${GENERATED_TFVARS}"
+fi
+if [[ -n "${LITELLM_WORKERS}" ]]; then
+  printf 'litellm_workers = %s\n' "${LITELLM_WORKERS}" >>"${GENERATED_TFVARS}"
+fi
+if [[ -n "${BQ_FINOPS_RETENTION_DAYS}" ]]; then
+  printf 'bq_finops_retention_days = %s\n' "${BQ_FINOPS_RETENTION_DAYS}" >>"${GENERATED_TFVARS}"
+fi
 
 TF_VAR_FILE_ARGS=("-var-file=${GENERATED_TFVARS}")
 if [[ -f "${OVERRIDES_TFVARS}" ]]; then
@@ -1334,6 +1426,7 @@ TF_MANAGED_SECRETS=(
   agy-broker-signing-key
   agy-citizen-id-pepper
   agy-client-ip-hash-salt
+  agy-mfa-encryption-key
 )
 
 echo "  Importing ${#TF_MANAGED_SECRETS[@]} pre-seeded Secret Manager secret shells (idempotent)..."
@@ -1436,9 +1529,52 @@ import_existing_bq_tool_usage_table() {
   fi
 }
 
+import_existing_bq_views() {
+  local views=(
+    "v_finops_hierarchy_monthly:module.observability.google_bigquery_table.v_finops_hierarchy_monthly"
+    "v_finops_focus_daily:module.observability.google_bigquery_table.v_finops_focus_daily"
+    "v_finops_attribution_daily:module.observability.google_bigquery_table.v_finops_attribution_daily"
+    "v_tool_usage_unified:module.observability.google_bigquery_table.v_tool_usage_unified"
+  )
+  if [[ -n "${BQ_BILLING_EXPORT_TABLE}" ]]; then
+    views+=("v_reconciliation_daily:module.observability.google_bigquery_table.v_reconciliation_daily[0]")
+  fi
+  local token=""
+  if ! command -v bq >/dev/null 2>&1; then
+    token="$(gcloud auth print-access-token --quiet 2>/dev/null || true)"
+  fi
+  local entry view_id addr exists http_code
+  for entry in "${views[@]}"; do
+    view_id="${entry%%:*}"
+    addr="${entry#*:}"
+    if terraform -chdir="${TF_DIR}" state show "${addr}" >/dev/null 2>&1; then
+      continue
+    fi
+    exists="false"
+    if command -v bq >/dev/null 2>&1; then
+      if bq show --project_id="${PROJECT_ID}" "${PROJECT_ID}:ag_finops.${view_id}" >/dev/null 2>&1; then
+        exists="true"
+      fi
+    elif [[ -n "${token}" ]]; then
+      http_code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") \
+        "https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/datasets/ag_finops/tables/${view_id}" 2>/dev/null || echo 000)"
+      if [[ "${http_code}" == "200" ]]; then
+        exists="true"
+      fi
+    fi
+    if [[ "${exists}" == "true" ]]; then
+      echo "  Importing existing BigQuery view (ag_finops.${view_id}) into Terraform state..."
+      terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" \
+        "${addr}" "projects/${PROJECT_ID}/datasets/ag_finops/tables/${view_id}"
+    fi
+  done
+}
+
 echo "  Running idempotent additive BigQuery column check (if datasets already exist)..."
 migrate_bq_additive_columns
 import_existing_bq_tool_usage_table
+import_existing_bq_views
 
 # ------------------------------------------------------------------------------
 # Step 6: Terraform Validate, Plan & Apply

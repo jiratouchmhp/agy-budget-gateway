@@ -395,6 +395,7 @@ else
 fi
 seed_secret "agy-citizen-id-pepper-${ENV_NAME}" "$(openssl rand -hex 32)"
 seed_secret "agy-client-ip-hash-salt-${ENV_NAME}" "$(openssl rand -hex 32)"
+seed_secret "agy-mfa-encryption-key-${ENV_NAME}" "$(openssl rand -hex 32)"
 
 GW_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-litellm-gateway:${GW_IMAGE_TAG}"
 CP_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:${CP_IMAGE_TAG}"
@@ -442,7 +443,7 @@ cp terraform.tfvars.example ../../environments/${ENV_NAME}/overrides.tfvars
 # Edit environments/${ENV_NAME}/overrides.tfvars (or run infra/scripts/deploy.sh)
 terraform init
 terraform workspace select -or-create "${ENV_NAME}"
-for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code agy-broker-signing-key agy-citizen-id-pepper agy-client-ip-hash-salt; do
+for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code agy-broker-signing-key agy-citizen-id-pepper agy-client-ip-hash-salt agy-mfa-encryption-key; do
   terraform import -var-file="../../environments/${ENV_NAME}/overrides.tfvars" "module.security.google_secret_manager_secret.secrets[\"\${s}\"]" "projects/${PROJECT_ID}/secrets/\${s}-${ENV_NAME}" || true
 done
 

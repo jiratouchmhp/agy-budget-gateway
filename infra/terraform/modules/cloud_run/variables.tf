@@ -210,6 +210,131 @@ variable "citizen_id_pepper_secret_id" {
   default     = ""
 }
 
+variable "mfa_encryption_key_secret_id" {
+  description = "Canonical Secret Manager secret resource ID for the dedicated AES-256-GCM TOTP MFA encryption key mounted as MFA_ENCRYPTION_KEY on Control Plane (falls back to control_plane_secret_ids[\"agy-mfa-encryption-key\"] when empty)."
+  type        = string
+  default     = ""
+}
+
+variable "broker_relay_secret_id" {
+  description = "Optional existing Secret Manager secret ID mounted as AGY_BROKER_RELAY_SECRET on both Gateway and Control Plane to authenticate X-AGY-Broker-Relay headers. Leave empty to use deterministic HMAC-SHA256 derivation from LITELLM_MASTER_KEY."
+  type        = string
+  default     = ""
+}
+
+variable "client_release_base_url" {
+  description = "Optional HTTPS base URL for externally hosted agy-connect installer & VSIX releases (mounted as CLIENT_RELEASE_BASE_URL on Control Plane)."
+  type        = string
+  default     = ""
+}
+
+variable "client_extension_publisher_id" {
+  description = "Optional IDE extension publisher ID mounted as CLIENT_EXTENSION_PUBLISHER_ID on Control Plane (leave empty to retain default backward-compatible publisher ID)."
+  type        = string
+  default     = ""
+}
+
+variable "trusted_proxy_hops" {
+  description = "Number of trusted reverse-proxy hops appending to X-Forwarded-For on the Control Plane (default 1 for Cloud Run GFE; set 2 behind an additional HTTPS ALB)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.trusted_proxy_hops >= 1 && var.trusted_proxy_hops <= 10
+    error_message = "trusted_proxy_hops must be between 1 and 10."
+  }
+}
+
+variable "gateway_min_instances" {
+  description = "Minimum Cloud Run instance count for the LiteLLM Enterprise Gateway."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.gateway_min_instances >= 0
+    error_message = "gateway_min_instances must be greater than or equal to 0."
+  }
+}
+
+variable "gateway_max_instances" {
+  description = "Maximum Cloud Run instance count for the LiteLLM Enterprise Gateway."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.gateway_max_instances >= 1
+    error_message = "gateway_max_instances must be at least 1."
+  }
+}
+
+variable "gateway_max_concurrency" {
+  description = "Maximum concurrent requests per Cloud Run Gateway instance."
+  type        = number
+  default     = 80
+
+  validation {
+    condition     = var.gateway_max_concurrency >= 1 && var.gateway_max_concurrency <= 1000
+    error_message = "gateway_max_concurrency must be between 1 and 1000."
+  }
+}
+
+variable "gateway_cpu" {
+  description = "CPU limit allocated to the LiteLLM Gateway container."
+  type        = string
+  default     = "4"
+}
+
+variable "gateway_memory" {
+  description = "Memory limit allocated to the LiteLLM Gateway container."
+  type        = string
+  default     = "8Gi"
+}
+
+variable "litellm_workers" {
+  description = "Number of Uvicorn/LiteLLM worker processes spawned inside each Gateway container (passed as LITELLM_WORKERS)."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.litellm_workers >= 1 && var.litellm_workers <= 16
+    error_message = "litellm_workers must be between 1 and 16."
+  }
+}
+
+variable "control_plane_min_instances" {
+  description = "Minimum Cloud Run instance count for the Control Plane API & Admin Console."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.control_plane_min_instances >= 0
+    error_message = "control_plane_min_instances must be greater than or equal to 0."
+  }
+}
+
+variable "control_plane_max_instances" {
+  description = "Maximum Cloud Run instance count for the Control Plane API & Admin Console."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.control_plane_max_instances >= 1
+    error_message = "control_plane_max_instances must be at least 1."
+  }
+}
+
+variable "control_plane_cpu" {
+  description = "CPU limit allocated to the Control Plane container."
+  type        = string
+  default     = "2"
+}
+
+variable "control_plane_memory" {
+  description = "Memory limit allocated to the Control Plane container."
+  type        = string
+  default     = "2Gi"
+}
+
 variable "cloud_sql_private_ip" {
   description = "Private IPv4 address of the Cloud SQL PostgreSQL 16 instance."
   type        = string

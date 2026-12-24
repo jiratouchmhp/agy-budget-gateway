@@ -77,6 +77,8 @@ locals {
 
   effective_broker_signing_key_secret_id = var.broker_signing_key_secret_id != "" ? var.broker_signing_key_secret_id : lookup(var.control_plane_secret_ids, "agy-broker-signing-key", "")
   effective_citizen_id_pepper_secret_id  = var.citizen_id_pepper_secret_id != "" ? var.citizen_id_pepper_secret_id : lookup(var.control_plane_secret_ids, "agy-citizen-id-pepper", "")
+  effective_mfa_encryption_key_secret_id = var.mfa_encryption_key_secret_id != "" ? var.mfa_encryption_key_secret_id : lookup(var.control_plane_secret_ids, "agy-mfa-encryption-key", "")
+  has_broker_relay_secret                = trimspace(var.broker_relay_secret_id) != ""
 
   # True when Cloud Run checks callers of the Gateway itself. It then removes the signature from their
   # token, so the Control Plane cannot check a delivery from Pub/Sub without a token of its own.
@@ -272,6 +274,23 @@ resource "google_secret_manager_secret_iam_member" "email_secrets_control_plane_
   member    = "serviceAccount:${var.control_plane_sa_email}"
 }
 
+# Optional operator-managed shared secret authenticating Gateway -> Control Plane `/agy-broker/*` relays.
+resource "google_secret_manager_secret_iam_member" "broker_relay_secret_gateway_accessor" {
+  count     = local.has_broker_relay_secret ? 1 : 0
+  project   = var.project_id
+  secret_id = trimspace(var.broker_relay_secret_id)
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.gateway_sa_email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "broker_relay_secret_control_plane_accessor" {
+  count     = local.has_broker_relay_secret ? 1 : 0
+  project   = var.project_id
+  secret_id = trimspace(var.broker_relay_secret_id)
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.control_plane_sa_email}"
+}
+
 # ------------------------------------------------------------------------------
 # 1. LiteLLM OSS Gateway (Data Plane — 3600s SSE Timeout, OTel Sidecar)
 # ------------------------------------------------------------------------------
@@ -292,12 +311,13 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
   custom_audiences     = compact([var.gateway_public_url])
 
   template {
-    service_account = var.gateway_sa_email
-    timeout         = "3600s" # Mandatory 60-minute timeout for long Antigravity agentic SSE streams
+    service_account                  = var.gateway_sa_email
+    timeout                          = "3600s" # Mandatory 60-minute timeout for long Antigravity agentic SSE streams
+    max_instance_request_concurrency = var.gateway_max_concurrency
 
     scaling {
-      min_instance_count = 1 # Eliminates cold starts during interactive IDE coding
-      max_instance_count = 20
+      min_instance_count = var.gateway_min_instances # Eliminates cold starts during interactive IDE coding
+      max_instance_count = var.gateway_max_instances
     }
 
     # ALL_TRAFFIC routes external model provider calls through Cloud NAT (matching
@@ -334,16 +354,17 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
 
       resources {
         limits = {
-          cpu    = "4"
-          memory = "8Gi"
+          cpu    = var.gateway_cpu
+          memory = var.gateway_memory
         }
         cpu_idle = false
       }
 
-      # Generous startup window for cold Cloud SQL Prisma schema push + multi-worker boot.
+      # Startup probe hits /healthz (verifies Redis + Prisma DB readiness before serving traffic)
+      # with a generous window for cold Cloud SQL schema pre-flight + multi-worker boot.
       startup_probe {
         http_get {
-          path = "/health/liveliness"
+          path = "/healthz"
           port = 8080
         }
         initial_delay_seconds = 15
@@ -352,6 +373,8 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         failure_threshold     = 24
       }
 
+      # Liveness probe stays on /health/liveliness so transient upstream Redis/DB blips
+      # never trigger cascading container restart storms.
       liveness_probe {
         http_get {
           path = "/health/liveliness"
@@ -360,6 +383,11 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         period_seconds    = 30
         timeout_seconds   = 5
         failure_threshold = 3
+      }
+
+      env {
+        name  = "LITELLM_WORKERS"
+        value = tostring(var.litellm_workers)
       }
 
       env {
@@ -471,6 +499,18 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       env {
         name  = "SCIM_RELAY_ENABLED"
         value = var.enable_scim_relay ? "true" : "false"
+      }
+      dynamic "env" {
+        for_each = local.has_broker_relay_secret ? [1] : []
+        content {
+          name = "AGY_BROKER_RELAY_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = trimspace(var.broker_relay_secret_id)
+              version = "latest"
+            }
+          }
+        }
       }
       env {
         name  = "BUDGET_FAIL_OPEN"
@@ -593,6 +633,7 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
     google_secret_manager_secret_iam_member.redis_auth_gateway_accessor,
     google_secret_manager_secret_version.mtls_edge_secret,
     google_secret_manager_secret_iam_member.mtls_edge_secret_gateway_accessor,
+    google_secret_manager_secret_iam_member.broker_relay_secret_gateway_accessor,
   ]
 }
 
@@ -658,8 +699,8 @@ resource "google_cloud_run_v2_service" "control_plane" {
     timeout         = "300s"
 
     scaling {
-      min_instance_count = 1
-      max_instance_count = 5
+      min_instance_count = var.control_plane_min_instances
+      max_instance_count = var.control_plane_max_instances
     }
 
     # ALL_TRAFFIC ensures calls to LITELLM_INTERNAL_URL (*.a.run.app) traverse
@@ -683,8 +724,8 @@ resource "google_cloud_run_v2_service" "control_plane" {
 
       resources {
         limits = {
-          cpu    = "2"
-          memory = "2Gi"
+          cpu    = var.control_plane_cpu
+          memory = var.control_plane_memory
         }
       }
 
@@ -916,10 +957,6 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.redis_server_ca_cert
       }
       env {
-        name  = "BUDGET_ALERTS_TOPIC"
-        value = var.budget_alerts_topic_id
-      }
-      env {
         name  = "BQ_FINOPS_TABLE"
         value = var.finops_table_fqn
       }
@@ -1008,6 +1045,18 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.control_plane_public_url
       }
       env {
+        name  = "CLIENT_RELEASE_BASE_URL"
+        value = var.client_release_base_url
+      }
+      env {
+        name  = "CLIENT_EXTENSION_PUBLISHER_ID"
+        value = var.client_extension_publisher_id
+      }
+      env {
+        name  = "TRUSTED_PROXY_HOPS"
+        value = tostring(var.trusted_proxy_hops)
+      }
+      env {
         name  = "SELF_SERVE_ALLOWED_DOMAINS"
         value = join(",", var.self_serve_allowed_domains)
       }
@@ -1017,6 +1066,30 @@ resource "google_cloud_run_v2_service" "control_plane" {
           secret_key_ref {
             secret  = var.control_plane_secret_ids["agy-session-secret"]
             version = "latest"
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = local.effective_mfa_encryption_key_secret_id != "" ? [1] : []
+        content {
+          name = "MFA_ENCRYPTION_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = local.effective_mfa_encryption_key_secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = local.has_broker_relay_secret ? [1] : []
+        content {
+          name = "AGY_BROKER_RELAY_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = trimspace(var.broker_relay_secret_id)
+              version = "latest"
+            }
           }
         }
       }
@@ -1074,6 +1147,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
     google_secret_manager_secret_version.alert_push_token,
     google_secret_manager_secret_iam_member.alert_push_token_control_plane_accessor,
     google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor,
+    google_secret_manager_secret_iam_member.broker_relay_secret_control_plane_accessor,
     google_project_service_identity.iap_sa,
   ]
 
@@ -1478,8 +1552,28 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
           value = var.bootstrap_skip_wizard ? "true" : "false"
         }
         env {
+          name  = "ALLOW_BOOTSTRAP_RECOVERY"
+          value = var.allow_bootstrap_recovery ? "true" : "false"
+        }
+        env {
           name  = "ENABLE_GATEWAY_SIMULATOR"
           value = "false"
+        }
+        env {
+          name  = "MTLS_ENABLED"
+          value = var.enable_gateway_mtls ? "true" : "false"
+        }
+        env {
+          name  = "ALLOW_PHASE1_STATIC_KEYS"
+          value = var.allow_phase1_static_keys ? "true" : "false"
+        }
+        env {
+          name  = "MODEL_GARDEN_MAAS_ONLY"
+          value = var.model_garden_maas_only ? "true" : "false"
+        }
+        env {
+          name  = "ENABLE_MODEL_GARDEN_MANAGEMENT"
+          value = var.enable_model_garden_management ? "true" : "false"
         }
         env {
           name  = "IDP_PROVIDER"
@@ -1496,6 +1590,13 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
         env {
           name  = "OIDC_ALLOWED_SERVICE_ACCOUNTS"
           value = var.idp_sync_sa_email
+        }
+        dynamic "env" {
+          for_each = trimspace(var.oidc_service_account_roles) != "" ? [1] : []
+          content {
+            name  = "OIDC_SERVICE_ACCOUNT_ROLES"
+            value = trimspace(var.oidc_service_account_roles)
+          }
         }
         env {
           name  = "CORS_ALLOWED_ORIGINS"
@@ -1605,10 +1706,6 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
           value = var.redis_server_ca_cert
         }
         env {
-          name  = "BUDGET_ALERTS_TOPIC"
-          value = var.budget_alerts_topic_id
-        }
-        env {
           name  = "BQ_FINOPS_TABLE"
           value = var.finops_table_fqn
         }
@@ -1619,6 +1716,10 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
         env {
           name  = "BQ_SOC_AUDIT_TABLE"
           value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
+        }
+        env {
+          name  = "PROMPT_AUDIT_RETENTION_DAYS"
+          value = tostring(var.prompt_audit_retention_days)
         }
         env {
           name  = "BQ_BILLING_EXPORT_TABLE"
@@ -1689,6 +1790,30 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
             value_source {
               secret_key_ref {
                 secret  = local.effective_broker_signing_key_secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.effective_citizen_id_pepper_secret_id != "" ? [1] : []
+          content {
+            name = "CITIZEN_ID_PEPPER"
+            value_source {
+              secret_key_ref {
+                secret  = local.effective_citizen_id_pepper_secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.effective_mfa_encryption_key_secret_id != "" ? [1] : []
+          content {
+            name = "MFA_ENCRYPTION_KEY"
+            value_source {
+              secret_key_ref {
+                secret  = local.effective_mfa_encryption_key_secret_id
                 version = "latest"
               }
             }
@@ -2027,6 +2152,23 @@ resource "google_cloud_run_v2_job" "maintenance" {
           value = var.control_plane_public_url
         }
         env {
+          name  = "LITELLM_INTERNAL_URL"
+          value = google_cloud_run_v2_service.litellm_gateway.uri
+        }
+        env {
+          name  = "LITELLM_IAM_AUDIENCE"
+          value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
+        }
+        env {
+          name = "LITELLM_MASTER_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-litellm-master-key"]
+              version = "latest"
+            }
+          }
+        }
+        env {
           name  = "PGHOST"
           value = var.cloud_sql_private_ip
         }
@@ -2083,6 +2225,14 @@ resource "google_cloud_run_v2_job" "maintenance" {
         env {
           name  = "BQ_FINOPS_TABLE"
           value = var.finops_table_fqn
+        }
+        env {
+          name  = "BQ_TOOL_USAGE_TABLE"
+          value = var.tool_usage_table_fqn
+        }
+        env {
+          name  = "BQ_SOC_AUDIT_TABLE"
+          value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
         }
         env {
           name  = "PROMPT_AUDIT_RETENTION_DAYS"

@@ -58,11 +58,12 @@ resource "google_bigquery_table" "inference_usage_events" {
   dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
   table_id            = "inference_usage_events"
   friendly_name       = "Antigravity FinOps Inference Usage Events (Metadata Only)"
-  deletion_protection = false
+  deletion_protection = var.bq_deletion_protection
 
   time_partitioning {
-    type  = "DAY"
-    field = "event_ts"
+    type          = "DAY"
+    field         = "event_ts"
+    expiration_ms = var.bq_finops_retention_days > 0 ? var.bq_finops_retention_days * 86400000 : null
   }
 
   clustering = ["org_id", "bu_id", "team_id", "served_model"]
@@ -109,11 +110,12 @@ resource "google_bigquery_table" "tool_usage_events" {
   dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
   table_id            = "tool_usage_events"
   friendly_name       = "Antigravity Tool & Agentic Usage Events (Metadata Only — Layer 1 Wire + Layer 2 Client OTLP)"
-  deletion_protection = false
+  deletion_protection = var.bq_deletion_protection
 
   time_partitioning {
-    type  = "DAY"
-    field = "event_ts"
+    type          = "DAY"
+    field         = "event_ts"
+    expiration_ms = var.bq_finops_retention_days > 0 ? var.bq_finops_retention_days * 86400000 : null
   }
 
   clustering = ["org_id", "bu_id", "team_id", "tool_name"]
@@ -158,6 +160,218 @@ resource "google_bigquery_table" "tool_usage_events" {
     { name = "project_tag", type = "STRING", mode = "NULLABLE", description = "Project or cost tag sent by the client" },
     { name = "workflow_type", type = "STRING", mode = "NULLABLE", description = "interactive_ide, ci_agent, background_subagent or api" },
   ])
+}
+
+# ------------------------------------------------------------------------------
+# Plane A Canonical BigQuery Views (Synced with db/bigquery_views.sql)
+# ------------------------------------------------------------------------------
+resource "google_bigquery_table" "v_finops_hierarchy_monthly" {
+  project             = var.project_id
+  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
+  table_id            = "v_finops_hierarchy_monthly"
+  friendly_name       = "Antigravity FinOps Monthly Hierarchy Rollup View"
+  deletion_protection = false
+
+  view {
+    use_legacy_sql = false
+    query          = <<-SQL
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m', event_ts, 'UTC') AS billing_month,
+        org_id,
+        bu_id,
+        team_id,
+        user_email,
+        served_model,
+        COUNT(*) AS total_requests,
+        COUNTIF(budget_action = 'DOWNGRADE') AS downgraded_requests,
+        COUNTIF(budget_action = 'BLOCK') AS blocked_requests,
+        SUM(COALESCE(input_tokens, 0)) AS sum_input_tokens,
+        SUM(COALESCE(cached_input_tokens, 0)) AS sum_cached_input_tokens,
+        SUM(COALESCE(output_tokens, 0)) AS sum_output_tokens,
+        SUM(COALESCE(thinking_tokens, 0)) AS sum_thinking_tokens,
+        ROUND(SUM(COALESCE(estimated_usd, 0)), 4) AS estimated_usd
+      FROM `${var.project_id}.${google_bigquery_dataset.ag_finops.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}`
+      GROUP BY 1, 2, 3, 4, 5, 6
+    SQL
+  }
+}
+
+resource "google_bigquery_table" "v_reconciliation_daily" {
+  count               = trimspace(var.bq_billing_export_table) != "" ? 1 : 0
+  project             = var.project_id
+  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
+  table_id            = "v_reconciliation_daily"
+  friendly_name       = "Antigravity Daily Cloud Billing Export Reconciliation View"
+  deletion_protection = false
+
+  view {
+    use_legacy_sql = false
+    query          = <<-SQL
+      WITH gateway_daily AS (
+        SELECT
+          DATE(event_ts, 'UTC') AS usage_date,
+          ROUND(SUM(COALESCE(estimated_usd, 0)), 4) AS gateway_estimated_usd
+        FROM `${var.project_id}.${google_bigquery_dataset.ag_finops.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}`
+        WHERE http_status BETWEEN 200 AND 299
+        GROUP BY 1
+      ),
+      billing_daily AS (
+        SELECT
+          DATE(usage_start_time, 'UTC') AS usage_date,
+          ROUND(SUM(cost + IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 4) AS gcp_billed_net_usd
+        FROM `${trimspace(var.bq_billing_export_table)}`
+        WHERE project.id = '${var.project_id}'
+          AND service.description LIKE '%Vertex AI%'
+        GROUP BY 1
+      )
+      SELECT
+        g.usage_date,
+        g.gateway_estimated_usd,
+        b.gcp_billed_net_usd,
+        CASE
+          WHEN b.gcp_billed_net_usd IS NULL AND g.usage_date >= DATE_SUB(CURRENT_DATE('UTC'), INTERVAL 1 DAY)
+            THEN 'PENDING_BILLING_EXPORT'
+          WHEN b.gcp_billed_net_usd IS NULL
+            THEN 'MISSING_BILLING_DATA'
+          WHEN ABS(SAFE_DIVIDE(g.gateway_estimated_usd - b.gcp_billed_net_usd, NULLIF(b.gcp_billed_net_usd, 0))) > 0.02
+            THEN 'RATE_DRIFT_REVIEW'
+          ELSE 'RECONCILED'
+        END AS reconciliation_status
+      FROM gateway_daily g
+      LEFT JOIN billing_daily b USING (usage_date)
+    SQL
+  }
+}
+
+resource "google_bigquery_table" "v_finops_focus_daily" {
+  project             = var.project_id
+  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
+  table_id            = "v_finops_focus_daily"
+  friendly_name       = "Antigravity FinOps FOCUS 1.2 Normalized Daily View"
+  deletion_protection = false
+
+  view {
+    use_legacy_sql = false
+    query          = <<-SQL
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-01T00:00:00Z', event_ts, 'UTC') AS BillingPeriodStart,
+        FORMAT_TIMESTAMP('%Y-%m-%dT00:00:00Z', TIMESTAMP_TRUNC(event_ts, DAY, 'UTC'), 'UTC') AS ChargePeriodStart,
+        'Usage' AS ChargeCategory,
+        'Usage-Based' AS ChargeFrequency,
+        org_id AS BillingAccountId,
+        bu_id AS SubAccountId,
+        'Google Cloud' AS ProviderName,
+        'AI and Machine Learning' AS ServiceCategory,
+        'Vertex AI / Antigravity PAYG' AS ServiceName,
+        served_model AS SkuId,
+        team_id,
+        user_email,
+        COALESCE(client_surface, 'antigravity') AS client_surface,
+        COALESCE(NULLIF(auth_method, ''), 'virtual_key') AS auth_method,
+        repo_slug,
+        project_tag,
+        workflow_type,
+        COUNT(*) AS request_count,
+        SUM(GREATEST(COALESCE(input_tokens, 0) - COALESCE(cached_input_tokens, 0), 0)) AS uncached_input_tokens,
+        SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
+        SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+        SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+        ROUND(SUM(COALESCE(estimated_usd, 0)), 6) AS EffectiveCost,
+        'USD' AS BillingCurrency
+      FROM `${var.project_id}.${google_bigquery_dataset.ag_finops.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}`
+      GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17
+    SQL
+  }
+}
+
+resource "google_bigquery_table" "v_finops_attribution_daily" {
+  project             = var.project_id
+  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
+  table_id            = "v_finops_attribution_daily"
+  friendly_name       = "Antigravity Repo, Project, Workflow & Session Attribution Rollup View"
+  deletion_protection = false
+
+  view {
+    use_legacy_sql = false
+    query          = <<-SQL
+      SELECT
+        DATE(event_ts, 'UTC') AS usage_date,
+        org_id,
+        bu_id,
+        team_id,
+        user_email,
+        served_model,
+        COALESCE(NULLIF(repo_slug, ''), 'unattributed') AS repo_slug,
+        COALESCE(NULLIF(project_tag, ''), 'unattributed') AS project_tag,
+        COALESCE(NULLIF(workflow_type, ''), 'interactive_ide') AS workflow_type,
+        COUNT(*) AS request_count,
+        COUNT(DISTINCT NULLIF(conversation_id, '')) AS conversation_count,
+        SUM(COALESCE(input_tokens, 0)) AS sum_input_tokens,
+        SUM(COALESCE(cached_input_tokens, 0)) AS sum_cached_input_tokens,
+        SUM(COALESCE(output_tokens, 0)) AS sum_output_tokens,
+        SUM(COALESCE(thinking_tokens, 0)) AS sum_thinking_tokens,
+        ROUND(SUM(COALESCE(estimated_usd, 0)), 6) AS estimated_usd
+      FROM `${var.project_id}.${google_bigquery_dataset.ag_finops.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}`
+      GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
+    SQL
+  }
+}
+
+resource "google_bigquery_table" "v_tool_usage_unified" {
+  project             = var.project_id
+  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
+  table_id            = "v_tool_usage_unified"
+  friendly_name       = "Antigravity Unified Tool Usage View (Coalesces Layer 1 gateway_wire + Layer 2 client_otlp)"
+  deletion_protection = false
+
+  view {
+    use_legacy_sql = false
+    query          = <<-SQL
+      SELECT
+        SPLIT(COALESCE(NULLIF(tool_call_id, ''), event_id), '__thought__')[SAFE_OFFSET(0)] AS dedup_key,
+        MIN(event_ts) AS event_ts,
+        ANY_VALUE(org_id) AS org_id,
+        ANY_VALUE(bu_id) AS bu_id,
+        ANY_VALUE(team_id) AS team_id,
+        ANY_VALUE(user_id) AS user_id,
+        ANY_VALUE(user_email) AS user_email,
+        ANY_VALUE(event_kind) AS event_kind,
+        COALESCE(
+          MAX(IF(telemetry_source = 'client_otlp', tool_name, NULL)),
+          ANY_VALUE(tool_name)
+        ) AS tool_name,
+        COALESCE(
+          MAX(IF(telemetry_source = 'client_otlp', tool_category, NULL)),
+          ANY_VALUE(tool_category)
+        ) AS tool_category,
+        COALESCE(
+          MAX(IF(telemetry_source = 'client_otlp', mcp_server, NULL)),
+          ANY_VALUE(mcp_server)
+        ) AS mcp_server,
+        IF(LOGICAL_OR(telemetry_source = 'client_otlp'), 'client_otlp', 'gateway_wire') AS primary_source,
+        COALESCE(
+          MAX(IF(telemetry_source = 'client_otlp', status, NULL)),
+          MAX(IF(status IN ('ERROR', 'DENIED', 'CANCELED'), status, NULL)),
+          MAX(IF(status = 'DONE', status, NULL)),
+          ANY_VALUE(status)
+        ) AS status,
+        MAX(IF(telemetry_source = 'client_otlp', duration_ms, NULL)) AS duration_ms,
+        MAX(arg_bytes) AS arg_bytes,
+        MAX(result_bytes) AS result_bytes,
+        MAX(result_est_tokens) AS result_est_tokens,
+        MAX(tool_schema_est_tokens) AS tool_schema_est_tokens,
+        MAX(attributed_usd) AS attributed_usd,
+        COALESCE(MAX(served_model), ANY_VALUE(served_model)) AS served_model,
+        COALESCE(MAX(client_surface), 'antigravity') AS client_surface,
+        MAX(client_version) AS client_version,
+        MAX(trace_id) AS trace_id,
+        MAX(conversation_id) AS conversation_id,
+        MAX(generator_invocations) AS generator_invocations,
+        MAX(error_code) AS error_code
+      FROM `${var.project_id}.${google_bigquery_dataset.ag_finops.dataset_id}.${google_bigquery_table.tool_usage_events.table_id}`
+      GROUP BY 1
+    SQL
+  }
 }
 
 # Plane B: CMEK-Encrypted, Model Armor SDP-Redacted Prompt Audit (Strict SOC IAM Only)
@@ -212,7 +426,7 @@ resource "google_bigquery_table" "prompt_audit_events" {
   dataset_id          = google_bigquery_dataset.ag_audit_prompts.dataset_id
   table_id            = "prompt_audit_events"
   friendly_name       = "Antigravity Redacted Prompt & Response Audit Events (SOC Only)"
-  deletion_protection = false
+  deletion_protection = var.bq_deletion_protection
 
   encryption_configuration {
     kms_key_name = var.soc_audit_cmek_key_id
@@ -261,13 +475,6 @@ resource "google_pubsub_topic_iam_member" "gateway_budget_alerts_publisher" {
   topic   = google_pubsub_topic.budget_alerts.name
   role    = "roles/pubsub.publisher"
   member  = "serviceAccount:${var.gateway_sa_email}"
-}
-
-resource "google_pubsub_topic_iam_member" "control_plane_budget_alerts_publisher" {
-  project = var.project_id
-  topic   = google_pubsub_topic.budget_alerts.name
-  role    = "roles/pubsub.publisher"
-  member  = "serviceAccount:${var.control_plane_sa_email}"
 }
 
 resource "google_pubsub_topic" "budget_alerts_dlq" {
@@ -655,12 +862,12 @@ resource "google_monitoring_alert_policy" "gateway_p99_latency_high" {
   enabled      = true
 
   conditions {
-    display_name = "Gateway request p99 latency > 15s for 5m"
+    display_name = "Gateway request p99 duration > ${var.gateway_p99_latency_threshold_ms}ms for 5m"
     condition_threshold {
       filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/request_latencies\""
       duration        = "300s"
       comparison      = "COMPARISON_GT"
-      threshold_value = 15000
+      threshold_value = var.gateway_p99_latency_threshold_ms
       aggregations {
         alignment_period     = "300s"
         per_series_aligner   = "ALIGN_PERCENTILE_99"
@@ -676,6 +883,6 @@ resource "google_monitoring_alert_policy" "gateway_p99_latency_high" {
 
   documentation {
     mime_type = "text/markdown"
-    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) Cloud Run p99 request latency exceeded 15,000 ms for 5 minutes. Check upstream Vertex AI / model provider latency, Model Armor inspection latency, and Redis round-trip times in Cloud Trace."
+    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) Cloud Run p99 request duration exceeded ${var.gateway_p99_latency_threshold_ms} ms for 5 minutes. Note: `run.googleapis.com/request_latencies` measures total HTTP/SSE stream lifetime (including multi-turn agentic token streaming), not time-to-first-token (TTFB). Inspect `ttft_ms`, `budget_check_ms`, and `model_armor_ms` in `ag_finops.inference_usage_events` and Cloud Trace to distinguish slow upstream responses from long healthy streams."
   }
 }

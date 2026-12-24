@@ -47,9 +47,15 @@ variable "internal_alb_ssl_certificate_id" {
 }
 
 variable "create_self_signed_internal_cert" {
-  description = "When true and internal_alb_ssl_certificate_id is empty, provisions an internal Root CA, a Regional SSL certificate for agy-gateway.corp.internal & ai-portal.corp.internal, and a Private Cloud DNS zone (corp.internal)."
+  description = "When true and internal_alb_ssl_certificate_id is empty, provisions an internal Root CA, a Regional SSL certificate for internal hostnames, and a Private Cloud DNS zone for internal_dns_domain."
   type        = bool
   default     = false
+}
+
+variable "internal_dns_domain" {
+  description = "Private DNS zone domain used for internal_vpc default hostnames (agy-gateway.<domain>, ai-portal.<domain>) and optional Private Cloud DNS zone."
+  type        = string
+  default     = "corp.internal"
 }
 
 variable "gateway_public_url" {

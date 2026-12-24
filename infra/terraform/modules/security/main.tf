@@ -70,7 +70,6 @@ locals {
     "roles/bigquery.jobUser",                # Execute FinOps reconciliation queries (dataset-level READER granted in observability)
     "roles/cloudtrace.user",                 # Read live Gateway OpenTelemetry spans in Trace Waterfall Drawer & System Health
     "roles/modelarmor.viewer",               # Read the Model Armor template for System Health (never prompts, never changes)
-    # NOTE: Pub/Sub publish access is scoped strictly to the budget_alerts topic in modules/observability.
   ]
 
   idp_sync_project_roles = [
@@ -93,6 +92,7 @@ locals {
     "agy-broker-signing-key",
     "agy-citizen-id-pepper",
     "agy-client-ip-hash-salt",
+    "agy-mfa-encryption-key",
   ]
 
   gateway_secret_names = [
@@ -111,6 +111,7 @@ locals {
     "agy-self-serve-invite-code",
     "agy-broker-signing-key",
     "agy-citizen-id-pepper",
+    "agy-mfa-encryption-key",
   ]
 }
 

@@ -28,7 +28,7 @@ New deployments default to `AUTH_MODE=local_pilot`, `IDP_PROVIDER=standalone_loc
    gcloud secrets versions access latest --secret="agy-bootstrap-admin-password-<ENV>" --project="my-gcp-project"
    ```
 2. Sign in with `ADMIN_USER_EMAIL` and the one-time password. On first login, the platform enforces immediate password rotation (`mustChangePassword = true`) and bumps the session version so the initial secret can never be reused.
-3. **Enable TOTP 2FA:** Open your **Account menu → Two-step verification** to scan the authenticator QR code and save your 8 single-use backup recovery codes. TOTP login enforces code replay protection, rate limiting, and supports recovery codes if you lose your device. Any `org_admin` can reset another user's 2FA from **People → Edit → Reset 2FA** (audited).
+3. **Enable TOTP 2FA:** Open your **Account menu → Two-step verification** to scan the authenticator QR code and save your 8 single-use backup recovery codes. TOTP secrets are encrypted at rest with the dedicated `agy-mfa-encryption-key-<env>` (`MFA_ENCRYPTION_KEY`) secret so routine `SESSION_SECRET` rotations never lock out MFA users. TOTP login enforces code replay protection, rate limiting, and supports recovery codes if you lose your device. Any `org_admin` can reset another user's 2FA from **People → Edit → Reset 2FA** (audited).
 4. **Provision initial users:** Add local users under **People → Add person** with a temporary password (`>= 10` characters, with **Require password change on next login** enabled) or move straight to Stage 2.
 
 #### Stage 2: Guided In-Platform IdP Integration (Hybrid Coexistence, Zero Redeploy)
@@ -201,7 +201,7 @@ Review **Settings → Installers** (`/settings/distribution`) before sharing **M
 | `distMdmKitsEnabled` | `true` | Exposes Jamf Pro, Microsoft Intune, and Linux Ansible/systemd MDM bundle downloads. |
 | `distBrowserWorkspaceEnabled` | `false` | Enables a **Launch Browser Workspace** button pointing to `hostedCloudIdeUrl` (for example, Cloud Workstations). |
 | `allowPipeToShellInstallers` | `false` | Server-side kill switch for `install.sh`, `install.ps1`, `uninstall.sh`, and `uninstall.ps1` (returns `HTTP 403 PIPE_TO_SHELL_DISABLED` when `false`). |
-| `extensionPublisherId` | `gov-agy.agy-connect` | Publisher and extension ID (`<publisher>.<name>`) used to build `antigravity://<publisherId>/enroll?...` links. |
+| `extensionPublisherId` | `gov-agy.agy-connect` | Publisher and extension ID (`<publisher>.<name>`) used to build `antigravity://<publisherId>/enroll?...` links (override default via `CLIENT_EXTENSION_PUBLISHER_ID`; existing `gov-agy.agy-connect` installs remain compatible). |
 | `extensionMarketplaceUrl` | `null` | Optional Open VSX listing URL shown beside the direct `.vsix` download. |
 | `officialDownloadDomain` | `null` | Optional `https://` download origin (fronting `/agy-broker/setup` or `/api/v1/setup`) OR static release mirror URL with path (for example `https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v1.1.0`) serving macOS `.pkg` and Windows `.msi` artifacts. |
 | `hostedCloudIdeUrl` | `null` | Required `https://` URL when `distBrowserWorkspaceEnabled` is `true`. |
@@ -409,7 +409,7 @@ Best for developers using the `agy` CLI, Antigravity Desktop App, or multiple ID
 
 1. Install the signed package for your OS:
    - **macOS:** Download `<SETUP_BASE>/package/macos-pkg` (`agy-connect-macos-universal.pkg`) or run `brew install agy-connect`.
-   - **Windows (no UAC):** Download `<SETUP_BASE>/package/windows-msi` (`windows-amd64` / `windows-arm64`) or run `winget install ThailandGov.AgyConnect`.
+   - **Windows (no UAC):** Download `<SETUP_BASE>/package/windows-msi` (`windows-amd64` / `windows-arm64`) or run `winget install Antigravity.AgyConnect` (or your organization's `AGY_WINGET_PACKAGE_ID`).
    - **Linux:** Download `<SETUP_BASE>/package/linux-deb` (`linux-arm64-deb`) or `linux-rpm` (`linux-arm64-rpm`) and install via Software Center, `apt`, or `dnf`.
 2. Click **Connect Desktop App** in **My usage** (`/me`, `agy-connect://enroll?...`) and confirm the broker hostname.
 

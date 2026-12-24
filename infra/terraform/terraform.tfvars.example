@@ -64,23 +64,39 @@ self_serve_require_invite_code = false
 gateway_image       = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-litellm-gateway:main-stable"
 control_plane_image = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-control-plane:v1.0.0"
 
-# --- 5. Public or Internal Endpoints ---
+# --- 5. Public or Internal Endpoints & Client Distribution ---
 # Leave empty in multi_device mode to auto-derive deterministic *.run.app URLs.
-# For internal_vpc, set internal corporate hostnames (e.g. https://agy-gateway.corp.internal).
+# For internal_vpc, set internal_dns_domain (default "corp.internal") or custom corporate hostnames.
 gateway_public_url               = ""
 control_plane_public_url         = ""
+internal_dns_domain              = "corp.internal"
 internal_alb_ssl_certificate_id  = ""
 create_self_signed_internal_cert = false # Set true for internal_vpc without corporate PKI cert
+client_release_base_url          = ""    # Optional HTTPS release mirror for agy-connect installers & VSIX (e.g. "https://github.com/<org>/<repo>/releases/download/v1.1.0")
+client_extension_publisher_id    = ""    # Optional custom IDE extension ID (e.g. "acme-ai.agy-connect"); empty retains backward-compatible default
+trusted_proxy_hops               = 1     # 1 for direct Cloud Run GFE; set 2 behind an additional external/internal HTTPS ALB
 
-# --- 6. Sizing Profile (pilot vs ha_prod) ---
-# pilot   : ZONAL  / db-custom-2-7680  / deletion_protection=false / BASIC       / 1 GiB Redis
-# ha_prod : REGIONAL / db-custom-4-15360 / deletion_protection=true / STANDARD_HA / 4 GiB Redis
-pg_availability_type   = "ZONAL"
-pg_tier                = "db-custom-2-7680"
-pg_user                = "agy"
-pg_deletion_protection = false
-redis_tier             = "BASIC"
-redis_memory_size_gb   = 1
+# --- 6. Sizing Profile, Cloud Run Scaling & BigQuery Governance (pilot vs ha_prod) ---
+# pilot   : ZONAL  / db-custom-2-7680  / deletion_protection=false / BASIC       / 1 GiB Redis / RDB off
+# ha_prod : REGIONAL / db-custom-4-15360 / deletion_protection=true / STANDARD_HA / 4 GiB Redis / RDB on / BQ deletion_protection=true
+pg_availability_type          = "ZONAL"
+pg_tier                       = "db-custom-2-7680"
+pg_user                       = "agy"
+pg_deletion_protection        = false
+redis_tier                    = "BASIC"
+redis_memory_size_gb          = 1
+redis_enable_rdb_persistence  = false # Set true for ha_prod
+gateway_min_instances         = 1
+gateway_max_instances         = 20
+gateway_max_concurrency       = 80
+gateway_cpu                   = "4"
+gateway_memory                = "8Gi"
+litellm_workers               = 2
+control_plane_min_instances   = 1
+control_plane_max_instances   = 5
+bq_deletion_protection        = false # Set true for ha_prod
+bq_finops_retention_days      = 0     # 0 = keep Plane A FinOps partitions indefinitely
+gateway_p99_latency_threshold_ms = 60000 # 60s full SSE stream duration alert threshold (not TTFB)
 
 # --- 7. Identity Provider, OIDC & Per-Source IdP Secrets ---
 # idp_provider: "standalone_local" (default Day 0) | "gcp_cloud_identity" | "entra_id" | "generic_oidc" | "saml_sso"

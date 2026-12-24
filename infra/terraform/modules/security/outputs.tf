@@ -95,6 +95,14 @@ output "citizen_id_pepper_secret_id" {
   ]
 }
 
+output "mfa_encryption_key_secret_id" {
+  description = "Canonical Secret Manager secret resource ID for the dedicated AES-256-GCM TOTP MFA encryption key (exported after control_plane_sa secretAccessor binding completes)."
+  value       = "projects/${var.project_id}/secrets/${google_secret_manager_secret.secrets["agy-mfa-encryption-key"].secret_id}"
+  depends_on = [
+    google_secret_manager_secret_iam_member.control_plane_secret_access,
+  ]
+}
+
 output "client_ip_hash_salt_secret_id" {
   description = "Canonical Secret Manager secret resource ID for the LiteLLM Gateway SOC client IP HMAC-SHA256 hash salt (exported after gateway_sa secretAccessor binding completes)."
   value       = "projects/${var.project_id}/secrets/${google_secret_manager_secret.secrets["agy-client-ip-hash-salt"].secret_id}"

@@ -52,6 +52,40 @@ variable "prompt_audit_retention_days" {
   default     = 90
 }
 
+variable "bq_deletion_protection" {
+  description = "Protect BigQuery data tables (inference_usage_events, tool_usage_events, prompt_audit_events) from accidental deletion (recommended true for ha_prod)."
+  type        = bool
+  default     = false
+}
+
+variable "bq_finops_retention_days" {
+  description = "Optional partition expiration in days for Plane A FinOps tables (inference_usage_events and tool_usage_events). Set 0 (default) for unlimited retention."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.bq_finops_retention_days >= 0
+    error_message = "bq_finops_retention_days must be greater than or equal to 0."
+  }
+}
+
+variable "bq_billing_export_table" {
+  description = "Optional BigQuery Standard Cloud Billing Export table FQN (project.dataset.gcp_billing_export_v1_...). When non-empty, provisions the ag_finops.v_reconciliation_daily view."
+  type        = string
+  default     = ""
+}
+
+variable "gateway_p99_latency_threshold_ms" {
+  description = "Cloud Monitoring alert threshold in milliseconds for Gateway Cloud Run p99 request latency (covers full SSE streaming request duration, not TTFB; defaults to 60000 ms to avoid false-paging long agentic streams)."
+  type        = number
+  default     = 60000
+
+  validation {
+    condition     = var.gateway_p99_latency_threshold_ms >= 1000
+    error_message = "gateway_p99_latency_threshold_ms must be at least 1000 ms."
+  }
+}
+
 variable "enable_console_soc_audit_viewer" {
   description = "When true, grants control_plane_sa BigQuery READER access on ag_audit_prompts so org_admin/bu_admin users can view live Model Armor redacted SOC logs in the Console."
   type        = bool

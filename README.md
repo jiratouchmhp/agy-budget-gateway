@@ -138,9 +138,9 @@ client/         Go CLI, VS Code extension, laptop scripts, MDM kits
 packaging/      Native macOS, Windows, Linux, winget, and Homebrew installers
 config/         Starter bootstrap JSON and identity provider templates
 environments/   Example deploy config and gitignored per-environment settings
-db/             PostgreSQL DDL migrations and optional BigQuery SQL views
+db/             PostgreSQL DDL migrations and BigQuery SQL views (provisioned by Terraform)
 infra/          Terraform modules and deploy, bootstrap, and teardown scripts
-scripts/        Live 8-gate E2E verifier and dev mTLS cert generator
+scripts/        Live 8-gate E2E verifier, CI Terraform/text parity guards, and dev mTLS cert generator
 docs/           Setup, onboarding, operations, and handoff guides plus screenshots
 ```
 

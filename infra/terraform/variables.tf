@@ -166,9 +166,20 @@ variable "internal_alb_ssl_certificate_id" {
 }
 
 variable "create_self_signed_internal_cert" {
-  description = "When true and internal_alb_ssl_certificate_id is empty, creates an internal Root CA, Regional SSL certificate, and Private Cloud DNS zone (corp.internal)."
+  description = "When true and internal_alb_ssl_certificate_id is empty, creates an internal Root CA, Regional SSL certificate, and Private Cloud DNS zone for internal_dns_domain."
   type        = bool
   default     = false
+}
+
+variable "internal_dns_domain" {
+  description = "Private DNS zone domain used for internal_vpc default hostnames (agy-gateway.<domain>, ai-portal.<domain>) and optional Private Cloud DNS zone when create_self_signed_internal_cert = true."
+  type        = string
+  default     = "corp.internal"
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", trimsuffix(trimspace(var.internal_dns_domain), ".")))
+    error_message = "internal_dns_domain must be a valid DNS domain name (e.g., 'corp.internal' or 'ai.company.internal')."
+  }
 }
 
 # ------------------------------------------------------------------------------
@@ -309,9 +320,135 @@ variable "gateway_public_url" {
 }
 
 variable "control_plane_public_url" {
-  description = "HTTPS URL for the Admin Console & Top-Up Portal (linked in HTTP 429 budget errors). Leave empty to auto-resolve the deterministic Cloud Run v2 HTTPS URL in 'multi_device' mode or 'https://ai-portal.corp.internal' in 'internal_vpc' mode."
+  description = "HTTPS URL for the Admin Console & Top-Up Portal (linked in HTTP 429 budget errors). Leave empty to auto-resolve the deterministic Cloud Run v2 HTTPS URL in 'multi_device' mode or 'https://ai-portal.<internal_dns_domain>' in 'internal_vpc' mode."
   type        = string
   default     = ""
+}
+
+variable "client_release_base_url" {
+  description = "Optional HTTPS base URL for externally hosted agy-connect installer & VSIX releases (mounted as CLIENT_RELEASE_BASE_URL on Control Plane)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.client_release_base_url == "" || startswith(var.client_release_base_url, "https://")
+    error_message = "client_release_base_url must be empty or start with 'https://'."
+  }
+}
+
+variable "client_extension_publisher_id" {
+  description = "Optional IDE extension publisher ID mounted as CLIENT_EXTENSION_PUBLISHER_ID on Control Plane (e.g., 'acme-ai.agy-connect'). Leave empty to retain default backward-compatible publisher ID."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.client_extension_publisher_id == "" || can(regex("^[A-Za-z0-9][A-Za-z0-9-]{0,39}\\.[A-Za-z0-9][A-Za-z0-9-]{0,63}$", var.client_extension_publisher_id))
+    error_message = "client_extension_publisher_id must be empty or match '<publisher>.<extension>' (e.g., 'acme-ai.agy-connect')."
+  }
+}
+
+variable "trusted_proxy_hops" {
+  description = "Number of trusted reverse-proxy hops appending to X-Forwarded-For on the Control Plane (default 1 for Cloud Run GFE; set 2 behind an additional HTTPS ALB)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.trusted_proxy_hops >= 1 && var.trusted_proxy_hops <= 10
+    error_message = "trusted_proxy_hops must be between 1 and 10."
+  }
+}
+
+# ------------------------------------------------------------------------------
+# Cloud Run Scaling, Resources & Gateway Workers
+# ------------------------------------------------------------------------------
+variable "gateway_min_instances" {
+  description = "Minimum Cloud Run instance count for the LiteLLM Enterprise Gateway."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.gateway_min_instances >= 0
+    error_message = "gateway_min_instances must be greater than or equal to 0."
+  }
+}
+
+variable "gateway_max_instances" {
+  description = "Maximum Cloud Run instance count for the LiteLLM Enterprise Gateway."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.gateway_max_instances >= 1
+    error_message = "gateway_max_instances must be at least 1."
+  }
+}
+
+variable "gateway_max_concurrency" {
+  description = "Maximum concurrent requests per Cloud Run Gateway instance."
+  type        = number
+  default     = 80
+
+  validation {
+    condition     = var.gateway_max_concurrency >= 1 && var.gateway_max_concurrency <= 1000
+    error_message = "gateway_max_concurrency must be between 1 and 1000."
+  }
+}
+
+variable "gateway_cpu" {
+  description = "CPU limit allocated to the LiteLLM Gateway container."
+  type        = string
+  default     = "4"
+}
+
+variable "gateway_memory" {
+  description = "Memory limit allocated to the LiteLLM Gateway container."
+  type        = string
+  default     = "8Gi"
+}
+
+variable "litellm_workers" {
+  description = "Number of Uvicorn/LiteLLM worker processes spawned inside each Gateway container (passed as LITELLM_WORKERS)."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.litellm_workers >= 1 && var.litellm_workers <= 16
+    error_message = "litellm_workers must be between 1 and 16."
+  }
+}
+
+variable "control_plane_min_instances" {
+  description = "Minimum Cloud Run instance count for the Control Plane API & Admin Console."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.control_plane_min_instances >= 0
+    error_message = "control_plane_min_instances must be greater than or equal to 0."
+  }
+}
+
+variable "control_plane_max_instances" {
+  description = "Maximum Cloud Run instance count for the Control Plane API & Admin Console."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.control_plane_max_instances >= 1
+    error_message = "control_plane_max_instances must be at least 1."
+  }
+}
+
+variable "control_plane_cpu" {
+  description = "CPU limit allocated to the Control Plane container."
+  type        = string
+  default     = "2"
+}
+
+variable "control_plane_memory" {
+  description = "Memory limit allocated to the Control Plane container."
+  type        = string
+  default     = "2Gi"
 }
 
 # ------------------------------------------------------------------------------
@@ -357,6 +494,34 @@ variable "prompt_audit_retention_days" {
   description = "Retention period in days for Model Armor SDP-redacted prompt/response audit records in BigQuery."
   type        = number
   default     = 90
+}
+
+variable "bq_deletion_protection" {
+  description = "Protect BigQuery data tables (inference_usage_events, tool_usage_events, prompt_audit_events) from accidental deletion (enabled automatically when sizing = 'ha_prod' in deploy.sh)."
+  type        = bool
+  default     = false
+}
+
+variable "bq_finops_retention_days" {
+  description = "Optional partition expiration in days for Plane A FinOps tables (inference_usage_events and tool_usage_events). Default 0 keeps partitions indefinitely."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.bq_finops_retention_days >= 0
+    error_message = "bq_finops_retention_days must be greater than or equal to 0."
+  }
+}
+
+variable "gateway_p99_latency_threshold_ms" {
+  description = "Cloud Monitoring alert threshold in milliseconds for Gateway Cloud Run p99 request latency (reflects full SSE stream lifetime, not TTFB; defaults to 60000 ms for long agentic streams)."
+  type        = number
+  default     = 60000
+
+  validation {
+    condition     = var.gateway_p99_latency_threshold_ms >= 1000
+    error_message = "gateway_p99_latency_threshold_ms must be at least 1000 ms."
+  }
 }
 
 variable "idp_provider" {
@@ -424,9 +589,9 @@ variable "enable_test_vm" {
 }
 
 variable "test_vm_zone" {
-  description = "Compute Engine zone for the optional private Antigravity CLI test VM."
+  description = "Optional Compute Engine zone for the private Antigravity CLI test VM (defaults to '<var.region>-b' when empty)."
   type        = string
-  default     = "asia-southeast1-b"
+  default     = ""
 }
 
 variable "test_vm_machine_type" {
@@ -607,6 +772,18 @@ variable "broker_signing_key_secret_id" {
 
 variable "citizen_id_pepper_secret_id" {
   description = "Optional custom Secret Manager secret resource ID override for CITIZEN_ID_PEPPER (leave empty to use the Terraform-managed agy-citizen-id-pepper-<environment> secret)."
+  type        = string
+  default     = ""
+}
+
+variable "mfa_encryption_key_secret_id" {
+  description = "Optional custom Secret Manager secret resource ID override for MFA_ENCRYPTION_KEY (leave empty to use the Terraform-managed agy-mfa-encryption-key-<environment> secret)."
+  type        = string
+  default     = ""
+}
+
+variable "broker_relay_secret_id" {
+  description = "Optional existing Secret Manager secret ID mounted as AGY_BROKER_RELAY_SECRET on Gateway and Control Plane. Leave empty to derive deterministically via HMAC-SHA256 from LITELLM_MASTER_KEY."
   type        = string
   default     = ""
 }

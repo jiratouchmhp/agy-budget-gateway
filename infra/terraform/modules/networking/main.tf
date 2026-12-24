@@ -176,9 +176,12 @@ resource "google_compute_region_backend_service" "control_plane_backend" {
 }
 
 locals {
-  gateway_hostname       = split(":", split("/", replace(replace(var.gateway_public_url, "https://", ""), "http://", ""))[0])[0]
-  control_plane_hostname = split(":", split("/", replace(replace(var.control_plane_public_url, "https://", ""), "http://", ""))[0])[0]
-  distinct_hostnames     = local.gateway_hostname != local.control_plane_hostname
+  internal_dns_domain           = trimsuffix(trimspace(var.internal_dns_domain), ".")
+  gateway_hostname              = split(":", split("/", replace(replace(var.gateway_public_url, "https://", ""), "http://", ""))[0])[0]
+  control_plane_hostname        = split(":", split("/", replace(replace(var.control_plane_public_url, "https://", ""), "http://", ""))[0])[0]
+  distinct_hostnames            = local.gateway_hostname != local.control_plane_hostname
+  gateway_dns_record_name       = endswith(local.gateway_hostname, ".${local.internal_dns_domain}") ? "${local.gateway_hostname}." : "agy-gateway.${local.internal_dns_domain}."
+  control_plane_dns_record_name = endswith(local.control_plane_hostname, ".${local.internal_dns_domain}") ? "${local.control_plane_hostname}." : "ai-portal.${local.internal_dns_domain}."
 }
 
 moved {
@@ -267,6 +270,12 @@ resource "google_compute_region_url_map" "internal_alb" {
           prefix_match = "/agy-otel/"
         }
         match_rules {
+          prefix_match = "/agy-broker/"
+        }
+        match_rules {
+          prefix_match = "/scim/"
+        }
+        match_rules {
           prefix_match = "/health/"
         }
       }
@@ -333,6 +342,15 @@ resource "google_compute_region_url_map" "internal_alb" {
       }
       match_rules {
         prefix_match = "/agy-otel/"
+      }
+      match_rules {
+        prefix_match = "/agy-broker/"
+      }
+      match_rules {
+        prefix_match = "/scim/"
+      }
+      match_rules {
+        prefix_match = "/health/"
       }
     }
 
@@ -492,13 +510,13 @@ resource "google_compute_forwarding_rule" "internal_alb" {
 }
 
 # ------------------------------------------------------------------------------
-# Private Cloud DNS Zone (`corp.internal`) for Self-Contained VPC Resolution
+# Private Cloud DNS Zone (`var.internal_dns_domain`) for Self-Contained VPC Resolution
 # ------------------------------------------------------------------------------
 resource "google_dns_managed_zone" "corp_internal" {
   count       = local.has_internal_alb_ssl_cert && var.create_self_signed_internal_cert ? 1 : 0
   project     = var.project_id
   name        = "agy-corp-internal-${var.environment}"
-  dns_name    = "corp.internal."
+  dns_name    = "${local.internal_dns_domain}."
   description = "Private Cloud DNS zone resolving Antigravity internal hostnames to the Regional Internal HTTPS ALB."
   visibility  = "private"
 
@@ -513,7 +531,7 @@ resource "google_dns_record_set" "gateway_a" {
   count        = local.has_internal_alb_ssl_cert && var.create_self_signed_internal_cert ? 1 : 0
   project      = var.project_id
   managed_zone = google_dns_managed_zone.corp_internal[0].name
-  name         = "agy-gateway.corp.internal."
+  name         = local.gateway_dns_record_name
   type         = "A"
   ttl          = 300
   rrdatas      = [google_compute_address.internal_alb_ip[0].address]
@@ -523,7 +541,7 @@ resource "google_dns_record_set" "control_plane_a" {
   count        = local.has_internal_alb_ssl_cert && var.create_self_signed_internal_cert ? 1 : 0
   project      = var.project_id
   managed_zone = google_dns_managed_zone.corp_internal[0].name
-  name         = "ai-portal.corp.internal."
+  name         = local.control_plane_dns_record_name
   type         = "A"
   ttl          = 300
   rrdatas      = [google_compute_address.internal_alb_ip[0].address]

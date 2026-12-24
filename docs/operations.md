@@ -98,11 +98,15 @@ There are two kinds of alerts, and they start in different places.
 
 **Unusual daily spend** is found by the [hourly checks](#see-whether-the-scheduled-checks-are-running), which send the message themselves.
 
-Each alert is sent once. If the Control Plane is down, Pub/Sub tries again for about 15 minutes. After five failed attempts it moves the alert to `agy-budget-alerts-dlq-sub-<env>` and keeps it there for 7 days. An alert that waited longer than a day is saved in the console, but no longer sent.
+Each alert is sent once. If the Control Plane is down, Pub/Sub tries again with exponential backoff (`60s` to `600s`) for about 15 minutes. After five failed attempts it moves the alert to `agy-budget-alerts-dlq-sub-<env>` and keeps it there for 7 days. Both `agy-budget-alerts-sub-<env>` and `agy-budget-alerts-dlq-sub-<env>` are provisioned with `expiration_policy { ttl = "" }` (`never`), so quiet environments never lose their alert subscriptions to Google Cloud's 31-day idle expiry. An alert that waited longer than a day is saved in the console, but no longer sent.
 
-To check that alerts arrive, open **System health** (`/health`) and look at **Alert delivery**. It says whether email is set up and when the last alert came in. It warns when alert emails fail, for example because the mail password expired, and when an alert from the Gateway never arrived. In the second case:
+To check that alerts arrive, open **System health** (`/health`) and look at **Alert delivery**. It says whether email is set up and when the last alert came in. It warns when alert emails fail, for example because the mail password expired, and when an alert from the Gateway never arrived. Cloud Monitoring also fires **AGY Budget Alerts Pub/Sub DLQ Backlog** whenever any message lands on the dead-letter topic. To inspect or replay failed deliveries:
 
 ```bash
+# 0. Verify both alert subscriptions are set to never expire (expirationPolicy: {}):
+gcloud pubsub subscriptions describe "agy-budget-alerts-sub-<ENV>" --project="my-gcp-project" --format="yaml(expirationPolicy,retryPolicy,deadLetterPolicy)"
+gcloud pubsub subscriptions describe "agy-budget-alerts-dlq-sub-<ENV>" --project="my-gcp-project" --format="yaml(expirationPolicy,messageRetentionDuration)"
+
 # 1. Read the alerts that could not be delivered:
 gcloud pubsub subscriptions pull "agy-budget-alerts-dlq-sub-<ENV>" --project="my-gcp-project" --limit=10
 
@@ -156,11 +160,12 @@ If your company sends email through a web service instead, set `ALERT_EMAIL_WEBH
 
 ### See whether the scheduled checks are running
 
-Three checks run at five past every hour, without anyone pressing a button:
+Four checks run at five past every hour, without anyone pressing a button:
 
 - **Unusual spend.** Compares each person, team, business unit, and organization with their own normal weekday or weekend, and sends one message about a sudden rise. The message names who started it, and lists the team, unit, and organization totals that went up with it. Everything found in the same hour goes into the same message. A rise that lasts for hours or days is reported once. You hear about it again if spend goes back to normal and then rises again, or if it goes on after someone marked it as resolved in **Inbox** or **Audit log → Alerts**. The first run also lists unusual days of the past five weeks there, but sends no messages about them.
-- **Old prompt records.** Removes records that are older than your retention setting.
-- **Finished top-ups.** Closes top-ups whose end date has passed.
+- **Old prompt records (BigQuery & PostgreSQL retention alignment).** Terraform applies `prompt_audit_retention_days` (`30` in `pilot`, `90` in `ha_prod`) as the BigQuery partition expiration on `ag_audit_prompts.prompt_audit_events` and passes the same `PROMPT_AUDIT_RETENTION_DAYS` env var to both `agy-control-plane-<env>` and `agy-maintenance-job-<env>`. On startup, Control Plane aligns `ops_settings.promptAuditRetentionDays` with `PROMPT_AUDIT_RETENTION_DAYS`, and the hourly check purges PostgreSQL `soc_audit_events` past that effective retention window so PostgreSQL never retains redacted prompt records longer than BigQuery.
+- **Finished top-ups.** Closes top-ups whose end date has passed and removes expired grants from Redis budget policies.
+- **Model route reconciliation.** Connects to LiteLLM (`LITELLM_INTERNAL_URL` + `LITELLM_MASTER_KEY`), prunes orphaned DB-backed routes whose catalog row was disabled or deleted, reaps stale probe routes, and re-syncs drifted active routes.
 
 Open **System health** (`/health`) and look at **Scheduled checks**. It shows when they last ran and what they found. It warns when they have never run, when the last run is more than 3 hours old, and when one of them failed.
 
@@ -250,7 +255,7 @@ curl -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
   -d '{"prompt":"What is 2 + 2? Answer with only the digit 4."}'
 ```
 
-Set `BQ_BILLING_EXPORT_TABLE` in `environments/<env>/deploy.env` (or **Telemetry & Alerts**) to reconcile daily Vertex AI net spend in `GET /api/v1/overview`. Verify cross-project access (`roles/bigquery.dataViewer` on `agy-control-plane-sa-<env>`) via `POST /api/v1/onboarding/test-billing`. Deploy optional Looker Studio views (`v_finops_hierarchy_monthly`, `v_reconciliation_daily`):
+Set `BQ_BILLING_EXPORT_TABLE` in `environments/<env>/deploy.env` (or **Telemetry & Alerts**) to reconcile daily Vertex AI net spend in `GET /api/v1/overview`. Verify cross-project access (`roles/bigquery.dataViewer` on `agy-control-plane-sa-<env>`) via `POST /api/v1/onboarding/test-billing`. Terraform (`modules/observability`) provisions the core `ag_finops` views (`v_tool_usage_unified`, `v_finops_hierarchy_monthly`, `v_finops_focus_daily`, `v_finops_attribution_daily`, and `v_reconciliation_daily` when `bq_billing_export_table` is set) automatically. To re-apply views manually or add custom Row-Level Security policies from `db/bigquery_views.sql`:
 
 ```bash
 sed -e 's/<PROJECT_ID>/my-gcp-project/g' \
@@ -369,7 +374,8 @@ gcloud run services update "agy-control-plane-<ENV>" --region="<REGION>" --proje
 | Secret (`-<env>`) | Service to Roll | Rotation Impact & Rule |
 | :--- | :--- | :--- |
 | `agy-oidc-client-secret` | `agy-control-plane` | Rotate before Entra ID, Okta, or ThaID secret expiry. |
-| `agy-session-secret` | `agy-control-plane` | Invalidates all active `agy_session` and `agy_oidc_state` browser cookies. |
+| `agy-session-secret` | `agy-control-plane` | Invalidates active `agy_session`, `agy_oidc_state`, and `agy_saml_state` browser cookies. Safe to rotate on a regular schedule — does **not** lock out enrolled TOTP 2FA users because TOTP secrets are encrypted under `agy-mfa-encryption-key-<env>`. |
+| `agy-mfa-encryption-key` | **DO NOT ROTATE WITHOUT MIGRATION** | Dedicated AES-256-GCM key (`MFA_ENCRYPTION_KEY`) protecting enrolled TOTP 2FA secrets at rest in PostgreSQL. On upgrade from older deployments that used `SESSION_SECRET`, the Control Plane decrypts with automatic dual-key fallback (`MFA_ENCRYPTION_KEY` -> `SESSION_SECRET`) and re-encrypts each user's TOTP secret on next sign-in. Rotating `agy-mfa-encryption-key-<env>` invalidates existing TOTP enrollments unless you reset affected users' 2FA (**People → Edit → Reset 2FA**) or re-encrypt stored secrets first. |
 | `agy-self-serve-invite-code` | `agy-control-plane` | Changes the registration invite code in `local_pilot` mode. |
 | `agy-bootstrap-admin-password` | `agy-control-plane` | Applies on bootstrap only when the admin has no password hash yet. |
 | `agy-client-ip-hash-salt` | `agy-litellm-gateway` | Rotates `CLIENT_IP_HASH_SALT` for Plane B SOC `client_ip_hash`. |
@@ -424,14 +430,15 @@ CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.<MODEL_ARMOR_LOCA
 
 ### IAP `/agy-broker/*` relay smoke tests
 
-When Cloud Run IAP protects `agy-control-plane-<env>`, unauthenticated downloads and `agy-connect` refreshes route through `${GATEWAY_URL}/agy-broker/*` (see the fixed list of routes in [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture)). Run these smoke checks after deploys or IAM edits:
+When Cloud Run IAP protects `agy-control-plane-<env>`, unauthenticated downloads and `agy-connect` refreshes route through `${GATEWAY_URL}/agy-broker/*` (see the fixed list of routes in [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture)). All `/agy-broker/setup/*` routes support both `GET` and `HEAD` so load balancers, MDM scripts, and synthetic uptime checks can verify artifact availability and redirects without downloading payloads. Run these smoke checks after deploys or IAM edits:
 
 ```bash
 curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"                                       # 1. IAM ID token relay
-curl -fsS "${GATEWAY_URL}/agy-broker/setup/manifest"                                  # 2. Active channels & metadata
-curl -fsS "${GATEWAY_URL}/agy-broker/setup/checksums.txt"                             # 3. Unified SHA256SUMS
-curl -fsSI "${GATEWAY_URL}/agy-broker/setup/extension.vsix"                           # 4. Streaming .vsix download
-curl -s -o /dev/null -w "%{http_code}\n" "${GATEWAY_URL}/agy-broker/setup/install.sh" # 5. Expect 403
+curl -fsSI "${GATEWAY_URL}/agy-broker/setup/manifest"                                 # 2. HEAD health check parity (200)
+curl -fsS "${GATEWAY_URL}/agy-broker/setup/manifest"                                  # 3. Active channels & metadata
+curl -fsS "${GATEWAY_URL}/agy-broker/setup/checksums.txt"                             # 4. Unified SHA256SUMS
+curl -fsSI "${GATEWAY_URL}/agy-broker/setup/extension.vsix"                           # 5. HEAD check on .vsix download (200)
+curl -s -o /dev/null -w "%{http_code}\n" "${GATEWAY_URL}/agy-broker/setup/install.sh" # 6. Expect 403
 ```
 
 If `/agy-broker/*` returns `502` or `503`: verify `CONTROL_PLANE_INTERNAL_URL` and `CONTROL_PLANE_IAM_AUDIENCE` on `agy-litellm-gateway-<env>`. Confirm `agy-gateway-sa-<env>` has `roles/run.invoker` and `roles/iap.httpsResourceAccessor` on `agy-control-plane-<env>`. Verify `/app/client-downloads` exists if downloads return `404`, and never call `/device/approve` or admin endpoints via the relay.
@@ -574,7 +581,7 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
 | Gateway `401` (`DEVICE_REVOKED` or `TOKEN_REUSE_DETECTED`) | Device revoked, evicted by `maxDevicesPerUser`, or rotated refresh token replayed | Check `GET /api/v1/broker/devices`; re-enroll with `agy-connect login --gateway-url <URL>` (investigate theft first on `TOKEN_REUSE_DETECTED`). |
-| Gateway `401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted `> ±120s` from UTC, or `jti` replayed within 180s | Run `agy-connect doctor`, sync NTP (`sntp` / `w32tm /resync` / `timedatectl`), and retry. |
+| Gateway `401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted `> ±120s` from UTC, or `jti` replayed within 300s | Run `agy-connect doctor`, sync NTP (`sntp` / `w32tm /resync` / `timedatectl`), and retry. |
 | Gateway `401` (virtual key) | Missing `Authorization: Bearer sk-...`, expired key, Phase 1 closed, or revoked user | Check user status in **Identity and access → Sign-in** and static key setting in **Settings → Workstations**; migrate to `agy-connect` or mTLS. |
 | `/setup/install.sh` or `install.ps1` returns `403` (`PIPE_TO_SHELL_DISABLED`) | Pipe-to-shell scripts are off by default (`allowPipeToShellInstallers: false`) | Use the IDE extension or signed OS installer (`GET /setup/manifest`), or opt in under **Distribution & MDM** for internal pilots. |
 | `agy-connect enroll-uri` fails (`rejected by pinned broker host policy`) | Deep link targets a host outside compile-time `PinnedBrokerHosts` (or phishing) | Verify the official agency domain; if migrating domains, rebuild clients with updated `pinned_broker_hosts` in `.github/workflows/release-client.yml`. |
