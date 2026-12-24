@@ -30,10 +30,13 @@ import {
   entraIssuerFor,
   formOfSource,
   getProviderCompatibility,
+  isOktaSourceLike,
   parseDomains,
   policyOf,
+  resolveNewWizardSourceDefaults,
   type StagedRule,
   type WizardForm,
+  type WizardProviderChoice,
   type WizardStep,
 } from './wizardData';
 
@@ -72,9 +75,17 @@ export function useIdpWizard({
   const { pushToast } = useToast();
   const editing = mode === 'edit' ? existingSource : null;
   const authMode = capabilities?.authMode ?? status?.authMode;
+  const iapProtected = Boolean(capabilities?.iapProtected || authMode === 'gcp_identity');
+  const localAuthEnabled =
+    typeof capabilities?.localAuthEnabled === 'boolean'
+      ? capabilities.localAuthEnabled
+      : typeof status?.localAuthEnabled === 'boolean'
+        ? status.localAuthEnabled
+        : !status?.bootstrapAdminRetired && !iapProtected;
 
   const [step, setStep] = useState<WizardStep>(1);
   const [form, setForm] = useState<WizardForm>(EMPTY_FORM);
+  const [oktaPreset, setOktaPreset] = useState(false);
   const [nameTouched, setNameTouched] = useState(false);
   const [showThaid, setShowThaid] = useState(false);
   const [stepError, setStepError] = useState<string | null>(null);
@@ -95,7 +106,6 @@ export function useIdpWizard({
 
   const [originalRules, setOriginalRules] = useState<IdpGroupMapping[]>([]);
   const [rules, setRules] = useState<StagedRule[]>([]);
-  const [passwordsOff, setPasswordsOff] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [preview, setPreview] = useState<DetailedIdpSyncResult | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -106,6 +116,9 @@ export function useIdpWizard({
   const [applyError, setApplyError] = useState<string | null>(null);
 
   const local = isLocalProvider(form.provider);
+  const isSaml = form.provider === 'saml_sso';
+  const providerChoice: WizardProviderChoice =
+    form.provider === 'generic_oidc' && oktaPreset ? 'okta' : form.provider;
   const domains = useMemo(() => parseDomains(form.allowedDomains), [form.allowedDomains]);
   const teamById = useMemo(() => new Map(allTeamsFlat.map((t) => [t.teamId, t])), [allTeamsFlat]);
   const orgId = businessUnits[0]?.orgId ?? existingMappings[0]?.orgId ?? 'org-enterprise';
@@ -134,12 +147,12 @@ export function useIdpWizard({
     setSyncAfter(false);
     syncAfterTouched.current = false;
     autoTested.current = null;
-    setPasswordsOff(Boolean(status?.bootstrapAdminRetired));
     const firstTeam = allTeamsFlat[0]?.teamId ?? '';
 
     if (editing) {
       const next = formOfSource(editing, firstTeam);
       setForm(next);
+      setOktaPreset(isOktaSourceLike(editing));
       setNameTouched(true);
       setShowThaid(Boolean(next.oidcCitizenIdClaim.trim() || next.oidcAcrValues.trim() || next.oidcScopes.split(' ').includes('pid')));
       const sameKind = existingSources.filter((s) => s.provider === editing.provider).length;
@@ -162,32 +175,29 @@ export function useIdpWizard({
       return;
     }
 
-    const second = existingSources.length > 0;
-    const provider: IdpProvider =
-      authMode === 'local_pilot' || authMode === 'self_serve'
-        ? 'standalone_local'
-        : second && existingSources.some((s) => s.provider === 'gcp_cloud_identity')
-          ? 'entra_id'
-          : 'gcp_cloud_identity';
-    const last = existingSources.reduce((max, s) => Math.max(max, s.priority), 10);
-    setForm({
-      ...EMPTY_FORM,
-      provider,
-      name: defaultSourceName(provider, second),
-      isPrimary: !second,
-      priority: second ? String(Math.min(1000, last + 10)) : '10',
+    const defaults = resolveNewWizardSourceDefaults({
+      authMode,
+      existingSources,
       defaultTeamId: firstTeam,
     });
+    setForm(defaults);
+    setOktaPreset(false);
     setNameTouched(false);
     setShowThaid(false);
     setOriginalRules([]);
     setRules([]);
     setStep(initialStep ?? 1);
-  }, [open, editing, initialStep, existingSources, existingMappings, authMode, allTeamsFlat, status?.bootstrapAdminRetired]);
+  }, [open, editing, initialStep, existingSources, existingMappings, authMode, allTeamsFlat]);
 
   // A test counts only for the values it was run with.
   const fingerprint = useMemo(
-    () => JSON.stringify({ provider: form.provider, isPrimary: form.isPrimary, priority: form.priority.trim(), ...connectionOf(form) }),
+    () =>
+      JSON.stringify({
+        provider: form.provider,
+        isPrimary: form.isPrimary,
+        priority: form.priority.trim(),
+        ...connectionOf(form),
+      }),
     [form],
   );
   const stale = Boolean(testedWith && testedWith !== fingerprint);
@@ -243,7 +253,7 @@ export function useIdpWizard({
         provider: form.provider,
         ...connectionOf(form),
         ...policyOf(form),
-        stagedMappings: stagedRules(),
+        stagedMappings: form.roleManagementMode === 'idp_group_mapped' ? stagedRules() : [],
         ...(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? { testUserEmail: email } : {}),
         ...(groups.length > 0 ? { sampleGroups: groups } : {}),
         persistStatus: false,
@@ -270,7 +280,10 @@ export function useIdpWizard({
   function problemWith(at: WizardStep): string | null {
     if (at === 1) {
       if (form.name.trim().length < 2) return 'Enter a name with at least 2 characters.';
-      const compatible = getProviderCompatibility(authMode, form.provider, form.isPrimary);
+      const compatible = getProviderCompatibility(authMode, form.provider, form.isPrimary, {
+        iapProtected,
+        localAuthEnabled,
+      });
       if (compatible.blocked) return compatible.warning ?? 'This site cannot use this source.';
       const priority = Number(form.priority);
       if (!Number.isFinite(priority) || priority < 1 || priority > 1000) return 'Priority must be a whole number from 1 to 1000.';
@@ -282,14 +295,29 @@ export function useIdpWizard({
       if ((form.provider === 'generic_oidc' || form.provider === 'entra_id') && issuer && !issuer.startsWith('https://')) {
         return 'The issuer address must begin with https://.';
       }
+      if (form.provider === 'saml_sso') {
+        if (!form.samlEntityId.trim()) return 'Enter the IdP Entity ID first.';
+        if (!form.samlSsoUrl.trim() || !form.samlSsoUrl.trim().startsWith('https://')) {
+          return 'Enter an IdP SSO URL that begins with https://.';
+        }
+        if (!form.samlCertificatePem.includes('BEGIN CERTIFICATE')) {
+          return 'Paste the IdP X.509 signing certificate in PEM format.';
+        }
+        if (form.samlMetadataUrl.trim() && !form.samlMetadataUrl.trim().startsWith('https://')) {
+          return 'The IdP Metadata URL must begin with https://.';
+        }
+      }
     }
     if (at === 4) {
-      if (!local) {
+      if (!local && form.roleManagementMode === 'idp_group_mapped') {
         if (rules.some((r) => r.groupId.trim().length < 2 || r.groupName.trim().length < 2)) return 'Every rule needs a group and a name.';
         if (rules.some((r) => !r.teamId)) return 'Every rule needs a team.';
       }
-      if (form.unmappedUserPolicy === 'jit_default_team' && !form.defaultTeamId && allTeamsFlat.length === 0) {
-        return 'Create a team first. People without a rule need one to join.';
+      const needsDefaultTeam =
+        (!local && form.roleManagementMode === 'platform_managed') ||
+        form.unmappedUserPolicy === 'jit_default_team';
+      if (needsDefaultTeam && !form.defaultTeamId && allTeamsFlat.length === 0) {
+        return 'Create a team first. New people need a default team to join.';
       }
     }
     return null;
@@ -317,10 +345,25 @@ export function useIdpWizard({
     if (!problem) setStep(to);
   }
 
-  function chooseProvider(provider: IdpProvider) {
-    if (getProviderCompatibility(authMode, provider, form.isPrimary).blocked) return;
+  function chooseProvider(choice: WizardProviderChoice) {
+    const actualProvider: IdpProvider = choice === 'okta' ? 'generic_oidc' : choice;
+    if (
+      getProviderCompatibility(authMode, actualProvider, form.isPrimary, {
+        iapProtected,
+        localAuthEnabled,
+      }).blocked
+    ) {
+      return;
+    }
     setStepError(null);
-    set({ provider, ...(nameTouched ? {} : { name: defaultSourceName(provider, !form.isPrimary && existingSources.length > 0) }) });
+    const isOkta = choice === 'okta';
+    setOktaPreset(isOkta);
+    if (isOkta) setShowThaid(false);
+    const hasExistingExternal = existingSources.some((s) => !isLocalProvider(s.provider));
+    set({
+      provider: actualProvider,
+      ...(nameTouched ? {} : { name: defaultSourceName(choice, !form.isPrimary && hasExistingExternal) }),
+    });
   }
 
   function setName(name: string) {
@@ -341,6 +384,7 @@ export function useIdpWizard({
 
   function toggleThaid() {
     if (!showThaid) {
+      setOktaPreset(false);
       set({ oidcScopes: 'openid pid given_name family_name email', oidcCitizenIdClaim: 'pid', unmappedUserPolicy: 'jit_default_team' });
     }
     setShowThaid((v) => !v);
@@ -385,7 +429,7 @@ export function useIdpWizard({
             ...connectionOf(form),
             ...policyOf(form),
           },
-          candidateMappings: stagedRules(),
+          candidateMappings: form.roleManagementMode === 'idp_group_mapped' ? stagedRules() : [],
         })) as DetailedIdpSyncResult,
       );
     } catch (err) {
@@ -462,11 +506,20 @@ export function useIdpWizard({
         ? await updateIdpSource(editing.sourceId, { ...fields, ...tested })
         : await updateIdpSource((await createIdpSource(fields)).sourceId, tested);
 
+      if (form.isPrimary) {
+        await updateIdpConfig({
+          activeProvider: form.provider,
+          ...connectionOf(form),
+          ...policyOf(form),
+        }).catch(() => {});
+      }
+
       let note = '';
       if (!local) {
-        if (passwordsOff !== Boolean(status?.bootstrapAdminRetired)) await updateIdpConfig({ bootstrapAdminRetired: passwordsOff });
-        await saveRules(saved.sourceId);
-        if (syncAfter) {
+        if (form.roleManagementMode === 'idp_group_mapped') {
+          await saveRules(saved.sourceId);
+        }
+        if (syncAfter && !isSaml) {
           try {
             const res = await syncIdpSource(saved.sourceId);
             note = `First sync: ${res.usersCreated} added, ${res.usersUpdated} updated.`;
@@ -476,7 +529,11 @@ export function useIdpWizard({
         }
       }
       await onApplied();
-      pushToast({ variant: 'success', title: editing ? `Updated "${saved.name}"` : `Connected "${saved.name}"`, description: note || undefined });
+      pushToast({
+        variant: 'success',
+        title: editing ? `Updated "${saved.name}"` : `Connected "${saved.name}"`,
+        description: note || (local ? undefined : 'Run Test SSO Sign-In next to verify live authentication.'),
+      });
       onClose();
     } catch (err) {
       setApplyError(messageOf(err, 'The sign-in source could not be saved'));
@@ -485,21 +542,33 @@ export function useIdpWizard({
     }
   }
 
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const samlSpMetadataUrl = `${origin}/api/v1/auth/saml/metadata/${editing ? encodeURIComponent(editing.sourceId) : '<source-id>'}`;
+  const samlAcsUrl = `${origin}/api/v1/auth/saml/acs`;
+
   return {
     editing,
     authMode,
+    iapProtected,
+    localAuthEnabled,
     status,
     local,
+    isSaml,
+    oktaPreset,
+    providerChoice,
     domains,
     allTeamsFlat,
     teamName: (id: string) => teamById.get(id)?.name ?? id,
-    showRank: existingSources.length > (editing ? 1 : 0),
+    showRank: existingSources.filter((s) => !isLocalProvider(s.provider)).length > (editing && !isLocalProvider(editing.provider) ? 1 : 0),
     serviceAccount:
       testResult?.controlPlaneServiceAccountEmail ??
       status?.controlPlaneServiceAccountEmail ??
       capabilities?.controlPlaneServiceAccountEmail ??
       null,
-    redirectUri: status?.oidcRedirectUri ?? `${window.location.origin}/api/v1/auth/oidc/callback`,
+    redirectUri: status?.oidcRedirectUri ?? `${origin}/api/v1/auth/oidc/callback`,
+    samlSpEntityId: samlSpMetadataUrl,
+    samlSpMetadataUrl,
+    samlAcsUrl,
     step,
     stepError,
     next,
@@ -532,8 +601,6 @@ export function useIdpWizard({
     changeRule,
     removeRule,
     ruleChanges,
-    passwordsOff,
-    setPasswordsOff,
     preview,
     previewing,
     previewError,

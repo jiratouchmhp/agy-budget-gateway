@@ -1,5 +1,22 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { changeOwnPassword, disableMfa, enrollMfa, verifyMfa, type MfaEnrollResponse } from '../api/client';
+import {
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react';
+import { Check, Copy, ShieldCheck } from 'lucide-react';
+import {
+  changeOwnPassword,
+  disableMfa,
+  enrollMfa,
+  verifyMfa,
+  type MfaEnrollResponse,
+} from '../api/client';
+import { SessionContext } from '../session';
+import { Callout } from './ui/Callout';
 import { Dialog } from './ui/Dialog';
 
 /** Password and two-step verification for people who sign in with an email and password. */
@@ -94,6 +111,7 @@ function CodeField({ value, onChange, th = false }: { value: string; onChange: (
 }
 
 export function ChangePasswordDialog({ onClose, locale = 'en' }: { onClose: () => void; locale?: DialogLocale }) {
+  const session = useContext(SessionContext);
   const th = locale === 'th';
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -108,6 +126,13 @@ export function ChangePasswordDialog({ onClose, locale = 'en' }: { onClose: () =
     if (next.length < MIN_PASSWORD) {
       return setProblem(th ? `ใช้รหัสผ่านอย่างน้อย ${MIN_PASSWORD} ตัวอักษร` : `Use at least ${MIN_PASSWORD} characters.`);
     }
+    if (!/[A-Za-z]/.test(next) || !/[0-9]/.test(next)) {
+      return setProblem(
+        th
+          ? 'รหัสผ่านต้องมีตัวอักษรอย่างน้อย 1 ตัวและตัวเลขอย่างน้อย 1 ตัว'
+          : 'Include at least one letter and one digit.',
+      );
+    }
     if (next !== again) {
       return setProblem(th ? 'รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน' : 'The two new passwords are different.');
     }
@@ -117,6 +142,7 @@ export function ChangePasswordDialog({ onClose, locale = 'en' }: { onClose: () =
     setBusy(true);
     try {
       await changeOwnPassword(current, next);
+      await session?.refresh();
       setDone(true);
     } catch (err) {
       setProblem(
@@ -182,7 +208,7 @@ export function ChangePasswordDialog({ onClose, locale = 'en' }: { onClose: () =
           label={th ? 'รหัสผ่านใหม่' : 'New password'}
           testId="change-pw-new"
           autoComplete="new-password"
-          hint={th ? `อย่างน้อย ${MIN_PASSWORD} ตัวอักษร` : `At least ${MIN_PASSWORD} characters.`}
+          hint={th ? `อย่างน้อย ${MIN_PASSWORD} ตัวอักษร พร้อมตัวอักษรและตัวเลข` : `At least ${MIN_PASSWORD} characters with a letter and a number.`}
           value={next}
           onChange={setNext}
           th={th}
@@ -252,6 +278,7 @@ export function TwoStepDialog({
   onClose: () => void;
   locale?: DialogLocale;
 }) {
+  const session = useContext(SessionContext);
   const th = locale === 'th';
   // The dialog keeps the state it opened with, so turning it on does not flip to the "turn off" form.
   const [turningOff] = useState(enabled);
@@ -260,7 +287,17 @@ export function TwoStepDialog({
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [copiedCodes, setCopiedCodes] = useState(false);
+  const [savedConfirmed, setSavedConfirmed] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (turningOff) return;
@@ -273,7 +310,9 @@ export function TwoStepDialog({
           setProblem(
             messageOf(
               err,
-              th ? 'ไม่สามารถสร้างคีย์ตั้งค่าได้ โปรดปิดหน้าต่างแล้วลองอีกครั้ง' : 'A setup key could not be created. Close this and try again.',
+              th
+                ? 'ไม่สามารถสร้างคีย์ตั้งค่าได้ โปรดปิดหน้าต่างแล้วลองอีกครั้ง'
+                : 'A setup key could not be created. Close this and try again.',
             ),
           ),
       );
@@ -288,16 +327,31 @@ export function TwoStepDialog({
     if (code.length !== 6) return setProblem(th ? 'กรอกรหัสให้ครบทั้ง 6 หลัก' : 'Enter all six digits.');
     setBusy(true);
     try {
-      const res = turningOff
-        ? await disableMfa({ currentPassword: password, totpCode: code })
-        : await verifyMfa(code);
-      onChange(res.mfaEnabled);
-      setDone(true);
+      if (turningOff) {
+        const res = await disableMfa({ currentPassword: password, totpCode: code });
+        onChange(res.mfaEnabled);
+        await session?.refresh();
+        setDone(true);
+      } else {
+        const res = await verifyMfa(code);
+        const codes = res.recoveryCodes ?? setup?.recoveryCodes ?? [];
+        setRecoveryCodes(codes);
+        setSavedConfirmed(codes.length === 0);
+        onChange(res.mfaEnabled);
+        // Defer session refresh until the user confirms they saved their one-time recovery codes,
+        // preventing parent gates (such as PasswordRotationScreen) from unmounting this modal early.
+        if (codes.length === 0) {
+          await session?.refresh();
+        }
+        setDone(true);
+      }
     } catch (err) {
       setProblem(
         messageOf(
           err,
-          th ? 'รหัสไม่ถูกต้อง โปรดรอรหัสถัดไปแล้วลองอีกครั้ง' : 'That code was not accepted. Wait for the next one and try again.',
+          th
+            ? 'รหัสไม่ถูกต้อง โปรดรอรหัสถัดไปแล้วลองอีกครั้ง'
+            : 'That code was not accepted. Wait for the next one and try again.',
         ),
       );
     } finally {
@@ -305,7 +359,31 @@ export function TwoStepDialog({
     }
   }
 
+  function handleCopyAllCodes() {
+    if (recoveryCodes.length === 0) return;
+    void navigator.clipboard
+      ?.writeText(recoveryCodes.join('\n'))
+      .then(() => {
+        setCopiedCodes(true);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedCodes(false);
+        }, 2000);
+      })
+      .catch(() => {});
+  }
+
   if (done) {
+    const showingRecoveryCodes = !turningOff && recoveryCodes.length > 0;
+    const mustConfirm = showingRecoveryCodes && !savedConfirmed;
+    const finishAndClose = () => {
+      if (mustConfirm) return;
+      if (showingRecoveryCodes) {
+        void session?.refresh();
+      }
+      onClose();
+    };
     return (
       <Dialog
         title={
@@ -317,23 +395,107 @@ export function TwoStepDialog({
               ? 'เปิดการยืนยันสองขั้นตอนแล้ว'
               : 'Two-step verification is on'
         }
+        icon={!turningOff ? ShieldCheck : undefined}
+        tone={!turningOff ? 'good' : 'blue'}
         testId="totp-mfa-modal"
-        onClose={onClose}
+        busy={mustConfirm}
+        onClose={finishAndClose}
         footer={
-          <button type="button" onClick={onClose} className="ledger-btn-primary">
+          <button
+            type="button"
+            data-testid="btn-mfa-done"
+            disabled={mustConfirm}
+            onClick={finishAndClose}
+            className="ledger-btn-primary"
+          >
             {th ? 'เสร็จสิ้น' : 'Done'}
           </button>
         }
       >
-        <p className="text-body text-mid">
-          {turningOff
-            ? th
-              ? 'ขณะนี้คุณเข้าสู่ระบบด้วยรหัสผ่านเพียงอย่างเดียว'
-              : 'You now sign in with your password only.'
-            : th
-              ? 'ระบบจะขอรหัสจากแอปยืนยันตัวตนทุกครั้งที่คุณเข้าสู่ระบบ'
-              : 'You will be asked for a code from your authenticator app each time you sign in.'}
-        </p>
+        <div className="space-y-4">
+          <p className="text-body text-mid">
+            {turningOff
+              ? th
+                ? 'ขณะนี้คุณเข้าสู่ระบบด้วยรหัสผ่านเพียงอย่างเดียว'
+                : 'You now sign in with your password only.'
+              : th
+                ? 'ระบบจะขอรหัสจากแอปยืนยันตัวตนทุกครั้งที่คุณเข้าสู่ระบบ'
+                : 'You will be asked for a code from your authenticator app each time you sign in.'}
+          </p>
+
+          {showingRecoveryCodes ? (
+            <>
+              <Callout
+                tone="warn"
+                title={
+                  th
+                    ? 'บันทึกรหัสสำรองฉุกเฉินทั้ง 8 รหัสนี้ทันที'
+                    : `Save your ${recoveryCodes.length} single-use recovery codes now`
+                }
+              >
+                <p className="text-mid">
+                  {th
+                    ? 'รหัสเหล่านี้จะแสดงเพียงครั้งเดียว เก็บไว้ในตัวจัดการรหัสผ่านหรือที่ปลอดภัย หากทำโทรศัพท์หายสามารถใช้แต่ละรหัสเข้าสู่ระบบได้ 1 ครั้ง'
+                    : 'These codes are shown only once. Store them in a password manager — each code can be used once if you lose your authenticator device.'}
+                </p>
+              </Callout>
+
+              <div className="rounded-xl border border-line bg-paper p-3.5">
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <span className="text-caption font-semibold text-mid">
+                    {th ? 'รหัสสำรองแบบใช้ครั้งเดียว' : 'Backup recovery codes'}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="btn-copy-recovery-codes"
+                    onClick={handleCopyAllCodes}
+                    className="ledger-btn-secondary px-2.5 py-1 text-caption"
+                  >
+                    {copiedCodes ? (
+                      <>
+                        <Check className="size-3.5 text-good" strokeWidth={2} aria-hidden="true" />
+                        {th ? 'คัดลอกทั้งหมดแล้ว' : 'Copied all'}
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        {th ? 'คัดลอกทั้งหมด' : 'Copy all'}
+                      </>
+                    )}
+                  </button>
+                </div>
+                <ul
+                  data-testid="mfa-recovery-codes"
+                  className="grid grid-cols-2 gap-2"
+                >
+                  {recoveryCodes.map((rc) => (
+                    <li
+                      key={rc}
+                      className="rounded-lg border border-line bg-card px-2.5 py-1.5 text-center font-code text-small text-ink select-all"
+                    >
+                      {rc}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-line bg-paper px-3 py-2.5 text-small text-ink">
+                <input
+                  type="checkbox"
+                  data-testid="mfa-recovery-saved-checkbox"
+                  checked={savedConfirmed}
+                  onChange={(e) => setSavedConfirmed(e.target.checked)}
+                  className="mt-0.5 size-4 shrink-0 rounded"
+                />
+                <span>
+                  {th
+                    ? 'ฉันได้บันทึกรหัสสำรองเหล่านี้ไว้ในที่ปลอดภัยแล้ว'
+                    : 'I have saved these recovery codes in a safe place'}
+                </span>
+              </label>
+            </>
+          ) : null}
+        </div>
       </Dialog>
     );
   }

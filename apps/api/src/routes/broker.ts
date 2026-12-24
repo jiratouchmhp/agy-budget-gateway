@@ -1361,6 +1361,23 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const validated = await validateActiveUserAndCohort(user, services, reply);
     if (!validated) return;
 
+    // Option A zero-gap idp_only cutover: reject broker token refresh for unlinked local-only
+    // users once Platform Auth is disabled, prompting clean SSO re-enrollment while preserving
+    // all historical spend & budget records.
+    const idpConfig = await services.repo.getIdpConfig();
+    const localAuthDisabled =
+      services.config.authMode === 'gcp_identity' || idpConfig.bootstrapAdminRetired === true;
+    if (localAuthDisabled) {
+      const unlinkedLocalOnly = await services.repo.isUserUnlinkedLocalOnly(validated.user.userId);
+      if (unlinkedLocalOnly) {
+        return reply.code(403).send({
+          error:
+            'Platform password auth has been disabled. Please run `agy-connect login` to sign in with corporate SSO.',
+          code: 'LOCAL_AUTH_DISABLED',
+        });
+      }
+    }
+
     const rawHeaderVersion = req.headers['x-agy-client-version'];
     const headerClientVersion =
       (Array.isArray(rawHeaderVersion) ? rawHeaderVersion[0] : rawHeaderVersion)?.trim() ?? '';

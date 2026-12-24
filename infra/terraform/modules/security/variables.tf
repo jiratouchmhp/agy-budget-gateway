@@ -44,3 +44,17 @@ variable "external_provider_secret_ids" {
     error_message = "Every entry in external_provider_secret_ids must start with 'agy-ext-' and contain only letters, digits, underscores, or hyphens."
   }
 }
+
+variable "idp_client_secret_ids" {
+  description = "Optional list of customer-managed Secret Manager secret IDs (strictly prefixed with 'agy-idp-' or 'agy-oidc-') granted least-privilege roles/secretmanager.secretAccessor to control_plane_sa for per-source IdP client secrets (e.g., Entra ID, Okta, ThaID)."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for secret_id in var.idp_client_secret_ids :
+      can(regex("^agy-(idp|oidc)-[A-Za-z0-9_-]+$", secret_id))
+    ])
+    error_message = "Every entry in idp_client_secret_ids must start with 'agy-idp-' or 'agy-oidc-' and contain only letters, digits, underscores, or hyphens."
+  }
+}

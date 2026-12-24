@@ -36,7 +36,7 @@ locals {
   control_plane_service_name = "agy-control-plane-${var.environment}"
 
   effective_enable_internal_alb = var.enable_internal_alb != null ? var.enable_internal_alb : (var.access_mode == "internal_vpc" || (var.enable_gateway_mtls && var.mtls_alb_scheme == "internal"))
-  effective_enable_cp_iap       = var.enable_control_plane_iap != null ? var.enable_control_plane_iap : (var.access_mode == "multi_device" && var.auth_mode == "gcp_identity")
+  effective_enable_cp_iap       = coalesce(var.enable_control_plane_iap, false)
   effective_allow_phase1_keys   = var.allow_phase1_static_keys != null ? var.allow_phase1_static_keys : !var.enable_gateway_mtls
 
   mtls_trust_anchor_resolved_path = var.mtls_trust_anchor_pem_file == "" ? "" : (
@@ -98,6 +98,7 @@ module "security" {
   admin_user_email                = var.admin_user_email
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
   external_provider_secret_ids    = var.external_provider_secret_ids
+  idp_client_secret_ids           = var.idp_client_secret_ids
 }
 
 # 3. Cloud SQL PostgreSQL 16 & Memorystore Redis 7.2
@@ -168,6 +169,8 @@ module "cloud_run" {
   auth_mode                       = var.auth_mode
   seed_mode                       = var.seed_mode
   bootstrap_config_json           = local.effective_bootstrap_config_json
+  bootstrap_skip_wizard           = var.bootstrap_skip_wizard
+  allow_bootstrap_recovery        = var.allow_bootstrap_recovery
   enable_control_plane_iap        = local.effective_enable_cp_iap
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
   bq_billing_export_table         = var.bq_billing_export_table

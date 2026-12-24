@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, KeyRound, LogOut, ShieldCheck } from 'lucide-react';
-import type { UserRole } from '@agy/shared';
+import type { OpsCapabilities, PortalWhoAmIResponse, UserRole } from '@agy/shared';
 import { usePortalLocale } from '../i18n/portalCopy';
 import { useRouter } from '../router';
 import { useSession } from '../session';
@@ -43,31 +43,84 @@ function roleScopeSummary(role: UserRole | null, th: boolean): string {
   }
 }
 
-/** How the person signed in, in words they would use themselves. */
-function signInLabel(source: string | null | undefined, openDevelopment: boolean, th: boolean): string {
-  if (th) {
-    switch (source) {
+function oidcProviderSignInLabel(
+  whoAmI: PortalWhoAmIResponse,
+  capabilities: OpsCapabilities,
+  th: boolean,
+): string {
+  const provider = whoAmI.user?.idpProvider ?? capabilities.activeIdpProvider;
+  switch (provider) {
+    case 'gcp_cloud_identity':
+      return 'Google Workspace (OIDC)';
+    case 'entra_id':
+      return 'Microsoft Entra ID';
+    default:
+      if (
+        capabilities.oidcProviderLabel &&
+        capabilities.activeIdpProvider !== 'standalone_local' &&
+        capabilities.activeIdpProvider !== 'self_serve'
+      ) {
+        return capabilities.oidcProviderLabel;
+      }
+      return th ? 'เข้าสู่ระบบองค์กร (OIDC)' : 'Company sign-in (OIDC)';
+  }
+}
+
+/** How the person signed in, derived accurately from `whoAmI.authMethod` and IdP metadata. */
+function signInLabel(
+  whoAmI: PortalWhoAmIResponse,
+  capabilities: OpsCapabilities,
+  th: boolean,
+): string {
+  const method = whoAmI.authMethod;
+  const openDevelopment = capabilities.authMode === 'dev_open';
+
+  if (method) {
+    switch (method) {
       case 'iap':
-        return 'Google';
+        return 'Google Cloud IAP';
       case 'oidc':
-        return 'เข้าสู่ระบบขององค์กร';
-      case 'local_session':
-      case 'session':
-        return 'อีเมลและรหัสผ่าน';
-      default:
-        return openDevelopment ? 'โหมดพัฒนา (ไม่ลงชื่อเข้าใช้)' : 'เข้าสู่ระบบแล้ว';
+        return oidcProviderSignInLabel(whoAmI, capabilities, th);
+      case 'saml':
+        return 'SAML 2.0 SSO';
+      case 'partner_sso':
+        return th ? 'เข้าสู่ระบบพันธมิตร (SSO)' : 'Partner SSO';
+      case 'break_glass':
+        return th ? 'เข้าสู่ระบบฉุกเฉิน (Break-glass)' : 'Break-glass recovery';
+      case 'pat':
+        return th ? 'โทเค็น API ผู้ดูแลระบบ' : 'Admin API token';
+      case 'password':
+        return th ? 'รหัสผ่านแพลตฟอร์ม' : 'Platform password';
     }
   }
+
+  const source = whoAmI.authSource as string | undefined;
   switch (source) {
     case 'iap':
-      return 'Google';
+      return 'Google Cloud IAP';
     case 'oidc':
-      return 'Company sign-in';
+      return oidcProviderSignInLabel(whoAmI, capabilities, th);
+    case 'saml':
+      return 'SAML 2.0 SSO';
     case 'local_session':
-    case 'session':
-      return 'Email and password';
+    case 'session': {
+      const provider = whoAmI.user?.idpProvider;
+      if (provider === 'saml_sso') return 'SAML 2.0 SSO';
+      if (provider === 'gcp_cloud_identity') return 'Google Workspace (OIDC)';
+      if (provider === 'entra_id') return 'Microsoft Entra ID';
+      if (provider === 'generic_oidc') {
+        return oidcProviderSignInLabel(whoAmI, capabilities, th);
+      }
+      return th ? 'รหัสผ่านแพลตฟอร์ม' : 'Platform password';
+    }
     default:
-      return openDevelopment ? 'No sign-in (local development)' : 'Signed in';
+      return openDevelopment
+        ? th
+          ? 'โหมดพัฒนา (ไม่ลงชื่อเข้าใช้)'
+          : 'No sign-in (local development)'
+        : th
+          ? 'เข้าสู่ระบบแล้ว'
+          : 'Signed in';
   }
 }
 
@@ -97,7 +150,7 @@ export function AccountMenu({
   /** Where the panel opens, relative to the button. */
   placement: 'top' | 'bottom';
 }) {
-  const { capabilities, whoAmI, role } = useSession();
+  const { capabilities, whoAmI, role, localAuthEnabled } = useSession();
   const { route } = useRouter();
   const { locale, copy } = usePortalLocale();
   const th = route?.page === 'me' && locale === 'th';
@@ -129,17 +182,44 @@ export function AccountMenu({
   }, [open]);
 
   const source = whoAmI.authSource as string | undefined;
+  const authMethod = whoAmI.authMethod;
+  const isBreakGlass = authMethod === 'break_glass';
+  const isExternalSsoSession =
+    authMethod === 'oidc' ||
+    authMethod === 'saml' ||
+    authMethod === 'iap' ||
+    authMethod === 'partner_sso' ||
+    source === 'iap';
   const localSession = source === 'session' || source === 'local_session';
-  const name = whoAmI.user?.displayName ?? whoAmI.user?.email ?? whoAmI.email ?? (th ? 'ผู้ดูแลระบบ' : 'Local administrator');
+  const canSignOut =
+    whoAmI.authenticated && source !== 'iap' && capabilities.authMode !== 'dev_open';
+
+  const name =
+    whoAmI.user?.displayName ??
+    whoAmI.user?.email ??
+    whoAmI.email ??
+    (th ? 'ผู้ดูแลระบบ' : 'Local administrator');
   const email = whoAmI.user?.email ?? whoAmI.email ?? null;
-  const roleLabel = role ? (th ? (copy.portal.roles[role] ?? formatRoleLabel(role)) : formatRoleLabel(role)) : (th ? 'ยังไม่มีบทบาท' : 'No role yet');
-  const hasPassword =
+  const roleLabel = role
+    ? th
+      ? (copy.portal.roles[role] ?? formatRoleLabel(role))
+      : formatRoleLabel(role)
+    : th
+      ? 'ยังไม่มีบทบาท'
+      : 'No role yet';
+
+  // Hide Change password when localAuthEnabled === false unless signed in via break-glass recovery.
+  const canChangePassword =
     whoAmI.authenticated &&
-    !capabilities.bootstrapAdminRetired &&
+    (localAuthEnabled || isBreakGlass) &&
+    !isExternalSsoSession &&
     (whoAmI.user?.hasLocalPassword === true ||
+      isBreakGlass ||
       (whoAmI.user?.hasLocalPassword !== false &&
         localSession &&
         (capabilities.authMode === 'local_pilot' || capabilities.authMode === 'self_serve')));
+
+  const canManageMfa = canChangePassword || (whoAmI.authenticated && isBreakGlass);
 
   const rowClass =
     'flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-small font-medium text-ink transition-colors hover:bg-well focus-visible:-outline-offset-2 disabled:opacity-50 sm:min-h-0 sm:py-[7px]';
@@ -157,8 +237,12 @@ export function AccountMenu({
       >
         <Face name={name} />
         <span className={cn('min-w-0 flex-1', placement === 'bottom' && 'max-sm:sr-only')}>
-          <span className="block truncate text-small font-semibold text-secondary-ink" title={name}>{name}</span>
-          <span className="block truncate text-caption text-mid" title={roleLabel}>{roleLabel}</span>
+          <span className="block truncate text-small font-semibold text-secondary-ink" title={name}>
+            {name}
+          </span>
+          <span className="block truncate text-caption text-mid" title={roleLabel}>
+            {roleLabel}
+          </span>
         </span>
         <ChevronDown
           className={cn('size-4 shrink-0 text-muted transition-transform duration-200', open && 'rotate-180')}
@@ -171,7 +255,9 @@ export function AccountMenu({
         <AccountPanel
           label={th ? copy.portal.identityAria : 'Account'}
           className={
-            placement === 'top' ? 'bottom-full left-1.5 mb-2 origin-bottom-left' : 'top-full right-0 mt-2 origin-top-right'
+            placement === 'top'
+              ? 'bottom-full left-1.5 mb-2 origin-bottom-left'
+              : 'top-full right-0 mt-2 origin-top-right'
           }
         >
           <dl className="space-y-1.5 px-2.5 pt-1.5 pb-3 text-small">
@@ -187,46 +273,48 @@ export function AccountMenu({
             </div>
             <div className="flex justify-between gap-4">
               <dt className="text-muted">{th ? 'เข้าสู่ระบบด้วย' : 'Signed in with'}</dt>
-              <dd className="text-right text-ink">
-                {signInLabel(source, capabilities.authMode === 'dev_open', th)}
+              <dd data-testid="account-auth-method" className="text-right text-ink">
+                {signInLabel(whoAmI, capabilities, th)}
               </dd>
             </div>
           </dl>
           <div className="border-t border-line px-2.5 py-3">
             <ThemeSegmentedToggle showLabels size="sm" locale={th ? 'th' : 'en'} className="w-full [&>button]:flex-1" />
           </div>
-          {hasPassword || localSession ? (
+          {canChangePassword || canManageMfa || canSignOut ? (
             <div className="border-t border-line pt-2">
-              {hasPassword ? (
-                <>
-                  <button
-                    type="button"
-                    data-testid="btn-account-change-password"
-                    className={rowClass}
-                    onClick={() => {
-                      setOpen(false);
-                      setDialog('password');
-                    }}
-                  >
-                    <KeyRound className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                    {th ? 'เปลี่ยนรหัสผ่าน' : 'Change password'}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="btn-account-totp-mfa"
-                    className={rowClass}
-                    onClick={() => {
-                      setOpen(false);
-                      setDialog('two-step');
-                    }}
-                  >
-                    <ShieldCheck className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                    {th ? 'การยืนยันสองขั้นตอน' : 'Two-step verification'}
-                    <span className="ml-auto text-caption text-muted">{twoStepOn ? (th ? 'เปิด' : 'On') : (th ? 'ปิด' : 'Off')}</span>
-                  </button>
-                </>
+              {canChangePassword ? (
+                <button
+                  type="button"
+                  data-testid="btn-account-change-password"
+                  className={rowClass}
+                  onClick={() => {
+                    setOpen(false);
+                    setDialog('password');
+                  }}
+                >
+                  <KeyRound className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                  {th ? 'เปลี่ยนรหัสผ่าน' : 'Change password'}
+                </button>
               ) : null}
-              {localSession ? (
+              {canManageMfa ? (
+                <button
+                  type="button"
+                  data-testid="btn-account-totp-mfa"
+                  className={rowClass}
+                  onClick={() => {
+                    setOpen(false);
+                    setDialog('two-step');
+                  }}
+                >
+                  <ShieldCheck className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                  {th ? 'การยืนยันสองขั้นตอน' : 'Two-step verification'}
+                  <span className="ml-auto text-caption text-muted">
+                    {twoStepOn ? (th ? 'เปิด' : 'On') : th ? 'ปิด' : 'Off'}
+                  </span>
+                </button>
+              ) : null}
+              {canSignOut ? (
                 <button
                   type="button"
                   data-testid="btn-signout"
@@ -238,7 +326,7 @@ export function AccountMenu({
                   }}
                 >
                   <LogOut className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                  {signingOut ? (th ? 'กำลังออกจากระบบ…' : 'Signing out…') : (th ? 'ออกจากระบบ' : 'Sign out')}
+                  {signingOut ? (th ? 'กำลังออกจากระบบ…' : 'Signing out…') : th ? 'ออกจากระบบ' : 'Sign out'}
                 </button>
               ) : null}
             </div>
@@ -248,7 +336,12 @@ export function AccountMenu({
 
       {dialog === 'password' ? <ChangePasswordDialog locale={th ? 'th' : 'en'} onClose={() => setDialog(null)} /> : null}
       {dialog === 'two-step' ? (
-        <TwoStepDialog locale={th ? 'th' : 'en'} enabled={twoStepOn} onChange={setTwoStepOn} onClose={() => setDialog(null)} />
+        <TwoStepDialog
+          locale={th ? 'th' : 'en'}
+          enabled={twoStepOn}
+          onChange={setTwoStepOn}
+          onClose={() => setDialog(null)}
+        />
       ) : null}
     </div>
   );

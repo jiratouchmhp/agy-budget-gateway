@@ -64,6 +64,9 @@ export function SignInPath({
   const laptops = summary.data?.devicesAndKeysVisible ? summary.data.devicesByOs.reduce((n, d) => n + d.count, 0) : null;
   const usedToday = (summary.data?.devicesByLastSeen ?? []).some((d) => d.lastSeen === 'day' && d.count > 0);
 
+  const enabledExternal = sources.filter((s) => s.enabled && !isLocalProvider(s.provider));
+  const samlOnly = enabledExternal.length > 0 && enabledExternal.every((s) => s.provider === 'saml_sso');
+
   const steps: PathStep[] = [
     {
       id: 'source',
@@ -76,8 +79,8 @@ export function SignInPath({
       id: 'sync',
       icon: Users,
       label: 'Directory sync',
-      detail: !hasExternalSource ? 'Not needed' : paused ? 'Offboarding paused' : lastSync ? minutesText(interval) : 'Not run yet',
-      state: !hasExternalSource ? 'off' : paused || !lastSync ? 'attention' : 'ok',
+      detail: !hasExternalSource ? 'Not needed' : samlOnly ? 'On sign-in / SCIM' : paused ? 'Offboarding paused' : lastSync ? minutesText(interval) : 'Not run yet',
+      state: !hasExternalSource ? 'off' : samlOnly ? 'ok' : paused || !lastSync ? 'attention' : 'ok',
     },
     {
       id: 'roles',

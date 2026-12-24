@@ -1,9 +1,11 @@
 import { createContext, useContext } from 'react';
 import type {
+  AuthMethod,
   HierarchyTreeResponse,
   InboxCounts,
   OpsCapabilities,
   PortalWhoAmIResponse,
+  PublicLoginMethodsResponse,
   RolePermissionMatrixEntry,
   UserRole,
 } from '@agy/shared';
@@ -15,6 +17,12 @@ export interface Session {
   capabilities: OpsCapabilities;
   whoAmI: PortalWhoAmIResponse;
   health: HealthResponse | null;
+  /** Public sign-in posture & enabled OIDC/SAML providers from `/api/v1/auth/methods`. */
+  authMethods: PublicLoginMethodsResponse | null;
+  /** Authentication method that established the current session, if known. */
+  authMethod: AuthMethod | null;
+  /** Whether local platform email/password authentication is currently enabled. */
+  localAuthEnabled: boolean;
   /** The role in effect. Local development without sign-in behaves as an org admin. */
   role: UserRole | null;
   can: RolePermissionMatrixEntry;
@@ -33,7 +41,7 @@ export interface Session {
   inboxCounts: InboxCounts | null;
   refreshInbox: () => void;
 
-  /** Loads capabilities and the signed-in person again, for example after a settings change. */
+  /** Loads capabilities, auth methods, and the signed-in person again, for example after a settings change. */
   refresh: () => Promise<void>;
 
   setupFinished: boolean;

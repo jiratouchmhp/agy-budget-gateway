@@ -371,11 +371,20 @@ export async function bootstrapProductionData(
             starter.idp?.oidcClientId ||
             '',
           oidcGroupsClaim: starter.idp?.oidcGroupsClaim || 'groups',
+          samlEntityId: starter.idp?.samlEntityId ?? null,
+          samlSsoUrl: starter.idp?.samlSsoUrl ?? null,
+          samlCertificatePem:
+            starter.idp?.samlCertificatePem ?? starter.idp?.samlCertPem ?? null,
+          samlMetadataUrl: starter.idp?.samlMetadataUrl ?? null,
+          samlAllowIdpInitiated: starter.idp?.samlAllowIdpInitiated ?? false,
           unmappedUserPolicy: starter.idp?.unmappedUserPolicy ?? 'deny',
           roleManagementMode: 'platform_managed',
           defaultTeamId: starter.idp?.defaultTeamId ?? null,
           allowLocalSelfRegistration: starter.idp?.allowLocalSelfRegistration ?? false,
           bootstrapAdminRetired: false,
+          localAuthEnabled: true,
+          autoRedirectSso: false,
+          requireAdminMfa: false,
           syncIntervalMinutes: 15,
           lastSyncAt: null,
           autoOffboardEnabled: starter.idp?.autoOffboardEnabled ?? true,
@@ -534,6 +543,14 @@ export async function bootstrapProductionData(
             firstActiveTeam;
 
           let user = await repo.getUserByEmail(admin.email);
+          const isInitialBootstrapPasswordTarget =
+            Boolean(effectiveBootstrapAdminPassword) &&
+            (!effectiveBootstrapAdminEmail || admin.email === effectiveBootstrapAdminEmail);
+          const shouldForcePasswordChange =
+            isInitialBootstrapPasswordTarget &&
+            config.bootstrapForcePasswordChange === true &&
+            Boolean(config.bootstrapAdminPassword.trim());
+
           if (!user) {
             user = await repo.createUser({
               email: admin.email,
@@ -545,6 +562,7 @@ export async function bootstrapProductionData(
               status: 'active',
               idpProvider: activeProvider,
               idpSubject: `${activeProvider}:bootstrap:${admin.email}`,
+              mustChangePassword: shouldForcePasswordChange,
             });
             await repo.upsertBudgetPolicy('user', user.userId, {
               monthlyUsdLimit: admin.monthlyUsdLimit,
@@ -563,16 +581,16 @@ export async function bootstrapProductionData(
             });
           }
 
-          if (
-            effectiveBootstrapAdminPassword &&
-            (!effectiveBootstrapAdminEmail || admin.email === effectiveBootstrapAdminEmail)
-          ) {
+          if (isInitialBootstrapPasswordTarget) {
             const existingHash = await repo.getUserPasswordHashByEmail(admin.email);
             if (!existingHash) {
               await repo.setUserPasswordHash(
                 user.userId,
                 hashPassword(effectiveBootstrapAdminPassword),
               );
+              if (shouldForcePasswordChange && !user.mustChangePassword) {
+                await repo.setUserMustChangePassword(user.userId, true);
+              }
             }
           }
 

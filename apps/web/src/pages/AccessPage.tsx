@@ -7,6 +7,7 @@ import { AccessRolesView } from '../components/access/AccessRolesView';
 import { AccessSignInView } from '../components/access/AccessSignInView';
 import { AccessTokensView } from '../components/access/AccessTokensView';
 import { AccessWorkloadsView } from '../components/access/AccessWorkloadsView';
+import { consumeSsoTestResultFromBrowser, type SsoTestBannerResult } from '../components/access/signInData';
 import { PageBar } from '../components/ui/PageBar';
 import { ViewTabs } from '../components/ui/Page';
 import { useRoute } from '../router';
@@ -20,6 +21,9 @@ export function AccessPage() {
   const view = activeView(route) ?? views[0]?.id ?? 'sources';
   const isAdmin = !role || role === 'org_admin' || role === 'bu_admin';
 
+  const [ssoTestBanner, setSsoTestBanner] = useState<SsoTestBannerResult | null>(() =>
+    consumeSsoTestResultFromBrowser(),
+  );
   const [connectRequest, setConnectRequest] = useState(0);
   /** The tab whose "add" form is open. */
   const [adding, setAdding] = useState<string | null>(null);
@@ -66,7 +70,11 @@ export function AccessPage() {
       ) : view === 'reviews' ? (
         <AccessReviewsView {...form('reviews')} />
       ) : (
-        <AccessSignInView connectWizardRequestNonce={connectRequest} />
+        <AccessSignInView
+          connectWizardRequestNonce={connectRequest}
+          ssoTestBanner={ssoTestBanner}
+          onDismissSsoTestBanner={() => setSsoTestBanner(null)}
+        />
       )}
     </div>
   );

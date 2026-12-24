@@ -113,6 +113,7 @@ import {
   type UpdateServiceAccountInput,
   type UpdateTeamInput,
   type UpdateUserInput,
+  type UnlinkedLocalUserSample,
   type UnmappedUserPolicy,
   type UpsertBillingPeriodClosureInput,
   type UpsertBudgetPolicyInput,
@@ -682,7 +683,30 @@ export interface RecordIdpLiveTestResultInput {
   sourceId?: string | null;
 }
 
+export interface RecordIdpSourceSsoVerificationInput {
+  verifiedAt?: string;
+  isOrgAdmin: boolean;
+  email: string;
+}
+
+export interface UserMfaState {
+  secretEnc: string | null;
+  enabled: boolean;
+  lastUsedStep: number | null;
+  recoveryCodeHashes: string[];
+}
+
+export interface UnlinkedLocalUsersAndDevicesSummary {
+  unlinkedLocalUsersCount: number;
+  unlinkedLocalUsersSample: UnlinkedLocalUserSample[];
+  unlinkedLocalDeviceCount: number;
+  unlinkedLocalUserIds: string[];
+}
+
 export type UpdateIdpSourcePatch = UpdateIdpSourceInput & {
+  lastVerifiedSsoAt?: string | null;
+  lastVerifiedAdminSsoAt?: string | null;
+  lastVerifiedAdminSsoEmail?: string | null;
   lastLiveTestAt?: string | null;
   lastLiveTestStatus?: IdpLiveTestStatus | null;
   lastLiveTestSummary?: string | null;
@@ -883,8 +907,18 @@ export interface ControlPlaneRepository {
   setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void>;
   bumpUserSessionVersion(userId: string): Promise<number>;
   getUserMfaSecret(userId: string): Promise<string | null>;
+  getUserMfaState(userId: string): Promise<UserMfaState | null>;
   updateUserMfa(userId: string, secretEnc: string | null, enabled: boolean): Promise<void>;
+  recordUserMfaUsedStep(userId: string, step: number): Promise<boolean>;
+  setUserMfaRecoveryCodes(userId: string, hashedCodes: string[]): Promise<void>;
+  consumeUserMfaRecoveryCode(userId: string, codeHash: string): Promise<boolean>;
+  clearUserMfa(userId: string): Promise<void>;
   setUserMustChangePassword(userId: string, flag: boolean): Promise<void>;
+  listUnlinkedLocalUsersAndDevices(
+    sampleLimit?: number,
+  ): Promise<UnlinkedLocalUsersAndDevicesSummary>;
+  bumpSessionVersionForUnlinkedLocalUsers(): Promise<number>;
+  isUserUnlinkedLocalOnly(userId: string): Promise<boolean>;
 
   // Budget Policies
   listBudgetPolicies(): Promise<BudgetPolicy[]>;
@@ -979,6 +1013,7 @@ export interface ControlPlaneRepository {
   upsertIdpConfig(
     input: UpdateIdpConfigInput & {
       lastSyncAt?: string | null;
+      lastVerifiedSsoAt?: string | null;
       lastVerifiedAdminSsoAt?: string | null;
       lastVerifiedAdminSsoEmail?: string | null;
       lastSyncMode?: string | null;
@@ -987,7 +1022,15 @@ export interface ControlPlaneRepository {
     },
   ): Promise<IdpConfig>;
   updateIdpConfigSyncDiagnostics(input: UpdateIdpSyncDiagnosticsInput): Promise<IdpConfig>;
-  recordVerifiedAdminSsoLogin(email: string, atIso?: string): Promise<IdpConfig>;
+  recordVerifiedAdminSsoLogin(
+    email: string,
+    atIso?: string,
+    sourceId?: string | null,
+  ): Promise<IdpConfig>;
+  recordIdpSourceSsoVerification(
+    sourceId: string,
+    input: RecordIdpSourceSsoVerificationInput,
+  ): Promise<IdpSourceConfig | null>;
   recordIdpLiveTestResult(input: RecordIdpLiveTestResultInput): Promise<IdpConfig>;
   listIdpSources(): Promise<IdpSourceConfig[]>;
   getIdpSource(sourceId: string): Promise<IdpSourceConfig | null>;
@@ -1418,13 +1461,23 @@ export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
     oidcScopes: '',
     oidcAcrValues: '',
     oidcCitizenIdClaim: '',
+    samlEntityId: null,
+    samlSsoUrl: null,
+    samlCertificatePem: null,
+    samlCertPem: null,
+    samlMetadataUrl: null,
+    samlAllowIdpInitiated: false,
     unmappedUserPolicy: 'deny',
     roleManagementMode: 'platform_managed',
     defaultTeamId: null,
     allowLocalSelfRegistration: false,
     bootstrapAdminRetired: false,
+    localAuthEnabled: true,
+    autoRedirectSso: false,
+    requireAdminMfa: false,
     syncIntervalMinutes: 15,
     lastSyncAt: nowIso,
+    lastVerifiedSsoAt: null,
     lastVerifiedAdminSsoAt: null,
     lastVerifiedAdminSsoEmail: null,
     lastSyncMode: null,
@@ -2109,6 +2162,8 @@ function mapIdpConfigRow(r: SqlRow): IdpConfig {
   const rawPolicy = toStr(r.unmapped_user_policy, 'deny');
   const unmappedUserPolicy: UnmappedUserPolicy =
     rawPolicy === 'jit_default_team' ? 'jit_default_team' : 'deny';
+  const retired = toBool(r.bootstrap_admin_retired);
+  const samlCert = toNullStr(r.saml_cert_pem);
   return {
     activeProvider: toStr(r.active_provider) as IdpProvider,
     entraTenantId: toStr(r.entra_tenant_id),
@@ -2126,13 +2181,23 @@ function mapIdpConfigRow(r: SqlRow): IdpConfig {
         : toStr(r.oidc_scopes),
     oidcAcrValues: toStr(r.oidc_acr_values, ''),
     oidcCitizenIdClaim: toStr(r.oidc_citizen_id_claim, ''),
+    samlEntityId: toNullStr(r.saml_entity_id),
+    samlSsoUrl: toNullStr(r.saml_sso_url),
+    samlCertificatePem: samlCert,
+    samlCertPem: samlCert,
+    samlMetadataUrl: toNullStr(r.saml_metadata_url),
+    samlAllowIdpInitiated: toBool(r.saml_allow_idp_initiated),
     unmappedUserPolicy,
     roleManagementMode: toIdpRoleManagementMode(r.role_management_mode),
     defaultTeamId: toNullStr(r.default_team_id),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
-    bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
+    bootstrapAdminRetired: retired,
+    localAuthEnabled: !retired,
+    autoRedirectSso: toBool(r.auto_redirect_sso),
+    requireAdminMfa: toBool(r.require_admin_mfa),
     syncIntervalMinutes: toNum(r.sync_interval_minutes, 15),
     lastSyncAt: toNullStr(r.last_sync_at),
+    lastVerifiedSsoAt: toNullStr(r.last_verified_sso_at),
     lastVerifiedAdminSsoAt: toNullStr(r.last_verified_admin_sso_at),
     lastVerifiedAdminSsoEmail: toNullStr(r.last_verified_admin_sso_email),
     lastSyncMode: toNullStr(r.last_sync_mode),
@@ -2156,6 +2221,7 @@ function mapIdpSourceRow(r: SqlRow): IdpSourceConfig {
   const rawPolicy = toStr(r.unmapped_user_policy, 'deny');
   const unmappedUserPolicy: UnmappedUserPolicy =
     rawPolicy === 'jit_default_team' ? 'jit_default_team' : 'deny';
+  const samlCert = toNullStr(r.saml_certificate_pem);
   return {
     sourceId: toStr(r.source_id),
     name: toStr(r.name),
@@ -2178,7 +2244,10 @@ function mapIdpSourceRow(r: SqlRow): IdpSourceConfig {
     oidcCitizenIdClaim: toStr(r.oidc_citizen_id_claim),
     samlEntityId: toNullStr(r.saml_entity_id),
     samlSsoUrl: toNullStr(r.saml_sso_url),
-    samlCertificatePem: toNullStr(r.saml_certificate_pem),
+    samlCertificatePem: samlCert,
+    samlCertPem: samlCert,
+    samlMetadataUrl: toNullStr(r.saml_metadata_url),
+    samlAllowIdpInitiated: toBool(r.saml_allow_idp_initiated),
     clientSecretRef: toNullStr(r.client_secret_ref),
     scimEnabled: toBool(r.scim_enabled),
     scimTokenConfigured: Boolean(toNullStr(r.scim_token_hash)),
@@ -2188,6 +2257,9 @@ function mapIdpSourceRow(r: SqlRow): IdpSourceConfig {
     defaultTeamId: toNullStr(r.default_team_id),
     syncIntervalMinutes: Math.round(toNum(r.sync_interval_minutes, 15)),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
+    lastVerifiedSsoAt: toNullStr(r.last_verified_sso_at),
+    lastVerifiedAdminSsoAt: toNullStr(r.last_verified_admin_sso_at),
+    lastVerifiedAdminSsoEmail: toNullStr(r.last_verified_admin_sso_email),
     lastLiveTestAt: toNullStr(r.last_live_test_at),
     lastLiveTestStatus: toIdpLiveTestStatus(r.last_live_test_status),
     lastLiveTestSummary: toNullStr(r.last_live_test_summary),
@@ -2828,6 +2900,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         password_hash            TEXT,
         mfa_secret_enc           TEXT,
         mfa_enabled              INTEGER NOT NULL DEFAULT 0,
+        mfa_last_used_step       INTEGER,
+        mfa_recovery_codes_json  TEXT,
         must_change_password     INTEGER NOT NULL DEFAULT 0,
         citizen_id_hash          TEXT,
         authoritative_source_id  TEXT,
@@ -2861,13 +2935,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         oidc_scopes                    TEXT NOT NULL DEFAULT '',
         oidc_acr_values                TEXT NOT NULL DEFAULT '',
         oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
+        saml_entity_id                 TEXT,
+        saml_sso_url                   TEXT,
+        saml_cert_pem                  TEXT,
+        saml_metadata_url              TEXT,
+        saml_allow_idp_initiated       INTEGER NOT NULL DEFAULT 0,
         unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
         role_management_mode           TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
         default_team_id                TEXT,
         allow_local_self_registration  INTEGER NOT NULL DEFAULT 0,
         bootstrap_admin_retired        INTEGER NOT NULL DEFAULT 0,
+        auto_redirect_sso              INTEGER NOT NULL DEFAULT 0,
+        require_admin_mfa              INTEGER NOT NULL DEFAULT 0,
         sync_interval_minutes          INTEGER NOT NULL DEFAULT 15,
         last_sync_at                   TEXT,
+        last_verified_sso_at           TEXT,
         last_verified_admin_sso_at     TEXT,
         last_verified_admin_sso_email  TEXT,
         last_sync_mode                 TEXT,
@@ -2906,6 +2988,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         saml_entity_id                TEXT,
         saml_sso_url                  TEXT,
         saml_certificate_pem          TEXT,
+        saml_metadata_url             TEXT,
+        saml_allow_idp_initiated      INTEGER NOT NULL DEFAULT 0,
         client_secret_ref             TEXT,
         scim_enabled                  INTEGER NOT NULL DEFAULT 0,
         scim_token_hash               TEXT,
@@ -2915,6 +2999,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         default_team_id               TEXT,
         sync_interval_minutes         INTEGER NOT NULL DEFAULT 15,
         auto_offboard_enabled         INTEGER NOT NULL DEFAULT 0,
+        last_verified_sso_at          TEXT,
+        last_verified_admin_sso_at    TEXT,
+        last_verified_admin_sso_email TEXT,
         last_live_test_at             TEXT,
         last_live_test_status         TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
         last_live_test_summary        TEXT,
@@ -3578,6 +3665,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!userCols.some((c) => toStr(c.name) === 'mfa_enabled')) {
       this.db.exec('ALTER TABLE users ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0;');
     }
+    if (!userCols.some((c) => toStr(c.name) === 'mfa_last_used_step')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN mfa_last_used_step INTEGER;');
+    }
+    if (!userCols.some((c) => toStr(c.name) === 'mfa_recovery_codes_json')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN mfa_recovery_codes_json TEXT;');
+    }
     if (!userCols.some((c) => toStr(c.name) === 'must_change_password')) {
       this.db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;');
     }
@@ -3793,6 +3886,23 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'role_management_mode',
         "ALTER TABLE idp_config ADD COLUMN role_management_mode TEXT NOT NULL DEFAULT 'platform_managed';",
       ],
+      [
+        'auto_redirect_sso',
+        'ALTER TABLE idp_config ADD COLUMN auto_redirect_sso INTEGER NOT NULL DEFAULT 0;',
+      ],
+      [
+        'require_admin_mfa',
+        'ALTER TABLE idp_config ADD COLUMN require_admin_mfa INTEGER NOT NULL DEFAULT 0;',
+      ],
+      ['saml_entity_id', 'ALTER TABLE idp_config ADD COLUMN saml_entity_id TEXT;'],
+      ['saml_sso_url', 'ALTER TABLE idp_config ADD COLUMN saml_sso_url TEXT;'],
+      ['saml_cert_pem', 'ALTER TABLE idp_config ADD COLUMN saml_cert_pem TEXT;'],
+      ['saml_metadata_url', 'ALTER TABLE idp_config ADD COLUMN saml_metadata_url TEXT;'],
+      [
+        'saml_allow_idp_initiated',
+        'ALTER TABLE idp_config ADD COLUMN saml_allow_idp_initiated INTEGER NOT NULL DEFAULT 0;',
+      ],
+      ['last_verified_sso_at', 'ALTER TABLE idp_config ADD COLUMN last_verified_sso_at TEXT;'],
     ];
     for (const [colName, alterSql] of idpMigrations) {
       if (!idpColNames.has(colName)) {
@@ -3823,6 +3933,23 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!idpSourceColNames.has('saml_certificate_pem')) {
       this.db.exec('ALTER TABLE idp_sources ADD COLUMN saml_certificate_pem TEXT;');
+    }
+    if (!idpSourceColNames.has('saml_metadata_url')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN saml_metadata_url TEXT;');
+    }
+    if (!idpSourceColNames.has('saml_allow_idp_initiated')) {
+      this.db.exec(
+        'ALTER TABLE idp_sources ADD COLUMN saml_allow_idp_initiated INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!idpSourceColNames.has('last_verified_sso_at')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN last_verified_sso_at TEXT;');
+    }
+    if (!idpSourceColNames.has('last_verified_admin_sso_at')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN last_verified_admin_sso_at TEXT;');
+    }
+    if (!idpSourceColNames.has('last_verified_admin_sso_email')) {
+      this.db.exec('ALTER TABLE idp_sources ADD COLUMN last_verified_admin_sso_email TEXT;');
     }
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_idp_sources_scim_hash ON idp_sources (scim_token_hash);',
@@ -4747,10 +4874,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.mustChangePassword !== undefined
         ? Boolean(input.mustChangePassword)
         : Boolean(existing.mustChangePassword);
+    const nextIdpProvider: IdpProvider = input.idpProvider ?? existing.idpProvider;
+    const nextIdpSubject = input.idpSubject?.trim() || existing.idpSubject;
     this.conn()
       .prepare(
         `UPDATE users
          SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, status_source = ?,
+             idp_provider = ?, idp_subject = ?,
              citizen_id_hash = ?, authoritative_source_id = ?, identity_conflict = ?,
              identity_conflict_detail = ?, must_change_password = ?, last_idp_sync_at = ?, updated_at = ?
          WHERE user_id = ?`,
@@ -4762,6 +4892,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.role ?? existing.role,
         input.status ?? existing.status,
         nextStatusSource,
+        nextIdpProvider,
+        nextIdpSubject,
         nextCitizenIdHash,
         nextAuthoritativeSourceId,
         nextIdentityConflict ? 1 : 0,
@@ -4840,17 +4972,112 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return row ? toNullStr(row.mfa_secret_enc) : null;
   }
 
+  public async getUserMfaState(userId: string): Promise<UserMfaState | null> {
+    const row = this.conn()
+      .prepare(
+        'SELECT mfa_secret_enc, mfa_enabled, mfa_last_used_step, mfa_recovery_codes_json FROM users WHERE user_id = ?',
+      )
+      .get(userId) as SqlRow | undefined;
+    if (!row) return null;
+    const rawHashes = parseJson<unknown[]>(row.mfa_recovery_codes_json, []);
+    const recoveryCodeHashes = Array.isArray(rawHashes)
+      ? rawHashes.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+      : [];
+    const lastUsedStep =
+      row.mfa_last_used_step === null || row.mfa_last_used_step === undefined
+        ? null
+        : Math.trunc(toNum(row.mfa_last_used_step));
+    return {
+      secretEnc: toNullStr(row.mfa_secret_enc),
+      enabled: toBool(row.mfa_enabled),
+      lastUsedStep,
+      recoveryCodeHashes,
+    };
+  }
+
   public async updateUserMfa(
     userId: string,
     secretEnc: string | null,
     enabled: boolean,
   ): Promise<void> {
     const now = new Date().toISOString();
+    const cleaned = toTrimmedNull(secretEnc);
+    if (!cleaned && !enabled) {
+      this.conn()
+        .prepare(
+          `UPDATE users
+           SET mfa_secret_enc = NULL, mfa_enabled = 0, mfa_last_used_step = NULL,
+               mfa_recovery_codes_json = NULL, updated_at = ?
+           WHERE user_id = ?`,
+        )
+        .run(now, userId);
+      return;
+    }
     this.conn()
       .prepare(
         'UPDATE users SET mfa_secret_enc = ?, mfa_enabled = ?, updated_at = ? WHERE user_id = ?',
       )
-      .run(toTrimmedNull(secretEnc), enabled ? 1 : 0, now, userId);
+      .run(cleaned, enabled ? 1 : 0, now, userId);
+  }
+
+  public async recordUserMfaUsedStep(userId: string, step: number): Promise<boolean> {
+    const safeStep = Math.trunc(step);
+    const now = new Date().toISOString();
+    const result = this.conn()
+      .prepare(
+        `UPDATE users
+         SET mfa_last_used_step = ?, updated_at = ?
+         WHERE user_id = ? AND (mfa_last_used_step IS NULL OR mfa_last_used_step < ?)`,
+      )
+      .run(safeStep, now, userId, safeStep);
+    return Number(result.changes) > 0;
+  }
+
+  public async setUserMfaRecoveryCodes(userId: string, hashedCodes: string[]): Promise<void> {
+    const now = new Date().toISOString();
+    const cleaned = hashedCodes.map((h) => h.trim()).filter(Boolean);
+    this.conn()
+      .prepare('UPDATE users SET mfa_recovery_codes_json = ?, updated_at = ? WHERE user_id = ?')
+      .run(cleaned.length > 0 ? JSON.stringify(cleaned) : null, now, userId);
+  }
+
+  public async consumeUserMfaRecoveryCode(userId: string, codeHash: string): Promise<boolean> {
+    const trimmed = codeHash.trim();
+    if (!trimmed) return false;
+    return this.withTransaction(async () => {
+      const state = await this.getUserMfaState(userId);
+      if (!state || state.recoveryCodeHashes.length === 0) {
+        return false;
+      }
+      const targetBuf = Buffer.from(trimmed, 'utf8');
+      let matchIdx = -1;
+      for (let i = 0; i < state.recoveryCodeHashes.length; i += 1) {
+        const candidateBuf = Buffer.from(state.recoveryCodeHashes[i], 'utf8');
+        if (
+          candidateBuf.length === targetBuf.length &&
+          crypto.timingSafeEqual(candidateBuf, targetBuf) &&
+          matchIdx === -1
+        ) {
+          matchIdx = i;
+        }
+      }
+      if (matchIdx < 0) return false;
+      const remaining = state.recoveryCodeHashes.filter((_, idx) => idx !== matchIdx);
+      await this.setUserMfaRecoveryCodes(userId, remaining);
+      return true;
+    });
+  }
+
+  public async clearUserMfa(userId: string): Promise<void> {
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `UPDATE users
+         SET mfa_secret_enc = NULL, mfa_enabled = 0, mfa_last_used_step = NULL,
+             mfa_recovery_codes_json = NULL, updated_at = ?
+         WHERE user_id = ?`,
+      )
+      .run(now, userId);
   }
 
   public async setUserMustChangePassword(userId: string, flag: boolean): Promise<void> {
@@ -4858,6 +5085,97 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare('UPDATE users SET must_change_password = ?, updated_at = ? WHERE user_id = ?')
       .run(flag ? 1 : 0, now, userId);
+  }
+
+  public async listUnlinkedLocalUsersAndDevices(
+    sampleLimit = 25,
+  ): Promise<UnlinkedLocalUsersAndDevicesSummary> {
+    const limit = Math.max(1, Math.min(200, Math.floor(sampleLimit)));
+    const unlinkedRows = this.conn()
+      .prepare(
+        `SELECT u.user_id, u.email, u.display_name, u.role
+         FROM users u
+         WHERE u.status = 'active'
+           AND u.idp_provider IN ('standalone_local', 'self_serve')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_identities ui
+             WHERE ui.user_id = u.user_id
+               AND ui.status = 'active'
+               AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+           )
+         ORDER BY CASE WHEN u.role = 'org_admin' THEN 0 ELSE 1 END, LOWER(u.email) ASC`,
+      )
+      .all() as SqlRow[];
+
+    const deviceCountRow = this.conn()
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM enrolled_devices d
+         INNER JOIN users u ON u.user_id = d.user_id
+         WHERE d.status = 'active'
+           AND u.status = 'active'
+           AND u.idp_provider IN ('standalone_local', 'self_serve')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_identities ui
+             WHERE ui.user_id = u.user_id
+               AND ui.status = 'active'
+               AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+           )`,
+      )
+      .get() as SqlRow | undefined;
+
+    return {
+      unlinkedLocalUsersCount: unlinkedRows.length,
+      unlinkedLocalUsersSample: unlinkedRows.slice(0, limit).map((r) => ({
+        userId: toStr(r.user_id),
+        email: toStr(r.email),
+        displayName: toStr(r.display_name),
+        role: toStr(r.role) as UserRole,
+      })),
+      unlinkedLocalDeviceCount: Math.max(0, Math.round(toNum(deviceCountRow?.cnt, 0))),
+      unlinkedLocalUserIds: unlinkedRows.map((r) => toStr(r.user_id)),
+    };
+  }
+
+  public async bumpSessionVersionForUnlinkedLocalUsers(): Promise<number> {
+    const now = new Date().toISOString();
+    const result = this.conn()
+      .prepare(
+        `UPDATE users
+         SET session_version = COALESCE(session_version, 1) + 1, updated_at = ?
+         WHERE idp_provider IN ('standalone_local', 'self_serve')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_identities ui
+             WHERE ui.user_id = users.user_id
+               AND ui.status = 'active'
+               AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+           )`,
+      )
+      .run(now);
+    return Number(result.changes);
+  }
+
+  public async isUserUnlinkedLocalOnly(userId: string): Promise<boolean> {
+    const row = this.conn()
+      .prepare(
+        `SELECT 1 AS ok
+         FROM users u
+         WHERE u.user_id = ?
+           AND u.idp_provider IN ('standalone_local', 'self_serve')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_identities ui
+             WHERE ui.user_id = u.user_id
+               AND ui.status = 'active'
+               AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+           )
+         LIMIT 1`,
+      )
+      .get(userId) as SqlRow | undefined;
+    return Boolean(row);
   }
 
   // -------------------------------------------------------------------------
@@ -6212,16 +6530,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   }
 
   private writeIdpConfigRow(next: IdpConfig): void {
+    const samlCert = toTrimmedNull(next.samlCertificatePem ?? next.samlCertPem);
     this.conn()
       .prepare(
         `INSERT INTO idp_config (
            id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
            gcp_client_id, gcp_domain, gcp_customer_id, oidc_issuer_url, oidc_client_id,
            oidc_groups_claim, oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           saml_entity_id, saml_sso_url, saml_cert_pem, saml_metadata_url, saml_allow_idp_initiated,
            unmapped_user_policy, default_team_id,
            allow_local_self_registration, bootstrap_admin_retired,
+           auto_redirect_sso, require_admin_mfa,
            sync_interval_minutes, last_sync_at,
-           last_verified_admin_sso_at, last_verified_admin_sso_email,
+           last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email,
            last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            account_linking_policy, multi_idp_conflict_policy, cross_source_offboard_policy,
@@ -6230,10 +6551,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            'default', ?, ?, ?, ?,
            ?, ?, ?, ?, ?,
            ?, ?, ?, ?,
+           ?, ?, ?, ?, ?,
            ?, ?,
            ?, ?,
            ?, ?,
            ?, ?,
+           ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
@@ -6253,12 +6576,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            oidc_scopes = excluded.oidc_scopes,
            oidc_acr_values = excluded.oidc_acr_values,
            oidc_citizen_id_claim = excluded.oidc_citizen_id_claim,
+           saml_entity_id = excluded.saml_entity_id,
+           saml_sso_url = excluded.saml_sso_url,
+           saml_cert_pem = excluded.saml_cert_pem,
+           saml_metadata_url = excluded.saml_metadata_url,
+           saml_allow_idp_initiated = excluded.saml_allow_idp_initiated,
            unmapped_user_policy = excluded.unmapped_user_policy,
            default_team_id = excluded.default_team_id,
            allow_local_self_registration = excluded.allow_local_self_registration,
            bootstrap_admin_retired = excluded.bootstrap_admin_retired,
+           auto_redirect_sso = excluded.auto_redirect_sso,
+           require_admin_mfa = excluded.require_admin_mfa,
            sync_interval_minutes = excluded.sync_interval_minutes,
            last_sync_at = excluded.last_sync_at,
+           last_verified_sso_at = excluded.last_verified_sso_at,
            last_verified_admin_sso_at = excluded.last_verified_admin_sso_at,
            last_verified_admin_sso_email = excluded.last_verified_admin_sso_email,
            last_sync_mode = excluded.last_sync_mode,
@@ -6288,12 +6619,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.oidcScopes ?? '',
         next.oidcAcrValues ?? '',
         next.oidcCitizenIdClaim ?? '',
+        toTrimmedNull(next.samlEntityId),
+        toTrimmedNull(next.samlSsoUrl),
+        samlCert,
+        toTrimmedNull(next.samlMetadataUrl),
+        next.samlAllowIdpInitiated ? 1 : 0,
         next.unmappedUserPolicy,
         next.defaultTeamId,
         next.allowLocalSelfRegistration ? 1 : 0,
         next.bootstrapAdminRetired ? 1 : 0,
+        next.autoRedirectSso ? 1 : 0,
+        next.requireAdminMfa ? 1 : 0,
         next.syncIntervalMinutes,
         next.lastSyncAt,
+        next.lastVerifiedSsoAt ?? null,
         next.lastVerifiedAdminSsoAt ?? null,
         next.lastVerifiedAdminSsoEmail ?? null,
         next.lastSyncMode ?? null,
@@ -6311,9 +6650,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       );
   }
 
-  private syncPrimaryIdpSourceFromConfig(cfg: IdpConfig): void {
+  private syncPrimaryIdpSourceFromConfig(
+    cfg: IdpConfig,
+    options?: { clearPrimaryVerification?: boolean },
+  ): void {
     const db = this.conn();
     const now = cfg.updatedAt || new Date().toISOString();
+    const samlCert = toTrimmedNull(cfg.samlCertificatePem ?? cfg.samlCertPem);
     const primaryRow =
       (db
         .prepare(
@@ -6339,8 +6682,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id, gcp_domain, gcp_customer_id,
            oidc_issuer_url, oidc_client_id, oidc_groups_claim,
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           saml_entity_id, saml_sso_url, saml_certificate_pem, saml_metadata_url, saml_allow_idp_initiated,
            allow_local_self_registration, unmapped_user_policy, role_management_mode, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
+           last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
            created_at, updated_at
@@ -6350,8 +6695,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
+           ?, ?, ?, ?, ?,
            ?, ?, ?, ?,
            ?, ?,
+           ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?, ?,
            ?, ?
@@ -6376,12 +6723,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         cfg.oidcScopes ?? '',
         cfg.oidcAcrValues ?? '',
         cfg.oidcCitizenIdClaim ?? '',
+        toTrimmedNull(cfg.samlEntityId),
+        toTrimmedNull(cfg.samlSsoUrl),
+        samlCert,
+        toTrimmedNull(cfg.samlMetadataUrl),
+        cfg.samlAllowIdpInitiated ? 1 : 0,
         cfg.allowLocalSelfRegistration ? 1 : 0,
         cfg.unmappedUserPolicy,
         cfg.roleManagementMode ?? 'platform_managed',
         cfg.defaultTeamId,
         cfg.syncIntervalMinutes,
         cfg.autoOffboardEnabled ? 1 : 0,
+        cfg.lastVerifiedSsoAt ?? null,
+        cfg.lastVerifiedAdminSsoAt ?? null,
+        cfg.lastVerifiedAdminSsoEmail ?? null,
         cfg.lastLiveTestAt ?? null,
         cfg.lastLiveTestStatus ?? null,
         cfg.lastLiveTestSummary ?? null,
@@ -6402,6 +6757,28 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         ? defaultSourceNameForProvider(cfg.activeProvider)
         : existing.name;
 
+    const nextSamlEntityId =
+      cfg.samlEntityId !== undefined ? toTrimmedNull(cfg.samlEntityId) : (existing.samlEntityId ?? null);
+    const nextSamlSsoUrl =
+      cfg.samlSsoUrl !== undefined ? toTrimmedNull(cfg.samlSsoUrl) : (existing.samlSsoUrl ?? null);
+    const nextSamlCert =
+      samlCert !== null || cfg.activeProvider === 'saml_sso'
+        ? samlCert
+        : (existing.samlCertificatePem ?? null);
+    const nextSamlMetadataUrl =
+      cfg.samlMetadataUrl !== undefined
+        ? toTrimmedNull(cfg.samlMetadataUrl)
+        : (existing.samlMetadataUrl ?? null);
+    const nextSamlAllowIdpInitiated =
+      cfg.samlAllowIdpInitiated ?? existing.samlAllowIdpInitiated ?? false;
+
+    const clearVerif = options?.clearPrimaryVerification === true;
+    const nextVerifiedSsoAt = clearVerif ? null : (existing.lastVerifiedSsoAt ?? null);
+    const nextVerifiedAdminSsoAt = clearVerif ? null : (existing.lastVerifiedAdminSsoAt ?? null);
+    const nextVerifiedAdminSsoEmail = clearVerif
+      ? null
+      : (existing.lastVerifiedAdminSsoEmail ?? null);
+
     db.prepare(
       `UPDATE idp_sources
        SET name = ?, provider = ?, is_primary = 1,
@@ -6409,8 +6786,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id = ?, gcp_domain = ?, gcp_customer_id = ?,
            oidc_issuer_url = ?, oidc_client_id = ?, oidc_groups_claim = ?,
            oidc_scopes = ?, oidc_acr_values = ?, oidc_citizen_id_claim = ?,
+           saml_entity_id = ?, saml_sso_url = ?, saml_certificate_pem = ?,
+           saml_metadata_url = ?, saml_allow_idp_initiated = ?,
            allow_local_self_registration = ?, unmapped_user_policy = ?, role_management_mode = ?, default_team_id = ?,
            sync_interval_minutes = ?, auto_offboard_enabled = ?,
+           last_verified_sso_at = ?, last_verified_admin_sso_at = ?, last_verified_admin_sso_email = ?,
            last_live_test_at = ?, last_live_test_status = ?, last_live_test_summary = ?,
            last_sync_at = ?, last_sync_mode = ?, last_sync_groups_discovered = ?,
            last_offboard_skipped_reason = ?, updated_at = ?
@@ -6430,12 +6810,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       cfg.oidcScopes ?? '',
       cfg.oidcAcrValues ?? '',
       cfg.oidcCitizenIdClaim ?? '',
+      nextSamlEntityId,
+      nextSamlSsoUrl,
+      nextSamlCert,
+      nextSamlMetadataUrl,
+      nextSamlAllowIdpInitiated ? 1 : 0,
       cfg.allowLocalSelfRegistration ? 1 : 0,
       cfg.unmappedUserPolicy,
       cfg.roleManagementMode ?? 'platform_managed',
       cfg.defaultTeamId,
       cfg.syncIntervalMinutes,
       cfg.autoOffboardEnabled ? 1 : 0,
+      nextVerifiedSsoAt,
+      nextVerifiedAdminSsoAt,
+      nextVerifiedAdminSsoEmail,
       cfg.lastLiveTestAt ?? null,
       cfg.lastLiveTestStatus ?? null,
       cfg.lastLiveTestSummary ?? null,
@@ -6448,12 +6836,39 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     );
   }
 
-  private syncIdpConfigFromPrimarySource(source: IdpSourceConfig): void {
+  private syncIdpConfigFromPrimarySource(
+    source: IdpSourceConfig,
+    options?: { clearedVerification?: boolean },
+  ): void {
     const row = this.conn()
       .prepare("SELECT * FROM idp_config WHERE id = 'default'")
       .get() as SqlRow | undefined;
     const now = source.updatedAt || new Date().toISOString();
     const current = row ? mapIdpConfigRow(row) : makeDefaultIdpConfig(now);
+    const samlCert = source.samlCertificatePem ?? source.samlCertPem ?? null;
+    let nextVerifiedSsoAt = source.lastVerifiedSsoAt ?? current.lastVerifiedSsoAt ?? null;
+    let nextVerifiedAdminSsoAt =
+      source.lastVerifiedAdminSsoAt ?? current.lastVerifiedAdminSsoAt ?? null;
+    let nextVerifiedAdminSsoEmail =
+      source.lastVerifiedAdminSsoEmail ?? current.lastVerifiedAdminSsoEmail ?? null;
+    if (options?.clearedVerification) {
+      const otherVerified = this.conn()
+        .prepare(
+          `SELECT last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email
+           FROM idp_sources
+           WHERE source_id <> ? AND enabled = 1 AND last_verified_admin_sso_at IS NOT NULL
+           ORDER BY last_verified_admin_sso_at DESC
+           LIMIT 1`,
+        )
+        .get(source.sourceId) as SqlRow | undefined;
+      nextVerifiedSsoAt = otherVerified ? toNullStr(otherVerified.last_verified_sso_at) : null;
+      nextVerifiedAdminSsoAt = otherVerified
+        ? toNullStr(otherVerified.last_verified_admin_sso_at)
+        : null;
+      nextVerifiedAdminSsoEmail = otherVerified
+        ? toNullStr(otherVerified.last_verified_admin_sso_email)
+        : null;
+    }
     const next: IdpConfig = {
       activeProvider: source.provider,
       entraTenantId: source.entraTenantId,
@@ -6468,16 +6883,26 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       oidcScopes: source.oidcScopes,
       oidcAcrValues: source.oidcAcrValues,
       oidcCitizenIdClaim: source.oidcCitizenIdClaim,
+      samlEntityId: source.samlEntityId ?? null,
+      samlSsoUrl: source.samlSsoUrl ?? null,
+      samlCertificatePem: samlCert,
+      samlCertPem: samlCert,
+      samlMetadataUrl: source.samlMetadataUrl ?? null,
+      samlAllowIdpInitiated: Boolean(source.samlAllowIdpInitiated),
       unmappedUserPolicy: source.unmappedUserPolicy,
       roleManagementMode:
         source.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
       defaultTeamId: source.defaultTeamId,
       allowLocalSelfRegistration: source.allowLocalSelfRegistration,
       bootstrapAdminRetired: current.bootstrapAdminRetired,
+      localAuthEnabled: !current.bootstrapAdminRetired,
+      autoRedirectSso: Boolean(current.autoRedirectSso),
+      requireAdminMfa: Boolean(current.requireAdminMfa),
       syncIntervalMinutes: source.syncIntervalMinutes,
       lastSyncAt: source.lastSyncAt,
-      lastVerifiedAdminSsoAt: current.lastVerifiedAdminSsoAt ?? null,
-      lastVerifiedAdminSsoEmail: current.lastVerifiedAdminSsoEmail ?? null,
+      lastVerifiedSsoAt: nextVerifiedSsoAt,
+      lastVerifiedAdminSsoAt: nextVerifiedAdminSsoAt,
+      lastVerifiedAdminSsoEmail: nextVerifiedAdminSsoEmail,
       lastSyncMode: source.lastSyncMode,
       lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
       lastOffboardSkippedReason: source.lastOffboardSkippedReason,
@@ -6512,6 +6937,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async upsertIdpConfig(
     input: UpdateIdpConfigInput & {
       lastSyncAt?: string | null;
+      lastVerifiedSsoAt?: string | null;
       lastVerifiedAdminSsoAt?: string | null;
       lastVerifiedAdminSsoEmail?: string | null;
       lastSyncMode?: string | null;
@@ -6525,20 +6951,93 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         .get() as SqlRow | undefined;
       const now = new Date().toISOString();
       const current = row ? mapIdpConfigRow(row) : makeDefaultIdpConfig(now);
+
+      const nextActiveProvider = input.activeProvider ?? current.activeProvider;
+      const nextEntraTenantId = input.entraTenantId ?? current.entraTenantId;
+      const nextEntraClientId = input.entraClientId ?? current.entraClientId;
+      const nextEntraIssuerUrl = input.entraIssuerUrl ?? current.entraIssuerUrl;
+      const nextGcpClientId = input.gcpClientId ?? current.gcpClientId;
+      const nextOidcIssuerUrl = input.oidcIssuerUrl ?? current.oidcIssuerUrl;
+      const nextOidcClientId = input.oidcClientId ?? current.oidcClientId;
+      const nextSamlEntityId =
+        input.samlEntityId !== undefined
+          ? toTrimmedNull(input.samlEntityId)
+          : (current.samlEntityId ?? null);
+      const nextSamlSsoUrl =
+        input.samlSsoUrl !== undefined
+          ? toTrimmedNull(input.samlSsoUrl)
+          : (current.samlSsoUrl ?? null);
+      const nextSamlCertPem =
+        input.samlCertificatePem !== undefined
+          ? toTrimmedNull(input.samlCertificatePem)
+          : input.samlCertPem !== undefined
+            ? toTrimmedNull(input.samlCertPem)
+            : (current.samlCertificatePem ?? current.samlCertPem ?? null);
+      const nextSamlMetadataUrl =
+        input.samlMetadataUrl !== undefined
+          ? toTrimmedNull(input.samlMetadataUrl)
+          : (current.samlMetadataUrl ?? null);
+      const nextSamlAllowIdpInitiated =
+        input.samlAllowIdpInitiated ?? Boolean(current.samlAllowIdpInitiated);
+
+      const routingOrCertChanged =
+        Boolean(row) &&
+        (nextActiveProvider !== current.activeProvider ||
+          nextEntraTenantId !== current.entraTenantId ||
+          nextEntraClientId !== current.entraClientId ||
+          nextEntraIssuerUrl !== current.entraIssuerUrl ||
+          nextGcpClientId !== current.gcpClientId ||
+          nextOidcIssuerUrl !== current.oidcIssuerUrl ||
+          nextOidcClientId !== current.oidcClientId ||
+          nextSamlEntityId !== (current.samlEntityId ?? null) ||
+          nextSamlSsoUrl !== (current.samlSsoUrl ?? null) ||
+          nextSamlCertPem !== (current.samlCertificatePem ?? current.samlCertPem ?? null) ||
+          nextSamlMetadataUrl !== (current.samlMetadataUrl ?? null));
+
+      const nextBootstrapAdminRetired =
+        input.localAuthEnabled !== undefined
+          ? !input.localAuthEnabled
+          : (input.bootstrapAdminRetired ?? current.bootstrapAdminRetired);
+
+      const nextLastVerifiedSsoAt =
+        routingOrCertChanged && input.lastVerifiedSsoAt === undefined
+          ? null
+          : input.lastVerifiedSsoAt !== undefined
+            ? input.lastVerifiedSsoAt
+            : (current.lastVerifiedSsoAt ?? null);
+      const nextLastVerifiedAdminSsoAt =
+        routingOrCertChanged && input.lastVerifiedAdminSsoAt === undefined
+          ? null
+          : input.lastVerifiedAdminSsoAt !== undefined
+            ? input.lastVerifiedAdminSsoAt
+            : (current.lastVerifiedAdminSsoAt ?? null);
+      const nextLastVerifiedAdminSsoEmail =
+        routingOrCertChanged && input.lastVerifiedAdminSsoEmail === undefined
+          ? null
+          : input.lastVerifiedAdminSsoEmail !== undefined
+            ? input.lastVerifiedAdminSsoEmail
+            : (current.lastVerifiedAdminSsoEmail ?? null);
+
       const next: IdpConfig = {
-        activeProvider: input.activeProvider ?? current.activeProvider,
-        entraTenantId: input.entraTenantId ?? current.entraTenantId,
-        entraClientId: input.entraClientId ?? current.entraClientId,
-        entraIssuerUrl: input.entraIssuerUrl ?? current.entraIssuerUrl,
-        gcpClientId: input.gcpClientId ?? current.gcpClientId,
+        activeProvider: nextActiveProvider,
+        entraTenantId: nextEntraTenantId,
+        entraClientId: nextEntraClientId,
+        entraIssuerUrl: nextEntraIssuerUrl,
+        gcpClientId: nextGcpClientId,
         gcpDomain: input.gcpDomain ?? current.gcpDomain,
         gcpCustomerId: input.gcpCustomerId ?? current.gcpCustomerId,
-        oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
-        oidcClientId: input.oidcClientId ?? current.oidcClientId,
+        oidcIssuerUrl: nextOidcIssuerUrl,
+        oidcClientId: nextOidcClientId,
         oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
         oidcScopes: input.oidcScopes ?? current.oidcScopes ?? '',
         oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
         oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
+        samlEntityId: nextSamlEntityId,
+        samlSsoUrl: nextSamlSsoUrl,
+        samlCertificatePem: nextSamlCertPem,
+        samlCertPem: nextSamlCertPem,
+        samlMetadataUrl: nextSamlMetadataUrl,
+        samlAllowIdpInitiated: nextSamlAllowIdpInitiated,
         unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
         roleManagementMode:
           input.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
@@ -6546,17 +7045,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
         allowLocalSelfRegistration:
           input.allowLocalSelfRegistration ?? current.allowLocalSelfRegistration,
-        bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
+        bootstrapAdminRetired: nextBootstrapAdminRetired,
+        localAuthEnabled: !nextBootstrapAdminRetired,
+        autoRedirectSso: input.autoRedirectSso ?? Boolean(current.autoRedirectSso),
+        requireAdminMfa: input.requireAdminMfa ?? Boolean(current.requireAdminMfa),
         syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
         lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
-        lastVerifiedAdminSsoAt:
-          input.lastVerifiedAdminSsoAt !== undefined
-            ? input.lastVerifiedAdminSsoAt
-            : (current.lastVerifiedAdminSsoAt ?? null),
-        lastVerifiedAdminSsoEmail:
-          input.lastVerifiedAdminSsoEmail !== undefined
-            ? input.lastVerifiedAdminSsoEmail
-            : (current.lastVerifiedAdminSsoEmail ?? null),
+        lastVerifiedSsoAt: nextLastVerifiedSsoAt,
+        lastVerifiedAdminSsoAt: nextLastVerifiedAdminSsoAt,
+        lastVerifiedAdminSsoEmail: nextLastVerifiedAdminSsoEmail,
         lastSyncMode:
           input.lastSyncMode !== undefined ? input.lastSyncMode : (current.lastSyncMode ?? null),
         lastSyncGroupsDiscovered:
@@ -6592,7 +7089,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       };
 
       this.writeIdpConfigRow(next);
-      this.syncPrimaryIdpSourceFromConfig(next);
+      this.syncPrimaryIdpSourceFromConfig(next, {
+        clearPrimaryVerification: routingOrCertChanged && input.lastVerifiedAdminSsoAt === undefined,
+      });
       return next;
     });
   }
@@ -6614,11 +7113,88 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async recordVerifiedAdminSsoLogin(
     email: string,
     atIso = new Date().toISOString(),
+    sourceId?: string | null,
   ): Promise<IdpConfig> {
-    await this.getIdpConfig();
-    return this.upsertIdpConfig({
-      lastVerifiedAdminSsoEmail: email.trim().toLowerCase(),
-      lastVerifiedAdminSsoAt: atIso,
+    const trimmedSourceId = sourceId?.trim() || null;
+    if (trimmedSourceId) {
+      await this.recordIdpSourceSsoVerification(trimmedSourceId, {
+        verifiedAt: atIso,
+        isOrgAdmin: true,
+        email,
+      });
+      return this.getIdpConfig();
+    }
+    return this.withTransaction(async () => {
+      await this.getIdpConfig();
+      const normalizedEmail = email.trim().toLowerCase();
+      const updatedCfg = await this.upsertIdpConfig({
+        lastVerifiedSsoAt: atIso,
+        lastVerifiedAdminSsoEmail: normalizedEmail,
+        lastVerifiedAdminSsoAt: atIso,
+      });
+      const db = this.conn();
+      const targetExternalSource = db
+        .prepare(
+          `SELECT source_id FROM idp_sources
+           WHERE enabled = 1 AND provider IN ('gcp_cloud_identity', 'entra_id', 'generic_oidc', 'saml_sso')
+           ORDER BY is_primary DESC, priority ASC, created_at ASC
+           LIMIT 1`,
+        )
+        .get() as SqlRow | undefined;
+      if (targetExternalSource) {
+        db.prepare(
+          `UPDATE idp_sources
+           SET last_verified_sso_at = ?, last_verified_admin_sso_at = ?,
+               last_verified_admin_sso_email = ?, updated_at = ?
+           WHERE source_id = ?`,
+        ).run(atIso, atIso, normalizedEmail, atIso, toStr(targetExternalSource.source_id));
+      }
+      return updatedCfg;
+    });
+  }
+
+  public async recordIdpSourceSsoVerification(
+    sourceId: string,
+    input: RecordIdpSourceSsoVerificationInput,
+  ): Promise<IdpSourceConfig | null> {
+    return this.withTransaction(async () => {
+      const existing = await this.getIdpSource(sourceId);
+      if (!existing) return null;
+      const verifiedAt = input.verifiedAt ?? new Date().toISOString();
+      const normalizedEmail = input.email.trim().toLowerCase();
+      const db = this.conn();
+
+      if (input.isOrgAdmin) {
+        db.prepare(
+          `UPDATE idp_sources
+           SET last_verified_sso_at = ?, last_verified_admin_sso_at = ?,
+               last_verified_admin_sso_email = ?, updated_at = ?
+           WHERE source_id = ?`,
+        ).run(verifiedAt, verifiedAt, normalizedEmail, verifiedAt, sourceId);
+
+        await this.getIdpConfig();
+        db.prepare(
+          `UPDATE idp_config
+           SET last_verified_sso_at = ?, last_verified_admin_sso_at = ?,
+               last_verified_admin_sso_email = ?, updated_at = ?
+           WHERE id = 'default'`,
+        ).run(verifiedAt, verifiedAt, normalizedEmail, verifiedAt);
+      } else {
+        db.prepare(
+          `UPDATE idp_sources
+           SET last_verified_sso_at = ?, updated_at = ?
+           WHERE source_id = ?`,
+        ).run(verifiedAt, verifiedAt, sourceId);
+
+        await this.getIdpConfig();
+        db.prepare(
+          `UPDATE idp_config
+           SET last_verified_sso_at = ?, updated_at = ?
+           WHERE id = 'default'`,
+        ).run(verifiedAt, verifiedAt);
+      }
+
+      return this.getIdpSource(sourceId);
     });
   }
 
@@ -6693,6 +7269,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         );
       }
 
+      const samlCert = toTrimmedNull(
+        input.samlCertificatePem ?? input.samlCertPem ?? null,
+      );
+
       db.prepare(
         `INSERT INTO idp_sources (
            source_id, name, provider, enabled, is_primary, priority,
@@ -6700,10 +7280,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id, gcp_domain, gcp_customer_id,
            oidc_issuer_url, oidc_client_id, oidc_groups_claim,
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
-           saml_entity_id, saml_sso_url, saml_certificate_pem,
+           saml_entity_id, saml_sso_url, saml_certificate_pem, saml_metadata_url, saml_allow_idp_initiated,
            client_secret_ref, scim_enabled,
            allow_local_self_registration, unmapped_user_policy, role_management_mode, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
+           last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
            created_at, updated_at
@@ -6713,10 +7294,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
-           ?, ?, ?,
+           ?, ?, ?, ?, ?,
            ?, ?,
            ?, ?, ?, ?,
            ?, ?,
+           ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?, ?,
            ?, ?
@@ -6743,7 +7325,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.oidcCitizenIdClaim ?? '',
         toTrimmedNull(input.samlEntityId),
         toTrimmedNull(input.samlSsoUrl),
-        toTrimmedNull(input.samlCertificatePem),
+        samlCert,
+        toTrimmedNull(input.samlMetadataUrl),
+        (input.samlAllowIdpInitiated ?? false) ? 1 : 0,
         toTrimmedNull(input.clientSecretRef),
         (input.scimEnabled ?? false) ? 1 : 0,
         (input.allowLocalSelfRegistration ?? false) ? 1 : 0,
@@ -6752,6 +7336,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.defaultTeamId ?? null,
         input.syncIntervalMinutes ?? 15,
         (input.autoOffboardEnabled ?? false) ? 1 : 0,
+        null,
+        null,
+        null,
         null,
         null,
         null,
@@ -6825,6 +7412,63 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           ? normalizeAllowedDomains(patch.allowedDomains)
           : existing.allowedDomains;
 
+      const nextProvider = patch.provider ?? existing.provider;
+      const nextEntraTenantId = patch.entraTenantId ?? existing.entraTenantId;
+      const nextEntraClientId = patch.entraClientId ?? existing.entraClientId;
+      const nextEntraIssuerUrl = patch.entraIssuerUrl ?? existing.entraIssuerUrl;
+      const nextGcpClientId = patch.gcpClientId ?? existing.gcpClientId;
+      const nextOidcIssuerUrl = patch.oidcIssuerUrl ?? existing.oidcIssuerUrl;
+      const nextOidcClientId = patch.oidcClientId ?? existing.oidcClientId;
+      const nextSamlEntityId =
+        patch.samlEntityId !== undefined
+          ? toTrimmedNull(patch.samlEntityId)
+          : (existing.samlEntityId ?? null);
+      const nextSamlSsoUrl =
+        patch.samlSsoUrl !== undefined
+          ? toTrimmedNull(patch.samlSsoUrl)
+          : (existing.samlSsoUrl ?? null);
+      const nextSamlCertPem =
+        patch.samlCertificatePem !== undefined
+          ? toTrimmedNull(patch.samlCertificatePem)
+          : patch.samlCertPem !== undefined
+            ? toTrimmedNull(patch.samlCertPem)
+            : (existing.samlCertificatePem ?? existing.samlCertPem ?? null);
+      const nextSamlMetadataUrl =
+        patch.samlMetadataUrl !== undefined
+          ? toTrimmedNull(patch.samlMetadataUrl)
+          : (existing.samlMetadataUrl ?? null);
+      const nextSamlAllowIdpInitiated =
+        patch.samlAllowIdpInitiated ?? Boolean(existing.samlAllowIdpInitiated);
+
+      const routingOrCertChanged =
+        nextProvider !== existing.provider ||
+        nextEntraTenantId !== existing.entraTenantId ||
+        nextEntraClientId !== existing.entraClientId ||
+        nextEntraIssuerUrl !== existing.entraIssuerUrl ||
+        nextGcpClientId !== existing.gcpClientId ||
+        nextOidcIssuerUrl !== existing.oidcIssuerUrl ||
+        nextOidcClientId !== existing.oidcClientId ||
+        nextSamlEntityId !== (existing.samlEntityId ?? null) ||
+        nextSamlSsoUrl !== (existing.samlSsoUrl ?? null) ||
+        nextSamlCertPem !== (existing.samlCertificatePem ?? existing.samlCertPem ?? null) ||
+        nextSamlMetadataUrl !== (existing.samlMetadataUrl ?? null);
+
+      const nextLastVerifiedSsoAt = routingOrCertChanged
+        ? null
+        : patch.lastVerifiedSsoAt !== undefined
+          ? patch.lastVerifiedSsoAt
+          : (existing.lastVerifiedSsoAt ?? null);
+      const nextLastVerifiedAdminSsoAt = routingOrCertChanged
+        ? null
+        : patch.lastVerifiedAdminSsoAt !== undefined
+          ? patch.lastVerifiedAdminSsoAt
+          : (existing.lastVerifiedAdminSsoAt ?? null);
+      const nextLastVerifiedAdminSsoEmail = routingOrCertChanged
+        ? null
+        : patch.lastVerifiedAdminSsoEmail !== undefined
+          ? patch.lastVerifiedAdminSsoEmail
+          : (existing.lastVerifiedAdminSsoEmail ?? null);
+
       db.prepare(
         `UPDATE idp_sources
          SET name = ?, provider = ?, enabled = ?, is_primary = ?, priority = ?,
@@ -6833,43 +7477,41 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              oidc_issuer_url = ?, oidc_client_id = ?, oidc_groups_claim = ?,
              oidc_scopes = ?, oidc_acr_values = ?, oidc_citizen_id_claim = ?,
              saml_entity_id = ?, saml_sso_url = ?, saml_certificate_pem = ?,
+             saml_metadata_url = ?, saml_allow_idp_initiated = ?,
              client_secret_ref = ?, scim_enabled = ?,
              allow_local_self_registration = ?, unmapped_user_policy = ?, role_management_mode = ?, default_team_id = ?,
              sync_interval_minutes = ?, auto_offboard_enabled = ?,
+             last_verified_sso_at = ?, last_verified_admin_sso_at = ?, last_verified_admin_sso_email = ?,
              last_live_test_at = ?, last_live_test_status = ?, last_live_test_summary = ?,
              last_sync_at = ?, last_sync_mode = ?, last_sync_groups_discovered = ?,
              last_offboard_skipped_reason = ?, updated_at = ?
          WHERE source_id = ?`,
       ).run(
         patch.name ?? existing.name,
-        patch.provider ?? existing.provider,
+        nextProvider,
         (patch.enabled ?? existing.enabled) ? 1 : 0,
         nextIsPrimary ? 1 : 0,
         patch.priority ?? existing.priority,
         JSON.stringify(nextAllowedDomains),
-        patch.entraTenantId ?? existing.entraTenantId,
-        patch.entraClientId ?? existing.entraClientId,
-        patch.entraIssuerUrl ?? existing.entraIssuerUrl,
-        patch.gcpClientId ?? existing.gcpClientId,
+        nextEntraTenantId,
+        nextEntraClientId,
+        nextEntraIssuerUrl,
+        nextGcpClientId,
         patch.gcpDomain ?? existing.gcpDomain,
         patch.gcpCustomerId ?? existing.gcpCustomerId,
-        patch.oidcIssuerUrl ?? existing.oidcIssuerUrl,
-        patch.oidcClientId ?? existing.oidcClientId,
+        nextOidcIssuerUrl,
+        nextOidcClientId,
         patch.oidcGroupsClaim !== undefined
           ? patch.oidcGroupsClaim.trim() || 'groups'
           : existing.oidcGroupsClaim,
         patch.oidcScopes ?? existing.oidcScopes,
         patch.oidcAcrValues ?? existing.oidcAcrValues,
         patch.oidcCitizenIdClaim ?? existing.oidcCitizenIdClaim,
-        patch.samlEntityId !== undefined
-          ? toTrimmedNull(patch.samlEntityId)
-          : (existing.samlEntityId ?? null),
-        patch.samlSsoUrl !== undefined
-          ? toTrimmedNull(patch.samlSsoUrl)
-          : (existing.samlSsoUrl ?? null),
-        patch.samlCertificatePem !== undefined
-          ? toTrimmedNull(patch.samlCertificatePem)
-          : (existing.samlCertificatePem ?? null),
+        nextSamlEntityId,
+        nextSamlSsoUrl,
+        nextSamlCertPem,
+        nextSamlMetadataUrl,
+        nextSamlAllowIdpInitiated ? 1 : 0,
         patch.clientSecretRef !== undefined
           ? toTrimmedNull(patch.clientSecretRef)
           : (existing.clientSecretRef ?? null),
@@ -6880,6 +7522,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         patch.defaultTeamId !== undefined ? patch.defaultTeamId : existing.defaultTeamId,
         patch.syncIntervalMinutes ?? existing.syncIntervalMinutes,
         (patch.autoOffboardEnabled ?? existing.autoOffboardEnabled) ? 1 : 0,
+        nextLastVerifiedSsoAt,
+        nextLastVerifiedAdminSsoAt,
+        nextLastVerifiedAdminSsoEmail,
         patch.lastLiveTestAt !== undefined ? patch.lastLiveTestAt : existing.lastLiveTestAt,
         patch.lastLiveTestStatus !== undefined
           ? patch.lastLiveTestStatus
@@ -6901,7 +7546,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
       const updated = (await this.getIdpSource(sourceId))!;
       if (updated.isPrimary) {
-        this.syncIdpConfigFromPrimarySource(updated);
+        this.syncIdpConfigFromPrimarySource(updated, {
+          clearedVerification: routingOrCertChanged,
+        });
       } else if (promotedOtherId) {
         const promoted = await this.getIdpSource(promotedOtherId);
         if (promoted) {
@@ -6976,6 +7623,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
       const result = db.prepare('DELETE FROM idp_sources WHERE source_id = ?').run(sourceId);
 
+      const hadVerification = Boolean(
+        existing.lastVerifiedAdminSsoAt || existing.lastVerifiedSsoAt,
+      );
+
       if (nextPrimaryCandidate) {
         db.prepare('UPDATE idp_sources SET is_primary = 1, updated_at = ? WHERE source_id = ?').run(
           now,
@@ -6983,8 +7634,31 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         );
         const promoted = await this.getIdpSource(nextPrimaryCandidate.sourceId);
         if (promoted) {
-          this.syncIdpConfigFromPrimarySource(promoted);
+          this.syncIdpConfigFromPrimarySource(promoted, {
+            clearedVerification: hadVerification && !promoted.lastVerifiedAdminSsoAt,
+          });
         }
+      } else if (hadVerification) {
+        const otherVerified = db
+          .prepare(
+            `SELECT last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email
+             FROM idp_sources
+             WHERE enabled = 1 AND last_verified_admin_sso_at IS NOT NULL
+             ORDER BY last_verified_admin_sso_at DESC
+             LIMIT 1`,
+          )
+          .get() as SqlRow | undefined;
+        db.prepare(
+          `UPDATE idp_config
+           SET last_verified_sso_at = ?, last_verified_admin_sso_at = ?,
+               last_verified_admin_sso_email = ?, updated_at = ?
+           WHERE id = 'default'`,
+        ).run(
+          otherVerified ? toNullStr(otherVerified.last_verified_sso_at) : null,
+          otherVerified ? toNullStr(otherVerified.last_verified_admin_sso_at) : null,
+          otherVerified ? toNullStr(otherVerified.last_verified_admin_sso_email) : null,
+          now,
+        );
       }
 
       return Number(result.changes) > 0;

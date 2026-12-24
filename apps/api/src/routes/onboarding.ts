@@ -27,16 +27,20 @@ import {
 import { isExternalIdpProvider } from '../config.js';
 import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
 import { classifyModelBoundaries } from '../services/modelOnboardingService.js';
-import { hashPassword } from '../services/sessionAuth.js';
+import {
+  buildSessionCookieHeader,
+  createSessionToken,
+  hashPassword,
+} from '../services/sessionAuth.js';
 import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
   getAuthenticatedUser,
-  getIapIdentity,
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
   type AppServices,
 } from './context.js';
+import { evaluateAuthPostureReadiness, validateIdpConfigPostureSafety } from './identity.js';
 import { buildOpsCapabilities } from './models.js';
 
 const OnboardingSaveIdpExtendedSchema = OnboardingSaveIdpInputSchema.extend({
@@ -199,6 +203,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const input = parseOrReply(OnboardingSaveIdpExtendedSchema, req.body, reply);
     if (!input) return;
 
+    const samlCert =
+      input.samlCertificatePem !== undefined ? input.samlCertificatePem : input.samlCertPem;
     const idpConfig = await services.repo.upsertIdpConfig({
       activeProvider: input.activeProvider,
       entraTenantId: input.entraTenantId,
@@ -213,6 +219,13 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       oidcScopes: input.oidcScopes,
       oidcAcrValues: input.oidcAcrValues,
       oidcCitizenIdClaim: input.oidcCitizenIdClaim,
+      ...(input.samlEntityId !== undefined ? { samlEntityId: input.samlEntityId } : {}),
+      ...(input.samlSsoUrl !== undefined ? { samlSsoUrl: input.samlSsoUrl } : {}),
+      ...(samlCert !== undefined ? { samlCertificatePem: samlCert } : {}),
+      ...(input.samlMetadataUrl !== undefined ? { samlMetadataUrl: input.samlMetadataUrl } : {}),
+      ...(input.samlAllowIdpInitiated !== undefined
+        ? { samlAllowIdpInitiated: input.samlAllowIdpInitiated }
+        : {}),
       allowLocalSelfRegistration: input.allowLocalSelfRegistration,
       unmappedUserPolicy: input.unmappedUserPolicy,
       ...(input.roleManagementMode !== undefined
@@ -710,11 +723,18 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const authUser = getAuthenticatedUser(req);
     let idpConfig = await services.repo.getIdpConfig();
 
-    // ONB-07: Persist citizen OIDC claims if supplied during Step 4 completion
+    // ONB-07: Persist citizen OIDC claims & optional SAML 2.0 fields if supplied during Step 4 completion
+    const samlCert =
+      input.samlCertificatePem !== undefined ? input.samlCertificatePem : input.samlCertPem;
     if (
       input.oidcScopes !== undefined ||
       input.oidcAcrValues !== undefined ||
-      input.oidcCitizenIdClaim !== undefined
+      input.oidcCitizenIdClaim !== undefined ||
+      input.samlEntityId !== undefined ||
+      input.samlSsoUrl !== undefined ||
+      samlCert !== undefined ||
+      input.samlMetadataUrl !== undefined ||
+      input.samlAllowIdpInitiated !== undefined
     ) {
       idpConfig = await services.repo.upsertIdpConfig({
         ...(input.oidcScopes !== undefined ? { oidcScopes: input.oidcScopes } : {}),
@@ -722,45 +742,59 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         ...(input.oidcCitizenIdClaim !== undefined
           ? { oidcCitizenIdClaim: input.oidcCitizenIdClaim }
           : {}),
+        ...(input.samlEntityId !== undefined ? { samlEntityId: input.samlEntityId } : {}),
+        ...(input.samlSsoUrl !== undefined ? { samlSsoUrl: input.samlSsoUrl } : {}),
+        ...(samlCert !== undefined ? { samlCertificatePem: samlCert } : {}),
+        ...(input.samlMetadataUrl !== undefined ? { samlMetadataUrl: input.samlMetadataUrl } : {}),
+        ...(input.samlAllowIdpInitiated !== undefined
+          ? { samlAllowIdpInitiated: input.samlAllowIdpInitiated }
+          : {}),
       });
     }
 
-    // ONB-01: Safe Bootstrap Retirement Guard — refuse retirement until an org_admin has
-    // completed a verified SSO login AND an org_admin group mapping exists (or an active IAP
-    // org_admin exists in gcp_identity mode).
-    if (input.retireBootstrapAdmin === true && isExternalIdpProvider(idpConfig.activeProvider)) {
-      const [mappings, activeUsers] = await Promise.all([
-        services.repo.listIdpGroupMappings(),
-        services.repo.listUsers({ status: 'active' }),
-      ]);
-      const hasOrgAdminMapping = mappings.some(
-        (m) => m.idpProvider === idpConfig.activeProvider && m.assignedRole === 'org_admin',
-      );
-      const hasVerifiedAdminSso =
-        Boolean(idpConfig.lastVerifiedAdminSsoAt && idpConfig.lastVerifiedAdminSsoAt.trim()) &&
-        hasOrgAdminMapping;
-      const iapIdentity = getIapIdentity(req);
-      const hasActiveIapOrgAdmin =
-        services.config.authMode === 'gcp_identity' &&
-        activeUsers.some(
-          (u) =>
-            u.role === 'org_admin' &&
-            u.status === 'active' &&
-            (u.idpProvider === 'gcp_cloud_identity' ||
-              u.idpSubject.startsWith('iap:') ||
-              (iapIdentity !== undefined && u.email.toLowerCase() === iapIdentity.email.toLowerCase())),
-        );
-
-      if (!hasVerifiedAdminSso && !hasActiveIapOrgAdmin) {
+    // ONB-01: Safe Bootstrap Retirement / IdP-Only Guard aligned with platform_managed AND
+    // idp_group_mapped modes (supports both OIDC and SAML 2.0 via shared posture readiness evaluator).
+    const wantsDisableLocalAuth =
+      input.retireBootstrapAdmin === true || input.localAuthEnabled === false;
+    if (wantsDisableLocalAuth) {
+      const readiness = await evaluateAuthPostureReadiness(services, req);
+      if (
+        !isExternalIdpProvider(idpConfig.activeProvider) &&
+        readiness.enabledExternalSourceCount === 0
+      ) {
         return reply.code(409).send({
           error:
-            'Cannot retire bootstrap admin password until an org_admin completes a verified SSO login and at least one org_admin group mapping exists (or an active IAP org_admin exists in gcp_identity mode).',
+            'Cannot retire Platform Auth without an enabled external OIDC or SAML 2.0 identity provider.',
           code: 'SSO_ADMIN_UNVERIFIED',
+          blockers: readiness.blockers,
+        });
+      }
+      if (!readiness.canDisableLocalAuth) {
+        const firstError = readiness.blockers.find((b) => (b.severity ?? 'error') === 'error');
+        return reply.code(409).send({
+          error:
+            firstError?.message ??
+            'Cannot retire bootstrap admin password until an org_admin completes a verified SSO login on an enabled external IdP.',
+          code: 'SSO_ADMIN_UNVERIFIED',
+          blockers: readiness.blockers,
         });
       }
 
+      await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
       idpConfig = await services.repo.upsertIdpConfig({
         bootstrapAdminRetired: true,
+        localAuthEnabled: false,
+        allowLocalSelfRegistration: false,
+        ...(input.autoRedirectSso !== undefined && readiness.enabledExternalSourceCount === 1
+          ? { autoRedirectSso: input.autoRedirectSso }
+          : {}),
+        ...(input.requireAdminMfa !== undefined
+          ? { requireAdminMfa: input.requireAdminMfa }
+          : {}),
+      });
+    } else if (input.requireAdminMfa !== undefined) {
+      idpConfig = await services.repo.upsertIdpConfig({
+        requireAdminMfa: input.requireAdminMfa,
       });
     }
 
@@ -782,6 +816,24 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
           targetUser.userId,
           hashPassword(input.newAdminPassword),
         );
+        await services.repo.setUserMustChangePassword(targetUser.userId, false);
+        const nextSv = await services.repo.bumpUserSessionVersion(targetUser.userId);
+        if (authUser && authUser.userId === targetUser.userId) {
+          const rawProto = req.headers['x-forwarded-proto'];
+          const proto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
+            ?.split(',')[0]
+            ?.trim();
+          const secure =
+            services.config.nodeEnv === 'production' ||
+            proto === 'https' ||
+            req.protocol === 'https';
+          const rotatedToken = await createSessionToken(
+            { ...targetUser, sessionVersion: nextSv },
+            services.sessionSecret,
+            { authMethod: req.authContext?.authMethod ?? 'password' },
+          );
+          reply.header('Set-Cookie', buildSessionCookieHeader(rotatedToken, { secure }));
+        }
       }
     }
 
@@ -1272,7 +1324,27 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       );
     }
 
-    if (!dryRun) {
+      // Anti-lockout guard on tenant config import: NEVER allow config import to retire
+      // Platform Auth without passing post-patch verified org_admin SSO checks, and NEVER allow
+      // deconfiguring the last active external IdP while Platform Auth is already disabled.
+      if (cfg.idpConfig) {
+        const currentIdpCfg = await services.repo.getIdpConfig();
+        const safetyCheck = await validateIdpConfigPostureSafety(
+          services,
+          req,
+          currentIdpCfg,
+          cfg.idpConfig,
+        );
+        if (!safetyCheck.ok) {
+          return reply.code(safetyCheck.statusCode).send({
+            error: safetyCheck.error,
+            code: safetyCheck.code,
+            ...(safetyCheck.blockers ? { blockers: safetyCheck.blockers } : {}),
+          });
+        }
+      }
+
+      if (!dryRun) {
       const policiesToSync: BudgetPolicy[] = [];
 
       const updatedOpsSettings = await services.repo.withTransaction(async () => {
@@ -1477,7 +1549,18 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         }
 
         if (cfg.idpConfig) {
-          await services.repo.upsertIdpConfig(cfg.idpConfig);
+          const beforeImportIdp = await services.repo.getIdpConfig();
+          const disablingOnImport =
+            (cfg.idpConfig.bootstrapAdminRetired === true ||
+              cfg.idpConfig.localAuthEnabled === false) &&
+            !beforeImportIdp.bootstrapAdminRetired;
+          await services.repo.upsertIdpConfig({
+            ...cfg.idpConfig,
+            ...(disablingOnImport ? { allowLocalSelfRegistration: false } : {}),
+          });
+          if (disablingOnImport) {
+            await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
+          }
         }
 
         if (input.replaceIdpGroupMappings) {

@@ -25,6 +25,25 @@ export type AuthMode =
   | 'self_serve'
   | 'dev_open';
 
+/** Canonical 4-state enterprise authentication posture for login & admin controls. */
+export type AuthPostureMode = 'platform_only' | 'hybrid' | 'idp_only' | 'iap_enforced';
+
+/** Authentication method that established the current user session or API call. */
+export type AuthMethod =
+  | 'password'
+  | 'oidc'
+  | 'saml'
+  | 'iap'
+  | 'partner_sso'
+  | 'break_glass'
+  | 'pat';
+
+/** External SSO protocol exposed on the dynamic login page. */
+export type AuthLoginMethodProtocol = 'oidc' | 'saml' | 'iap';
+
+/** Privacy-preserving Home Realm Discovery routing recommendation. */
+export type AuthDiscoverStrategy = 'sso' | 'local' | 'choose';
+
 export type UnmappedUserPolicy = 'deny' | 'jit_default_team';
 
 export type IdpRoleManagementMode = 'platform_managed' | 'idp_group_mapped';
@@ -319,6 +338,8 @@ export interface UpdateUserInput {
   role?: UserRole;
   status?: UserStatus;
   statusSource?: UserStatusSource;
+  idpProvider?: IdpProvider;
+  idpSubject?: string;
   citizenIdHash?: string | null;
   authoritativeSourceId?: string | null;
   identityConflict?: boolean;
@@ -326,7 +347,14 @@ export interface UpdateUserInput {
   mustChangePassword?: boolean;
 }
 
-export type { DeleteBuInput, DeleteTeamInput, BulkAssignUsersInput } from './schemas.js';
+export type {
+  AdminSetUserPasswordInput,
+  SetUserPasswordInput,
+  ChangeOwnPasswordInput,
+  DeleteBuInput,
+  DeleteTeamInput,
+  BulkAssignUsersInput,
+} from './schemas.js';
 
 export interface BulkAssignUsersResponse {
   dryRun: boolean;
@@ -1218,13 +1246,23 @@ export interface IdpConfig {
   samlEntityId?: string | null;
   samlSsoUrl?: string | null;
   samlCertificatePem?: string | null;
+  samlCertPem?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAllowIdpInitiated?: boolean;
   unmappedUserPolicy: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId: string | null;
   allowLocalSelfRegistration: boolean;
   bootstrapAdminRetired: boolean;
+  /** Synchronized with `!bootstrapAdminRetired`; controls whether local password auth is permitted. */
+  localAuthEnabled?: boolean;
+  /** When true on a single-IdP `idp_only` deployment, `/login` auto-redirects to the primary SSO provider. */
+  autoRedirectSso?: boolean;
+  /** Require TOTP MFA for local `org_admin` password and break-glass logins. */
+  requireAdminMfa?: boolean;
   syncIntervalMinutes: number;
   lastSyncAt: string | null;
+  lastVerifiedSsoAt?: string | null;
   lastVerifiedAdminSsoAt?: string | null;
   lastVerifiedAdminSsoEmail?: string | null;
   lastSyncMode?: string | null;
@@ -1257,11 +1295,17 @@ export interface UpdateIdpConfigInput {
   samlEntityId?: string | null;
   samlSsoUrl?: string | null;
   samlCertificatePem?: string | null;
+  samlCertPem?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAllowIdpInitiated?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
   allowLocalSelfRegistration?: boolean;
   bootstrapAdminRetired?: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   syncIntervalMinutes?: number;
   lastLiveTestAt?: string | null;
   lastLiveTestStatus?: IdpLiveTestStatus | null;
@@ -1305,6 +1349,12 @@ export interface IdpSourceConfig {
   samlSsoUrl?: string | null;
   /** Optional SAML 2.0 IdP X.509 signing certificate in PEM format (used when provider === 'saml_sso'). */
   samlCertificatePem?: string | null;
+  /** Alias for `samlCertificatePem` (SAML 2.0 IdP X.509 signing certificate in PEM format). */
+  samlCertPem?: string | null;
+  /** Optional SAML 2.0 IdP metadata XML URL (used when provider === 'saml_sso'). */
+  samlMetadataUrl?: string | null;
+  /** Opt-in flag allowing IdP-initiated SAML assertions (defaults false for strict SP-initiated InResponseTo checks). */
+  samlAllowIdpInitiated?: boolean;
   /** Optional Secret Manager or env-var reference for this IdP source's OIDC client secret. */
   clientSecretRef?: string | null;
   /** Whether SCIM 2.0 push provisioning is enabled for this IdP source. */
@@ -1312,11 +1362,17 @@ export interface IdpSourceConfig {
   /** Computed flag indicating whether a SCIM bearer token hash is stored (never exposes hash). */
   scimTokenConfigured?: boolean;
   allowLocalSelfRegistration: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   unmappedUserPolicy: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId: string | null;
   syncIntervalMinutes: number;
   autoOffboardEnabled: boolean;
+  lastVerifiedSsoAt?: string | null;
+  lastVerifiedAdminSsoAt?: string | null;
+  lastVerifiedAdminSsoEmail?: string | null;
   lastLiveTestAt: string | null;
   lastLiveTestStatus: IdpLiveTestStatus | null;
   lastLiveTestSummary: string | null;
@@ -1327,6 +1383,9 @@ export interface IdpSourceConfig {
   createdAt: string;
   updatedAt: string;
 }
+
+/** Alias for `IdpSourceConfig`. */
+export type IdpSource = IdpSourceConfig;
 
 export interface CreateIdpSourceInput {
   sourceId?: string;
@@ -1351,9 +1410,15 @@ export interface CreateIdpSourceInput {
   samlEntityId?: string | null;
   samlSsoUrl?: string | null;
   samlCertificatePem?: string | null;
+  samlCertPem?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAllowIdpInitiated?: boolean;
   clientSecretRef?: string | null;
   scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
@@ -1383,14 +1448,23 @@ export interface UpdateIdpSourceInput {
   samlEntityId?: string | null;
   samlSsoUrl?: string | null;
   samlCertificatePem?: string | null;
+  samlCertPem?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAllowIdpInitiated?: boolean;
   clientSecretRef?: string | null;
   scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
   syncIntervalMinutes?: number;
   autoOffboardEnabled?: boolean;
+  lastVerifiedSsoAt?: string | null;
+  lastVerifiedAdminSsoAt?: string | null;
+  lastVerifiedAdminSsoEmail?: string | null;
   lastLiveTestAt?: string | null;
   lastLiveTestStatus?: IdpLiveTestStatus | null;
   lastLiveTestSummary?: string | null;
@@ -1521,12 +1595,16 @@ export interface TokenExchangeResponse {
 export interface PortalWhoAmIResponse {
   authenticated: boolean;
   authSource: PortalAuthSource;
+  authMethod?: AuthMethod;
   email: string | null;
   user: User | null;
   defaultTeamId: string | null;
   onboardingCompleted: boolean;
   canSelfEnroll: boolean;
 }
+
+/** Alias for `PortalWhoAmIResponse`. */
+export type WhoAmIResponse = PortalWhoAmIResponse;
 
 export interface SelfEnrollInput {
   email?: string;
@@ -1656,6 +1734,9 @@ export interface IdpSourceStatusItem {
   lastLiveTestAt: string | null;
   lastLiveTestStatus: IdpLiveTestStatus | null;
   lastLiveTestSummary: string | null;
+  lastVerifiedSsoAt?: string | null;
+  lastVerifiedAdminSsoAt?: string | null;
+  lastVerifiedAdminSsoEmail?: string | null;
   lastSyncAt: string | null;
   lastSyncMode: string | null;
   lastSyncGroupsDiscovered: number | null;
@@ -1673,6 +1754,7 @@ export interface IdpStatusSummary {
   statusDetail: string;
   remediation: string | null;
   authMode: AuthMode;
+  authPosture?: AuthPostureMode;
   deploymentProfile: DeploymentProfile;
   activeProvider: IdpProvider;
   primarySourceId: string | null;
@@ -1682,6 +1764,9 @@ export interface IdpStatusSummary {
   lastVerifiedAdminSsoAt: string | null;
   lastVerifiedAdminSsoEmail: string | null;
   bootstrapAdminRetired: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   oidcRedirectUri: string;
   controlPlaneServiceAccountEmail: string | null;
   sources: IdpSourceStatusItem[];
@@ -1751,6 +1836,9 @@ export interface IdpTestConnectionInput {
   samlEntityId?: string | null;
   samlSsoUrl?: string | null;
   samlCertificatePem?: string | null;
+  samlCertPem?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAllowIdpInitiated?: boolean;
   clientSecretRef?: string | null;
   scimEnabled?: boolean;
   allowLocalSelfRegistration?: boolean;
@@ -1764,6 +1852,9 @@ export interface IdpTestConnectionInput {
   sampleGroups?: string[];
   persistStatus?: boolean;
 }
+
+/** Alias for `IdpTestConnectionInput`. */
+export type IdpLiveTestInput = IdpTestConnectionInput;
 
 export interface IdpSyncCandidateConfig extends UpdateIdpConfigInput {
   provider?: IdpProvider;
@@ -2467,9 +2558,15 @@ export interface BootstrapIdpConfig {
   samlEntityId?: string | null;
   samlSsoUrl?: string | null;
   samlCertificatePem?: string | null;
+  samlCertPem?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAllowIdpInitiated?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
   defaultTeamId?: string | null;
   allowLocalSelfRegistration?: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   autoOffboardEnabled?: boolean;
 }
 
@@ -2501,11 +2598,22 @@ export interface EnabledOidcSourceSummary {
   name: string;
   provider: IdpProvider;
   isPrimary: boolean;
-  allowedDomains: string[];
+  allowedDomains?: string[];
+}
+
+export interface EnabledSsoSourceSummary {
+  sourceId: string;
+  name: string;
+  provider: IdpProvider;
+  protocol: 'oidc' | 'saml';
+  isPrimary: boolean;
+  startUrl: string;
+  allowedDomains?: string[];
 }
 
 export interface OpsCapabilities {
   authMode: AuthMode;
+  authPosture?: AuthPostureMode;
   seedMode: SeedMode;
   enableGatewaySimulator: boolean;
   liveGatewayConnected: boolean;
@@ -2513,7 +2621,7 @@ export interface OpsCapabilities {
   socViewerEnabled: boolean;
   billingExportConfigured: boolean;
   selfServeInviteRequired: boolean;
-  selfServeAllowedDomains: string[];
+  selfServeAllowedDomains?: string[];
   onboardingCompleted: boolean;
   activeIdpProvider: IdpProvider;
   oidcSsoReady: boolean;
@@ -2522,7 +2630,10 @@ export interface OpsCapabilities {
   roleManagementMode?: IdpRoleManagementMode;
   allowLocalSelfRegistration: boolean;
   bootstrapAdminRetired: boolean;
-  controlPlaneServiceAccountEmail: string | null;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  allowBootstrapRecovery?: boolean;
+  controlPlaneServiceAccountEmail?: string | null;
   /** Resolved GCP Project ID hosting Vertex AI PAYG / BigQuery telemetry (if configured). */
   gcpProjectId?: string | null;
   /** True when Source 3 (Direct Vertex AI PAYG Request-Response or Audit Sink BigQuery table) is configured. */
@@ -2574,6 +2685,8 @@ export interface OpsCapabilities {
   billingCycleStartDay?: number;
   deployedPromptAuditRetentionDays?: number;
   enabledOidcSources?: EnabledOidcSourceSummary[];
+  /** Unified enabled OIDC + SAML 2.0 SSO sources with ready-to-use `startUrl`. */
+  enabledSsoSources?: EnabledSsoSourceSummary[];
   /** How alert and report emails leave the platform. `none` means no email is sent. */
   emailTransport?: EmailTransport;
   /** SCIM address an outside identity provider can reach. Null when no outside caller can get through. */
@@ -2622,12 +2735,103 @@ export interface AuthRegisterInput {
 export interface AuthLoginInput {
   email: string;
   password: string;
+  totpCode?: string;
+  recoveryCode?: string;
 }
 
 export interface AuthSessionResponse {
   authenticated: true;
   user: User;
   onboardingCompleted: boolean;
+  authMethod?: AuthMethod;
+}
+
+export interface MfaSetupResponse {
+  secretBase32: string;
+  otpauthUri: string;
+  mfaEnabled: boolean;
+  recoveryCodes?: string[];
+}
+
+export type MfaEnrollResponse = MfaSetupResponse;
+
+export interface MfaVerifyResponse {
+  mfaEnabled: boolean;
+  recoveryCodes?: string[];
+}
+
+export interface AuthLoginMethodProvider {
+  sourceId: string;
+  name: string;
+  provider: IdpProvider;
+  protocol: AuthLoginMethodProtocol;
+  isPrimary: boolean;
+  startUrl: string;
+  domainCount: number;
+}
+
+export interface PublicLoginMethodsResponse {
+  authPosture: AuthPostureMode;
+  localAuthEnabled: boolean;
+  allowSelfRegistration: boolean;
+  onboardingCompleted: boolean;
+  autoRedirectSso: boolean;
+  iapProtected: boolean;
+  breakGlassAvailable: boolean;
+  hrdEnabled: boolean;
+  providers: AuthLoginMethodProvider[];
+  deviceFlowSupported: boolean;
+}
+
+export interface AuthDiscoverInput {
+  email: string;
+}
+
+export interface AuthDiscoverResponse {
+  strategy: AuthDiscoverStrategy;
+  provider?: AuthLoginMethodProvider;
+}
+
+export interface AuthPostureBlocker {
+  code: string;
+  message: string;
+  severity?: 'error' | 'warning';
+}
+
+export interface VerifiedAdminSsoSourceSummary {
+  sourceId: string;
+  name: string;
+  provider: IdpProvider;
+  verifiedAt: string;
+  verifiedEmail?: string | null;
+}
+
+export interface UnlinkedLocalUserSample {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+}
+
+export interface AuthPostureReadinessResponse {
+  currentPosture: AuthPostureMode;
+  localAuthEnabled: boolean;
+  autoRedirectSso: boolean;
+  requireAdminMfa?: boolean;
+  canDisableLocalAuth: boolean;
+  blockers: AuthPostureBlocker[];
+  verifiedAdminSsoSources: VerifiedAdminSsoSourceSummary[];
+  unlinkedLocalUsersCount: number;
+  unlinkedLocalUsersSample: UnlinkedLocalUserSample[];
+  unlinkedLocalDeviceCount: number;
+  breakGlassConfigured: boolean;
+  enabledExternalSourceCount: number;
+}
+
+export interface UpdateAuthPostureInput {
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
 }
 
 export interface RolePermissionEntry {
@@ -2720,9 +2924,18 @@ export interface OnboardingTestIdpResponse {
 
 export interface OnboardingCompleteInput {
   retireBootstrapAdmin?: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   allowPhase1StaticKeys?: boolean;
   gatewayPublicHost?: string;
   newAdminPassword?: string;
+  samlEntityId?: string | null;
+  samlSsoUrl?: string | null;
+  samlCertificatePem?: string | null;
+  samlCertPem?: string | null;
+  samlMetadataUrl?: string | null;
+  samlAllowIdpInitiated?: boolean;
 }
 
 export interface OnboardingTestBillingResponse {

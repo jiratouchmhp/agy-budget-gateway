@@ -12,7 +12,7 @@ Pay-As-You-Go Vertex AI avoids fixed Antigravity seat licenses, but teams still 
 - **No static API keys on laptops:** Authenticate workstations using short-lived `agy-connect` tokens or corporate mTLS certificates instead of storing static keys on disk.
 - **Live personal usage in IDE and terminal:** Show every user their daily spend, pool balance, and downgrade status in the VS Code sidebar, the `agy-connect` CLI, and **My usage** (`/me`).
 - **One gateway for all models:** Route Gemini 4, Model Garden partner and open-weight models, and custom-key external providers without redeploying the gateway, with live fallback chains on upstream errors.
-- **Enterprise and public-sector SSO:** Start with ready-to-use local accounts or connect Google Workspace, Microsoft Entra ID, Okta, Ping, ThaID, or partner portals with periodic directory sync, optional SCIM provisioning, platform-managed or group-mapped roles, and automatic offboarding.
+- **3-stage enterprise identity lifecycle (OIDC, SAML 2.0, and optional IAP):** Deploy Day 0 with Platform Auth (zero IdP/IAP setup required, forced first-login password rotation, and TOTP 2FA with recovery codes), connect Google Workspace, Microsoft Entra ID, Okta, Ping, ThaID, or SAML 2.0 in-place with zero redeploy and real interactive SSO login tests, then enforce IdP-Only with anti-lockout verification, Email-First Home Realm Discovery, automatic periodic offboarding, and audited SRE break-glass recovery.
 - **Role-based access control and Segregation of Duties:** Six aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `security_auditor`, `developer`) enforce strict Business Unit and team boundaries, prevent self-cap edits and self-approvals, and display live access rules under **Identity and access → Roles**.
 - **Inline PII protection and split analytics:** Redact sensitive prompts with Model Armor and separate metadata-only FinOps usage from encrypted SOC prompt audits in BigQuery.
 
@@ -85,7 +85,7 @@ Container images and client packages build remotely in Cloud Build, so you do no
 
 Choose either deployment path:
 
-1. **Quick Starter (Ready Admin, Zero Mock Data):** Asks only for GCP Project ID, Region, and Admin Email (`AUTH_MODE=local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, `MODE=multi_device`), with no Google Workspace Admin Console setup required up front:
+1. **Platform Auth First (Default, Zero IdP/IAP Prerequisites):** Start with local admin authentication (`AUTH_MODE=local_pilot`, `IDP_PROVIDER=standalone_local`, `ENABLE_CONTROL_PLANE_IAP=false`, `allowLocalSelfRegistration=false`). First sign-in rotates the one-time Secret Manager password and offers TOTP 2FA + backup recovery codes. Connect OIDC or SAML 2.0 IdPs later under **Identity and access → Sign-in** with zero redeploy, then switch to **IdP-Only**:
 
    ```bash
    make doctor
@@ -94,9 +94,9 @@ Choose either deployment path:
    make verify ENV=pilot
    ```
 
-2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` interactively and choose your IdP mode (or pass `--gcp-identity` / `--oidc`), or start with `--starter` and connect your corporate IdP later in the UI under **Identity and access → Sign-in**.
+2. **Opt-In Day-0 Cloud Run IAP or OIDC:** Run `./setup.sh` and pick `gcp_identity` (`--gcp-identity` enables `enable_control_plane_iap = true` for Google-Workspace-native IAP) or `oidc_sso` (`--oidc`).
 
-`./setup.sh` creates gitignored settings under `environments/pilot/`, and `make deploy` applies Terraform in an isolated environment workspace. See [Getting Started](docs/getting-started.md) for non-interactive and GitOps deployments.
+After rotating the Day-0 password or switching to **IdP-Only**, pass a Scoped Admin API Token (`AGY_PAT="pat_agy_..."`) to `make verify-prod ENV=prod` so automated checks keep working without password logins. `./setup.sh` creates gitignored settings under `environments/pilot/`, and `make deploy` applies Terraform in an isolated environment workspace. See [Getting Started](docs/getting-started.md) for non-interactive and GitOps deployments.
 
 | Target | Purpose |
 | :--- | :--- |
@@ -121,7 +121,7 @@ Pick the ingress, sizing, identity, and rollout profile that fits your organizat
 | :--- | :--- | :--- |
 | **Ingress** | `multi_device` (public Cloud Run HTTPS with optional IAP) or `internal_vpc` (private Internal HTTPS ALB over VPN/Interconnect) | [Infrastructure & Security](docs/infrastructure.md) |
 | **Sizing** | `pilot` (zonal SQL, 1 GiB Redis, 30-day SOC retention) or `ha_prod` (regional HA SQL, 4 GiB HA Redis, 90-day SOC retention) | [Infrastructure & Security](docs/infrastructure.md) |
-| **Identity & Offboarding** | Start standalone (`--starter`) or connect Google Cloud Identity/IAP, Entra ID, Okta/Ping/OIDC, ThaID, and Partner Portals; choose Platform-Managed or IdP Group-Mapped roles with automatic periodic offboarding | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
+| **Identity & Offboarding** | 3-stage lifecycle: Day-0 Platform Auth (forced password rotation + TOTP 2FA) → Hybrid OIDC/SAML 2.0 (Google Workspace, Entra ID, Okta, ThaID, SAML 2.0, zero redeploy) → IdP-Only (anti-lockout checks, Email-First HRD, optional auto-redirect, SRE break-glass); optional Google Cloud Run IAP opt-in (`enable_control_plane_iap = true`) | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
 | **RBAC & Governance** | 6 aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `security_auditor`, `developer`) with Segregation of Duties and a live **Identity and access → Roles** matrix | [Corporate Onboarding](docs/onboarding.md) |
 | **Client Rollout** | VS Code extension (`agy-connect.vsix`), signed macOS/Windows/Linux installers, Jamf/Intune/Linux MDM, corporate mTLS, or hosted browser IDE | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
 | **Shell-Script Safety** | Hosted `curl \| bash` and `irm \| iex` endpoints return HTTP 403 by default to prevent phishing; admins can opt in for internal pilots | [Citizen Programs](docs/citizen-programs.md), [Day-2 Operations](docs/operations.md) |

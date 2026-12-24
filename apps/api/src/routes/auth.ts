@@ -2,11 +2,17 @@ import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
+  AuthDiscoverInputSchema,
   AuthLoginInputSchema,
   AuthRegisterInputSchema,
   ChangeOwnPasswordInputSchema,
   DEFAULT_DOWNGRADE_MAP,
+  type AuthDiscoverResponse,
+  type AuthMethod,
   type AuthSessionResponse,
+  type MfaSetupResponse,
+  type MfaVerifyResponse,
+  type PublicLoginMethodsResponse,
   type PublicTeamOption,
 } from '@agy/shared';
 import {
@@ -27,11 +33,14 @@ import {
 } from '../services/sessionAuth.js';
 import {
   buildOtpauthUri,
-  decryptTotpSecret,
+  decryptTotpSecretWithConfig,
   encryptTotpSecret,
+  generateRecoveryCodes,
   generateTotpSecret,
+  hashRecoveryCode,
+  resolveMfaEncryptionKeys,
   validateLocalPasswordStrength,
-  verifyTotpCode,
+  verifyTotpCodeWithStep,
 } from '../services/totp.js';
 import {
   getAuthenticatedUser,
@@ -39,10 +48,12 @@ import {
   recordAdminAudit,
   type AppServices,
 } from './context.js';
-
-const AuthLoginWithMfaInputSchema = AuthLoginInputSchema.extend({
-  totpCode: z.string().trim().max(16).optional(),
-});
+import {
+  computeAuthPostureMode,
+  isLocalAuthEnabledForDeployment,
+  resolveEnabledSsoLoginProviders,
+  toPublicAuthLoginMethodProvider,
+} from './models.js';
 
 const MfaVerifyInputSchema = z
   .object({
@@ -59,10 +70,14 @@ const MfaDisableInputSchema = z
     password: z.string().min(1).max(128).optional(),
     totpCode: z.string().trim().min(6).max(16).optional(),
     code: z.string().trim().min(6).max(16).optional(),
+    recoveryCode: z.string().trim().min(6).max(64).optional(),
   })
-  .refine((d) => Boolean((d.currentPassword || d.password) && (d.totpCode || d.code)), {
-    message: 'currentPassword and totpCode are required',
-  });
+  .refine(
+    (d) => Boolean((d.currentPassword || d.password) && (d.totpCode || d.code || d.recoveryCode)),
+    {
+      message: 'currentPassword and totpCode (or recoveryCode) are required',
+    },
+  );
 
 function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
   if (nodeEnv === 'production') return true;
@@ -78,9 +93,121 @@ function timingSafeInviteCodeMatch(provided: string, expected: string): boolean 
 }
 
 export function registerAuthRoutes(app: FastifyInstance, services: AppServices): void {
-  // Public minimal list of active teams for the Self-Serve registration dropdown
-  // (exposes zero spend, budgets, or emails)
-  app.get('/api/v1/auth/teams', async () => {
+  // Public sign-in posture & enabled OIDC + SAML 2.0 providers (zero sensitive infra leaks)
+  app.get('/api/v1/auth/methods', async (_req, reply) => {
+    const [onboardingState, idpConfig, allSources, opsSettings] = await Promise.all([
+      services.repo.getOnboardingState(),
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+      services.repo.getOpsSettings(),
+    ]);
+
+    const resolvedProviders = resolveEnabledSsoLoginProviders(
+      idpConfig,
+      allSources,
+      services.config,
+    );
+    const providers = resolvedProviders.map(toPublicAuthLoginMethodProvider);
+    const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+    const authPosture = computeAuthPostureMode({
+      config: services.config,
+      localAuthEnabled,
+      enabledExternalSourceCount: providers.length,
+    });
+    const allowSelfRegistration = Boolean(
+      idpConfig.allowLocalSelfRegistration &&
+        localAuthEnabled &&
+        onboardingState.completed &&
+        isLocalAuthMode(services.config.authMode) &&
+        isStandaloneIdpProvider(idpConfig.activeProvider),
+    );
+    const autoRedirectSso =
+      Boolean(idpConfig.autoRedirectSso) && !localAuthEnabled && providers.length === 1;
+    const iapProtected =
+      services.config.trustIapHeaders || services.config.authMode === 'gcp_identity';
+    const breakGlassAvailable = services.config.allowBootstrapRecovery === true;
+    const hrdEnabled = providers.filter((p) => p.domainCount > 0).length >= 2;
+
+    const response: PublicLoginMethodsResponse = {
+      authPosture,
+      localAuthEnabled,
+      allowSelfRegistration,
+      onboardingCompleted: onboardingState.completed,
+      autoRedirectSso,
+      iapProtected,
+      breakGlassAvailable,
+      hrdEnabled,
+      providers,
+      deviceFlowSupported: opsSettings.zeroExposureBrokerEnabled !== false,
+    };
+
+    reply.header('Cache-Control', 'no-store');
+    return response;
+  });
+
+  // Public privacy-preserving Home Realm Discovery (domain-only routing, NEVER queries users table)
+  app.post('/api/v1/auth/discover', async (req, reply) => {
+    const input = parseOrReply(AuthDiscoverInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const atIdx = input.email.lastIndexOf('@');
+    const emailDomain = atIdx > 0 ? input.email.slice(atIdx + 1).trim().toLowerCase() : '';
+
+    const [idpConfig, allSources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+
+    const resolvedProviders = resolveEnabledSsoLoginProviders(
+      idpConfig,
+      allSources,
+      services.config,
+    );
+    const matchedProviders = emailDomain
+      ? resolvedProviders.filter((p) => p.routingDomains.includes(emailDomain))
+      : [];
+
+    const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+    let response: AuthDiscoverResponse;
+
+    if (matchedProviders.length === 1) {
+      response = {
+        strategy: 'sso',
+        provider: toPublicAuthLoginMethodProvider(matchedProviders[0]),
+      };
+    } else if (matchedProviders.length > 1) {
+      response = { strategy: 'choose' };
+    } else if (localAuthEnabled) {
+      response = { strategy: 'local' };
+    } else {
+      response = { strategy: 'choose' };
+    }
+
+    reply.header('Cache-Control', 'no-store');
+    return response;
+  });
+
+  // Public minimal list of active teams for the Self-Serve registration dropdown.
+  // Strictly gated: disabled unless self-registration + local auth + onboarding are ALL enabled.
+  app.get('/api/v1/auth/teams', async (_req, reply) => {
+    const [onboardingState, idpConfig] = await Promise.all([
+      services.repo.getOnboardingState(),
+      services.repo.getIdpConfig(),
+    ]);
+    const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+    if (
+      !(
+        idpConfig.allowLocalSelfRegistration === true &&
+        localAuthEnabled &&
+        onboardingState.completed === true
+      )
+    ) {
+      return reply.code(403).send({
+        error: 'SELF_REGISTRATION_DISABLED',
+        code: 'SELF_REGISTRATION_DISABLED',
+      });
+    }
+
     const [bus, teams] = await Promise.all([
       services.repo.listBusinessUnits(),
       services.repo.listTeams(),
@@ -100,8 +227,9 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
   });
 
   // Standalone Local Developer Registration
-  // Only permitted when onboardingCompleted === true, activeProvider is standalone_local/self_serve,
-  // allowLocalSelfRegistration === true, and authMode is local_pilot/self_serve.
+  // Only permitted when localAuthEnabled === true, onboardingCompleted === true,
+  // activeProvider is standalone_local/self_serve, allowLocalSelfRegistration === true,
+  // and authMode is local_pilot/self_serve.
   app.post('/api/v1/auth/register', async (req, reply) => {
     if (!isLocalAuthMode(services.config.authMode)) {
       return reply.code(403).send({
@@ -114,6 +242,14 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       services.repo.getOnboardingState(),
       services.repo.getIdpConfig(),
     ]);
+
+    if (!isLocalAuthEnabledForDeployment(services.config, idpConfig)) {
+      return reply.code(403).send({
+        error:
+          'Platform password authentication has been disabled. Sign in with your enterprise identity provider.',
+        code: 'LOCAL_AUTH_DISABLED',
+      });
+    }
 
     if (!onboardingState.completed) {
       return reply.code(403).send({
@@ -215,16 +351,19 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     });
     await services.repo.setUserPasswordHash(createdUser.userId, passwordHash);
 
+    const opsSettings = await services.repo.getOpsSettings();
     const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
-      monthlyUsdLimit: (await services.repo.getOpsSettings()).defaultUserMonthlyUsdLimit ?? 100,
-      dailyUsdLimit: (await services.repo.getOpsSettings()).defaultUserDailyUsdLimit ?? 25,
+      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
+      dailyUsdLimit: opsSettings.defaultUserDailyUsdLimit ?? 25,
       downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
       updatedBy: 'self-serve-register',
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
     await services.budgetEngine.syncUserIdentityToRedis(createdUser);
 
-    const token = await createSessionToken(createdUser, services.sessionSecret);
+    const token = await createSessionToken(createdUser, services.sessionSecret, {
+      authMethod: 'password',
+    });
     reply.header(
       'Set-Cookie',
       buildSessionCookieHeader(token, {
@@ -236,42 +375,36 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       authenticated: true,
       user: createdUser,
       onboardingCompleted: onboardingState.completed,
+      authMethod: 'password',
     };
     return reply.code(201).send(response);
   });
 
   // Email + Password Login:
-  // - Standalone Local (no IdP): active users with a password_hash sign in via email + password
-  // - Hybrid Transition (!bootstrapAdminRetired even with an OIDC IdP connected): local login works alongside SSO
-  // - IdP-Enforced (bootstrapAdminRetired === true or authMode === 'gcp_identity'): rejected with 403 unless ALLOW_BOOTSTRAP_RECOVERY=true
+  // - Stage 1 (platform_only) / Stage 2 (hybrid): active users with a password_hash sign in via email + password (+ TOTP/recovery code when MFA enabled)
+  // - Stage 3 (idp_only) / gcp_identity: rejected with 403 LOCAL_AUTH_DISABLED unless ALLOW_BOOTSTRAP_RECOVERY=true AND user is an active org_admin
   app.post('/api/v1/auth/login', async (req, reply) => {
     const allowBootstrapRecovery = services.config.allowBootstrapRecovery === true;
-
-    if (services.config.authMode === 'gcp_identity' && !allowBootstrapRecovery) {
-      return reply.code(403).send({
-        error: 'Password login is disabled when AUTH_MODE=gcp_identity. Sign in via Google Cloud Identity SSO.',
-        code: 'LOCAL_AUTH_DISABLED',
-      });
-    }
 
     const [onboardingState, idpConfig] = await Promise.all([
       services.repo.getOnboardingState(),
       services.repo.getIdpConfig(),
     ]);
 
-    const bootstrapRetiredActive = idpConfig.bootstrapAdminRetired === true;
-    const isRecoveryBypass =
-      allowBootstrapRecovery &&
-      (bootstrapRetiredActive || services.config.authMode === 'gcp_identity');
+    const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+    const isRecoveryBypass = allowBootstrapRecovery && !localAuthEnabled;
 
-    if (bootstrapRetiredActive && !allowBootstrapRecovery) {
+    if (!localAuthEnabled && !allowBootstrapRecovery) {
       return reply.code(403).send({
-        error: 'Local bootstrap password has been retired. Sign in with your enterprise IdP.',
-        code: 'BOOTSTRAP_ADMIN_RETIRED',
+        error:
+          services.config.authMode === 'gcp_identity'
+            ? 'Password login is disabled when AUTH_MODE=gcp_identity. Sign in via Google Cloud Identity SSO.'
+            : 'Platform password authentication has been disabled. Sign in with your enterprise IdP.',
+        code: 'LOCAL_AUTH_DISABLED',
       });
     }
 
-    const input = parseOrReply(AuthLoginWithMfaInputSchema, req.body, reply);
+    const input = parseOrReply(AuthLoginInputSchema, req.body, reply);
     if (!input) return;
 
     // SEC-08: Per-email brute-force lockout (5 failed attempts per 15 minutes)
@@ -306,8 +439,8 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     if (isRecoveryBypass && user.role !== 'org_admin') {
       return reply.code(403).send({
         error:
-          'Bootstrap recovery login is restricted strictly to organization administrators. Sign in with your enterprise IdP.',
-        code: 'BOOTSTRAP_ADMIN_RETIRED',
+          'Break-glass bootstrap recovery login is restricted strictly to organization administrators. Sign in with your enterprise IdP.',
+        code: 'LOCAL_AUTH_DISABLED',
       });
     }
 
@@ -318,31 +451,127 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    // Wave 3: Enforce RFC 6238 TOTP MFA before issuing session cookie when enabled
+    // Enforce RFC 6238 TOTP MFA with step-based replay defense & single-use recovery code fallback
     if (user.mfaEnabled) {
       const providedTotp = input.totpCode?.trim() ?? '';
-      if (!providedTotp) {
+      const providedRecovery = input.recoveryCode?.trim() ?? '';
+      if (!providedTotp && !providedRecovery) {
         return reply.code(401).send({
           authenticated: false,
           mfaRequired: true,
           code: 'MFA_REQUIRED',
-          error: 'Multi-factor authentication (TOTP) code is required',
+          error: 'MFA_REQUIRED',
+          message: 'Multi-factor authentication (TOTP or backup recovery code) is required',
         });
       }
-      const encSecret = await services.repo.getUserMfaSecret(user.userId);
-      const secretBase32 = encSecret
-        ? decryptTotpSecret(encSecret, services.sessionSecret)
-        : null;
-      if (!secretBase32 || !verifyTotpCode(secretBase32, providedTotp)) {
-        if (rateLimiter) {
-          await rateLimiter.recordFailure(emailFailBucket, 5, 900);
+
+      const mfaState = await services.repo.getUserMfaState(user.userId);
+      if (providedRecovery) {
+        let consumed = false;
+        try {
+          const codeHash = hashRecoveryCode(providedRecovery);
+          consumed = await services.repo.consumeUserMfaRecoveryCode(user.userId, codeHash);
+        } catch {
+          consumed = false;
         }
-        return reply.code(401).send({
-          authenticated: false,
-          mfaRequired: true,
-          code: 'INVALID_TOTP_CODE',
-          error: 'Invalid or expired TOTP verification code',
+        if (!consumed) {
+          if (rateLimiter) {
+            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
+          }
+          return reply.code(401).send({
+            authenticated: false,
+            mfaRequired: true,
+            code: 'INVALID_RECOVERY_CODE',
+            error: 'Invalid or already-used MFA recovery code',
+          });
+        }
+        try {
+          await services.repo.recordAdminAuditEvent({
+            actorEmail: user.email,
+            actorRole: user.role,
+            action: 'auth.mfa_recovery_code_used',
+            targetType: 'user',
+            targetId: user.userId,
+            buId: user.buId,
+            summary: `User '${user.email}' consumed a single-use MFA backup recovery code to sign in`,
+            afterJson: JSON.stringify({
+              userId: user.userId,
+              email: user.email,
+              clientIp: extractClientIp(req),
+            }),
+          });
+        } catch {
+          // Non-fatal audit write
+        }
+      } else {
+        const encSecret = mfaState?.secretEnc ?? null;
+        const { secretBase32, usedFallbackKey } = encSecret
+          ? decryptTotpSecretWithConfig(encSecret, services.config, services.sessionSecret)
+          : { secretBase32: null, usedFallbackKey: false };
+        if (!secretBase32) {
+          if (rateLimiter) {
+            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
+          }
+          return reply.code(401).send({
+            authenticated: false,
+            mfaRequired: true,
+            code: 'INVALID_TOTP_CODE',
+            error: 'Invalid or expired TOTP verification code',
+          });
+        }
+
+        const verification = verifyTotpCodeWithStep(secretBase32, providedTotp, {
+          lastUsedStep: mfaState?.lastUsedStep ?? null,
         });
+        if (verification.replayed) {
+          if (rateLimiter) {
+            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
+          }
+          return reply.code(401).send({
+            authenticated: false,
+            mfaRequired: true,
+            code: 'TOTP_CODE_REPLAYED',
+            error: 'This TOTP verification code was already used. Wait for the next 30-second code.',
+          });
+        }
+        if (!verification.valid || verification.matchedStep === null) {
+          if (rateLimiter) {
+            await rateLimiter.recordFailure(emailFailBucket, 5, 900);
+          }
+          return reply.code(401).send({
+            authenticated: false,
+            mfaRequired: true,
+            code: 'INVALID_TOTP_CODE',
+            error: 'Invalid or expired TOTP verification code',
+          });
+        }
+
+        const stepRecorded = await services.repo.recordUserMfaUsedStep(
+          user.userId,
+          verification.matchedStep,
+        );
+        if (!stepRecorded) {
+          return reply.code(401).send({
+            authenticated: false,
+            mfaRequired: true,
+            code: 'TOTP_CODE_REPLAYED',
+            error: 'This TOTP verification code was already used. Wait for the next 30-second code.',
+          });
+        }
+
+        // Opportunistically re-encrypt legacy SESSION_SECRET-encrypted MFA secret under MFA_ENCRYPTION_KEY
+        if (usedFallbackKey) {
+          try {
+            const { primaryKey } = resolveMfaEncryptionKeys(
+              services.config,
+              services.sessionSecret,
+            );
+            const reEncrypted = encryptTotpSecret(secretBase32, primaryKey);
+            await services.repo.updateUserMfa(user.userId, reEncrypted, true);
+          } catch {
+            // Non-fatal migration
+          }
+        }
       }
     }
 
@@ -350,7 +579,9 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       await rateLimiter.reset(emailFailBucket, 900);
     }
 
-    // ONB-01: Emit high-visibility admin audit log whenever ALLOW_BOOTSTRAP_RECOVERY=true bypasses retirement
+    const authMethod: AuthMethod = isRecoveryBypass ? 'break_glass' : 'password';
+
+    // ONB-01: Emit high-severity admin audit log whenever ALLOW_BOOTSTRAP_RECOVERY=true bypasses local auth disablement
     if (isRecoveryBypass) {
       req.log.warn(
         { email: user.email, userId: user.userId, clientIp: extractClientIp(req) },
@@ -363,11 +594,15 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
           action: 'auth.bootstrap_recovery_login',
           targetType: 'user',
           targetId: user.userId,
-          summary: `Emergency bootstrap recovery login used for org_admin '${user.email}' while bootstrapAdminRetired=${idpConfig.bootstrapAdminRetired} (ALLOW_BOOTSTRAP_RECOVERY=true)`,
+          buId: user.buId,
+          authSource: 'break_glass',
+          summary: `SECURITY ALERT: Emergency break-glass recovery login used for org_admin '${user.email}' while localAuthEnabled=false (ALLOW_BOOTSTRAP_RECOVERY=true)`,
           afterJson: JSON.stringify({
+            severity: 'high',
             allowBootstrapRecovery: true,
             bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
             authMode: services.config.authMode,
+            mfaUsed: Boolean(user.mfaEnabled),
             clientIp: extractClientIp(req),
           }),
         });
@@ -379,7 +614,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       }
     }
 
-    const token = await createSessionToken(user, services.sessionSecret);
+    const token = await createSessionToken(user, services.sessionSecret, { authMethod });
     reply.header(
       'Set-Cookie',
       buildSessionCookieHeader(token, {
@@ -387,10 +622,13 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       }),
     );
 
-    const response: AuthSessionResponse = {
+    const mustChangePassword = Boolean(user.mustChangePassword);
+    const response: AuthSessionResponse & { mustChangePassword: boolean } = {
       authenticated: true,
-      user,
+      user: { ...user, mustChangePassword },
+      mustChangePassword,
       onboardingCompleted: onboardingState.completed,
+      authMethod,
     };
     return reply.code(200).send(response);
   });
@@ -411,6 +649,21 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
+    const idpConfig = await services.repo.getIdpConfig();
+    const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+    const isBreakGlassAdmin =
+      req.authContext?.authMethod === 'break_glass' &&
+      services.config.allowBootstrapRecovery === true &&
+      authUser.role === 'org_admin';
+
+    if (!localAuthEnabled && !isBreakGlassAdmin) {
+      return reply.code(403).send({
+        error:
+          'Platform password authentication has been disabled. Manage your password in your enterprise IdP.',
+        code: 'LOCAL_AUTH_DISABLED',
+      });
+    }
+
     const input = parseOrReply(ChangeOwnPasswordInputSchema, req.body, reply);
     if (!input) return;
 
@@ -419,20 +672,6 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       return reply.code(400).send({
         error: passwordError,
         code: 'WEAK_PASSWORD',
-      });
-    }
-
-    const idpConfig = await services.repo.getIdpConfig();
-    if (services.config.authMode === 'gcp_identity') {
-      return reply.code(403).send({
-        error: 'Local password changes are disabled when AUTH_MODE=gcp_identity.',
-        code: 'LOCAL_AUTH_DISABLED',
-      });
-    }
-    if (idpConfig.bootstrapAdminRetired && !isLocalAuthMode(services.config.authMode)) {
-      return reply.code(403).send({
-        error: 'Local passwords have been retired. Manage your password in your enterprise IdP.',
-        code: 'BOOTSTRAP_ADMIN_RETIRED',
       });
     }
 
@@ -456,9 +695,11 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     await services.repo.setUserPasswordHash(authUser.userId, newHash);
     await services.repo.setUserMustChangePassword(authUser.userId, false);
     const nextSessionVersion = await services.repo.bumpUserSessionVersion(authUser.userId);
+    const preservedAuthMethod: AuthMethod = req.authContext?.authMethod ?? 'password';
     const rotatedToken = await createSessionToken(
       { ...authUser, sessionVersion: nextSessionVersion },
       services.sessionSecret,
+      { authMethod: preservedAuthMethod },
     );
     reply.header(
       'Set-Cookie',
@@ -476,6 +717,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         userId: authUser.userId,
         email: authUser.email,
         hasLocalPassword: true,
+        mustChangePassword: false,
       },
     });
 
@@ -522,7 +764,8 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     }
 
     const secretBase32 = generateTotpSecret();
-    const secretEnc = encryptTotpSecret(secretBase32, services.sessionSecret);
+    const { primaryKey } = resolveMfaEncryptionKeys(services.config, services.sessionSecret);
+    const secretEnc = encryptTotpSecret(secretBase32, primaryKey);
     await services.repo.updateUserMfa(authUser.userId, secretEnc, false);
 
     const otpauthUri = buildOtpauthUri({
@@ -531,15 +774,16 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       issuer: 'Antigravity AI Governance',
     });
 
-    reply.header('Cache-Control', 'no-store');
-    return reply.code(200).send({
+    const response: MfaSetupResponse = {
       secretBase32,
       otpauthUri,
       mfaEnabled: false,
-    });
+    };
+    reply.header('Cache-Control', 'no-store');
+    return reply.code(200).send(response);
   });
 
-  // Wave 3: Verify 6-digit TOTP code & activate MFA
+  // Wave 3: Verify 6-digit TOTP code, activate MFA & mint 8 single-use backup recovery codes (displayed once)
   app.post('/api/v1/auth/mfa/verify', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
     if (!authUser) {
@@ -566,40 +810,54 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         code: 'MFA_NOT_ENROLLED',
       });
     }
-    const secretBase32 = decryptTotpSecret(encSecret, services.sessionSecret);
+    const { secretBase32 } = decryptTotpSecretWithConfig(
+      encSecret,
+      services.config,
+      services.sessionSecret,
+    );
     if (!secretBase32) {
       return reply.code(500).send({
         error: 'Stored MFA secret could not be decrypted. Please re-enroll MFA.',
         code: 'MFA_SECRET_INVALID',
       });
     }
-    if (!verifyTotpCode(secretBase32, totpCode)) {
+    const verification = verifyTotpCodeWithStep(secretBase32, totpCode);
+    if (!verification.valid) {
       return reply.code(401).send({
         error: 'Invalid or expired TOTP verification code',
         code: 'INVALID_TOTP_CODE',
       });
     }
 
+    const recoveryCodes = generateRecoveryCodes();
+    const hashedCodes = recoveryCodes.map((c) => hashRecoveryCode(c));
+
     await services.repo.updateUserMfa(authUser.userId, encSecret, true);
+    await services.repo.setUserMfaRecoveryCodes(authUser.userId, hashedCodes);
 
     await recordAdminAudit(services, req, {
       action: 'auth.mfa_enabled',
       targetType: 'user',
       targetId: authUser.userId,
       buId: authUser.buId,
-      summary: `User '${authUser.email}' enabled local TOTP MFA`,
+      summary: `User '${authUser.email}' enabled local TOTP MFA (8 backup recovery codes issued)`,
       after: {
         userId: authUser.userId,
         email: authUser.email,
         mfaEnabled: true,
+        recoveryCodesCount: recoveryCodes.length,
       },
     });
 
+    const response: MfaVerifyResponse = {
+      mfaEnabled: true,
+      recoveryCodes,
+    };
     reply.header('Cache-Control', 'no-store');
-    return reply.code(200).send({ mfaEnabled: true });
+    return reply.code(200).send(response);
   });
 
-  // Wave 3: Disable TOTP MFA (requires current password + valid TOTP code)
+  // Wave 3: Disable TOTP MFA (requires current password + valid TOTP code or recovery code)
   app.post('/api/v1/auth/mfa/disable', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
     if (!authUser) {
@@ -619,6 +877,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     if (!input) return;
     const currentPassword = input.currentPassword ?? input.password ?? '';
     const totpCode = (input.totpCode ?? input.code ?? '').trim();
+    const recoveryCode = (input.recoveryCode ?? '').trim();
 
     const existingHash = await services.repo.getUserPasswordHashByEmail(authUser.email);
     if (!existingHash || !verifyPassword(currentPassword, existingHash)) {
@@ -628,23 +887,52 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const latestUser = await services.repo.getUser(authUser.userId);
-    const encSecret = await services.repo.getUserMfaSecret(authUser.userId);
-    if (!latestUser?.mfaEnabled || !encSecret) {
+    const mfaState = await services.repo.getUserMfaState(authUser.userId);
+    if (!mfaState?.enabled || !mfaState.secretEnc) {
       return reply.code(400).send({
         error: 'TOTP MFA is not currently enabled on this account',
         code: 'MFA_NOT_ENABLED',
       });
     }
-    const secretBase32 = decryptTotpSecret(encSecret, services.sessionSecret);
-    if (!secretBase32 || !verifyTotpCode(secretBase32, totpCode)) {
-      return reply.code(401).send({
-        error: 'Invalid or expired TOTP verification code',
-        code: 'INVALID_TOTP_CODE',
-      });
+
+    if (recoveryCode) {
+      let consumed = false;
+      try {
+        consumed = await services.repo.consumeUserMfaRecoveryCode(
+          authUser.userId,
+          hashRecoveryCode(recoveryCode),
+        );
+      } catch {
+        consumed = false;
+      }
+      if (!consumed) {
+        return reply.code(401).send({
+          error: 'Invalid or already-used MFA recovery code',
+          code: 'INVALID_RECOVERY_CODE',
+        });
+      }
+    } else {
+      const { secretBase32 } = decryptTotpSecretWithConfig(
+        mfaState.secretEnc,
+        services.config,
+        services.sessionSecret,
+      );
+      const verification = secretBase32
+        ? verifyTotpCodeWithStep(secretBase32, totpCode, {
+            lastUsedStep: mfaState.lastUsedStep,
+          })
+        : { valid: false, matchedStep: null, replayed: false };
+      if (!verification.valid) {
+        return reply.code(401).send({
+          error: verification.replayed
+            ? 'This TOTP verification code was already used. Wait for the next 30-second code.'
+            : 'Invalid or expired TOTP verification code',
+          code: verification.replayed ? 'TOTP_CODE_REPLAYED' : 'INVALID_TOTP_CODE',
+        });
+      }
     }
 
-    await services.repo.updateUserMfa(authUser.userId, null, false);
+    await services.repo.clearUserMfa(authUser.userId);
 
     await recordAdminAudit(services, req, {
       action: 'auth.mfa_disabled',

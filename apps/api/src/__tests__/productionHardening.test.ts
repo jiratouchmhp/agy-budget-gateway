@@ -589,6 +589,7 @@ describe('Production Hardening', () => {
 
       const { app } = await buildApp({
         nodeEnv: 'production',
+        authMode: 'dev_open',
         logLevel: 'silent',
         databaseUrl: '',
         sqlitePath: path.join(dir, 'prod.db'),
@@ -1522,7 +1523,8 @@ describe('Production Hardening', () => {
       });
 
       try {
-        // 1. Public capabilities & teams endpoints work unauthenticated
+        // 1. Public capabilities strips sensitive infra fields when unauthenticated;
+        //    /api/v1/auth/teams stays gated (403) before onboarding completes
         const capsRes = await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' });
         expect(capsRes.statusCode).toBe(200);
         const caps = OpsCapabilitiesSchema.parse(capsRes.json());
@@ -1530,14 +1532,14 @@ describe('Production Hardening', () => {
         expect(caps.seedMode).toBe('bootstrap');
         expect(caps.enableGatewaySimulator).toBe(false);
         expect(caps.selfServeInviteRequired).toBe(true);
-        expect(caps.selfServeAllowedDomains).toEqual(['corp.example']);
+        expect(caps.selfServeAllowedDomains).toBeUndefined();
         expect(caps.onboardingCompleted).toBe(false);
         expect(caps.activeIdpProvider).toBe('standalone_local');
         expect(caps.bootstrapAdminRetired).toBe(false);
 
-        const teamsRes = await app.inject({ method: 'GET', url: '/api/v1/auth/teams' });
-        expect(teamsRes.statusCode).toBe(200);
-        expect(teamsRes.json().teams.length).toBe(3);
+        const teamsPreOnboarding = await app.inject({ method: 'GET', url: '/api/v1/auth/teams' });
+        expect(teamsPreOnboarding.statusCode).toBe(403);
+        expect(teamsPreOnboarding.json().code).toBe('SELF_REGISTRATION_DISABLED');
 
         // Protected route rejected when unauthenticated
         const unauthOverview = await app.inject({ method: 'GET', url: '/api/v1/overview' });
@@ -1569,7 +1571,7 @@ describe('Production Hardening', () => {
         });
         expect(adminLogin.statusCode).toBe(200);
         expect(adminLogin.json().user.role).toBe('org_admin');
-        const adminCookie = extractSessionCookie(adminLogin.headers['set-cookie']);
+        let adminCookie = extractSessionCookie(adminLogin.headers['set-cookie']);
 
         const adminSoc = await app.inject({
           method: 'GET',
@@ -1728,7 +1730,7 @@ describe('Production Hardening', () => {
         expect(leadLogin.statusCode).toBe(200);
         expect(leadLogin.json().user.role).toBe('team_manager');
 
-        // Complete Onboarding & rotate standalone admin password
+        // Complete Onboarding & rotate standalone admin password (bumps sessionVersion & rotates cookie)
         const completeRes = await app.inject({
           method: 'POST',
           url: '/api/v1/onboarding/complete',
@@ -1738,6 +1740,9 @@ describe('Production Hardening', () => {
         expect(completeRes.statusCode).toBe(200);
         expect(completeRes.json().onboardingState.completed).toBe(true);
         expect(completeRes.json().onboardingState.completedBy).toBe('admin@corp.example');
+        const refreshedAdminCookie = extractSessionCookie(completeRes.headers['set-cookie']);
+        expect(refreshedAdminCookie).toContain('agy_session=');
+        adminCookie = refreshedAdminCookie;
 
         // Old admin password rejected, rotated password succeeds
         const oldAdminPass = await app.inject({
@@ -2777,7 +2782,7 @@ describe('Production Hardening', () => {
           },
         });
         expect(retiredLogin.statusCode).toBe(403);
-        expect(retiredLogin.json().code).toBe('BOOTSTRAP_ADMIN_RETIRED');
+        expect(retiredLogin.json().code).toBe('LOCAL_AUTH_DISABLED');
 
         // 2. OIDC PKCE Flow A: Mapped user logs in -> receives agy_session cookie with mapped role/team
         const startA = await app.inject({ method: 'GET', url: '/api/v1/auth/oidc/start' });
@@ -4417,8 +4422,17 @@ describe('Production Hardening', () => {
           'x-goog-authenticated-user-email': 'accounts.google.com:admin@company.example.com',
         };
 
-        // 1. Capabilities exposes resolved gcpProjectId from BQ_FINOPS_TABLE
-        const capRes = await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' });
+        // 1. Authenticated capabilities exposes resolved gcpProjectId from BQ_FINOPS_TABLE
+        //    while unauthenticated calls strip gcpProjectId
+        const unauthCapRes = await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' });
+        expect(unauthCapRes.statusCode).toBe(200);
+        expect(unauthCapRes.json().gcpProjectId).toBeUndefined();
+
+        const capRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/capabilities',
+          headers: adminHeaders,
+        });
         expect(capRes.statusCode).toBe(200);
         expect(capRes.json().gcpProjectId).toBe('acme-payg-prod');
 

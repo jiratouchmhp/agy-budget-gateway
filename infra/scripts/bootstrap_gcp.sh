@@ -16,6 +16,9 @@ resolve_model_armor_location() {
 }
 MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-$(resolve_model_armor_location "${REGION}")}"
 ENV_NAME="${ENV_NAME:-prod}"
+AUTH_MODE="${AUTH_MODE:-local_pilot}"
+OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-}"
+OIDC_CLIENT_SECRET_INITIAL="${OIDC_CLIENT_SECRET_INITIAL:-}"
 MODEL_ARMOR_TEMPLATE="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
 AR_REPO="${AR_REPO:-agy-governance}"
 # Pin to an immutable @sha256 digest in production (INFRA-06), e.g.:
@@ -346,12 +349,31 @@ seed_secret() {
   fi
 }
 
+ensure_secret_shell() {
+  local name="$1"
+  if ! gcloud secrets describe "${name}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
+    gcloud secrets create "${name}" --replication-policy="automatic" --project="${PROJECT_ID}" --quiet
+    echo "  Created optional secret shell ${name} (no version seeded yet)"
+  else
+    echo "  Secret shell ${name} already exists; skipping."
+  fi
+}
+
 seed_secret "agy-litellm-master-key-${ENV_NAME}" "sk-agy-master-$(openssl rand -hex 24)"
 seed_secret "agy-litellm-salt-key-${ENV_NAME}" "salt-$(openssl rand -hex 24)"
 seed_secret "agy-pg-password-${ENV_NAME}" "$(openssl rand -base64 24 | tr -d '\n')"
-# Seed a placeholder OIDC client secret version so Cloud Run starts cleanly out-of-the-box;
-# replace with your Entra ID / Google Cloud Identity client secret for production OIDC SSO.
-seed_secret "agy-oidc-client-secret-${ENV_NAME}" "${OIDC_CLIENT_SECRET_INITIAL:-placeholder-oidc-client-secret-replace-me}"
+# Optional OIDC client secret: only seed a version when explicitly provided or when Day-0 OIDC is configured.
+# In Platform-Auth-First mode (default AUTH_MODE=local_pilot with no Day-0 OIDC_CLIENT_ID), create only the
+# secret shell so no misleading placeholder secret is injected into Cloud Run before you connect an IdP.
+if [[ -n "${OIDC_CLIENT_SECRET_INITIAL}" ]]; then
+  seed_secret "agy-oidc-client-secret-${ENV_NAME}" "${OIDC_CLIENT_SECRET_INITIAL}"
+elif [[ "${AUTH_MODE}" == "oidc_sso" || -n "${OIDC_CLIENT_ID}" ]]; then
+  echo "  [WARN] OIDC configured without OIDC_CLIENT_SECRET_INITIAL; seeding backend-filtered placeholder for agy-oidc-client-secret-${ENV_NAME} so Cloud Run boots cleanly until replaced."
+  seed_secret "agy-oidc-client-secret-${ENV_NAME}" "placeholder-oidc-client-secret-replace-me"
+else
+  ensure_secret_shell "agy-oidc-client-secret-${ENV_NAME}"
+  echo "  [INFO] Skipping OIDC client secret version on Day 0 (Platform Auth First). Upload later when connecting OIDC, or use dedicated agy-idp-* secrets via Terraform idp_client_secret_ids."
+fi
 # Seed Control Plane session signing secret, initial bootstrap admin password, and optional
 # self-serve registration invite code (values are never printed to stdout).
 seed_secret "agy-session-secret-${ENV_NAME}" "$(openssl rand -hex 32)"
@@ -384,9 +406,10 @@ Bootstrap complete for project: ${PROJECT_ID} (region=${REGION}, model_armor=${M
 ================================================================================
 
 Pre-flight 1-time items:
-  1. Replace the placeholder Entra ID / Google Cloud Identity OIDC Client Secret (for production SSO) and roll a fresh Control Plane revision:
-     printf '%s' '<YOUR_OIDC_CLIENT_SECRET>' | gcloud secrets versions add agy-oidc-client-secret-${ENV_NAME} --data-file=- --project=${PROJECT_ID} --quiet
-     gcloud run services update agy-control-plane-${ENV_NAME} --region=${REGION} --project=${PROJECT_ID} --update-labels=secret-rev=\$(date +%s)
+  1. (Optional — Stage 2 when connecting an OIDC IdP such as Entra ID / Okta / Google OAuth)
+     Upload your IdP client secret to Secret Manager (either the built-in shell below or a dedicated
+     agy-idp-* secret listed in Terraform idp_client_secret_ids) and reference it via clientSecretRef in the UI:
+       printf '%s' '<YOUR_OIDC_CLIENT_SECRET>' | gcloud secrets versions add agy-oidc-client-secret-${ENV_NAME} --data-file=- --project=${PROJECT_ID} --quiet
   2. Enable 3P partner models (Anthropic Claude, OpenAI) in Vertex AI Model Garden console.
   3. Enable Data Access audit logs (DATA_READ / DATA_WRITE) for aiplatform.googleapis.com to verify Enterprise Gateway attribution.
 

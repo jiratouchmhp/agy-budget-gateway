@@ -1,18 +1,45 @@
 import crypto from 'node:crypto';
+import { sanitizeSecretValue, type AppConfig } from '../config.js';
 
 export const TOTP_DEFAULT_PERIOD = 30;
 export const TOTP_DEFAULT_DIGITS = 6;
 export const TOTP_DEFAULT_WINDOW = 1;
+export const MFA_RECOVERY_CODE_COUNT = 8;
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const BASE32_LOOKUP: Record<string, number> = Object.fromEntries(
   BASE32_ALPHABET.split('').map((ch, idx) => [ch, idx]),
 );
 
+// Unambiguous 32-character alphabet (no 0/O/1/I) for human-readable recovery codes (exact 5-bit uniform sampling)
+const RECOVERY_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const RECOVERY_CODE_HASH_PREFIX = 'agy-mfa-recovery-v1:';
+
 const TOTP_CIPHER_VERSION = 'v1';
 const TOTP_AAD = Buffer.from('agy-totp-secret-v1', 'utf8');
 const TOTP_HKDF_SALT = Buffer.from('agy-totp-aes256gcm-salt-v1', 'utf8');
 const TOTP_HKDF_INFO = Buffer.from('agy-totp-mfa-secret-key', 'utf8');
+
+export interface TotpVerifyOptions {
+  timestampMs?: number;
+  window?: number;
+  period?: number;
+  digits?: number;
+  /** Last accepted TOTP time step for this user; any match with `step <= lastUsedStep` is rejected as replay. */
+  lastUsedStep?: number | null;
+}
+
+export interface TotpVerificationResult {
+  valid: boolean;
+  matchedStep: number | null;
+  replayed: boolean;
+}
+
+export interface RecoveryCodeConsumeResult {
+  matched: boolean;
+  matchedHash: string | null;
+  remainingHashes: string[];
+}
 
 /**
  * Encodes raw bytes as unpadded RFC 4648 Base32 uppercase characters.
@@ -136,41 +163,40 @@ export function generateTotpCode(
 
 /**
  * Verifies a 6-digit (or configured digit length) RFC 6238 TOTP code within a ±window step tolerance
- * (default ±1 step = ±30s) using constant-time comparison.
+ * (default ±1 step = ±30s) using constant-time comparison and returns the matched TOTP time step
+ * so callers can enforce replay protection (`step <= user.mfaLastUsedStep`).
  */
-export function verifyTotpCode(
+export function verifyTotpCodeWithStep(
   secretBase32: string,
   code: string,
-  options?: {
-    timestampMs?: number;
-    window?: number;
-    period?: number;
-    digits?: number;
-  },
-): boolean {
+  options?: TotpVerifyOptions,
+): TotpVerificationResult {
   const digits = options?.digits ?? TOTP_DEFAULT_DIGITS;
   const window = Math.max(0, Math.min(5, options?.window ?? TOTP_DEFAULT_WINDOW));
   const period = options?.period ?? TOTP_DEFAULT_PERIOD;
   const timestampMs = options?.timestampMs ?? Date.now();
+  const baseStep = Math.floor(timestampMs / 1000 / period);
 
   const normalized = code.replace(/[\s-]+/g, '');
   if (!new RegExp(`^\\d{${digits}}$`).test(normalized)) {
-    return false;
+    return { valid: false, matchedStep: null, replayed: false };
   }
 
   let secretBytes: Buffer;
   try {
     secretBytes = decodeBase32(secretBase32);
   } catch {
-    return false;
+    return { valid: false, matchedStep: null, replayed: false };
   }
   if (secretBytes.length === 0) {
-    return false;
+    return { valid: false, matchedStep: null, replayed: false };
   }
 
   const providedBuf = Buffer.from(normalized, 'utf8');
-  let matched = false;
+  let matchedStep: number | null = null;
   for (let stepOffset = -window; stepOffset <= window; stepOffset += 1) {
+    const candidateStep = baseStep + stepOffset;
+    if (candidateStep < 0) continue;
     try {
       const expected = generateTotpCode(secretBase32, timestampMs, {
         period,
@@ -180,21 +206,147 @@ export function verifyTotpCode(
       const expectedBuf = Buffer.from(expected, 'utf8');
       if (
         expectedBuf.length === providedBuf.length &&
-        crypto.timingSafeEqual(expectedBuf, providedBuf)
+        crypto.timingSafeEqual(expectedBuf, providedBuf) &&
+        matchedStep === null
       ) {
-        matched = true;
+        matchedStep = candidateStep;
       }
     } catch {
       // Ignore negative counter edge case
     }
   }
-  return matched;
+
+  if (matchedStep === null) {
+    return { valid: false, matchedStep: null, replayed: false };
+  }
+
+  const lastUsedStep = options?.lastUsedStep;
+  if (typeof lastUsedStep === 'number' && Number.isFinite(lastUsedStep) && matchedStep <= lastUsedStep) {
+    return { valid: false, matchedStep, replayed: true };
+  }
+
+  return { valid: true, matchedStep, replayed: false };
 }
 
-function deriveAes256Key(sessionSecret: string): Buffer {
-  const ikm = Buffer.from(sessionSecret, 'utf8');
+/**
+ * Verifies a 6-digit (or configured digit length) RFC 6238 TOTP code within a ±window step tolerance
+ * (default ±1 step = ±30s) using constant-time comparison.
+ */
+export function verifyTotpCode(
+  secretBase32: string,
+  code: string,
+  options?: TotpVerifyOptions,
+): boolean {
+  return verifyTotpCodeWithStep(secretBase32, code, options).valid;
+}
+
+/**
+ * Generates `count` (default 8) readable single-use MFA backup recovery codes formatted as `XXXX-XXXX`.
+ */
+export function generateRecoveryCodes(count = MFA_RECOVERY_CODE_COUNT): string[] {
+  const safeCount = Math.max(1, Math.min(20, Math.floor(count)));
+  const codes = new Set<string>();
+  while (codes.size < safeCount) {
+    const bytes = crypto.randomBytes(8);
+    let chars = '';
+    for (let i = 0; i < 8; i += 1) {
+      chars += RECOVERY_CODE_ALPHABET[bytes[i] & 31];
+    }
+    codes.add(`${chars.slice(0, 4)}-${chars.slice(4, 8)}`);
+  }
+  return Array.from(codes);
+}
+
+/**
+ * Normalizes a user-supplied MFA recovery code by stripping whitespace/hyphens and uppercasing.
+ */
+export function normalizeRecoveryCode(code: string): string {
+  return code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Computes a deterministic SHA-256 hex digest of a normalized single-use MFA recovery code
+ * suitable for at-rest storage in `users.mfa_recovery_codes_json`.
+ */
+export function hashRecoveryCode(code: string): string {
+  const normalized = normalizeRecoveryCode(code);
+  if (!normalized) {
+    throw new Error('Recovery code cannot be empty');
+  }
+  return crypto
+    .createHash('sha256')
+    .update(`${RECOVERY_CODE_HASH_PREFIX}${normalized}`)
+    .digest('hex');
+}
+
+/**
+ * Constant-time verification of a single-use MFA recovery code against a list of stored SHA-256
+ * hashes. Returns `{ matched: true, matchedHash, remainingHashes }` with the consumed hash removed
+ * on match, or `{ matched: false, matchedHash: null, remainingHashes }` on mismatch.
+ */
+export function verifyAndConsumeRecoveryCode(
+  code: string,
+  hashedList: readonly string[],
+): RecoveryCodeConsumeResult {
+  const normalized = normalizeRecoveryCode(code);
+  if (!normalized || hashedList.length === 0) {
+    return { matched: false, matchedHash: null, remainingHashes: [...hashedList] };
+  }
+  const candidateHash = hashRecoveryCode(normalized);
+  const candidateBuf = Buffer.from(candidateHash, 'utf8');
+  let matchedIndex = -1;
+
+  for (let i = 0; i < hashedList.length; i += 1) {
+    const stored = hashedList[i];
+    if (typeof stored !== 'string' || stored.length === 0) continue;
+    const storedBuf = Buffer.from(stored, 'utf8');
+    if (
+      storedBuf.length === candidateBuf.length &&
+      crypto.timingSafeEqual(storedBuf, candidateBuf) &&
+      matchedIndex === -1
+    ) {
+      matchedIndex = i;
+    }
+  }
+
+  if (matchedIndex < 0) {
+    return { matched: false, matchedHash: null, remainingHashes: [...hashedList] };
+  }
+
+  return {
+    matched: true,
+    matchedHash: hashedList[matchedIndex],
+    remainingHashes: hashedList.filter((_, idx) => idx !== matchedIndex),
+  };
+}
+
+/**
+ * Resolves the active TOTP encryption key and fallback rotation keys from `MFA_ENCRYPTION_KEY`
+ * (preferred when configured) and `sessionSecret` (dual-key fallback for smooth key rotation).
+ */
+export function resolveMfaEncryptionKeys(
+  config: Pick<AppConfig, 'mfaEncryptionKey'>,
+  sessionSecret: string,
+): { primaryKey: string; fallbackKeys: string[] } {
+  const dedicated = sanitizeSecretValue(config.mfaEncryptionKey);
+  const fallbackSession = sessionSecret.trim();
+  if (dedicated) {
+    return {
+      primaryKey: dedicated,
+      fallbackKeys:
+        fallbackSession && fallbackSession !== dedicated ? [fallbackSession] : [],
+    };
+  }
+  return {
+    primaryKey: fallbackSession,
+    fallbackKeys: [],
+  };
+}
+
+function deriveAes256Key(secretKey: string): Buffer {
+  const ikm = Buffer.from(secretKey, 'utf8');
   if (ikm.length === 0) {
-    throw new Error('Session secret is required to derive TOTP encryption key');
+    throw new Error('Encryption key is required to derive TOTP encryption key');
   }
   return Buffer.from(
     crypto.hkdfSync('sha256', ikm, TOTP_HKDF_SALT, TOTP_HKDF_INFO, 32),
@@ -202,10 +354,11 @@ function deriveAes256Key(sessionSecret: string): Buffer {
 }
 
 /**
- * Encrypts a Base32 TOTP secret at rest using AES-256-GCM with an HKDF key derived from `sessionSecret`.
+ * Encrypts a Base32 TOTP secret at rest using AES-256-GCM with an HKDF key derived from
+ * `MFA_ENCRYPTION_KEY` (or `SESSION_SECRET` when no dedicated MFA key is set).
  */
-export function encryptTotpSecret(secretBase32: string, sessionSecret: string): string {
-  const key = deriveAes256Key(sessionSecret);
+export function encryptTotpSecret(secretBase32: string, encryptionKey: string): string {
+  const key = deriveAes256Key(encryptionKey);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(TOTP_AAD);
@@ -222,18 +375,15 @@ export function encryptTotpSecret(secretBase32: string, sessionSecret: string): 
   ].join(':');
 }
 
-/**
- * Decrypts a stored AES-256-GCM TOTP secret. Returns `null` if tampered or invalid.
- */
-export function decryptTotpSecret(encrypted: string, sessionSecret: string): string | null {
+function decryptTotpSecretSingleKey(encrypted: string, encryptionKey: string): string | null {
   const trimmed = encrypted.trim();
-  if (!trimmed) return null;
+  if (!trimmed || !encryptionKey.trim()) return null;
   const parts = trimmed.split(':');
   if (parts.length !== 4 || parts[0] !== TOTP_CIPHER_VERSION) {
     return null;
   }
   try {
-    const key = deriveAes256Key(sessionSecret);
+    const key = deriveAes256Key(encryptionKey);
     const iv = Buffer.from(parts[1], 'base64url');
     const authTag = Buffer.from(parts[2], 'base64url');
     const ciphertext = Buffer.from(parts[3], 'base64url');
@@ -250,6 +400,59 @@ export function decryptTotpSecret(encrypted: string, sessionSecret: string): str
   } catch {
     return null;
   }
+}
+
+/**
+ * Decrypts a stored AES-256-GCM TOTP secret with optional dual-key fallback (e.g. trying
+ * `MFA_ENCRYPTION_KEY` first and falling back to `SESSION_SECRET` during key rotation).
+ * Returns `null` if tampered or invalid under all supplied keys.
+ */
+export function decryptTotpSecret(
+  encrypted: string,
+  primaryKey: string,
+  fallbackKeyOrKeys?: string | readonly string[],
+): string | null {
+  const primaryResult = decryptTotpSecretSingleKey(encrypted, primaryKey);
+  if (primaryResult !== null) {
+    return primaryResult;
+  }
+  const fallbacks =
+    typeof fallbackKeyOrKeys === 'string'
+      ? [fallbackKeyOrKeys]
+      : Array.isArray(fallbackKeyOrKeys)
+        ? fallbackKeyOrKeys
+        : [];
+  for (const fallback of fallbacks) {
+    if (!fallback || fallback === primaryKey) continue;
+    const decrypted = decryptTotpSecretSingleKey(encrypted, fallback);
+    if (decrypted !== null) {
+      return decrypted;
+    }
+  }
+  return null;
+}
+
+/**
+ * Decrypts a TOTP secret using `config.mfaEncryptionKey` with automatic fallback to `sessionSecret`,
+ * reporting whether the fallback key was used (so callers can opportunistically re-encrypt).
+ */
+export function decryptTotpSecretWithConfig(
+  encrypted: string,
+  config: Pick<AppConfig, 'mfaEncryptionKey'>,
+  sessionSecret: string,
+): { secretBase32: string | null; usedFallbackKey: boolean } {
+  const { primaryKey, fallbackKeys } = resolveMfaEncryptionKeys(config, sessionSecret);
+  const direct = decryptTotpSecretSingleKey(encrypted, primaryKey);
+  if (direct !== null) {
+    return { secretBase32: direct, usedFallbackKey: false };
+  }
+  for (const fallback of fallbackKeys) {
+    const decrypted = decryptTotpSecretSingleKey(encrypted, fallback);
+    if (decrypted !== null) {
+      return { secretBase32: decrypted, usedFallbackKey: true };
+    }
+  }
+  return { secretBase32: null, usedFallbackKey: false };
 }
 
 /**

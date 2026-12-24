@@ -12,39 +12,51 @@ import { getIdpIncompatibilityReason, isStandaloneProvider } from './types';
 import type { SignInStep } from './useSignInStep';
 
 const PROVIDERS: ReadonlyArray<Pick<Choice<IdpProvider>, 'id' | 'icon' | 'label' | 'detail'>> = [
+  { id: 'standalone_local', icon: UserRound, label: 'Platform sign-in', detail: 'Email, password, and 2FA — connect an IdP anytime later' },
   { id: 'gcp_cloud_identity', icon: Building2, label: 'Google Workspace', detail: 'Google accounts and Google Groups' },
   { id: 'entra_id', icon: LayoutGrid, label: 'Microsoft Entra ID', detail: 'Microsoft accounts and security groups' },
-  { id: 'generic_oidc', icon: Globe, label: 'Other provider (OIDC)', detail: 'Okta, Ping, ThaID and others' },
-  { id: 'standalone_local', icon: UserRound, label: 'Local accounts', detail: 'Email and password, kept here' },
+  { id: 'generic_oidc', icon: Globe, label: 'Okta or other OIDC', detail: 'Okta, Ping, Keycloak, ThaID, and others' },
+  { id: 'saml_sso', icon: ShieldCheck, label: 'SAML 2.0', detail: 'Okta, Entra ID, Ping, or ADFS via SAML' },
 ];
 
 const CONNECT_TITLE: Partial<Record<IdpProvider, string>> = {
-  gcp_cloud_identity: 'Connect Google',
+  standalone_local: 'Platform sign-in (Day-0 default)',
+  self_serve: 'Platform sign-in (Day-0 default)',
+  gcp_cloud_identity: 'Connect Google Workspace',
   entra_id: 'Connect Microsoft Entra ID',
-  generic_oidc: 'Connect your provider',
+  generic_oidc: 'Connect your OIDC provider',
+  saml_sso: 'Connect SAML 2.0',
 };
 
 export function SetupStepIdp({
   formId,
   authMode,
+  localAuthEnabled,
+  iapProtected,
   signIn,
   onCitizenPreset,
   serviceAccountEmail,
   redirectUri,
+  origin,
   allowedDomains,
   onSave,
 }: {
   formId: string;
   authMode: AuthMode | undefined;
+  localAuthEnabled?: boolean;
+  iapProtected?: boolean;
   signIn: SignInStep;
   onCitizenPreset: () => void;
   serviceAccountEmail: string | null;
   redirectUri: string;
+  origin: string;
   allowedDomains: readonly string[];
   onSave: () => void;
 }) {
   const { form, change, testing, testResult } = signIn;
   const local = isStandaloneProvider(form.activeProvider);
+  const isSaml = form.activeProvider === 'saml_sso';
+  const showStartHereBadge = !iapProtected && authMode !== 'gcp_identity' && localAuthEnabled !== false;
 
   return (
     <form
@@ -98,7 +110,7 @@ export function SetupStepIdp({
       <Card
         icon={KeyRound}
         title="How people sign in"
-        info="People sign in here and connect to the gateway with that account. They do not need their own roles in Google Cloud."
+        info="Start right away with built-in Platform sign-in or connect a corporate OIDC or SAML 2.0 identity provider now. You can add providers and switch to IdP-Only anytime in Identity & Access."
       >
         <Choices
           label="How people sign in"
@@ -106,7 +118,11 @@ export function SetupStepIdp({
           onChange={signIn.chooseProvider}
           options={PROVIDERS.map((p) => ({
             ...p,
-            unavailable: getIdpIncompatibilityReason(authMode, p.id),
+            badge: p.id === 'standalone_local' && showStartHereBadge ? 'Start here' : undefined,
+            unavailable: getIdpIncompatibilityReason(authMode, p.id, {
+              localAuthEnabled,
+              iapProtected,
+            }),
             unavailableTestId: `onboarding-provider-disabled-${p.id}`,
             testId: `onboarding-provider-${p.id}`,
           }))}
@@ -116,11 +132,13 @@ export function SetupStepIdp({
       <Card
         key={local ? 'local' : form.activeProvider}
         icon={local ? ShieldCheck : Plug}
-        title={CONNECT_TITLE[form.activeProvider] ?? 'Local accounts'}
+        title={CONNECT_TITLE[form.activeProvider] ?? 'Platform sign-in'}
         info={
           local
-            ? 'You can suspend or remove local accounts at any time under People.'
-            : 'The test reads your provider’s public settings and looks for groups. It changes nothing.'
+            ? 'You can manage local accounts under People and connect corporate SSO anytime in Identity & Access.'
+            : isSaml
+              ? 'The test validates your SAML Entity ID, SSO endpoint, X.509 certificate, and optional metadata URL. It changes nothing.'
+              : 'The test reads your provider’s public settings and looks for groups. It changes nothing.'
         }
       >
         <div className="space-y-4">
@@ -128,9 +146,10 @@ export function SetupStepIdp({
             signIn={signIn}
             serviceAccountEmail={serviceAccountEmail}
             redirectUri={redirectUri}
+            origin={origin}
             allowedDomains={allowedDomains}
           />
-          {!local ? (
+          {!local && !isSaml ? (
             <CheckRow
               id="onboarding-auto-offboard"
               checked={form.autoOffboardEnabled}

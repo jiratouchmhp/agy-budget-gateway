@@ -850,7 +850,8 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
     expect(unverifiedRetireRes.json().code).toBe('SSO_ADMIN_UNVERIFIED');
 
     // 4b. After a verified SSO org_admin login is recorded, retiring bootstrap local password
-    // succeeds (200) -> local password login returns 403 BOOTSTRAP_ADMIN_RETIRED
+    // succeeds (200) -> unlinked local sessions are immediately revoked and local password login
+    // returns 403 LOCAL_AUTH_DISABLED
     await built.services.repo.recordVerifiedAdminSsoLogin('admin@local.dev');
     const retireRes = await built.app.inject({
       method: 'PUT',
@@ -866,11 +867,27 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
     expect(capsRetired.oidcSsoReady).toBe(true);
     expect(capsRetired.bootstrapAdminRetired).toBe(true);
 
+    // Unlinked local admin cookie is immediately revoked upon switching to idp_only (Option A)
+    const revokedMatrixRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/roles/matrix',
+      headers: { cookie: adminCookie },
+    });
+    expect(revokedMatrixRes.statusCode).toBe(401);
+    expect(revokedMatrixRes.json().code).toBe('SESSION_REVOKED');
+
+    // Fresh SSO session inspects roles/matrix -> idp_enforced
+    const refreshedAdmin = (await built.services.repo.getUserByEmail('admin@local.dev'))!;
+    const ssoAdminToken = await createSessionToken(
+      refreshedAdmin,
+      built.services.sessionSecret,
+      { authMethod: 'oidc' },
+    );
     const matrixRetired = (
       await built.app.inject({
         method: 'GET',
         url: '/api/v1/roles/matrix',
-        headers: { cookie: adminCookie },
+        headers: { cookie: `agy_session=${encodeURIComponent(ssoAdminToken)}` },
       })
     ).json() as RolesMatrixResponse;
     expect(matrixRetired.authPosture).toBe('idp_enforced');
@@ -882,7 +899,7 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
       '10.0.4.3',
     );
     expect(retiredLocalLogin.statusCode).toBe(403);
-    expect(retiredLocalLogin.body.code).toBe('BOOTSTRAP_ADMIN_RETIRED');
+    expect(retiredLocalLogin.body.code).toBe('LOCAL_AUTH_DISABLED');
   });
 
   // ---------------------------------------------------------------------------

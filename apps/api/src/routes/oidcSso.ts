@@ -14,25 +14,35 @@ import {
   type IdpSourceConfig,
   type User,
 } from '@agy/shared';
-import type { AppConfig } from '../config.js';
+import {
+  isExternalIdpProvider,
+  isStandaloneIdpProvider,
+  type AppConfig,
+} from '../config.js';
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import { extractGroupsFromClaims } from '../services/idpAdapter.js';
-import { resolveIdpClientSecret } from '../services/idpDirectorySync.js';
 import type { FetchImpl } from '../services/litellmClient.js';
 import {
   idpSourceToConfig,
+  isEmailDomainAllowedForSource,
   isExplicitPlatformManagedMode,
+  linkLocalUserToExternalIdpSource,
   resolveCanonicalUserForSource,
   resolveEffectiveRoleManagementMode,
   resolveMultiSourceMembershipChange,
 } from '../services/multiIdpUserResolver.js';
+import { resolveIdpSourceClientSecret } from '../services/secretManager.js';
 import {
   buildSessionCookieHeader,
   createSessionToken,
   parseCookieHeader,
 } from '../services/sessionAuth.js';
 import {
+  getAuthenticatedUser,
+  getIapIdentity,
   isCohortExpired,
+  recordAdminAudit,
+  resolveAllowlistedServiceAccountUser,
   wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
@@ -60,6 +70,53 @@ interface OidcStatePayload {
   clientId: string;
   redirectUri: string;
   sourceId: string | null;
+  mode: 'login' | 'test';
+  returnTo: string;
+  initiatorUserId: string | null;
+}
+
+export function sanitizeSameOriginReturnTo(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null;
+  if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function appendQueryParamsToRelativePath(
+  basePath: string,
+  params: Record<string, string | null | undefined>,
+): string {
+  const safeBase = sanitizeSameOriginReturnTo(basePath) ?? '/access';
+  const parsed = new URL(safeBase, 'https://control-plane.invalid');
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      parsed.searchParams.set(k, v);
+    }
+  }
+  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+}
+
+async function resolveCurrentOrgAdminCaller(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<User | null> {
+  const direct = getAuthenticatedUser(req);
+  if (direct) return direct;
+  if (services.config.trustIapHeaders) {
+    const iap = getIapIdentity(req);
+    if (iap) {
+      const byEmail = await services.repo.getUserByEmail(iap.email);
+      if (byEmail) return byEmail;
+      return resolveAllowlistedServiceAccountUser(services, {
+        email: iap.email,
+        subject: iap.subject,
+        provider: 'gcp_cloud_identity',
+      });
+    }
+  }
+  return null;
 }
 
 function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
@@ -323,142 +380,213 @@ function redirectWithError(
   return reply.code(302).redirect(`/?${params.toString()}`);
 }
 
+function redirectTestResult(
+  reply: FastifyReply,
+  status: 'pass' | 'fail',
+  clearCookieHeader: string,
+  options: {
+    returnTo?: string | null;
+    sourceId?: string | null;
+    verifiedEmail?: string | null;
+    reason?: string | null;
+  },
+): FastifyReply {
+  const target = appendQueryParamsToRelativePath(options.returnTo || '/access', {
+    sso_test: status,
+    sourceId: options.sourceId ?? undefined,
+    verifiedEmail: status === 'pass' ? (options.verifiedEmail ?? undefined) : undefined,
+    reason: status === 'fail' ? (options.reason ?? 'sso_test_failed') : undefined,
+  });
+  reply.header('Set-Cookie', clearCookieHeader);
+  reply.header('Cache-Control', 'no-store');
+  return reply.code(302).redirect(target);
+}
+
 export function registerOidcSsoRoutes(app: FastifyInstance, services: AppServices): void {
   const getFetch = (): FetchImpl => services.oidcFetchImpl ?? fetch;
 
-  // Step 1 of Browser OIDC Authorization Code + PKCE Flow (supports optional ?sourceId=<id> for Multi-IdP)
-  app.get<{ Querystring: { sourceId?: string } }>('/api/v1/auth/oidc/start', async (req, reply) => {
-    const [idpConfig, allSources, opsSettings] = await Promise.all([
-      services.repo.getIdpConfig(),
-      services.repo.listIdpSources(),
-      services.repo.getOpsSettings(),
-    ]);
+  // Step 1 of Browser OIDC Authorization Code + PKCE Flow
+  // Supports optional ?sourceId=<id>, validated same-origin ?returnTo=<path>, ?mode=login|test, and ?login_hint=<email>
+  app.get<{ Querystring: { sourceId?: string; returnTo?: string; mode?: string; login_hint?: string } }>(
+    '/api/v1/auth/oidc/start',
+    async (req, reply) => {
+      const requestedMode = req.query?.mode?.trim().toLowerCase() === 'test' ? 'test' : 'login';
+      const sanitizedReturnTo = sanitizeSameOriginReturnTo(req.query?.returnTo);
+      const effectiveReturnTo =
+        sanitizedReturnTo ?? (requestedMode === 'test' ? '/access' : '/');
 
-    const requestedSourceId = req.query?.sourceId?.trim() || '';
-    let effectiveIdpConfig: IdpConfig = idpConfig;
-    let resolvedSourceId: string | null = null;
-    let resolved: ReturnType<typeof resolveOidcClientConfig> = null;
+      let initiatorUserId: string | null = null;
+      if (requestedMode === 'test') {
+        const caller = await resolveCurrentOrgAdminCaller(req, services);
+        if (services.config.authMode !== 'dev_open') {
+          if (!caller) {
+            return reply.code(401).send({
+              error: 'An authenticated organization administrator session is required to run an interactive SSO test.',
+              code: 'UNAUTHENTICATED',
+            });
+          }
+          if (caller.status !== 'active') {
+            return reply.code(403).send({
+              error: `Access denied: enterprise account is '${caller.status}'`,
+              code: 'USER_INACTIVE',
+            });
+          }
+          if (caller.role !== 'org_admin') {
+            return reply.code(403).send({
+              error: 'Only organization administrators can run an interactive SSO login test.',
+              code: 'FORBIDDEN_ROLE',
+            });
+          }
+          initiatorUserId = caller.userId;
+        } else {
+          initiatorUserId = caller?.userId ?? '__dev_open__';
+        }
+      }
 
-    if (requestedSourceId) {
-      const selectedSource = allSources.find((s) => s.sourceId === requestedSourceId) ?? null;
-      if (!selectedSource) {
-        return reply.code(404).send({
-          error: `Identity provider source '${requestedSourceId}' not found`,
-          code: 'IDP_SOURCE_NOT_FOUND',
+      const [idpConfig, allSources, opsSettings] = await Promise.all([
+        services.repo.getIdpConfig(),
+        services.repo.listIdpSources(),
+        services.repo.getOpsSettings(),
+      ]);
+
+      const requestedSourceId = req.query?.sourceId?.trim() || '';
+      let effectiveIdpConfig: IdpConfig = idpConfig;
+      let resolvedSourceId: string | null = null;
+      let resolved: ReturnType<typeof resolveOidcClientConfig> = null;
+
+      if (requestedSourceId) {
+        const selectedSource = allSources.find((s) => s.sourceId === requestedSourceId) ?? null;
+        if (!selectedSource) {
+          return reply.code(404).send({
+            error: `Identity provider source '${requestedSourceId}' not found`,
+            code: 'IDP_SOURCE_NOT_FOUND',
+          });
+        }
+        if (!selectedSource.enabled) {
+          return reply.code(403).send({
+            error: `Identity provider source '${selectedSource.name}' is disabled`,
+            code: 'IDP_SOURCE_DISABLED',
+          });
+        }
+        effectiveIdpConfig = idpSourceToConfig(selectedSource, idpConfig);
+        resolved = resolveOidcClientConfigForSource(selectedSource, idpConfig, services.config);
+        resolvedSourceId = selectedSource.sourceId;
+      } else {
+        const primarySource = allSources.find((s) => s.isPrimary) ?? allSources[0] ?? null;
+        resolved = resolveOidcClientConfig(idpConfig, services.config);
+        resolvedSourceId = primarySource?.sourceId ?? null;
+      }
+
+      if (!resolved || !resolved.issuer || !resolved.clientId) {
+        return reply.code(400).send({
+          error:
+            'Enterprise OIDC SSO is not configured for the selected identity provider. Configure an HTTPS issuer URL and Client ID in Identity & Access or Onboarding Step 1.',
+          code: 'OIDC_NOT_CONFIGURED',
         });
       }
-      if (!selectedSource.enabled) {
-        return reply.code(403).send({
-          error: `Identity provider source '${selectedSource.name}' is disabled`,
-          code: 'IDP_SOURCE_DISABLED',
+      if (!isSafeHttpsIssuerUrl(resolved.issuer)) {
+        return reply.code(400).send({
+          error: 'Configured OIDC issuer URL failed HTTPS/SSRF safety validation',
+          code: 'INVALID_ISSUER_URL',
         });
       }
-      effectiveIdpConfig = idpSourceToConfig(selectedSource, idpConfig);
-      resolved = resolveOidcClientConfigForSource(selectedSource, idpConfig, services.config);
-      resolvedSourceId = selectedSource.sourceId;
-    } else {
-      const primarySource = allSources.find((s) => s.isPrimary) ?? allSources[0] ?? null;
-      resolved = resolveOidcClientConfig(idpConfig, services.config);
-      resolvedSourceId = primarySource?.sourceId ?? null;
-    }
 
-    if (!resolved || !resolved.issuer || !resolved.clientId) {
-      return reply.code(400).send({
-        error:
-          'Enterprise OIDC SSO is not configured for the selected identity provider. Configure an HTTPS issuer URL and Client ID in Identity & Access or Onboarding Step 1.',
-        code: 'OIDC_NOT_CONFIGURED',
-      });
-    }
-    if (!isSafeHttpsIssuerUrl(resolved.issuer)) {
-      return reply.code(400).send({
-        error: 'Configured OIDC issuer URL failed HTTPS/SSRF safety validation',
-        code: 'INVALID_ISSUER_URL',
-      });
-    }
+      let doc: OidcDiscoveryDoc;
+      try {
+        doc = await fetchDiscoveryDocument(resolved.issuer, getFetch());
+      } catch (err) {
+        return reply.code(502).send({
+          error: err instanceof Error ? err.message : 'Failed to fetch OIDC discovery document',
+          code: 'OIDC_DISCOVERY_FAILED',
+        });
+      }
 
-    let doc: OidcDiscoveryDoc;
-    try {
-      doc = await fetchDiscoveryDocument(resolved.issuer, getFetch());
-    } catch (err) {
-      return reply.code(502).send({
-        error: err instanceof Error ? err.message : 'Failed to fetch OIDC discovery document',
-        code: 'OIDC_DISCOVERY_FAILED',
-      });
-    }
+      if (!doc.authorization_endpoint || !isSafeHttpsIssuerUrl(doc.authorization_endpoint)) {
+        return reply.code(502).send({
+          error: 'OIDC discovery document missing a safe HTTPS authorization_endpoint',
+          code: 'OIDC_DISCOVERY_INVALID',
+        });
+      }
+      if (!doc.token_endpoint || !isSafeHttpsIssuerUrl(doc.token_endpoint)) {
+        return reply.code(502).send({
+          error: 'OIDC discovery document missing a safe HTTPS token_endpoint',
+          code: 'OIDC_DISCOVERY_INVALID',
+        });
+      }
 
-    if (!doc.authorization_endpoint || !isSafeHttpsIssuerUrl(doc.authorization_endpoint)) {
-      return reply.code(502).send({
-        error: 'OIDC discovery document missing a safe HTTPS authorization_endpoint',
-        code: 'OIDC_DISCOVERY_INVALID',
-      });
-    }
-    if (!doc.token_endpoint || !isSafeHttpsIssuerUrl(doc.token_endpoint)) {
-      return reply.code(502).send({
-        error: 'OIDC discovery document missing a safe HTTPS token_endpoint',
-        code: 'OIDC_DISCOVERY_INVALID',
-      });
-    }
+      const codeVerifier = crypto.randomBytes(32).toString('base64url');
+      const codeChallenge = crypto
+        .createHash('sha256')
+        .update(codeVerifier)
+        .digest('base64url');
+      const state = crypto.randomBytes(24).toString('base64url');
+      const nonce = crypto.randomBytes(24).toString('base64url');
 
-    const codeVerifier = crypto.randomBytes(32).toString('base64url');
-    const codeChallenge = crypto
-      .createHash('sha256')
-      .update(codeVerifier)
-      .digest('base64url');
-    const state = crypto.randomBytes(24).toString('base64url');
-    const nonce = crypto.randomBytes(24).toString('base64url');
+      const origin = deriveControlPlaneOrigin(
+        req,
+        opsSettings.controlPlaneHost || services.config.controlPlaneHost,
+      );
+      const redirectUri = `${origin}/api/v1/auth/oidc/callback`;
 
-    const origin = deriveControlPlaneOrigin(
-      req,
-      opsSettings.controlPlaneHost || services.config.controlPlaneHost,
-    );
-    const redirectUri = `${origin}/api/v1/auth/oidc/callback`;
+      const stateKey = new TextEncoder().encode(services.sessionSecret);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const stateJwt = await new SignJWT({
+        state,
+        nonce,
+        codeVerifier,
+        provider: resolved.provider,
+        issuer: resolved.issuer,
+        clientId: resolved.clientId,
+        redirectUri,
+        sourceId: resolvedSourceId,
+        mode: requestedMode,
+        returnTo: effectiveReturnTo,
+        initiatorUserId,
+      })
+        .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+        .setIssuer(OIDC_STATE_ISSUER)
+        .setAudience(OIDC_STATE_AUDIENCE)
+        .setIssuedAt(nowSec)
+        .setExpirationTime(nowSec + OIDC_STATE_TTL_SECONDS)
+        .sign(stateKey);
 
-    const stateKey = new TextEncoder().encode(services.sessionSecret);
-    const nowSec = Math.floor(Date.now() / 1000);
-    const stateJwt = await new SignJWT({
-      state,
-      nonce,
-      codeVerifier,
-      provider: resolved.provider,
-      issuer: resolved.issuer,
-      clientId: resolved.clientId,
-      redirectUri,
-      sourceId: resolvedSourceId,
-    })
-      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-      .setIssuer(OIDC_STATE_ISSUER)
-      .setAudience(OIDC_STATE_AUDIENCE)
-      .setIssuedAt(nowSec)
-      .setExpirationTime(nowSec + OIDC_STATE_TTL_SECONDS)
-      .sign(stateKey);
+      const authUrl = new URL(doc.authorization_endpoint);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('client_id', resolved.clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      const configuredScopes = (effectiveIdpConfig.oidcScopes ?? '').trim();
+      const effectiveScopes =
+        configuredScopes ||
+        (resolved.provider === 'generic_oidc'
+          ? 'openid email profile groups'
+          : 'openid email profile');
+      authUrl.searchParams.set('scope', effectiveScopes);
+      const configuredAcrValues = (effectiveIdpConfig.oidcAcrValues ?? '').trim();
+      if (configuredAcrValues) {
+        authUrl.searchParams.set('acr_values', configuredAcrValues);
+      }
+      authUrl.searchParams.set('code_challenge', codeChallenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      authUrl.searchParams.set('state', state);
+      authUrl.searchParams.set('nonce', nonce);
+      if (resolved.provider === 'gcp_cloud_identity' && resolved.googleDomainHint) {
+        authUrl.searchParams.set('hd', resolved.googleDomainHint);
+      }
+      const rawLoginHint = req.query?.login_hint?.trim() ?? '';
+      if (
+        rawLoginHint.length > 0 &&
+        rawLoginHint.length <= 254 &&
+        !/[\u0000-\u001f\u007f]/.test(rawLoginHint)
+      ) {
+        authUrl.searchParams.set('login_hint', rawLoginHint);
+      }
 
-    const authUrl = new URL(doc.authorization_endpoint);
-    authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('client_id', resolved.clientId);
-    authUrl.searchParams.set('redirect_uri', redirectUri);
-    const configuredScopes = (effectiveIdpConfig.oidcScopes ?? '').trim();
-    const effectiveScopes =
-      configuredScopes ||
-      (resolved.provider === 'generic_oidc'
-        ? 'openid email profile groups'
-        : 'openid email profile');
-    authUrl.searchParams.set('scope', effectiveScopes);
-    const configuredAcrValues = (effectiveIdpConfig.oidcAcrValues ?? '').trim();
-    if (configuredAcrValues) {
-      authUrl.searchParams.set('acr_values', configuredAcrValues);
-    }
-    authUrl.searchParams.set('code_challenge', codeChallenge);
-    authUrl.searchParams.set('code_challenge_method', 'S256');
-    authUrl.searchParams.set('state', state);
-    authUrl.searchParams.set('nonce', nonce);
-    if (resolved.provider === 'gcp_cloud_identity' && resolved.googleDomainHint) {
-      authUrl.searchParams.set('hd', resolved.googleDomainHint);
-    }
-
-    const secure = isSecureCookieRequest(req, services.config.nodeEnv);
-    reply.header('Set-Cookie', buildOidcStateCookieHeader(stateJwt, secure));
-    return reply.code(302).redirect(authUrl.toString());
-  });
+      const secure = isSecureCookieRequest(req, services.config.nodeEnv);
+      reply.header('Set-Cookie', buildOidcStateCookieHeader(stateJwt, secure));
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(302).redirect(authUrl.toString());
+    },
+  );
 
   // Step 2 of Browser OIDC Authorization Code + PKCE Flow
   app.get<{
@@ -467,50 +595,77 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     const secure = isSecureCookieRequest(req, services.config.nodeEnv);
     const clearStateCookie = buildClearOidcStateCookieHeader(secure);
 
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const rawStateCookie = cookies[OIDC_STATE_COOKIE_NAME] ?? '';
+
+    let stateData: OidcStatePayload | null = null;
+    if (rawStateCookie) {
+      try {
+        const stateKey = new TextEncoder().encode(services.sessionSecret);
+        const { payload } = await jwtVerify(rawStateCookie, stateKey, {
+          algorithms: ['HS256'],
+          issuer: OIDC_STATE_ISSUER,
+          audience: OIDC_STATE_AUDIENCE,
+        });
+        const mode: 'login' | 'test' = payload.mode === 'test' ? 'test' : 'login';
+        const returnTo =
+          sanitizeSameOriginReturnTo(
+            typeof payload.returnTo === 'string' ? payload.returnTo : undefined,
+          ) ?? (mode === 'test' ? '/access' : '/');
+        stateData = {
+          state: String(payload.state ?? ''),
+          nonce: String(payload.nonce ?? ''),
+          codeVerifier: String(payload.codeVerifier ?? ''),
+          provider: String(payload.provider ?? '') as IdpProvider,
+          issuer: String(payload.issuer ?? ''),
+          clientId: String(payload.clientId ?? ''),
+          redirectUri: String(payload.redirectUri ?? ''),
+          sourceId:
+            typeof payload.sourceId === 'string' && payload.sourceId.trim().length > 0
+              ? payload.sourceId.trim()
+              : null,
+          mode,
+          returnTo,
+          initiatorUserId:
+            typeof payload.initiatorUserId === 'string' && payload.initiatorUserId.trim().length > 0
+              ? payload.initiatorUserId.trim()
+              : null,
+        };
+      } catch {
+        stateData = null;
+      }
+    }
+
+    const failCallback = (
+      errorCode: string,
+      extraParams?: Record<string, string>,
+    ): FastifyReply => {
+      if (stateData?.mode === 'test') {
+        return redirectTestResult(reply, 'fail', clearStateCookie, {
+          returnTo: stateData.returnTo,
+          sourceId: stateData.sourceId,
+          reason: errorCode,
+        });
+      }
+      return redirectWithError(reply, errorCode, clearStateCookie, extraParams);
+    };
+
     if (req.query.error) {
-      return redirectWithError(reply, 'idp_error', clearStateCookie);
+      return failCallback('idp_error');
     }
 
     const code = req.query.code?.trim() ?? '';
     const queryState = req.query.state?.trim() ?? '';
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const rawStateCookie = cookies[OIDC_STATE_COOKIE_NAME] ?? '';
-
-    if (!code || !queryState || !rawStateCookie) {
-      return redirectWithError(reply, 'invalid_state', clearStateCookie);
-    }
-
-    let stateData: OidcStatePayload;
-    try {
-      const stateKey = new TextEncoder().encode(services.sessionSecret);
-      const { payload } = await jwtVerify(rawStateCookie, stateKey, {
-        algorithms: ['HS256'],
-        issuer: OIDC_STATE_ISSUER,
-        audience: OIDC_STATE_AUDIENCE,
-      });
-      stateData = {
-        state: String(payload.state ?? ''),
-        nonce: String(payload.nonce ?? ''),
-        codeVerifier: String(payload.codeVerifier ?? ''),
-        provider: String(payload.provider ?? '') as IdpProvider,
-        issuer: String(payload.issuer ?? ''),
-        clientId: String(payload.clientId ?? ''),
-        redirectUri: String(payload.redirectUri ?? ''),
-        sourceId:
-          typeof payload.sourceId === 'string' && payload.sourceId.trim().length > 0
-            ? payload.sourceId.trim()
-            : null,
-      };
-      if (
-        !stateData.state ||
-        !stateData.nonce ||
-        !stateData.codeVerifier ||
-        !timingSafeStringMatch(stateData.state, queryState)
-      ) {
-        return redirectWithError(reply, 'invalid_state', clearStateCookie);
-      }
-    } catch {
-      return redirectWithError(reply, 'invalid_state', clearStateCookie);
+    if (
+      !code ||
+      !queryState ||
+      !stateData ||
+      !stateData.state ||
+      !stateData.nonce ||
+      !stateData.codeVerifier ||
+      !timingSafeStringMatch(stateData.state, queryState)
+    ) {
+      return failCallback('invalid_state');
     }
 
     const fetchImpl = getFetch();
@@ -518,7 +673,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     try {
       doc = await fetchDiscoveryDocument(stateData.issuer, fetchImpl);
     } catch {
-      return redirectWithError(reply, 'discovery_failed', clearStateCookie);
+      return failCallback('discovery_failed');
     }
 
     if (
@@ -527,11 +682,10 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       !doc.jwks_uri ||
       !isSafeHttpsIssuerUrl(doc.jwks_uri)
     ) {
-      return redirectWithError(reply, 'discovery_failed', clearStateCookie);
+      return failCallback('discovery_failed');
     }
 
-    // Resolve per-source OIDC client secret (env:VAR_NAME or GCP Secret Manager with 5m cache),
-    // falling back cleanly to global `services.config.oidcClientSecret`.
+    // Resolve per-source OIDC client secret via live Secret Manager (ignoring placeholders!)
     const allSourcesForToken = await services.repo.listIdpSources();
     const tokenExchangeSource = stateData.sourceId
       ? (allSourcesForToken.find((s) => s.sourceId === stateData.sourceId) ?? null)
@@ -539,10 +693,10 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         allSourcesForToken.find((s) => s.enabled && s.provider === stateData.provider) ??
         allSourcesForToken.find((s) => s.isPrimary) ??
         null);
-    const resolvedSecret = await resolveIdpClientSecret(
+    const resolvedSecret = await resolveIdpSourceClientSecret(
       tokenExchangeSource?.clientSecretRef,
-      services.config.oidcClientSecret,
-      { fetchImpl, nodeEnv: services.config.nodeEnv },
+      services.config,
+      { fetchImpl },
     );
 
     // Exchange authorization code + PKCE code_verifier at token_endpoint
@@ -567,7 +721,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
       });
       if (!tokenRes.ok) {
-        return redirectWithError(reply, 'token_exchange_failed', clearStateCookie);
+        return failCallback('token_exchange_failed');
       }
       const tokenBody = (await tokenRes.json()) as {
         id_token?: string;
@@ -576,13 +730,14 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       idToken = tokenBody.id_token?.trim() ?? '';
       accessToken = tokenBody.access_token?.trim() ?? '';
       if (!idToken) {
-        return redirectWithError(reply, 'token_exchange_failed', clearStateCookie);
+        return failCallback('token_exchange_failed');
       }
     } catch {
-      return redirectWithError(reply, 'token_exchange_failed', clearStateCookie);
+      return failCallback('token_exchange_failed');
     }
 
     // Fetch JWKS and cryptographically verify id_token signature, issuer, audience, expiry & nonce
+    const expectedIssuer = doc.issuer || stateData.issuer;
     let verifiedPayload: Record<string, unknown>;
     try {
       const jwksRes = await fetchImpl(doc.jwks_uri, {
@@ -590,30 +745,29 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
       });
       if (!jwksRes.ok) {
-        return redirectWithError(reply, 'jwks_failed', clearStateCookie);
+        return failCallback('jwks_failed');
       }
       const jwksDoc = (await jwksRes.json()) as JSONWebKeySet;
       const localJwks = createLocalJWKSet(jwksDoc);
-      const expectedIssuer = doc.issuer || stateData.issuer;
       const { payload } = await jwtVerify(idToken, localJwks, {
         issuer: expectedIssuer,
         audience: stateData.clientId,
       });
       verifiedPayload = payload as Record<string, unknown>;
     } catch {
-      return redirectWithError(reply, 'invalid_id_token', clearStateCookie);
+      return failCallback('invalid_id_token');
     }
 
     if (
       typeof verifiedPayload.nonce !== 'string' ||
       !timingSafeStringMatch(verifiedPayload.nonce, stateData.nonce)
     ) {
-      return redirectWithError(reply, 'invalid_nonce', clearStateCookie);
+      return failCallback('invalid_nonce');
     }
 
     const subject = String(verifiedPayload.oid ?? verifiedPayload.sub ?? '').trim();
     if (!subject) {
-      return redirectWithError(reply, 'missing_email', clearStateCookie);
+      return failCallback('missing_email');
     }
 
     const [idpConfig, allSources, opsSettings] = await Promise.all([
@@ -630,7 +784,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         null);
 
     if (stateData.sourceId && persistedSource && !persistedSource.enabled) {
-      return redirectWithError(reply, 'idp_source_disabled', clearStateCookie);
+      return failCallback('idp_source_disabled');
     }
 
     const effectiveSource: IdpSourceConfig =
@@ -691,10 +845,10 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       try {
         citizenIdHash = services.brokerCrypto.hashCitizenId(rawCitizenId);
       } catch {
-        return redirectWithError(reply, 'invalid_citizen_id', clearStateCookie);
+        return failCallback('invalid_citizen_id');
       }
     } else if (opsSettings.requireCitizenIdDedup && citizenIdClaim) {
-      return redirectWithError(reply, 'missing_citizen_id', clearStateCookie);
+      return failCallback('missing_citizen_id');
     }
 
     const rawEmail =
@@ -708,18 +862,41 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       email = `citizen-${citizenIdHash.slice(0, 16)}@citizen.gov.local`;
     }
     if (!email || !email.includes('@')) {
-      return redirectWithError(reply, 'missing_email', clearStateCookie);
+      return failCallback('missing_email');
     }
 
+    // Microsoft Entra ID v2 ID tokens omit `email_verified` by default on verified tenant accounts;
+    // accept verified tenant claims when `email_verified !== false` while strictly rejecting `false`.
+    if (verifiedPayload.email_verified === false || userInfoDoc?.email_verified === false) {
+      return failCallback('email_unverified');
+    }
+    const isEntraTenantIssuer =
+      stateData.provider === 'entra_id' ||
+      /^https:\/\/login\.microsoftonline\.com\/[^/]+\/v2\.0\/?$/i.test(expectedIssuer);
     const emailVerified =
-      verifiedPayload.email_verified === true || userInfoDoc?.email_verified === true;
+      verifiedPayload.email_verified === true ||
+      userInfoDoc?.email_verified === true ||
+      (isEntraTenantIssuer &&
+        verifiedPayload.email_verified !== false &&
+        userInfoDoc?.email_verified !== false);
 
-    if (verifiedPayload.email_verified === false) {
-      return redirectWithError(reply, 'email_unverified', clearStateCookie);
+    if (isEntraTenantIssuer) {
+      const configuredTenantId = (effectiveSource.entraTenantId || '').trim().toLowerCase();
+      const tokenTid =
+        typeof verifiedPayload.tid === 'string' ? verifiedPayload.tid.trim().toLowerCase() : '';
+      if (
+        configuredTenantId &&
+        !['common', 'organizations', 'consumers'].includes(configuredTenantId) &&
+        tokenTid &&
+        tokenTid !== configuredTenantId
+      ) {
+        return failCallback('domain_mismatch');
+      }
     }
+
     if (stateData.provider === 'gcp_cloud_identity') {
       if (!emailVerified) {
-        return redirectWithError(reply, 'email_unverified', clearStateCookie);
+        return failCallback('email_unverified');
       }
       const requiredDomain = (
         effectiveIdpConfig.gcpDomain ||
@@ -734,9 +911,13 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
             ? verifiedPayload.hd.trim().toLowerCase()
             : '';
         if (hd !== requiredDomain) {
-          return redirectWithError(reply, 'domain_mismatch', clearStateCookie);
+          return failCallback('domain_mismatch');
         }
       }
+    }
+
+    if (!isEmailDomainAllowedForSource(email, effectiveSource)) {
+      return failCallback('domain_mismatch');
     }
 
     const mappings = await services.repo.listIdpGroupMappings();
@@ -815,7 +996,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         existingByCitizen.idpSubject !== subject &&
         existingByCitizen.email.toLowerCase() !== email
       ) {
-        return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
+        return failCallback('duplicate_citizen');
       }
     }
 
@@ -833,33 +1014,108 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
 
     if (resolution.outcome === 'conflict') {
       if (resolution.reason === 'email_not_verified') {
-        return redirectWithError(reply, 'email_unverified', clearStateCookie);
+        return failCallback('email_unverified');
       }
       if (resolution.reason === 'email_domain_not_allowed') {
-        return redirectWithError(reply, 'domain_mismatch', clearStateCookie);
+        return failCallback('domain_mismatch');
       }
       if (resolution.reason === 'privileged_account_link_denied') {
-        return redirectWithError(reply, 'account_link_denied', clearStateCookie);
+        return failCallback('account_link_denied');
       }
-      return redirectWithError(reply, 'identity_conflict', clearStateCookie);
+      return failCallback('identity_conflict');
+    }
+
+    // Interactive SSO Login Test mode (`?mode=test`):
+    // Verifies full OIDC exchange, claims, domain, and org_admin eligibility without overwriting
+    // the admin's active `agy_session` cookie, then stamps per-source verification timestamps.
+    if (stateData.mode === 'test') {
+      const currentCaller = await resolveCurrentOrgAdminCaller(req, services);
+      if (services.config.authMode !== 'dev_open') {
+        if (
+          !currentCaller ||
+          currentCaller.status !== 'active' ||
+          currentCaller.role !== 'org_admin' ||
+          (stateData.initiatorUserId && currentCaller.userId !== stateData.initiatorUserId)
+        ) {
+          return failCallback('admin_session_required');
+        }
+      }
+
+      if (resolution.user) {
+        if (resolution.user.status !== 'active') {
+          return failCallback('account_inactive');
+        }
+        const existingTeam = await services.repo.getTeam(resolution.user.teamId);
+        if (existingTeam && isCohortExpired(existingTeam.expiresAt)) {
+          return failCallback('cohort_expired');
+        }
+      } else if (!matchedMapping && effectiveIdpConfig.unmappedUserPolicy !== 'jit_default_team') {
+        return failCallback('unmapped_group');
+      }
+
+      const resolvedIsOrgAdmin = Boolean(
+        matchedMapping?.assignedRole === 'org_admin' ||
+          (resolution.user &&
+            resolution.user.role === 'org_admin' &&
+            resolution.user.status === 'active'),
+      );
+
+      if (persistedSourceId) {
+        await services.repo.recordIdpSourceSsoVerification(persistedSourceId, {
+          verifiedAt: nowIso,
+          isOrgAdmin: resolvedIsOrgAdmin,
+          email,
+        });
+      } else if (resolvedIsOrgAdmin) {
+        await services.repo.recordVerifiedAdminSsoLogin(email, nowIso);
+      }
+
+      await recordAdminAudit(services, req, {
+        action: 'auth.sso_interactive_test',
+        targetType: 'idp_source',
+        targetId: persistedSourceId ?? effectiveSource.sourceId,
+        actorEmail: currentCaller?.email ?? email,
+        actorRole: currentCaller?.role ?? 'org_admin',
+        summary: `Interactive OIDC SSO test for '${effectiveSource.name}' completed for '${email}' (isOrgAdmin=${resolvedIsOrgAdmin})`,
+        after: {
+          sourceId: effectiveSource.sourceId,
+          provider: stateData.provider,
+          verifiedEmail: email,
+          isOrgAdmin: resolvedIsOrgAdmin,
+          verifiedAt: nowIso,
+        },
+      });
+
+      if (!resolvedIsOrgAdmin) {
+        return failCallback('not_org_admin');
+      }
+
+      return redirectTestResult(reply, 'pass', clearStateCookie, {
+        returnTo: stateData.returnTo,
+        sourceId: effectiveSource.sourceId,
+        verifiedEmail: email,
+      });
     }
 
     let user: User | null = resolution.user;
     if (user && citizenIdHash && user.citizenIdHash && user.citizenIdHash !== citizenIdHash) {
-      return redirectWithError(reply, 'citizen_id_conflict', clearStateCookie);
+      return failCallback('citizen_id_conflict');
     }
 
     if (user) {
       const existingUser = user;
       if (existingUser.status !== 'active') {
-        return redirectWithError(reply, 'account_inactive', clearStateCookie);
+        return failCallback('account_inactive');
       }
       const existingTeam = await services.repo.getTeam(existingUser.teamId);
       if (existingTeam && isCohortExpired(existingTeam.expiresAt)) {
-        return redirectWithError(reply, 'cohort_expired', clearStateCookie);
+        return failCallback('cohort_expired');
       }
       const citizenPatch =
         citizenIdHash && !existingUser.citizenIdHash ? { citizenIdHash } : {};
+      const migratingFromLocal =
+        isStandaloneIdpProvider(existingUser.idpProvider) &&
+        isExternalIdpProvider(stateData.provider);
 
       const existingIdentities = await services.repo.listUserIdentities(existingUser.userId);
       const authoritativeSource =
@@ -882,7 +1138,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         const targetTeam = await services.repo.getTeam(matchedMapping.teamId);
         if (targetTeam) {
           if (isCohortExpired(targetTeam.expiresAt)) {
-            return redirectWithError(reply, 'cohort_expired', clearStateCookie);
+            return failCallback('cohort_expired');
           }
           // ONB-02: Never demote the last active org_admin during OIDC SSO group sync
           const isLastOrgAdmin =
@@ -923,38 +1179,91 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
             ? membershipRes.nextAuthoritativeSourceId
             : (user.authoritativeSourceId ?? null);
 
-          user =
-            (await services.repo.updateUser(user.userId, {
-              displayName: nextDisplayName,
-              buId: membershipRes.nextBuId,
-              teamId: membershipRes.nextTeamId,
-              role: membershipRes.nextRole,
-              authoritativeSourceId: nextAuthoritativeSourceId,
-              identityConflict: nextConflict,
-              identityConflictDetail: nextConflictDetail ? nextConflictDetail.slice(0, 500) : null,
-              ...citizenPatch,
-              lastIdpSyncAt: nowIso,
-            })) ?? user;
+          if (migratingFromLocal && persistedSource) {
+            const linked = await linkLocalUserToExternalIdpSource({
+              repo: services.repo,
+              user,
+              source: persistedSource,
+              idpSubject: subject,
+              externalEmail: email,
+              emailVerified,
+              isAuthoritative: true,
+              lastGroups: groups,
+              lastSeenAt: nowIso,
+              extraUserPatch: {
+                displayName: nextDisplayName,
+                buId: membershipRes.nextBuId,
+                teamId: membershipRes.nextTeamId,
+                role: membershipRes.nextRole,
+                identityConflict: nextConflict,
+                identityConflictDetail: nextConflictDetail
+                  ? nextConflictDetail.slice(0, 500)
+                  : null,
+                ...citizenPatch,
+                lastIdpSyncAt: nowIso,
+              },
+            });
+            user = linked.user;
+          } else {
+            user =
+              (await services.repo.updateUser(user.userId, {
+                displayName: nextDisplayName,
+                buId: membershipRes.nextBuId,
+                teamId: membershipRes.nextTeamId,
+                role: membershipRes.nextRole,
+                ...(migratingFromLocal
+                  ? { idpProvider: stateData.provider, idpSubject: subject }
+                  : {}),
+                authoritativeSourceId: nextAuthoritativeSourceId,
+                identityConflict: nextConflict,
+                identityConflictDetail: nextConflictDetail
+                  ? nextConflictDetail.slice(0, 500)
+                  : null,
+                ...citizenPatch,
+                lastIdpSyncAt: nowIso,
+              })) ?? user;
 
-          await services.repo.upsertUserIdentity({
-            userId: user.userId,
-            sourceId: persistedSourceId,
-            idpProvider: stateData.provider,
+            await services.repo.upsertUserIdentity({
+              userId: user.userId,
+              sourceId: persistedSourceId,
+              idpProvider: stateData.provider,
+              idpSubject: subject,
+              externalEmail: email,
+              emailVerified,
+              isAuthoritative: migratingFromLocal ? true : membershipRes.incomingIsAuthoritative,
+              status: 'active',
+              lastGroups: groups,
+              lastSeenAt: nowIso,
+            });
+          }
+        } else if (migratingFromLocal && persistedSource) {
+          const linked = await linkLocalUserToExternalIdpSource({
+            repo: services.repo,
+            user,
+            source: persistedSource,
             idpSubject: subject,
             externalEmail: email,
             emailVerified,
-            isAuthoritative: membershipRes.incomingIsAuthoritative,
-            status: 'active',
+            isAuthoritative: true,
             lastGroups: groups,
             lastSeenAt: nowIso,
+            extraUserPatch: {
+              ...citizenPatch,
+              lastIdpSyncAt: nowIso,
+            },
           });
+          user = linked.user;
         } else {
           user =
             (await services.repo.updateUser(user.userId, {
+              ...(migratingFromLocal
+                ? { idpProvider: stateData.provider, idpSubject: subject }
+                : {}),
               ...citizenPatch,
               lastIdpSyncAt: nowIso,
             })) ?? user;
           const incomingIsAuthoritative =
+            migratingFromLocal ||
             !user.authoritativeSourceId ||
             (persistedSourceId !== null && user.authoritativeSourceId === persistedSourceId);
           await services.repo.upsertUserIdentity({
@@ -970,8 +1279,26 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
             lastSeenAt: nowIso,
           });
         }
+      } else if (migratingFromLocal && persistedSource) {
+        const linked = await linkLocalUserToExternalIdpSource({
+          repo: services.repo,
+          user,
+          source: persistedSource,
+          idpSubject: subject,
+          externalEmail: email,
+          emailVerified,
+          isAuthoritative: true,
+          lastGroups: groups,
+          lastSeenAt: nowIso,
+          extraUserPatch: {
+            ...citizenPatch,
+            lastIdpSyncAt: nowIso,
+          },
+        });
+        user = linked.user;
       } else {
         const incomingIsAuthoritative =
+          migratingFromLocal ||
           !authoritativeSource ||
           (persistedSourceId !== null && authoritativeSource.sourceId === persistedSourceId);
         const authPatch =
@@ -980,6 +1307,9 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
             : {};
         user =
           (await services.repo.updateUser(user.userId, {
+            ...(migratingFromLocal
+              ? { idpProvider: stateData.provider, idpSubject: subject }
+              : {}),
             ...citizenPatch,
             ...authPatch,
             lastIdpSyncAt: nowIso,
@@ -1001,10 +1331,10 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     } else if (matchedMapping) {
       const targetTeam = await services.repo.getTeam(matchedMapping.teamId);
       if (!targetTeam || !targetTeam.active) {
-        return redirectWithError(reply, 'team_unavailable', clearStateCookie);
+        return failCallback('team_unavailable');
       }
       if (isCohortExpired(targetTeam.expiresAt)) {
-        return redirectWithError(reply, 'cohort_expired', clearStateCookie);
+        return failCallback('cohort_expired');
       }
       try {
         user = await services.repo.createUser({
@@ -1034,7 +1364,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           racedByHash.idpSubject !== subject &&
           racedByHash.email.toLowerCase() !== email
         ) {
-          return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
+          return failCallback('duplicate_citizen');
         }
         const racedBySub = racedByHash
           ? null
@@ -1048,7 +1378,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           racedBySub ??
           (racedByEmail && racedByEmail.role === 'developer' ? racedByEmail : null);
         if (!raced) {
-          return redirectWithError(reply, 'provisioning_failed', clearStateCookie);
+          return failCallback('provisioning_failed');
         }
         user = raced;
       }
@@ -1090,10 +1420,10 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         teams[0] ??
         null;
       if (!targetTeam) {
-        return redirectWithError(reply, 'team_unavailable', clearStateCookie);
+        return failCallback('team_unavailable');
       }
       if (isCohortExpired(targetTeam.expiresAt)) {
-        return redirectWithError(reply, 'cohort_expired', clearStateCookie);
+        return failCallback('cohort_expired');
       }
       try {
         user = await services.repo.createUser({
@@ -1123,7 +1453,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           racedByHash.idpSubject !== subject &&
           racedByHash.email.toLowerCase() !== email
         ) {
-          return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
+          return failCallback('duplicate_citizen');
         }
         const racedBySub = racedByHash
           ? null
@@ -1137,7 +1467,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           racedBySub ??
           (racedByEmail && racedByEmail.role === 'developer' ? racedByEmail : null);
         if (!raced) {
-          return redirectWithError(reply, 'provisioning_failed', clearStateCookie);
+          return failCallback('provisioning_failed');
         }
         user = raced;
       }
@@ -1169,17 +1499,26 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       }
       await services.budgetEngine.syncUserIdentityToRedis(user);
     } else {
-      return redirectWithError(reply, 'unmapped_group', clearStateCookie, { email });
+      return failCallback('unmapped_group', { email });
     }
 
-    // ONB-01: Record verified org_admin SSO sign-in so bootstrap retirement guard unlocks cleanly
-    if (user.role === 'org_admin') {
+    // Record per-source SSO verification (stamps lastVerifiedAdminSsoAt when user is org_admin)
+    if (persistedSourceId) {
+      await services.repo.recordIdpSourceSsoVerification(persistedSourceId, {
+        verifiedAt: nowIso,
+        isOrgAdmin: user.role === 'org_admin',
+        email: user.email,
+      });
+    } else if (user.role === 'org_admin') {
       await services.repo.recordVerifiedAdminSsoLogin(user.email, nowIso);
     }
 
-    const sessionToken = await createSessionToken(user, services.sessionSecret);
+    const sessionToken = await createSessionToken(user, services.sessionSecret, {
+      authMethod: 'oidc',
+    });
     const sessionCookie = buildSessionCookieHeader(sessionToken, { secure });
     reply.header('Set-Cookie', [clearStateCookie, sessionCookie]);
-    return reply.code(302).redirect('/');
+    reply.header('Cache-Control', 'no-store');
+    return reply.code(302).redirect(stateData.returnTo || '/');
   });
 }

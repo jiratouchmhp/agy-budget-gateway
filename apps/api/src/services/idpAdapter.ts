@@ -17,7 +17,7 @@ import {
   type User,
   type UserIdentityLink,
 } from '@agy/shared';
-import { isStandaloneIdpProvider, type AppConfig } from '../config.js';
+import { isExternalIdpProvider, isStandaloneIdpProvider, type AppConfig } from '../config.js';
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
 import type { BudgetEngine } from './budgetEngine.js';
@@ -54,11 +54,45 @@ const MAX_PLANNED_ACTIONS = 100;
 
 export interface VerifiedOidcClaims {
   provider: IdpProvider;
+  sourceId?: string | null;
   subject: string;
   email: string | null;
   displayName: string | null;
   groups: string[];
   verifiedByJwks: boolean;
+}
+
+interface OidcVerificationCandidate {
+  provider: IdpProvider;
+  sourceId: string | null;
+  issuer: string;
+  acceptedIssuers: string[];
+  audience: string;
+  groupsClaim: string;
+  gcpDomain: string;
+  allowedDomains: string[];
+  isPrimaryOrConfigFallback: boolean;
+}
+
+function normalizeIssuerForComparison(raw: string): string {
+  return raw.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Safely decodes an unverified JWT payload ONLY to read its `iss` claim for selecting candidate
+ * enabled OIDC sources. Signature, issuer, audience, and expiry are always strictly verified
+ * cryptographically via `jose.jwtVerify`.
+ */
+function peekUnverifiedJwtIssuer(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    return typeof parsed.iss === 'string' && parsed.iss.trim() ? parsed.iss.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -114,12 +148,21 @@ function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig 
     oidcScopes: idpConfig.oidcScopes ?? '',
     oidcAcrValues: idpConfig.oidcAcrValues ?? '',
     oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
+    samlEntityId: idpConfig.samlEntityId ?? null,
+    samlSsoUrl: idpConfig.samlSsoUrl ?? null,
+    samlCertificatePem: idpConfig.samlCertificatePem ?? idpConfig.samlCertPem ?? null,
+    samlCertPem: idpConfig.samlCertificatePem ?? idpConfig.samlCertPem ?? null,
+    samlMetadataUrl: idpConfig.samlMetadataUrl ?? null,
+    samlAllowIdpInitiated: Boolean(idpConfig.samlAllowIdpInitiated),
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     unmappedUserPolicy: idpConfig.unmappedUserPolicy,
     roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId: idpConfig.defaultTeamId,
     syncIntervalMinutes: idpConfig.syncIntervalMinutes,
     autoOffboardEnabled: idpConfig.autoOffboardEnabled,
+    lastVerifiedSsoAt: idpConfig.lastVerifiedSsoAt ?? null,
+    lastVerifiedAdminSsoAt: idpConfig.lastVerifiedAdminSsoAt ?? null,
+    lastVerifiedAdminSsoEmail: idpConfig.lastVerifiedAdminSsoEmail ?? null,
     lastLiveTestAt: idpConfig.lastLiveTestAt ?? null,
     lastLiveTestStatus: idpConfig.lastLiveTestStatus ?? null,
     lastLiveTestSummary: idpConfig.lastLiveTestSummary ?? null,
@@ -245,10 +288,16 @@ function upsertIdentityInCache(
 export class IdpAdapter {
   private readonly jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
-  constructor(private readonly config: AppConfig) {}
+  constructor(
+    private readonly config: AppConfig,
+    private readonly repo?: ControlPlaneRepository,
+  ) {}
 
-  private async resolveJwksUri(issuerUrl: string): Promise<string> {
-    if (this.config.oidcJwksUri) {
+  private async resolveJwksUri(
+    issuerUrl: string,
+    allowConfigJwksOverride = true,
+  ): Promise<string> {
+    if (allowConfigJwksOverride && this.config.oidcJwksUri) {
       if (!isSafeHttpsIssuerUrl(this.config.oidcJwksUri)) {
         throw new Error('Configured OIDC_JWKS_URI must be a safe https:// URL');
       }
@@ -275,19 +324,157 @@ export class IdpAdapter {
     return doc.jwks_uri;
   }
 
-  private async getJwks(issuerUrl: string): Promise<ReturnType<typeof createRemoteJWKSet>> {
-    const cached = this.jwksCache.get(issuerUrl);
+  private async getJwks(
+    issuerUrl: string,
+    allowConfigJwksOverride = true,
+  ): Promise<ReturnType<typeof createRemoteJWKSet>> {
+    const cacheKey = `${allowConfigJwksOverride && this.config.oidcJwksUri ? 'override:' : ''}${issuerUrl}`;
+    const cached = this.jwksCache.get(cacheKey);
     if (cached) return cached;
-    const jwksUri = await this.resolveJwksUri(issuerUrl);
+    const jwksUri = await this.resolveJwksUri(issuerUrl, allowConfigJwksOverride);
     const jwks = createRemoteJWKSet(new URL(jwksUri));
-    this.jwksCache.set(issuerUrl, jwks);
+    this.jwksCache.set(cacheKey, jwks);
     return jwks;
+  }
+
+  private buildOidcVerificationCandidates(
+    idpConfig: IdpConfig,
+    sources: readonly IdpSourceConfig[],
+  ): OidcVerificationCandidate[] {
+    const candidates: OidcVerificationCandidate[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (c: OidcVerificationCandidate) => {
+      if (!c.issuer.trim() || !c.audience.trim()) return;
+      const key = `${c.provider}:${normalizeIssuerForComparison(c.issuer)}:${c.audience.trim()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push(c);
+    };
+
+    const sortedEnabledSources = sources
+      .filter(
+        (s) =>
+          s.enabled &&
+          (s.provider === 'gcp_cloud_identity' ||
+            s.provider === 'entra_id' ||
+            s.provider === 'generic_oidc'),
+      )
+      .sort((a, b) => {
+        if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+        if (a.priority !== b.priority) return a.priority - b.priority;
+        return a.createdAt.localeCompare(b.createdAt);
+      });
+
+    for (const s of sortedEnabledSources) {
+      const groupsClaim = s.oidcGroupsClaim?.trim() || idpConfig.oidcGroupsClaim || 'groups';
+      if (s.provider === 'gcp_cloud_identity') {
+        const audience = (s.gcpClientId || (s.isPrimary ? this.config.oidcClientId : '')).trim();
+        pushCandidate({
+          provider: 'gcp_cloud_identity',
+          sourceId: s.sourceId,
+          issuer: 'https://accounts.google.com',
+          acceptedIssuers: ['https://accounts.google.com', 'accounts.google.com'],
+          audience,
+          groupsClaim,
+          gcpDomain: (s.gcpDomain || (s.isPrimary ? this.config.oidcGcpDomain : '')).trim(),
+          allowedDomains: s.allowedDomains ?? [],
+          isPrimaryOrConfigFallback: s.isPrimary,
+        });
+      } else if (s.provider === 'entra_id') {
+        const issuer = (
+          s.entraIssuerUrl.trim() ||
+          (s.entraTenantId.trim()
+            ? `https://login.microsoftonline.com/${encodeURIComponent(s.entraTenantId.trim())}/v2.0`
+            : '') ||
+          (s.isPrimary ? this.config.oidcIssuerUrl : '')
+        ).trim();
+        const audience = (s.entraClientId || (s.isPrimary ? this.config.oidcClientId : '')).trim();
+        pushCandidate({
+          provider: 'entra_id',
+          sourceId: s.sourceId,
+          issuer,
+          acceptedIssuers: issuer ? [issuer] : [],
+          audience,
+          groupsClaim,
+          gcpDomain: '',
+          allowedDomains: s.allowedDomains ?? [],
+          isPrimaryOrConfigFallback: s.isPrimary,
+        });
+      } else if (s.provider === 'generic_oidc') {
+        const issuer = (s.oidcIssuerUrl || (s.isPrimary ? this.config.oidcIssuerUrl : '')).trim();
+        const audience = (s.oidcClientId || (s.isPrimary ? this.config.oidcClientId : '')).trim();
+        pushCandidate({
+          provider: 'generic_oidc',
+          sourceId: s.sourceId,
+          issuer,
+          acceptedIssuers: issuer ? [issuer] : [],
+          audience,
+          groupsClaim,
+          gcpDomain: '',
+          allowedDomains: s.allowedDomains ?? [],
+          isPrimaryOrConfigFallback: s.isPrimary,
+        });
+      }
+    }
+
+    // Legacy / single-config fallback (covers deployments where idp_sources is empty or
+    // tests passing a standalone IdpConfig without persisted idp_sources)
+    const fallbackProvider = idpConfig.activeProvider;
+    const fallbackGroupsClaim = idpConfig.oidcGroupsClaim || 'groups';
+    if (fallbackProvider === 'gcp_cloud_identity') {
+      pushCandidate({
+        provider: 'gcp_cloud_identity',
+        sourceId: null,
+        issuer: 'https://accounts.google.com',
+        acceptedIssuers: ['https://accounts.google.com', 'accounts.google.com'],
+        audience: (idpConfig.gcpClientId || this.config.oidcClientId).trim(),
+        groupsClaim: fallbackGroupsClaim,
+        gcpDomain: (this.config.oidcGcpDomain || idpConfig.gcpDomain || '').trim(),
+        allowedDomains: [],
+        isPrimaryOrConfigFallback: true,
+      });
+    } else if (fallbackProvider === 'generic_oidc') {
+      const issuer = (idpConfig.oidcIssuerUrl || this.config.oidcIssuerUrl).trim();
+      pushCandidate({
+        provider: 'generic_oidc',
+        sourceId: null,
+        issuer,
+        acceptedIssuers: issuer ? [issuer] : [],
+        audience: (idpConfig.oidcClientId || this.config.oidcClientId).trim(),
+        groupsClaim: fallbackGroupsClaim,
+        gcpDomain: '',
+        allowedDomains: [],
+        isPrimaryOrConfigFallback: true,
+      });
+    } else if (fallbackProvider === 'entra_id') {
+      const issuer = (
+        idpConfig.entraIssuerUrl.trim() ||
+        (idpConfig.entraTenantId.trim()
+          ? `https://login.microsoftonline.com/${encodeURIComponent(idpConfig.entraTenantId.trim())}/v2.0`
+          : '') ||
+        this.config.oidcIssuerUrl
+      ).trim();
+      pushCandidate({
+        provider: 'entra_id',
+        sourceId: null,
+        issuer,
+        acceptedIssuers: issuer ? [issuer] : [],
+        audience: (idpConfig.entraClientId || this.config.oidcClientId).trim(),
+        groupsClaim: fallbackGroupsClaim,
+        gcpDomain: '',
+        allowedDomains: [],
+        isPrimaryOrConfigFallback: true,
+      });
+    }
+
+    return candidates;
   }
 
   public async verifyOidcToken(
     token: string,
     idpConfig: IdpConfig,
     overrideProvider?: IdpProvider,
+    sources?: readonly IdpSourceConfig[],
   ): Promise<VerifiedOidcClaims> {
     // Enforce full cryptographic JWKS verification whenever OIDC_ENFORCE=true OR running in any
     // non-dev_open authentication mode (blocks unsigned/dev-oidc bearer tokens on pilot deploys).
@@ -305,62 +492,116 @@ export class IdpAdapter {
     const groupsClaim = idpConfig.oidcGroupsClaim || 'groups';
 
     if (requireCryptoVerify) {
-      let issuer = '';
-      let audience = '';
-      if (provider === 'gcp_cloud_identity') {
-        issuer = 'https://accounts.google.com';
-        audience = idpConfig.gcpClientId || this.config.oidcClientId;
-      } else if (provider === 'generic_oidc') {
-        issuer = idpConfig.oidcIssuerUrl || this.config.oidcIssuerUrl;
-        audience = idpConfig.oidcClientId || this.config.oidcClientId;
-      } else {
-        issuer = idpConfig.entraIssuerUrl || this.config.oidcIssuerUrl;
-        audience = idpConfig.entraClientId || this.config.oidcClientId;
+      const resolvedSources =
+        sources !== undefined
+          ? sources
+          : this.repo
+            ? await this.repo.listIdpSources()
+            : [];
+      const allCandidates = this.buildOidcVerificationCandidates(idpConfig, resolvedSources);
+      if (allCandidates.length === 0) {
+        throw new Error('No enabled OIDC identity provider source is configured');
       }
 
-      const jwks = await this.getJwks(issuer);
-      const { payload } = await jwtVerify(trimmed, jwks, {
-        issuer,
-        audience,
-      });
-
-      const subject = String(payload.oid ?? payload.sub ?? '');
-      if (!subject) {
-        throw new Error('OIDC token missing subject/oid claim');
-      }
-      const emailRaw =
-        payload.email ?? payload.preferred_username ?? payload.upn ?? null;
-      const normalizedEmail = emailRaw ? String(emailRaw).toLowerCase() : null;
-
-      if (provider === 'gcp_cloud_identity') {
-        if (payload.email_verified !== true) {
-          throw new Error('Google OIDC token email is not verified');
+      // Safely peek unverified JWT `iss` ONLY to select matching candidate enabled OIDC sources.
+      const unverifiedIss = peekUnverifiedJwtIssuer(trimmed);
+      let candidatesToTry = allCandidates;
+      if (unverifiedIss) {
+        const normalizedUnverifiedIss = normalizeIssuerForComparison(unverifiedIss);
+        const matchingCandidates = allCandidates.filter((c) =>
+          c.acceptedIssuers.some(
+            (accepted) => normalizeIssuerForComparison(accepted) === normalizedUnverifiedIss,
+          ),
+        );
+        if (matchingCandidates.length === 0) {
+          throw new Error(
+            `OIDC token issuer '${unverifiedIss}' does not match any enabled identity provider source`,
+          );
         }
-        const isAllowlistedServiceAccount =
-          normalizedEmail !== null &&
-          this.config.oidcAllowedServiceAccounts.includes(normalizedEmail);
-        const requiredDomain = (this.config.oidcGcpDomain || idpConfig.gcpDomain || '')
-          .trim()
-          .toLowerCase();
-        if (requiredDomain && !isAllowlistedServiceAccount) {
-          const tokenHd = typeof payload.hd === 'string' ? payload.hd.trim().toLowerCase() : '';
-          if (tokenHd !== requiredDomain) {
+        candidatesToTry = matchingCandidates;
+      } else if (trimmed.split('.').length !== 3) {
+        throw new Error('Malformed OIDC JWT');
+      }
+
+      let lastErr: unknown = null;
+      for (const candidate of candidatesToTry) {
+        try {
+          const jwks = await this.getJwks(
+            candidate.issuer,
+            candidate.isPrimaryOrConfigFallback,
+          );
+          const { payload } = await jwtVerify(trimmed, jwks, {
+            issuer:
+              candidate.acceptedIssuers.length === 1
+                ? candidate.acceptedIssuers[0]
+                : candidate.acceptedIssuers,
+            audience: candidate.audience,
+          });
+
+          const subject = String(payload.oid ?? payload.sub ?? '');
+          if (!subject) {
+            throw new Error('OIDC token missing subject/oid claim');
+          }
+          const emailRaw =
+            payload.email ?? payload.preferred_username ?? payload.upn ?? null;
+          const normalizedEmail = emailRaw ? String(emailRaw).toLowerCase() : null;
+          const isAllowlistedServiceAccount =
+            normalizedEmail !== null &&
+            this.config.oidcAllowedServiceAccounts.includes(normalizedEmail);
+
+          if (candidate.provider === 'gcp_cloud_identity') {
+            if (payload.email_verified !== true) {
+              throw new Error('Google OIDC token email is not verified');
+            }
+            const requiredDomain = candidate.gcpDomain.trim().toLowerCase();
+            if (requiredDomain && !isAllowlistedServiceAccount) {
+              const tokenHd = typeof payload.hd === 'string' ? payload.hd.trim().toLowerCase() : '';
+              if (tokenHd !== requiredDomain) {
+                throw new Error(
+                  `Google OIDC token hosted domain '${tokenHd || '<none>'}' does not match required domain '${requiredDomain}'`,
+                );
+              }
+            }
+          } else if (candidate.provider === 'entra_id') {
+            if (payload.email_verified === false) {
+              throw new Error('Microsoft Entra ID OIDC token email is marked unverified');
+            }
+          }
+
+          if (
+            normalizedEmail &&
+            !isAllowlistedServiceAccount &&
+            candidate.allowedDomains.length > 0 &&
+            !isEmailDomainAllowedForSource(normalizedEmail, {
+              allowedDomains: candidate.allowedDomains,
+              gcpDomain: candidate.gcpDomain,
+              provider: candidate.provider,
+            })
+          ) {
             throw new Error(
-              `Google OIDC token hosted domain '${tokenHd || '<none>'}' does not match required domain '${requiredDomain}'`,
+              `OIDC token email domain for '${normalizedEmail}' is not allowed for this identity source`,
             );
           }
+
+          const groups = extractGroupsFromClaims(
+            payload as Record<string, unknown>,
+            candidate.groupsClaim,
+          );
+          return {
+            provider: candidate.provider,
+            sourceId: candidate.sourceId,
+            subject,
+            email: normalizedEmail,
+            displayName: payload.name ? String(payload.name) : null,
+            groups,
+            verifiedByJwks: true,
+          };
+        } catch (err) {
+          lastErr = err;
         }
       }
 
-      const groups = extractGroupsFromClaims(payload as Record<string, unknown>, groupsClaim);
-      return {
-        provider,
-        subject,
-        email: normalizedEmail,
-        displayName: payload.name ? String(payload.name) : null,
-        groups,
-        verifiedByJwks: true,
-      };
+      throw lastErr instanceof Error ? lastErr : new Error('OIDC token verification failed');
     }
 
     // Local / Dev token validation:
@@ -599,7 +840,10 @@ export class IdpAdapter {
 
     const { source: effectiveSource, idpConfig: effectivePolicyConfig } =
       applyCandidateConfigToSourceAndPolicy(baseSource, baseIdpConfig, effectiveCandidateConfig);
-    const sourceIdpConfig = idpSourceToConfig(effectiveSource, effectivePolicyConfig);
+    const sourceIdpConfig = {
+      ...idpSourceToConfig(effectiveSource, effectivePolicyConfig),
+      clientSecretRef: effectiveSource.clientSecretRef ?? null,
+    };
     const activeProvider = effectiveSource.provider;
 
     const [opsSettings, users, persistedMappings, allUserIdentities, teams] = await Promise.all([
@@ -1121,19 +1365,32 @@ export class IdpAdapter {
           }
 
           if (!dryRun) {
+            const migratingFromLocal =
+              isStandaloneIdpProvider(existing.idpProvider) &&
+              isExternalIdpProvider(activeProvider);
             const updated =
               (await repo.updateUser(existing.userId, {
                 displayName: nextDisplayName,
                 status: nextStatus,
                 ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-                authoritativeSourceId: nextAuthoritativeSourceId,
+                ...(migratingFromLocal
+                  ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                  : {}),
+                authoritativeSourceId: migratingFromLocal
+                  ? effectiveSource.sourceId
+                  : nextAuthoritativeSourceId,
                 lastIdpSyncAt: syncedAt,
               })) ?? {
                 ...existing,
                 displayName: nextDisplayName,
                 status: nextStatus,
                 ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-                authoritativeSourceId: nextAuthoritativeSourceId,
+                ...(migratingFromLocal
+                  ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                  : {}),
+                authoritativeSourceId: migratingFromLocal
+                  ? effectiveSource.sourceId
+                  : nextAuthoritativeSourceId,
               };
             const savedIdentity = await repo.upsertUserIdentity({
               userId: existing.userId,
@@ -1142,7 +1399,7 @@ export class IdpAdapter {
               idpSubject: member.idpSubject,
               externalEmail: emailLower,
               emailVerified: true,
-              isAuthoritative: incomingIsAuthoritative,
+              isAuthoritative: migratingFromLocal || incomingIsAuthoritative,
               status: 'active',
               lastGroups: member.groupIds,
               lastSeenAt: syncedAt,
@@ -1442,6 +1699,9 @@ export class IdpAdapter {
         }
 
         if (!dryRun) {
+          const migratingFromLocal =
+            isStandaloneIdpProvider(existing.idpProvider) &&
+            isExternalIdpProvider(activeProvider);
           const updatedUser =
             (await repo.updateUser(existing.userId, {
               displayName: nextDisplayName,
@@ -1450,7 +1710,12 @@ export class IdpAdapter {
               role: nextRole,
               status: nextStatus,
               ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-              authoritativeSourceId: membershipRes.nextAuthoritativeSourceId,
+              ...(migratingFromLocal
+                ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                : {}),
+              authoritativeSourceId: migratingFromLocal
+                ? effectiveSource.sourceId
+                : membershipRes.nextAuthoritativeSourceId,
               identityConflict: nextConflict,
               identityConflictDetail: nextConflictDetail ? nextConflictDetail.slice(0, 500) : null,
               lastIdpSyncAt: syncedAt,
@@ -1462,6 +1727,9 @@ export class IdpAdapter {
               role: nextRole,
               status: nextStatus,
               ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+              ...(migratingFromLocal
+                ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                : {}),
             };
           const savedIdentity = await repo.upsertUserIdentity({
             userId: existing.userId,
@@ -1470,7 +1738,7 @@ export class IdpAdapter {
             idpSubject: member.idpSubject,
             externalEmail: emailLower,
             emailVerified: true,
-            isAuthoritative: membershipRes.incomingIsAuthoritative,
+            isAuthoritative: migratingFromLocal || membershipRes.incomingIsAuthoritative,
             status: 'active',
             lastGroups: member.groupIds,
             lastSeenAt: syncedAt,

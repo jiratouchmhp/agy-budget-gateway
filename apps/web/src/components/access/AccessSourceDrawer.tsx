@@ -19,6 +19,7 @@ export interface AccessSourceDrawerProps {
   defaultRoleMode: IdpRoleManagementMode;
   scimBaseUrl: string | null;
   canAddSaml: boolean;
+  localAuthEnabled?: boolean;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }
@@ -42,6 +43,8 @@ const EMPTY = {
   samlEntityId: '',
   samlSsoUrl: '',
   samlCertificatePem: '',
+  samlMetadataUrl: '',
+  samlAllowIdpInitiated: false,
   clientSecretRef: '',
   scimEnabled: false,
   syncInterval: '15',
@@ -68,7 +71,9 @@ function formOf(source: IdpSourceConfig, defaultRoleMode: IdpRoleManagementMode)
     oidcGroupsClaim: source.oidcGroupsClaim || 'groups',
     samlEntityId: source.samlEntityId ?? '',
     samlSsoUrl: source.samlSsoUrl ?? '',
-    samlCertificatePem: source.samlCertificatePem ?? '',
+    samlCertificatePem: source.samlCertificatePem ?? source.samlCertPem ?? '',
+    samlMetadataUrl: source.samlMetadataUrl ?? '',
+    samlAllowIdpInitiated: Boolean(source.samlAllowIdpInitiated),
     clientSecretRef: source.clientSecretRef ?? '',
     scimEnabled: Boolean(source.scimEnabled),
     syncInterval: String(source.syncIntervalMinutes ?? 15),
@@ -108,6 +113,8 @@ function connectionOf(f: SourceForm) {
         samlEntityId: f.samlEntityId.trim() || null,
         samlSsoUrl: f.samlSsoUrl.trim() || null,
         samlCertificatePem: f.samlCertificatePem.trim() || null,
+        samlMetadataUrl: f.samlMetadataUrl.trim() || null,
+        samlAllowIdpInitiated: f.samlAllowIdpInitiated,
       };
     default:
       return {};
@@ -122,6 +129,7 @@ export function AccessSourceDrawer({
   defaultRoleMode,
   scimBaseUrl,
   canAddSaml,
+  localAuthEnabled = true,
   onClose,
   onSaved,
 }: AccessSourceDrawerProps) {
@@ -229,7 +237,9 @@ export function AccessSourceDrawer({
             { value: 'gcp_cloud_identity', label: 'Google Cloud Identity' },
             { value: 'generic_oidc', label: 'Company sign-in (OIDC: Okta, Ping, ThaID)' },
             ...(canAddSaml || editingSource?.provider === 'saml_sso' ? [{ value: 'saml_sso', label: 'SAML 2.0 (Okta, Entra ID, ADFS)' }] : []),
-            { value: 'standalone_local', label: 'Local accounts' },
+            ...(localAuthEnabled || (editingSource && isLocalProvider(editingSource.provider))
+              ? [{ value: 'standalone_local', label: 'Local accounts' }]
+              : []),
           ]}
           hintTestId="src-provider-hint"
           hint={
@@ -418,6 +428,25 @@ export function AccessSourceDrawer({
               value={form.samlCertificatePem}
               onChange={(samlCertificatePem) => set({ samlCertificatePem })}
             />
+            <Field
+              id="src-saml-metadata-url"
+              testId="src-saml-metadata-url"
+              label="IdP metadata URL (optional)"
+              type="url"
+              look="code"
+              placeholder="https://idp.company.example.com/app/saml/metadata"
+              value={form.samlMetadataUrl}
+              onChange={(samlMetadataUrl) => set({ samlMetadataUrl })}
+            />
+            <CheckField
+              id="src-saml-allow-idp-initiated"
+              testId="src-saml-allow-idp-initiated"
+              checked={form.samlAllowIdpInitiated}
+              onChange={(samlAllowIdpInitiated) => set({ samlAllowIdpInitiated })}
+              hint="Keep off for strict SP-initiated protection unless your IdP requires bookmark launches."
+            >
+              Allow IdP-initiated SAML assertions
+            </CheckField>
           </div>
         ) : null}
 

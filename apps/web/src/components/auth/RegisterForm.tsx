@@ -42,7 +42,7 @@ export function RegisterForm({
     };
   }, []);
 
-  const domains = capabilities.selfServeAllowedDomains;
+  const domains = capabilities.selfServeAllowedDomains ?? [];
   const longEnough = password.length >= MIN_PASSWORD;
 
   async function submit(e: FormEvent) {

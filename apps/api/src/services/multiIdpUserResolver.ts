@@ -7,10 +7,12 @@ import type {
   IdpSourceConfig,
   MultiIdpConflictPolicy,
   UnmappedUserPolicy,
+  UpdateUserInput,
   User,
   UserIdentityLink,
   UserRole,
 } from '@agy/shared';
+import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
 
 /**
@@ -34,6 +36,7 @@ const PRIVILEGED_ADMIN_ROLES = new Set<UserRole>(['org_admin', 'bu_admin']);
  * from other configured sources.
  */
 export function idpSourceToConfig(source: IdpSourceConfig, baseConfig: IdpConfig): IdpConfig {
+  const samlCert = source.samlCertificatePem ?? source.samlCertPem ?? null;
   return {
     activeProvider: source.provider,
     entraTenantId: source.entraTenantId,
@@ -48,16 +51,28 @@ export function idpSourceToConfig(source: IdpSourceConfig, baseConfig: IdpConfig
     oidcScopes: source.oidcScopes,
     oidcAcrValues: source.oidcAcrValues,
     oidcCitizenIdClaim: source.oidcCitizenIdClaim,
+    samlEntityId: source.samlEntityId ?? null,
+    samlSsoUrl: source.samlSsoUrl ?? null,
+    samlCertificatePem: samlCert,
+    samlCertPem: samlCert,
+    samlMetadataUrl: source.samlMetadataUrl ?? null,
+    samlAllowIdpInitiated: Boolean(source.samlAllowIdpInitiated),
     unmappedUserPolicy: source.unmappedUserPolicy,
     roleManagementMode:
       source.roleManagementMode ?? baseConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId: source.defaultTeamId,
     allowLocalSelfRegistration: source.allowLocalSelfRegistration,
     bootstrapAdminRetired: baseConfig.bootstrapAdminRetired,
+    localAuthEnabled: !baseConfig.bootstrapAdminRetired,
+    autoRedirectSso: Boolean(baseConfig.autoRedirectSso),
+    requireAdminMfa: Boolean(baseConfig.requireAdminMfa),
     syncIntervalMinutes: source.syncIntervalMinutes,
     lastSyncAt: source.lastSyncAt,
-    lastVerifiedAdminSsoAt: baseConfig.lastVerifiedAdminSsoAt ?? null,
-    lastVerifiedAdminSsoEmail: baseConfig.lastVerifiedAdminSsoEmail ?? null,
+    lastVerifiedSsoAt: source.lastVerifiedSsoAt ?? baseConfig.lastVerifiedSsoAt ?? null,
+    lastVerifiedAdminSsoAt:
+      source.lastVerifiedAdminSsoAt ?? baseConfig.lastVerifiedAdminSsoAt ?? null,
+    lastVerifiedAdminSsoEmail:
+      source.lastVerifiedAdminSsoEmail ?? baseConfig.lastVerifiedAdminSsoEmail ?? null,
     lastSyncMode: source.lastSyncMode,
     lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
     lastOffboardSkippedReason: source.lastOffboardSkippedReason,
@@ -213,6 +228,22 @@ function resolveAuthoritativeSourceForUser(
   return null;
 }
 
+/**
+ * Returns true when `user` is currently a local-only (`standalone_local` / `self_serve`)
+ * account with no active external corporate IdP identity links.
+ */
+export function isUnlinkedLocalUser(
+  user: Pick<User, 'idpProvider'>,
+  existingIdentities: readonly UserIdentityLink[],
+): boolean {
+  if (!isStandaloneIdpProvider(user.idpProvider)) {
+    return false;
+  }
+  return !existingIdentities.some(
+    (id) => id.status === 'active' && isExternalIdpProvider(id.idpProvider),
+  );
+}
+
 function canLinkPrivilegedUser(
   existingUser: User,
   incomingSource: ResolveCanonicalUserParams['source'],
@@ -225,6 +256,15 @@ function canLinkPrivilegedUser(
   if (
     existingUser.authoritativeSourceId &&
     existingUser.authoritativeSourceId === incomingSource.sourceId
+  ) {
+    return true;
+  }
+  // A Day-0 local/bootstrap admin with no external corporate IdP yet may be adopted by a verified
+  // corporate IdP source (Google Workspace, Entra ID, Generic OIDC, SAML 2.0) during Stage-2 onboarding
+  if (
+    isStandaloneIdpProvider(existingUser.idpProvider) &&
+    (authoritativeSource === null || isStandaloneIdpProvider(authoritativeSource.provider)) &&
+    isExternalIdpProvider(incomingSource.provider)
   ) {
     return true;
   }
@@ -378,6 +418,56 @@ export async function resolveCanonicalUserForSource(
         (id) => id.sourceId === source.sourceId && id.idpProvider === source.provider,
       ) ?? null;
 
+    // Day-0 -> Stage 2 Hybrid migration: ALWAYS allow linking an existing unlinked local-only
+    // (`standalone_local` / `self_serve`) account to a verified corporate IdP source, even when
+    // `accountLinkingPolicy === 'strict_per_source'`.
+    const migratingLocalToCorporateIdp =
+      isUnlinkedLocalUser(candidateUser, existingIdentities) &&
+      isExternalIdpProvider(source.provider);
+
+    if (migratingLocalToCorporateIdp) {
+      if (!matchedByCitizenHash && emailVerified !== true) {
+        return {
+          outcome: 'conflict',
+          user: null,
+          existingUser: candidateUser,
+          identity: sameSourceIdentity,
+          reason: 'email_not_verified',
+        };
+      }
+      if (normalizedEmail && !isEmailDomainAllowedForSource(normalizedEmail, source)) {
+        return {
+          outcome: 'conflict',
+          user: null,
+          existingUser: candidateUser,
+          identity: sameSourceIdentity,
+          reason: 'email_domain_not_allowed',
+        };
+      }
+      const allSources = params.sources ?? (await repo.listIdpSources());
+      const authoritativeSource = resolveAuthoritativeSourceForUser(
+        candidateUser,
+        existingIdentities,
+        allSources,
+      );
+      if (!canLinkPrivilegedUser(candidateUser, source, authoritativeSource)) {
+        return {
+          outcome: 'conflict',
+          user: null,
+          existingUser: candidateUser,
+          identity: sameSourceIdentity,
+          reason: 'privileged_account_link_denied',
+        };
+      }
+      return {
+        outcome: 'linked_by_email',
+        user: candidateUser,
+        existingUser: candidateUser,
+        identity: sameSourceIdentity,
+        reason: 'local_to_corporate_idp_link',
+      };
+    }
+
     if (accountLinkingPolicy === 'strict_per_source') {
       if (userBelongsToDifferentSource(candidateUser, existingIdentities, source)) {
         return {
@@ -470,6 +560,88 @@ export async function resolveCanonicalUserForSource(
     identity: null,
     reason: 'no_existing_user',
   };
+}
+
+export interface LinkLocalUserToExternalIdpParams {
+  repo: ControlPlaneRepository;
+  user: User;
+  source: Pick<IdpSourceConfig, 'sourceId' | 'provider'>;
+  idpSubject: string;
+  externalEmail: string;
+  emailVerified?: boolean;
+  isAuthoritative?: boolean;
+  lastGroups?: string[];
+  lastSeenAt?: string;
+  extraUserPatch?: UpdateUserInput & { lastIdpSyncAt?: string };
+}
+
+export interface LinkLocalUserToExternalIdpResult {
+  user: User;
+  identity: UserIdentityLink;
+  migratedFromLocal: boolean;
+}
+
+/**
+ * Atomically links an existing user to an external IdP source inside a single DB transaction.
+ * When the existing user is currently a `standalone_local` / `self_serve` account and `source`
+ * is a corporate external IdP, atomically creates the authoritative `user_identities` row AND
+ * upgrades `users.idp_provider`, `users.idp_subject`, and `users.authoritative_source_id` so the
+ * user is immediately treated as an SSO user across all guards, posture checks, and offboarding.
+ */
+export async function linkLocalUserToExternalIdpSource(
+  params: LinkLocalUserToExternalIdpParams,
+): Promise<LinkLocalUserToExternalIdpResult> {
+  const { repo, user, source } = params;
+  const trimmedSubject = params.idpSubject.trim();
+  const normalizedEmail = params.externalEmail.trim().toLowerCase();
+  const seenAt = params.lastSeenAt ?? new Date().toISOString();
+  const migratedFromLocal =
+    isStandaloneIdpProvider(user.idpProvider) && isExternalIdpProvider(source.provider);
+
+  return repo.withTransaction(async () => {
+    const identity = await repo.upsertUserIdentity({
+      userId: user.userId,
+      sourceId: source.sourceId,
+      idpProvider: source.provider,
+      idpSubject: trimmedSubject,
+      externalEmail: normalizedEmail,
+      emailVerified: params.emailVerified ?? true,
+      isAuthoritative: migratedFromLocal ? true : (params.isAuthoritative ?? false),
+      status: 'active',
+      lastGroups: params.lastGroups ?? [],
+      lastSeenAt: seenAt,
+    });
+
+    if (migratedFromLocal) {
+      const updated =
+        (await repo.updateUser(user.userId, {
+          ...params.extraUserPatch,
+          idpProvider: source.provider,
+          idpSubject: trimmedSubject,
+          authoritativeSourceId: source.sourceId,
+          lastIdpSyncAt: params.extraUserPatch?.lastIdpSyncAt ?? seenAt,
+        })) ?? {
+          ...user,
+          ...params.extraUserPatch,
+          idpProvider: source.provider,
+          idpSubject: trimmedSubject,
+          authoritativeSourceId: source.sourceId,
+          lastIdpSyncAt: params.extraUserPatch?.lastIdpSyncAt ?? seenAt,
+        };
+      return { user: updated, identity, migratedFromLocal: true };
+    }
+
+    if (params.extraUserPatch) {
+      const updated =
+        (await repo.updateUser(user.userId, params.extraUserPatch)) ?? {
+          ...user,
+          ...params.extraUserPatch,
+        };
+      return { user: updated, identity, migratedFromLocal: false };
+    }
+
+    return { user, identity, migratedFromLocal: false };
+  });
 }
 
 export interface MultiSourceMembershipChangeParams {

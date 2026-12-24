@@ -1,5 +1,5 @@
 import type { IdpProvider, IdpSyncResult, OnboardingHierarchySummary } from '@agy/shared';
-import { FolderSync, KeyRound, RefreshCw, UserPlus } from 'lucide-react';
+import { FolderSync, KeyRound, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
 import { formatDateTime, formatIdpProviderLabel, formatSyncModeLabel } from '../../utils/format';
 import { PasswordInput } from '../auth/PasswordInput';
 import { Callout } from '../ui/Callout';
@@ -38,6 +38,7 @@ export function SetupStepActivate({
   addresses: { gateway: string; broker: string; portal: string; home: string };
 }) {
   const local = isStandaloneProvider(provider);
+  const isSaml = provider === 'saml_sso';
   const teams = summary?.teams ?? [];
   const verified = Boolean(verifiedAt?.trim());
 
@@ -47,10 +48,27 @@ export function SetupStepActivate({
         <Card
           icon={UserPlus}
           title="Add your first people"
-          finding="You can also add them later under People."
+          finding="Platform sign-in is active. You can also invite people or connect Google Workspace, Entra ID, Okta, or SAML 2.0 later."
           action={<AddPersonButton people={people} />}
         >
           {people.rows.length > 0 ? <NewPeople people={people} teams={teams} withPassword /> : null}
+        </Card>
+      ) : isSaml ? (
+        <Card
+          testId="onboarding-idp-sync-card"
+          icon={ShieldCheck}
+          title="SAML 2.0 sign-in ready"
+          finding={
+            ruleCount === null
+              ? 'Roles are managed in this console — no directory group mapping is required to finish setup.'
+              : `Mapped to **${ruleCount} ${ruleCount === 1 ? 'group rule' : 'group rules'}**.`
+          }
+          info="SAML 2.0 creates or links accounts on first sign-in. You can also turn on SCIM push provisioning in Identity & Access."
+        >
+          <p className="text-small text-mid">
+            Finish setup to stay in Hybrid mode, then open <strong className="font-semibold text-ink">Identity &amp; Access</strong> to run a live{' '}
+            <strong className="font-semibold text-ink">Test SSO Sign-In</strong> before disabling platform passwords.
+          </p>
         </Card>
       ) : (
         <Card
@@ -59,7 +77,7 @@ export function SetupStepActivate({
           title={`Sync from ${formatIdpProviderLabel(provider)}`}
           finding={
             ruleCount === null
-              ? 'Brings in everyone who is active in your directory.'
+              ? 'Roles are managed in this console — no directory group mapping is required to finish setup.'
               : `Brings in the members of **${ruleCount} mapped ${ruleCount === 1 ? 'group' : 'groups'}**.`
           }
           info="People who left your directory lose access. After setup this runs by itself."
@@ -131,8 +149,8 @@ export function SetupStepActivate({
           testId="onboarding-bootstrap-handoff"
           icon={KeyRound}
           tone="plain"
-          title="Setup password"
-          info="This works after an organization administrator has signed in once with your company sign-in. That way nobody is locked out."
+          title="Platform password transition"
+          info="Platform passwords remain active in Hybrid mode until an organization administrator completes a live SSO sign-in test so nobody is locked out."
         >
           <CheckRow
             id="onboarding-retire-bootstrap"
@@ -142,16 +160,16 @@ export function SetupStepActivate({
             detail={
               verified ? (
                 <span data-testid="onboarding-sso-verified-meta" className="block text-caption font-medium text-good">
-                  Company sign-in proved by {verifiedEmail || 'an organization administrator'} on {formatDateTime(verifiedAt)}
+                  Corporate SSO proved by {verifiedEmail || 'an organization administrator'} on {formatDateTime(verifiedAt)}
                 </span>
               ) : (
-                <span className="block text-caption font-medium text-warn">
-                  First sign in once with your company account as an organization administrator.
+                <span className="block text-caption font-medium text-mid">
+                  Leave unchecked to finish in Hybrid mode, then run Test SSO Sign-In and switch to IdP-Only in Identity &amp; Access.
                 </span>
               )
             }
           >
-            Turn it off when setup is finished
+            Disable Platform Auth (switch to IdP-Only) when setup finishes
           </CheckRow>
         </Card>
       ) : null}

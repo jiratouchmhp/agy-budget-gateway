@@ -20,9 +20,9 @@ variable "environment" {
 }
 
 variable "access_mode" {
-  description = "Deployment access profile ('multi_device' or 'internal_vpc')."
+  description = "Deployment access profile ('multi_device' default or 'internal_vpc')."
   type        = string
-  default     = "internal_vpc"
+  default     = "multi_device"
 
   validation {
     condition     = contains(["multi_device", "internal_vpc"], var.access_mode)
@@ -31,14 +31,26 @@ variable "access_mode" {
 }
 
 variable "auth_mode" {
-  description = "Control Plane authentication mode ('gcp_identity' for Cloud Run IAP SSO, 'oidc_sso' for OIDC Auth Code + PKCE SSO, or 'local_pilot' / legacy 'self_serve' for built-in signed session cookies)."
+  description = "Control Plane authentication mode ('local_pilot' default Platform-Auth-First / legacy 'self_serve', 'oidc_sso' for Day-0 OIDC Auth Code + PKCE SSO, or 'gcp_identity' for opt-in Cloud Run IAP SSO)."
   type        = string
-  default     = "gcp_identity"
+  default     = "local_pilot"
 
   validation {
     condition     = contains(["gcp_identity", "oidc_sso", "local_pilot", "self_serve"], var.auth_mode)
     error_message = "auth_mode must be 'gcp_identity', 'oidc_sso', 'local_pilot', or 'self_serve'."
   }
+}
+
+variable "bootstrap_skip_wizard" {
+  description = "When true, passes BOOTSTRAP_SKIP_WIZARD=true so Day-0 bootstrap marks onboarding complete immediately."
+  type        = bool
+  default     = false
+}
+
+variable "allow_bootstrap_recovery" {
+  description = "SRE break-glass emergency flag passed as ALLOW_BOOTSTRAP_RECOVERY (default false; temporarily set true during an IdP outage to reveal /login?breakglass=1 for active org_admin break-glass accounts)."
+  type        = bool
+  default     = false
 }
 
 variable "gcp_directory_customer_id" {
@@ -268,8 +280,14 @@ variable "prompt_audit_retention_days" {
 }
 
 variable "idp_provider" {
-  description = "Active enterprise IdP adapter ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', or legacy 'self_serve')."
+  description = "Initial enterprise IdP adapter ('standalone_local' default, 'entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', or legacy 'self_serve')."
   type        = string
+  default     = "standalone_local"
+
+  validation {
+    condition     = contains(["entra_id", "gcp_cloud_identity", "generic_oidc", "saml_sso", "standalone_local", "self_serve"], var.idp_provider)
+    error_message = "idp_provider must be 'entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', or 'self_serve'."
+  }
 }
 
 variable "gateway_otel_traces_sampler" {
@@ -279,13 +297,15 @@ variable "gateway_otel_traces_sampler" {
 }
 
 variable "oidc_issuer_url" {
-  description = "OIDC issuer URL for Entra ID, Google Cloud Identity, or Generic OIDC (Okta / Ping / Keycloak / Auth0)."
+  description = "Optional Day-0 OIDC issuer URL for Entra ID, Google Cloud Identity, or Generic OIDC (Okta / Ping / Keycloak / Auth0)."
   type        = string
+  default     = ""
 }
 
 variable "oidc_client_id" {
-  description = "OIDC application client ID."
+  description = "Optional Day-0 OIDC application client ID."
   type        = string
+  default     = ""
 }
 
 variable "oidc_enforce" {

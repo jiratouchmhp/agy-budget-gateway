@@ -165,12 +165,14 @@ import {
   type PartnerSsoCodeRecord,
   type RawRunawayBurstRow,
   type RecordIdpLiveTestResultInput,
+  type RecordIdpSourceSsoVerificationInput,
   type RotateDeviceRefreshTokenInput,
   type RunawayBurstThresholdOptions,
   type ScopeAggregate,
   type ScopeSpendRollup,
   type SocFindingMetadataRow,
   type ToolUsageQueryFilter,
+  type UnlinkedLocalUsersAndDevicesSummary,
   type UpdateIdpSourcePatch,
   type UpdateIdpSyncDiagnosticsInput,
   type UpdateProviderCredentialRecordInput,
@@ -178,6 +180,7 @@ import {
   type UpsertUserIdentityInput,
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
+  type UserMfaState,
 } from './repository.js';
 import {
   adminChangeKindClause,
@@ -863,6 +866,8 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
   const rawPolicy = String(r.unmapped_user_policy ?? 'deny');
   const unmappedUserPolicy: UnmappedUserPolicy =
     rawPolicy === 'jit_default_team' ? 'jit_default_team' : 'deny';
+  const retired = toBool(r.bootstrap_admin_retired);
+  const samlCert = toNullStr(r.saml_cert_pem);
   return {
     activeProvider: String(r.active_provider) as IdpProvider,
     entraTenantId: String(r.entra_tenant_id),
@@ -880,13 +885,23 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
         : String(r.oidc_scopes),
     oidcAcrValues: String(r.oidc_acr_values ?? ''),
     oidcCitizenIdClaim: String(r.oidc_citizen_id_claim ?? ''),
+    samlEntityId: toNullStr(r.saml_entity_id),
+    samlSsoUrl: toNullStr(r.saml_sso_url),
+    samlCertificatePem: samlCert,
+    samlCertPem: samlCert,
+    samlMetadataUrl: toNullStr(r.saml_metadata_url),
+    samlAllowIdpInitiated: toBool(r.saml_allow_idp_initiated),
     unmappedUserPolicy,
     roleManagementMode: toIdpRoleManagementMode(r.role_management_mode),
     defaultTeamId: toNullStr(r.default_team_id),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
-    bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
+    bootstrapAdminRetired: retired,
+    localAuthEnabled: !retired,
+    autoRedirectSso: toBool(r.auto_redirect_sso),
+    requireAdminMfa: toBool(r.require_admin_mfa),
     syncIntervalMinutes: toNum(r.sync_interval_minutes, 15),
     lastSyncAt: toNullIso(r.last_sync_at),
+    lastVerifiedSsoAt: toNullIso(r.last_verified_sso_at),
     lastVerifiedAdminSsoAt: toNullIso(r.last_verified_admin_sso_at),
     lastVerifiedAdminSsoEmail: toNullStr(r.last_verified_admin_sso_email),
     lastSyncMode: toNullStr(r.last_sync_mode),
@@ -910,6 +925,7 @@ function mapIdpSourceRow(r: PgRow): IdpSourceConfig {
   const rawPolicy = String(r.unmapped_user_policy ?? 'deny');
   const unmappedUserPolicy: UnmappedUserPolicy =
     rawPolicy === 'jit_default_team' ? 'jit_default_team' : 'deny';
+  const samlCert = toNullStr(r.saml_certificate_pem);
   return {
     sourceId: String(r.source_id),
     name: String(r.name),
@@ -932,7 +948,10 @@ function mapIdpSourceRow(r: PgRow): IdpSourceConfig {
     oidcCitizenIdClaim: String(r.oidc_citizen_id_claim ?? ''),
     samlEntityId: toNullStr(r.saml_entity_id),
     samlSsoUrl: toNullStr(r.saml_sso_url),
-    samlCertificatePem: toNullStr(r.saml_certificate_pem),
+    samlCertificatePem: samlCert,
+    samlCertPem: samlCert,
+    samlMetadataUrl: toNullStr(r.saml_metadata_url),
+    samlAllowIdpInitiated: toBool(r.saml_allow_idp_initiated),
     clientSecretRef: toNullStr(r.client_secret_ref),
     scimEnabled: toBool(r.scim_enabled),
     scimTokenConfigured: Boolean(toNullStr(r.scim_token_hash)),
@@ -942,6 +961,9 @@ function mapIdpSourceRow(r: PgRow): IdpSourceConfig {
     defaultTeamId: toNullStr(r.default_team_id),
     syncIntervalMinutes: Math.round(toNum(r.sync_interval_minutes, 15)),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
+    lastVerifiedSsoAt: toNullIso(r.last_verified_sso_at),
+    lastVerifiedAdminSsoAt: toNullIso(r.last_verified_admin_sso_at),
+    lastVerifiedAdminSsoEmail: toNullStr(r.last_verified_admin_sso_email),
     lastLiveTestAt: toNullIso(r.last_live_test_at),
     lastLiveTestStatus: toIdpLiveTestStatus(r.last_live_test_status),
     lastLiveTestSummary: toNullStr(r.last_live_test_summary),
@@ -1736,6 +1758,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         password_hash            TEXT,
         mfa_secret_enc           TEXT,
         mfa_enabled              BOOLEAN NOT NULL DEFAULT FALSE,
+        mfa_last_used_step       BIGINT,
+        mfa_recovery_codes_json  TEXT,
         must_change_password     BOOLEAN NOT NULL DEFAULT FALSE,
         citizen_id_hash          TEXT,
         authoritative_source_id  TEXT,
@@ -1756,6 +1780,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret_enc TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_last_used_step BIGINT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_recovery_codes_json TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS citizen_id_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS status_source TEXT NOT NULL DEFAULT 'idp';
@@ -1801,13 +1827,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         oidc_scopes                    TEXT NOT NULL DEFAULT '',
         oidc_acr_values                TEXT NOT NULL DEFAULT '',
         oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
+        saml_entity_id                 TEXT,
+        saml_sso_url                   TEXT,
+        saml_cert_pem                  TEXT,
+        saml_metadata_url              TEXT,
+        saml_allow_idp_initiated       BOOLEAN NOT NULL DEFAULT FALSE,
         unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
         role_management_mode           TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
         default_team_id                TEXT,
         allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
         bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
+        auto_redirect_sso              BOOLEAN NOT NULL DEFAULT FALSE,
+        require_admin_mfa              BOOLEAN NOT NULL DEFAULT FALSE,
         sync_interval_minutes          INT NOT NULL DEFAULT 15,
         last_sync_at                   TIMESTAMPTZ,
+        last_verified_sso_at           TIMESTAMPTZ,
         last_verified_admin_sso_at     TIMESTAMPTZ,
         last_verified_admin_sso_email  TEXT,
         last_sync_mode                 TEXT,
@@ -1829,10 +1863,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_scopes TEXT NOT NULL DEFAULT '';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_acr_values TEXT NOT NULL DEFAULT '';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_citizen_id_claim TEXT NOT NULL DEFAULT '';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_entity_id TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_sso_url TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_cert_pem TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_metadata_url TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS saml_allow_idp_initiated BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS unmapped_user_policy TEXT NOT NULL DEFAULT 'deny';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS default_team_id TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS bootstrap_admin_retired BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS auto_redirect_sso BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS require_admin_mfa BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_verified_sso_at TIMESTAMPTZ;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_verified_admin_sso_at TIMESTAMPTZ;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_verified_admin_sso_email TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_mode TEXT;
@@ -1903,6 +1945,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         saml_entity_id                TEXT,
         saml_sso_url                  TEXT,
         saml_certificate_pem          TEXT,
+        saml_metadata_url             TEXT,
+        saml_allow_idp_initiated      BOOLEAN NOT NULL DEFAULT FALSE,
         client_secret_ref             TEXT,
         scim_enabled                  BOOLEAN NOT NULL DEFAULT FALSE,
         scim_token_hash               TEXT,
@@ -1912,6 +1956,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         default_team_id               TEXT,
         sync_interval_minutes         INT NOT NULL DEFAULT 15,
         auto_offboard_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+        last_verified_sso_at          TIMESTAMPTZ,
+        last_verified_admin_sso_at    TIMESTAMPTZ,
+        last_verified_admin_sso_email TEXT,
         last_live_test_at             TIMESTAMPTZ,
         last_live_test_status         TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
         last_live_test_summary        TEXT,
@@ -1929,6 +1976,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_entity_id TEXT;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_sso_url TEXT;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_certificate_pem TEXT;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_metadata_url TEXT;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS saml_allow_idp_initiated BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_sso_at TIMESTAMPTZ;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_at TIMESTAMPTZ;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_email TEXT;
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -3355,13 +3407,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.mustChangePassword !== undefined
         ? Boolean(input.mustChangePassword)
         : Boolean(existing.mustChangePassword);
+    const nextIdpProvider: IdpProvider = input.idpProvider ?? existing.idpProvider;
+    const nextIdpSubject = input.idpSubject?.trim() || existing.idpSubject;
     const res = await this.query(
       `UPDATE users
        SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
-           status_source = $6, citizen_id_hash = $7, authoritative_source_id = $8,
-           identity_conflict = $9, identity_conflict_detail = $10,
-           must_change_password = $11, last_idp_sync_at = $12::timestamptz, updated_at = NOW()
-       WHERE user_id::text = $13 RETURNING *`,
+           status_source = $6, idp_provider = $7, idp_subject = $8,
+           citizen_id_hash = $9, authoritative_source_id = $10,
+           identity_conflict = $11, identity_conflict_detail = $12,
+           must_change_password = $13, last_idp_sync_at = $14::timestamptz, updated_at = NOW()
+       WHERE user_id::text = $15 RETURNING *`,
       [
         input.displayName ?? existing.displayName,
         input.buId ?? existing.buId,
@@ -3369,6 +3424,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.role ?? existing.role,
         input.status ?? existing.status,
         nextStatusSource,
+        nextIdpProvider,
+        nextIdpSubject,
         nextCitizenIdHash,
         nextAuthoritativeSourceId,
         nextIdentityConflict,
@@ -3438,14 +3495,111 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? toNullStr(res.rows[0].mfa_secret_enc) : null;
   }
 
+  public async getUserMfaState(userId: string): Promise<UserMfaState | null> {
+    const res = await this.query(
+      'SELECT mfa_secret_enc, mfa_enabled, mfa_last_used_step, mfa_recovery_codes_json FROM users WHERE user_id::text = $1',
+      [userId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    const rawHashes = parseJson<unknown[]>(row.mfa_recovery_codes_json, []);
+    const recoveryCodeHashes = Array.isArray(rawHashes)
+      ? rawHashes.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+      : [];
+    const lastUsedStep =
+      row.mfa_last_used_step === null || row.mfa_last_used_step === undefined
+        ? null
+        : Math.trunc(toNum(row.mfa_last_used_step));
+    return {
+      secretEnc: toNullStr(row.mfa_secret_enc),
+      enabled: toBool(row.mfa_enabled),
+      lastUsedStep,
+      recoveryCodeHashes,
+    };
+  }
+
   public async updateUserMfa(
     userId: string,
     secretEnc: string | null,
     enabled: boolean,
   ): Promise<void> {
+    const cleaned = toTrimmedNull(secretEnc);
+    if (!cleaned && !enabled) {
+      await this.query(
+        `UPDATE users
+         SET mfa_secret_enc = NULL, mfa_enabled = FALSE, mfa_last_used_step = NULL,
+             mfa_recovery_codes_json = NULL, updated_at = NOW()
+         WHERE user_id::text = $1`,
+        [userId],
+      );
+      return;
+    }
     await this.query(
       'UPDATE users SET mfa_secret_enc = $1, mfa_enabled = $2, updated_at = NOW() WHERE user_id::text = $3',
-      [toTrimmedNull(secretEnc), enabled, userId],
+      [cleaned, enabled, userId],
+    );
+  }
+
+  public async recordUserMfaUsedStep(userId: string, step: number): Promise<boolean> {
+    const safeStep = Math.trunc(step);
+    const res = await this.query(
+      `UPDATE users
+       SET mfa_last_used_step = $1, updated_at = NOW()
+       WHERE user_id::text = $2 AND (mfa_last_used_step IS NULL OR mfa_last_used_step < $1)`,
+      [safeStep, userId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  public async setUserMfaRecoveryCodes(userId: string, hashedCodes: string[]): Promise<void> {
+    const cleaned = hashedCodes.map((h) => h.trim()).filter(Boolean);
+    await this.query(
+      'UPDATE users SET mfa_recovery_codes_json = $1, updated_at = NOW() WHERE user_id::text = $2',
+      [cleaned.length > 0 ? JSON.stringify(cleaned) : null, userId],
+    );
+  }
+
+  public async consumeUserMfaRecoveryCode(userId: string, codeHash: string): Promise<boolean> {
+    const trimmed = codeHash.trim();
+    if (!trimmed) return false;
+    return this.withTransaction(async () => {
+      const res = await this.query(
+        'SELECT mfa_recovery_codes_json FROM users WHERE user_id::text = $1 FOR UPDATE',
+        [userId],
+      );
+      const row = res.rows[0];
+      if (!row) return false;
+      const rawHashes = parseJson<unknown[]>(row.mfa_recovery_codes_json, []);
+      const hashes = Array.isArray(rawHashes)
+        ? rawHashes.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+        : [];
+      if (hashes.length === 0) return false;
+      const targetBuf = Buffer.from(trimmed, 'utf8');
+      let matchIdx = -1;
+      for (let i = 0; i < hashes.length; i += 1) {
+        const candidateBuf = Buffer.from(hashes[i], 'utf8');
+        if (
+          candidateBuf.length === targetBuf.length &&
+          crypto.timingSafeEqual(candidateBuf, targetBuf) &&
+          matchIdx === -1
+        ) {
+          matchIdx = i;
+        }
+      }
+      if (matchIdx < 0) return false;
+      const remaining = hashes.filter((_, idx) => idx !== matchIdx);
+      await this.setUserMfaRecoveryCodes(userId, remaining);
+      return true;
+    });
+  }
+
+  public async clearUserMfa(userId: string): Promise<void> {
+    await this.query(
+      `UPDATE users
+       SET mfa_secret_enc = NULL, mfa_enabled = FALSE, mfa_last_used_step = NULL,
+           mfa_recovery_codes_json = NULL, updated_at = NOW()
+       WHERE user_id::text = $1`,
+      [userId],
     );
   }
 
@@ -3454,6 +3608,90 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       'UPDATE users SET must_change_password = $1, updated_at = NOW() WHERE user_id::text = $2',
       [flag, userId],
     );
+  }
+
+  public async listUnlinkedLocalUsersAndDevices(
+    sampleLimit = 25,
+  ): Promise<UnlinkedLocalUsersAndDevicesSummary> {
+    const limit = Math.max(1, Math.min(200, Math.floor(sampleLimit)));
+    const [unlinkedRes, deviceCountRes] = await Promise.all([
+      this.query(
+        `SELECT u.user_id, u.email, u.display_name, u.role
+         FROM users u
+         WHERE u.status = 'active'
+           AND u.idp_provider IN ('standalone_local', 'self_serve')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_identities ui
+             WHERE ui.user_id = u.user_id
+               AND ui.status = 'active'
+               AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+           )
+         ORDER BY CASE WHEN u.role = 'org_admin' THEN 0 ELSE 1 END, LOWER(u.email) ASC`,
+      ),
+      this.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM enrolled_devices d
+         INNER JOIN users u ON u.user_id = d.user_id
+         WHERE d.status = 'active'
+           AND u.status = 'active'
+           AND u.idp_provider IN ('standalone_local', 'self_serve')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_identities ui
+             WHERE ui.user_id = u.user_id
+               AND ui.status = 'active'
+               AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+           )`,
+      ),
+    ]);
+
+    return {
+      unlinkedLocalUsersCount: unlinkedRes.rows.length,
+      unlinkedLocalUsersSample: unlinkedRes.rows.slice(0, limit).map((r) => ({
+        userId: String(r.user_id),
+        email: String(r.email),
+        displayName: String(r.display_name ?? r.email),
+        role: String(r.role) as UserRole,
+      })),
+      unlinkedLocalDeviceCount: Math.max(0, Math.round(toNum(deviceCountRes.rows[0]?.cnt, 0))),
+      unlinkedLocalUserIds: unlinkedRes.rows.map((r) => String(r.user_id)),
+    };
+  }
+
+  public async bumpSessionVersionForUnlinkedLocalUsers(): Promise<number> {
+    const res = await this.query(
+      `UPDATE users
+       SET session_version = COALESCE(session_version, 1) + 1, updated_at = NOW()
+       WHERE idp_provider IN ('standalone_local', 'self_serve')
+         AND NOT EXISTS (
+           SELECT 1
+           FROM user_identities ui
+           WHERE ui.user_id = users.user_id
+             AND ui.status = 'active'
+             AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+         )`,
+    );
+    return res.rowCount ?? 0;
+  }
+
+  public async isUserUnlinkedLocalOnly(userId: string): Promise<boolean> {
+    const res = await this.query(
+      `SELECT 1 AS ok
+       FROM users u
+       WHERE u.user_id::text = $1
+         AND u.idp_provider IN ('standalone_local', 'self_serve')
+         AND NOT EXISTS (
+           SELECT 1
+           FROM user_identities ui
+           WHERE ui.user_id = u.user_id
+             AND ui.status = 'active'
+             AND ui.idp_provider NOT IN ('standalone_local', 'self_serve')
+         )
+       LIMIT 1`,
+      [userId],
+    );
+    return res.rows.length > 0;
   }
 
   // Budget Policies
@@ -4747,15 +4985,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   private async writeIdpConfigRow(next: IdpConfig): Promise<IdpConfig> {
+    const samlCert = toTrimmedNull(next.samlCertificatePem ?? next.samlCertPem);
     const res = await this.query(
       `INSERT INTO idp_config (
          id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
          gcp_client_id, gcp_domain, gcp_customer_id, oidc_issuer_url, oidc_client_id,
          oidc_groups_claim, oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+         saml_entity_id, saml_sso_url, saml_cert_pem, saml_metadata_url, saml_allow_idp_initiated,
          unmapped_user_policy, default_team_id,
          allow_local_self_registration, bootstrap_admin_retired,
+         auto_redirect_sso, require_admin_mfa,
          sync_interval_minutes, last_sync_at,
-         last_verified_admin_sso_at, last_verified_admin_sso_email,
+         last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email,
          last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
          last_live_test_at, last_live_test_status, last_live_test_summary,
          account_linking_policy, multi_idp_conflict_policy, cross_source_offboard_policy,
@@ -4764,14 +5005,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          'default', $1, $2, $3, $4,
          $5, $6, $7, $8, $9,
          $10, $11, $12, $13,
-         $14, $15,
-         $16, $17,
-         $18, $19::timestamptz,
-         $20::timestamptz, $21,
-         $22, $23, $24,
-         $25::timestamptz, $26, $27,
-         $28, $29, $30,
-         $31, $32, $33::timestamptz
+         $14, $15, $16, $17, $18,
+         $19, $20,
+         $21, $22,
+         $23, $24,
+         $25, $26::timestamptz,
+         $27::timestamptz, $28::timestamptz, $29,
+         $30, $31, $32,
+         $33::timestamptz, $34, $35,
+         $36, $37, $38,
+         $39, $40, $41::timestamptz
        )
        ON CONFLICT (id) DO UPDATE SET
          active_provider = EXCLUDED.active_provider,
@@ -4787,12 +5030,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          oidc_scopes = EXCLUDED.oidc_scopes,
          oidc_acr_values = EXCLUDED.oidc_acr_values,
          oidc_citizen_id_claim = EXCLUDED.oidc_citizen_id_claim,
+         saml_entity_id = EXCLUDED.saml_entity_id,
+         saml_sso_url = EXCLUDED.saml_sso_url,
+         saml_cert_pem = EXCLUDED.saml_cert_pem,
+         saml_metadata_url = EXCLUDED.saml_metadata_url,
+         saml_allow_idp_initiated = EXCLUDED.saml_allow_idp_initiated,
          unmapped_user_policy = EXCLUDED.unmapped_user_policy,
          default_team_id = EXCLUDED.default_team_id,
          allow_local_self_registration = EXCLUDED.allow_local_self_registration,
          bootstrap_admin_retired = EXCLUDED.bootstrap_admin_retired,
+         auto_redirect_sso = EXCLUDED.auto_redirect_sso,
+         require_admin_mfa = EXCLUDED.require_admin_mfa,
          sync_interval_minutes = EXCLUDED.sync_interval_minutes,
          last_sync_at = EXCLUDED.last_sync_at,
+         last_verified_sso_at = EXCLUDED.last_verified_sso_at,
          last_verified_admin_sso_at = EXCLUDED.last_verified_admin_sso_at,
          last_verified_admin_sso_email = EXCLUDED.last_verified_admin_sso_email,
          last_sync_mode = EXCLUDED.last_sync_mode,
@@ -4822,12 +5073,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.oidcScopes ?? '',
         next.oidcAcrValues ?? '',
         next.oidcCitizenIdClaim ?? '',
+        toTrimmedNull(next.samlEntityId),
+        toTrimmedNull(next.samlSsoUrl),
+        samlCert,
+        toTrimmedNull(next.samlMetadataUrl),
+        Boolean(next.samlAllowIdpInitiated),
         next.unmappedUserPolicy,
         next.defaultTeamId,
         next.allowLocalSelfRegistration,
         next.bootstrapAdminRetired,
+        Boolean(next.autoRedirectSso),
+        Boolean(next.requireAdminMfa),
         next.syncIntervalMinutes,
         next.lastSyncAt,
+        next.lastVerifiedSsoAt ?? null,
         next.lastVerifiedAdminSsoAt ?? null,
         next.lastVerifiedAdminSsoEmail ?? null,
         next.lastSyncMode ?? null,
@@ -4847,8 +5106,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return mapIdpConfigRow(res.rows[0]);
   }
 
-  private async syncPrimaryIdpSourceFromConfig(cfg: IdpConfig): Promise<void> {
+  private async syncPrimaryIdpSourceFromConfig(
+    cfg: IdpConfig,
+    options?: { clearPrimaryVerification?: boolean },
+  ): Promise<void> {
     const now = cfg.updatedAt || new Date().toISOString();
+    const samlCert = toTrimmedNull(cfg.samlCertificatePem ?? cfg.samlCertPem);
     const primaryRes = await this.query(
       `SELECT * FROM idp_sources
        WHERE is_primary = TRUE
@@ -4873,8 +5136,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id, gcp_domain, gcp_customer_id,
            oidc_issuer_url, oidc_client_id, oidc_groups_claim,
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           saml_entity_id, saml_sso_url, saml_certificate_pem, saml_metadata_url, saml_allow_idp_initiated,
            allow_local_self_registration, unmapped_user_policy, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
+           last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
            role_management_mode, created_at, updated_at
@@ -4884,11 +5149,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            $11, $12, $13,
            $14, $15, $16,
            $17, $18, $19,
-           $20, $21, $22,
-           $23, $24,
-           $25::timestamptz, $26, $27,
-           $28::timestamptz, $29, $30, $31,
-           $32, $33::timestamptz, $34::timestamptz
+           $20, $21, $22, $23, $24,
+           $25, $26, $27,
+           $28, $29,
+           $30::timestamptz, $31::timestamptz, $32,
+           $33::timestamptz, $34, $35,
+           $36::timestamptz, $37, $38, $39,
+           $40, $41::timestamptz, $42::timestamptz
          )
          ON CONFLICT (source_id) DO NOTHING`,
         [
@@ -4911,11 +5178,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           cfg.oidcScopes ?? '',
           cfg.oidcAcrValues ?? '',
           cfg.oidcCitizenIdClaim ?? '',
+          toTrimmedNull(cfg.samlEntityId),
+          toTrimmedNull(cfg.samlSsoUrl),
+          samlCert,
+          toTrimmedNull(cfg.samlMetadataUrl),
+          Boolean(cfg.samlAllowIdpInitiated),
           cfg.allowLocalSelfRegistration,
           cfg.unmappedUserPolicy,
           cfg.defaultTeamId,
           cfg.syncIntervalMinutes,
           cfg.autoOffboardEnabled,
+          cfg.lastVerifiedSsoAt ?? null,
+          cfg.lastVerifiedAdminSsoAt ?? null,
+          cfg.lastVerifiedAdminSsoEmail ?? null,
           cfg.lastLiveTestAt ?? null,
           cfg.lastLiveTestStatus ?? null,
           cfg.lastLiveTestSummary ?? null,
@@ -4938,6 +5213,28 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         ? defaultSourceNameForProvider(cfg.activeProvider)
         : existing.name;
 
+    const nextSamlEntityId =
+      cfg.samlEntityId !== undefined ? toTrimmedNull(cfg.samlEntityId) : (existing.samlEntityId ?? null);
+    const nextSamlSsoUrl =
+      cfg.samlSsoUrl !== undefined ? toTrimmedNull(cfg.samlSsoUrl) : (existing.samlSsoUrl ?? null);
+    const nextSamlCert =
+      samlCert !== null || cfg.activeProvider === 'saml_sso'
+        ? samlCert
+        : (existing.samlCertificatePem ?? null);
+    const nextSamlMetadataUrl =
+      cfg.samlMetadataUrl !== undefined
+        ? toTrimmedNull(cfg.samlMetadataUrl)
+        : (existing.samlMetadataUrl ?? null);
+    const nextSamlAllowIdpInitiated =
+      cfg.samlAllowIdpInitiated ?? existing.samlAllowIdpInitiated ?? false;
+
+    const clearVerif = options?.clearPrimaryVerification === true;
+    const nextVerifiedSsoAt = clearVerif ? null : (existing.lastVerifiedSsoAt ?? null);
+    const nextVerifiedAdminSsoAt = clearVerif ? null : (existing.lastVerifiedAdminSsoAt ?? null);
+    const nextVerifiedAdminSsoEmail = clearVerif
+      ? null
+      : (existing.lastVerifiedAdminSsoEmail ?? null);
+
     await this.query(
       `UPDATE idp_sources
        SET name = $1, provider = $2, is_primary = TRUE,
@@ -4945,12 +5242,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id = $6, gcp_domain = $7, gcp_customer_id = $8,
            oidc_issuer_url = $9, oidc_client_id = $10, oidc_groups_claim = $11,
            oidc_scopes = $12, oidc_acr_values = $13, oidc_citizen_id_claim = $14,
-           allow_local_self_registration = $15, unmapped_user_policy = $16, default_team_id = $17,
-           sync_interval_minutes = $18, auto_offboard_enabled = $19,
-           last_live_test_at = $20::timestamptz, last_live_test_status = $21, last_live_test_summary = $22,
-           last_sync_at = $23::timestamptz, last_sync_mode = $24, last_sync_groups_discovered = $25,
-           last_offboard_skipped_reason = $26, role_management_mode = $27, updated_at = $28::timestamptz
-       WHERE source_id = $29`,
+           saml_entity_id = $15, saml_sso_url = $16, saml_certificate_pem = $17,
+           saml_metadata_url = $18, saml_allow_idp_initiated = $19,
+           allow_local_self_registration = $20, unmapped_user_policy = $21, default_team_id = $22,
+           sync_interval_minutes = $23, auto_offboard_enabled = $24,
+           last_verified_sso_at = $25::timestamptz, last_verified_admin_sso_at = $26::timestamptz,
+           last_verified_admin_sso_email = $27,
+           last_live_test_at = $28::timestamptz, last_live_test_status = $29, last_live_test_summary = $30,
+           last_sync_at = $31::timestamptz, last_sync_mode = $32, last_sync_groups_discovered = $33,
+           last_offboard_skipped_reason = $34, role_management_mode = $35, updated_at = $36::timestamptz
+       WHERE source_id = $37`,
       [
         nextName,
         cfg.activeProvider,
@@ -4966,11 +5267,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         cfg.oidcScopes ?? '',
         cfg.oidcAcrValues ?? '',
         cfg.oidcCitizenIdClaim ?? '',
+        nextSamlEntityId,
+        nextSamlSsoUrl,
+        nextSamlCert,
+        nextSamlMetadataUrl,
+        nextSamlAllowIdpInitiated,
         cfg.allowLocalSelfRegistration,
         cfg.unmappedUserPolicy,
         cfg.defaultTeamId,
         cfg.syncIntervalMinutes,
         cfg.autoOffboardEnabled,
+        nextVerifiedSsoAt,
+        nextVerifiedAdminSsoAt,
+        nextVerifiedAdminSsoEmail,
         cfg.lastLiveTestAt ?? null,
         cfg.lastLiveTestStatus ?? null,
         cfg.lastLiveTestSummary ?? null,
@@ -4985,10 +5294,37 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     );
   }
 
-  private async syncIdpConfigFromPrimarySource(source: IdpSourceConfig): Promise<void> {
+  private async syncIdpConfigFromPrimarySource(
+    source: IdpSourceConfig,
+    options?: { clearedVerification?: boolean },
+  ): Promise<void> {
     const res = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
     const now = source.updatedAt || new Date().toISOString();
     const current = res.rows[0] ? mapIdpConfigRow(res.rows[0]) : makeDefaultIdpConfig(now);
+    const samlCert = source.samlCertificatePem ?? source.samlCertPem ?? null;
+    let nextVerifiedSsoAt = source.lastVerifiedSsoAt ?? current.lastVerifiedSsoAt ?? null;
+    let nextVerifiedAdminSsoAt =
+      source.lastVerifiedAdminSsoAt ?? current.lastVerifiedAdminSsoAt ?? null;
+    let nextVerifiedAdminSsoEmail =
+      source.lastVerifiedAdminSsoEmail ?? current.lastVerifiedAdminSsoEmail ?? null;
+    if (options?.clearedVerification) {
+      const otherRes = await this.query(
+        `SELECT last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email
+         FROM idp_sources
+         WHERE source_id <> $1 AND enabled = TRUE AND last_verified_admin_sso_at IS NOT NULL
+         ORDER BY last_verified_admin_sso_at DESC
+         LIMIT 1`,
+        [source.sourceId],
+      );
+      const otherVerified = otherRes.rows[0];
+      nextVerifiedSsoAt = otherVerified ? toNullIso(otherVerified.last_verified_sso_at) : null;
+      nextVerifiedAdminSsoAt = otherVerified
+        ? toNullIso(otherVerified.last_verified_admin_sso_at)
+        : null;
+      nextVerifiedAdminSsoEmail = otherVerified
+        ? toNullStr(otherVerified.last_verified_admin_sso_email)
+        : null;
+    }
     const next: IdpConfig = {
       activeProvider: source.provider,
       entraTenantId: source.entraTenantId,
@@ -5003,16 +5339,26 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       oidcScopes: source.oidcScopes,
       oidcAcrValues: source.oidcAcrValues,
       oidcCitizenIdClaim: source.oidcCitizenIdClaim,
+      samlEntityId: source.samlEntityId ?? null,
+      samlSsoUrl: source.samlSsoUrl ?? null,
+      samlCertificatePem: samlCert,
+      samlCertPem: samlCert,
+      samlMetadataUrl: source.samlMetadataUrl ?? null,
+      samlAllowIdpInitiated: Boolean(source.samlAllowIdpInitiated),
       unmappedUserPolicy: source.unmappedUserPolicy,
       roleManagementMode:
         source.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
       defaultTeamId: source.defaultTeamId,
       allowLocalSelfRegistration: source.allowLocalSelfRegistration,
       bootstrapAdminRetired: current.bootstrapAdminRetired,
+      localAuthEnabled: !current.bootstrapAdminRetired,
+      autoRedirectSso: Boolean(current.autoRedirectSso),
+      requireAdminMfa: Boolean(current.requireAdminMfa),
       syncIntervalMinutes: source.syncIntervalMinutes,
       lastSyncAt: source.lastSyncAt,
-      lastVerifiedAdminSsoAt: current.lastVerifiedAdminSsoAt ?? null,
-      lastVerifiedAdminSsoEmail: current.lastVerifiedAdminSsoEmail ?? null,
+      lastVerifiedSsoAt: nextVerifiedSsoAt,
+      lastVerifiedAdminSsoAt: nextVerifiedAdminSsoAt,
+      lastVerifiedAdminSsoEmail: nextVerifiedAdminSsoEmail,
       lastSyncMode: source.lastSyncMode,
       lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
       lastOffboardSkippedReason: source.lastOffboardSkippedReason,
@@ -5042,6 +5388,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async upsertIdpConfig(
     input: UpdateIdpConfigInput & {
       lastSyncAt?: string | null;
+      lastVerifiedSsoAt?: string | null;
       lastVerifiedAdminSsoAt?: string | null;
       lastVerifiedAdminSsoEmail?: string | null;
       lastSyncMode?: string | null;
@@ -5052,21 +5399,95 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return this.withTransaction(async () => {
       const resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
       const now = new Date().toISOString();
-      const current = resCur.rows[0] ? mapIdpConfigRow(resCur.rows[0]) : makeDefaultIdpConfig(now);
+      const existingRow = resCur.rows[0];
+      const current = existingRow ? mapIdpConfigRow(existingRow) : makeDefaultIdpConfig(now);
+
+      const nextActiveProvider = input.activeProvider ?? current.activeProvider;
+      const nextEntraTenantId = input.entraTenantId ?? current.entraTenantId;
+      const nextEntraClientId = input.entraClientId ?? current.entraClientId;
+      const nextEntraIssuerUrl = input.entraIssuerUrl ?? current.entraIssuerUrl;
+      const nextGcpClientId = input.gcpClientId ?? current.gcpClientId;
+      const nextOidcIssuerUrl = input.oidcIssuerUrl ?? current.oidcIssuerUrl;
+      const nextOidcClientId = input.oidcClientId ?? current.oidcClientId;
+      const nextSamlEntityId =
+        input.samlEntityId !== undefined
+          ? toTrimmedNull(input.samlEntityId)
+          : (current.samlEntityId ?? null);
+      const nextSamlSsoUrl =
+        input.samlSsoUrl !== undefined
+          ? toTrimmedNull(input.samlSsoUrl)
+          : (current.samlSsoUrl ?? null);
+      const nextSamlCertPem =
+        input.samlCertificatePem !== undefined
+          ? toTrimmedNull(input.samlCertificatePem)
+          : input.samlCertPem !== undefined
+            ? toTrimmedNull(input.samlCertPem)
+            : (current.samlCertificatePem ?? current.samlCertPem ?? null);
+      const nextSamlMetadataUrl =
+        input.samlMetadataUrl !== undefined
+          ? toTrimmedNull(input.samlMetadataUrl)
+          : (current.samlMetadataUrl ?? null);
+      const nextSamlAllowIdpInitiated =
+        input.samlAllowIdpInitiated ?? Boolean(current.samlAllowIdpInitiated);
+
+      const routingOrCertChanged =
+        Boolean(existingRow) &&
+        (nextActiveProvider !== current.activeProvider ||
+          nextEntraTenantId !== current.entraTenantId ||
+          nextEntraClientId !== current.entraClientId ||
+          nextEntraIssuerUrl !== current.entraIssuerUrl ||
+          nextGcpClientId !== current.gcpClientId ||
+          nextOidcIssuerUrl !== current.oidcIssuerUrl ||
+          nextOidcClientId !== current.oidcClientId ||
+          nextSamlEntityId !== (current.samlEntityId ?? null) ||
+          nextSamlSsoUrl !== (current.samlSsoUrl ?? null) ||
+          nextSamlCertPem !== (current.samlCertificatePem ?? current.samlCertPem ?? null) ||
+          nextSamlMetadataUrl !== (current.samlMetadataUrl ?? null));
+
+      const nextBootstrapAdminRetired =
+        input.localAuthEnabled !== undefined
+          ? !input.localAuthEnabled
+          : (input.bootstrapAdminRetired ?? current.bootstrapAdminRetired);
+
+      const nextLastVerifiedSsoAt =
+        routingOrCertChanged && input.lastVerifiedSsoAt === undefined
+          ? null
+          : input.lastVerifiedSsoAt !== undefined
+            ? input.lastVerifiedSsoAt
+            : (current.lastVerifiedSsoAt ?? null);
+      const nextLastVerifiedAdminSsoAt =
+        routingOrCertChanged && input.lastVerifiedAdminSsoAt === undefined
+          ? null
+          : input.lastVerifiedAdminSsoAt !== undefined
+            ? input.lastVerifiedAdminSsoAt
+            : (current.lastVerifiedAdminSsoAt ?? null);
+      const nextLastVerifiedAdminSsoEmail =
+        routingOrCertChanged && input.lastVerifiedAdminSsoEmail === undefined
+          ? null
+          : input.lastVerifiedAdminSsoEmail !== undefined
+            ? input.lastVerifiedAdminSsoEmail
+            : (current.lastVerifiedAdminSsoEmail ?? null);
+
       const next: IdpConfig = {
-        activeProvider: input.activeProvider ?? current.activeProvider,
-        entraTenantId: input.entraTenantId ?? current.entraTenantId,
-        entraClientId: input.entraClientId ?? current.entraClientId,
-        entraIssuerUrl: input.entraIssuerUrl ?? current.entraIssuerUrl,
-        gcpClientId: input.gcpClientId ?? current.gcpClientId,
+        activeProvider: nextActiveProvider,
+        entraTenantId: nextEntraTenantId,
+        entraClientId: nextEntraClientId,
+        entraIssuerUrl: nextEntraIssuerUrl,
+        gcpClientId: nextGcpClientId,
         gcpDomain: input.gcpDomain ?? current.gcpDomain,
         gcpCustomerId: input.gcpCustomerId ?? current.gcpCustomerId,
-        oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
-        oidcClientId: input.oidcClientId ?? current.oidcClientId,
+        oidcIssuerUrl: nextOidcIssuerUrl,
+        oidcClientId: nextOidcClientId,
         oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
         oidcScopes: input.oidcScopes ?? current.oidcScopes ?? '',
         oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
         oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
+        samlEntityId: nextSamlEntityId,
+        samlSsoUrl: nextSamlSsoUrl,
+        samlCertificatePem: nextSamlCertPem,
+        samlCertPem: nextSamlCertPem,
+        samlMetadataUrl: nextSamlMetadataUrl,
+        samlAllowIdpInitiated: nextSamlAllowIdpInitiated,
         unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
         roleManagementMode:
           input.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
@@ -5074,17 +5495,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
         allowLocalSelfRegistration:
           input.allowLocalSelfRegistration ?? current.allowLocalSelfRegistration,
-        bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
+        bootstrapAdminRetired: nextBootstrapAdminRetired,
+        localAuthEnabled: !nextBootstrapAdminRetired,
+        autoRedirectSso: input.autoRedirectSso ?? Boolean(current.autoRedirectSso),
+        requireAdminMfa: input.requireAdminMfa ?? Boolean(current.requireAdminMfa),
         syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
         lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
-        lastVerifiedAdminSsoAt:
-          input.lastVerifiedAdminSsoAt !== undefined
-            ? input.lastVerifiedAdminSsoAt
-            : (current.lastVerifiedAdminSsoAt ?? null),
-        lastVerifiedAdminSsoEmail:
-          input.lastVerifiedAdminSsoEmail !== undefined
-            ? input.lastVerifiedAdminSsoEmail
-            : (current.lastVerifiedAdminSsoEmail ?? null),
+        lastVerifiedSsoAt: nextLastVerifiedSsoAt,
+        lastVerifiedAdminSsoAt: nextLastVerifiedAdminSsoAt,
+        lastVerifiedAdminSsoEmail: nextLastVerifiedAdminSsoEmail,
         lastSyncMode:
           input.lastSyncMode !== undefined ? input.lastSyncMode : (current.lastSyncMode ?? null),
         lastSyncGroupsDiscovered:
@@ -5119,7 +5538,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         updatedAt: now,
       };
       const written = await this.writeIdpConfigRow(next);
-      await this.syncPrimaryIdpSourceFromConfig(written);
+      await this.syncPrimaryIdpSourceFromConfig(written, {
+        clearPrimaryVerification: routingOrCertChanged && input.lastVerifiedAdminSsoAt === undefined,
+      });
       return written;
     });
   }
@@ -5141,11 +5562,97 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async recordVerifiedAdminSsoLogin(
     email: string,
     atIso = new Date().toISOString(),
+    sourceId?: string | null,
   ): Promise<IdpConfig> {
-    await this.getIdpConfig();
-    return this.upsertIdpConfig({
-      lastVerifiedAdminSsoEmail: email.trim().toLowerCase(),
-      lastVerifiedAdminSsoAt: atIso,
+    const trimmedSourceId = sourceId?.trim() || null;
+    if (trimmedSourceId) {
+      await this.recordIdpSourceSsoVerification(trimmedSourceId, {
+        verifiedAt: atIso,
+        isOrgAdmin: true,
+        email,
+      });
+      return this.getIdpConfig();
+    }
+    return this.withTransaction(async () => {
+      await this.getIdpConfig();
+      const normalizedEmail = email.trim().toLowerCase();
+      const updatedCfg = await this.upsertIdpConfig({
+        lastVerifiedSsoAt: atIso,
+        lastVerifiedAdminSsoEmail: normalizedEmail,
+        lastVerifiedAdminSsoAt: atIso,
+      });
+      const targetRes = await this.query(
+        `SELECT source_id FROM idp_sources
+         WHERE enabled = TRUE AND provider IN ('gcp_cloud_identity', 'entra_id', 'generic_oidc', 'saml_sso')
+         ORDER BY is_primary DESC, priority ASC, created_at ASC
+         LIMIT 1`,
+      );
+      if (targetRes.rows[0]) {
+        await this.query(
+          `UPDATE idp_sources
+           SET last_verified_sso_at = $1::timestamptz,
+               last_verified_admin_sso_at = $1::timestamptz,
+               last_verified_admin_sso_email = $2,
+               updated_at = $1::timestamptz
+           WHERE source_id = $3`,
+          [atIso, normalizedEmail, String(targetRes.rows[0].source_id)],
+        );
+      }
+      return updatedCfg;
+    });
+  }
+
+  public async recordIdpSourceSsoVerification(
+    sourceId: string,
+    input: RecordIdpSourceSsoVerificationInput,
+  ): Promise<IdpSourceConfig | null> {
+    return this.withTransaction(async () => {
+      const existing = await this.getIdpSource(sourceId);
+      if (!existing) return null;
+      const verifiedAt = input.verifiedAt ?? new Date().toISOString();
+      const normalizedEmail = input.email.trim().toLowerCase();
+
+      if (input.isOrgAdmin) {
+        await this.query(
+          `UPDATE idp_sources
+           SET last_verified_sso_at = $1::timestamptz,
+               last_verified_admin_sso_at = $1::timestamptz,
+               last_verified_admin_sso_email = $2,
+               updated_at = $1::timestamptz
+           WHERE source_id = $3`,
+          [verifiedAt, normalizedEmail, sourceId],
+        );
+
+        await this.getIdpConfig();
+        await this.query(
+          `UPDATE idp_config
+           SET last_verified_sso_at = $1::timestamptz,
+               last_verified_admin_sso_at = $1::timestamptz,
+               last_verified_admin_sso_email = $2,
+               updated_at = $1::timestamptz
+           WHERE id = 'default'`,
+          [verifiedAt, normalizedEmail],
+        );
+      } else {
+        await this.query(
+          `UPDATE idp_sources
+           SET last_verified_sso_at = $1::timestamptz,
+               updated_at = $1::timestamptz
+           WHERE source_id = $2`,
+          [verifiedAt, sourceId],
+        );
+
+        await this.getIdpConfig();
+        await this.query(
+          `UPDATE idp_config
+           SET last_verified_sso_at = $1::timestamptz,
+               updated_at = $1::timestamptz
+           WHERE id = 'default'`,
+          [verifiedAt],
+        );
+      }
+
+      return this.getIdpSource(sourceId);
     });
   }
 
@@ -5214,6 +5721,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         );
       }
 
+      const samlCert = toTrimmedNull(
+        input.samlCertificatePem ?? input.samlCertPem ?? null,
+      );
+
       const res = await this.query(
         `INSERT INTO idp_sources (
            source_id, name, provider, enabled, is_primary, priority,
@@ -5223,10 +5734,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
            allow_local_self_registration, unmapped_user_policy, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
+           last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
            role_management_mode, client_secret_ref, scim_enabled,
-           saml_entity_id, saml_sso_url, saml_certificate_pem,
+           saml_entity_id, saml_sso_url, saml_certificate_pem, saml_metadata_url, saml_allow_idp_initiated,
            created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6,
@@ -5236,11 +5748,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            $17, $18, $19,
            $20, $21, $22,
            $23, $24,
-           $25::timestamptz, $26, $27,
-           $28::timestamptz, $29, $30, $31,
-           $32, $33, $34,
+           $25::timestamptz, $26::timestamptz, $27,
+           $28::timestamptz, $29, $30,
+           $31::timestamptz, $32, $33, $34,
            $35, $36, $37,
-           $38::timestamptz, $39::timestamptz
+           $38, $39, $40, $41, $42,
+           $43::timestamptz, $44::timestamptz
          ) RETURNING *`,
         [
           sourceId,
@@ -5274,12 +5787,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           null,
           null,
           null,
+          null,
+          null,
+          null,
           roleManagementMode,
           toTrimmedNull(input.clientSecretRef),
           input.scimEnabled ?? false,
           toTrimmedNull(input.samlEntityId),
           toTrimmedNull(input.samlSsoUrl),
-          toTrimmedNull(input.samlCertificatePem),
+          samlCert,
+          toTrimmedNull(input.samlMetadataUrl),
+          input.samlAllowIdpInitiated ?? false,
           now,
           now,
         ],
@@ -5348,6 +5866,63 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           ? normalizeAllowedDomains(patch.allowedDomains)
           : existing.allowedDomains;
 
+      const nextProvider = patch.provider ?? existing.provider;
+      const nextEntraTenantId = patch.entraTenantId ?? existing.entraTenantId;
+      const nextEntraClientId = patch.entraClientId ?? existing.entraClientId;
+      const nextEntraIssuerUrl = patch.entraIssuerUrl ?? existing.entraIssuerUrl;
+      const nextGcpClientId = patch.gcpClientId ?? existing.gcpClientId;
+      const nextOidcIssuerUrl = patch.oidcIssuerUrl ?? existing.oidcIssuerUrl;
+      const nextOidcClientId = patch.oidcClientId ?? existing.oidcClientId;
+      const nextSamlEntityId =
+        patch.samlEntityId !== undefined
+          ? toTrimmedNull(patch.samlEntityId)
+          : (existing.samlEntityId ?? null);
+      const nextSamlSsoUrl =
+        patch.samlSsoUrl !== undefined
+          ? toTrimmedNull(patch.samlSsoUrl)
+          : (existing.samlSsoUrl ?? null);
+      const nextSamlCertPem =
+        patch.samlCertificatePem !== undefined
+          ? toTrimmedNull(patch.samlCertificatePem)
+          : patch.samlCertPem !== undefined
+            ? toTrimmedNull(patch.samlCertPem)
+            : (existing.samlCertificatePem ?? existing.samlCertPem ?? null);
+      const nextSamlMetadataUrl =
+        patch.samlMetadataUrl !== undefined
+          ? toTrimmedNull(patch.samlMetadataUrl)
+          : (existing.samlMetadataUrl ?? null);
+      const nextSamlAllowIdpInitiated =
+        patch.samlAllowIdpInitiated ?? Boolean(existing.samlAllowIdpInitiated);
+
+      const routingOrCertChanged =
+        nextProvider !== existing.provider ||
+        nextEntraTenantId !== existing.entraTenantId ||
+        nextEntraClientId !== existing.entraClientId ||
+        nextEntraIssuerUrl !== existing.entraIssuerUrl ||
+        nextGcpClientId !== existing.gcpClientId ||
+        nextOidcIssuerUrl !== existing.oidcIssuerUrl ||
+        nextOidcClientId !== existing.oidcClientId ||
+        nextSamlEntityId !== (existing.samlEntityId ?? null) ||
+        nextSamlSsoUrl !== (existing.samlSsoUrl ?? null) ||
+        nextSamlCertPem !== (existing.samlCertificatePem ?? existing.samlCertPem ?? null) ||
+        nextSamlMetadataUrl !== (existing.samlMetadataUrl ?? null);
+
+      const nextLastVerifiedSsoAt = routingOrCertChanged
+        ? null
+        : patch.lastVerifiedSsoAt !== undefined
+          ? patch.lastVerifiedSsoAt
+          : (existing.lastVerifiedSsoAt ?? null);
+      const nextLastVerifiedAdminSsoAt = routingOrCertChanged
+        ? null
+        : patch.lastVerifiedAdminSsoAt !== undefined
+          ? patch.lastVerifiedAdminSsoAt
+          : (existing.lastVerifiedAdminSsoAt ?? null);
+      const nextLastVerifiedAdminSsoEmail = routingOrCertChanged
+        ? null
+        : patch.lastVerifiedAdminSsoEmail !== undefined
+          ? patch.lastVerifiedAdminSsoEmail
+          : (existing.lastVerifiedAdminSsoEmail ?? null);
+
       const res = await this.query(
         `UPDATE idp_sources
          SET name = $1, provider = $2, enabled = $3, is_primary = $4, priority = $5,
@@ -5357,28 +5932,31 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
              oidc_scopes = $16, oidc_acr_values = $17, oidc_citizen_id_claim = $18,
              allow_local_self_registration = $19, unmapped_user_policy = $20, default_team_id = $21,
              sync_interval_minutes = $22, auto_offboard_enabled = $23,
-             last_live_test_at = $24::timestamptz, last_live_test_status = $25, last_live_test_summary = $26,
-             last_sync_at = $27::timestamptz, last_sync_mode = $28, last_sync_groups_discovered = $29,
-             last_offboard_skipped_reason = $30, role_management_mode = $31,
-             client_secret_ref = $32, scim_enabled = $33,
-             saml_entity_id = $34, saml_sso_url = $35, saml_certificate_pem = $36,
-             updated_at = $37::timestamptz
-         WHERE source_id = $38 RETURNING *`,
+             last_verified_sso_at = $24::timestamptz, last_verified_admin_sso_at = $25::timestamptz,
+             last_verified_admin_sso_email = $26,
+             last_live_test_at = $27::timestamptz, last_live_test_status = $28, last_live_test_summary = $29,
+             last_sync_at = $30::timestamptz, last_sync_mode = $31, last_sync_groups_discovered = $32,
+             last_offboard_skipped_reason = $33, role_management_mode = $34,
+             client_secret_ref = $35, scim_enabled = $36,
+             saml_entity_id = $37, saml_sso_url = $38, saml_certificate_pem = $39,
+             saml_metadata_url = $40, saml_allow_idp_initiated = $41,
+             updated_at = $42::timestamptz
+         WHERE source_id = $43 RETURNING *`,
         [
           patch.name ?? existing.name,
-          patch.provider ?? existing.provider,
+          nextProvider,
           patch.enabled ?? existing.enabled,
           nextIsPrimary,
           patch.priority ?? existing.priority,
           JSON.stringify(nextAllowedDomains),
-          patch.entraTenantId ?? existing.entraTenantId,
-          patch.entraClientId ?? existing.entraClientId,
-          patch.entraIssuerUrl ?? existing.entraIssuerUrl,
-          patch.gcpClientId ?? existing.gcpClientId,
+          nextEntraTenantId,
+          nextEntraClientId,
+          nextEntraIssuerUrl,
+          nextGcpClientId,
           patch.gcpDomain ?? existing.gcpDomain,
           patch.gcpCustomerId ?? existing.gcpCustomerId,
-          patch.oidcIssuerUrl ?? existing.oidcIssuerUrl,
-          patch.oidcClientId ?? existing.oidcClientId,
+          nextOidcIssuerUrl,
+          nextOidcClientId,
           patch.oidcGroupsClaim !== undefined
             ? patch.oidcGroupsClaim.trim() || 'groups'
             : existing.oidcGroupsClaim,
@@ -5390,6 +5968,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           patch.defaultTeamId !== undefined ? patch.defaultTeamId : existing.defaultTeamId,
           patch.syncIntervalMinutes ?? existing.syncIntervalMinutes,
           patch.autoOffboardEnabled ?? existing.autoOffboardEnabled,
+          nextLastVerifiedSsoAt,
+          nextLastVerifiedAdminSsoAt,
+          nextLastVerifiedAdminSsoEmail,
           patch.lastLiveTestAt !== undefined ? patch.lastLiveTestAt : existing.lastLiveTestAt,
           patch.lastLiveTestStatus !== undefined
             ? patch.lastLiveTestStatus
@@ -5410,15 +5991,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
             ? toTrimmedNull(patch.clientSecretRef)
             : (existing.clientSecretRef ?? null),
           patch.scimEnabled ?? existing.scimEnabled ?? false,
-          patch.samlEntityId !== undefined
-            ? toTrimmedNull(patch.samlEntityId)
-            : (existing.samlEntityId ?? null),
-          patch.samlSsoUrl !== undefined
-            ? toTrimmedNull(patch.samlSsoUrl)
-            : (existing.samlSsoUrl ?? null),
-          patch.samlCertificatePem !== undefined
-            ? toTrimmedNull(patch.samlCertificatePem)
-            : (existing.samlCertificatePem ?? null),
+          nextSamlEntityId,
+          nextSamlSsoUrl,
+          nextSamlCertPem,
+          nextSamlMetadataUrl,
+          nextSamlAllowIdpInitiated,
           now,
           sourceId,
         ],
@@ -5426,7 +6003,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
       const updated = mapIdpSourceRow(res.rows[0]);
       if (updated.isPrimary) {
-        await this.syncIdpConfigFromPrimarySource(updated);
+        await this.syncIdpConfigFromPrimarySource(updated, {
+          clearedVerification: routingOrCertChanged,
+        });
       } else if (promotedOtherId) {
         const promoted = await this.getIdpSource(promotedOtherId);
         if (promoted) {
@@ -5501,6 +6080,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
       const result = await this.query('DELETE FROM idp_sources WHERE source_id = $1', [sourceId]);
 
+      const hadVerification = Boolean(
+        existing.lastVerifiedAdminSsoAt || existing.lastVerifiedSsoAt,
+      );
+
       if (nextPrimaryCandidate) {
         await this.query(
           'UPDATE idp_sources SET is_primary = TRUE, updated_at = $1::timestamptz WHERE source_id = $2',
@@ -5508,8 +6091,33 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         );
         const promoted = await this.getIdpSource(nextPrimaryCandidate.sourceId);
         if (promoted) {
-          await this.syncIdpConfigFromPrimarySource(promoted);
+          await this.syncIdpConfigFromPrimarySource(promoted, {
+            clearedVerification: hadVerification && !promoted.lastVerifiedAdminSsoAt,
+          });
         }
+      } else if (hadVerification) {
+        const otherRes = await this.query(
+          `SELECT last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email
+           FROM idp_sources
+           WHERE enabled = TRUE AND last_verified_admin_sso_at IS NOT NULL
+           ORDER BY last_verified_admin_sso_at DESC
+           LIMIT 1`,
+        );
+        const otherVerified = otherRes.rows[0];
+        await this.query(
+          `UPDATE idp_config
+           SET last_verified_sso_at = $1::timestamptz,
+               last_verified_admin_sso_at = $2::timestamptz,
+               last_verified_admin_sso_email = $3,
+               updated_at = $4::timestamptz
+           WHERE id = 'default'`,
+          [
+            otherVerified ? toNullIso(otherVerified.last_verified_sso_at) : null,
+            otherVerified ? toNullIso(otherVerified.last_verified_admin_sso_at) : null,
+            otherVerified ? toNullStr(otherVerified.last_verified_admin_sso_email) : null,
+            now,
+          ],
+        );
       }
 
       return (result.rowCount ?? 0) > 0;

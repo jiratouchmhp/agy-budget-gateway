@@ -51,9 +51,9 @@
   },
   "idp": {
     "activeProvider": "standalone_local",
-    "unmappedUserPolicy": "jit_default_team",
+    "unmappedUserPolicy": "deny",
     "defaultTeamId": "team-early-adopters",
-    "allowLocalSelfRegistration": true,
+    "allowLocalSelfRegistration": false,
     "autoOffboardEnabled": true
   },
   "roleMappings": [],

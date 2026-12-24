@@ -178,7 +178,7 @@ Every workload runs under a dedicated, non-default service account:
 | Service Account | Project Roles | Resource-Scoped Grants | Secret Manager Access |
 | :--- | :--- | :--- | :--- |
 | `agy-gateway-sa-<env>` | `aiplatform.user`, `modelarmor.user`, `cloudsql.client`, `cloudtrace.agent`, `logging.logWriter` | BigQuery `WRITER` on `ag_finops` & `ag_audit_prompts`; Pub/Sub publisher on `agy-budget-alerts-<env>`; `roles/run.invoker` + (if IAP) `roles/iap.httpsResourceAccessor` on Control Plane | `agy-litellm-master-key`, `agy-litellm-salt-key`, `agy-pg-password`, `agy-client-ip-hash-salt`, `agy-redis-auth`, `agy-otel-config`, optional `agy-mtls-edge-secret`, per-secret `secretAccessor` on `external_provider_secret_ids` (`agy-ext-*`) |
-| `agy-control-plane-sa-<env>` | `aiplatform.viewer`, `cloudsql.client`, `logging.logWriter`, `bigquery.jobUser`, `cloudtrace.user`, `modelarmor.viewer` | BigQuery `READER` on `ag_finops`; optional `READER` on `ag_audit_prompts` + KMS `cryptoKeyDecrypter` (`enable_console_soc_audit_viewer = true`); Pub/Sub publisher; `roles/run.invoker` on Gateway | `agy-litellm-master-key`, `agy-pg-password`, `agy-oidc-client-secret`, `agy-session-secret`, `agy-bootstrap-admin-password`, `agy-self-serve-invite-code`, `agy-broker-signing-key`, `agy-citizen-id-pepper`, `agy-redis-auth`, optional `agy-alert-push-token` and your mail password secret; metadata-only `secretmanager.viewer` on `external_provider_secret_ids` (`agy-ext-*`) |
+| `agy-control-plane-sa-<env>` | `aiplatform.viewer`, `cloudsql.client`, `logging.logWriter`, `bigquery.jobUser`, `cloudtrace.user`, `modelarmor.viewer` | BigQuery `READER` on `ag_finops`; optional `READER` on `ag_audit_prompts` + KMS `cryptoKeyDecrypter` (`enable_console_soc_audit_viewer = true`); Pub/Sub publisher; `roles/run.invoker` on Gateway | `agy-litellm-master-key`, `agy-pg-password`, `agy-oidc-client-secret`, `agy-session-secret`, `agy-bootstrap-admin-password`, `agy-self-serve-invite-code`, `agy-broker-signing-key`, `agy-citizen-id-pepper`, `agy-redis-auth`, optional `agy-alert-push-token` and mail password secret; per-secret `secretAccessor` on `idp_client_secret_ids` (`agy-idp-*` / `agy-oidc-*`); metadata-only `secretmanager.viewer` on `external_provider_secret_ids` (`agy-ext-*`) |
 | `agy-alerts-sa-<env>` | None | `roles/run.invoker` on Gateway (Pub/Sub signs in with it to deliver budget alerts) | None |
 | `agy-idp-sync-sa-<env>` | `logging.logWriter` | `roles/run.invoker` on sync job, hourly checks job & Control Plane; `roles/iap.httpsResourceAccessor` when IAP is on; Scheduler SA holds `serviceAccountTokenCreator` | None |
 | `agy-cloudbuild-sa-<env>` | `cloudbuild.builds.builder`, `artifactregistry.writer`, `logging.logWriter`, `storage.objectUser` | Created by `deploy.sh` for remote container builds only | None |
@@ -197,9 +197,9 @@ Google-managed service agents receive narrow bindings:
 1. `agy-litellm-master-key-<env>` — LiteLLM admin API key.
 2. `agy-litellm-salt-key-<env>` — Static LiteLLM DB encryption key (**never rotate** once DB models exist).
 3. `agy-pg-password-<env>` — Cloud SQL PostgreSQL password for user `agy`.
-4. `agy-oidc-client-secret-<env>` — Enterprise or ThaID OIDC client secret.
-5. `agy-session-secret-<env>` — Browser cookie signing secret (`agy_session` / `agy_oidc_state`).
-6. `agy-bootstrap-admin-password-<env>` — Initial admin bootstrap password (`local_pilot`).
+4. `agy-oidc-client-secret-<env>` — Optional Enterprise or ThaID OIDC client secret shell (left empty on Day-0 Platform Auth First so no placeholder secret is mounted until OIDC is configured; additional per-source secrets can be created with `agy-idp-*` / `agy-oidc-*` prefixes and bound via Terraform `idp_client_secret_ids`).
+5. `agy-session-secret-<env>` — Browser cookie signing secret (`agy_session` / `agy_oidc_state` / `agy_saml_state`).
+6. `agy-bootstrap-admin-password-<env>` — One-time Day-0 bootstrap admin password (forced rotation on first login).
 7. `agy-self-serve-invite-code-<env>` — Self-registration invite code (`local_pilot`).
 8. `agy-broker-signing-key-<env>` — EC P-256 PEM (`BROKER_SIGNING_PRIVATE_KEY_PEM`, Control Plane only; override `broker_signing_key_secret_id`).
 9. `agy-citizen-id-pepper-<env>` — 256-bit hex pepper (`CITIZEN_ID_PEPPER`, Control Plane only; override `citizen_id_pepper_secret_id`).
@@ -238,10 +238,12 @@ Pick `pilot` to minimize spend during evaluations, or `ha_prod` when a single-zo
 | Control Plane strict OIDC guard | `true` (`gcp_identity`/`oidc_sso`); `false` (`local_pilot`) | `true` | `oidc_enforce` |
 | Bootstrap reset job | `false` (opt-in `--enable-bootstrap-reset-job`) | `false` | `enable_bootstrap_reset_job` |
 
-### Ingress modes (`multi_device` vs `internal_vpc`)
+### Ingress modes (`multi_device` vs `internal_vpc`) and auth defaults
 
-- **`multi_device` (default):** Both services use `INGRESS_TRAFFIC_ALL` (or `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER` on Gateway when `enable_gateway_mtls = true`) with standard `*.run.app` URLs so laptops connect without a VPN. Gateway sets `invoker_iam_disabled = true` and authenticates calls via DPoP broker tokens, mTLS, or virtual keys. Control Plane uses Cloud Run IAP (`gcp_identity`), OIDC PKCE (`oidc_sso`), or signed cookies (`local_pilot`).
+- **Platform Auth First defaults:** Terraform and `deploy.sh` default to `access_mode = "multi_device"`, `auth_mode = "local_pilot"`, `idp_provider = "standalone_local"`, `enable_control_plane_iap = false`, `bootstrap_skip_wizard = false`, and `allow_bootstrap_recovery = false`. Cloud Run mounts `OIDC_CLIENT_SECRET` only when `auth_mode = "oidc_sso"` or `oidc_client_id` is non-empty; post-deploy OIDC/SAML sources read `clientSecretRef` live from Secret Manager (using `agy-oidc-client-secret-<env>` or customer-managed `idp_client_secret_ids`).
+- **`multi_device` (default):** Both services use `INGRESS_TRAFFIC_ALL` (or `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER` on Gateway when `enable_gateway_mtls = true`) with standard `*.run.app` URLs so laptops connect without a VPN. Gateway sets `invoker_iam_disabled = true` and authenticates calls via DPoP broker tokens, mTLS, or virtual keys. Control Plane uses signed session cookies, OIDC PKCE, SAML 2.0, or opt-in Cloud Run IAP (`enable_control_plane_iap = true` with `auth_mode = "gcp_identity"`).
 - **`internal_vpc`:** Both services set `INGRESS_TRAFFIC_INTERNAL_ONLY` behind a Regional Internal HTTPS ALB (`INTERNAL_MANAGED`) for Cloud VPN / Interconnect workstations. Provide a corporate cert via `internal_alb_ssl_certificate_id` (or `create_self_signed_internal_cert = true` for testing). The ALB routes `/v1beta/`, `/v1beta1/`, `/v1beta:`, `/v1/`, `/models`, `/chat/`, `/key/`, `/v1internal:`, and `/agy-otel/` to the Gateway, and `/api/`, `/healthz`, and `/` to the Control Plane.
+- **SRE break-glass recovery:** `allow_bootstrap_recovery` defaults to `false` (`ALLOW_BOOTSTRAP_RECOVERY=false`). Setting it `true` temporarily during an IdP outage reveals `/login?breakglass=1` for active `org_admin` break-glass accounts across both `local_pilot` and `gcp_identity` deployments, enforcing TOTP MFA if enrolled and emitting a high-severity `auth.bootstrap_recovery_login` alert.
 
 ### Custom domains, Cloud Armor, and org policies
 

@@ -40,7 +40,10 @@ import {
   type UserRole,
   type UserStatus,
 } from '@agy/shared';
-import { isStandaloneIdpProvider } from '../config.js';
+import {
+  hasConfiguredExternalIdp,
+  isStandaloneIdpProvider,
+} from '../config.js';
 import type { ScopeAggregate, ScopeSpendRollup } from '../db/repository.js';
 import {
   getPeriodKeys,
@@ -492,26 +495,7 @@ async function queryUsersWithMultiIdp(
   };
 }
 
-function hasConfiguredExternalIdp(idpConfig: IdpConfig): boolean {
-  if (idpConfig.activeProvider === 'gcp_cloud_identity') {
-    return Boolean(
-      idpConfig.gcpClientId.trim() ||
-        idpConfig.gcpDomain.trim() ||
-        idpConfig.gcpCustomerId.trim(),
-    );
-  }
-  if (idpConfig.activeProvider === 'entra_id') {
-    return Boolean(
-      idpConfig.entraTenantId.trim() ||
-        idpConfig.entraClientId.trim() ||
-        idpConfig.entraIssuerUrl.trim(),
-    );
-  }
-  if (idpConfig.activeProvider === 'generic_oidc') {
-    return Boolean(idpConfig.oidcIssuerUrl.trim() || idpConfig.oidcClientId.trim());
-  }
-  return false;
-}
+import { isLocalAuthEnabledForDeployment } from './models.js';
 
 /**
  * Strips leading spreadsheet formula trigger prefixes (`=`, `+`, `-`, `@`, tab, CR)
@@ -796,17 +780,34 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       ]);
       const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-      const [allTeams, opsSettings, idpConfig] = await Promise.all([
+      const [allTeams, opsSettings, idpConfig, allSources] = await Promise.all([
         services.repo.listTeams(),
         services.repo.getOpsSettings(),
         services.repo.getIdpConfig(),
+        services.repo.listIdpSources(),
       ]);
+      const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+      const idpProviderIdx = headerIdx(['idpprovider', 'provider']);
       const teamById = new Map<string, Team>(allTeams.map((t) => [t.teamId, t]));
+      const primaryEnabledExternal = allSources.find(
+        (s) => s.enabled && !isStandaloneIdpProvider(s.provider),
+      );
       const resolvedIdpProvider: IdpProvider =
-        isStandaloneIdpProvider(idpConfig.activeProvider) ||
-        (services.config.authMode === 'local_pilot' && !hasConfiguredExternalIdp(idpConfig))
+        isStandaloneIdpProvider(idpConfig.activeProvider) && !primaryEnabledExternal
           ? 'standalone_local'
-          : idpConfig.activeProvider;
+          : services.config.authMode === 'local_pilot' &&
+              !hasConfiguredExternalIdp(idpConfig, allSources)
+            ? 'standalone_local'
+            : isStandaloneIdpProvider(idpConfig.activeProvider) && primaryEnabledExternal
+              ? primaryEnabledExternal.provider
+              : idpConfig.activeProvider;
+      if (!localAuthEnabled && isStandaloneIdpProvider(resolvedIdpProvider)) {
+        return reply.code(403).send({
+          error:
+            'Platform password authentication is disabled. Configure an external identity provider before bulk-creating users.',
+          code: 'LOCAL_AUTH_DISABLED',
+        });
+      }
       const actorEmail = resolveActorEmail(req, 'ops-admin');
 
       interface ValidatedCsvAction {
@@ -837,6 +838,22 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         const rawDisplayName = stripCsvFormulaPrefix(cell(displayNameIdx));
         const rawTeamId = stripCsvFormulaPrefix(cell(teamIdIdx));
         const rawRole = stripCsvFormulaPrefix(cell(roleIdx)).toLowerCase();
+        const rawRowProvider =
+          idpProviderIdx >= 0 ? stripCsvFormulaPrefix(cell(idpProviderIdx)).toLowerCase() : '';
+        if (
+          !localAuthEnabled &&
+          (rawRowProvider === 'standalone_local' || rawRowProvider === 'self_serve')
+        ) {
+          errors.push({
+            row: rowNumber,
+            email: email || undefined,
+            code: 'LOCAL_AUTH_DISABLED',
+            message:
+              'Cannot create standalone local accounts while Platform Auth is disabled',
+          });
+          skippedCount += 1;
+          continue;
+        }
         const rawMonthly = cell(monthlyIdx);
         const rawDaily = cell(dailyIdx);
 
@@ -1763,19 +1780,34 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return reply.code(409).send({ error: `User with email '${input.email}' already exists`, code: 'EMAIL_EXISTS' });
     }
 
-    const [opsSettings, idpConfig] = await Promise.all([
+    const [opsSettings, idpConfig, allSources] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
     ]);
 
+    const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+    const primaryEnabledExternal = allSources.find(
+      (s) => s.enabled && !isStandaloneIdpProvider(s.provider),
+    );
     const resolvedIdpProvider: IdpProvider = explicitIdpProvider
       ? input.idpProvider
-      : isStandaloneIdpProvider(idpConfig.activeProvider) ||
-          (services.config.authMode === 'local_pilot' && !hasConfiguredExternalIdp(idpConfig))
-        ? 'standalone_local'
-        : idpConfig.activeProvider;
+      : !localAuthEnabled && primaryEnabledExternal
+        ? primaryEnabledExternal.provider
+        : isStandaloneIdpProvider(idpConfig.activeProvider) ||
+            (services.config.authMode === 'local_pilot' &&
+              !hasConfiguredExternalIdp(idpConfig, allSources))
+          ? 'standalone_local'
+          : idpConfig.activeProvider;
 
-    const { password, ...createUserInput } = input;
+    const { password, mustChangePassword, ...createUserInput } = input;
+    if (!localAuthEnabled && (isStandaloneIdpProvider(resolvedIdpProvider) || password !== undefined)) {
+      return reply.code(403).send({
+        error:
+          'Platform password authentication is disabled. Provision corporate SSO accounts through your enterprise identity provider instead.',
+        code: 'LOCAL_AUTH_DISABLED',
+      });
+    }
     if (password !== undefined && !isStandaloneIdpProvider(resolvedIdpProvider)) {
       return reply.code(400).send({
         error:
@@ -1804,7 +1836,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     let user: User = created;
     if (password !== undefined) {
       await services.repo.setUserPasswordHash(created.userId, hashPassword(password));
-      user = { ...created, hasLocalPassword: true };
+      const requireChange = mustChangePassword === true;
+      if (requireChange) {
+        await services.repo.setUserMustChangePassword(created.userId, true);
+      }
+      user = {
+        ...created,
+        hasLocalPassword: true,
+        ...(requireChange ? { mustChangePassword: true } : {}),
+      };
     }
 
     const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
@@ -1881,6 +1921,14 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       const idpConfig = await services.repo.getIdpConfig();
+      if (!isLocalAuthEnabledForDeployment(services.config, idpConfig)) {
+        return reply.code(403).send({
+          error:
+            'Platform password authentication has been disabled. Manage user credentials in your enterprise identity provider.',
+          code: 'LOCAL_AUTH_DISABLED',
+        });
+      }
+
       const isLocalUser = isStandaloneIdpProvider(target.idpProvider);
       const isBootstrapAdmin =
         target.role === 'org_admin' &&
@@ -1912,10 +1960,67 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           userId: target.userId,
           email: target.email,
           hasLocalPassword: true,
+          ...(input.mustChangePassword !== undefined
+            ? { mustChangePassword: input.mustChangePassword }
+            : {}),
         },
       });
 
-      return reply.code(200).send({ updated: true, userId: target.userId });
+      return reply.code(200).send({
+        updated: true,
+        userId: target.userId,
+        ...(input.mustChangePassword !== undefined
+          ? { mustChangePassword: input.mustChangePassword }
+          : {}),
+      });
+    },
+  );
+
+  // Organization Admin MFA Reset (clears TOTP secret + recovery codes + bumps sessionVersion + audits)
+  app.post<{ Params: { userId: string } }>(
+    '/api/v1/hierarchy/users/:userId/mfa/reset',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin') {
+        return reply.code(403).send({
+          error: 'Only organization administrators can reset user MFA',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const target = await services.repo.getUser(req.params.userId);
+      if (!target) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+
+      await services.repo.clearUserMfa(target.userId);
+      await services.repo.bumpUserSessionVersion(target.userId);
+
+      await recordAdminAudit(services, req, {
+        action: 'auth.mfa_reset',
+        targetType: 'user',
+        targetId: target.userId,
+        buId: target.buId,
+        summary: `Organization administrator reset TOTP MFA and recovery codes for '${target.email}'`,
+        before: {
+          userId: target.userId,
+          email: target.email,
+          mfaEnabled: Boolean(target.mfaEnabled),
+        },
+        after: {
+          userId: target.userId,
+          email: target.email,
+          mfaEnabled: false,
+          recoveryCodesCleared: true,
+          sessionRevoked: true,
+        },
+      });
+
+      return reply.code(200).send({
+        reset: true,
+        mfaEnabled: false,
+        userId: target.userId,
+      });
     },
   );
 

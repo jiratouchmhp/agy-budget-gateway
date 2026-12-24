@@ -7,7 +7,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import type { Redis } from 'ioredis';
-import type { User, UserRole } from '@agy/shared';
+import type { AuthMethod, User, UserRole } from '@agy/shared';
 import {
   isPostgresUrl,
   loadConfig,
@@ -90,11 +90,38 @@ import { registerToolRoutes } from './routes/tools.js';
 import { registerTopUpRoutes } from './routes/topups.js';
 
 export interface RequestAuthContext {
-  authType: 'api_token';
-  tokenId: string;
-  role: UserRole;
-  buId: string | null;
-  scopes: string[];
+  authType?: 'api_token' | 'session' | 'iap' | 'oidc';
+  authMethod: AuthMethod;
+  tokenId?: string;
+  role?: UserRole;
+  buId?: string | null;
+  scopes?: string[];
+}
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    authContext?: RequestAuthContext;
+  }
+}
+
+export function getRequestAuthContext(req: FastifyRequest): RequestAuthContext | undefined {
+  return req.authContext;
+}
+
+export function getRequestAuthMethod(req: FastifyRequest): AuthMethod | undefined {
+  return req.authContext?.authMethod;
+}
+
+export function setRequestAuthMethod(
+  req: FastifyRequest,
+  authMethod: AuthMethod,
+  authType?: RequestAuthContext['authType'],
+): void {
+  req.authContext = {
+    ...req.authContext,
+    ...(authType ? { authType } : {}),
+    authMethod,
+  };
 }
 
 export interface BuiltApp {
@@ -277,6 +304,8 @@ const EXPOSED_AGY_HEADERS = [
 const PUBLIC_API_PATHS = new Set([
   '/api/v1/health',
   '/api/v1/ops/capabilities',
+  '/api/v1/auth/methods',
+  '/api/v1/auth/discover',
   '/api/v1/auth/login',
   '/api/v1/auth/register',
   '/api/v1/auth/logout',
@@ -306,6 +335,8 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/livez',
   '/api/v1/health',
   '/api/v1/ops/capabilities',
+  '/api/v1/auth/methods',
+  '/api/v1/auth/discover',
   '/api/v1/auth/login',
   '/api/v1/auth/logout',
   '/api/v1/auth/exchange',
@@ -328,6 +359,37 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/api/v1/internal/alerts/ingest',
   '/api/v1/portal/whoami',
 ]);
+
+const MUST_CHANGE_PASSWORD_EXEMPT_PATHS = new Set([
+  '/api/v1/auth/change-password',
+  '/api/v1/auth/logout',
+  '/api/v1/auth/methods',
+  '/api/v1/portal/whoami',
+  '/api/v1/ops/capabilities',
+  '/api/v1/health',
+]);
+
+function checkMustChangePassword(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  pathname: string,
+  authUser: User,
+): FastifyReply | null {
+  if (!pathname.startsWith('/api/v1/')) {
+    return null;
+  }
+  if (MUST_CHANGE_PASSWORD_EXEMPT_PATHS.has(pathname)) {
+    return null;
+  }
+  if (authUser.mustChangePassword === true && getRequestAuthMethod(req) === 'password') {
+    return reply.code(403).send({
+      error: 'PASSWORD_CHANGE_REQUIRED',
+      code: 'PASSWORD_CHANGE_REQUIRED',
+      message: 'You must change your temporary password before accessing the platform.',
+    });
+  }
+  return null;
+}
 
 const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
   '/api/v1/auth/partner/handoff',
@@ -668,6 +730,8 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   // Ops guardrail settings, Tenant Config Import, and Phase 1 kill-switch are strictly org_admin (SEC-06).
   if (
     pathname === '/api/v1/identity/config' ||
+    pathname === '/api/v1/identity/auth-posture' ||
+    pathname.startsWith('/api/v1/identity/auth-posture/') ||
     pathname === '/api/v1/identity/sync' ||
     pathname === '/api/v1/identity/test-connection' ||
     pathname === '/api/v1/identity/policies' ||
@@ -678,6 +742,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname.startsWith('/api/v1/identity/partners') ||
     /^\/api\/v1\/identity\/users\/[^/]+\/unlink-identity\/[^/]+$/.test(pathname) ||
     /^\/api\/v1\/identity\/users\/[^/]+\/resolve-conflict$/.test(pathname) ||
+    (m === 'POST' && /^\/api\/v1\/hierarchy\/users\/[^/]+\/mfa\/reset$/.test(pathname)) ||
     pathname === '/api/v1/models' ||
     pathname === '/api/v1/models/test-candidate' ||
     /^\/api\/v1\/models\/[^/]+\/sync-gateway$/.test(pathname) ||
@@ -790,8 +855,9 @@ async function authenticateAdminApiToken(
     updatedAt: nowIso,
   };
 
-  (req as FastifyRequest & { authContext?: RequestAuthContext }).authContext = {
+  req.authContext = {
     authType: 'api_token',
+    authMethod: 'pat',
     tokenId: apiToken.tokenId,
     role: apiToken.role,
     buId: apiToken.buId,
@@ -827,10 +893,18 @@ async function resolveOidcUser(
   bearerToken: string,
   services: AppServices,
 ): Promise<{ user?: User; errorCode?: string; errorMessage?: string; statusCode?: number }> {
-  const idpConfig = await services.repo.getIdpConfig();
+  const [idpConfig, idpSources] = await Promise.all([
+    services.repo.getIdpConfig(),
+    services.repo.listIdpSources(),
+  ]);
   let claims: VerifiedOidcClaims;
   try {
-    claims = await services.idpAdapter.verifyOidcToken(bearerToken, idpConfig);
+    claims = await services.idpAdapter.verifyOidcToken(
+      bearerToken,
+      idpConfig,
+      undefined,
+      idpSources,
+    );
   } catch (err) {
     return {
       statusCode: 401,
@@ -967,7 +1041,7 @@ export async function buildApp(
   const brokerCrypto = serviceOverrides.brokerCrypto ?? new BrokerCryptoService(config);
   await budgetEngine.syncBrokerJwksToRedis(brokerCrypto.getPublicJwks());
 
-  const idpAdapter = new IdpAdapter(config);
+  const idpAdapter = new IdpAdapter(config, repo);
   const idpDirectorySync =
     serviceOverrides.idpDirectorySync ?? new IdpDirectorySyncService(config);
   const litellmClient = serviceOverrides.litellmClient ?? new LiteLlmClient(config);
@@ -1216,6 +1290,42 @@ export async function buildApp(
           'Too many login attempts from this IP address. Please retry later.',
         );
       }
+    } else if (pathname === '/api/v1/auth/mfa/verify') {
+      const res = await rateLimiter.consume(`mfa-verify-ip:${clientIp}`, 10, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many MFA verification attempts from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/auth/mfa/disable') {
+      const res = await rateLimiter.consume(`mfa-disable-ip:${clientIp}`, 10, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many MFA disable attempts from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/auth/change-password') {
+      const res = await rateLimiter.consume(`change-password-ip:${clientIp}`, 10, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many password change attempts from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/auth/discover') {
+      const res = await rateLimiter.consume(`auth-discover-ip:${clientIp}`, 30, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many sign-in discovery requests from this IP address. Please retry later.',
+        );
+      }
     } else if (pathname === '/api/v1/auth/partner/handoff') {
       const res = await rateLimiter.consume(`partner-handoff-ip:${clientIp}`, 60, 60);
       if (!res.allowed) {
@@ -1259,10 +1369,12 @@ export async function buildApp(
   const inactiveSessionUsers = new WeakMap<FastifyRequest, User>();
   const revokedSessionRequests = new WeakMap<FastifyRequest, boolean>();
   app.addHook('onRequest', async (req) => {
+    let iapDetected = false;
     if (config.trustIapHeaders) {
       const iapIdentity = extractIapIdentity(req);
       if (iapIdentity) {
         setIapIdentity(req, iapIdentity);
+        iapDetected = true;
       }
     }
 
@@ -1278,11 +1390,16 @@ export async function buildApp(
             revokedSessionRequests.set(req, true);
           } else if (user.status === 'active') {
             setAuthenticatedUser(req, user, 'session');
+            setRequestAuthMethod(req, claims.am, 'session');
           } else {
             inactiveSessionUsers.set(req, user);
           }
         }
       }
+    }
+
+    if (iapDetected && !getRequestAuthMethod(req)) {
+      setRequestAuthMethod(req, 'iap', 'iap');
     }
   });
 
@@ -1409,6 +1526,7 @@ export async function buildApp(
       };
     }
     setAuthenticatedUser(req, matched, 'iap');
+    setRequestAuthMethod(req, 'iap', 'iap');
     return { kind: 'user', user: matched };
   };
 
@@ -1461,6 +1579,7 @@ export async function buildApp(
           }
           authUser = resolved.user;
           setAuthenticatedUser(req, authUser, 'oidc');
+          setRequestAuthMethod(req, 'oidc', 'oidc');
         } else {
           const sessionUser = getAuthenticatedUser(req);
           if (sessionUser) {
@@ -1505,6 +1624,8 @@ export async function buildApp(
             code: 'MISSING_OIDC_TOKEN',
           });
         }
+        const mustChangeReply = checkMustChangePassword(req, reply, pathname, authUser);
+        if (mustChangeReply) return mustChangeReply;
         const denied = checkRouteRbac(req, reply, pathname, authUser, config);
         if (denied) return denied;
         return;
@@ -1543,6 +1664,7 @@ export async function buildApp(
             }
             authUser = resolved.user;
             setAuthenticatedUser(req, authUser, 'oidc');
+            setRequestAuthMethod(req, 'oidc', 'oidc');
           }
         }
 
@@ -1572,12 +1694,16 @@ export async function buildApp(
           });
         }
 
+        const mustChangeReply = checkMustChangePassword(req, reply, pathname, authUser);
+        if (mustChangeReply) return mustChangeReply;
         const denied = checkRouteRbac(req, reply, pathname, authUser, config);
         if (denied) return denied;
         return;
       }
 
       // 3. Google Cloud Identity / Cloud Run IAP Mode (`AUTH_MODE=gcp_identity`)
+      //    AUTH-03: Also honors valid signed `agy_session` cookies (from break-glass recovery or
+      //    secondary OIDC/SAML SSO) while keeping IAP header trust strictly env-gated.
       if (config.authMode === 'gcp_identity') {
         let authUser: User | undefined;
         const bearerToken = extractBearerToken(req);
@@ -1603,32 +1729,59 @@ export async function buildApp(
           }
           authUser = resolved.user;
           setAuthenticatedUser(req, authUser, 'oidc');
+          setRequestAuthMethod(req, 'oidc', 'oidc');
         } else {
-          const iapIdentity = getIapIdentity(req);
-          if (!iapIdentity) {
-            return reply.code(401).send({
-              error: 'Google Cloud Identity (IAP) or OIDC authentication is required',
-              code: 'UNAUTHENTICATED',
-            });
+          const sessionUser = getAuthenticatedUser(req);
+          if (sessionUser) {
+            if (sessionUser.status !== 'active') {
+              return reply.code(403).send({
+                error: `Access denied: enterprise account is '${sessionUser.status}'`,
+                code: 'USER_INACTIVE',
+              });
+            }
+            authUser = sessionUser;
+          } else {
+            const iapIdentity = config.trustIapHeaders ? getIapIdentity(req) : undefined;
+            if (iapIdentity) {
+              const iapResolved = await resolveIapAuthenticatedUser(
+                req,
+                reply,
+                pathname,
+                iapIdentity,
+              );
+              if (iapResolved.kind === 'allow_self_enroll') return;
+              if (iapResolved.kind === 'replied') return iapResolved.reply;
+              authUser = iapResolved.user;
+            } else if (revokedSessionRequests.has(req)) {
+              return reply.code(401).send({
+                error: 'Session has been revoked. Please sign in again.',
+                code: 'SESSION_REVOKED',
+              });
+            } else if (inactiveSessionUsers.has(req)) {
+              const inactiveUser = inactiveSessionUsers.get(req)!;
+              return reply.code(403).send({
+                error: `Access denied: enterprise account is '${inactiveUser.status}'`,
+                code: 'USER_INACTIVE',
+              });
+            } else {
+              return reply.code(401).send({
+                error: 'Google Cloud Identity (IAP), verified session cookie, or OIDC authentication is required',
+                code: 'UNAUTHENTICATED',
+              });
+            }
           }
-          const iapResolved = await resolveIapAuthenticatedUser(
-            req,
-            reply,
-            pathname,
-            iapIdentity,
-          );
-          if (iapResolved.kind === 'allow_self_enroll') return;
-          if (iapResolved.kind === 'replied') return iapResolved.reply;
-          authUser = iapResolved.user;
         }
 
+        const mustChangeReply = checkMustChangePassword(req, reply, pathname, authUser);
+        if (mustChangeReply) return mustChangeReply;
         const denied = checkRouteRbac(req, reply, pathname, authUser, config);
         if (denied) return denied;
       }
     });
   } else {
     // Even in dev_open mode, explicitly authenticate `Bearer pat_agy_*` tokens (enforcing
-    // expiration, revocation, and RBAC) and reject session cookies for inactive/revoked users.
+    // expiration, revocation, and RBAC), reject session cookies for inactive/revoked users,
+    // and enforce `mustChangePassword` on password sessions.
     app.addHook('onRequest', async (req, reply) => {
       if (req.method === 'OPTIONS') return;
       const pathname = (req.url || '').split('?')[0];
@@ -1648,14 +1801,19 @@ export async function buildApp(
         if (patResult.replied) return patResult.replied;
         return;
       }
+      const sessionUser = getAuthenticatedUser(req);
+      if (sessionUser) {
+        const mustChangeReply = checkMustChangePassword(req, reply, pathname, sessionUser);
+        if (mustChangeReply) return mustChangeReply;
+      }
       const inactiveUser = inactiveSessionUsers.get(req);
-      if (inactiveUser && !getAuthenticatedUser(req)) {
+      if (inactiveUser && !sessionUser) {
         return reply.code(403).send({
           error: `Access denied: enterprise account is '${inactiveUser.status}'`,
           code: 'USER_INACTIVE',
         });
       }
-      if (revokedSessionRequests.has(req) && !getAuthenticatedUser(req)) {
+      if (revokedSessionRequests.has(req) && !sessionUser) {
         return reply.code(401).send({
           error: 'Session has been revoked. Please sign in again.',
           code: 'SESSION_REVOKED',

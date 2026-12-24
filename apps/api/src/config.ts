@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AuthMode, IdpProvider, SeedMode } from '@agy/shared';
+import type { AuthMode, IdpConfig, IdpProvider, IdpSourceConfig, SeedMode } from '@agy/shared';
 
 export type ServiceAccountRole = 'directory_sync' | 'finops_digest' | 'org_admin';
 
@@ -88,10 +88,14 @@ export interface AppConfig {
   bootstrapAdminEmail: string;
   /** Optional initial platform admin password hashed with scrypt when missing */
   bootstrapAdminPassword: string;
+  /** When true, newly seeded Day-0 bootstrap admin must rotate password on first login (default true in production, false in test/dev unless explicitly set) */
+  bootstrapForcePasswordChange: boolean;
   /** When true (`BOOTSTRAP_SKIP_WIZARD=true`), mark onboarding completed on Day-0 bootstrap */
   bootstrapSkipWizard: boolean;
-  /** HMAC-SHA256 signing secret for HTTP-only `agy_session` cookies in self_serve mode */
+  /** HMAC-SHA256 signing secret for HTTP-only `agy_session` cookies */
   sessionSecret: string;
+  /** Optional dedicated AES-256-GCM master key for TOTP MFA secrets (`MFA_ENCRYPTION_KEY`); falls back to `sessionSecret` */
+  mfaEncryptionKey: string;
   /** Optional allowlist of email domains permitted to self-register in self_serve mode */
   selfServeAllowedDomains: string[];
   /** Optional invite code required to self-register in self_serve mode */
@@ -211,10 +215,39 @@ function parseSeedMode(raw: string | undefined): SeedMode | undefined {
   return undefined;
 }
 
-function parseIdpProvider(raw: string | undefined): IdpProvider {
+const PLACEHOLDER_SECRET_EXACT = 'placeholder-oidc-client-secret-replace-me';
+const PLACEHOLDER_SECRET_PREFIX_RE = /^placeholder[-_]/i;
+
+/**
+ * Returns true when a secret value is an unreplaced bootstrap/Terraform placeholder
+ * (e.g. `placeholder-oidc-client-secret-replace-me` or any `placeholder-*` / `placeholder_*` token).
+ */
+export function isPlaceholderSecret(val: string | null | undefined): boolean {
+  const trimmed = (val ?? '').trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.toLowerCase() === PLACEHOLDER_SECRET_EXACT ||
+    PLACEHOLDER_SECRET_PREFIX_RE.test(trimmed)
+  );
+}
+
+/**
+ * Trims a secret string and converts placeholder values to an empty string (`''`)
+ * so unreplaced Terraform/bootstrap placeholders never pass secret checks or break PKCE flows.
+ */
+export function sanitizeSecretValue(val: string | null | undefined): string {
+  const trimmed = (val ?? '').trim();
+  if (!trimmed || isPlaceholderSecret(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+export function parseIdpProvider(raw: string | undefined): IdpProvider {
   const normalized = raw?.trim().toLowerCase();
   if (normalized === 'gcp_cloud_identity') return 'gcp_cloud_identity';
   if (normalized === 'generic_oidc') return 'generic_oidc';
+  if (normalized === 'saml_sso') return 'saml_sso';
   if (normalized === 'standalone_local') return 'standalone_local';
   if (normalized === 'self_serve') return 'self_serve';
   return 'entra_id';
@@ -232,8 +265,85 @@ export function isExternalIdpProvider(provider: IdpProvider): boolean {
   return (
     provider === 'gcp_cloud_identity' ||
     provider === 'entra_id' ||
-    provider === 'generic_oidc'
+    provider === 'generic_oidc' ||
+    provider === 'saml_sso'
   );
+}
+
+/**
+ * Returns true when a single IdP source represents a configured external identity provider
+ * (Google Cloud Identity, Microsoft Entra ID, Generic OIDC, or SAML 2.0).
+ */
+export function isExternalIdpSourceConfigured(
+  source: Pick<
+    IdpSourceConfig,
+    | 'provider'
+    | 'gcpClientId'
+    | 'gcpDomain'
+    | 'gcpCustomerId'
+    | 'entraTenantId'
+    | 'entraClientId'
+    | 'entraIssuerUrl'
+    | 'oidcIssuerUrl'
+    | 'oidcClientId'
+    | 'samlEntityId'
+    | 'samlSsoUrl'
+    | 'samlCertificatePem'
+    | 'samlCertPem'
+  >,
+): boolean {
+  if (source.provider === 'gcp_cloud_identity') {
+    return Boolean(
+      source.gcpClientId.trim() ||
+        source.gcpDomain.trim() ||
+        source.gcpCustomerId.trim(),
+    );
+  }
+  if (source.provider === 'entra_id') {
+    return Boolean(
+      source.entraTenantId.trim() ||
+        source.entraClientId.trim() ||
+        source.entraIssuerUrl.trim(),
+    );
+  }
+  if (source.provider === 'generic_oidc') {
+    return Boolean(source.oidcIssuerUrl.trim() || source.oidcClientId.trim());
+  }
+  if (source.provider === 'saml_sso') {
+    const cert = (source.samlCertificatePem ?? source.samlCertPem ?? '').trim();
+    return Boolean(source.samlEntityId?.trim() && source.samlSsoUrl?.trim() && cert);
+  }
+  return false;
+}
+
+/**
+ * Returns true when at least one external IdP is configured in `sources` (if provided and
+ * non-empty) or in the legacy singleton `idpConfig` (including SAML 2.0).
+ */
+export function hasConfiguredExternalIdp(
+  idpConfig: IdpConfig,
+  sources?: readonly IdpSourceConfig[],
+): boolean {
+  if (sources && sources.length > 0) {
+    return sources.some(
+      (s) => s.enabled && isExternalIdpProvider(s.provider) && isExternalIdpSourceConfigured(s),
+    );
+  }
+  return isExternalIdpSourceConfigured({
+    provider: idpConfig.activeProvider,
+    gcpClientId: idpConfig.gcpClientId,
+    gcpDomain: idpConfig.gcpDomain,
+    gcpCustomerId: idpConfig.gcpCustomerId,
+    entraTenantId: idpConfig.entraTenantId,
+    entraClientId: idpConfig.entraClientId,
+    entraIssuerUrl: idpConfig.entraIssuerUrl,
+    oidcIssuerUrl: idpConfig.oidcIssuerUrl,
+    oidcClientId: idpConfig.oidcClientId,
+    samlEntityId: idpConfig.samlEntityId,
+    samlSsoUrl: idpConfig.samlSsoUrl,
+    samlCertificatePem: idpConfig.samlCertificatePem,
+    samlCertPem: idpConfig.samlCertPem,
+  });
 }
 
 export function buildDatabaseUrlFromEnv(env: NodeJS.ProcessEnv): string {
@@ -309,14 +419,28 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
 
   const explicitAuthMode = overrides.authMode ?? parseAuthMode(env.AUTH_MODE);
   const authMode: AuthMode =
-    explicitAuthMode ?? (trustIapHeaders || oidcEnforce ? 'gcp_identity' : 'dev_open');
+    explicitAuthMode ??
+    (trustIapHeaders || oidcEnforce
+      ? 'gcp_identity'
+      : nodeEnv === 'production'
+        ? 'local_pilot'
+        : 'dev_open');
 
   const explicitSeedMode = overrides.seedMode ?? parseSeedMode(env.SEED_MODE);
   const seedMode: SeedMode =
     explicitSeedMode ??
     (!seedIfEmpty ? 'none' : nodeEnv === 'production' ? 'bootstrap' : 'demo');
 
-  const sessionSecret = overrides.sessionSecret ?? env.SESSION_SECRET?.trim() ?? '';
+  const sessionSecret = sanitizeSecretValue(overrides.sessionSecret ?? env.SESSION_SECRET);
+  const mfaEncryptionKey = sanitizeSecretValue(
+    overrides.mfaEncryptionKey ?? env.MFA_ENCRYPTION_KEY,
+  );
+  const oidcClientSecret = sanitizeSecretValue(
+    overrides.oidcClientSecret ?? env.OIDC_CLIENT_SECRET,
+  );
+  const bootstrapForcePasswordChange =
+    overrides.bootstrapForcePasswordChange ??
+    parseBool(env.BOOTSTRAP_FORCE_PASSWORD_CHANGE, nodeEnv === 'production');
   const rawCitizenIdPepper = env.CITIZEN_ID_PEPPER?.trim() ?? '';
   const citizenIdPepper =
     rawCitizenIdPepper ||
@@ -382,7 +506,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     oidcEnforce,
     oidcIssuerUrl: env.OIDC_ISSUER_URL?.trim() || '',
     oidcClientId: env.OIDC_CLIENT_ID?.trim() || 'agy-enterprise-control-plane',
-    oidcClientSecret: env.OIDC_CLIENT_SECRET?.trim() ?? '',
+    oidcClientSecret,
     oidcJwksUri: env.OIDC_JWKS_URI?.trim() ?? '',
     oidcGcpDomain: env.OIDC_GCP_DOMAIN?.trim() ?? '',
     gcpDirectoryCustomerId: env.GCP_DIRECTORY_CUSTOMER_ID?.trim() ?? '',
@@ -419,8 +543,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     bootstrapConfigJson: env.BOOTSTRAP_CONFIG_JSON?.trim() ?? '',
     bootstrapAdminEmail: env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase() ?? '',
     bootstrapAdminPassword: env.BOOTSTRAP_ADMIN_PASSWORD?.trim() ?? '',
+    bootstrapForcePasswordChange,
     bootstrapSkipWizard: env.BOOTSTRAP_SKIP_WIZARD?.trim().toLowerCase() === 'true',
     sessionSecret,
+    mfaEncryptionKey,
     selfServeAllowedDomains: parseCsvList(env.SELF_SERVE_ALLOWED_DOMAINS).map((d) =>
       d.toLowerCase().replace(/^@/, ''),
     ),
@@ -452,6 +578,11 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     ...base,
     ...overrides,
+    authMode,
+    oidcClientSecret,
+    sessionSecret,
+    mfaEncryptionKey,
+    bootstrapForcePasswordChange,
     clientReleaseBaseUrl,
     oidcAllowedServiceAccounts,
     oidcServiceAccountRoles,

@@ -40,7 +40,7 @@ fi
 PROJECT_ID="${PROJECT_ID:-${GCP_PROJECT_ID:-}}"
 REGION="${REGION:-}"; ENV_NAME="${ENV_NAME:-}"; AUTH_MODE="${AUTH_MODE:-}"
 GATEWAY_URL="${GATEWAY_URL:-}"; CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-${PORTAL_URL:-}}"
-ADMIN_EMAIL="${ADMIN_EMAIL:-${ADMIN_USER_EMAIL:-}}"; CP_AUTH_TOKEN="${CP_AUTH_TOKEN:-}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-${ADMIN_USER_EMAIL:-}}"; CP_AUTH_TOKEN="${CP_AUTH_TOKEN:-}"; AGY_PAT="${AGY_PAT:-}"
 IAP_AUDIENCE="${IAP_AUDIENCE:-}"; IAP_USER_EMAIL="${IAP_USER_EMAIL:-}"
 IMPERSONATE_SA="${IMPERSONATE_SA:-}"; SKIP_SCHEDULER="${SKIP_SCHEDULER:-false}"
 PROD_SAFE="${PROD_SAFE:-false}"
@@ -62,7 +62,10 @@ Usage: bash scripts/verify.sh [OPTIONS]
   --gateway-url <URL>                  LiteLLM Gateway HTTPS URL (auto-detected if omitted)
   --control-plane-url <URL>            Control Plane HTTPS URL (auto-detected if omitted)
   --admin-email <EMAIL>                Admin email for session login & top-up approval
-  --cp-token <TOKEN>                   Optional IAP/OIDC bearer token (never printed)
+  --pat <TOKEN>                        Scoped Admin API Token (pat_agy_...) via Authorization: Bearer
+                                       (recommended after rotating Day-0 password or switching to idp_only;
+                                       can also be set via AGY_PAT env var; never printed)
+  --cp-token <TOKEN>                   Optional IAP/OIDC/PAT bearer token (never printed)
   --iap-audience <AUD>                 Optional IAP OAuth audience
   --iap-user-email <EMAIL>             Optional X-Goog-Authenticated-User-Email header
   --impersonate-service-account <SA>   Service account to impersonate for IAP auth
@@ -86,6 +89,7 @@ while [[ $# -gt 0 ]]; do
     --gateway-url)                    GATEWAY_URL="${2:?Missing --gateway-url}"; shift 2 ;;
     --control-plane-url)              CONTROL_PLANE_URL="${2:?Missing --control-plane-url}"; shift 2 ;;
     --admin-email)                    ADMIN_EMAIL="${2:?Missing --admin-email}"; shift 2 ;;
+    --pat|--agy-pat)                  AGY_PAT="${2:?Missing $1}"; shift 2 ;;
     --cp-token|--control-plane-token) CP_AUTH_TOKEN="${2:?Missing $1}"; shift 2 ;;
     --iap-audience)                   IAP_AUDIENCE="${2:?Missing --iap-audience}"; shift 2 ;;
     --iap-user-email)                 IAP_USER_EMAIL="${2:?Missing --iap-user-email}"; shift 2 ;;
@@ -104,6 +108,7 @@ DEV_COOKIE_JAR="${TMP_DIR}/dev_cookies.txt"
 
 RESOLVED_CP_TOKEN=""; RESOLVED_CP_AUTH_METHOD=""; RESOLVED_HEALTH_PATH="/api/v1/health"
 CP_AUTH_TRANSPORT="bearer"; LAST_PROBE_CODE="000"; HAS_DEV_SESSION="false"; IS_LOCAL_MODE="false"
+LOCAL_AUTH_ENABLED="true"
 SOC_VIEWER_ENABLED="false"; BILLING_EXPORT_CONFIGURED="false"; SELF_SERVE_INVITE_REQUIRED="false"
 SELF_SERVE_FIRST_DOMAIN="-"; ALLOW_LOCAL_SELF_REG="false"
 ORG_ID=""; BU_ID=""; TEAM_ID=""; FALLBACK_USER_ID=""
@@ -254,14 +259,14 @@ if [[ -z "${AUTH_MODE}" ]]; then
   if [[ "$(curl -sS -o "${CAP_PROBE}" -w "%{http_code}" --max-time 15 "${CONTROL_PLANE_URL}/api/v1/ops/capabilities" 2>/dev/null || echo 000)" == "200" ]]; then
     AUTH_MODE="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])).get("authMode",""); print(m if m in ("gcp_identity","oidc_sso","local_pilot","self_serve") else "")' "${CAP_PROBE}" 2>/dev/null || true)"
   fi
-  AUTH_MODE="${AUTH_MODE:-gcp_identity}"
+  AUTH_MODE="${AUTH_MODE:-local_pilot}"
 fi
 [[ "${AUTH_MODE}" =~ ^(gcp_identity|oidc_sso|local_pilot|self_serve)$ ]] || fail "Invalid --auth-mode '${AUTH_MODE}'."
 if [[ "${AUTH_MODE}" == "local_pilot" || "${AUTH_MODE}" == "self_serve" ]]; then IS_LOCAL_MODE="true"; fi
 
-# Control Plane authentication helpers (IAP signed SA JWT / OAuth / OIDC / Session cookie)
+# Control Plane authentication helpers (PAT / IAP signed SA JWT / OAuth / OIDC / Session cookie)
 probe_cp_token() {
-  local label="$1" candidate="$2" probe_out="${TMP_DIR}/probe_health.json" code="" hpath=""
+  local label="$1" candidate="$2" probe_out="${TMP_DIR}/probe_health.json" auth_out="${TMP_DIR}/probe_auth.json" code="" auth_code="" hpath=""
   [[ -n "${candidate}" ]] || return 1
   for hpath in "/api/v1/health" "/health" "/healthz"; do
     if [[ -n "${IAP_USER_EMAIL}" ]]; then
@@ -276,6 +281,23 @@ probe_cp_token() {
     fi
     LAST_PROBE_CODE="${code}"
     if [[ "${code}" == "200" ]] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict) and "dbDriver" in d' "${probe_out}" >/dev/null 2>&1; then
+      # In non-IAP modes (or when probing a PAT), /api/v1/health is public; verify an authenticated route too.
+      if [[ "${AUTH_MODE}" != "gcp_identity" || "${candidate}" == pat_agy_* ]]; then
+        if [[ -n "${IAP_USER_EMAIL}" ]]; then
+          auth_code="$(curl -sS -o "${auth_out}" -w "%{http_code}" --max-time 15 -K <(
+            printf 'header = "Authorization: Bearer %s"\n' "${candidate}"
+            printf 'header = "X-Goog-Authenticated-User-Email: accounts.google.com:%s"\n' "${IAP_USER_EMAIL}"
+          ) "${CONTROL_PLANE_URL}/api/v1/models" 2>/dev/null || echo 000)"
+        else
+          auth_code="$(curl -sS -o "${auth_out}" -w "%{http_code}" --max-time 15 \
+            -K <(printf 'header = "Authorization: Bearer %s"\n' "${candidate}") \
+            "${CONTROL_PLANE_URL}/api/v1/models" 2>/dev/null || echo 000)"
+        fi
+        LAST_PROBE_CODE="${auth_code}"
+        if [[ "${auth_code}" != "200" ]]; then
+          return 1
+        fi
+      fi
       RESOLVED_CP_TOKEN="${candidate}"; RESOLVED_CP_AUTH_METHOD="${label}"; RESOLVED_HEALTH_PATH="${hpath}"; return 0
     fi
     if [[ "${code}" == "302" || "${code}" == "401" || "${code}" == "403" ]]; then return 1; fi
@@ -334,12 +356,27 @@ PYEOF
 
 resolve_cp_auth() {
   local tok=""
+  # 1. Explicit Scoped Admin API Token (AGY_PAT / --pat) works across all auth modes
+  #    including after Day-0 bootstrap password rotation, TOTP 2FA enrollment, or idp_only cutover.
+  if [[ -n "${AGY_PAT}" ]]; then
+    CP_AUTH_TRANSPORT="bearer"
+    probe_cp_token "Scoped Admin API Token (AGY_PAT)" "${AGY_PAT}" && return 0
+    fail "Provided AGY_PAT / --pat rejected by ${CONTROL_PLANE_URL} (HTTP ${LAST_PROBE_CODE}). Check token expiry/scope (or IAP edge rules if Cloud Run IAP is enabled)."
+  fi
+
+  # 2. Explicit --cp-token (PAT, OIDC bearer, or IAP token) across all auth modes.
+  if [[ -n "${CP_AUTH_TOKEN}" ]]; then
+    CP_AUTH_TRANSPORT="bearer"
+    local tok_label="explicit --cp-token (${AUTH_MODE})"
+    if [[ "${CP_AUTH_TOKEN}" == pat_agy_* ]]; then
+      tok_label="explicit --cp-token (Scoped Admin API Token)"
+    fi
+    probe_cp_token "${tok_label}" "${CP_AUTH_TOKEN}" && return 0
+    fail "Provided --cp-token rejected by ${CONTROL_PLANE_URL} (HTTP ${LAST_PROBE_CODE})."
+  fi
+
   if [[ "${AUTH_MODE}" == "gcp_identity" ]]; then
     CP_AUTH_TRANSPORT="bearer"
-    if [[ -n "${CP_AUTH_TOKEN}" ]]; then
-      probe_cp_token "explicit --cp-token" "${CP_AUTH_TOKEN}" && return 0
-      fail "Provided --cp-token rejected by ${CONTROL_PLANE_URL}/api/v1/health (HTTP ${LAST_PROBE_CODE})."
-    fi
     if command -v gcloud >/dev/null 2>&1; then
       if [[ -n "${IAP_AUDIENCE}" && -n "${IMPERSONATE_SA}" ]]; then
         tok="$(gcloud auth print-identity-token --impersonate-service-account="${IMPERSONATE_SA}" --audiences="${IAP_AUDIENCE}" --include-email --quiet 2>/dev/null || true)"
@@ -373,20 +410,32 @@ resolve_cp_auth() {
     fi
     fail "Unable to authenticate to IAP-protected Control Plane (${CONTROL_PLANE_URL}; last HTTP ${LAST_PROBE_CODE})."
   fi
-  if [[ "${AUTH_MODE}" == "oidc_sso" && -n "${CP_AUTH_TOKEN}" ]]; then
-    CP_AUTH_TRANSPORT="bearer"
-    probe_cp_token "explicit --cp-token (OIDC)" "${CP_AUTH_TOKEN}" && return 0
-    fail "Provided --cp-token rejected by ${CONTROL_PLANE_URL} (HTTP ${LAST_PROBE_CODE})."
-  fi
-  command -v gcloud >/dev/null 2>&1 || fail "gcloud is required to fetch '${ADMIN_PASSWORD_SECRET}' in ${AUTH_MODE} mode."
-  [[ -n "${PROJECT_ID}" && -n "${ADMIN_EMAIL}" ]] || fail "--project and --admin-email are required in ${AUTH_MODE} mode."
-  local admin_pw login_resp="${TMP_DIR}/admin_login.json" login_code
-  admin_pw="$(gcloud secrets versions access latest --secret="${ADMIN_PASSWORD_SECRET}" --project="${PROJECT_ID}" --quiet)" || fail "Could not read secret '${ADMIN_PASSWORD_SECRET}'."
+
+  command -v gcloud >/dev/null 2>&1 || fail "gcloud is required to fetch '${ADMIN_PASSWORD_SECRET}' in ${AUTH_MODE} mode (or pass AGY_PAT / --pat)."
+  [[ -n "${PROJECT_ID}" && -n "${ADMIN_EMAIL}" ]] || fail "--project and --admin-email are required in ${AUTH_MODE} mode (or pass AGY_PAT / --pat)."
+  local admin_pw login_resp="${TMP_DIR}/admin_login.json" login_code err_code=""
+  admin_pw="$(gcloud secrets versions access latest --secret="${ADMIN_PASSWORD_SECRET}" --project="${PROJECT_ID}" --quiet)" || fail "Could not read secret '${ADMIN_PASSWORD_SECRET}'. Pass AGY_PAT / --pat if bootstrap credentials are retired."
   login_code="$(AGY_EMAIL="${ADMIN_EMAIL}" AGY_PW="${admin_pw}" python3 -c 'import json,os; print(json.dumps({"email":os.environ["AGY_EMAIL"],"password":os.environ["AGY_PW"]}))' \
     | curl -sS -c "${ADMIN_COOKIE_JAR}" -o "${login_resp}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/auth/login" -H "Content-Type: application/json" --data-binary @-)"
   unset admin_pw
-  [[ "${login_code}" == "200" ]] || fail "POST /api/v1/auth/login for '${ADMIN_EMAIL}' returned HTTP ${login_code}."
+  if [[ "${login_code}" != "200" ]]; then
+    err_code="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("code",""))' "${login_resp}" 2>/dev/null || true)"
+    case "${err_code}" in
+      LOCAL_AUTH_DISABLED|BOOTSTRAP_ADMIN_RETIRED)
+        fail "POST /api/v1/auth/login returned HTTP ${login_code} (${err_code}): Platform Auth is retired (idp_only). Mint a Scoped Admin API Token in Settings -> API Tokens and re-run with AGY_PAT='pat_agy_...' (or --pat)."
+        ;;
+      MFA_REQUIRED)
+        fail "POST /api/v1/auth/login returned HTTP ${login_code} (MFA_REQUIRED): TOTP 2FA is active on '${ADMIN_EMAIL}'. Re-run with AGY_PAT='pat_agy_...' (or --pat)."
+        ;;
+      *)
+        fail "POST /api/v1/auth/login for '${ADMIN_EMAIL}' returned HTTP ${login_code}${err_code:+ (${err_code})}. If the Day-0 bootstrap password has been rotated, re-run with AGY_PAT='pat_agy_...' (or --pat)."
+        ;;
+    esac
+  fi
   grep -q "agy_session" "${ADMIN_COOKIE_JAR}" || fail "/api/v1/auth/login did not issue 'agy_session' cookie."
+  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get("user") or {}).get("mustChangePassword") else 1)' "${login_resp}" 2>/dev/null; then
+    fail "Account '${ADMIN_EMAIL}' requires first-login password rotation (mustChangePassword=true). Complete password rotation in the UI, mint a Scoped Admin API Token under Settings -> API Tokens, and re-run with AGY_PAT='pat_agy_...'."
+  fi
   CP_AUTH_TRANSPORT="cookie"; RESOLVED_CP_AUTH_METHOD="${AUTH_MODE} session cookie (${ADMIN_EMAIL})"
 }
 
@@ -457,7 +506,7 @@ if hpath.startswith("/api/"):
 print("  Security headers verified: CSP, X-Frame-Options=DENY, X-Content-Type-Options=nosniff, Referrer-Policy, Permissions-Policy, HSTS")
 PYEOF
 
-  read -r SOC_VIEWER_ENABLED BILLING_EXPORT_CONFIGURED SELF_SERVE_INVITE_REQUIRED SELF_SERVE_FIRST_DOMAIN ALLOW_LOCAL_SELF_REG ORG_ID BU_ID TEAM_ID FALLBACK_USER_ID <<<"$(python3 - "${hf}" "${cf}" "${mf}" "${hrf}" "${AUTH_MODE}" <<'PYEOF'
+  read -r SOC_VIEWER_ENABLED BILLING_EXPORT_CONFIGURED SELF_SERVE_INVITE_REQUIRED SELF_SERVE_FIRST_DOMAIN ALLOW_LOCAL_SELF_REG LOCAL_AUTH_ENABLED ORG_ID BU_ID TEAM_ID FALLBACK_USER_ID <<<"$(python3 - "${hf}" "${cf}" "${mf}" "${hrf}" "${AUTH_MODE}" <<'PYEOF'
 import json, sys
 hf, cf, mf, hrf, exp_auth = sys.argv[1:6]
 h = json.load(open(hf, encoding="utf-8"))
@@ -481,10 +530,12 @@ org = json.loads(raw_h)["organizations"][0]; bu = org["businessUnits"][0]; team 
 users = team.get("users") or []; fb = users[0]["userId"] if users else "-"
 doms = c.get("selfServeAllowedDomains") or []; fdom = str(doms[0]).strip().lstrip("@") if doms else "-"
 allow_reg = c.get("allowLocalSelfRegistration")
-if allow_reg is None: allow_reg = (norm(exp_auth) == "local_pilot")
+if allow_reg is None: allow_reg = False
+local_auth = c.get("localAuthEnabled")
+if local_auth is None: local_auth = (norm(exp_auth) == "local_pilot")
 print("true" if c.get("socViewerEnabled") else "false", "true" if c.get("billingExportConfigured") else "false",
       "true" if c.get("selfServeInviteRequired") else "false", fdom, "true" if allow_reg else "false",
-      org["orgId"], bu["buId"], team["teamId"], fb)
+      "true" if local_auth else "false", org["orgId"], bu["buId"], team["teamId"], fb)
 PYEOF
 )"
   if [[ "${FALLBACK_USER_ID}" == "-" ]]; then FALLBACK_USER_ID=""; fi
@@ -517,7 +568,7 @@ gate4_gateway_inference_and_agy_cli() {
   # Reuse a single deterministic canary user across runs instead of leaving timestamped offboarded rows
   email="e2e-verify-canary@${domain}"
 
-  if [[ "${IS_LOCAL_MODE}" == "true" ]]; then
+  if [[ "${IS_LOCAL_MODE}" == "true" && "${LOCAL_AUTH_ENABLED}" == "true" ]]; then
     local dev_pw invite_val="" reg_f="${TMP_DIR}/dev_reg.json" reg_code
     dev_pw="$(openssl rand -base64 18 | tr -d '\n' | tr '+/' '-_')"
     if [[ "${SELF_SERVE_INVITE_REQUIRED}" == "true" ]]; then

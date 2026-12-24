@@ -22,11 +22,16 @@ import {
   isModelVisibleToUser,
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
+  type AuthLoginMethodProvider,
+  type AuthPostureMode,
   type BudgetDecision,
   type ComponentHealthCheck,
   type EnabledOidcSourceSummary,
+  type EnabledSsoSourceSummary,
   type ExpiringCredentialAlert,
+  type IdpConfig,
   type IdpProvider,
+  type IdpSourceConfig,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelDeploymentBackend,
@@ -44,7 +49,7 @@ import {
   type User,
   type WorkstationOs,
 } from '@agy/shared';
-import { isStandaloneIdpProvider } from '../config.js';
+import { isExternalIdpProvider } from '../config.js';
 import { CredentialInUseError } from '../db/repository.js';
 import {
   describeAlertDelivery,
@@ -83,6 +88,7 @@ import {
 } from '../services/modelOnboardingService.js';
 import {
   getAuthenticatedUser,
+  getIapIdentity,
   hasAgyConnectBinaries,
   parseOrReply,
   recordAdminAudit,
@@ -387,7 +393,205 @@ async function findDowngradeTargetReferences(
   };
 }
 
-export async function buildOpsCapabilities(services: AppServices): Promise<OpsCapabilities> {
+export interface ResolvedEnabledSsoProvider {
+  sourceId: string;
+  name: string;
+  provider: IdpProvider;
+  protocol: 'oidc' | 'saml';
+  isPrimary: boolean;
+  priority: number;
+  startUrl: string;
+  allowedDomains: string[];
+  routingDomains: string[];
+}
+
+export function isLocalAuthEnabledForDeployment(
+  config: AppServices['config'],
+  idpConfig: Pick<IdpConfig, 'bootstrapAdminRetired' | 'localAuthEnabled'>,
+): boolean {
+  if (config.authMode === 'gcp_identity') {
+    return false;
+  }
+  if (idpConfig.bootstrapAdminRetired === true) {
+    return false;
+  }
+  if (idpConfig.localAuthEnabled === false) {
+    return false;
+  }
+  return true;
+}
+
+export function isSamlSourceReadyForLogin(
+  source: Pick<IdpSourceConfig, 'provider' | 'samlEntityId' | 'samlSsoUrl' | 'samlCertificatePem' | 'samlCertPem'>,
+): boolean {
+  if (source.provider !== 'saml_sso') return false;
+  const entityId = (source.samlEntityId ?? '').trim();
+  const ssoUrl = (source.samlSsoUrl ?? '').trim();
+  const certPem = (source.samlCertificatePem ?? source.samlCertPem ?? '').trim();
+  return Boolean(entityId && ssoUrl && isSafeHttpsIssuerUrl(ssoUrl) && certPem);
+}
+
+function normalizeSourceRoutingDomains(
+  source: Pick<IdpSourceConfig, 'allowedDomains' | 'gcpDomain' | 'provider'>,
+): string[] {
+  const explicit = (source.allowedDomains ?? [])
+    .map((d) => d.trim().toLowerCase().replace(/^@+/, ''))
+    .filter((d) => d.length > 0);
+  if (explicit.length > 0) {
+    return Array.from(new Set(explicit));
+  }
+  const gcpDomain = (source.gcpDomain ?? '').trim().toLowerCase().replace(/^@+/, '');
+  if (source.provider === 'gcp_cloud_identity' && gcpDomain) {
+    return [gcpDomain];
+  }
+  return [];
+}
+
+export function resolveEnabledSsoLoginProviders(
+  idpConfig: IdpConfig,
+  allIdpSources: readonly IdpSourceConfig[],
+  config: AppServices['config'],
+): ResolvedEnabledSsoProvider[] {
+  const providers: ResolvedEnabledSsoProvider[] = [];
+  for (const source of allIdpSources) {
+    if (!source.enabled || !isExternalIdpProvider(source.provider)) continue;
+
+    if (source.provider === 'saml_sso') {
+      if (!isSamlSourceReadyForLogin(source)) continue;
+      const routingDomains = normalizeSourceRoutingDomains(source);
+      providers.push({
+        sourceId: source.sourceId,
+        name: source.name,
+        provider: source.provider,
+        protocol: 'saml',
+        isPrimary: source.isPrimary,
+        priority: source.priority,
+        startUrl: `/api/v1/auth/saml/start?sourceId=${encodeURIComponent(source.sourceId)}`,
+        allowedDomains: source.allowedDomains ?? [],
+        routingDomains,
+      });
+      continue;
+    }
+
+    const sourceOidcCfg = resolveOidcClientConfigForSource(source, idpConfig, config);
+    if (
+      sourceOidcCfg &&
+      sourceOidcCfg.clientId.length > 0 &&
+      sourceOidcCfg.issuer.length > 0 &&
+      isSafeHttpsIssuerUrl(sourceOidcCfg.issuer)
+    ) {
+      const routingDomains = normalizeSourceRoutingDomains(source);
+      providers.push({
+        sourceId: source.sourceId,
+        name: source.name,
+        provider: source.provider,
+        protocol: 'oidc',
+        isPrimary: source.isPrimary,
+        priority: source.priority,
+        startUrl: `/api/v1/auth/oidc/start?sourceId=${encodeURIComponent(source.sourceId)}`,
+        allowedDomains: source.allowedDomains ?? [],
+        routingDomains,
+      });
+    }
+  }
+
+  // Fallback ONLY for legacy singleton idp_config deployments where idp_sources table is empty
+  if (
+    allIdpSources.length === 0 &&
+    providers.length === 0 &&
+    isExternalIdpProvider(idpConfig.activeProvider)
+  ) {
+    if (idpConfig.activeProvider === 'saml_sso') {
+      const certPem = (idpConfig.samlCertificatePem ?? idpConfig.samlCertPem ?? '').trim();
+      const ssoUrl = (idpConfig.samlSsoUrl ?? '').trim();
+      const entityId = (idpConfig.samlEntityId ?? '').trim();
+      if (entityId && ssoUrl && isSafeHttpsIssuerUrl(ssoUrl) && certPem) {
+        providers.push({
+          sourceId: 'idp-primary',
+          name: getOidcProviderLabel('saml_sso'),
+          provider: 'saml_sso',
+          protocol: 'saml',
+          isPrimary: true,
+          priority: 10,
+          startUrl: '/api/v1/auth/saml/start',
+          allowedDomains: [],
+          routingDomains: [],
+        });
+      }
+    } else {
+      const oidcCfg = resolveOidcClientConfig(idpConfig, config);
+      if (
+        oidcCfg &&
+        oidcCfg.clientId.length > 0 &&
+        oidcCfg.issuer.length > 0 &&
+        isSafeHttpsIssuerUrl(oidcCfg.issuer)
+      ) {
+        const gcpDomain = (idpConfig.gcpDomain || config.oidcGcpDomain || '')
+          .trim()
+          .toLowerCase()
+          .replace(/^@+/, '');
+        const routingDomains =
+          idpConfig.activeProvider === 'gcp_cloud_identity' && gcpDomain ? [gcpDomain] : [];
+        providers.push({
+          sourceId: 'idp-primary',
+          name: getOidcProviderLabel(idpConfig.activeProvider),
+          provider: idpConfig.activeProvider,
+          protocol: 'oidc',
+          isPrimary: true,
+          priority: 10,
+          startUrl: '/api/v1/auth/oidc/start',
+          allowedDomains: routingDomains,
+          routingDomains,
+        });
+      }
+    }
+  }
+
+  providers.sort(
+    (a, b) =>
+      Number(b.isPrimary) - Number(a.isPrimary) ||
+      a.priority - b.priority ||
+      a.name.localeCompare(b.name),
+  );
+  return providers;
+}
+
+export function toPublicAuthLoginMethodProvider(
+  p: ResolvedEnabledSsoProvider,
+): AuthLoginMethodProvider {
+  return {
+    sourceId: p.sourceId,
+    name: p.name,
+    provider: p.provider,
+    protocol: p.protocol,
+    isPrimary: p.isPrimary,
+    startUrl: p.startUrl,
+    domainCount: p.routingDomains.length,
+  };
+}
+
+export function computeAuthPostureMode(params: {
+  config: AppServices['config'];
+  localAuthEnabled: boolean;
+  enabledExternalSourceCount: number;
+}): AuthPostureMode {
+  if (params.config.authMode === 'gcp_identity') {
+    return 'iap_enforced';
+  }
+  if (!params.localAuthEnabled) {
+    return 'idp_only';
+  }
+  if (params.enabledExternalSourceCount > 0) {
+    return 'hybrid';
+  }
+  return 'platform_only';
+}
+
+export async function buildOpsCapabilities(
+  services: AppServices,
+  options: { authenticated?: boolean } = {},
+): Promise<OpsCapabilities> {
+  const includeSensitive = options.authenticated !== false;
   const [
     opsSettings,
     onboardingState,
@@ -401,9 +605,15 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     services.repo.getOnboardingState(),
     services.repo.getIdpConfig(),
     services.repo.listIdpSources(),
-    services.idpDirectorySync.getControlPlaneServiceAccountEmail(),
-    services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
-    services.repo.listEnrolledDevices({ status: 'active', page: 1, pageSize: 1 }),
+    includeSensitive
+      ? services.idpDirectorySync.getControlPlaneServiceAccountEmail()
+      : Promise.resolve(null),
+    includeSensitive
+      ? services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' })
+      : Promise.resolve([]),
+    includeSensitive
+      ? services.repo.listEnrolledDevices({ status: 'active', page: 1, pageSize: 1 })
+      : Promise.resolve({ items: [], total: 0, page: 1, pageSize: 1 }),
   ]);
   const billingExportConfigured = Boolean(
     (opsSettings.bqBillingExportTable || services.config.bqBillingExportTable || '').trim(),
@@ -417,25 +627,31 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
       ''
     ).trim(),
   );
-  const enabledOidcSources: EnabledOidcSourceSummary[] = [];
-  for (const source of allIdpSources) {
-    if (!source.enabled || isStandaloneIdpProvider(source.provider)) continue;
-    const sourceOidcCfg = resolveOidcClientConfigForSource(source, idpConfig, services.config);
-    if (
-      sourceOidcCfg &&
-      sourceOidcCfg.clientId.length > 0 &&
-      sourceOidcCfg.issuer.length > 0 &&
-      isSafeHttpsIssuerUrl(sourceOidcCfg.issuer)
-    ) {
-      enabledOidcSources.push({
-        sourceId: source.sourceId,
-        name: source.name,
-        provider: source.provider,
-        isPrimary: source.isPrimary,
-        allowedDomains: source.allowedDomains,
-      });
-    }
-  }
+
+  const resolvedSsoProviders = resolveEnabledSsoLoginProviders(
+    idpConfig,
+    allIdpSources,
+    services.config,
+  );
+  const enabledOidcSources: EnabledOidcSourceSummary[] = resolvedSsoProviders
+    .filter((p) => p.protocol === 'oidc')
+    .map((p) => ({
+      sourceId: p.sourceId,
+      name: p.name,
+      provider: p.provider,
+      isPrimary: p.isPrimary,
+      ...(includeSensitive ? { allowedDomains: p.allowedDomains } : {}),
+    }));
+  const enabledSsoSources: EnabledSsoSourceSummary[] = resolvedSsoProviders.map((p) => ({
+    sourceId: p.sourceId,
+    name: p.name,
+    provider: p.provider,
+    protocol: p.protocol,
+    isPrimary: p.isPrimary,
+    startUrl: p.startUrl,
+    ...(includeSensitive ? { allowedDomains: p.allowedDomains } : {}),
+  }));
+
   const oidcCfg = resolveOidcClientConfig(idpConfig, services.config);
   const primaryOidcSsoReady = Boolean(
     oidcCfg &&
@@ -443,11 +659,20 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
       oidcCfg.issuer.length > 0 &&
       isSafeHttpsIssuerUrl(oidcCfg.issuer),
   );
-  const oidcSsoReady = primaryOidcSsoReady || enabledOidcSources.length > 0;
+  const oidcSsoReady = primaryOidcSsoReady || enabledSsoSources.length > 0;
+  const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+  const authPosture = computeAuthPostureMode({
+    config: services.config,
+    localAuthEnabled,
+    enabledExternalSourceCount: enabledSsoSources.length,
+  });
+  const autoRedirectSso =
+    Boolean(idpConfig.autoRedirectSso) && !localAuthEnabled && enabledSsoSources.length === 1;
   const endpoints = resolvePublicEndpoints(opsSettings, services.config);
   const agyConnectBinariesAvailable = hasAgyConnectBinaries(services.config.clientDownloadsDir);
   return {
     authMode: services.config.authMode,
+    authPosture,
     seedMode: services.config.seedMode,
     enableGatewaySimulator: services.config.enableGatewaySimulator,
     liveGatewayConnected: services.litellmClient.isRemote,
@@ -455,30 +680,47 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     socViewerEnabled: services.bqTelemetry.isSocEnabled || !services.bqTelemetry.isFinOpsEnabled,
     billingExportConfigured,
     selfServeInviteRequired: services.config.selfServeInviteCode.length > 0,
-    selfServeAllowedDomains: services.config.selfServeAllowedDomains,
+    ...(includeSensitive
+      ? { selfServeAllowedDomains: services.config.selfServeAllowedDomains }
+      : {}),
     onboardingCompleted: onboardingState.completed,
     activeIdpProvider: idpConfig.activeProvider,
     oidcSsoReady,
     oidcProviderLabel: primaryOidcSsoReady
       ? getOidcProviderLabel(idpConfig.activeProvider)
-      : enabledOidcSources.length > 0
-        ? getOidcProviderLabel(enabledOidcSources[0].provider)
+      : enabledSsoSources.length > 0
+        ? getOidcProviderLabel(enabledSsoSources[0].provider)
         : getOidcProviderLabel(idpConfig.activeProvider),
     unmappedUserPolicy: idpConfig.unmappedUserPolicy,
     roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
-    controlPlaneServiceAccountEmail,
-    gcpProjectId: resolveDeploymentGcpProjectId(services),
+    localAuthEnabled,
+    autoRedirectSso,
+    allowBootstrapRecovery: services.config.allowBootstrapRecovery === true,
+    ...(includeSensitive
+      ? {
+          controlPlaneServiceAccountEmail,
+          gcpProjectId: resolveDeploymentGcpProjectId(services),
+        }
+      : {}),
     directVertexPaygConfigured,
     billingModel: 'vertex_payg',
     allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
     allowManagedVaultApiKeys: opsSettings.allowManagedVaultApiKeys ?? true,
     allowPrivateVpcEndpoints: opsSettings.allowPrivateVpcEndpoints ?? false,
-    allowedPrivateEndpointHosts: opsSettings.allowedPrivateEndpointHosts ?? [],
+    ...(includeSensitive
+      ? {
+          allowedPrivateEndpointHosts: opsSettings.allowedPrivateEndpointHosts ?? [],
+        }
+      : {}),
     mtlsEnabled: services.config.mtlsEnabled,
-    activePhase1KeyCount: activePhase1Keys.length,
-    activeEnrolledDeviceCount: activeEnrolledDevices.total,
+    ...(includeSensitive
+      ? {
+          activePhase1KeyCount: activePhase1Keys.length,
+          activeEnrolledDeviceCount: activeEnrolledDevices.total,
+        }
+      : {}),
     orgTimeZone: opsSettings.defaultResetTimezone || 'UTC',
     deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
     zeroExposureBrokerEnabled: opsSettings.zeroExposureBrokerEnabled ?? true,
@@ -502,9 +744,14 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     billingCycleStartDay: opsSettings.billingCycleStartDay ?? 1,
     deployedPromptAuditRetentionDays: services.config.deployedPromptAuditRetentionDays,
     enabledOidcSources,
-    emailTransport: getEmailTransport(),
+    enabledSsoSources,
+    ...(includeSensitive
+      ? {
+          emailTransport: getEmailTransport(),
+          scimBaseUrl: resolveScimBaseUrl(opsSettings, services.config),
+        }
+      : {}),
     iapProtected: services.config.trustIapHeaders,
-    scimBaseUrl: resolveScimBaseUrl(opsSettings, services.config),
   };
 }
 
@@ -3405,8 +3652,52 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   // Runtime Capabilities (public endpoint driving production vs. demo UI)
   // -------------------------------------------------------------------------
 
-  app.get('/api/v1/ops/capabilities', async () => {
-    return buildOpsCapabilities(services);
+  app.get('/api/v1/ops/capabilities', async (req) => {
+    let isAuthenticated = Boolean(
+      req.authContext ||
+        getAuthenticatedUser(req) ||
+        getIapIdentity(req) ||
+        services.config.authMode === 'dev_open',
+    );
+    if (!isAuthenticated) {
+      const authHeader = req.headers.authorization;
+      const bearer =
+        typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice(7).trim()
+          : '';
+      if (bearer) {
+        if (bearer.startsWith('pat_agy_')) {
+          const tokenHash = crypto.createHash('sha256').update(bearer, 'utf8').digest('hex');
+          const apiToken = await services.repo.findActiveAdminApiTokenByHash(tokenHash);
+          if (
+            apiToken &&
+            apiToken.status === 'active' &&
+            (!apiToken.expiresAt || Date.parse(apiToken.expiresAt) > Date.now())
+          ) {
+            isAuthenticated = true;
+          }
+        } else {
+          try {
+            const [idpConfig, allSources] = await Promise.all([
+              services.repo.getIdpConfig(),
+              services.repo.listIdpSources(),
+            ]);
+            const claims = await services.idpAdapter.verifyOidcToken(
+              bearer,
+              idpConfig,
+              undefined,
+              allSources,
+            );
+            if (claims.subject || claims.email) {
+              isAuthenticated = true;
+            }
+          } catch {
+            // Invalid bearer stays unauthenticated -> sensitive fields omitted
+          }
+        }
+      }
+    }
+    return buildOpsCapabilities(services, { authenticated: isAuthenticated });
   });
 
   // -------------------------------------------------------------------------

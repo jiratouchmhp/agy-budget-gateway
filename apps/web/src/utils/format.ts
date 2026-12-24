@@ -369,8 +369,9 @@ export function formatIdpProviderLabel(provider: string): string {
       return 'Microsoft Entra ID';
     case 'okta':
       return 'Okta';
+    case 'saml_sso':
     case 'saml':
-      return 'SAML sign-in';
+      return 'SAML 2.0';
     case 'generic_oidc':
       return 'Company sign-in (OIDC)';
     case 'standalone_local':

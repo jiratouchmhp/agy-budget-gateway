@@ -24,6 +24,7 @@ import {
   type TokenExchangeResponse,
   type User,
 } from '@agy/shared';
+import type { AuthMethod } from '@agy/shared';
 import {
   getLocalMidnightIsoInTz,
   getPeriodKeys,
@@ -105,11 +106,24 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     const onboardingCompleted = onboardingState.completed;
 
     if (authUser) {
+      const derivedAuthMethod: AuthMethod =
+        req.authContext?.authMethod ??
+        (authSource === 'iap'
+          ? 'iap'
+          : authSource === 'oidc'
+            ? 'oidc'
+            : authUser.userId.startsWith('pat:')
+              ? 'pat'
+              : 'password');
       const response: PortalWhoAmIResponse = {
         authenticated: true,
         authSource: authSource ?? 'oidc',
+        authMethod: derivedAuthMethod,
         email: authUser.email,
-        user: authUser,
+        user: {
+          ...authUser,
+          mustChangePassword: Boolean(authUser.mustChangePassword),
+        },
         defaultTeamId,
         onboardingCompleted,
         canSelfEnroll: false,
@@ -134,8 +148,14 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       const response: PortalWhoAmIResponse = {
         authenticated: true,
         authSource: 'iap',
+        authMethod: 'iap',
         email: iapIdentity.email,
-        user: matchedUser,
+        user: matchedUser
+          ? {
+              ...matchedUser,
+              mustChangePassword: Boolean(matchedUser.mustChangePassword),
+            }
+          : null,
         defaultTeamId,
         onboardingCompleted,
         canSelfEnroll,

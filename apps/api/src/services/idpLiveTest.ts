@@ -29,7 +29,6 @@ import {
 import { resolveOidcClientConfig } from '../routes/oidcSso.js';
 import {
   extractOktaBaseUrl,
-  resolveIdpClientSecret,
   type IdpDirectoryConfig,
 } from './idpDirectorySync.js';
 import type { FetchImpl } from './litellmClient.js';
@@ -37,6 +36,7 @@ import {
   idpSourceToConfig,
   isEmailDomainAllowedForSource,
 } from './multiIdpUserResolver.js';
+import { resolveSecretRef } from './secretManager.js';
 
 const LIVE_TEST_HTTP_TIMEOUT_MS = 5_000;
 
@@ -238,7 +238,10 @@ function buildAuthModeCompatibilityCheck(
     severity: 'critical',
     status: 'pass',
     latencyMs: 0,
-    detail: `AUTH_MODE='${authMode}' is compatible with external OIDC provider '${provider}'.`,
+    detail:
+      provider === 'saml_sso'
+        ? `AUTH_MODE='${authMode}' is compatible with SAML 2.0 SSO ('saml_sso').`
+        : `AUTH_MODE='${authMode}' is compatible with external OIDC provider '${provider}'.`,
     remediation: null,
     metadata: { authMode, provider },
   };
@@ -458,6 +461,17 @@ export async function runIdpLiveConnectionTest(
       ? input.clientSecretRef
       : (targetSource?.clientSecretRef ?? null);
 
+  const candidateSamlCertPem =
+    input.samlCertificatePem !== undefined
+      ? input.samlCertificatePem
+      : input.samlCertPem !== undefined
+        ? input.samlCertPem
+        : (targetSource?.samlCertificatePem ??
+          targetSource?.samlCertPem ??
+          baseConfig.samlCertificatePem ??
+          baseConfig.samlCertPem ??
+          null);
+
   const probeConfig: IdpDirectoryConfig = {
     ...baseConfig,
     activeProvider: provider,
@@ -473,6 +487,24 @@ export async function runIdpLiveConnectionTest(
     oidcScopes: input.oidcScopes ?? baseConfig.oidcScopes,
     oidcAcrValues: input.oidcAcrValues ?? baseConfig.oidcAcrValues,
     oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? baseConfig.oidcCitizenIdClaim,
+    samlEntityId:
+      input.samlEntityId !== undefined
+        ? input.samlEntityId
+        : (targetSource?.samlEntityId ?? baseConfig.samlEntityId ?? null),
+    samlSsoUrl:
+      input.samlSsoUrl !== undefined
+        ? input.samlSsoUrl
+        : (targetSource?.samlSsoUrl ?? baseConfig.samlSsoUrl ?? null),
+    samlCertificatePem: candidateSamlCertPem,
+    samlCertPem: candidateSamlCertPem,
+    samlMetadataUrl:
+      input.samlMetadataUrl !== undefined
+        ? input.samlMetadataUrl
+        : (targetSource?.samlMetadataUrl ?? baseConfig.samlMetadataUrl ?? null),
+    samlAllowIdpInitiated:
+      input.samlAllowIdpInitiated !== undefined
+        ? input.samlAllowIdpInitiated
+        : Boolean(targetSource?.samlAllowIdpInitiated ?? baseConfig.samlAllowIdpInitiated),
     clientSecretRef: candidateSecretRef,
     allowLocalSelfRegistration:
       input.allowLocalSelfRegistration ?? baseConfig.allowLocalSelfRegistration,
@@ -596,6 +628,380 @@ export async function runIdpLiveConnectionTest(
       canApply,
       testedAt,
       totalLatencyMs: Math.max(1, Date.now() - startedAtMs),
+      checks,
+      userPreview,
+    };
+  }
+
+  // SAML 2.0 Pre-Flight Verification Path (`saml_sso`)
+  if (provider === 'saml_sso') {
+    const samlEntityId = (probeConfig.samlEntityId ?? '').trim();
+    const samlSsoUrl = (probeConfig.samlSsoUrl ?? '').trim();
+    const samlCertRaw = (probeConfig.samlCertificatePem ?? probeConfig.samlCertPem ?? '').trim();
+    const samlMetadataUrl = (probeConfig.samlMetadataUrl ?? '').trim();
+
+    // 1. IdP Entity ID
+    checks.push({
+      id: 'saml_entity_id',
+      label: 'SAML 2.0 IdP Entity ID',
+      severity: 'critical',
+      status: samlEntityId ? 'pass' : 'fail',
+      latencyMs: 0,
+      detail: samlEntityId
+        ? `SAML 2.0 IdP Entity ID configured (${samlEntityId}).`
+        : 'SAML 2.0 IdP Entity ID is missing.',
+      remediation: samlEntityId
+        ? null
+        : 'Enter the SAML 2.0 IdP Entity ID / Issuer URI from your enterprise Identity Provider.',
+      metadata: { samlEntityId: samlEntityId || null },
+    });
+
+    // 2. IdP SSO URL (HTTPS + SSRF check)
+    if (!samlSsoUrl) {
+      checks.push({
+        id: 'saml_sso_url',
+        label: 'SAML 2.0 IdP SSO URL',
+        severity: 'critical',
+        status: 'fail',
+        latencyMs: 0,
+        detail: 'SAML 2.0 IdP Single Sign-On URL is missing.',
+        remediation:
+          'Provide the public https:// SAML 2.0 Single Sign-On (HTTP-Redirect / HTTP-POST) URL from your IdP.',
+        metadata: { samlSsoUrl: null },
+      });
+    } else if (!isSafeHttpsIssuerUrl(samlSsoUrl)) {
+      checks.push({
+        id: 'saml_sso_url',
+        label: 'SAML 2.0 IdP SSO URL',
+        severity: 'critical',
+        status: 'fail',
+        latencyMs: 0,
+        detail: `SAML 2.0 IdP SSO URL '${samlSsoUrl}' failed HTTPS/SSRF validation (non-HTTPS, private, loopback, or cloud metadata hosts are blocked).`,
+        remediation: 'Provide a valid public https:// SAML 2.0 IdP Single Sign-On URL.',
+        metadata: { samlSsoUrl },
+      });
+    } else {
+      checks.push({
+        id: 'saml_sso_url',
+        label: 'SAML 2.0 IdP SSO URL',
+        severity: 'critical',
+        status: 'pass',
+        latencyMs: 0,
+        detail: `Verified public HTTPS SAML 2.0 SSO URL (${samlSsoUrl}).`,
+        remediation: null,
+        metadata: { samlSsoUrl },
+      });
+    }
+
+    // 3. X.509 PEM Signing Certificate parsing & expiration check
+    if (!samlCertRaw) {
+      checks.push({
+        id: 'saml_certificate',
+        label: 'SAML 2.0 X.509 Signing Certificate',
+        severity: 'critical',
+        status: 'fail',
+        latencyMs: 0,
+        detail: 'SAML 2.0 IdP X.509 signing certificate PEM is missing.',
+        remediation:
+          'Paste the IdP X.509 signing certificate in PEM format (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).',
+      });
+    } else {
+      const normalizedPem = samlCertRaw.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').trim();
+      try {
+        const cert = new crypto.X509Certificate(normalizedPem);
+        const nowMs = Date.now();
+        const validFromMs = Date.parse(cert.validFrom);
+        const validToMs = Date.parse(cert.validTo);
+        const daysUntilExpiry = Number.isFinite(validToMs)
+          ? Math.floor((validToMs - nowMs) / (24 * 60 * 60 * 1000))
+          : -1;
+
+        if (!Number.isFinite(validToMs) || validToMs <= nowMs) {
+          checks.push({
+            id: 'saml_certificate',
+            label: 'SAML 2.0 X.509 Signing Certificate',
+            severity: 'critical',
+            status: 'fail',
+            latencyMs: 0,
+            detail: `SAML 2.0 X.509 signing certificate has expired (validTo: ${cert.validTo}).`,
+            remediation:
+              'Download and upload the current unexpired X.509 signing certificate from your SAML Identity Provider.',
+            metadata: {
+              subject: cert.subject,
+              issuer: cert.issuer,
+              validFrom: cert.validFrom,
+              validTo: cert.validTo,
+              daysUntilExpiry,
+              fingerprint256: cert.fingerprint256,
+            },
+          });
+        } else if (Number.isFinite(validFromMs) && validFromMs > nowMs) {
+          checks.push({
+            id: 'saml_certificate',
+            label: 'SAML 2.0 X.509 Signing Certificate',
+            severity: 'critical',
+            status: 'fail',
+            latencyMs: 0,
+            detail: `SAML 2.0 X.509 signing certificate is not yet valid (validFrom: ${cert.validFrom}).`,
+            remediation:
+              'Verify your IdP signing certificate validity window and server clock synchronization.',
+            metadata: {
+              subject: cert.subject,
+              issuer: cert.issuer,
+              validFrom: cert.validFrom,
+              validTo: cert.validTo,
+              daysUntilExpiry,
+              fingerprint256: cert.fingerprint256,
+            },
+          });
+        } else if (daysUntilExpiry < 30) {
+          checks.push({
+            id: 'saml_certificate',
+            label: 'SAML 2.0 X.509 Signing Certificate',
+            severity: 'warning',
+            status: 'warn',
+            latencyMs: 0,
+            detail: `Verified X.509 signing certificate, but it expires in ${daysUntilExpiry} day(s) (${cert.validTo}).`,
+            remediation:
+              'Schedule an IdP SAML signing certificate rotation before expiration to prevent sign-in outages.',
+            metadata: {
+              subject: cert.subject,
+              issuer: cert.issuer,
+              validFrom: cert.validFrom,
+              validTo: cert.validTo,
+              daysUntilExpiry,
+              fingerprint256: cert.fingerprint256,
+            },
+          });
+        } else {
+          checks.push({
+            id: 'saml_certificate',
+            label: 'SAML 2.0 X.509 Signing Certificate',
+            severity: 'critical',
+            status: 'pass',
+            latencyMs: 0,
+            detail: `Verified X.509 signing certificate (valid for ${daysUntilExpiry} day(s), expires ${cert.validTo}).`,
+            remediation: null,
+            metadata: {
+              subject: cert.subject,
+              issuer: cert.issuer,
+              validFrom: cert.validFrom,
+              validTo: cert.validTo,
+              daysUntilExpiry,
+              fingerprint256: cert.fingerprint256,
+            },
+          });
+        }
+      } catch (err) {
+        checks.push({
+          id: 'saml_certificate',
+          label: 'SAML 2.0 X.509 Signing Certificate',
+          severity: 'critical',
+          status: 'fail',
+          latencyMs: 0,
+          detail: `Invalid SAML 2.0 X.509 PEM certificate: ${err instanceof Error ? err.message : 'parse error'}`,
+          remediation:
+            'Paste a valid PEM-encoded X.509 certificate starting with -----BEGIN CERTIFICATE----- and ending with -----END CERTIFICATE-----.',
+        });
+      }
+    }
+
+    // 4. Optional SAML Metadata XML reachability (SSRF-safe)
+    if (samlMetadataUrl) {
+      const tMeta = Date.now();
+      if (!isSafeHttpsIssuerUrl(samlMetadataUrl)) {
+        checks.push({
+          id: 'saml_metadata_url',
+          label: 'SAML 2.0 Metadata XML Reachability',
+          severity: 'critical',
+          status: 'fail',
+          latencyMs: 0,
+          detail: `SAML metadata URL '${samlMetadataUrl}' failed HTTPS/SSRF validation (non-HTTPS, private, loopback, or cloud metadata hosts are blocked).`,
+          remediation: 'Provide a public https:// SAML 2.0 IdP metadata XML URL or leave it empty.',
+          metadata: { samlMetadataUrl },
+        });
+      } else {
+        try {
+          const metaRes = await fetchImpl(samlMetadataUrl, {
+            method: 'GET',
+            signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
+          });
+          const metaLatencyMs = Math.max(1, Date.now() - tMeta);
+          if (!metaRes.ok) {
+            checks.push({
+              id: 'saml_metadata_url',
+              label: 'SAML 2.0 Metadata XML Reachability',
+              severity: 'warning',
+              status: 'warn',
+              latencyMs: metaLatencyMs,
+              detail: `SAML metadata XML endpoint returned HTTP ${metaRes.status} (${samlMetadataUrl}).`,
+              remediation:
+                'Confirm the SAML IdP metadata URL is publicly reachable over HTTPS from Cloud Run.',
+              metadata: { samlMetadataUrl, httpStatus: metaRes.status },
+            });
+          } else {
+            const xmlBody = await metaRes.text();
+            const looksLikeSamlMetadata =
+              /<(?:[A-Za-z0-9_-]+:)?Entit(?:y|ies)Descriptor\b/i.test(xmlBody);
+            if (!looksLikeSamlMetadata) {
+              checks.push({
+                id: 'saml_metadata_url',
+                label: 'SAML 2.0 Metadata XML Reachability',
+                severity: 'warning',
+                status: 'warn',
+                latencyMs: metaLatencyMs,
+                detail: `SAML metadata URL responded HTTP ${metaRes.status}, but payload does not contain a SAML EntityDescriptor XML element.`,
+                remediation:
+                  'Verify the URL points directly to your IdP Federation Metadata XML document.',
+                metadata: { samlMetadataUrl, httpStatus: metaRes.status },
+              });
+            } else {
+              checks.push({
+                id: 'saml_metadata_url',
+                label: 'SAML 2.0 Metadata XML Reachability',
+                severity: 'info',
+                status: 'pass',
+                latencyMs: metaLatencyMs,
+                detail: `Verified reachable SAML 2.0 Metadata XML (${samlMetadataUrl}).`,
+                remediation: null,
+                metadata: { samlMetadataUrl, httpStatus: metaRes.status },
+              });
+            }
+          }
+        } catch (err) {
+          checks.push({
+            id: 'saml_metadata_url',
+            label: 'SAML 2.0 Metadata XML Reachability',
+            severity: 'warning',
+            status: 'warn',
+            latencyMs: Math.max(1, Date.now() - tMeta),
+            detail: `Failed to fetch SAML metadata XML from ${samlMetadataUrl}: ${err instanceof Error ? err.message : 'network error'}`,
+            remediation:
+              'Check network egress rules and confirm the IdP metadata XML URL is reachable.',
+            metadata: { samlMetadataUrl },
+          });
+        }
+      }
+    } else {
+      checks.push({
+        id: 'saml_metadata_url',
+        label: 'SAML 2.0 Metadata XML Reachability',
+        severity: 'info',
+        status: 'skipped',
+        latencyMs: 0,
+        detail: 'Optional SAML metadata URL not supplied; using explicit Entity ID, SSO URL, and X.509 certificate.',
+        remediation: null,
+      });
+    }
+
+    // 5. Admin lockout safeguards
+    const samlLockoutWarnings: string[] = [];
+    const probeRoleMode = probeConfig.roleManagementMode ?? 'platform_managed';
+    if (
+      probeRoleMode !== 'platform_managed' &&
+      probeConfig.unmappedUserPolicy === 'deny' &&
+      effectiveMappings.length === 0
+    ) {
+      samlLockoutWarnings.push(
+        `unmappedUserPolicy is 'deny' with 0 configured group mappings for 'saml_sso' — new SAML logins will be rejected until at least one group mapping is added.`,
+      );
+    }
+    const authUser = req ? getAuthenticatedUser(req) : undefined;
+    const iapIdentity = req ? getIapIdentity(req) : undefined;
+    const currentAdminEmail = (authUser?.email || iapIdentity?.email || '').trim().toLowerCase();
+    if (
+      currentAdminEmail &&
+      currentAdminEmail.includes('@') &&
+      !currentAdminEmail.endsWith('.gserviceaccount.com')
+    ) {
+      const adminDomain = currentAdminEmail.slice(currentAdminEmail.lastIndexOf('@') + 1);
+      if (
+        !isSecondarySource &&
+        candidateAllowedDomains.length > 0 &&
+        !candidateAllowedDomains.includes(adminDomain)
+      ) {
+        samlLockoutWarnings.push(
+          `Primary source allowedDomains [${candidateAllowedDomains.join(', ')}] does not include current admin domain '${adminDomain}'.`,
+        );
+      }
+    }
+    checks.push({
+      id: 'admin_lockout_safety',
+      label: 'Admin Lockout Safeguards',
+      severity: 'warning',
+      status: samlLockoutWarnings.length > 0 ? 'warn' : 'pass',
+      latencyMs: 0,
+      detail:
+        samlLockoutWarnings.length > 0
+          ? samlLockoutWarnings.join(' ')
+          : `Lockout safeguards passed (${effectiveMappings.length} mapping(s), unmappedUserPolicy='${probeConfig.unmappedUserPolicy}').`,
+      remediation:
+        samlLockoutWarnings.length > 0
+          ? 'Verify group mappings and allowedDomains include your active org_admin before applying.'
+          : null,
+      metadata: {
+        mappedGroupsCount: effectiveMappings.length,
+        unmappedUserPolicy: probeConfig.unmappedUserPolicy,
+      },
+    });
+
+    let userPreview: IdpTestUserResolutionPreview | null = null;
+    if (input.testUserEmail?.trim() || (input.sampleGroups && input.sampleGroups.length > 0)) {
+      const previewEmail =
+        input.testUserEmail?.trim().toLowerCase() ||
+        `sample.user@${candidateAllowedDomains[0] || 'company.example'}`;
+      userPreview = computeUserResolutionPreview({
+        email: previewEmail,
+        provider,
+        userGroups: input.sampleGroups ?? [],
+        effectiveMappings,
+        probeConfig,
+        allowedDomains: candidateAllowedDomains,
+        services,
+        teamById,
+        buNameById,
+        teams,
+        sourceId: requestedSourceId,
+      });
+    }
+
+    const overallStatus = computeOverallTestStatus(checks);
+    const canApply = overallStatus !== 'failed';
+    const totalLatencyMs = Math.max(1, Date.now() - startedAtMs);
+    const firstCriticalFail = checks.find(
+      (c) => c.status === 'fail' && c.severity === 'critical',
+    );
+    const warningChecks = checks.filter((c) => c.status === 'warn' || c.status === 'fail');
+    const message = firstCriticalFail
+      ? firstCriticalFail.detail
+      : warningChecks.length > 0
+        ? `Verified SAML 2.0 configuration with ${warningChecks.length} warning(s): ${warningChecks[0].detail}`
+        : 'Verified SAML 2.0 IdP Entity ID, public HTTPS SSO URL, and valid X.509 signing certificate.';
+
+    if (input.persistStatus === true) {
+      await services.repo.recordIdpLiveTestResult({
+        testedAt,
+        status: overallStatus,
+        summary: message.slice(0, 500),
+        sourceId: requestedSourceId,
+      });
+    }
+
+    return {
+      ok: canApply,
+      provider,
+      sourceId: requestedSourceId,
+      ...(samlEntityId ? { issuer: samlEntityId } : {}),
+      message,
+      discoveredGroups: [],
+      directorySyncMode: 'jit_claims_only',
+      directorySyncMessage:
+        'SAML 2.0 provisions and updates users via signed SAML assertions (configure SCIM 2.0 for push directory sync).',
+      controlPlaneServiceAccountEmail: null,
+      overallStatus,
+      canApply,
+      testedAt,
+      totalLatencyMs,
       checks,
       userPreview,
     };
@@ -958,9 +1364,10 @@ export async function runIdpLiveConnectionTest(
   checks.push(oidcChainResult.discoveryCheck);
   checks.push(oidcChainResult.jwksCheck);
 
-  // Client credentials check (resolving per-source clientSecretRef with fallback to OIDC_CLIENT_SECRET)
+  // Client credentials check (resolving per-source clientSecretRef with fallback to OIDC_CLIENT_SECRET;
+  // automatically filters out unreplaced Terraform/bootstrap placeholder secrets!)
   const hasClientId = clientId.length > 0;
-  const resolvedClientSecret = await resolveIdpClientSecret(
+  const resolvedClientSecret = await resolveSecretRef(
     candidateSecretRef,
     services.config.oidcClientSecret,
     { fetchImpl, nodeEnv: services.config.nodeEnv },
@@ -1506,12 +1913,21 @@ function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig 
     oidcScopes: idpConfig.oidcScopes ?? '',
     oidcAcrValues: idpConfig.oidcAcrValues ?? '',
     oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
+    samlEntityId: idpConfig.samlEntityId ?? null,
+    samlSsoUrl: idpConfig.samlSsoUrl ?? null,
+    samlCertificatePem: idpConfig.samlCertificatePem ?? idpConfig.samlCertPem ?? null,
+    samlCertPem: idpConfig.samlCertificatePem ?? idpConfig.samlCertPem ?? null,
+    samlMetadataUrl: idpConfig.samlMetadataUrl ?? null,
+    samlAllowIdpInitiated: Boolean(idpConfig.samlAllowIdpInitiated),
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     unmappedUserPolicy: idpConfig.unmappedUserPolicy,
     roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId: idpConfig.defaultTeamId,
     syncIntervalMinutes: idpConfig.syncIntervalMinutes,
     autoOffboardEnabled: idpConfig.autoOffboardEnabled,
+    lastVerifiedSsoAt: idpConfig.lastVerifiedSsoAt ?? null,
+    lastVerifiedAdminSsoAt: idpConfig.lastVerifiedAdminSsoAt ?? null,
+    lastVerifiedAdminSsoEmail: idpConfig.lastVerifiedAdminSsoEmail ?? null,
     lastLiveTestAt: idpConfig.lastLiveTestAt ?? null,
     lastLiveTestStatus: idpConfig.lastLiveTestStatus ?? null,
     lastLiveTestSummary: idpConfig.lastLiveTestSummary ?? null,
@@ -1599,10 +2015,12 @@ function evaluateSourceStatus(params: {
     hasMinimumConfig = Boolean(issuer && isSafeHttpsIssuerUrl(issuer) && clientId);
     ssoReady = hasMinimumConfig;
   } else if (source.provider === 'saml_sso') {
+    const certPem = (source.samlCertificatePem ?? source.samlCertPem ?? '').trim();
     hasMinimumConfig = Boolean(
       source.samlEntityId?.trim() &&
         source.samlSsoUrl?.trim() &&
-        source.samlCertificatePem?.trim(),
+        isSafeHttpsIssuerUrl(source.samlSsoUrl.trim()) &&
+        certPem,
     );
     ssoReady = hasMinimumConfig;
   } else {
@@ -1822,6 +2240,9 @@ export async function buildIdpStatusSummary(
       lastLiveTestAt: source.lastLiveTestAt,
       lastLiveTestStatus: source.lastLiveTestStatus,
       lastLiveTestSummary: source.lastLiveTestSummary,
+      lastVerifiedSsoAt: source.lastVerifiedSsoAt ?? null,
+      lastVerifiedAdminSsoAt: source.lastVerifiedAdminSsoAt ?? null,
+      lastVerifiedAdminSsoEmail: source.lastVerifiedAdminSsoEmail ?? null,
       lastSyncAt: source.lastSyncAt,
       lastSyncMode: source.lastSyncMode,
       lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
@@ -1942,10 +2363,16 @@ export async function buildIdpStatusSummary(
     primarySourceId: primarySource.sourceId,
     tenantOrDomain: computeSourceTenantOrDomain(primarySource, services),
     ssoReady: Boolean(primaryEval?.ssoReady || anyExternalSsoReady),
-    adminSsoVerified: Boolean(idpConfig.lastVerifiedAdminSsoAt),
+    adminSsoVerified: Boolean(
+      idpConfig.lastVerifiedAdminSsoAt ||
+        sources.some((s) => s.enabled && Boolean(s.lastVerifiedAdminSsoAt)),
+    ),
     lastVerifiedAdminSsoAt: idpConfig.lastVerifiedAdminSsoAt ?? null,
     lastVerifiedAdminSsoEmail: idpConfig.lastVerifiedAdminSsoEmail ?? null,
     bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
+    localAuthEnabled: !idpConfig.bootstrapAdminRetired,
+    autoRedirectSso: Boolean(idpConfig.autoRedirectSso),
+    requireAdminMfa: Boolean(idpConfig.requireAdminMfa),
     oidcRedirectUri,
     controlPlaneServiceAccountEmail: saEmail,
     sources: sourceItems,

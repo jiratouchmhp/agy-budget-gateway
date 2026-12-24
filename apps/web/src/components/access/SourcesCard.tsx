@@ -1,6 +1,20 @@
 import { useState } from 'react';
 import { countOf, type IdpLiveTestResponse, type IdpSourceConfig, type IdpStatusSummary } from '@agy/shared';
-import { Building2, Eye, KeyRound, Pencil, Plug, RefreshCw, Star, Trash2, Wand2, X } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Building2,
+  Eye,
+  KeyRound,
+  Pencil,
+  Plug,
+  RefreshCw,
+  ShieldCheck,
+  Star,
+  Trash2,
+  TriangleAlert,
+  Wand2,
+  X,
+} from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { IdpLiveTestChecklist } from '../identity/IdpLiveTestChecklist';
 import { Card } from '../ui/Card';
@@ -10,7 +24,13 @@ import { MenuButton, type MenuItem } from '../ui/Menu';
 import type { Tone } from '../ui/tones';
 import { SCIM_UNREACHABLE_TEXT } from './AccessSourceDrawer';
 import { CopyChip, Notice, useCopy } from './controls';
-import { isLocalProvider, sourceTarget, sourceTypeLabel } from './signInData';
+import {
+  buildInteractiveSsoTestUrl,
+  isLocalProvider,
+  resolveSourceAdminSsoVerification,
+  sourceTarget,
+  sourceTypeLabel,
+} from './signInData';
 import { useWhen } from './useWhen';
 
 export interface SourceActions {
@@ -25,9 +45,9 @@ export interface SourceActions {
 }
 
 const TEST: Record<string, { label: string; tone: Tone }> = {
-  passed: { label: 'Test passed', tone: 'good' },
-  warning: { label: 'Warnings in the test', tone: 'warn' },
-  failed: { label: 'Test failed', tone: 'bad' },
+  passed: { label: 'Preflight passed', tone: 'good' },
+  warning: { label: 'Preflight warnings', tone: 'warn' },
+  failed: { label: 'Preflight failed', tone: 'bad' },
 };
 
 /** The value an admin has to give to the other side. */
@@ -81,7 +101,7 @@ export function SourcesCard({
   const testedSource = sources.find((s) => s.sourceId === (testingId ?? testResult?.sourceId)) ?? null;
 
   function menuFor(source: IdpSourceConfig): MenuItem[] {
-    const synced = !isLocalProvider(source.provider) && source.enabled;
+    const synced = !isLocalProvider(source.provider) && source.provider !== 'saml_sso' && source.enabled;
     return [
       ...(synced
         ? [
@@ -113,7 +133,7 @@ export function SourcesCard({
           size="sm"
           scene="list"
           title="No sign-in source yet"
-          detail="Connect Google, Microsoft Entra, Okta or another provider, so people use the account they already have."
+          detail="Connect Google, Microsoft Entra, Okta, or SAML 2.0 so people use the account they already have."
           action={
             canManage ? (
               <button type="button" onClick={onConnect} className="ledger-btn-secondary">
@@ -131,6 +151,11 @@ export function SourcesCard({
             const attention = item?.overallStatus === 'action_required' || item?.overallStatus === 'not_configured';
             const test = TEST[source.lastLiveTestStatus ?? ''];
             const toCopy = valueToCopy(source, status);
+            const verification = outside
+              ? resolveSourceAdminSsoVerification(source, item, status)
+              : { verifiedAt: null, verifiedEmail: null };
+            const ssoTestHref = outside && source.enabled ? buildInteractiveSsoTestUrl(source, '/access') : null;
+
             return (
               <li key={source.sourceId} data-testid={`idp-source-row-${source.sourceId}`} className="px-[18px] py-4">
                 <div className="flex flex-wrap items-start gap-x-4 gap-y-3">
@@ -139,6 +164,7 @@ export function SourcesCard({
                     <p className="flex flex-wrap items-center gap-1.5">
                       <span className="text-body font-semibold text-secondary-ink">{source.name}</span>
                       {source.isPrimary ? <Chip tone="blue">Primary</Chip> : <Chip>Priority {source.priority}</Chip>}
+                      {source.provider === 'saml_sso' ? <Chip tone="plain">SAML 2.0</Chip> : null}
                       {source.enabled ? null : <Chip>Off</Chip>}
                       {attention ? <Chip tone="warn">{item?.overallStatus === 'not_configured' ? 'Not set up' : 'Needs attention'}</Chip> : null}
                     </p>
@@ -153,7 +179,32 @@ export function SourcesCard({
                     </p>
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {item ? <Chip>{countOf(item.linkedUsersCount, 'account', 'accounts')}</Chip> : null}
-                      {outside ? <Chip title={source.lastSyncAt ? when.time(source.lastSyncAt) : undefined}>{source.lastSyncAt ? `Synced ${when.ago(source.lastSyncAt)}` : 'Not synced yet'}</Chip> : null}
+                      {outside && source.enabled ? (
+                        verification.verifiedAt ? (
+                          <span data-testid={`source-sso-verified-${source.sourceId}`}>
+                            <Chip
+                              tone="good"
+                              icon={ShieldCheck}
+                              title={`Verified admin SSO ${when.time(verification.verifiedAt)}${verification.verifiedEmail ? ` by ${verification.verifiedEmail}` : ''}`}
+                            >
+                              Verified admin SSO
+                              {verification.verifiedEmail ? ` · ${verification.verifiedEmail}` : ''}
+                              {`, ${when.ago(verification.verifiedAt)}`}
+                            </Chip>
+                          </span>
+                        ) : (
+                          <span data-testid={`source-sso-unverified-${source.sourceId}`}>
+                            <Chip tone="warn" icon={TriangleAlert}>
+                              Needs live SSO test
+                            </Chip>
+                          </span>
+                        )
+                      ) : null}
+                      {outside && source.provider !== 'saml_sso' ? (
+                        <Chip title={source.lastSyncAt ? when.time(source.lastSyncAt) : undefined}>
+                          {source.lastSyncAt ? `Synced ${when.ago(source.lastSyncAt)}` : 'Not synced yet'}
+                        </Chip>
+                      ) : null}
                       <Chip tone={test?.tone} title={source.lastLiveTestAt ? when.time(source.lastLiveTestAt) : undefined}>
                         {test ? `${test.label}${source.lastLiveTestAt ? `, ${when.ago(source.lastLiveTestAt)}` : ''}` : 'Not tested'}
                       </Chip>
@@ -169,7 +220,17 @@ export function SourcesCard({
                     </div>
                   </div>
                   {canManage ? (
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {ssoTestHref ? (
+                        <a
+                          href={ssoTestHref}
+                          data-testid={`btn-sso-test-source-${source.sourceId}`}
+                          className="ledger-btn-secondary ledger-btn-sm"
+                        >
+                          Test SSO Sign-In
+                          <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        </a>
+                      ) : null}
                       <button
                         type="button"
                         data-testid={`btn-live-test-source-${source.sourceId}`}

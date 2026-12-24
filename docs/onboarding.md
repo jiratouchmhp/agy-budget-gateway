@@ -6,51 +6,129 @@ Use this guide after deploying to GCP to configure your identity provider, budge
 
 ## Part 1: Admin Setup
 
-### 1. Choose Your Identity Mode (Standalone Local vs. Corporate IdP)
+### 1. The 3-Stage Enterprise Identity Lifecycle
 
-You do not need an external identity provider to start operating the platform. Choose either path below and switch anytime without redeploying:
+Every deployment follows a predictable 3-stage identity lifecycle. You can start immediately without corporate IdP or Google Workspace IAP prerequisites, connect one or more OIDC/SAML 2.0 providers inside the console with zero Cloud Run redeploys, and lock sign-in down to IdP-Only once verified.
 
-- **Path 1: Start with Ready Admin (Standalone Local, Zero Mock Data):** Deploy with `./setup.sh --starter` (or run `make start-local` locally). Admins land directly on **Home** with zero forced wizard lockout and zero synthetic spend. Add local users under **People → Add person** with an initial password (min 10 characters, with built-in secure generator and copy button), or reset a local user's password anytime in **Edit**. A guided setup checklist stays on **Home** until you finish setup or connect an IdP.
-- **Path 2: Connect Corporate IdP (Google Cloud Identity / Entra ID / Okta / OIDC):** Configure during `./setup.sh` or add later from **Identity and access → Sign-in** (or **Setup guide** under **Settings → General**). All OIDC providers (Entra ID, Okta, Ping, Keycloak) use Auth Code with PKCE (`S256`) and this exact Web Redirect URI: `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
+```mermaid
+flowchart LR
+    S1["Stage 1: Day-0 Platform Auth\n- Zero IdP/IAP prereqs\n- Forced first-login password rotation\n- TOTP 2FA + 8 recovery codes\n- Self-registration off by default"]
+    S2["Stage 2: Hybrid Coexistence\n- Connect OIDC & SAML 2.0 in UI\n- Zero redeploy via Secret Manager\n- Live Preflight + Real SSO Test\n- Clean local-to-IdP account linking"]
+    S3["Stage 3: IdP-Only Enforcement\n- Anti-lockout verified SSO guard\n- Impact preview & session revocation\n- Dynamic Login (HRD / Auto-Redirect)\n- SRE Break-Glass (?breakglass=1)"]
+    S1 --> S2 --> S3
+```
 
-#### Google Cloud Identity (`gcp_cloud_identity`)
+#### Stage 1: Day-0 Platform Auth (Default)
 
-The Control Plane reads Google Groups through `https://cloudidentity.googleapis.com/v1` using GCE Metadata Server tokens scoped to `cloud-identity.groups.readonly`, with no static service account keys needed.
+New deployments default to `AUTH_MODE=local_pilot`, `IDP_PROVIDER=standalone_local`, `ENABLE_CONTROL_PLANE_IAP=false`, and `allowLocalSelfRegistration=false`:
 
-1. Look up your directory customer ID (`C0xxxxxxx`) and Control Plane service account email:
+1. Fetch your Admin Console URL and one-time Day-0 bootstrap password from Secret Manager (never printed in deploy logs):
    ```bash
-   gcloud organizations list --format='value(owner.directoryCustomerId)'
-   terraform -chdir=infra/terraform output -raw control_plane_sa_email
-   # agy-control-plane-sa-<env>@my-gcp-project.iam.gserviceaccount.com
+   terraform -chdir=infra/terraform output -raw admin_console_url
+   gcloud secrets versions access latest --secret="agy-bootstrap-admin-password-<ENV>" --project="my-gcp-project"
    ```
-2. Open `https://admin.google.com` → **Account → Admin roles → Groups Reader** → **Assign admin → Assign service accounts**, add the Control Plane service account email, and click **Assign Role**.
+2. Sign in with `ADMIN_USER_EMAIL` and the one-time password. On first login, the platform enforces immediate password rotation (`mustChangePassword = true`) and bumps the session version so the initial secret can never be reused.
+3. **Enable TOTP 2FA:** Open your **Account menu → Two-step verification** to scan the authenticator QR code and save your 8 single-use backup recovery codes. TOTP login enforces code replay protection, rate limiting, and supports recovery codes if you lose your device. Any `org_admin` can reset another user's 2FA from **People → Edit → Reset 2FA** (audited).
+4. **Provision initial users:** Add local users under **People → Add person** with a temporary password (`>= 10` characters, with **Require password change on next login** enabled) or move straight to Stage 2.
 
-Cloud Run IAP login works immediately. Until **Groups Reader** propagates, directory sync reports `syncMode: "jit_claims_only"`.
+#### Stage 2: Guided In-Platform IdP Integration (Hybrid Coexistence, Zero Redeploy)
 
-#### Microsoft Entra ID (`entra_id`)
+Open **Identity and access → Sign-in** and click **Connect sign-in source** to add one or more corporate IdPs while keeping Platform Auth active during rollout. You do not need to redeploy Cloud Run to add or rotate IdP credentials:
+
+- **Per-source Secret Manager credentials (`clientSecretRef`):** Upload a client secret to the built-in `agy-oidc-client-secret-<env>` shell (already readable by `agy-control-plane-sa-<env>`) or create dedicated customer-managed secrets prefixed with `agy-idp-` or `agy-oidc-` (for example `agy-idp-entra-prod`, `agy-idp-okta-prod`), list them in Terraform `idp_client_secret_ids` (least-privilege `roles/secretmanager.secretAccessor` strictly on `control_plane_sa`), and enter `projects/<PROJECT_ID>/secrets/<SECRET_ID>/versions/latest` in the wizard's **Client Secret Reference** field. The Control Plane reads Secret Manager live with a short 5-minute cache.
+
+Supported identity providers:
+
+##### Google Cloud Identity / Workspace (`gcp_cloud_identity`)
+
+- **OIDC SSO (no IAP required):** Register a Google OAuth 2.0 Web Client with Redirect URI `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`, enter your `gcpDomain` and Client ID, and reference the secret via `clientSecretRef`.
+- **Live Groups API Sync (keyless):** The Control Plane reads Google Groups via `https://cloudidentity.googleapis.com/v1` using GCE Metadata tokens (`cloud-identity.groups.readonly`) with zero static keys. Look up your customer ID and Control Plane service account:
+  ```bash
+  gcloud organizations list --format='value(owner.directoryCustomerId)'
+  terraform -chdir=infra/terraform output -raw control_plane_sa_email
+  ```
+  In `https://admin.google.com` → **Account → Admin roles → Groups Reader** → **Assign admin → Assign service accounts**, assign `agy-control-plane-sa-<env>@my-gcp-project.iam.gserviceaccount.com`. Until that role propagates, sync reports `syncMode: "jit_claims_only"`.
+
+##### Microsoft Entra ID (`entra_id`)
 
 Browser SSO uses OIDC Auth Code + PKCE (`S256`), and directory sync reads Microsoft Graph via `client_credentials`.
 
-1. In the Microsoft Entra admin center, open **Identity → Applications → App registrations → New registration** and add the Redirect URI `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
+1. In the Microsoft Entra admin center, open **Identity → Applications → App registrations → New registration** and add Web Redirect URI `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
 2. Under **Token configuration**, add a **Groups claim** to ID tokens. Under **API permissions**, add Microsoft Graph **Application** permissions `GroupMember.Read.All` and `User.Read.All`, then click **Grant admin consent**.
-3. Under **Certificates & secrets**, create a client secret, push it to Secret Manager (never commit it to Git or `tfvars`), and roll a fresh Control Plane revision:
+3. Under **Certificates & secrets**, create a client secret, store it in Secret Manager (for example `agy-idp-entra-<env>` listed in `idp_client_secret_ids`, or `agy-oidc-client-secret-<env>`), and reference it in `clientSecretRef`:
    ```bash
-   printf '%s' '<YOUR_ENTRA_CLIENT_SECRET>' | gcloud secrets versions add "agy-oidc-client-secret-<ENV>" --data-file=- --project="my-gcp-project" --quiet
-   gcloud run services update "agy-control-plane-<ENV>" --region="<REGION>" --project="my-gcp-project" --update-labels="secret-rev=$(date +%s)"
+   gcloud secrets create "agy-idp-entra-<ENV>" --replication-policy="automatic" --project="my-gcp-project"
+   printf '%s' '<YOUR_ENTRA_CLIENT_SECRET>' | gcloud secrets versions add "agy-idp-entra-<ENV>" --data-file=- --project="my-gcp-project" --quiet
    ```
-4. Record your **Directory (tenant) ID**, **Application (client) ID**, and **Group Object IDs (GUIDs)** for Step 3.
+4. Enter your **Directory (tenant) ID**, **Application (client) ID**, and verified corporate domains. Entra v2 ID tokens that omit `email_verified` are handled automatically for verified tenant issuers (`login.microsoftonline.com/<tenantId>/v2.0`) while still rejecting explicit `email_verified: false` claims and enforcing `allowedDomains`.
 
-#### Generic OIDC: Okta, Ping Identity, Keycloak (`generic_oidc`)
+##### Okta, Ping Identity, Keycloak, and ThaID (`generic_oidc`)
 
-1. Register an OIDC Auth Code + PKCE (`S256`) web app using Redirect URI `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
-2. Expose group memberships in the ID token or `/userinfo` claim matching `oidcGroupsClaim` (default `groups`). Sign-in requests `openid email profile groups` (override via `oidcScopes`).
-3. Upload the client secret to `agy-oidc-client-secret-<ENV>` and roll a Control Plane revision using the commands in the Entra ID section.
+1. Register an OIDC Auth Code + PKCE (`S256`) web app with Redirect URI `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
+2. Expose group memberships in the ID token or `/userinfo` claim matching `oidcGroupsClaim` (default `groups`), and set scopes if needed (default `openid email profile groups`).
+3. Store the client secret in Secret Manager (`agy-idp-okta-<env>` or `agy-oidc-client-secret-<env>`) and enter its `clientSecretRef`. For Okta directory sync, provide Okta API credentials so the periodic scheduler reconciles group changes and offboarding automatically.
 
-Because generic OIDC has no standard directory listing API, sync runs in `jit_claims_only` mode: group memberships update on login while the 15-minute job revokes offboarded users.
+##### SAML 2.0 (`saml_sso`)
 
-#### Standalone Local (`standalone_local` / `local_pilot`)
+1. Pick **SAML 2.0** in **Connect sign-in source**. The wizard displays your ready-to-copy **SP Entity ID**, **ACS (Reply) URL** (`https://<ADMIN_CONSOLE_HOST>/api/v1/auth/saml/acs`), and **SP Metadata URL** (`https://<ADMIN_CONSOLE_HOST>/api/v1/auth/saml/metadata`).
+2. Enter your IdP **Entity ID**, **SSO Redirect URL** (`https://`), and **X.509 Signing Certificate PEM** (or IdP Metadata URL).
+3. The ACS endpoint validates Exclusive C14N signatures with XML Signature Wrapping (XSW) reference-ID binding, checks `InResponseTo` against the HMAC-signed state cookie (strict SP-initiated by default), and rejects replayed Assertion IDs via Redis/memory cache.
 
-No external IdP setup is required. `infra/scripts/bootstrap_gcp.sh` seeds the session secret, initial admin password, and optional invite code in Secret Manager. Admins can provision local accounts with initial passwords (10+ characters) and rotate/reset local passwords directly in **Budgets -> People**.
+##### Live Pre-Flight + Real Interactive SSO Login Test & Local Account Linking
+
+1. **Step 3 — Live Pre-Flight Check (`POST /api/v1/identity/test-connection`):** Runs against unsaved settings (zero DB writes) to check OIDC discovery/JWKS or SAML HTTPS/X.509 certificate validity & expiration, Secret Manager readability, live group discovery, and lockout safety.
+2. **Real Interactive SSO Login Test (`?mode=test`):** After saving an OIDC or SAML source, click **Test Real SSO Sign-In** on the **Sign-in Posture** card. It launches a genuine browser round-trip (`/api/v1/auth/{oidc,saml}/start?sourceId=...&mode=test&returnTo=/access`) that verifies your redirect URI, token/assertion exchange, claims, email/domain match, and role resolution **without replacing your active admin session**, stamping per-source `lastVerifiedAdminSsoAt` and `lastVerifiedAdminSsoEmail`.
+3. **Clean Local-to-IdP Account Linking:** When an existing `standalone_local` user signs in through a verified corporate IdP matching their email, the platform links their corporate identity, updates `idpProvider` and `authoritativeSourceId` atomically, and preserves all spend, top-up, and budget history (even under `strict_per_source`).
+
+#### Stage 3: IdP-Only Enforcement (`idp_only`), Dynamic Login & Break-Glass Recovery
+
+Once your corporate IdP is verified in Hybrid mode, open **Identity and access → Sign-in** and review the top-level **Sign-In Posture** card (`1. Platform Auth` → `2. Hybrid` → `3. IdP-Only`):
+
+1. **Anti-Lockout Readiness Check (`GET /api/v1/identity/auth-posture/readiness`):** Click **Disable Platform Auth (Switch to IdP-Only)**. Before allowing the switch, the platform enforces:
+   - At least one **currently enabled** external OIDC or SAML 2.0 source.
+   - At least one active `org_admin` who completed a **real verified SSO sign-in** against an enabled source whose issuer/client/SSO URL/certificate has not changed since verification.
+   - An `org_admin` group mapping rule when `roleManagementMode` is `idp_group_mapped`.
+   - While Platform Auth is off, the API also blocks disabling, deleting, or converting the last active external IdP (`HTTP 409 LAST_ACTIVE_IDP_REQUIRED`).
+2. **Impact Preview & Immediate Cutover (`PUT /api/v1/identity/auth-posture`):** The confirmation dialog lists unlinked `standalone_local` users and active `agy-connect` devices. On confirm:
+   - All unlinked local browser sessions are revoked immediately (`session_version` bump), `allowLocalSelfRegistration` is forced `false`, and local password login, password changes, and local account creation return `HTTP 403 LOCAL_AUTH_DISABLED`.
+   - Broker token refreshes for unlinked `standalone_local` `agy-connect` devices are rejected immediately so those workstations re-enroll via SSO (`agy-connect login`) while keeping all historical spend and budget records intact.
+   - **Automation & CI verification:** After rotating your Day-0 password or switching to `idp_only`, mint a Scoped Admin API Token (`pat_agy_...`) in **Settings → API Tokens** and pass `AGY_PAT="pat_agy_..."` to `scripts/verify.sh` / `make verify-prod`.
+
+##### Dynamic Login Page Behavior
+
+The login screen reads `GET /api/v1/auth/methods` (public, zero internal project/SA leaks) and adapts automatically to every deployment posture while preserving `returnTo` (such as `/device?enrollmentId=...` for `agy-connect` approvals) across OIDC and SAML redirects:
+
+| Scenario | What Users See |
+| :--- | :--- |
+| **Stage 1 (`platform_only`)** | Email + password form, inline 6-digit TOTP / recovery code step when 2FA is active, and forced password rotation gate on first login. |
+| **Stage 2 (`hybrid`, 1 IdP)** | Primary branded OIDC/SAML SSO button plus a secondary email/password form below a divider. |
+| **Multi-IdP (`hybrid` or `idp_only`)** | Email-First **Home Realm Discovery** (`POST /api/v1/auth/discover` matches configured IdP domains only — never queries the `users` table or enumerates accounts) plus expandable explicit provider buttons. |
+| **Stage 3 (`idp_only`, 1 IdP)** | Clean SSO-only screen with zero password form. Optionally enable **Auto-redirect to SSO** (`autoRedirectSso`) so unauthenticated users jump straight to your IdP (bypass anytime with `?no_redirect=1`, `?breakglass=1`, or on auth errors). |
+| **Workstation approval (`/device`)** | Displays a contextual banner (*Sign in to authorize your workstation (`agy-connect`)*) and returns directly to the approval prompt after OIDC or SAML login. |
+
+##### SRE Break-Glass Emergency Recovery Playbook
+
+During normal `idp_only` operations, local password login is completely disabled (`ALLOW_BOOTSTRAP_RECOVERY=false`). If your corporate IdP suffers an outage and an `org_admin` needs emergency console access:
+
+1. **Temporarily enable break-glass at the infrastructure layer** (via Terraform `allow_bootstrap_recovery = true` or `gcloud`):
+   ```bash
+   gcloud run services update "agy-control-plane-<ENV>" \
+     --region="<REGION>" \
+     --project="my-gcp-project" \
+     --update-env-vars="ALLOW_BOOTSTRAP_RECOVERY=true"
+   ```
+2. **Sign in via `/login?breakglass=1`:** Open `https://<ADMIN_CONSOLE_HOST>/login?breakglass=1` and authenticate as an active `org_admin` account (TOTP MFA is required if enrolled). The Control Plane stamps the session as `break_glass` and emits a high-severity `auth.bootstrap_recovery_login` audit event and warning log.
+3. **Disable break-glass immediately after the IdP recovers:**
+   ```bash
+   gcloud run services update "agy-control-plane-<ENV>" \
+     --region="<REGION>" \
+     --project="my-gcp-project" \
+     --update-env-vars="ALLOW_BOOTSTRAP_RECOVERY=false"
+   ```
+
+##### Optional Google Cloud Run IAP Opt-In
+
+Google-Workspace-native organizations that want Google's edge IAP proxy in front of the Admin Console can opt in via `./setup.sh --gcp-identity` or Terraform (`auth_mode = "gcp_identity"`, `enable_control_plane_iap = true`, `iap_access_members = ["user:admin@company.com", "domain:company.com"]`). Users sign in with Google directly at the edge with zero application login screen, can switch Google accounts via `/_gcp_iap/clear_login_cookie` on the pending-access screen, and SRE break-glass recovery cookies (`ALLOW_BOOTSTRAP_RECOVERY=true`) still work if needed.
 
 #### Role Management Modes & Automatic Periodic Offboarding
 
@@ -60,22 +138,9 @@ When a corporate IdP is connected, choose how roles are governed under **Identit
 - **IdP Group-Mapped Roles (`idp_group_mapped`):** Corporate IdP groups map directly to teams and RBAC roles using priority rules (lowest integer priority wins when a user belongs to multiple groups).
 - **Automatic Periodic Directory Sync & Automatic Offboarding:** The scheduled sync job runs periodically (default every 15 minutes, configurable) when `autoOffboardEnabled` is on. If an employee leaves the company or is disabled/removed in the corporate IdP, the platform automatically marks the user `offboarded`, revokes all active virtual keys and enrolled DPoP devices, clears Redis budget and auth caches immediately, and writes a `user.idp_offboarded` admin audit event.
 
-### 2. First Sign-In and Bootstrap Admin Handoff
+### 2. Optional 4-Step Setup Wizard
 
-Fetch your Admin Console URL (and, for non-IAP modes, your Day-0 bootstrap password):
-
-```bash
-terraform -chdir=infra/terraform output -raw admin_console_url
-gcloud secrets versions access latest --secret="agy-bootstrap-admin-password-<ENV>" --project="my-gcp-project"
-```
-
-- **`local_pilot` / Quick Starter (`--starter`):** Sign in with `ADMIN_USER_EMAIL` and the bootstrap password. You land directly in the Admin Console (no forced full-screen wizard lockout). Use the Quick Start strip to add local users, connect a corporate IdP, or open the Setup Wizard anytime. If `SELF_SERVE_REQUIRE_INVITE_CODE="true"`, also fetch `agy-self-serve-invite-code-<ENV>` for pilot self-registration.
-- **`gcp_identity`:** Open the URL in Chrome signed in as `ADMIN_USER_EMAIL` (listed in `iap_access_members`). Cloud Run IAP signs you in directly to the Admin Console with no password prompt.
-- **`oidc_sso`:** Sign in with `ADMIN_USER_EMAIL` and the bootstrap password (`POST /api/v1/auth/login`). Finish connecting your IdP, verify SSO login, and check **Retire temporary bootstrap password upon activation** (`retireBootstrapAdmin: true`). Local password login is then blocked (`HTTP 403 BOOTSTRAP_ADMIN_RETIRED`) and all users sign in through SSO.
-
-### 3. Optional 4-Step Setup Wizard
-
-Admins land directly in the Admin Console on first sign-in. Open the Setup Wizard anytime from the **Home** checklist or **Settings → General** (`/api/v1/onboarding/*`). Non-org-admins receive `HTTP 403` on onboarding writes.
+Deploy with `BOOTSTRAP_SKIP_WIZARD=true` (`--starter` or `--skip-wizard`) to land directly on **Home**, or leave it `false` to walk through the 4-Step Setup Wizard on first login. You can also reopen the wizard anytime from the **Home** checklist or **Settings → General** (`/api/v1/onboarding/*`). Non-org-admins receive `HTTP 403` on onboarding writes.
 
 | Step | Endpoints | What You Configure |
 | :--- | :--- | :--- |
@@ -108,23 +173,23 @@ Every backend API route and frontend control uses the same canonical 6-role capa
 
 #### Day-2 Multi-IdP Setup Wizard (`Identity and access → Sign-in`)
 
-After initial setup, **Identity and access → Sign-in** shows live sign-in status. Click **Connect sign-in source** to run the 5-step guided wizard:
+After initial setup, **Identity and access → Sign-in** shows your 3-stage **Sign-In Posture** card and live IdP sources. Click **Connect sign-in source** to run the 5-step guided wizard:
 
-1. **Provider & Priority:** Pick Google Cloud Identity, Microsoft Entra ID, Generic OIDC, or Standalone Local, then assign a name, priority rank (lower number = higher authority), and optional allowed email domains.
-2. **Connection Details:** Fill only the fields required by that provider alongside copyable Service Account email or OIDC Redirect URI instructions.
-3. **Live Pre-Flight Test (Required):** Calls `POST /api/v1/identity/test-connection` against unsaved settings (zero DB writes) to verify `AUTH_MODE`, SSRF-guarded OIDC discovery, live JWKS keys, server secrets, live group discovery, and admin-lockout safety. Critical failures block apply; soft warnings require acknowledgement.
-4. **Group Mappings & Dry-Run Sync:** Map discovered groups and preview creates, updates, offboards, or unlinks via `POST /api/v1/identity/sync?dryRun=true`.
-5. **Review Diff & Apply:** Commit the source and mappings, and optionally trigger a live sync. Partner Portals also support pre-save checks via `POST /api/v1/identity/partners/test`.
+1. **Provider & Priority:** Pick Google Cloud Identity, Microsoft Entra ID, Okta / Generic OIDC, SAML 2.0, or Standalone Local, then assign a name, priority rank (lower number = higher authority; first external IdP added on a standalone deployment defaults to primary, priority `10`), and optional allowed email domains for Home Realm Discovery.
+2. **Connection Details:** Fill only the fields required by that provider alongside copyable Service Account email, OIDC Redirect URI, or SAML SP Metadata/ACS URLs, plus optional per-source Secret Manager `clientSecretRef` and `roleManagementMode` (`platform_managed` vs. `idp_group_mapped`).
+3. **Live Pre-Flight Test (Required):** Calls `POST /api/v1/identity/test-connection` against unsaved settings (zero DB writes) to verify `AUTH_MODE`, SSRF-guarded OIDC discovery + live JWKS (or SAML HTTPS/X.509 certificate validity & expiration), Secret Manager readability, live group discovery, and admin-lockout safety. Critical failures block apply; soft warnings require acknowledgement.
+4. **Group Mappings & Dry-Run Sync:** Map discovered groups (when using `idp_group_mapped`) and preview creates, updates, offboards, or unlinks via `POST /api/v1/identity/sync?dryRun=true`.
+5. **Review Diff, Apply & Interactive SSO Test:** Commit the source and mappings, run **Test Real SSO Sign-In** (`?mode=test`) to verify real browser login without replacing your admin session, and switch to **IdP-Only** when ready. Partner Portals also support pre-save checks via `POST /api/v1/identity/partners/test`.
 
 When running multiple IdPs, configure cross-source reconciliation via **Edit Multi-IdP Rules** (`PUT /api/v1/identity/policies`) and review conflicts in **Users & Multi-IdP Links**:
 
 | Policy Field | Default | Options |
 | :--- | :--- | :--- |
-| `accountLinkingPolicy` | `verified_email` | `verified_email` links matching verified emails across IdPs to one user and budget cap; `strict_per_source` isolates each IdP unless linked manually. |
+| `accountLinkingPolicy` | `verified_email` | `verified_email` links matching verified emails across IdPs to one user and budget cap; `strict_per_source` isolates corporate IdPs unless linked manually (existing `standalone_local` accounts still link cleanly to a verified corporate IdP on SSO sign-in so spend/budget history is preserved). |
 | `multiIdpConflictPolicy` | `source_priority` | `source_priority` lets the lowest rank govern team and role; `highest_privilege` keeps the higher RBAC role; `manual_review` holds access and queues conflicts for Org Admin review. |
 | `crossSourceOffboardPolicy` | `primary_authoritative` | `primary_authoritative` offboards and revokes keys when removed from the Primary IdP (secondary removal only unlinks that identity); `all_sources_absent` waits until absent from every active IdP. |
 
-### 4. Configuring Distribution Channels (`Settings → Installers`)
+### 3. Configuring Distribution Channels (`Settings → Installers`)
 
 Review **Settings → Installers** (`/settings/distribution`) before sharing **My usage** (`/me`, legacy `/?mode=portal`). Changes persist via `PUT /api/v1/ops/settings` and publish immediately to `GET /api/v1/setup/manifest`. **My usage** includes an English (`EN`) / Thai (`ไทย`) header switcher, while **Guardrails** (`/guardrails`) and **Settings** (`/settings` — General, Notifications, Workstations, Installers, Usage data) house safety controls, alert webhooks/email, workstation auth policy, BigQuery tables, and sanitized config Export/Import (`GET /api/v1/ops/export-config`, `POST /api/v1/ops/import-config?dryRun=true`).
 
@@ -144,7 +209,7 @@ Review **Settings → Installers** (`/settings/distribution`) before sharing **M
 
 Use **Artifact Availability** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm packaged files. Every Control Plane image bundles `agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` packages in `/app/client-downloads`. Signed or unsigned macOS `.pkg` and Windows `.msi` installers are built and smoke-tested on native runners by `.github/workflows/release-client.yml`; point **Settings → Installers → Download address** (`officialDownloadDomain`) or `CLIENT_RELEASE_BASE_URL` at your GitHub Release or static CDN URL so `/manifest` advertises them and `/package/:format` redirects cleanly.
 
-### 5. Adding Models and External Provider Keys (`Models`)
+### 4. Adding Models and External Provider Keys (`Models`)
 
 Four first-party Gemini 4 models ship active via `gateway/config.yaml`, while the seven bundled 3P partner catalog templates ship as inactive `draft` entries (`enabled: false`) so no third-party route goes live without passing verification. With `general_settings.store_model_in_db: true`, Org Admins can add Vertex Model Garden models, private Vertex Dedicated Endpoints, external provider APIs, or self-hosted OpenAI-compatible servers with zero Cloud Run redeploys.
 

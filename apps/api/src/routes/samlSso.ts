@@ -9,10 +9,13 @@ import {
   type IdpSourceConfig,
   type User,
 } from '@agy/shared';
+import { isStandaloneIdpProvider } from '../config.js';
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import {
   idpSourceToConfig,
+  isEmailDomainAllowedForSource,
   isExplicitPlatformManagedMode,
+  linkLocalUserToExternalIdpSource,
   resolveCanonicalUserForSource,
   resolveEffectiveRoleManagementMode,
   resolveMultiSourceMembershipChange,
@@ -20,26 +23,47 @@ import {
 import {
   buildSessionCookieHeader,
   createSessionToken,
+  parseCookieHeader,
 } from '../services/sessionAuth.js';
 import {
+  getAuthenticatedUser,
+  getIapIdentity,
   isCohortExpired,
   recordAdminAudit,
+  resolveAllowlistedServiceAccountUser,
   wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
+import { sanitizeSameOriginReturnTo } from './oidcSso.js';
 
-const SAML_STATE_COOKIE_NAME = 'agy_saml_state';
+export const SAML_STATE_COOKIE_NAME = 'agy_saml_state';
 const SAML_STATE_TTL_SECONDS = 10 * 60;
 const SAML_STATE_ISSUER = 'agy-control-plane';
 const SAML_STATE_AUDIENCE = 'agy-saml-state';
 const SAML_CLOCK_SKEW_MS = 120 * 1000;
+const SAML_DEFAULT_REPLAY_TTL_SECONDS = 15 * 60;
+const SAML_MIN_REPLAY_TTL_SECONDS = 5 * 60;
+const SAML_MAX_REPLAY_TTL_SECONDS = 24 * 60 * 60;
+const SAML_MAX_LOCAL_REPLAY_ENTRIES = 10_000;
 
 const SAML_REDIRECT_SIG_ALG_ECDSA_SHA256 =
   'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
+const XMLDSIG_NS = 'http://www.w3.org/2000/09/xmldsig#';
+const EXC_C14N_ALG = 'http://www.w3.org/2001/10/xml-exc-c14n#';
 
-interface SamlParsedAssertion {
+interface SamlStatePayload {
+  sourceId: string;
+  requestId: string;
+  mode: 'login' | 'test';
+  returnTo: string;
+  initiatorUserId: string | null;
+}
+
+export interface SamlParsedAssertion {
   statusCode: string | null;
   issuer: string | null;
+  assertionId: string | null;
+  responseId: string | null;
   nameId: string | null;
   email: string | null;
   displayName: string | null;
@@ -48,7 +72,40 @@ interface SamlParsedAssertion {
   notBefore: string | null;
   notOnOrAfter: string | null;
   inResponseTo: string | null;
+  inResponseToConflict?: boolean;
+  recipient?: string | null;
   destination: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Strict XML DOM + W3C Exclusive XML Canonicalization 1.0 (Exc-C14N)
+// ---------------------------------------------------------------------------
+
+interface XmlAttr {
+  name: string;
+  prefix: string;
+  localName: string;
+  value: string;
+}
+
+interface XmlElementNode {
+  type: 'element';
+  tagName: string;
+  prefix: string;
+  localName: string;
+  /** Namespace declarations explicitly present on this element (`""` = default `xmlns`) */
+  nsDecls: Map<string, string>;
+  /** Non-namespace attributes on this element */
+  attrs: XmlAttr[];
+  children: Array<XmlElementNode | XmlTextNode>;
+  startOffset: number;
+  endOffset: number;
+  parent: XmlElementNode | null;
+}
+
+interface XmlTextNode {
+  type: 'text';
+  value: string;
 }
 
 function escapeXml(value: string): string {
@@ -61,12 +118,957 @@ function escapeXml(value: string): string {
 }
 
 function unescapeXml(value: string): string {
+  return value.replace(
+    /&(?:#x([0-9a-fA-F]+)|#([0-9]+)|([a-zA-Z]+));/g,
+    (full, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+      }
+      if (dec) {
+        const cp = Number.parseInt(dec, 10);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+      }
+      switch (named) {
+        case 'lt':
+          return '<';
+        case 'gt':
+          return '>';
+        case 'quot':
+          return '"';
+        case 'apos':
+          return "'";
+        case 'amp':
+          return '&';
+        default:
+          return full;
+      }
+    },
+  );
+}
+
+function escapeC14nAttr(value: string): string {
   return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/"/g, '&quot;')
+    .replace(/\t/g, '&#x9;')
+    .replace(/\n/g, '&#xA;')
+    .replace(/\r/g, '&#xD;');
+}
+
+function escapeC14nText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#xD;');
+}
+
+function splitQName(name: string): { prefix: string; localName: string } {
+  const idx = name.indexOf(':');
+  if (idx < 0) return { prefix: '', localName: name };
+  return { prefix: name.slice(0, idx), localName: name.slice(idx + 1) };
+}
+
+function parseXmlStrict(rawXml: string): XmlElementNode | null {
+  const xml = rawXml.replace(/\r\n?/g, '\n');
+  let i = 0;
+  const len = xml.length;
+  const stack: XmlElementNode[] = [];
+  let root: XmlElementNode | null = null;
+
+  const appendText = (text: string) => {
+    if (stack.length === 0) {
+      if (text.trim().length > 0) {
+        throw new Error('Unexpected character data outside XML root element');
+      }
+      return;
+    }
+    stack[stack.length - 1].children.push({ type: 'text', value: unescapeXml(text) });
+  };
+
+  try {
+    while (i < len) {
+      const lt = xml.indexOf('<', i);
+      if (lt < 0) {
+        appendText(xml.slice(i));
+        break;
+      }
+      if (lt > i) {
+        appendText(xml.slice(i, lt));
+      }
+
+      if (xml.startsWith('<!--', lt)) {
+        const end = xml.indexOf('-->', lt + 4);
+        if (end < 0) return null;
+        i = end + 3;
+        continue;
+      }
+      if (xml.startsWith('<![CDATA[', lt)) {
+        const end = xml.indexOf(']]>', lt + 9);
+        if (end < 0) return null;
+        if (stack.length > 0) {
+          stack[stack.length - 1].children.push({
+            type: 'text',
+            value: xml.slice(lt + 9, end),
+          });
+        }
+        i = end + 3;
+        continue;
+      }
+      if (xml.startsWith('<?', lt)) {
+        const end = xml.indexOf('?>', lt + 2);
+        if (end < 0) return null;
+        i = end + 2;
+        continue;
+      }
+      if (xml.startsWith('<!', lt)) {
+        // Forbid DOCTYPE / ENTITY / processing declarations
+        return null;
+      }
+
+      if (xml[lt + 1] === '/') {
+        const gt = xml.indexOf('>', lt + 2);
+        if (gt < 0) return null;
+        const closeName = xml.slice(lt + 2, gt).trim();
+        const top = stack.pop();
+        if (!top || top.tagName !== closeName) {
+          return null;
+        }
+        top.endOffset = gt + 1;
+        i = gt + 1;
+        continue;
+      }
+
+      // Parse start tag (respecting quoted attribute values that may contain `>`)
+      let cursor = lt + 1;
+      while (cursor < len && !/[\s/>]/.test(xml[cursor])) {
+        cursor += 1;
+      }
+      const tagName = xml.slice(lt + 1, cursor);
+      if (!tagName || !/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(tagName)) {
+        return null;
+      }
+
+      const nsDecls = new Map<string, string>();
+      const seenAttrNames = new Set<string>();
+      const attrs: XmlAttr[] = [];
+      let selfClosing = false;
+
+      while (cursor < len) {
+        while (cursor < len && /\s/.test(xml[cursor])) cursor += 1;
+        if (cursor >= len) return null;
+        if (xml[cursor] === '>') {
+          cursor += 1;
+          break;
+        }
+        if (xml[cursor] === '/' && xml[cursor + 1] === '>') {
+          selfClosing = true;
+          cursor += 2;
+          break;
+        }
+
+        const attrNameStart = cursor;
+        while (cursor < len && !/[\s=/>]/.test(xml[cursor])) cursor += 1;
+        const attrName = xml.slice(attrNameStart, cursor);
+        if (!attrName) return null;
+        while (cursor < len && /\s/.test(xml[cursor])) cursor += 1;
+        if (xml[cursor] !== '=') return null;
+        cursor += 1;
+        while (cursor < len && /\s/.test(xml[cursor])) cursor += 1;
+        const quote = xml[cursor];
+        if (quote !== '"' && quote !== "'") return null;
+        cursor += 1;
+        const valStart = cursor;
+        const valEnd = xml.indexOf(quote, valStart);
+        if (valEnd < 0) return null;
+        const rawVal = xml.slice(valStart, valEnd);
+        cursor = valEnd + 1;
+
+        const attrVal = unescapeXml(rawVal);
+        if (attrName === 'xmlns') {
+          if (nsDecls.has('')) return null;
+          nsDecls.set('', attrVal);
+        } else if (attrName.startsWith('xmlns:')) {
+          const nsPrefix = attrName.slice(6);
+          if (nsDecls.has(nsPrefix)) return null;
+          nsDecls.set(nsPrefix, attrVal);
+        } else {
+          // XML 1.0 well-formedness forbids duplicate attributes on the same element
+          // (blocks parser-differential attacks like `<saml:Assertion ID="a" ID="b">`).
+          if (seenAttrNames.has(attrName)) return null;
+          seenAttrNames.add(attrName);
+          const { prefix, localName } = splitQName(attrName);
+          attrs.push({ name: attrName, prefix, localName, value: attrVal });
+        }
+      }
+
+      const { prefix, localName } = splitQName(tagName);
+      const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+      const node: XmlElementNode = {
+        type: 'element',
+        tagName,
+        prefix,
+        localName,
+        nsDecls,
+        attrs,
+        children: [],
+        startOffset: lt,
+        endOffset: cursor,
+        parent,
+      };
+
+      if (parent) {
+        parent.children.push(node);
+      } else {
+        if (root !== null) {
+          // Multiple root elements are invalid XML
+          return null;
+        }
+        root = node;
+      }
+
+      if (!selfClosing) {
+        stack.push(node);
+      }
+      i = cursor;
+    }
+
+    if (stack.length !== 0 || !root) {
+      return null;
+    }
+    return root;
+  } catch {
+    return null;
+  }
+}
+
+function getInScopeNamespaces(node: XmlElementNode): Map<string, string> {
+  const chain: XmlElementNode[] = [];
+  let cur: XmlElementNode | null = node;
+  while (cur) {
+    chain.push(cur);
+    cur = cur.parent;
+  }
+  const nsMap = new Map<string, string>();
+  for (let idx = chain.length - 1; idx >= 0; idx -= 1) {
+    for (const [k, v] of chain[idx].nsDecls.entries()) {
+      nsMap.set(k, v);
+    }
+  }
+  return nsMap;
+}
+
+/**
+ * Serializes an XML element subtree using W3C Exclusive XML Canonicalization 1.0
+ * (`http://www.w3.org/2001/10/xml-exc-c14n#`), optionally omitting a specific child node
+ * (for the enveloped-signature transform) and honoring `InclusiveNamespaces PrefixList`.
+ */
+export function canonicalizeExclusiveC14n(
+  node: XmlElementNode,
+  options: {
+    omitNode?: XmlElementNode | null;
+    inclusivePrefixes?: ReadonlySet<string>;
+  } = {},
+): string {
+  const initialInScope = node.parent ? getInScopeNamespaces(node.parent) : new Map<string, string>();
+  const inclusivePrefixes = options.inclusivePrefixes ?? new Set<string>();
+
+  const renderElement = (
+    el: XmlElementNode,
+    parentInScope: Map<string, string>,
+    renderedNs: Map<string, string>,
+  ): string => {
+    const currentInScope = new Map<string, string>(parentInScope);
+    for (const [k, v] of el.nsDecls.entries()) {
+      currentInScope.set(k, v);
+    }
+
+    // Visibly utilized prefixes on this element + any requested InclusiveNamespaces prefixes
+    const neededPrefixes = new Set<string>();
+    neededPrefixes.add(el.prefix);
+    for (const attr of el.attrs) {
+      if (attr.prefix && attr.prefix !== 'xml') {
+        neededPrefixes.add(attr.prefix);
+      }
+    }
+    for (const p of inclusivePrefixes) {
+      const normalized = p === '#default' ? '' : p;
+      if (currentInScope.has(normalized)) {
+        neededPrefixes.add(normalized);
+      }
+    }
+
+    const nsToEmit: Array<[string, string]> = [];
+    const nextRenderedNs = new Map<string, string>(renderedNs);
+
+    for (const prefix of neededPrefixes) {
+      if (prefix === 'xml') continue;
+      const uri = currentInScope.get(prefix);
+      if (uri === undefined) {
+        // Default namespace undeclared when previously rendered non-empty
+        if (prefix === '' && (renderedNs.get('') ?? '') !== '') {
+          nsToEmit.push(['', '']);
+          nextRenderedNs.set('', '');
+        }
+        continue;
+      }
+      const alreadyRendered = renderedNs.get(prefix);
+      if (alreadyRendered !== uri) {
+        if (prefix === '' && uri === '' && alreadyRendered === undefined) {
+          continue;
+        }
+        nsToEmit.push([prefix, uri]);
+        nextRenderedNs.set(prefix, uri);
+      }
+    }
+
+    nsToEmit.sort((a, b) => {
+      if (a[0] === '') return -1;
+      if (b[0] === '') return 1;
+      return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+    });
+
+    const sortedAttrs = [...el.attrs].sort((a, b) => {
+      const nsA = a.prefix ? (currentInScope.get(a.prefix) ?? '') : '';
+      const nsB = b.prefix ? (currentInScope.get(b.prefix) ?? '') : '';
+      if (nsA !== nsB) return nsA < nsB ? -1 : 1;
+      return a.localName < b.localName ? -1 : a.localName > b.localName ? 1 : 0;
+    });
+
+    let out = `<${el.tagName}`;
+    for (const [prefix, uri] of nsToEmit) {
+      const attrName = prefix === '' ? 'xmlns' : `xmlns:${prefix}`;
+      out += ` ${attrName}="${escapeC14nAttr(uri)}"`;
+    }
+    for (const attr of sortedAttrs) {
+      out += ` ${attr.name}="${escapeC14nAttr(attr.value)}"`;
+    }
+    out += '>';
+
+    for (const child of el.children) {
+      if (child === options.omitNode) continue;
+      if (child.type === 'text') {
+        out += escapeC14nText(child.value);
+      } else {
+        out += renderElement(child, currentInScope, nextRenderedNs);
+      }
+    }
+
+    out += `</${el.tagName}>`;
+    return out;
+  };
+
+  return renderElement(node, initialInScope, new Map<string, string>());
+}
+
+function getElementAttr(el: XmlElementNode, localName: string): string | null {
+  const lower = localName.toLowerCase();
+  const found = el.attrs.find(
+    (a) => a.localName.toLowerCase() === lower || a.name.toLowerCase() === lower,
+  );
+  return found ? found.value.trim() || null : null;
+}
+
+function getElementText(el: XmlElementNode): string {
+  let out = '';
+  for (const child of el.children) {
+    if (child.type === 'text') {
+      out += child.value;
+    } else {
+      out += getElementText(child);
+    }
+  }
+  return out;
+}
+
+function findDirectChildren(el: XmlElementNode, localName: string): XmlElementNode[] {
+  const lower = localName.toLowerCase();
+  return el.children.filter(
+    (c): c is XmlElementNode => c.type === 'element' && c.localName.toLowerCase() === lower,
+  );
+}
+
+function findFirstDescendant(el: XmlElementNode, localName: string): XmlElementNode | null {
+  const lower = localName.toLowerCase();
+  for (const child of el.children) {
+    if (child.type !== 'element') continue;
+    if (child.localName.toLowerCase() === lower) return child;
+    const nested = findFirstDescendant(child, localName);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function findAllDescendants(el: XmlElementNode, localName: string): XmlElementNode[] {
+  const lower = localName.toLowerCase();
+  const matches: XmlElementNode[] = [];
+  const walk = (node: XmlElementNode) => {
+    for (const child of node.children) {
+      if (child.type !== 'element') continue;
+      if (child.localName.toLowerCase() === lower) {
+        matches.push(child);
+      }
+      walk(child);
+    }
+  };
+  walk(el);
+  return matches;
+}
+
+function walkElements(root: XmlElementNode, visit: (el: XmlElementNode) => void): void {
+  visit(root);
+  for (const child of root.children) {
+    if (child.type === 'element') {
+      walkElements(child, visit);
+    }
+  }
+}
+
+function parseInclusivePrefixList(parentEl: XmlElementNode | null): Set<string> {
+  const prefixes = new Set<string>();
+  if (!parentEl) return prefixes;
+  const incNode = findFirstDescendant(parentEl, 'InclusiveNamespaces');
+  if (!incNode) return prefixes;
+  const rawList = getElementAttr(incNode, 'PrefixList') ?? '';
+  for (const token of rawList.split(/\s+/)) {
+    const trimmed = token.trim();
+    if (trimmed) prefixes.add(trimmed);
+  }
+  return prefixes;
+}
+
+function extractSamlClaimsFromVerifiedDom(
+  responseEl: XmlElementNode,
+  assertionEl: XmlElementNode,
+): SamlParsedAssertion {
+  const statusEl = findFirstDescendant(responseEl, 'Status');
+  const statusCodeEl = statusEl ? findFirstDescendant(statusEl, 'StatusCode') : null;
+  const statusCode = statusCodeEl ? getElementAttr(statusCodeEl, 'Value') : null;
+
+  const assertionIssuerEl = findDirectChildren(assertionEl, 'Issuer')[0] ?? null;
+  const responseIssuerEl = findDirectChildren(responseEl, 'Issuer')[0] ?? null;
+  const issuer =
+    (assertionIssuerEl ? getElementText(assertionIssuerEl).trim() : '') ||
+    (responseIssuerEl ? getElementText(responseIssuerEl).trim() : '') ||
+    null;
+
+  const subjectEl = findDirectChildren(assertionEl, 'Subject')[0] ?? null;
+  const nameIdEl = subjectEl ? findFirstDescendant(subjectEl, 'NameID') : null;
+  const nameId = nameIdEl ? getElementText(nameIdEl).trim() || null : null;
+
+  const subjConfDataEl = subjectEl
+    ? findFirstDescendant(subjectEl, 'SubjectConfirmationData')
+    : null;
+
+  const conditionsEl = findDirectChildren(assertionEl, 'Conditions')[0] ?? null;
+  const audienceEl = conditionsEl ? findFirstDescendant(conditionsEl, 'Audience') : null;
+  const audience = audienceEl ? getElementText(audienceEl).trim() || null : null;
+
+  const notBefore = conditionsEl ? getElementAttr(conditionsEl, 'NotBefore') : null;
+  const notOnOrAfter =
+    (conditionsEl ? getElementAttr(conditionsEl, 'NotOnOrAfter') : null) ??
+    (subjConfDataEl ? getElementAttr(subjConfDataEl, 'NotOnOrAfter') : null);
+
+  const responseInResponseTo = getElementAttr(responseEl, 'InResponseTo');
+  const assertionInResponseTo = subjConfDataEl
+    ? getElementAttr(subjConfDataEl, 'InResponseTo')
+    : null;
+  const inResponseToConflict = Boolean(
+    responseInResponseTo &&
+      assertionInResponseTo &&
+      responseInResponseTo !== assertionInResponseTo,
+  );
+  // Prefer the assertion-level SubjectConfirmationData@InResponseTo (cryptographically bound
+  // whenever <Assertion> is signed) over the outer <Response@InResponseTo>.
+  const inResponseTo = assertionInResponseTo ?? responseInResponseTo;
+  const recipient = subjConfDataEl ? getElementAttr(subjConfDataEl, 'Recipient') : null;
+
+  const destination = getElementAttr(responseEl, 'Destination');
+  const assertionId = getElementAttr(assertionEl, 'ID');
+  const responseId = getElementAttr(responseEl, 'ID');
+
+  const attrMap = new Map<string, string[]>();
+  const attrStatements = findDirectChildren(assertionEl, 'AttributeStatement');
+  for (const stmt of attrStatements) {
+    for (const attrEl of findDirectChildren(stmt, 'Attribute')) {
+      const attrName = (getElementAttr(attrEl, 'Name') ?? '').toLowerCase();
+      if (!attrName) continue;
+      const values: string[] = [];
+      for (const valEl of findDirectChildren(attrEl, 'AttributeValue')) {
+        const text = getElementText(valEl).trim();
+        if (text) values.push(text);
+      }
+      if (values.length > 0) {
+        const existing = attrMap.get(attrName) ?? [];
+        existing.push(...values);
+        attrMap.set(attrName, existing);
+      }
+    }
+  }
+
+  const pickFirstAttr = (keys: string[]): string | null => {
+    for (const k of keys) {
+      const vals = attrMap.get(k.toLowerCase());
+      if (vals && vals.length > 0) return vals[0];
+    }
+    return null;
+  };
+  const pickAllAttrs = (keys: string[]): string[] => {
+    const out: string[] = [];
+    for (const k of keys) {
+      const vals = attrMap.get(k.toLowerCase());
+      if (vals) out.push(...vals);
+    }
+    return Array.from(new Set(out));
+  };
+
+  const email =
+    pickFirstAttr([
+      'email',
+      'mail',
+      'emailaddress',
+      'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
+      'urn:oid:0.9.2342.19200300.100.1.3',
+    ]) ?? (nameId && nameId.includes('@') ? nameId : null);
+
+  const displayName = pickFirstAttr([
+    'displayname',
+    'name',
+    'cn',
+    'fullname',
+    'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name',
+    'http://schemas.microsoft.com/identity/claims/displayname',
+  ]);
+
+  const groups = pickAllAttrs([
+    'groups',
+    'group',
+    'memberof',
+    'http://schemas.microsoft.com/ws/2008/06/identity/claims/groups',
+    'http://schemas.xmlsoap.org/claims/group',
+  ]);
+
+  return {
+    statusCode,
+    issuer,
+    assertionId,
+    responseId,
+    nameId,
+    email: email ? email.trim().toLowerCase() : null,
+    displayName,
+    groups,
+    audience,
+    notBefore,
+    notOnOrAfter,
+    inResponseTo,
+    inResponseToConflict,
+    recipient,
+    destination,
+  };
+}
+
+function mapXmlDigestAlg(uri: string | null): 'sha256' | 'sha384' | 'sha512' | 'sha1' | null {
+  const u = (uri ?? '').trim().toLowerCase();
+  if (u.endsWith('#sha256') || u === 'http://www.w3.org/2001/04/xmlenc#sha256') return 'sha256';
+  if (u.endsWith('#sha384')) return 'sha384';
+  if (u.endsWith('#sha512')) return 'sha512';
+  if (u.endsWith('#sha1') || u === 'http://www.w3.org/2000/09/xmldsig#sha1') return 'sha1';
+  return null;
+}
+
+function mapXmlSigAlg(
+  uri: string | null,
+): { nodeAlg: 'RSA-SHA256' | 'RSA-SHA384' | 'RSA-SHA512' | 'RSA-SHA1' | 'SHA256'; isEcdsa: boolean } | null {
+  const u = (uri ?? '').trim().toLowerCase();
+  if (u.endsWith('#rsa-sha256')) return { nodeAlg: 'RSA-SHA256', isEcdsa: false };
+  if (u.endsWith('#rsa-sha384')) return { nodeAlg: 'RSA-SHA384', isEcdsa: false };
+  if (u.endsWith('#rsa-sha512')) return { nodeAlg: 'RSA-SHA512', isEcdsa: false };
+  if (u.endsWith('#rsa-sha1')) return { nodeAlg: 'RSA-SHA1', isEcdsa: false };
+  if (u.endsWith('#ecdsa-sha256')) return { nodeAlg: 'SHA256', isEcdsa: true };
+  return null;
+}
+
+function resolvePublicKeyFromCertPem(certPem: string): crypto.KeyObject | null {
+  const trimmed = certPem.trim();
+  if (!trimmed) return null;
+  try {
+    if (trimmed.includes('BEGIN CERTIFICATE')) {
+      return new crypto.X509Certificate(trimmed).publicKey;
+    }
+    return crypto.createPublicKey(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+export interface SamlSignatureVerificationResult {
+  valid: boolean;
+  reason?: string;
+  code?: 'INVALID_SAML_SIGNATURE' | 'SAML_XSW_DETECTED' | 'INVALID_SAML_RESPONSE';
+  signedTargetType?: 'Response' | 'Assertion';
+  signedTargetId?: string;
+  parsed?: SamlParsedAssertion;
+}
+
+function verifySingleEnvelopedSignature(params: {
+  rawXml: string;
+  targetEl: XmlElementNode;
+  sigEl: XmlElementNode;
+  publicKey: crypto.KeyObject;
+  idCounts: Map<string, number>;
+}): { valid: boolean; reason?: string; code?: 'INVALID_SAML_SIGNATURE' | 'SAML_XSW_DETECTED' } {
+  const { rawXml, targetEl, sigEl, publicKey, idCounts } = params;
+
+  const targetId = getElementAttr(targetEl, 'ID');
+  if (!targetId) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: `Signed SAML <${targetEl.localName}> element is missing a required ID attribute`,
+    };
+  }
+  if ((idCounts.get(targetId) ?? 0) !== 1) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: `Duplicate SAML element ID '${targetId}' detected (XML Signature Wrapping blocked)`,
+    };
+  }
+
+  const signedInfoEl = findDirectChildren(sigEl, 'SignedInfo')[0] ?? null;
+  if (!signedInfoEl) {
+    return { valid: false, code: 'INVALID_SAML_SIGNATURE', reason: 'SAML Signature is missing SignedInfo' };
+  }
+  const sigValueEl = findDirectChildren(sigEl, 'SignatureValue')[0] ?? null;
+  const signatureValueB64 = sigValueEl
+    ? getElementText(sigValueEl).replace(/\s+/g, '')
+    : '';
+  if (!signatureValueB64) {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: 'SAML Signature is missing SignatureValue',
+    };
+  }
+
+  const sigMethodEl = findDirectChildren(signedInfoEl, 'SignatureMethod')[0] ?? null;
+  const sigMethodAlg = sigMethodEl ? getElementAttr(sigMethodEl, 'Algorithm') : null;
+  const mappedSigAlg = mapXmlSigAlg(sigMethodAlg);
+  if (!mappedSigAlg) {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: `Unsupported XML SignatureMethod algorithm '${sigMethodAlg ?? 'unknown'}'`,
+    };
+  }
+
+  // Strictly require exactly ONE <ds:Reference> targeting the parent <Response> or <Assertion> ID
+  const references = findDirectChildren(signedInfoEl, 'Reference');
+  if (references.length !== 1) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: `SAML SignedInfo must contain strictly 1 Reference element (found ${references.length})`,
+    };
+  }
+  const refEl = references[0];
+  const refUri = getElementAttr(refEl, 'URI') ?? '';
+  if (!refUri.startsWith('#') || refUri.slice(1) !== targetId) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: `SAML Reference URI '${refUri || '<empty>'}' does not bind to <${targetEl.localName} ID="${targetId}"> (XML Signature Wrapping blocked)`,
+    };
+  }
+
+  const digestMethodEl = findDirectChildren(refEl, 'DigestMethod')[0] ?? null;
+  const digestMethodAlg = digestMethodEl ? getElementAttr(digestMethodEl, 'Algorithm') : null;
+  const nodeDigestAlg = mapXmlDigestAlg(digestMethodAlg);
+  const digestValueEl = findDirectChildren(refEl, 'DigestValue')[0] ?? null;
+  const expectedDigestB64 = digestValueEl
+    ? getElementText(digestValueEl).replace(/\s+/g, '')
+    : '';
+  if (!nodeDigestAlg || !expectedDigestB64) {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: 'SAML SignedInfo is missing valid DigestMethod or DigestValue',
+    };
+  }
+
+  // Inspect Transforms for InclusiveNamespaces PrefixList and Exc-C14N flag
+  const transformsEl = findDirectChildren(refEl, 'Transforms')[0] ?? null;
+  const transformEls = transformsEl ? findDirectChildren(transformsEl, 'Transform') : [];
+  const hasExplicitExcC14nTransform = transformEls.some(
+    (t) => (getElementAttr(t, 'Algorithm') ?? '').toLowerCase().startsWith(EXC_C14N_ALG),
+  );
+  const refInclusivePrefixes = parseInclusivePrefixList(transformsEl);
+
+  const c14nTarget = canonicalizeExclusiveC14n(targetEl, {
+    omitNode: sigEl,
+    inclusivePrefixes: refInclusivePrefixes,
+  });
+
+  const digestCandidates: string[] = [c14nTarget];
+  if (!hasExplicitExcC14nTransform) {
+    // Allow raw enveloped slice when IdP/fixture omitted the exc-c14n transform step
+    const normalizedXml = rawXml.replace(/\r\n?/g, '\n');
+    const rawTarget = normalizedXml.slice(targetEl.startOffset, targetEl.endOffset);
+    const rawSig = normalizedXml.slice(sigEl.startOffset, sigEl.endOffset);
+    const rawWithoutSig = rawTarget.replace(rawSig, '');
+    if (rawWithoutSig !== c14nTarget) {
+      digestCandidates.push(rawWithoutSig);
+    }
+  }
+
+  const expectedBuf = Buffer.from(expectedDigestB64, 'utf8');
+  let digestMatched = false;
+  for (const candidate of digestCandidates) {
+    const computedDigest = crypto
+      .createHash(nodeDigestAlg)
+      .update(candidate, 'utf8')
+      .digest('base64');
+    const computedBuf = Buffer.from(computedDigest, 'utf8');
+    if (
+      expectedBuf.length === computedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, computedBuf)
+    ) {
+      digestMatched = true;
+      break;
+    }
+  }
+  if (!digestMatched) {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: 'SAML XML Reference DigestValue mismatch',
+    };
+  }
+
+  // Verify SignatureValue over Exclusive-C14N <SignedInfo> (with raw fallback for fixtures)
+  const c14nMethodEl = findDirectChildren(signedInfoEl, 'CanonicalizationMethod')[0] ?? null;
+  const signedInfoInclusivePrefixes = parseInclusivePrefixList(c14nMethodEl);
+  const c14nSignedInfo = canonicalizeExclusiveC14n(signedInfoEl, {
+    inclusivePrefixes: signedInfoInclusivePrefixes,
+  });
+
+  const normalizedXml = rawXml.replace(/\r\n?/g, '\n');
+  const rawSignedInfo = normalizedXml.slice(signedInfoEl.startOffset, signedInfoEl.endOffset);
+  const signedInfoCandidates: string[] = [c14nSignedInfo];
+  if (rawSignedInfo && rawSignedInfo !== c14nSignedInfo) {
+    signedInfoCandidates.push(rawSignedInfo);
+    const prefix = signedInfoEl.prefix;
+    const nsAttr = prefix ? `xmlns:${prefix}` : 'xmlns';
+    if (!signedInfoEl.nsDecls.has(prefix)) {
+      const openEnd = rawSignedInfo.indexOf('>');
+      if (openEnd > 0) {
+        const withNs =
+          rawSignedInfo.slice(0, openEnd) +
+          ` ${nsAttr}="${XMLDSIG_NS}"` +
+          rawSignedInfo.slice(openEnd);
+        signedInfoCandidates.push(withNs);
+      }
+    }
+  }
+
+  const signatureBytes = Buffer.from(signatureValueB64, 'base64');
+  for (const candidate of signedInfoCandidates) {
+    try {
+      const verifier = crypto.createVerify(mappedSigAlg.nodeAlg);
+      verifier.update(candidate, 'utf8');
+      verifier.end();
+      if (verifier.verify(publicKey, signatureBytes)) {
+        return { valid: true };
+      }
+      if (mappedSigAlg.isEcdsa) {
+        const ieeeVerifier = crypto.createVerify(mappedSigAlg.nodeAlg);
+        ieeeVerifier.update(candidate, 'utf8');
+        ieeeVerifier.end();
+        if (
+          ieeeVerifier.verify(
+            { key: publicKey, dsaEncoding: 'ieee-p1363' },
+            signatureBytes,
+          )
+        ) {
+          return { valid: true };
+        }
+      }
+    } catch {
+      // Try next canonical variant
+    }
+  }
+
+  return {
+    valid: false,
+    code: 'INVALID_SAML_SIGNATURE',
+    reason: 'SAML XML SignatureValue verification failed',
+  };
+}
+
+/**
+ * Cryptographically verifies an enveloped XML Digital Signature (`<Signature>`) inside a
+ * SAML 2.0 Response or Assertion against the configured IdP X.509 certificate PEM using
+ * Exclusive C14N canonicalization and strict XML Signature Wrapping (XSW) defenses:
+ * - Strictly 1 root `<Response>` and strictly 1 `<Assertion>` as a direct child of `<Response>`
+ * - Rejects `<EncryptedAssertion>`, duplicate element IDs, detached/wrapped `<Signature>` nodes,
+ *   and mismatched `<Reference URI="#...">` targets
+ * - Extracts SAML claims EXCLUSIVELY from the verified DOM element.
+ */
+export function verifySamlXmlSignature(
+  xml: string,
+  certificatePem: string,
+): SamlSignatureVerificationResult {
+  const publicKey = resolvePublicKeyFromCertPem(certificatePem);
+  if (!publicKey) {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: 'Configured SAML X.509 certificate PEM is invalid',
+    };
+  }
+
+  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_RESPONSE',
+      reason: 'XML DTD/ENTITY declarations are forbidden in SAML responses',
+    };
+  }
+
+  const root = parseXmlStrict(xml);
+  if (!root || root.localName.toLowerCase() !== 'response') {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_RESPONSE',
+      reason: 'SAML response XML must have a single well-formed <Response> root element',
+    };
+  }
+
+  // Structural XSW defense: strictly 1 <Response>, strictly 1 <Assertion> direct child of root,
+  // zero <EncryptedAssertion>, and track every ID occurrence across the document.
+  const allResponses: XmlElementNode[] = [];
+  const allAssertions: XmlElementNode[] = [];
+  const allEncryptedAssertions: XmlElementNode[] = [];
+  const allSignatures: XmlElementNode[] = [];
+  const idCounts = new Map<string, number>();
+
+  walkElements(root, (el) => {
+    const local = el.localName.toLowerCase();
+    if (local === 'response') allResponses.push(el);
+    else if (local === 'assertion') allAssertions.push(el);
+    else if (local === 'encryptedassertion') allEncryptedAssertions.push(el);
+    else if (local === 'signature') allSignatures.push(el);
+
+    const idVal = getElementAttr(el, 'ID');
+    if (idVal) {
+      idCounts.set(idVal, (idCounts.get(idVal) ?? 0) + 1);
+    }
+  });
+
+  if (allResponses.length !== 1) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: `Expected strictly 1 SAML Response element (found ${allResponses.length})`,
+    };
+  }
+  if (allEncryptedAssertions.length > 0) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: 'Encrypted SAML assertions are not supported; configure signed unencrypted assertions',
+    };
+  }
+  if (allAssertions.length !== 1) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: `SAML response must contain strictly 1 Assertion element (found ${allAssertions.length}; multiple or missing assertions rejected)`,
+    };
+  }
+
+  const assertionEl = allAssertions[0];
+  if (assertionEl.parent !== root) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: 'SAML Assertion must be a direct child of the root Response element (XML Signature Wrapping blocked)',
+    };
+  }
+
+  // Every <Signature> in the document MUST be a direct child of root <Response> or sole <Assertion>
+  const directResponseSigs = findDirectChildren(root, 'Signature');
+  const directAssertionSigs = findDirectChildren(assertionEl, 'Signature');
+  const allowedDirectSigs = new Set<XmlElementNode>([
+    ...directResponseSigs,
+    ...directAssertionSigs,
+  ]);
+  for (const sig of allSignatures) {
+    if (!allowedDirectSigs.has(sig)) {
+      return {
+        valid: false,
+        code: 'SAML_XSW_DETECTED',
+        reason: 'Detached or wrapped XML Signature outside Response/Assertion rejected (XML Signature Wrapping blocked)',
+      };
+    }
+  }
+  if (directResponseSigs.length > 1 || directAssertionSigs.length > 1) {
+    return {
+      valid: false,
+      code: 'SAML_XSW_DETECTED',
+      reason: 'Multiple XML Signature elements on the same SAML element are forbidden',
+    };
+  }
+  if (allowedDirectSigs.size === 0) {
+    return {
+      valid: false,
+      code: 'INVALID_SAML_SIGNATURE',
+      reason: 'SAML response is missing XML Digital Signature',
+    };
+  }
+
+  let verifiedType: 'Response' | 'Assertion' | undefined;
+  let verifiedId: string | undefined;
+
+  for (const sig of directResponseSigs) {
+    const res = verifySingleEnvelopedSignature({
+      rawXml: xml,
+      targetEl: root,
+      sigEl: sig,
+      publicKey,
+      idCounts,
+    });
+    if (!res.valid) {
+      return { valid: false, code: res.code, reason: res.reason };
+    }
+    verifiedType = 'Response';
+    verifiedId = getElementAttr(root, 'ID') ?? undefined;
+  }
+
+  for (const sig of directAssertionSigs) {
+    const res = verifySingleEnvelopedSignature({
+      rawXml: xml,
+      targetEl: assertionEl,
+      sigEl: sig,
+      publicKey,
+      idCounts,
+    });
+    if (!res.valid) {
+      return { valid: false, code: res.code, reason: res.reason };
+    }
+    verifiedType = 'Assertion';
+    verifiedId = getElementAttr(assertionEl, 'ID') ?? undefined;
+  }
+
+  const parsed = extractSamlClaimsFromVerifiedDom(root, assertionEl);
+  return {
+    valid: true,
+    signedTargetType: verifiedType,
+    signedTargetId: verifiedId,
+    parsed,
+  };
 }
 
 function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
@@ -116,12 +1118,19 @@ function deriveDisplayName(email: string): string {
   return formatted.length >= 2 ? formatted.slice(0, 120) : email.slice(0, 120);
 }
 
+function timingSafeStringMatch(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
 function buildSamlStateCookieHeader(token: string, secure: boolean): string {
+  // Use SameSite=None; Secure on HTTPS so browsers send `agy_saml_state` on cross-site SAML HTTP-POST ACS
   const parts = [
     `${SAML_STATE_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${SAML_STATE_TTL_SECONDS}`,
   ];
   if (secure) parts.push('Secure');
@@ -133,7 +1142,7 @@ function buildClearSamlStateCookieHeader(secure: boolean): string {
     `${SAML_STATE_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ];
@@ -141,292 +1150,110 @@ function buildClearSamlStateCookieHeader(secure: boolean): string {
   return parts.join('; ');
 }
 
-function extractFirstTagText(xml: string, localName: string): string | null {
-  const re = new RegExp(
-    `<(?:[A-Za-z0-9_-]+:)?${localName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[A-Za-z0-9_-]+:)?${localName}>`,
-    'i',
-  );
-  const match = xml.match(re);
-  if (!match) return null;
-  return unescapeXml(match[1].trim()) || null;
-}
-
-function extractTagAttribute(
-  xml: string,
-  localName: string,
-  attrName: string,
-): string | null {
-  const tagRe = new RegExp(`<(?:[A-Za-z0-9_-]+:)?${localName}\\b([^>]*)>`, 'i');
-  const tagMatch = xml.match(tagRe);
-  if (!tagMatch) return null;
-  const attrs = tagMatch[1];
-  const attrRe = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
-  const attrMatch = attrs.match(attrRe);
-  if (!attrMatch) return null;
-  return unescapeXml((attrMatch[1] ?? attrMatch[2] ?? '').trim()) || null;
-}
-
-function extractSamlAttributes(xml: string): Map<string, string[]> {
-  const attrs = new Map<string, string[]>();
-  const attrBlockRe =
-    /<(?:[A-Za-z0-9_-]+:)?Attribute\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?Attribute>/gi;
-  let blockMatch: RegExpExecArray | null;
-  while ((blockMatch = attrBlockRe.exec(xml)) !== null) {
-    const attrHeader = blockMatch[1];
-    const attrBody = blockMatch[2];
-    const nameMatch = attrHeader.match(/\bName\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    const name = unescapeXml((nameMatch?.[1] ?? nameMatch?.[2] ?? '').trim()).toLowerCase();
-    if (!name) continue;
-
-    const values: string[] = [];
-    const valRe =
-      /<(?:[A-Za-z0-9_-]+:)?AttributeValue\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?AttributeValue>/gi;
-    let valMatch: RegExpExecArray | null;
-    while ((valMatch = valRe.exec(attrBody)) !== null) {
-      const v = unescapeXml(valMatch[1].trim());
-      if (v) values.push(v);
-    }
-    if (values.length > 0) {
-      const existing = attrs.get(name) ?? [];
-      existing.push(...values);
-      attrs.set(name, existing);
+function appendQueryParamsToRelativePath(
+  basePath: string,
+  params: Record<string, string | null | undefined>,
+): string {
+  const safeBase = sanitizeSameOriginReturnTo(basePath) ?? '/access';
+  const parsed = new URL(safeBase, 'https://control-plane.invalid');
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      parsed.searchParams.set(k, v);
     }
   }
-  return attrs;
+  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
 
-function parseSamlResponseXml(xml: string): SamlParsedAssertion {
-  const assertionMatch = xml.match(
-    /<(?:[A-Za-z0-9_-]+:)?Assertion\b[^>]*>[\s\S]*?<\/(?:[A-Za-z0-9_-]+:)?Assertion>/i,
-  );
-  const assertionXml = assertionMatch ? assertionMatch[0] : xml;
-
-  const statusCode = extractTagAttribute(xml, 'StatusCode', 'Value');
-  const issuer =
-    extractFirstTagText(assertionXml, 'Issuer') ?? extractFirstTagText(xml, 'Issuer');
-  const nameId = extractFirstTagText(assertionXml, 'NameID');
-  const audience = extractFirstTagText(assertionXml, 'Audience');
-  const notBefore = extractTagAttribute(assertionXml, 'Conditions', 'NotBefore');
-  const notOnOrAfter =
-    extractTagAttribute(assertionXml, 'Conditions', 'NotOnOrAfter') ??
-    extractTagAttribute(assertionXml, 'SubjectConfirmationData', 'NotOnOrAfter');
-  const inResponseTo =
-    extractTagAttribute(xml, 'Response', 'InResponseTo') ??
-    extractTagAttribute(assertionXml, 'SubjectConfirmationData', 'InResponseTo');
-  const destination = extractTagAttribute(xml, 'Response', 'Destination');
-
-  const attrMap = extractSamlAttributes(assertionXml);
-  const pickFirstAttr = (keys: string[]): string | null => {
-    for (const k of keys) {
-      const vals = attrMap.get(k.toLowerCase());
-      if (vals && vals.length > 0) return vals[0];
-    }
-    return null;
-  };
-  const pickAllAttrs = (keys: string[]): string[] => {
-    const out: string[] = [];
-    for (const k of keys) {
-      const vals = attrMap.get(k.toLowerCase());
-      if (vals) out.push(...vals);
-    }
-    return Array.from(new Set(out));
-  };
-
-  const email =
-    pickFirstAttr([
-      'email',
-      'mail',
-      'emailaddress',
-      'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
-      'urn:oid:0.9.2342.19200300.100.1.3',
-    ]) ?? (nameId && nameId.includes('@') ? nameId : null);
-
-  const displayName = pickFirstAttr([
-    'displayname',
-    'name',
-    'cn',
-    'fullname',
-    'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name',
-    'http://schemas.microsoft.com/identity/claims/displayname',
-  ]);
-
-  const groups = pickAllAttrs([
-    'groups',
-    'group',
-    'memberof',
-    'http://schemas.microsoft.com/ws/2008/06/identity/claims/groups',
-    'http://schemas.xmlsoap.org/claims/group',
-  ]);
-
-  return {
-    statusCode,
-    issuer,
-    nameId,
-    email: email ? email.trim().toLowerCase() : null,
-    displayName,
-    groups,
-    audience,
-    notBefore,
-    notOnOrAfter,
-    inResponseTo,
-    destination,
-  };
+function prefersJsonResponse(req: FastifyRequest): boolean {
+  const accept = String(req.headers.accept ?? '').toLowerCase();
+  return accept.includes('application/json') && !accept.includes('text/html');
 }
 
-function mapXmlDigestAlg(uri: string | null): 'sha256' | 'sha384' | 'sha512' | 'sha1' | null {
-  const u = (uri ?? '').trim().toLowerCase();
-  if (u.endsWith('#sha256') || u === 'http://www.w3.org/2001/04/xmlenc#sha256') return 'sha256';
-  if (u.endsWith('#sha384')) return 'sha384';
-  if (u.endsWith('#sha512')) return 'sha512';
-  if (u.endsWith('#sha1') || u === 'http://www.w3.org/2000/09/xmldsig#sha1') return 'sha1';
+function replySamlAcsError(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  options: {
+    statusCode: number;
+    apiCode: string;
+    authErrorCode: string;
+    message: string;
+    clearStateCookie: string;
+    testMode?: {
+      returnTo: string;
+      sourceId: string | null;
+    } | null;
+  },
+): FastifyReply {
+  reply.header('Set-Cookie', options.clearStateCookie);
+  reply.header('Cache-Control', 'no-store');
+  if (options.testMode) {
+    const target = appendQueryParamsToRelativePath(options.testMode.returnTo || '/access', {
+      sso_test: 'fail',
+      sourceId: options.testMode.sourceId ?? undefined,
+      reason: options.authErrorCode,
+    });
+    return reply.code(302).redirect(target);
+  }
+  if (prefersJsonResponse(req)) {
+    return reply.code(options.statusCode).send({
+      error: options.message,
+      code: options.apiCode,
+    });
+  }
+  const params = new URLSearchParams({ auth_error: options.authErrorCode });
+  return reply.code(302).redirect(`/?${params.toString()}`);
+}
+
+async function resolveCurrentOrgAdminCaller(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<User | null> {
+  const direct = getAuthenticatedUser(req);
+  if (direct) return direct;
+  if (services.config.trustIapHeaders) {
+    const iap = getIapIdentity(req);
+    if (iap) {
+      const byEmail = await services.repo.getUserByEmail(iap.email);
+      if (byEmail) return byEmail;
+      return resolveAllowlistedServiceAccountUser(services, {
+        email: iap.email,
+        subject: iap.subject,
+        provider: 'gcp_cloud_identity',
+      });
+    }
+  }
   return null;
 }
 
-function mapXmlSigAlg(uri: string | null): 'RSA-SHA256' | 'RSA-SHA384' | 'RSA-SHA512' | 'RSA-SHA1' | 'SHA256' | null {
-  const u = (uri ?? '').trim().toLowerCase();
-  if (u.endsWith('#rsa-sha256')) return 'RSA-SHA256';
-  if (u.endsWith('#rsa-sha384')) return 'RSA-SHA384';
-  if (u.endsWith('#rsa-sha512')) return 'RSA-SHA512';
-  if (u.endsWith('#rsa-sha1')) return 'RSA-SHA1';
-  if (u.endsWith('#ecdsa-sha256')) return 'SHA256';
-  return null;
-}
-
-function extractElementById(xml: string, refId: string): string | null {
-  const escapedId = refId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const openRe = new RegExp(
-    `<((?:[A-Za-z0-9_-]+:)?[A-Za-z0-9_-]+)\\b[^>]*\\bID\\s*=\\s*(?:"${escapedId}"|'${escapedId}')[^>]*>`,
-    'i',
-  );
-  const openMatch = openRe.exec(xml);
-  if (!openMatch) return null;
-  const tagName = openMatch[1];
-  const startIdx = openMatch.index;
-  const closeToken = `</${tagName}>`;
-  const closeIdx = xml.indexOf(closeToken, startIdx + openMatch[0].length);
-  if (closeIdx < 0) return null;
-  return xml.slice(startIdx, closeIdx + closeToken.length);
-}
-
-function resolvePublicKeyFromCertPem(certPem: string): crypto.KeyObject | null {
-  const trimmed = certPem.trim();
+async function verifySamlStateJwt(
+  token: string,
+  sessionSecret: string,
+): Promise<SamlStatePayload | null> {
+  const trimmed = token.trim();
   if (!trimmed) return null;
   try {
-    if (trimmed.includes('BEGIN CERTIFICATE')) {
-      return new crypto.X509Certificate(trimmed).publicKey;
-    }
-    return crypto.createPublicKey(trimmed);
+    const stateKey = new TextEncoder().encode(sessionSecret);
+    const { payload } = await jwtVerify(trimmed, stateKey, {
+      algorithms: ['HS256'],
+      issuer: SAML_STATE_ISSUER,
+      audience: SAML_STATE_AUDIENCE,
+    });
+    const sourceId = typeof payload.sourceId === 'string' ? payload.sourceId.trim() : '';
+    const requestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : '';
+    if (!sourceId || !requestId) return null;
+    const mode: 'login' | 'test' = payload.mode === 'test' ? 'test' : 'login';
+    const returnTo =
+      sanitizeSameOriginReturnTo(
+        typeof payload.returnTo === 'string' ? payload.returnTo : undefined,
+      ) ?? (mode === 'test' ? '/access' : '/');
+    const initiatorUserId =
+      typeof payload.initiatorUserId === 'string' && payload.initiatorUserId.trim().length > 0
+        ? payload.initiatorUserId.trim()
+        : null;
+    return { sourceId, requestId, mode, returnTo, initiatorUserId };
   } catch {
     return null;
   }
-}
-
-/**
- * Cryptographically verifies an enveloped XML Digital Signature (`<Signature>`) inside a
- * SAML 2.0 Response or Assertion against the configured IdP X.509 certificate PEM.
- */
-export function verifySamlXmlSignature(
-  xml: string,
-  certificatePem: string,
-): { valid: boolean; reason?: string } {
-  const publicKey = resolvePublicKeyFromCertPem(certificatePem);
-  if (!publicKey) {
-    return { valid: false, reason: 'Configured SAML X.509 certificate PEM is invalid' };
-  }
-
-  const sigMatch = xml.match(
-    /<(?:[A-Za-z0-9_-]+:)?Signature\b[^>]*>[\s\S]*?<\/(?:[A-Za-z0-9_-]+:)?Signature>/i,
-  );
-  if (!sigMatch) {
-    return { valid: false, reason: 'SAML response is missing XML Digital Signature' };
-  }
-  const signatureXml = sigMatch[0];
-
-  const signedInfoMatch = signatureXml.match(
-    /<((?:[A-Za-z0-9_-]+:)?SignedInfo)\b([^>]*)>[\s\S]*?<\/\1>/i,
-  );
-  if (!signedInfoMatch) {
-    return { valid: false, reason: 'SAML Signature is missing SignedInfo' };
-  }
-  const signedInfoRaw = signedInfoMatch[0];
-  const signedInfoTag = signedInfoMatch[1];
-  const signedInfoAttrs = signedInfoMatch[2];
-
-  const signatureValueB64 = extractFirstTagText(signatureXml, 'SignatureValue')?.replace(/\s+/g, '');
-  if (!signatureValueB64) {
-    return { valid: false, reason: 'SAML Signature is missing SignatureValue' };
-  }
-
-  const sigMethodAlg = extractTagAttribute(signedInfoRaw, 'SignatureMethod', 'Algorithm');
-  const nodeSigAlg = mapXmlSigAlg(sigMethodAlg);
-  if (!nodeSigAlg) {
-    return {
-      valid: false,
-      reason: `Unsupported XML SignatureMethod algorithm '${sigMethodAlg ?? 'unknown'}'`,
-    };
-  }
-
-  const digestMethodAlg = extractTagAttribute(signedInfoRaw, 'DigestMethod', 'Algorithm');
-  const nodeDigestAlg = mapXmlDigestAlg(digestMethodAlg);
-  const expectedDigestB64 = extractFirstTagText(signedInfoRaw, 'DigestValue')?.replace(/\s+/g, '');
-  if (!nodeDigestAlg || !expectedDigestB64) {
-    return { valid: false, reason: 'SAML SignedInfo is missing valid DigestMethod or DigestValue' };
-  }
-
-  const refUri = extractTagAttribute(signedInfoRaw, 'Reference', 'URI') ?? '';
-  let referencedXml: string | null = null;
-  if (refUri.startsWith('#')) {
-    referencedXml = extractElementById(xml, refUri.slice(1));
-  } else if (refUri === '') {
-    referencedXml = xml;
-  }
-  if (!referencedXml) {
-    return { valid: false, reason: `Referenced SAML element '${refUri}' was not found` };
-  }
-
-  // Enveloped signature transform removes the <Signature> element before digesting
-  const canonicalRef = referencedXml.replace(signatureXml, '');
-  const computedDigest = crypto
-    .createHash(nodeDigestAlg)
-    .update(canonicalRef, 'utf8')
-    .digest('base64');
-  const expectedBuf = Buffer.from(expectedDigestB64, 'utf8');
-  const computedBuf = Buffer.from(computedDigest, 'utf8');
-  if (
-    expectedBuf.length !== computedBuf.length ||
-    !crypto.timingSafeEqual(expectedBuf, computedBuf)
-  ) {
-    return { valid: false, reason: 'SAML XML Reference DigestValue mismatch' };
-  }
-
-  const signatureBytes = Buffer.from(signatureValueB64, 'base64');
-
-  // Verify SignedInfo directly, or with inherited xmlns:ds declaration if omitted on <SignedInfo>
-  const signedInfoCandidates: string[] = [signedInfoRaw];
-  const prefix = signedInfoTag.includes(':') ? signedInfoTag.split(':', 1)[0] : '';
-  const nsAttr = prefix ? `xmlns:${prefix}` : 'xmlns';
-  if (!new RegExp(`\\b${nsAttr}\\s*=`).test(signedInfoAttrs)) {
-    const withNs = signedInfoRaw.replace(
-      `<${signedInfoTag}${signedInfoAttrs}>`,
-      `<${signedInfoTag}${signedInfoAttrs} ${nsAttr}="http://www.w3.org/2000/09/xmldsig#">`,
-    );
-    signedInfoCandidates.push(withNs);
-  }
-
-  for (const candidate of signedInfoCandidates) {
-    try {
-      const verifier = crypto.createVerify(nodeSigAlg);
-      verifier.update(candidate, 'utf8');
-      verifier.end();
-      if (verifier.verify(publicKey, signatureBytes)) {
-        return { valid: true };
-      }
-    } catch {
-      // Try next canonical variant
-    }
-  }
-
-  return { valid: false, reason: 'SAML XML SignatureValue verification failed' };
 }
 
 function getOrCreateSpSigningKey(): crypto.KeyObject {
@@ -436,6 +1263,58 @@ function getOrCreateSpSigningKey(): crypto.KeyObject {
 
 export function registerSamlSsoRoutes(app: FastifyInstance, services: AppServices): void {
   const spSigningKey = getOrCreateSpSigningKey();
+  // Bounded per-app in-memory TTL cache complementing Redis SET NX EX for Assertion ID replay defense
+  const consumedSamlAssertions = new Map<string, number>();
+
+  const checkAndRecordAssertionId = async (
+    sourceId: string,
+    assertionId: string,
+    notOnOrAfterIso: string | null,
+  ): Promise<boolean> => {
+    const nowMs = Date.now();
+    let ttlSeconds = SAML_DEFAULT_REPLAY_TTL_SECONDS;
+    if (notOnOrAfterIso) {
+      const expMs = Date.parse(notOnOrAfterIso);
+      if (Number.isFinite(expMs)) {
+        const remainingSec = Math.ceil((expMs - nowMs + SAML_CLOCK_SKEW_MS) / 1000);
+        ttlSeconds = Math.min(
+          SAML_MAX_REPLAY_TTL_SECONDS,
+          Math.max(SAML_MIN_REPLAY_TTL_SECONDS, remainingSec),
+        );
+      }
+    }
+
+    const replayKey = `saml_assertion:${sourceId}:${assertionId}`;
+    const digest = crypto.createHash('sha256').update(replayKey, 'utf8').digest('hex');
+
+    if (consumedSamlAssertions.size >= SAML_MAX_LOCAL_REPLAY_ENTRIES) {
+      for (const [k, exp] of consumedSamlAssertions.entries()) {
+        if (exp <= nowMs) consumedSamlAssertions.delete(k);
+      }
+      if (consumedSamlAssertions.size >= SAML_MAX_LOCAL_REPLAY_ENTRIES) {
+        const oldestKey = consumedSamlAssertions.keys().next().value;
+        if (oldestKey) consumedSamlAssertions.delete(oldestKey);
+      }
+    }
+
+    const existingExp = consumedSamlAssertions.get(digest);
+    if (existingExp !== undefined && existingExp > nowMs) {
+      return false;
+    }
+
+    // Also enforce cluster-wide replay defense via Redis SET NX EX (through BudgetEngine)
+    const allowedInCluster = await services.budgetEngine.checkAndStoreDpopJti(
+      replayKey,
+      ttlSeconds,
+    );
+    if (!allowedInCluster) {
+      consumedSamlAssertions.set(digest, nowMs + ttlSeconds * 1000);
+      return false;
+    }
+
+    consumedSamlAssertions.set(digest, nowMs + ttlSeconds * 1000);
+    return true;
+  };
 
   // Zero-dependency application/x-www-form-urlencoded parser for SAML 2.0 HTTP-POST Binding
   if (!app.hasContentTypeParser('application/x-www-form-urlencoded')) {
@@ -459,6 +1338,8 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
   }
 
   // 1. SAML 2.0 Service Provider Metadata XML
+  // AuthnRequestsSigned="false" avoids advertising ephemeral per-boot signing certs while
+  // strictly requiring signed IdP assertions (WantAssertionsSigned="true").
   app.get<{ Params: { sourceId: string } }>(
     '/api/v1/auth/saml/metadata/:sourceId',
     async (req, reply) => {
@@ -487,7 +1368,7 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       const metadataXml =
         `<?xml version="1.0" encoding="UTF-8"?>\n` +
         `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="${escapeXml(spEntityId)}">\n` +
-        `  <md:SPSSODescriptor AuthnRequestsSigned="true" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">\n` +
+        `  <md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">\n` +
         `    <md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>\n` +
         `    <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${escapeXml(acsUrl)}" index="1" isDefault="true"/>\n` +
         `  </md:SPSSODescriptor>\n` +
@@ -499,10 +1380,45 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
     },
   );
 
-  // 2. SAML 2.0 SP-Initiated Login (HTTP-Redirect Binding with signed AuthnRequest)
-  app.get<{ Querystring: { sourceId?: string; mode?: string } }>(
+  // 2. SAML 2.0 SP-Initiated Login (HTTP-Redirect Binding with HMAC-signed agy_saml_state)
+  app.get<{ Querystring: { sourceId?: string; mode?: string; returnTo?: string } }>(
     '/api/v1/auth/saml/start',
     async (req, reply) => {
+      const rawMode = (req.query?.mode ?? '').trim().toLowerCase();
+      const isJsonMode = rawMode === 'json';
+      const flowMode: 'login' | 'test' = rawMode === 'test' ? 'test' : 'login';
+      const sanitizedReturnTo = sanitizeSameOriginReturnTo(req.query?.returnTo);
+      const effectiveReturnTo =
+        sanitizedReturnTo ?? (flowMode === 'test' ? '/access' : '/');
+
+      let initiatorUserId: string | null = null;
+      if (flowMode === 'test') {
+        const caller = await resolveCurrentOrgAdminCaller(req, services);
+        if (services.config.authMode !== 'dev_open') {
+          if (!caller) {
+            return reply.code(401).send({
+              error: 'An authenticated organization administrator session is required to run an interactive SAML SSO test.',
+              code: 'UNAUTHENTICATED',
+            });
+          }
+          if (caller.status !== 'active') {
+            return reply.code(403).send({
+              error: `Access denied: enterprise account is '${caller.status}'`,
+              code: 'USER_INACTIVE',
+            });
+          }
+          if (caller.role !== 'org_admin') {
+            return reply.code(403).send({
+              error: 'Only organization administrators can run an interactive SAML SSO login test.',
+              code: 'FORBIDDEN_ROLE',
+            });
+          }
+          initiatorUserId = caller.userId;
+        } else {
+          initiatorUserId = caller?.userId ?? '__dev_open__';
+        }
+      }
+
       const allSources = await services.repo.listIdpSources();
       const requestedSourceId = req.query?.sourceId?.trim() || '';
       const source = requestedSourceId
@@ -564,6 +1480,9 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       const relayStateJwt = await new SignJWT({
         sourceId: source.sourceId,
         requestId,
+        mode: flowMode,
+        returnTo: effectiveReturnTo,
+        initiatorUserId,
       })
         .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
         .setIssuer(SAML_STATE_ISSUER)
@@ -587,13 +1506,15 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       reply.header('Set-Cookie', buildSamlStateCookieHeader(relayStateJwt, secure));
       reply.header('Cache-Control', 'no-store');
 
-      if (req.query?.mode === 'json') {
+      if (isJsonMode) {
         return reply.code(200).send({
           redirectUrl,
           requestId,
           sourceId: source.sourceId,
           spEntityId,
           acsUrl,
+          returnTo: effectiveReturnTo,
+          mode: flowMode,
         });
       }
       return reply.code(302).redirect(redirectUrl);
@@ -609,6 +1530,62 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         ? (req.body as Record<string, unknown>)
         : {};
 
+    // Verify signed SAML state from `agy_saml_state` cookie and/or `RelayState` form field
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const cookieState = await verifySamlStateJwt(
+      cookies[SAML_STATE_COOKIE_NAME] ?? '',
+      services.sessionSecret,
+    );
+    const rawRelayState =
+      typeof body.RelayState === 'string' ? body.RelayState.trim() : '';
+    const relayState = await verifySamlStateJwt(rawRelayState, services.sessionSecret);
+
+    // If both cookie state and signed RelayState are present, their requestIds must agree
+    if (
+      cookieState &&
+      relayState &&
+      !timingSafeStringMatch(cookieState.requestId, relayState.requestId)
+    ) {
+      return replySamlAcsError(req, reply, {
+        statusCode: 401,
+        apiCode: 'SAML_IN_RESPONSE_TO_MISMATCH',
+        authErrorCode: 'saml_in_response_to_mismatch',
+        message: 'SAML state cookie and RelayState request IDs do not match',
+        clearStateCookie,
+        testMode:
+          cookieState.mode === 'test'
+            ? { returnTo: cookieState.returnTo, sourceId: cookieState.sourceId }
+            : null,
+      });
+    }
+
+    const activeState: SamlStatePayload | null = cookieState ?? relayState;
+    const testContext =
+      activeState?.mode === 'test'
+        ? { returnTo: activeState.returnTo, sourceId: activeState.sourceId }
+        : null;
+
+    const failAcs = (
+      statusCode: number,
+      apiCode: string,
+      authErrorCode: string,
+      message: string,
+      sourceIdOverride?: string | null,
+    ) =>
+      replySamlAcsError(req, reply, {
+        statusCode,
+        apiCode,
+        authErrorCode,
+        message,
+        clearStateCookie,
+        testMode: testContext
+          ? {
+              returnTo: testContext.returnTo,
+              sourceId: sourceIdOverride ?? testContext.sourceId,
+            }
+          : null,
+      });
+
     const rawSamlResponse =
       typeof body.SAMLResponse === 'string'
         ? body.SAMLResponse.trim()
@@ -616,10 +1593,12 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
           ? body.samlResponse.trim()
           : '';
     if (!rawSamlResponse) {
-      return reply.code(400).send({
-        error: 'Missing SAMLResponse payload',
-        code: 'MISSING_SAML_RESPONSE',
-      });
+      return failAcs(
+        400,
+        'MISSING_SAML_RESPONSE',
+        'saml_missing_response',
+        'Missing SAMLResponse payload',
+      );
     }
 
     let xml: string;
@@ -629,53 +1608,51 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         throw new Error('Decoded payload is not valid XML');
       }
     } catch {
-      return reply.code(400).send({
-        error: 'SAMLResponse must be valid base64-encoded XML',
-        code: 'INVALID_SAML_RESPONSE',
-      });
+      return failAcs(
+        400,
+        'INVALID_SAML_RESPONSE',
+        'saml_assertion_invalid',
+        'SAMLResponse must be valid base64-encoded XML',
+      );
     }
 
-    // XXE protection: reject any DTD / entity declarations
+    // XXE protection: reject any DTD / entity declarations before XML parsing
     if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
-      return reply.code(400).send({
-        error: 'XML DTD/ENTITY declarations are forbidden in SAML responses',
-        code: 'UNSAFE_SAML_XML',
-      });
+      return failAcs(
+        400,
+        'UNSAFE_SAML_XML',
+        'saml_assertion_invalid',
+        'XML DTD/ENTITY declarations are forbidden in SAML responses',
+      );
     }
 
-    const parsed = parseSamlResponseXml(xml);
-    if (
-      parsed.statusCode &&
-      parsed.statusCode !== 'urn:oasis:names:tc:SAML:2.0:status:Success'
-    ) {
-      return reply.code(401).send({
-        error: `SAML IdP returned non-success status '${parsed.statusCode}'`,
-        code: 'SAML_AUTH_FAILED',
-      });
+    // Parse structure early ONLY to resolve candidate sourceId/Issuer before strict signature verification
+    const unverifiedRoot = parseXmlStrict(xml);
+    if (!unverifiedRoot || unverifiedRoot.localName.toLowerCase() !== 'response') {
+      return failAcs(
+        400,
+        'INVALID_SAML_RESPONSE',
+        'saml_assertion_invalid',
+        'SAMLResponse is not a well-formed SAML 2.0 <Response> XML document',
+      );
     }
 
-    // Determine sourceId from signed RelayState (if present), explicit body/query, or Issuer lookup
-    let relaySourceId: string | null = null;
-    const rawRelayState =
-      typeof body.RelayState === 'string' ? body.RelayState.trim() : '';
-    if (rawRelayState) {
-      try {
-        const stateKey = new TextEncoder().encode(services.sessionSecret);
-        const { payload } = await jwtVerify(rawRelayState, stateKey, {
-          algorithms: ['HS256'],
-          issuer: SAML_STATE_ISSUER,
-          audience: SAML_STATE_AUDIENCE,
-        });
-        if (typeof payload.sourceId === 'string' && payload.sourceId.trim()) {
-          relaySourceId = payload.sourceId.trim();
-        }
-      } catch {
-        // RelayState may be an opaque IdP-initiated URL/string; fall back to Issuer matching
-      }
-    }
+    const unverifiedAssertions = findAllDescendants(unverifiedRoot, 'Assertion');
+    const unverifiedIssuer =
+      (unverifiedAssertions.length === 1 && unverifiedAssertions[0].parent === unverifiedRoot
+        ? (() => {
+            const el = findDirectChildren(unverifiedAssertions[0], 'Issuer')[0];
+            return el ? getElementText(el).trim() : '';
+          })()
+        : '') ||
+      (() => {
+        const el = findDirectChildren(unverifiedRoot, 'Issuer')[0];
+        return el ? getElementText(el).trim() : '';
+      })() ||
+      null;
 
     const explicitSourceId =
-      relaySourceId ||
+      activeState?.sourceId ||
       (typeof body.sourceId === 'string' ? body.sourceId.trim() : '') ||
       (typeof (req.query as Record<string, unknown> | undefined)?.sourceId === 'string'
         ? String((req.query as Record<string, unknown>).sourceId).trim()
@@ -692,27 +1669,74 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
     if (explicitSourceId) {
       source = samlSources.find((s) => s.sourceId === explicitSourceId) ?? null;
     }
-    if (!source && parsed.issuer) {
+    if (!source && unverifiedIssuer) {
       source =
         samlSources.find(
           (s) =>
             s.enabled &&
             s.samlEntityId &&
-            s.samlEntityId.trim().toLowerCase() === parsed.issuer!.trim().toLowerCase(),
+            s.samlEntityId.trim().toLowerCase() === unverifiedIssuer.trim().toLowerCase(),
         ) ?? null;
     }
 
     if (!source) {
-      return reply.code(401).send({
-        error: 'No configured SAML 2.0 identity source matched this SAMLResponse',
-        code: 'SAML_SOURCE_NOT_FOUND',
-      });
+      return failAcs(
+        401,
+        'SAML_SOURCE_NOT_FOUND',
+        'saml_not_configured',
+        'No configured SAML 2.0 identity source matched this SAMLResponse',
+      );
     }
     if (!source.enabled) {
-      return reply.code(403).send({
-        error: `SAML 2.0 identity source '${source.name}' is disabled`,
-        code: 'IDP_SOURCE_DISABLED',
-      });
+      return failAcs(
+        403,
+        'IDP_SOURCE_DISABLED',
+        'idp_source_disabled',
+        `SAML 2.0 identity source '${source.name}' is disabled`,
+        source.sourceId,
+      );
+    }
+
+    const certPem = (source.samlCertificatePem ?? source.samlCertPem ?? '').trim();
+    if (!certPem) {
+      return failAcs(
+        400,
+        'SAML_CERT_NOT_CONFIGURED',
+        'saml_not_configured',
+        'SAML 2.0 source is missing X.509 signing certificate (samlCertificatePem)',
+        source.sourceId,
+      );
+    }
+
+    // Strict Exc-C14N + XSW-safe XML Signature Verification (extracts claims ONLY from verified DOM)
+    const sigCheck = verifySamlXmlSignature(xml, certPem);
+    if (!sigCheck.valid || !sigCheck.parsed) {
+      const apiCode = sigCheck.code ?? 'INVALID_SAML_SIGNATURE';
+      const authErrorCode =
+        apiCode === 'SAML_XSW_DETECTED' || apiCode === 'INVALID_SAML_RESPONSE'
+          ? 'saml_assertion_invalid'
+          : 'saml_signature_invalid';
+      return failAcs(
+        401,
+        apiCode,
+        authErrorCode,
+        sigCheck.reason ?? 'Invalid SAML XML signature',
+        source.sourceId,
+      );
+    }
+
+    const parsed = sigCheck.parsed;
+    if (
+      parsed.statusCode &&
+      parsed.statusCode !== 'urn:oasis:names:tc:SAML:2.0:status:Success'
+    ) {
+      return failAcs(
+        401,
+        'SAML_AUTH_FAILED',
+        'saml_error',
+        `SAML IdP returned non-success status '${parsed.statusCode}'`,
+        source.sourceId,
+      );
     }
 
     // Verify Issuer against configured samlEntityId
@@ -721,46 +1745,98 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       (!parsed.issuer ||
         parsed.issuer.trim().toLowerCase() !== source.samlEntityId.trim().toLowerCase())
     ) {
-      return reply.code(401).send({
-        error: 'SAML assertion Issuer does not match configured IdP Entity ID',
-        code: 'INVALID_SAML_ISSUER',
-      });
+      return failAcs(
+        401,
+        'INVALID_SAML_ISSUER',
+        'saml_assertion_invalid',
+        'SAML assertion Issuer does not match configured IdP Entity ID',
+        source.sourceId,
+      );
     }
 
-    // Verify X.509 cryptographic signature
-    const certPem = (source.samlCertificatePem ?? '').trim();
-    if (!certPem) {
-      return reply.code(400).send({
-        error: 'SAML 2.0 source is missing X.509 signing certificate (samlCertificatePem)',
-        code: 'SAML_CERT_NOT_CONFIGURED',
-      });
+    // Verify InResponseTo against HMAC-signed `agy_saml_state` / `RelayState` requestId
+    // unless the source explicitly opted into IdP-initiated SAML (`samlAllowIdpInitiated === true`).
+    // Always reject conflicting Response vs SubjectConfirmationData InResponseTo attributes.
+    if (parsed.inResponseToConflict) {
+      return failAcs(
+        401,
+        'SAML_IN_RESPONSE_TO_MISMATCH',
+        'saml_in_response_to_mismatch',
+        'SAML Response InResponseTo conflicts with signed Assertion SubjectConfirmationData InResponseTo',
+        source.sourceId,
+      );
     }
-    const sigCheck = verifySamlXmlSignature(xml, certPem);
-    if (!sigCheck.valid) {
-      return reply.code(401).send({
-        error: sigCheck.reason ?? 'Invalid SAML XML signature',
-        code: 'INVALID_SAML_SIGNATURE',
-      });
+    const allowIdpInitiated = source.samlAllowIdpInitiated === true;
+    if (activeState?.requestId) {
+      if (
+        !parsed.inResponseTo ||
+        !timingSafeStringMatch(parsed.inResponseTo, activeState.requestId)
+      ) {
+        return failAcs(
+          401,
+          'SAML_IN_RESPONSE_TO_MISMATCH',
+          'saml_in_response_to_mismatch',
+          'SAML response InResponseTo does not match the active AuthnRequest ID',
+          source.sourceId,
+        );
+      }
+    } else if (!allowIdpInitiated) {
+      return failAcs(
+        401,
+        'SAML_IN_RESPONSE_TO_MISMATCH',
+        'saml_in_response_to_mismatch',
+        'Unsolicited IdP-initiated SAML responses are disabled; start sign-in from the console (missing valid agy_saml_state / InResponseTo).',
+        source.sourceId,
+      );
     }
 
-    // Verify Audience restriction when present
     const origin = deriveControlPlaneOrigin(
       req,
       opsSettings.controlPlaneHost || services.config.controlPlaneHost,
     );
+    const expectedAcsUrl = `${origin.replace(/\/+$/, '')}/api/v1/auth/saml/acs`;
+    if (parsed.destination) {
+      const normalizedDest = parsed.destination.trim().replace(/\/+$/, '');
+      if (normalizedDest !== expectedAcsUrl) {
+        return failAcs(
+          401,
+          'INVALID_SAML_DESTINATION',
+          'saml_destination_mismatch',
+          `SAML response Destination '${parsed.destination}' does not match ACS URL '${expectedAcsUrl}'`,
+          source.sourceId,
+        );
+      }
+    }
+    if (parsed.recipient) {
+      const normalizedRecipient = parsed.recipient.trim().replace(/\/+$/, '');
+      if (normalizedRecipient !== expectedAcsUrl) {
+        return failAcs(
+          401,
+          'INVALID_SAML_DESTINATION',
+          'saml_destination_mismatch',
+          `SAML SubjectConfirmationData Recipient '${parsed.recipient}' does not match ACS URL '${expectedAcsUrl}'`,
+          source.sourceId,
+        );
+      }
+    }
+
+    // Verify Audience restriction when present
     const expectedSpEntityId = `${origin}/api/v1/auth/saml/metadata/${encodeURIComponent(source.sourceId)}`;
     if (parsed.audience) {
       const normalizedAud = parsed.audience.trim().replace(/\/+$/, '');
       const allowedAudiences = new Set([
         expectedSpEntityId.replace(/\/+$/, ''),
-        `${origin.replace(/\/+$/, '')}/api/v1/auth/saml/acs`,
+        expectedAcsUrl,
         origin.replace(/\/+$/, ''),
       ]);
       if (!allowedAudiences.has(normalizedAud)) {
-        return reply.code(401).send({
-          error: `SAML assertion Audience '${parsed.audience}' does not match this Service Provider`,
-          code: 'INVALID_SAML_AUDIENCE',
-        });
+        return failAcs(
+          401,
+          'INVALID_SAML_AUDIENCE',
+          'saml_audience_mismatch',
+          `SAML assertion Audience '${parsed.audience}' does not match this Service Provider`,
+          source.sourceId,
+        );
       }
     }
 
@@ -769,29 +1845,73 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
     if (parsed.notBefore) {
       const nbMs = Date.parse(parsed.notBefore);
       if (!Number.isFinite(nbMs) || nowMs + SAML_CLOCK_SKEW_MS < nbMs) {
-        return reply.code(401).send({
-          error: 'SAML assertion is not yet valid (NotBefore condition failed)',
-          code: 'SAML_ASSERTION_NOT_YET_VALID',
-        });
+        return failAcs(
+          401,
+          'SAML_ASSERTION_NOT_YET_VALID',
+          'saml_response_expired',
+          'SAML assertion is not yet valid (NotBefore condition failed)',
+          source.sourceId,
+        );
       }
     }
     if (parsed.notOnOrAfter) {
       const noaMs = Date.parse(parsed.notOnOrAfter);
       if (!Number.isFinite(noaMs) || nowMs - SAML_CLOCK_SKEW_MS >= noaMs) {
-        return reply.code(401).send({
-          error: 'SAML assertion has expired (NotOnOrAfter condition failed)',
-          code: 'SAML_ASSERTION_EXPIRED',
-        });
+        return failAcs(
+          401,
+          'SAML_ASSERTION_EXPIRED',
+          'saml_response_expired',
+          'SAML assertion has expired (NotOnOrAfter condition failed)',
+          source.sourceId,
+        );
       }
+    }
+
+    // Assertion ID replay defense (in-memory bounded TTL cache + Redis SET NX EX)
+    if (!parsed.assertionId) {
+      return failAcs(
+        400,
+        'MISSING_SAML_ASSERTION_ID',
+        'saml_assertion_invalid',
+        'SAML assertion is missing a required ID attribute',
+        source.sourceId,
+      );
+    }
+    const freshAssertion = await checkAndRecordAssertionId(
+      source.sourceId,
+      parsed.assertionId,
+      parsed.notOnOrAfter,
+    );
+    if (!freshAssertion) {
+      return failAcs(
+        401,
+        'SAML_REPLAY_DETECTED',
+        'saml_replay_detected',
+        'SAML assertion replay detected; each assertion may only be redeemed once',
+        source.sourceId,
+      );
     }
 
     const email = parsed.email;
     const subject = (parsed.nameId || email || '').trim();
     if (!email || !email.includes('@') || !subject) {
-      return reply.code(400).send({
-        error: 'SAML assertion is missing a valid email / NameID claim',
-        code: 'MISSING_SAML_EMAIL',
-      });
+      return failAcs(
+        400,
+        'MISSING_SAML_EMAIL',
+        'saml_assertion_invalid',
+        'SAML assertion is missing a valid email / NameID claim',
+        source.sourceId,
+      );
+    }
+
+    if (!isEmailDomainAllowedForSource(email, source)) {
+      return failAcs(
+        403,
+        'DOMAIN_MISMATCH',
+        'domain_mismatch',
+        `Email '${email}' is not in an allowed domain for SAML source '${source.name}'`,
+        source.sourceId,
+      );
     }
 
     const displayName = parsed.displayName?.trim() || deriveDisplayName(email);
@@ -838,13 +1958,138 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
     });
 
     if (resolution.outcome === 'conflict') {
-      return reply.code(403).send({
-        error: `SAML account resolution blocked: ${resolution.reason}`,
-        code: 'IDENTITY_CONFLICT',
-      });
+      const errCode =
+        resolution.reason === 'email_domain_not_allowed'
+          ? 'domain_mismatch'
+          : resolution.reason === 'privileged_account_link_denied'
+            ? 'account_link_denied'
+            : 'identity_conflict';
+      return failAcs(
+        403,
+        'IDENTITY_CONFLICT',
+        errCode,
+        `SAML account resolution blocked: ${resolution.reason}`,
+        source.sourceId,
+      );
     }
 
     const nowIso = new Date().toISOString();
+
+    // Interactive SAML SSO Login Test Mode (`?mode=test`):
+    // Records per-source verification without overwriting the admin's active `agy_session` cookie.
+    if (testContext && activeState) {
+      if (services.config.authMode !== 'dev_open') {
+        const currentCaller = await resolveCurrentOrgAdminCaller(req, services);
+        // If a session caller is attached to this request, it MUST be the active org_admin
+        // who initiated the test. Only fall back to the HMAC-signed state initiator when no
+        // session cookie was sent (cross-site HTTP-POST where SameSite=Lax omits `agy_session`).
+        let verifiedAdmin: User | null = null;
+        if (currentCaller) {
+          if (
+            currentCaller.status === 'active' &&
+            currentCaller.role === 'org_admin' &&
+            (!activeState.initiatorUserId || currentCaller.userId === activeState.initiatorUserId)
+          ) {
+            verifiedAdmin = currentCaller;
+          }
+        } else if (activeState.initiatorUserId) {
+          const initiator = await services.repo.getUser(activeState.initiatorUserId);
+          if (initiator && initiator.status === 'active' && initiator.role === 'org_admin') {
+            verifiedAdmin = initiator;
+          }
+        }
+
+        if (!verifiedAdmin) {
+          return failAcs(
+            403,
+            'ADMIN_SESSION_REQUIRED',
+            'admin_session_required',
+            'Active organization administrator session required for SAML interactive test',
+            source.sourceId,
+          );
+        }
+      }
+
+      if (resolution.user) {
+        if (resolution.user.status !== 'active') {
+          return failAcs(
+            403,
+            'USER_INACTIVE',
+            'account_inactive',
+            `Access denied: enterprise account is '${resolution.user.status}'`,
+            source.sourceId,
+          );
+        }
+        const existingTeam = await services.repo.getTeam(resolution.user.teamId);
+        if (existingTeam && isCohortExpired(existingTeam.expiresAt)) {
+          return failAcs(
+            403,
+            'COHORT_EXPIRED',
+            'cohort_expired',
+            'Access denied: assigned team cohort has expired',
+            source.sourceId,
+          );
+        }
+      } else if (!matchedMapping && effectiveIdpConfig.unmappedUserPolicy !== 'jit_default_team') {
+        return failAcs(
+          403,
+          'UNMAPPED_IDP_GROUP',
+          'unmapped_group',
+          'SAML user is not mapped to any authorized enterprise group',
+          source.sourceId,
+        );
+      }
+
+      const resolvedIsOrgAdmin = Boolean(
+        matchedMapping?.assignedRole === 'org_admin' ||
+          (resolution.user &&
+            resolution.user.role === 'org_admin' &&
+            resolution.user.status === 'active'),
+      );
+
+      await services.repo.recordIdpSourceSsoVerification(source.sourceId, {
+        verifiedAt: nowIso,
+        isOrgAdmin: resolvedIsOrgAdmin,
+        email,
+      });
+
+      await recordAdminAudit(services, req, {
+        action: 'auth.sso_interactive_test',
+        targetType: 'idp_source',
+        targetId: source.sourceId,
+        actorEmail: email,
+        actorRole: resolvedIsOrgAdmin ? 'org_admin' : (resolution.user?.role ?? 'developer'),
+        authSource: 'saml_sso',
+        summary: `Interactive SAML 2.0 SSO test for '${source.name}' completed for '${email}' (isOrgAdmin=${resolvedIsOrgAdmin})`,
+        after: {
+          sourceId: source.sourceId,
+          provider: 'saml_sso',
+          verifiedEmail: email,
+          isOrgAdmin: resolvedIsOrgAdmin,
+          verifiedAt: nowIso,
+        },
+      });
+
+      if (!resolvedIsOrgAdmin) {
+        return failAcs(
+          403,
+          'NOT_ORG_ADMIN',
+          'not_org_admin',
+          'SAML SSO test verified a non-admin account; sign in with an org_admin account to unlock IdP-only mode.',
+          source.sourceId,
+        );
+      }
+
+      const target = appendQueryParamsToRelativePath(testContext.returnTo || '/access', {
+        sso_test: 'pass',
+        sourceId: source.sourceId,
+        verifiedEmail: email,
+      });
+      reply.header('Set-Cookie', clearStateCookie);
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(302).redirect(target);
+    }
+
     let defaultPolicy = {
       monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
       dailyUsdLimit:
@@ -865,18 +2110,26 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
     let user: User | null = resolution.user;
     if (user) {
       if (user.status !== 'active') {
-        return reply.code(403).send({
-          error: `Access denied: enterprise account is '${user.status}'`,
-          code: 'USER_INACTIVE',
-        });
+        return failAcs(
+          403,
+          'USER_INACTIVE',
+          'account_inactive',
+          `Access denied: enterprise account is '${user.status}'`,
+          source.sourceId,
+        );
       }
       const existingTeam = await services.repo.getTeam(user.teamId);
       if (existingTeam && isCohortExpired(existingTeam.expiresAt)) {
-        return reply.code(403).send({
-          error: 'Access denied: assigned team cohort has expired',
-          code: 'COHORT_EXPIRED',
-        });
+        return failAcs(
+          403,
+          'COHORT_EXPIRED',
+          'cohort_expired',
+          'Access denied: assigned team cohort has expired',
+          source.sourceId,
+        );
       }
+
+      const migratingFromLocal = isStandaloneIdpProvider(user.idpProvider);
 
       if (matchedMapping) {
         const targetTeam = await services.repo.getTeam(matchedMapping.teamId);
@@ -906,54 +2159,131 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
             conflictPolicy: idpConfig.multiIdpConflictPolicy ?? 'source_priority',
             isLastOrgAdmin,
           });
+          const extraPatch = {
+            displayName: membershipRes.incomingIsAuthoritative ? displayName : user.displayName,
+            buId: membershipRes.nextBuId,
+            teamId: membershipRes.nextTeamId,
+            role: membershipRes.nextRole,
+            identityConflict: membershipRes.flagConflict
+              ? true
+              : membershipRes.clearConflict
+                ? false
+                : Boolean(user.identityConflict),
+            identityConflictDetail: membershipRes.flagConflict
+              ? membershipRes.conflictDetail
+              : membershipRes.clearConflict
+                ? null
+                : (user.identityConflictDetail ?? null),
+            lastIdpSyncAt: nowIso,
+          };
+          if (migratingFromLocal) {
+            const linked = await linkLocalUserToExternalIdpSource({
+              repo: services.repo,
+              user,
+              source,
+              idpSubject: subject,
+              externalEmail: email,
+              emailVerified: true,
+              isAuthoritative: true,
+              lastGroups: parsed.groups,
+              lastSeenAt: nowIso,
+              extraUserPatch: extraPatch,
+            });
+            user = linked.user;
+          } else {
+            user =
+              (await services.repo.updateUser(user.userId, {
+                ...extraPatch,
+                authoritativeSourceId: membershipRes.nextAuthoritativeSourceId,
+              })) ?? user;
+            await services.repo.upsertUserIdentity({
+              userId: user.userId,
+              sourceId: source.sourceId,
+              idpProvider: 'saml_sso',
+              idpSubject: subject,
+              externalEmail: email,
+              emailVerified: true,
+              isAuthoritative:
+                !user.authoritativeSourceId || user.authoritativeSourceId === source.sourceId,
+              status: 'active',
+              lastGroups: parsed.groups,
+              lastSeenAt: nowIso,
+            });
+          }
+        } else if (migratingFromLocal) {
+          const linked = await linkLocalUserToExternalIdpSource({
+            repo: services.repo,
+            user,
+            source,
+            idpSubject: subject,
+            externalEmail: email,
+            emailVerified: true,
+            isAuthoritative: true,
+            lastGroups: parsed.groups,
+            lastSeenAt: nowIso,
+          });
+          user = linked.user;
+        } else {
           user =
-            (await services.repo.updateUser(user.userId, {
-              displayName: membershipRes.incomingIsAuthoritative ? displayName : user.displayName,
-              buId: membershipRes.nextBuId,
-              teamId: membershipRes.nextTeamId,
-              role: membershipRes.nextRole,
-              authoritativeSourceId: membershipRes.nextAuthoritativeSourceId,
-              identityConflict: membershipRes.flagConflict
-                ? true
-                : membershipRes.clearConflict
-                  ? false
-                  : Boolean(user.identityConflict),
-              identityConflictDetail: membershipRes.flagConflict
-                ? membershipRes.conflictDetail
-                : membershipRes.clearConflict
-                  ? null
-                  : (user.identityConflictDetail ?? null),
-              lastIdpSyncAt: nowIso,
-            })) ?? user;
+            (await services.repo.updateUser(user.userId, { lastIdpSyncAt: nowIso })) ?? user;
+          await services.repo.upsertUserIdentity({
+            userId: user.userId,
+            sourceId: source.sourceId,
+            idpProvider: 'saml_sso',
+            idpSubject: subject,
+            externalEmail: email,
+            emailVerified: true,
+            isAuthoritative:
+              !user.authoritativeSourceId || user.authoritativeSourceId === source.sourceId,
+            status: 'active',
+            lastGroups: parsed.groups,
+            lastSeenAt: nowIso,
+          });
         }
+      } else if (migratingFromLocal) {
+        const linked = await linkLocalUserToExternalIdpSource({
+          repo: services.repo,
+          user,
+          source,
+          idpSubject: subject,
+          externalEmail: email,
+          emailVerified: true,
+          isAuthoritative: true,
+          lastGroups: parsed.groups,
+          lastSeenAt: nowIso,
+        });
+        user = linked.user;
       } else {
         user =
           (await services.repo.updateUser(user.userId, {
             lastIdpSyncAt: nowIso,
           })) ?? user;
+        await services.repo.upsertUserIdentity({
+          userId: user.userId,
+          sourceId: source.sourceId,
+          idpProvider: 'saml_sso',
+          idpSubject: subject,
+          externalEmail: email,
+          emailVerified: true,
+          isAuthoritative:
+            !user.authoritativeSourceId || user.authoritativeSourceId === source.sourceId,
+          status: 'active',
+          lastGroups: parsed.groups,
+          lastSeenAt: nowIso,
+        });
       }
 
-      await services.repo.upsertUserIdentity({
-        userId: user.userId,
-        sourceId: source.sourceId,
-        idpProvider: 'saml_sso',
-        idpSubject: subject,
-        externalEmail: email,
-        emailVerified: true,
-        isAuthoritative:
-          !user.authoritativeSourceId || user.authoritativeSourceId === source.sourceId,
-        status: 'active',
-        lastGroups: parsed.groups,
-        lastSeenAt: nowIso,
-      });
       await services.budgetEngine.syncUserIdentityToRedis(user);
     } else if (matchedMapping) {
       const targetTeam = await services.repo.getTeam(matchedMapping.teamId);
       if (!targetTeam || !targetTeam.active || isCohortExpired(targetTeam.expiresAt)) {
-        return reply.code(403).send({
-          error: 'Mapped team is unavailable or expired',
-          code: 'TEAM_UNAVAILABLE',
-        });
+        return failAcs(
+          403,
+          'TEAM_UNAVAILABLE',
+          'team_unavailable',
+          'Mapped team is unavailable or expired',
+          source.sourceId,
+        );
       }
       user = await services.repo.createUser({
         email,
@@ -1003,10 +2333,13 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
         teams.find((t) => t.active) ??
         null;
       if (!targetTeam || isCohortExpired(targetTeam.expiresAt)) {
-        return reply.code(403).send({
-          error: 'No active default team available for SAML JIT provisioning',
-          code: 'TEAM_UNAVAILABLE',
-        });
+        return failAcs(
+          403,
+          'TEAM_UNAVAILABLE',
+          'team_unavailable',
+          'No active default team available for SAML JIT provisioning',
+          source.sourceId,
+        );
       }
       user = await services.repo.createUser({
         email,
@@ -1047,15 +2380,21 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       await services.budgetEngine.syncPolicyToRedis(policy);
       await services.budgetEngine.syncUserIdentityToRedis(user);
     } else {
-      return reply.code(403).send({
-        error: 'SAML user is not mapped to any authorized enterprise group',
-        code: 'UNMAPPED_IDP_GROUP',
-      });
+      return failAcs(
+        403,
+        'UNMAPPED_IDP_GROUP',
+        'unmapped_group',
+        'SAML user is not mapped to any authorized enterprise group',
+        source.sourceId,
+      );
     }
 
-    if (user.role === 'org_admin') {
-      await services.repo.recordVerifiedAdminSsoLogin(user.email, nowIso);
-    }
+    // Record per-source SSO verification (stamps lastVerifiedAdminSsoAt when user is org_admin)
+    await services.repo.recordIdpSourceSsoVerification(source.sourceId, {
+      verifiedAt: nowIso,
+      isOrgAdmin: user.role === 'org_admin',
+      email: user.email,
+    });
 
     await recordAdminAudit(services, req, {
       action: 'auth.saml_login',
@@ -1069,19 +2408,21 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
       after: { sourceId: source.sourceId, email: user.email, role: user.role },
     });
 
-    const sessionToken = await createSessionToken(user, services.sessionSecret);
+    const sessionToken = await createSessionToken(user, services.sessionSecret, {
+      authMethod: 'saml',
+    });
     const sessionCookie = buildSessionCookieHeader(sessionToken, { secure });
     reply.header('Set-Cookie', [clearStateCookie, sessionCookie]);
     reply.header('Cache-Control', 'no-store');
 
-    const accept = String(req.headers.accept ?? '').toLowerCase();
-    if (accept.includes('application/json') && !accept.includes('text/html')) {
+    if (prefersJsonResponse(req)) {
       return reply.code(200).send({
         authenticated: true,
         user,
         sourceId: source.sourceId,
+        authMethod: 'saml',
       });
     }
-    return reply.code(302).redirect('/');
+    return reply.code(302).redirect(activeState?.returnTo || '/');
   });
 }

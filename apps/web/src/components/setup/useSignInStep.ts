@@ -29,6 +29,11 @@ export interface SignInForm {
   oidcScopes: string;
   oidcAcrValues: string;
   oidcCitizenIdClaim: string;
+  samlEntityId: string;
+  samlSsoUrl: string;
+  samlCertificatePem: string;
+  samlMetadataUrl: string;
+  samlAllowIdpInitiated: boolean;
   allowLocalSelfRegistration: boolean;
   syncIntervalMinutes: string;
   autoOffboardEnabled: boolean;
@@ -36,7 +41,7 @@ export interface SignInForm {
 
 const START: SignInForm = {
   deploymentProfile: 'enterprise',
-  activeProvider: 'gcp_cloud_identity',
+  activeProvider: 'standalone_local',
   gcpDomain: '',
   gcpCustomerId: '',
   gcpClientId: '',
@@ -49,6 +54,11 @@ const START: SignInForm = {
   oidcScopes: DEFAULT_SCOPES,
   oidcAcrValues: '',
   oidcCitizenIdClaim: '',
+  samlEntityId: '',
+  samlSsoUrl: '',
+  samlCertificatePem: '',
+  samlMetadataUrl: '',
+  samlAllowIdpInitiated: false,
   allowLocalSelfRegistration: false,
   syncIntervalMinutes: '15',
   autoOffboardEnabled: true,
@@ -65,10 +75,14 @@ export function oidcClaims(form: SignInForm) {
 
 export function useSignInStep({
   authMode,
+  localAuthEnabled,
+  iapProtected,
   setProblem,
   onGroupsFound,
 }: {
   authMode: AuthMode | undefined;
+  localAuthEnabled?: boolean;
+  iapProtected?: boolean;
   setProblem: (message: string | null) => void;
   onGroupsFound: (groups: DiscoveredIdpGroup[]) => void;
 }) {
@@ -95,6 +109,11 @@ export function useSignInStep({
         oidcScopes: idp.oidcScopes || DEFAULT_SCOPES,
         oidcAcrValues: idp.oidcAcrValues ?? '',
         oidcCitizenIdClaim: idp.oidcCitizenIdClaim ?? '',
+        samlEntityId: idp.samlEntityId ?? '',
+        samlSsoUrl: idp.samlSsoUrl ?? '',
+        samlCertificatePem: idp.samlCertificatePem ?? idp.samlCertPem ?? '',
+        samlMetadataUrl: idp.samlMetadataUrl ?? '',
+        samlAllowIdpInitiated: Boolean(idp.samlAllowIdpInitiated),
         allowLocalSelfRegistration: Boolean(idp.allowLocalSelfRegistration),
         syncIntervalMinutes: String(idp.syncIntervalMinutes ?? 15),
         autoOffboardEnabled: idp.autoOffboardEnabled,
@@ -112,7 +131,9 @@ export function useSignInStep({
       deploymentProfile: 'government_citizen',
       oidcScopes: 'openid pid given_name family_name email',
       oidcCitizenIdClaim: 'pid',
-      ...(getIdpIncompatibilityReason(authMode, 'generic_oidc') ? {} : { activeProvider: 'generic_oidc' }),
+      ...(getIdpIncompatibilityReason(authMode, 'generic_oidc', { localAuthEnabled, iapProtected })
+        ? {}
+        : { activeProvider: 'generic_oidc' }),
     });
     setTestResult(null);
   }
@@ -148,6 +169,15 @@ export function useSignInStep({
         ...(provider === 'generic_oidc'
           ? { oidcIssuerUrl: filled(form.oidcIssuerUrl), oidcClientId: filled(form.oidcClientId) }
           : {}),
+        ...(provider === 'saml_sso'
+          ? {
+              samlEntityId: filled(form.samlEntityId),
+              samlSsoUrl: filled(form.samlSsoUrl),
+              samlCertificatePem: filled(form.samlCertificatePem),
+              samlMetadataUrl: filled(form.samlMetadataUrl),
+              samlAllowIdpInitiated: form.samlAllowIdpInitiated,
+            }
+          : {}),
       });
       setTestResult(res);
       if (Array.isArray(res.discoveredGroups)) onGroupsFound(res.discoveredGroups);
@@ -166,10 +196,31 @@ export function useSignInStep({
   /** Returns the finished steps, or null when it was not saved. */
   async function save(roleManagementMode: IdpRoleManagementMode): Promise<Record<string, boolean> | null> {
     setProblem(null);
-    const reason = getIdpIncompatibilityReason(authMode, form.activeProvider);
+    const reason = getIdpIncompatibilityReason(authMode, form.activeProvider, {
+      localAuthEnabled,
+      iapProtected,
+    });
     if (reason) {
       setProblem(reason);
       return null;
+    }
+    if (form.activeProvider === 'saml_sso') {
+      if (!form.samlEntityId.trim()) {
+        setProblem('Enter your SAML IdP Entity ID first.');
+        return null;
+      }
+      if (!form.samlSsoUrl.trim().startsWith('https://')) {
+        setProblem('Enter a SAML IdP SSO URL starting with https://.');
+        return null;
+      }
+      if (!form.samlCertificatePem.includes('BEGIN CERTIFICATE')) {
+        setProblem('Paste the SAML IdP X.509 signing certificate in PEM format.');
+        return null;
+      }
+      if (form.samlMetadataUrl.trim() && !form.samlMetadataUrl.trim().startsWith('https://')) {
+        setProblem('The SAML Metadata URL must start with https://.');
+        return null;
+      }
     }
     setSaving(true);
     try {
@@ -186,6 +237,15 @@ export function useSignInStep({
         oidcClientId: form.oidcClientId.trim(),
         oidcGroupsClaim: form.oidcGroupsClaim.trim() || START.oidcGroupsClaim,
         ...oidcClaims(form),
+        ...(form.activeProvider === 'saml_sso'
+          ? {
+              samlEntityId: form.samlEntityId.trim() || undefined,
+              samlSsoUrl: form.samlSsoUrl.trim() || undefined,
+              samlCertificatePem: form.samlCertificatePem.trim() || undefined,
+              samlMetadataUrl: form.samlMetadataUrl.trim() || undefined,
+              samlAllowIdpInitiated: form.samlAllowIdpInitiated,
+            }
+          : {}),
         allowLocalSelfRegistration: form.allowLocalSelfRegistration,
         roleManagementMode,
         syncIntervalMinutes: Math.max(5, Math.min(1440, Math.round(Number(form.syncIntervalMinutes) || 15))),

@@ -53,14 +53,14 @@ To serve partner models from Anthropic, OpenAI, or xAI, enable them in Vertex AI
 
 ## Choose Your Starting Path
 
-You can deploy in two clean ways depending on whether your corporate identity provider is ready today:
+Every deployment defaults to **Platform Auth First** so you can ship on Day 0 without waiting for IT app registrations or Google Workspace Admin Console roles, then transition smoothly to corporate SSO:
 
-1. **Start with Ready Admin (Standalone Local, Zero Mock Data):** Run `./setup.sh --starter` (or choose Option 1 in `./setup.sh`). It asks only for your GCP Project ID, Region, and Admin Email, sets `AUTH_MODE=local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, and `MODE=multi_device`, and needs no Google Workspace Admin Console access up front. After deploy, sign in directly to the Admin Console, add local users with generated initial passwords under **People**, or connect your corporate IdP anytime under **Identity and access → Sign-in**.
-2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` and choose Option 2 (`gcp_identity`) or Option 3 (`oidc_sso`), or pass `--gcp-identity` / `--oidc` with `--non-interactive`. You can also switch between **Platform-Managed Roles** (IdP syncs users and automatic offboarding only) and **IdP Group-Mapped Roles** later in **Identity and access → Sign-in**.
+1. **Stage 1 → Stage 3 via Platform Auth First (Default):** `./setup.sh --starter` (and Terraform defaults) deploy `AUTH_MODE=local_pilot`, `IDP_PROVIDER=standalone_local`, `MODE=multi_device`, `ENABLE_CONTROL_PLANE_IAP=false`, and `allowLocalSelfRegistration=false`. On first login, the Day-0 bootstrap admin rotates the one-time Secret Manager password and can enroll TOTP 2FA with backup recovery codes. When ready, connect Google Workspace, Entra ID, Okta, ThaID, or SAML 2.0 directly in **Identity and access → Sign-in** (zero redeploy), verify real interactive SSO login, and switch to **IdP-Only**.
+2. **Opt-In Day-0 Cloud Run IAP or OIDC:** If your Google Workspace IAP or corporate OIDC app is already registered, pass `--gcp-identity` (enables Cloud Run IAP via `enable_control_plane_iap = true`) or `--oidc` to `./setup.sh`. You can still manage additional OIDC/SAML sources and switch between **Platform-Managed** and **IdP Group-Mapped** roles in the Admin Console at any time.
 
 ## Path A: Interactive Setup (`./setup.sh` or `make init`)
 
-For the fastest Day-0 deploy with zero mock data and no IdP prerequisites, run Quick Starter:
+For the fastest Day-0 deploy with zero mock data and no IdP/IAP prerequisites, run Quick Starter:
 
 ```bash
 ./setup.sh --starter
@@ -72,43 +72,44 @@ For the fastest Day-0 deploy with zero mock data and no IdP prerequisites, run Q
 2. Primary GCP Region (defaults to `us-central1`).
 3. Initial Admin Email.
 
-For full interactive environment configuration (including corporate IdP options, custom sizing, and ingress mode), run:
+For full interactive environment configuration (including opt-in Cloud Run IAP, Day-0 OIDC, custom sizing, and ingress mode), run:
 
 ```bash
 ./setup.sh
 ```
 
-`make init` runs the same script. It checks prerequisites, detects your active `gcloud` account and Cloud Identity customer ID when needed, and prompts for:
+`make init` runs the same script. It checks prerequisites, detects your active `gcloud` account (and Cloud Identity customer ID only when needed), and prompts for:
 
 1. Environment name (`pilot`, `staging`, or `prod`).
 2. Target GCP project ID and primary region.
 3. Control Plane auth mode:
-   - Option 1: **Quick Starter** (`local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, ready admin login, add local users or connect IdP later in UI).
-   - Option 2: **`gcp_identity`** (Google Cloud Identity / Workspace with Cloud Run IAP).
-   - Option 3: **`oidc_sso`** (Microsoft Entra ID / Okta / Generic OIDC; silent prompt for `OIDC_CLIENT_SECRET_INITIAL` uploads to Secret Manager without saving it in `deploy.env`).
-   - Option 4: **`local_pilot`** (standalone local accounts with custom self-registration domains).
+   - Option 1: **Platform Auth First (Recommended)** (`local_pilot`, `standalone_local`, `ENABLE_CONTROL_PLANE_IAP=false`, `BOOTSTRAP_SKIP_WIZARD=true`, `allowLocalSelfRegistration=false`; connect OIDC/SAML IdP and switch to IdP-Only in UI).
+   - Option 2: **`gcp_identity` (IAP Opt-In)** (Google Cloud Identity / Workspace behind Cloud Run built-in IAP, `ENABLE_CONTROL_PLANE_IAP=true`).
+   - Option 3: **`oidc_sso` (Day-0 OIDC)** (Microsoft Entra ID / Okta / Generic OIDC; silent prompt for `OIDC_CLIENT_SECRET_INITIAL` uploads to Secret Manager without saving it in `deploy.env`).
+   - Option 4: **`local_pilot` (Custom Setup)** (Platform Auth with custom sizing, ingress, or domain rules).
 4. Sizing profile (`pilot` or `ha_prod`) and ingress mode (`multi_device` or `internal_vpc`) for non-starter modes.
 5. Organization display name and monthly USD budget cap for non-starter modes.
 
 The wizard writes two gitignored files under `environments/<env>/` (pass `--dry-run` to inspect planned values without writing files):
 
-- `environments/<env>/deploy.env`: Shell variables read by `make deploy`, `make verify`, `make verify-prod`, and `make destroy`, including `BOOTSTRAP_SKIP_WIZARD`. For APAC regions without a local Model Armor endpoint, it auto-maps `MODEL_ARMOR_LOCATION` to the nearest supported regional endpoint (see [Customer Handoff](customer-handoff.md#1-apac-region-and-data-residency-matrix)). Override this with `--model-armor-location`. The file also includes `LITELLM_BASE_IMAGE` digest pinning notes.
-- `environments/<env>/bootstrap.json`: Day-0 organization, team, budget, and IdP configuration copied from `config/templates/`. It leaves `roleMappings` empty (`[]`) so placeholder group names never take effect by accident.
+- `environments/<env>/deploy.env`: Shell variables read by `make deploy`, `make verify`, `make verify-prod`, and `make destroy`, including `ENABLE_CONTROL_PLANE_IAP`, `BOOTSTRAP_SKIP_WIZARD`, `ALLOW_BOOTSTRAP_RECOVERY`, and `IDP_CLIENT_SECRET_IDS`. For APAC regions without a local Model Armor endpoint, it auto-maps `MODEL_ARMOR_LOCATION` to the nearest supported regional endpoint (see [Customer Handoff](customer-handoff.md#1-apac-region-and-data-residency-matrix)). Override this with `--model-armor-location`. The file also includes `LITELLM_BASE_IMAGE` digest pinning notes.
+- `environments/<env>/bootstrap.json`: Day-0 organization, team, budget, and IdP configuration copied from `config/templates/`. It leaves `roleMappings` empty (`[]`) and `allowLocalSelfRegistration` set to `false` so anonymous public sign-up and placeholder groups never take effect by accident.
 
-To keep custom Terraform variables across redeploys (such as `enable_gateway_mtls`, `vpc_cidr`, `enable_monitoring_alerts`, or `oidc_service_account_roles`), put them in `environments/<env>/overrides.tfvars`. Both `deploy.sh` and `destroy.sh` load `generated.auto.tfvars` followed by `overrides.tfvars` automatically.
+To keep custom Terraform variables across redeploys (such as `enable_gateway_mtls`, `idp_client_secret_ids`, `vpc_cidr`, `enable_monitoring_alerts`, or `oidc_service_account_roles`), put them in `environments/<env>/overrides.tfvars`. Both `deploy.sh` and `destroy.sh` load `generated.auto.tfvars` followed by `overrides.tfvars` automatically.
 
 `.gitignore` excludes `environments/*` except `environments/example.env`, keeping real project IDs, customer IDs, and domain names out of Git.
 
-To generate environment files without prompts, use `--non-interactive`:
+To generate environment files without prompts, use `--non-interactive` (defaults to Platform Auth First when no auth flag is passed):
 
 ```bash
-# Quick Starter (zero mock data, ready admin login, connect IdP later in UI)
-./setup.sh --starter --non-interactive \
+# Platform Auth First default (zero mock data, IAP off, connect IdP later in UI)
+./setup.sh --non-interactive \
   --project my-gcp-project \
   --region us-central1 \
-  --admin-email admin@company.com
+  --admin-email admin@company.com \
+  --skip-wizard
 
-# Google Cloud Identity / Workspace with Cloud Run IAP
+# Opt-in Google Cloud Identity / Workspace with Cloud Run IAP
 ./setup.sh --non-interactive --gcp-identity \
   --env pilot \
   --project my-gcp-project \
@@ -124,47 +125,47 @@ To generate environment files without prompts, use `--non-interactive`:
 
 If you prefer managing configuration as files or deploying from CI, start from the tracked examples instead of the wizard.
 
-Pick the starter template in `config/templates/` that matches your identity provider:
+Pick the starter template in `config/templates/` that matches your starting posture (all templates set `"allowLocalSelfRegistration": false` by default):
 
 | Template | `AUTH_MODE` | `IDP_PROVIDER` | Use Case |
 | :--- | :--- | :--- | :--- |
-| `config/templates/gcp-identity.json` | `gcp_identity` | `gcp_cloud_identity` | Google Workspace or Cloud Identity with Cloud Run IAP and live Groups API sync |
-| `config/templates/entra-id.json` | `oidc_sso` | `entra_id` | Microsoft Entra ID OIDC Auth Code with PKCE and Microsoft Graph sync |
-| `config/templates/oidc.json` | `oidc_sso` | `generic_oidc` | Okta, Ping Identity, or Keycloak OIDC using token `groups` claims |
-| `config/templates/standalone.json` | `local_pilot` | `standalone_local` | No external IdP; local email/password accounts with optional self-registration |
+| `config/templates/standalone.json` *(Default)* | `local_pilot` | `standalone_local` | Platform Auth First: zero Day-0 IdP/IAP prereqs, self-registration off; add OIDC/SAML IdPs in UI |
+| `config/templates/gcp-identity.json` | `gcp_identity` | `gcp_cloud_identity` | Opt-in Google Workspace / Cloud Identity with Cloud Run IAP and live Groups API sync |
+| `config/templates/entra-id.json` | `oidc_sso` | `entra_id` | Day-0 Microsoft Entra ID OIDC Auth Code with PKCE and Microsoft Graph sync |
+| `config/templates/oidc.json` | `oidc_sso` | `generic_oidc` | Day-0 Okta, Ping Identity, or Keycloak OIDC using token `groups` claims |
 
 Copy the example files into your environment directory:
 
 ```bash
 mkdir -p environments/pilot
 cp environments/example.env environments/pilot/deploy.env
-cp config/templates/gcp-identity.json environments/pilot/bootstrap.json
+cp config/templates/standalone.json environments/pilot/bootstrap.json
 ```
 
 Edit `environments/pilot/deploy.env` and set `PROJECT_ID`, `REGION`, `ENV_NAME`, `MODE`, `SIZING`, `AUTH_MODE`, `IDP_PROVIDER`, `ADMIN_USER_EMAIL`, and `BOOTSTRAP_CONFIG="environments/pilot/bootstrap.json"`. If you omit `BOOTSTRAP_CONFIG`, deployments fall back to `config/starter-bootstrap.json`.
 
 ### Running Terraform directly in GitOps pipelines
 
-Teams using Terraform Cloud, Atlantis, or custom CI can bypass `deploy.sh` and drive Terraform directly:
+Terraform defaults match Platform Auth First (`access_mode = "multi_device"`, `auth_mode = "local_pilot"`, `idp_provider = "standalone_local"`, `enable_control_plane_iap = false`, `oidc_issuer_url = ""`, `oidc_client_id = ""`, `bootstrap_skip_wizard = false`, `allow_bootstrap_recovery = false`). Teams using Terraform Cloud, Atlantis, or custom CI can bypass `deploy.sh` and drive Terraform directly:
 
 1. **Configure remote state.** Copy [infra/terraform/backend.tf.example](../infra/terraform/backend.tf.example) to `infra/terraform/backend.tf` for a versioned GCS backend. Isolate each environment with `-backend-config="prefix=agy/<PROJECT_ID>/<ENV>"`, or use `terraform workspace select -or-create <ENV>` for local state.
-2. **Bootstrap the project once.** Run `bootstrap_gcp.sh` to enable APIs, create Artifact Registry, and configure Cloud DLP and Model Armor templates (auto-mapping `MODEL_ARMOR_LOCATION` when needed). It also seeds all 10 Secret Manager secrets:
+2. **Bootstrap the project once.** Run `bootstrap_gcp.sh` to enable APIs, create Artifact Registry, and configure Cloud DLP and Model Armor templates (auto-mapping `MODEL_ARMOR_LOCATION` when needed). It also initializes the 10 Secret Manager secrets:
 
    ```bash
    GCP_PROJECT_ID=my-gcp-project GCP_REGION=us-central1 ENV_NAME=prod \
      bash infra/scripts/bootstrap_gcp.sh
    ```
 
-   The bootstrap script seeds these 10 secret shells:
+   The bootstrap script creates these 10 secret shells (leaving `agy-oidc-client-secret` empty on Day 0 when OIDC is not yet configured so no misleading placeholder secret is mounted):
 
    | Secret Name | Purpose |
    | :--- | :--- |
    | `agy-litellm-master-key` | Control Plane to Gateway admin key |
    | `agy-litellm-salt-key` | LiteLLM encryption salt (**never rotate after keys are issued**) |
    | `agy-pg-password` | Cloud SQL PostgreSQL password |
-   | `agy-oidc-client-secret` | External IdP client secret (placeholder until replaced for `oidc_sso`) |
+   | `agy-oidc-client-secret` | Optional OIDC client secret shell (left empty on Day 0 until populated for an OIDC IdP; additional per-source secrets use `agy-idp-*` via `idp_client_secret_ids`) |
    | `agy-session-secret` | Control Plane browser session signing secret |
-   | `agy-bootstrap-admin-password` | Initial local admin password for `local_pilot` |
+   | `agy-bootstrap-admin-password` | One-time Day-0 bootstrap admin password (rotated on first sign-in) |
    | `agy-self-serve-invite-code` | Optional self-registration invite code |
    | `agy-broker-signing-key` | Signing key for short-lived workstation broker tokens |
    | `agy-citizen-id-pepper` | Hash pepper for citizen-program IDs (**never rotate mid-cohort**) |
@@ -177,15 +178,8 @@ Teams using Terraform Cloud, Atlantis, or custom CI can bypass `deploy.sh` and d
    ```
 
    Build and push both images with Cloud Build (`./gateway` for the Gateway; repo root `.` with `-f apps/api/Dockerfile` for the Control Plane) and pin their `@sha256:` digests. `bootstrap_gcp.sh` prints the exact `gcloud builds submit` commands.
-4. **Import secrets and apply.** Copy `infra/terraform/terraform.tfvars.example` to `environments/<env>/overrides.tfvars`, initialize the state prefix or workspace, import all 10 pre-seeded secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply` with `-var-file`.
-5. **Roll a fresh revision after updating OIDC secrets.** For `oidc_sso`, replace the placeholder version of `agy-oidc-client-secret-<env>` in Secret Manager. Then roll a new Control Plane revision so Cloud Run mounts `latest`:
-
-   ```bash
-   gcloud run services update "agy-control-plane-<ENV>" \
-     --region="<REGION>" \
-     --project="my-gcp-project" \
-     --update-labels="secret-rev=$(date +%s)"
-   ```
+4. **Import secrets and apply.** Copy `infra/terraform/terraform.tfvars.example` to `environments/<env>/overrides.tfvars`, initialize the state prefix or workspace, import all 10 secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply` with `-var-file`.
+5. **Add per-source IdP secrets later with zero redeploy.** When connecting Entra ID, Okta, or ThaID in Stage 2, upload the secret to `agy-oidc-client-secret-<env>` (already readable by `control_plane_sa`) or create a dedicated `agy-idp-<provider>-<env>` secret, list it in `idp_client_secret_ids`, apply Terraform, and enter its Secret Manager resource path in the UI's `clientSecretRef` field. The Control Plane reads Secret Manager live (5-minute cache) with no revision roll needed.
 
 Never commit `environments/<env>/*`, `infra/terraform/terraform.tfvars`, `*.tfstate*`, or `.terraform/`.
 
@@ -303,12 +297,16 @@ Run the full 8-gate live verification suite against a pilot stack:
 make verify ENV=pilot
 ```
 
-For production stacks where Phase 1 static keys are disabled, or whenever you want a strictly read-only check with no canary users, key minting, or budget mutations, run `--prod-safe`:
+Once you rotate the Day-0 bootstrap password (enforced on first sign-in), enable TOTP 2FA, or switch to **IdP-Only**, password login from Secret Manager will no longer succeed. Mint a Scoped Admin API Token (`pat_agy_...`) under **Settings → API Tokens** and pass it via `AGY_PAT` (or `--pat`):
 
 ```bash
-make verify-prod ENV=prod
+# Full pilot check using a Scoped Admin API Token
+AGY_PAT="pat_agy_..." bash scripts/verify.sh --config environments/pilot/deploy.env
+
+# Read-only production check (safe after closing Phase 1 static keys and switching to idp_only)
+AGY_PAT="pat_agy_..." make verify-prod ENV=prod
 # equivalent:
-bash scripts/verify.sh --config environments/prod/deploy.env --prod-safe
+bash scripts/verify.sh --config environments/prod/deploy.env --prod-safe --pat "pat_agy_..."
 ```
 
 `--prod-safe` runs Gates 1, 2, 3, 7, and 8 read-only and skips Gates 4–6.

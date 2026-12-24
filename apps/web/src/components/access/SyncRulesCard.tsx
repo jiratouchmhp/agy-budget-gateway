@@ -8,11 +8,10 @@ import {
   type IdpStatusSummary,
   type MultiIdpConflictPolicy,
 } from '@agy/shared';
-import { Lock, RefreshCw, TriangleAlert, Users } from 'lucide-react';
+import { ArrowUp, Lock, RefreshCw, TriangleAlert, Users } from 'lucide-react';
 import { updateIdpConfig, updateIdpSource, updateMultiIdpPolicies } from '../../api/client';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
-import { Dialog } from '../ui/Dialog';
 import { FactList } from '../ui/Page';
 import { FoldCard, Notice } from './controls';
 import { useWhen } from './useWhen';
@@ -51,7 +50,7 @@ export interface SyncRulesProps {
   onAddSource: () => void;
 }
 
-/** How often people are synced, what happens when they leave, and whether passwords still work. */
+/** How often people are synced and how multi-source accounts are reconciled. */
 export function SyncRulesCard({
   status,
   config,
@@ -60,7 +59,6 @@ export function SyncRulesCard({
   canManageIdentity,
   offboardWarning,
   onRefreshAll,
-  onAddSource,
 }: SyncRulesProps) {
   const { pushToast } = useToast();
   const when = useWhen();
@@ -80,8 +78,6 @@ export function SyncRulesCard({
       true,
   );
   const [savingAutoSync, setSavingAutoSync] = useState(false);
-  const [confirmRetireLocalOpen, setConfirmRetireLocalOpen] = useState(false);
-  const [updatingAuthTransition, setUpdatingAuthTransition] = useState(false);
 
   useEffect(() => {
     setSyncIntervalInput(
@@ -148,28 +144,6 @@ export function SyncRulesCard({
     }
   }
 
-  async function handleUpdateBootstrapRetired(retire: boolean) {
-    if (!canManageIdentity || updatingAuthTransition) return;
-    setUpdatingAuthTransition(true);
-    try {
-      await updateIdpConfig({ bootstrapAdminRetired: retire });
-      setConfirmRetireLocalOpen(false);
-      pushToast({
-        variant: 'success',
-        title: retire ? 'Passwords are off' : 'Passwords work again',
-      });
-      await onRefreshAll();
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Could not update sign-in transition',
-        description: err instanceof Error ? err.message : 'Try again in a moment.',
-      });
-    } finally {
-      setUpdatingAuthTransition(false);
-    }
-  }
-
   function openPoliciesDrawer() {
     setPoliciesError(null);
     setAccountLinkingPolicy(status.multiIdpPolicies.accountLinkingPolicy);
@@ -202,7 +176,14 @@ export function SyncRulesCard({
     }
   }
 
-  const passwordsOff = status.bootstrapAdminRetired || status.authMode === 'gcp_identity';
+  function scrollToAuthPosture() {
+    document.getElementById('auth-posture-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  const passwordsOff =
+    status.localAuthEnabled === false ||
+    status.bootstrapAdminRetired ||
+    status.authMode === 'gcp_identity';
   const both = !passwordsOff && (status.ssoReady || hasExternalSource);
   const interval =
     status.syncIntervalMinutes ?? status.directorySync.syncIntervalMinutes ?? config?.syncIntervalMinutes ?? 15;
@@ -331,48 +312,24 @@ export function SyncRulesCard({
           <section className="space-y-3">
             <h3 className="flex items-center gap-2 text-body font-semibold text-secondary-ink">
               <Lock className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
-              Passwords
+              Platform passwords
             </h3>
             <p className="text-small text-mid">
               {passwordsOff
-                ? 'Off. Everyone uses single sign-on.'
+                ? 'Off — corporate single sign-on is enforced. Manage rollback and auto-redirect in the Sign-in posture card above.'
                 : both
-                  ? status.adminSsoVerified
-                    ? `Passwords and single sign-on both work. ${status.lastVerifiedAdminSsoEmail ?? 'An organization admin'} has tested single sign-on.`
-                    : 'Passwords and single sign-on both work. An organization admin has to use single sign-on once before you can turn passwords off.'
-                  : 'Everyone signs in with a password. You can connect a sign-in source at any time.'}
+                  ? 'Hybrid mode — corporate SSO and platform passwords both work. Complete live SSO verification and cut over in the Sign-in posture card above.'
+                  : 'Platform sign-in is active for Day-0 onboarding. Connect an identity provider in the Sign-in posture card above whenever ready.'}
             </p>
-            {canManageIdentity ? (
-              <div className="flex flex-wrap gap-2">
-                {!passwordsOff && !both ? (
-                  <button type="button" data-testid="btn-transition-connect-idp" onClick={onAddSource} className="ledger-btn-secondary">
-                    Add a sign-in source
-                  </button>
-                ) : null}
-                {both ? (
-                  <button
-                    type="button"
-                    data-testid="btn-retire-local-password"
-                    disabled={!status.adminSsoVerified || updatingAuthTransition}
-                    onClick={() => setConfirmRetireLocalOpen(true)}
-                    className="ledger-btn-secondary"
-                  >
-                    Turn passwords off
-                  </button>
-                ) : null}
-                {passwordsOff && status.authMode !== 'gcp_identity' ? (
-                  <button
-                    type="button"
-                    data-testid="btn-reenable-hybrid"
-                    disabled={updatingAuthTransition}
-                    onClick={() => void handleUpdateBootstrapRetired(false)}
-                    className="ledger-btn-secondary"
-                  >
-                    {updatingAuthTransition ? 'Updating…' : 'Turn passwords on again'}
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
+            <button
+              type="button"
+              data-testid="btn-jump-to-auth-posture"
+              onClick={scrollToAuthPosture}
+              className="ledger-btn-secondary ledger-btn-sm"
+            >
+              <ArrowUp className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Manage in Sign-in posture
+            </button>
           </section>
         </div>
       </FoldCard>
@@ -475,41 +432,6 @@ export function SyncRulesCard({
           </div>
         </form>
       </SlideOverDrawer>
-
-      {confirmRetireLocalOpen ? (
-        <Dialog
-          title="Turn passwords off?"
-          busy={updatingAuthTransition}
-          onClose={() => setConfirmRetireLocalOpen(false)}
-          testId="retire-local-password-dialog"
-          footer={
-            <>
-              <button
-                type="button"
-                disabled={updatingAuthTransition}
-                onClick={() => setConfirmRetireLocalOpen(false)}
-                className="ledger-btn-secondary"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                data-testid="btn-confirm-retire-local-password"
-                disabled={updatingAuthTransition}
-                onClick={() => void handleUpdateBootstrapRetired(true)}
-                className="ledger-btn-primary"
-              >
-                {updatingAuthTransition ? 'Updating…' : 'Require single sign-in'}
-              </button>
-            </>
-          }
-        >
-          <p className="text-body text-mid">
-            Nobody can sign in with a password any more. People sign in
-            only through your sign-in source.
-          </p>
-        </Dialog>
-      ) : null}
     </>
   );
 }

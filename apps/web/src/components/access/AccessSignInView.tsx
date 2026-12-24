@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AuthPostureReadinessResponse,
   IdpConfig,
   IdpGroupMapping,
   IdpLiveTestResponse,
@@ -7,9 +8,10 @@ import type {
   IdpStatusSummary,
   PartnerFederationConfig,
 } from '@agy/shared';
-import { Globe, Trash2, TriangleAlert } from 'lucide-react';
+import { CircleAlert, CircleCheck, Globe, Trash2, TriangleAlert, X } from 'lucide-react';
 import {
   deleteIdpSource,
+  getAuthPostureReadiness,
   getIdpConfig,
   getIdpMappings,
   getIdpSources,
@@ -31,6 +33,7 @@ import { Grid } from '../ui/Card';
 import { Dialog } from '../ui/Dialog';
 import { LoadError, Skeleton } from '../ui/Page';
 import { AccessSourceDrawer, SCIM_UNREACHABLE_TEXT } from './AccessSourceDrawer';
+import { AuthPostureCard } from './AuthPostureCard';
 import { GroupRulesCard } from './GroupRulesCard';
 import { SignInPath } from './SignInPath';
 import { SignInPeopleCard } from './SignInPeopleCard';
@@ -39,25 +42,54 @@ import { ExtraAccessCard, KeyExpiryCard, SystemsCard } from './SummaryCards';
 import { SyncPreviewDrawer } from './SyncPreviewDrawer';
 import { SyncRulesCard } from './SyncRulesCard';
 import { FoldCard, Notice } from './controls';
-import { isLocalProvider, sortSources, type BusinessUnitOption, type DetailedIdpSyncResult, type TeamFlatOption } from './signInData';
+import {
+  consumeSsoTestResultFromBrowser,
+  isLocalProvider,
+  sortSources,
+  type BusinessUnitOption,
+  type DetailedIdpSyncResult,
+  type SsoTestBannerResult,
+  type TeamFlatOption,
+} from './signInData';
 import { useAccessSummary } from './useAccessSummary';
 
 const TEST_RESULT: Record<string, string> = { passed: 'passed', warning: 'passed with warnings', failed: 'failed' };
 
-export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardRequestNonce: number }) {
-  const { can, capabilities, tree } = useSession();
+export function AccessSignInView({
+  connectWizardRequestNonce,
+  ssoTestBanner: externalSsoBanner,
+  onDismissSsoTestBanner,
+}: {
+  connectWizardRequestNonce: number;
+  ssoTestBanner?: SsoTestBannerResult | null;
+  onDismissSsoTestBanner?: () => void;
+}) {
+  const { can, capabilities, tree, refresh: refreshSession, localAuthEnabled } = useSession();
   const { pushToast } = useToast();
   const summary = useAccessSummary();
 
   const canManageIdentity = can.canManageIdentityAndSync;
   const scimBaseUrl = capabilities.scimBaseUrl ?? null;
   const canAddSaml = capabilities.iapProtected !== true;
+  const allowBootstrapRecovery = Boolean(capabilities.allowBootstrapRecovery);
+
   const [status, setStatus] = useState<IdpStatusSummary | null>(null);
+  const [readiness, setReadiness] = useState<AuthPostureReadinessResponse | null>(null);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
   const [sources, setSources] = useState<IdpSourceConfig[]>([]);
   const [config, setConfig] = useState<IdpConfig | null>(null);
   const [mappings, setMappings] = useState<IdpGroupMapping[]>([]);
   const [partners, setPartners] = useState<PartnerFederationConfig[]>([]);
   const [error, setError] = useState<string | null>(null);
+
+  const [localSsoBanner, setLocalSsoBanner] = useState<SsoTestBannerResult | null>(() =>
+    externalSsoBanner === undefined ? consumeSsoTestResultFromBrowser() : null,
+  );
+  const activeSsoBanner = externalSsoBanner !== undefined ? externalSsoBanner : localSsoBanner;
+  const dismissSsoBanner = () => {
+    if (onDismissSsoTestBanner) onDismissSsoTestBanner();
+    else setLocalSsoBanner(null);
+  };
 
   const [testingSourceId, setTestingSourceId] = useState<string | null>(null);
   const [syncingSourceId, setSyncingSourceId] = useState<string | null>(null);
@@ -85,27 +117,54 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
 
   const loadData = useCallback(async () => {
     setError(null);
+    setReadinessError(null);
     try {
-      const [statusRes, sourcesRes, cfg, maps, partnerList] = await Promise.all([
+      const [statusRes, sourcesRes, cfg, maps, partnerList, readinessOutcome] = await Promise.all([
         getIdpStatus(),
         getIdpSources(),
         getIdpConfig(),
         getIdpMappings(),
         getPartnerConfigs().catch(() => []),
+        getAuthPostureReadiness()
+          .then((data) => ({ ok: true as const, data }))
+          .catch((err) => ({
+            ok: false as const,
+            message: err instanceof Error ? err.message : 'Unable to load readiness.',
+          })),
       ]);
       setStatus(statusRes);
       setSources(sourcesRes);
       setConfig(cfg);
       setMappings(maps);
       setPartners(partnerList);
+      if (readinessOutcome.ok) {
+        setReadiness(readinessOutcome.data);
+      } else {
+        setReadiness(null);
+        setReadinessError(readinessOutcome.message);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load sign-in settings.');
     }
   }, []);
 
+  /** Reloads all Identity & Access datasets AND refreshes global session capabilities/authMethods. */
+  const refreshAll = useCallback(async () => {
+    await Promise.all([loadData(), refreshSession()]);
+  }, [loadData, refreshSession]);
+
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // After a real interactive SSO test succeeds, ensure global session posture/authMethods reflect it.
+  const ssoRefreshedRef = useRef(false);
+  useEffect(() => {
+    if (activeSsoBanner?.status === 'pass' && !ssoRefreshedRef.current) {
+      ssoRefreshedRef.current = true;
+      void refreshSession();
+    }
+  }, [activeSsoBanner, refreshSession]);
 
   const primaryOrg = tree?.organizations?.[0] ?? null;
   const businessUnits: BusinessUnitOption[] = useMemo(
@@ -142,9 +201,14 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
   const statusBySourceId = useMemo(() => new Map((status?.sources ?? []).map((item) => [item.sourceId, item])), [status?.sources]);
 
   function openConnectWizard() {
-    const first = sortedSources[0];
-    // A source that exists but was never set up is finished first.
-    const unfinished = status?.overallStatus === 'not_configured' && first ? first : null;
+    const firstExternal = sortedSources.find((s) => !isLocalProvider(s.provider)) ?? null;
+    const firstStatus = firstExternal ? statusBySourceId.get(firstExternal.sourceId) : undefined;
+    // Only resume an unfinished external source; on Day-0 standalone_local, add a new corporate IdP.
+    const unfinished =
+      firstExternal &&
+      (status?.overallStatus === 'not_configured' || firstStatus?.overallStatus === 'not_configured')
+        ? firstExternal
+        : null;
     setWizardMode(unfinished ? 'edit' : 'add');
     setWizardSource(unfinished);
     setWizardInitialStep(1);
@@ -179,7 +243,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
               : 'error',
         title: `Test of "${source.name}" ${TEST_RESULT[res.overallStatus] ?? res.overallStatus}`,
       });
-      await loadData();
+      await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -210,7 +274,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
           description: `${res.usersCreated} added, ${res.usersUpdated} updated, ${res.usersOffboarded} offboarded.`,
         });
       }
-      if (!dryRun) await loadData();
+      if (!dryRun) await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -227,7 +291,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
     try {
       await updateIdpSource(source.sourceId, { isPrimary: true });
       pushToast({ variant: 'success', title: `"${source.name}" is now the primary source` });
-      await loadData();
+      await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -246,7 +310,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
       setSourceToRemove(null);
       if (inlineTestResult?.sourceId === src.sourceId) setInlineTestResult(null);
       pushToast({ variant: 'info', title: `Removed "${src.name}"` });
-      await loadData();
+      await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -273,7 +337,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
             ? 'Create a token next and paste it into your identity provider.'
             : SCIM_UNREACHABLE_TEXT,
       });
-      await loadData();
+      await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -296,7 +360,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
         title: `New token for ${source.name}`,
         description: 'Copy it now. You cannot see it again.',
       });
-      await loadData();
+      await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -331,9 +395,9 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
       <LoadError what="Sign-in settings" detail={error} onRetry={() => void loadData()} />
     ) : (
       <div className="space-y-[18px]" aria-busy="true">
+        <Skeleton className="h-[220px] w-full rounded-2xl" />
         <Skeleton className="h-[190px] w-full rounded-2xl" />
         <Skeleton className="h-[374px] w-full rounded-2xl" />
-        <Skeleton className="h-[180px] w-full rounded-2xl" />
       </div>
     );
   }
@@ -347,9 +411,59 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
   // Without the right to read laptops and keys, their cards are left out. Zero would be wrong.
   const showDevices = summary.data?.devicesAndKeysVisible !== false;
   const teamName = (id: string) => allTeamsFlat.find((t) => t.teamId === id)?.name ?? id;
+  const testedBannerSource = activeSsoBanner?.sourceId
+    ? sources.find((s) => s.sourceId === activeSsoBanner.sourceId) ?? null
+    : null;
 
   return (
     <div className="space-y-[18px]" data-testid="identity-page">
+      {activeSsoBanner ? (
+        <Notice
+          tone={activeSsoBanner.status === 'pass' ? 'good' : 'bad'}
+          icon={activeSsoBanner.status === 'pass' ? CircleCheck : CircleAlert}
+          role={activeSsoBanner.status === 'pass' ? 'status' : 'alert'}
+          testId="sso-test-return-banner"
+          action={
+            <button
+              type="button"
+              aria-label="Dismiss SSO test result"
+              data-testid="btn-dismiss-sso-test-banner"
+              onClick={dismissSsoBanner}
+              className="grid size-8 shrink-0 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink"
+            >
+              <X className="size-4" aria-hidden="true" />
+            </button>
+          }
+        >
+          {activeSsoBanner.status === 'pass' ? (
+            <>
+              <strong className="block font-semibold">
+                Live SSO sign-in verified
+                {testedBannerSource ? ` for ${testedBannerSource.name}` : ''}
+              </strong>
+              <span className="text-mid">
+                {activeSsoBanner.verifiedEmail
+                  ? `Verified live organization admin authentication as ${activeSsoBanner.verifiedEmail}. `
+                  : 'Verified live organization admin authentication. '}
+                Your active session was preserved and this provider is ready for IdP-Only cutover.
+              </span>
+            </>
+          ) : (
+            <>
+              <strong className="block font-semibold">
+                Live SSO sign-in test failed
+                {testedBannerSource ? ` for ${testedBannerSource.name}` : ''}
+              </strong>
+              <span className="text-mid">
+                {activeSsoBanner.reason
+                  ? `Provider reported: ${activeSsoBanner.reason.replace(/_/g, ' ')}. Check your redirect or ACS URL, client secret, or certificate and try again.`
+                  : 'The identity provider did not complete verification. Check your configuration and try again.'}
+              </span>
+            </>
+          )}
+        </Notice>
+      ) : null}
+
       {needsAttention ? (
         <Notice
           tone="warn"
@@ -386,6 +500,18 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
       ) : null}
 
       <Grid>
+        <AuthPostureCard
+          readiness={readiness}
+          readinessError={readinessError}
+          status={status}
+          sources={sortedSources}
+          activeRoleMode={activeRoleMode}
+          allowBootstrapRecovery={allowBootstrapRecovery}
+          canManageIdentity={canManageIdentity}
+          onConnectIdp={openConnectWizard}
+          onRefresh={refreshAll}
+        />
+
         <SignInPath
           status={status}
           sources={sources}
@@ -455,7 +581,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
           lastSyncResult={lastSyncResult}
           onOpenPreview={() => setDryRunDrawerOpen(true)}
           onRunSync={handleRunSync}
-          onRefreshAll={loadData}
+          onRefreshAll={refreshAll}
         />
         <SyncRulesCard
           status={status}
@@ -464,7 +590,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
           hasExternalSource={hasExternalSource}
           canManageIdentity={canManageIdentity}
           offboardWarning={status.directorySync.lastOffboardSkippedReason ?? lastSyncResult?.offboardSkippedReason ?? null}
-          onRefreshAll={loadData}
+          onRefreshAll={refreshAll}
           onAddSource={() => {
             setEditingSource(null);
             setSourceDrawerOpen(true);
@@ -475,7 +601,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
           allTeamsFlat={allTeamsFlat}
           conflictCount={conflictCount}
           canManageIdentity={canManageIdentity}
-          onRefreshAll={loadData}
+          onRefreshAll={refreshAll}
         />
         <FoldCard
           testId="disclosure-partner-federation"
@@ -495,7 +621,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
             defaultTeamId={config?.defaultTeamId ?? null}
             canManagePartners={canManageIdentity}
             capabilities={capabilities}
-            onRefresh={loadData}
+            onRefresh={refreshAll}
           />
         </FoldCard>
       </Grid>
@@ -523,7 +649,7 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
         allTeamsFlat={allTeamsFlat}
         status={status}
         onClose={() => setWizardOpen(false)}
-        onApplied={() => loadData()}
+        onApplied={refreshAll}
       />
 
       {/* Edit / Add source drawer */}
@@ -534,8 +660,9 @@ export function AccessSignInView({ connectWizardRequestNonce }: { connectWizardR
         defaultRoleMode={activeRoleMode}
         scimBaseUrl={scimBaseUrl}
         canAddSaml={canAddSaml}
+        localAuthEnabled={localAuthEnabled}
         onClose={() => setSourceDrawerOpen(false)}
-        onSaved={() => loadData()}
+        onSaved={refreshAll}
       />
 
       {/* Remove source confirmation dialog */}

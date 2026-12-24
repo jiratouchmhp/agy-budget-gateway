@@ -39,7 +39,7 @@ interface OnboardingWizardPageProps {
 
 export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: OnboardingWizardPageProps) {
   const { pushToast } = useToast();
-  const { reloadTree } = useSession();
+  const { reloadTree, refresh: refreshSession, localAuthEnabled: sessionLocalAuthEnabled } = useSession();
 
   const [status, setStatus] = useState<OnboardingStatusResponse | null>(null);
   const [loadProblem, setLoadProblem] = useState<string | null>(null);
@@ -49,16 +49,27 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
   const heading = useRef<HTMLHeadingElement>(null);
 
   const authMode = status?.capabilities?.authMode;
+  const iapProtected = Boolean(status?.capabilities?.iapProtected || authMode === 'gcp_identity');
+  const localAuthEnabled =
+    typeof status?.capabilities?.localAuthEnabled === 'boolean'
+      ? status.capabilities.localAuthEnabled
+      : sessionLocalAuthEnabled;
   const teams = status?.hierarchySummary?.teams ?? [];
   // The first two hooks need each other: a sign-in test finds groups, and roles depend on the provider.
   const showGroups = useRef<(groups: Parameters<ReturnType<typeof useRolesStep>['showGroups']>[0]) => void>(() => {});
-  const signIn = useSignInStep({ authMode, setProblem, onGroupsFound: (groups) => showGroups.current(groups) });
+  const signIn = useSignInStep({
+    authMode,
+    localAuthEnabled,
+    iapProtected,
+    setProblem,
+    onGroupsFound: (groups) => showGroups.current(groups),
+  });
   const { form } = signIn;
   const local = isStandaloneProvider(form.activeProvider);
   const roles = useRolesStep({ activeProvider: form.activeProvider, teams, setProblem });
   showGroups.current = roles.showGroups;
   const budgets = useBudgetStep({ setProblem });
-  const canRetirePassword = authMode !== 'gcp_identity';
+  const canRetirePassword = !iapProtected && authMode !== 'gcp_identity';
   const people = usePeopleStep({
     open: step === 4 && status !== null,
     signIn: form,
@@ -121,7 +132,11 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
     const done = await signIn.save(roles.mode);
     if (!done) return;
     setStepsDone(done);
-    pushToast({ variant: 'success', title: 'Sign-in saved', description: formatIdpProviderLabel(form.activeProvider) });
+    pushToast({
+      variant: 'success',
+      title: 'Sign-in saved',
+      description: local ? 'Platform sign-in' : formatIdpProviderLabel(form.activeProvider),
+    });
     goTo(2);
   }
 
@@ -151,7 +166,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
   async function finish() {
     if (!(await people.finish())) return;
     pushToast({ variant: 'success', title: 'Setup complete', description: 'You can change everything later in Settings.' });
-    void reloadTree();
+    await Promise.all([reloadTree(), refreshSession()]);
     await onCompleted();
   }
 
@@ -161,7 +176,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
   const steps = {
     done: Object.fromEntries(STEPS.map((s) => [s.step, finishedBefore || Boolean(stepsDone[String(s.step)])])) as Record<WizardStep, boolean>,
     summary: {
-      1: formatIdpProviderLabel(form.activeProvider),
+      1: local ? 'Platform sign-in' : formatIdpProviderLabel(form.activeProvider),
       2: `${formatCurrency(Number(budgets.form.orgCap) || 0, 0)} a month, ${budgets.teams.length} ${budgets.teams.length === 1 ? 'team' : 'teams'}`,
       3: !local && roles.mode === 'idp_group_mapped' ? `${roles.rules.length} group ${roles.rules.length === 1 ? 'rule' : 'rules'}` : 'Set in this console',
       4: `${activePeople.toLocaleString('en-US')} ${activePeople === 1 ? 'person' : 'people'}`,
@@ -227,12 +242,15 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
             <SetupStepIdp
               formId={FORM_ID}
               authMode={authMode}
+              localAuthEnabled={localAuthEnabled}
+              iapProtected={iapProtected}
               signIn={signIn}
               onCitizenPreset={citizenPreset}
               serviceAccountEmail={
                 signIn.testResult?.controlPlaneServiceAccountEmail ?? status.capabilities?.controlPlaneServiceAccountEmail ?? null
               }
               redirectUri={`${origin}/api/v1/auth/oidc/callback`}
+              origin={origin}
               allowedDomains={status.capabilities?.selfServeAllowedDomains ?? []}
               onSave={() => void saveSignIn()}
             />

@@ -8,37 +8,42 @@ for extra_bin in "${HOME}/.local/bin" "${HOME}/.antigravity/bin" "${HOME}/google
 done
 
 MODE_DOCTOR="false"; NON_INTERACTIVE="false"; AUTO_YES="false"; DRY_RUN="false"
-STARTER_MODE="false"; BOOTSTRAP_SKIP_WIZARD="false"
+STARTER_MODE="false"; BOOTSTRAP_SKIP_WIZARD="false"; ALLOW_BOOTSTRAP_RECOVERY="false"
 ENV_NAME=""; PROJECT_ID=""; REGION=""; MODEL_ARMOR_LOCATION=""; AUTH_MODE=""; IDP_PROVIDER=""
 ORG_NAME=""; MONTHLY_CAP=""; DOMAIN=""; GCP_CUSTOMER_ID=""
 OIDC_ISSUER=""; OIDC_CLIENT_ID=""; ENTRA_TENANT_ID=""
 OIDC_CLIENT_SECRET_INITIAL="${OIDC_CLIENT_SECRET_INITIAL:-}"
-SIZING=""; ACCESS_MODE=""; IAP_MEMBERS=""; ALLOWED_DOMAINS=""; ADMIN_EMAIL=""
+IDP_CLIENT_SECRET_IDS=""
+SIZING=""; ACCESS_MODE=""; ENABLE_CONTROL_PLANE_IAP=""; IAP_MEMBERS=""; ALLOWED_DOMAINS=""; ADMIN_EMAIL=""
 
 usage() {
   cat <<'EOF'
 Usage: ./setup.sh [--doctor | --starter | --non-interactive OPTIONS]
   --doctor                     Check deploy prerequisites (exit 0 if ready, 1 if missing required tools)
-  --starter                    Quick Starter: ask only for GCP Project ID, Region, and Admin Email
-                               (AUTH_MODE=local_pilot, SEED_MODE=bootstrap, BOOTSTRAP_SKIP_WIZARD=true,
-                                MODE=multi_device, zero mock data, no Workspace Console prerequisite)
-  --gcp-identity               Shortcut for --auth-mode gcp_identity --idp-provider gcp_cloud_identity
-  --oidc                       Shortcut for --auth-mode oidc_sso
+  --starter                    Quick Starter (Platform Auth First): ask only for GCP Project ID, Region,
+                               and Admin Email (AUTH_MODE=local_pilot, IDP_PROVIDER=standalone_local,
+                               ENABLE_CONTROL_PLANE_IAP=false, BOOTSTRAP_SKIP_WIZARD=true, MODE=multi_device)
+  --gcp-identity               Opt-in shortcut for --auth-mode gcp_identity --idp-provider gcp_cloud_identity --enable-iap
+  --oidc                       Opt-in shortcut for --auth-mode oidc_sso (Day-0 OIDC SSO)
   --dry-run                    Print planned deploy.env and bootstrap summary without writing files
   --non-interactive            Generate environments/<env>/{deploy.env,bootstrap.json} without prompts
+                               (defaults to Platform Auth First: local_pilot + standalone_local + IAP off)
   --env <name>                 Environment name: pilot, staging, prod (default: pilot)
   --project <id>               GCP Project ID (required in --non-interactive)
   --region <region>            GCP Region (default: us-central1)
   --model-armor-location <loc> Model Armor / DLP location (auto-mapped for APAC regions if omitted)
-  --auth-mode <mode>           gcp_identity | oidc_sso | local_pilot
-  --idp-provider <p>           gcp_cloud_identity | entra_id | generic_oidc | standalone_local
+  --auth-mode <mode>           local_pilot (default) | oidc_sso | gcp_identity
+  --idp-provider <p>           standalone_local (default) | gcp_cloud_identity | entra_id | generic_oidc | saml_sso
   --org-name <name>            Organization display name (default: Enterprise AI Platform)
   --monthly-cap <usd>          Monthly USD budget cap (default: 5000)
   --domain <domain>            Corporate email domain (e.g. company.com)
   --gcp-customer-id <id>       Cloud Identity Customer ID (e.g. C01234567)
   --entra-tenant-id <uuid>     Microsoft Entra ID Tenant GUID
   --oidc-issuer <url>          OIDC Issuer URL          --oidc-client-id <id>   OIDC Client ID
-  --sizing <pilot|ha_prod>     Sizing (default: pilot)  --access-mode <mode>    multi_device | internal_vpc
+  --idp-secret-ids <csv>       Optional customer-managed agy-idp-*/agy-oidc-* Secret Manager IDs
+  --sizing <pilot|ha_prod>     Sizing (default: pilot)  --access-mode <mode>    multi_device (default) | internal_vpc
+  --enable-iap                 Opt in to Google Cloud Run built-in IAP on Control Plane
+  --disable-iap                Keep Cloud Run IAP disabled (default)
   --iap-members <csv>          IAP principals           --allowed-domains <csv> Local self-reg domains
   --admin-email <email>        Initial platform admin email
   --skip-wizard                Land directly in Admin Console on first login (BOOTSTRAP_SKIP_WIZARD=true)
@@ -49,10 +54,12 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --doctor)          MODE_DOCTOR="true"; shift ;;
-    --starter)         STARTER_MODE="true"; AUTH_MODE="local_pilot"; IDP_PROVIDER="standalone_local"; BOOTSTRAP_SKIP_WIZARD="true"; shift ;;
-    --gcp-identity)    AUTH_MODE="gcp_identity"; IDP_PROVIDER="gcp_cloud_identity"; shift ;;
-    --oidc)            AUTH_MODE="oidc_sso"; shift ;;
+    --starter)         STARTER_MODE="true"; AUTH_MODE="local_pilot"; IDP_PROVIDER="standalone_local"; ENABLE_CONTROL_PLANE_IAP="false"; BOOTSTRAP_SKIP_WIZARD="true"; shift ;;
+    --gcp-identity)    AUTH_MODE="gcp_identity"; IDP_PROVIDER="gcp_cloud_identity"; ENABLE_CONTROL_PLANE_IAP="true"; shift ;;
+    --oidc)            AUTH_MODE="oidc_sso"; ENABLE_CONTROL_PLANE_IAP="false"; shift ;;
     --skip-wizard)     BOOTSTRAP_SKIP_WIZARD="true"; shift ;;
+    --enable-iap)      ENABLE_CONTROL_PLANE_IAP="true"; shift ;;
+    --disable-iap)     ENABLE_CONTROL_PLANE_IAP="false"; shift ;;
     --dry-run)         DRY_RUN="true"; shift ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
     --env)             ENV_NAME="${2:?Missing --env}"; shift 2 ;;
@@ -68,6 +75,7 @@ while [[ $# -gt 0 ]]; do
     --entra-tenant-id) ENTRA_TENANT_ID="${2:?Missing --entra-tenant-id}"; shift 2 ;;
     --oidc-issuer)     OIDC_ISSUER="${2:?Missing --oidc-issuer}"; shift 2 ;;
     --oidc-client-id)  OIDC_CLIENT_ID="${2:?Missing --oidc-client-id}"; shift 2 ;;
+    --idp-secret-ids)  IDP_CLIENT_SECRET_IDS="${2:?Missing --idp-secret-ids}"; shift 2 ;;
     --sizing)          SIZING="${2:?Missing --sizing}"; shift 2 ;;
     --access-mode)     ACCESS_MODE="${2:?Missing --access-mode}"; shift 2 ;;
     --iap-members)     IAP_MEMBERS="${2:?Missing --iap-members}"; shift 2 ;;
@@ -156,8 +164,8 @@ run_doctor || exit 1
 if [[ "${MODE_DOCTOR}" == "true" ]]; then exit 0; fi
 echo ""
 
-# Best-effort Cloud Identity Customer ID discovery when needed (never fatal; skipped in --starter mode)
-if [[ "${STARTER_MODE}" != "true" && -z "${GCP_CUSTOMER_ID}" && ( "${NON_INTERACTIVE}" != "true" || "${AUTH_MODE:-gcp_identity}" == "gcp_identity" ) ]] && command -v gcloud >/dev/null 2>&1; then
+# Best-effort Cloud Identity Customer ID discovery only when needed (skipped for Platform-Auth-First)
+if [[ "${STARTER_MODE}" != "true" && -z "${GCP_CUSTOMER_ID}" && ( "${NON_INTERACTIVE}" != "true" || "${AUTH_MODE:-local_pilot}" == "gcp_identity" ) ]] && command -v gcloud >/dev/null 2>&1; then
   DETECTED_CUSTOMER_ID="$(gcloud organizations list --format='value(owner.directoryCustomerId)' --quiet 2>/dev/null | awk 'NF{print $1; exit}' || true)"
 fi
 if [[ "${DETECTED_ACCOUNT}" == *"@"* && "${DETECTED_ACCOUNT}" != *"gserviceaccount.com" ]]; then
@@ -172,9 +180,9 @@ ask() {
 
 if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
   if [[ "${STARTER_MODE}" == "true" ]]; then
-    echo "Antigravity Enterprise Budget Gateway — Quick Starter Setup"
+    echo "Antigravity Enterprise Budget Gateway — Platform Auth First Quick Starter"
     echo "============================================================"
-    echo "Zero fake data, zero Workspace Console prerequisite. Add local users or connect IdP later in UI."
+    echo "Zero fake data, zero IdP/IAP prereqs. Forced first-login password rotation + 2FA; connect OIDC/SAML IdP later in UI."
     echo ""
     PROJECT_ID="$(ask "1. Target GCP Project ID" "${PROJECT_ID:-${DETECTED_PROJECT}}")"
     REGION="$(ask "2. Primary GCP Region" "${REGION:-us-central1}")"
@@ -182,6 +190,7 @@ if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
     ENV_NAME="${ENV_NAME:-pilot}"
     AUTH_MODE="local_pilot"
     IDP_PROVIDER="standalone_local"
+    ENABLE_CONTROL_PLANE_IAP="false"
     BOOTSTRAP_SKIP_WIZARD="true"
     SIZING="${SIZING:-pilot}"
     ACCESS_MODE="${ACCESS_MODE:-multi_device}"
@@ -192,26 +201,28 @@ if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
     PROJECT_ID="$(ask "2. Target GCP Project ID" "${PROJECT_ID:-${DETECTED_PROJECT}}")"
     REGION="$(ask "   Primary GCP Region" "${REGION:-us-central1}")"
     echo "3. Control Plane Authentication Mode:"
-    echo "   1) Quick Starter — Ready admin login, add local users or connect IdP later in UI"
-    echo "   2) gcp_identity  — Google Cloud Identity / Workspace (Cloud Run IAP)"
-    echo "   3) oidc_sso      — Microsoft Entra ID / Okta / Generic OIDC"
-    echo "   4) local_pilot   — Standalone local accounts (custom domains / invite code)"
+    echo "   1) Platform Auth First (Recommended) — Zero IdP/IAP prereqs; connect OIDC/SAML IdP & switch to IdP-Only in UI"
+    echo "   2) gcp_identity (IAP Opt-In)         — Google Cloud Identity / Workspace behind Cloud Run IAP"
+    echo "   3) oidc_sso (Day-0 OIDC)             — Microsoft Entra ID / Okta / Generic OIDC on Day 0"
+    echo "   4) local_pilot (Custom Setup)        — Platform Auth with custom sizing, ingress, or domain rules"
     case "$(ask "   Select auth mode [1-4]" "1")" in
       1|starter)
         STARTER_MODE="true"
         AUTH_MODE="local_pilot"
         IDP_PROVIDER="standalone_local"
+        ENABLE_CONTROL_PLANE_IAP="false"
         BOOTSTRAP_SKIP_WIZARD="true"
         ADMIN_EMAIL="$(ask "   Initial Admin Email" "${ADMIN_EMAIL:-${DETECTED_ACCOUNT:-admin@local.dev}}")"
         SIZING="${SIZING:-pilot}"
         ACCESS_MODE="${ACCESS_MODE:-multi_device}" ;;
-      2|gcp_identity) AUTH_MODE="gcp_identity"; IDP_PROVIDER="gcp_cloud_identity" ;;
+      2|gcp_identity) AUTH_MODE="gcp_identity"; IDP_PROVIDER="gcp_cloud_identity"; ENABLE_CONTROL_PLANE_IAP="true" ;;
       3|oidc_sso)
         AUTH_MODE="oidc_sso"
+        ENABLE_CONTROL_PLANE_IAP="false"
         if [[ "$(ask "   OIDC provider: 1) Entra ID  2) Okta/Generic OIDC [1-2]" "1")" == "2" ]]; then
           IDP_PROVIDER="generic_oidc"
         else IDP_PROVIDER="entra_id"; fi ;;
-      4|local_pilot|self_serve) AUTH_MODE="local_pilot"; IDP_PROVIDER="standalone_local" ;;
+      4|local_pilot|self_serve) AUTH_MODE="local_pilot"; IDP_PROVIDER="standalone_local"; ENABLE_CONTROL_PLANE_IAP="false" ;;
       *) echo "ERROR: Invalid auth mode selection." >&2; exit 1 ;;
     esac
     if [[ "${STARTER_MODE}" != "true" ]]; then
@@ -248,12 +259,19 @@ if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
 fi
 
 ENV_NAME="${ENV_NAME:-pilot}"; PROJECT_ID="${PROJECT_ID:-${DETECTED_PROJECT}}"; REGION="${REGION:-us-central1}"
-AUTH_MODE="${AUTH_MODE:-gcp_identity}"; SIZING="${SIZING:-pilot}"; ACCESS_MODE="${ACCESS_MODE:-multi_device}"
+AUTH_MODE="${AUTH_MODE:-local_pilot}"; SIZING="${SIZING:-pilot}"; ACCESS_MODE="${ACCESS_MODE:-multi_device}"
 ORG_NAME="${ORG_NAME:-Enterprise AI Platform}"; MONTHLY_CAP="${MONTHLY_CAP:-5000}"
-if [[ "${STARTER_MODE}" == "true" ]]; then
+if [[ "${STARTER_MODE}" == "true" || "${AUTH_MODE}" == "local_pilot" || "${AUTH_MODE}" == "self_serve" ]]; then
   ADMIN_EMAIL="${ADMIN_EMAIL:-${DETECTED_ACCOUNT:-admin@local.dev}}"
 else
   ADMIN_EMAIL="${ADMIN_EMAIL:-${DETECTED_ACCOUNT}}"
+fi
+if [[ -z "${ENABLE_CONTROL_PLANE_IAP}" ]]; then
+  if [[ "${AUTH_MODE}" == "gcp_identity" && "${ACCESS_MODE}" == "multi_device" ]]; then
+    ENABLE_CONTROL_PLANE_IAP="true"
+  else
+    ENABLE_CONTROL_PLANE_IAP="false"
+  fi
 fi
 
 resolve_model_armor_location() {
@@ -313,8 +331,8 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   echo "  PROJECT_ID=${PROJECT_ID}"
   echo "  REGION=${REGION} (MODEL_ARMOR_LOCATION=${MODEL_ARMOR_LOCATION})"
   echo "  MODE=${ACCESS_MODE}  SIZING=${SIZING}"
-  echo "  AUTH_MODE=${AUTH_MODE}  IDP_PROVIDER=${IDP_PROVIDER}"
-  echo "  SEED_MODE=bootstrap  BOOTSTRAP_SKIP_WIZARD=${BOOTSTRAP_SKIP_WIZARD}"
+  echo "  AUTH_MODE=${AUTH_MODE}  IDP_PROVIDER=${IDP_PROVIDER}  ENABLE_CONTROL_PLANE_IAP=${ENABLE_CONTROL_PLANE_IAP}"
+  echo "  SEED_MODE=bootstrap  BOOTSTRAP_SKIP_WIZARD=${BOOTSTRAP_SKIP_WIZARD}  ALLOW_BOOTSTRAP_RECOVERY=${ALLOW_BOOTSTRAP_RECOVERY}"
   echo "  ADMIN_USER_EMAIL=${ADMIN_EMAIL}"
   echo "  TEMPLATE=${TEMPLATE_FILE}"
   echo "  OUTPUTS=${DEPLOY_ENV_OUT}, ${BOOTSTRAP_OUT}"
@@ -363,15 +381,18 @@ ENV_NAME=$(sh_q "${ENV_NAME}")
 MODE=$(sh_q "${ACCESS_MODE}")
 AUTH_MODE=$(sh_q "${AUTH_MODE}")
 IDP_PROVIDER=$(sh_q "${IDP_PROVIDER}")
+ENABLE_CONTROL_PLANE_IAP=$(sh_q "${ENABLE_CONTROL_PLANE_IAP}")
 SIZING=$(sh_q "${SIZING}")
 SEED_MODE='bootstrap'
 BOOTSTRAP_SKIP_WIZARD=$(sh_q "${BOOTSTRAP_SKIP_WIZARD}")
+ALLOW_BOOTSTRAP_RECOVERY=$(sh_q "${ALLOW_BOOTSTRAP_RECOVERY}")
 BOOTSTRAP_CONFIG=$(sh_q "environments/${ENV_NAME}/bootstrap.json")
 ADMIN_USER_EMAIL=$(sh_q "${ADMIN_EMAIL}")
 GCP_DIRECTORY_CUSTOMER_ID=$(sh_q "${GCP_CUSTOMER_ID}")
 IAP_MEMBERS=$(sh_q "${IAP_MEMBERS}")
 OIDC_ISSUER_URL=$(sh_q "${OIDC_ISSUER}")
 OIDC_CLIENT_ID=$(sh_q "${OIDC_CLIENT_ID}")
+IDP_CLIENT_SECRET_IDS=$(sh_q "${IDP_CLIENT_SECRET_IDS}")
 ALLOWED_DOMAINS=$(sh_q "${ALLOWED_DOMAINS}")
 SELF_SERVE_REQUIRE_INVITE_CODE='false'
 ENABLE_CONSOLE_SOC_AUDIT_VIEWER='true'
@@ -415,12 +436,12 @@ if [[ "${AUTH_MODE}" == "oidc_sso" ]]; then
     echo "  gcloud run services update agy-control-plane-${ENV_NAME} --region=${REGION} --project=${PROJECT_ID} --update-labels=secret-rev=\$(date +%s)"
   fi
 fi
-if [[ "${STARTER_MODE}" == "true" ]]; then
+if [[ "${AUTH_MODE}" == "local_pilot" || "${AUTH_MODE}" == "self_serve" ]]; then
   echo ""
-  echo "Quick Starter mode enabled (SEED_MODE=bootstrap, BOOTSTRAP_SKIP_WIZARD=true, zero mock data)."
-  echo "After deploy, fetch your ready admin password from Secret Manager and sign in as ${ADMIN_EMAIL}:"
+  echo "Platform Auth First enabled (AUTH_MODE=local_pilot, IDP_PROVIDER=standalone_local, IAP=false, self-registration=false)."
+  echo "After deploy, fetch your one-time bootstrap password from Secret Manager and sign in as ${ADMIN_EMAIL}:"
   echo "  gcloud secrets versions access latest --secret=agy-bootstrap-admin-password-${ENV_NAME} --project=${PROJECT_ID}"
-  echo "Add local users under Budgets -> People or connect a corporate IdP anytime under Access -> Identity & SSO."
+  echo "First sign-in prompts for password rotation (plus optional TOTP 2FA). Connect Google Workspace, Entra ID, Okta, ThaID, or SAML 2.0 anytime under Identity and access -> Sign-in, then switch to IdP-Only."
 fi
 echo ""
 echo "Next steps:"

@@ -7,9 +7,11 @@ import {
   type InboxCounts,
   type OpsCapabilities,
   type PortalWhoAmIResponse,
+  type PublicLoginMethodsResponse,
   type UserRole,
 } from '@agy/shared';
 import {
+  getAuthMethods,
   getCapabilities,
   getHealth,
   getHierarchy,
@@ -72,9 +74,21 @@ const OnboardingWizardPage = lazy(() =>
 const AuthGatePage = lazy(() =>
   import('./pages/AuthGatePage').then((m) => ({ default: m.AuthGatePage })),
 );
+const PasswordRotationScreen = lazy(() =>
+  import('./components/auth/PasswordRotationScreen').then((m) => ({
+    default: m.PasswordRotationScreen,
+  })),
+);
 const DeviceApprovalCard = lazy(() =>
   import('./components/DeviceApprovalCard').then((m) => ({ default: m.DeviceApprovalCard })),
 );
+
+function hasBreakGlassQueryFlag(): boolean {
+  const val = (new URLSearchParams(window.location.search).get('breakglass') ?? '')
+    .trim()
+    .toLowerCase();
+  return val === '1' || val === 'true';
+}
 
 const INBOX_REFRESH_MS = 60_000;
 
@@ -144,6 +158,7 @@ interface Boot {
   capabilities: OpsCapabilities;
   whoAmI: PortalWhoAmIResponse;
   health: HealthResponse | null;
+  authMethods: PublicLoginMethodsResponse | null;
 }
 
 function Console() {
@@ -156,6 +171,7 @@ function Console() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [breakGlassRequested, setBreakGlassRequested] = useState(hasBreakGlassQueryFlag);
   const [device, setDevice] = useState<DeviceApprovalRequest | null>(readDeviceApproval);
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
   const [treeError, setTreeError] = useState<string | null>(null);
@@ -169,18 +185,23 @@ function Console() {
     if (showSpinner) setBooting(true);
     setBootError(null);
     try {
-      const [capabilities, whoAmI, health] = await Promise.all([
+      const [capabilities, whoAmI, health, authMethods] = await Promise.all([
         getCapabilities(),
         getPortalWhoAmI(),
         getHealth().catch(() => null),
+        getAuthMethods().catch(() => null),
       ]);
       setActiveDisplayCurrency(capabilities.displayCurrency, capabilities.exchangeRateToUsd);
       let finished = whoAmI.onboardingCompleted ?? capabilities.onboardingCompleted;
-      if (whoAmI.authenticated && whoAmI.user?.role === 'org_admin') {
+      if (
+        whoAmI.authenticated &&
+        whoAmI.user?.role === 'org_admin' &&
+        whoAmI.user.mustChangePassword !== true
+      ) {
         finished = (await getOnboardingStatus().catch(() => null))?.completed ?? finished;
       }
       setSetupFinished(finished);
-      setBoot({ capabilities, whoAmI, health });
+      setBoot({ capabilities, whoAmI, health, authMethods });
     } catch (err) {
       setBootError(err instanceof Error ? err.message : 'The console could not reach its server.');
     } finally {
@@ -196,20 +217,29 @@ function Console() {
 
   const capabilities = boot?.capabilities ?? null;
   const whoAmI = boot?.whoAmI ?? null;
+  const authMethods = boot?.authMethods ?? null;
   const signedIn = whoAmI?.authenticated ?? false;
   const unenrolled = signedIn && whoAmI?.authSource === 'iap' && !whoAmI.user;
   const openDevelopment = !signedIn && capabilities?.authMode === 'dev_open';
   const role: UserRole | null = openDevelopment ? 'org_admin' : (whoAmI?.user?.role ?? null);
 
+  const breakGlassAvailable = Boolean(
+    authMethods?.breakGlassAvailable ?? capabilities?.allowBootstrapRecovery,
+  );
+  const iapBreakGlass =
+    !signedIn && capabilities?.authMode === 'gcp_identity' && breakGlassAvailable && breakGlassRequested;
   const needsSignIn =
     !signedIn &&
     (capabilities?.authMode === 'oidc_sso' ||
       capabilities?.authMode === 'local_pilot' ||
-      capabilities?.authMode === 'self_serve');
-  const needsIap = !signedIn && capabilities?.authMode === 'gcp_identity';
+      capabilities?.authMode === 'self_serve' ||
+      iapBreakGlass);
+  const needsIap = !signedIn && capabilities?.authMode === 'gcp_identity' && !iapBreakGlass;
   const accessPending =
     unenrolled && (capabilities?.unmappedUserPolicy === 'deny' || !whoAmI?.canSelfEnroll);
-  const ready = Boolean(boot) && !needsSignIn && !needsIap && !accessPending;
+  const mustChangePassword = signedIn && !unenrolled && whoAmI?.user?.mustChangePassword === true;
+  const ready =
+    Boolean(boot) && !needsSignIn && !needsIap && !accessPending && !mustChangePassword;
   const approvingDevice = ready && signedIn && !unenrolled && device !== null;
 
   const access = useMemo<AccessContext>(
@@ -289,7 +319,9 @@ function Console() {
   }, [route, allowedRoute, navigate, pushToast]);
 
   useEffect(() => {
-    if (approvingDevice) {
+    if (mustChangePassword) {
+      document.title = 'Update your password · Antigravity FinOps';
+    } else if (approvingDevice) {
       document.title = 'Approve a device · Antigravity FinOps';
     } else if (ready && allowedRoute) {
       const view = PAGES[allowedRoute.page].views.find((v) => v.id === activeView(allowedRoute));
@@ -298,7 +330,7 @@ function Console() {
     } else {
       document.title = 'Antigravity FinOps';
     }
-  }, [approvingDevice, ready, allowedRoute]);
+  }, [mustChangePassword, approvingDevice, ready, allowedRoute]);
 
   useEffect(() => {
     if (!usesConsole) return;
@@ -314,6 +346,8 @@ function Console() {
 
   async function handleSignedIn(session: AuthSessionResponse) {
     setSetupFinished(session.onboardingCompleted);
+    setBreakGlassRequested(false);
+    setDevice(readDeviceApproval());
     await load(false);
   }
 
@@ -324,6 +358,7 @@ function Console() {
     } finally {
       setSigningOut(false);
       setSetupOpen(false);
+      setBreakGlassRequested(false);
       setTree(null);
       setInboxCounts(null);
       setInboxSettled(false);
@@ -336,8 +371,14 @@ function Console() {
   const canRunSetup = can.canManageIdentityAndSync;
   const session = useMemo<Session | null>(() => {
     if (!boot) return null;
+    const resolvedLocalAuthEnabled =
+      boot.capabilities.localAuthEnabled ??
+      boot.authMethods?.localAuthEnabled ??
+      !boot.capabilities.bootstrapAdminRetired;
     return {
       ...boot,
+      authMethod: boot.whoAmI.authMethod ?? null,
+      localAuthEnabled: resolvedLocalAuthEnabled,
       role: access.role,
       can,
       access,
@@ -397,11 +438,28 @@ function Console() {
   } else if (needsSignIn) {
     screen = (
       <Suspense fallback={loading}>
-        <AuthGatePage capabilities={capabilities} onAuthenticated={handleSignedIn} />
+        <AuthGatePage
+          capabilities={capabilities}
+          authMethods={authMethods}
+          onAuthenticated={handleSignedIn}
+          onExitBreakGlass={() => setBreakGlassRequested(false)}
+        />
       </Suspense>
     );
   } else if (needsIap) {
-    screen = <IapSignInRequiredScreen onRetry={() => void load(true)} />;
+    screen = (
+      <IapSignInRequiredScreen
+        onRetry={() => void load(true)}
+        breakGlassAvailable={breakGlassAvailable}
+        onOpenBreakGlass={() => {
+          setBreakGlassRequested(true);
+          const url = new URL(window.location.href);
+          url.pathname = '/login';
+          url.searchParams.set('breakglass', '1');
+          window.history.replaceState({}, '', url.toString());
+        }}
+      />
+    );
   } else if (accessPending) {
     screen = (
       <AccessPendingScreen
@@ -409,6 +467,19 @@ function Console() {
         provider={capabilities.activeIdpProvider ?? 'gcp_cloud_identity'}
         onRetry={() => void load(true)}
       />
+    );
+  } else if (mustChangePassword) {
+    screen = (
+      <Suspense fallback={loading}>
+        <PasswordRotationScreen
+          email={session.email ?? ''}
+          displayName={whoAmI?.user?.displayName ?? null}
+          isAdmin={whoAmI?.user?.role === 'org_admin'}
+          mfaEnabled={Boolean(whoAmI?.user?.mfaEnabled)}
+          onCompleted={() => void load(false)}
+          onSignOut={() => void handleSignOut()}
+        />
+      </Suspense>
     );
   } else if (approvingDevice && device) {
     screen = (

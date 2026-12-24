@@ -247,8 +247,61 @@ function pickParamsCI(
   return out;
 }
 
+export const DEVICE_APPROVAL_PATH = '/device';
+export const LOGIN_PATH = '/login';
+
+function normalizePathSegment(pathname: string): string {
+  const trimmed = pathname.trim().replace(/\/+$/, '');
+  return trimmed ? trimmed.toLowerCase() : '/';
+}
+
+/** True when the address is the `/device` workstation approval alias or legacy `/?mode=approve-device`. */
+export function isDeviceApprovalPath(pathname: string, search = ''): boolean {
+  if (normalizePathSegment(pathname) === DEVICE_APPROVAL_PATH) return true;
+  const byLower = buildCaseInsensitiveParams(search);
+  return (byLower.get('mode') ?? '').trim().toLowerCase() === 'approve-device';
+}
+
+/** True when the address points directly to the `/login` sign-in entry route. */
+export function isLoginPath(pathname: string): boolean {
+  return normalizePathSegment(pathname) === LOGIN_PATH;
+}
+
+const TRANSIENT_AUTH_QUERY_PARAMS = new Set([
+  'auth_error',
+  'email',
+  'no_redirect',
+  'breakglass',
+]);
+
+/**
+ * Builds a safe same-origin relative `returnTo` path (e.g. `/device?enrollmentId=...` or `/budgets`)
+ * for preserving user intent across OIDC/SAML redirects. Returns `null` for plain `/` or `/login`.
+ */
+export function buildSafeReturnTo(pathname: string, search = ''): string | null {
+  const cleanPath = pathname.trim() || '/';
+  if (!cleanPath.startsWith('/') || cleanPath.startsWith('//')) return null;
+
+  const params = new URLSearchParams(search);
+  for (const key of [...params.keys()]) {
+    if (TRANSIENT_AUTH_QUERY_PARAMS.has(key.toLowerCase())) {
+      params.delete(key);
+    }
+  }
+  const qs = params.toString();
+  const normalized = normalizePathSegment(cleanPath);
+  if (normalized === LOGIN_PATH) {
+    return null;
+  }
+  if (normalized === '/' && !qs) {
+    return null;
+  }
+  return qs ? `${cleanPath}?${qs}` : cleanPath;
+}
+
 /** Reads a new-style address. Returns `null` when the path is not one of ours. */
 export function parseRoute(pathname: string, search: string): Route | null {
+  if (isDeviceApprovalPath(pathname, search) || isLoginPath(pathname)) return null;
   const [page = '', view = null, ...rest] = pathname.split('/').filter(Boolean);
   if (!isPageId(page) || rest.length > 0) return null;
   return normalizeRoute({

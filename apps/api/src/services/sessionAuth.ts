@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { SignJWT, jwtVerify } from 'jose';
-import type { User, UserRole } from '@agy/shared';
-import type { AppConfig } from '../config.js';
+import type { AuthMethod, User, UserRole } from '@agy/shared';
+import { sanitizeSecretValue, type AppConfig } from '../config.js';
 
 export const SESSION_COOKIE_NAME = 'agy_session';
 export const DEFAULT_SESSION_TTL_SECONDS = 12 * 3600; // 12 hours
@@ -15,35 +15,49 @@ const SCRYPT_MAXMEM = 64 * 1024 * 1024;
 const JWT_ISSUER = 'agy-control-plane';
 const JWT_AUDIENCE = 'agy-session';
 
+const VALID_AUTH_METHODS = new Set<AuthMethod>([
+  'password',
+  'oidc',
+  'saml',
+  'iap',
+  'partner_sso',
+  'break_glass',
+  'pat',
+]);
+
 export interface SessionTokenClaims {
   userId: string;
   email: string;
   role: UserRole;
   sv: number;
+  am: AuthMethod;
   iat?: number;
   exp?: number;
+}
+
+export interface CreateSessionTokenOptions {
+  ttlSeconds?: number;
+  authMethod?: AuthMethod;
 }
 
 let cachedDevFallbackSecret: string | null = null;
 
 /**
  * Resolves the HMAC-SHA256 signing secret for `agy_session` cookies.
- * In production `self_serve` mode, an explicit `SESSION_SECRET` (>= 16 chars) is strictly required.
+ * In production, an explicit non-placeholder `SESSION_SECRET` (>= 16 chars) is strictly
+ * required across ALL non-`dev_open` authentication modes.
  * In local dev/test mode, an ephemeral per-process CSPRNG secret is generated if unset.
  */
-export function resolveSessionSecret(config: Pick<AppConfig, 'sessionSecret' | 'nodeEnv' | 'authMode'>): string {
-  const configured = config.sessionSecret.trim();
+export function resolveSessionSecret(
+  config: Pick<AppConfig, 'sessionSecret' | 'nodeEnv' | 'authMode'>,
+): string {
+  const configured = sanitizeSecretValue(config.sessionSecret);
   if (configured.length >= 16) {
     return configured;
   }
-  if (
-    config.nodeEnv === 'production' &&
-    (config.authMode === 'self_serve' ||
-      config.authMode === 'local_pilot' ||
-      config.authMode === 'oidc_sso')
-  ) {
+  if (config.nodeEnv === 'production' && config.authMode !== 'dev_open') {
     throw new Error(
-      `SESSION_SECRET (>= 16 characters) is required when AUTH_MODE=${config.authMode} in production`,
+      `SESSION_SECRET (>= 16 characters, non-placeholder) is required when AUTH_MODE=${config.authMode} in production`,
     );
   }
   if (!cachedDevFallbackSecret) {
@@ -113,14 +127,25 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 /**
  * Signs an HS256 JWT session token for the `agy_session` cookie.
+ * Embeds the `am` (`AuthMethod`) claim (defaults to `'password'`).
  */
 export async function createSessionToken(
   user: Pick<User, 'userId' | 'email' | 'role' | 'sessionVersion'>,
   secret: string,
-  ttlSeconds: number = DEFAULT_SESSION_TTL_SECONDS,
+  ttlSecondsOrOptions: number | CreateSessionTokenOptions = DEFAULT_SESSION_TTL_SECONDS,
+  authMethodArg?: AuthMethod,
 ): Promise<string> {
   const key = new TextEncoder().encode(secret);
   const nowSec = Math.floor(Date.now() / 1000);
+  const ttlSeconds =
+    typeof ttlSecondsOrOptions === 'number'
+      ? ttlSecondsOrOptions
+      : (ttlSecondsOrOptions.ttlSeconds ?? DEFAULT_SESSION_TTL_SECONDS);
+  const rawAm =
+    typeof ttlSecondsOrOptions === 'object' && ttlSecondsOrOptions !== null
+      ? (ttlSecondsOrOptions.authMethod ?? authMethodArg)
+      : authMethodArg;
+  const am: AuthMethod = rawAm && VALID_AUTH_METHODS.has(rawAm) ? rawAm : 'password';
   const sv =
     typeof user.sessionVersion === 'number' &&
     Number.isInteger(user.sessionVersion) &&
@@ -131,6 +156,7 @@ export async function createSessionToken(
     email: user.email,
     role: user.role,
     sv,
+    am,
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(user.userId)
@@ -143,6 +169,7 @@ export async function createSessionToken(
 
 /**
  * Verifies an HS256 JWT session token. Returns null on any signature, expiry, or claim failure.
+ * Legacy tokens without an `am` claim default cleanly to `'password'`.
  */
 export async function verifySessionToken(
   token: string,
@@ -165,6 +192,8 @@ export async function verifySessionToken(
       typeof rawSv === 'number' && Number.isInteger(rawSv) && rawSv >= 1
         ? rawSv
         : 1;
+    const rawAm = typeof payload.am === 'string' ? (payload.am as AuthMethod) : null;
+    const am: AuthMethod = rawAm && VALID_AUTH_METHODS.has(rawAm) ? rawAm : 'password';
     if (!userId || !email || !role) {
       return null;
     }
@@ -173,6 +202,7 @@ export async function verifySessionToken(
       email,
       role,
       sv,
+      am,
       iat: payload.iat,
       exp: payload.exp,
     };

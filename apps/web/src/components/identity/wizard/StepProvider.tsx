@@ -1,26 +1,75 @@
 import type { IdpProvider } from '@agy/shared';
-import { Building2, Cloud, Globe, KeyRound, type LucideIcon } from 'lucide-react';
+import { Building2, Cloud, Globe, KeyRound, ShieldCheck, type LucideIcon } from 'lucide-react';
 import { isLocalProvider } from '../../access/signInData';
 import { ChoiceTile, Field, SelectField } from '../../access/fields';
 import { IconTile } from '../../ui/Chip';
 import type { IdpWizard } from './useIdpWizard';
-import { getProviderCompatibility } from './wizardData';
+import { getProviderCompatibility, type WizardProviderChoice } from './wizardData';
 
-const PROVIDERS: ReadonlyArray<{ id: IdpProvider; title: string; text: string; icon: LucideIcon }> = [
-  { id: 'gcp_cloud_identity', title: 'Google Cloud Identity', text: 'Google Workspace accounts and Google Groups.', icon: Cloud },
-  { id: 'entra_id', title: 'Microsoft Entra ID', text: 'Microsoft accounts and security groups.', icon: Building2 },
-  { id: 'generic_oidc', title: 'Another provider', text: 'Okta, Ping, Keycloak, ThaID or anything with OpenID Connect.', icon: Globe },
-  { id: 'standalone_local', title: 'Local accounts', text: 'Email and password, managed in this console.', icon: KeyRound },
+const PROVIDERS: ReadonlyArray<{
+  id: WizardProviderChoice;
+  provider: IdpProvider;
+  title: string;
+  text: string;
+  icon: LucideIcon;
+}> = [
+  {
+    id: 'gcp_cloud_identity',
+    provider: 'gcp_cloud_identity',
+    title: 'Google Workspace',
+    text: 'Google Workspace accounts and Google Groups.',
+    icon: Cloud,
+  },
+  {
+    id: 'entra_id',
+    provider: 'entra_id',
+    title: 'Microsoft Entra ID',
+    text: 'Microsoft accounts and security groups.',
+    icon: Building2,
+  },
+  {
+    id: 'okta',
+    provider: 'generic_oidc',
+    title: 'Okta',
+    text: 'Okta OpenID Connect with PKCE and groups claim.',
+    icon: Globe,
+  },
+  {
+    id: 'saml_sso',
+    provider: 'saml_sso',
+    title: 'SAML 2.0',
+    text: 'Enterprise SAML 2.0 for Okta, Entra ID, Ping, or ADFS.',
+    icon: ShieldCheck,
+  },
+  {
+    id: 'generic_oidc',
+    provider: 'generic_oidc',
+    title: 'Custom OIDC',
+    text: 'Ping, Keycloak, ThaID, or any OpenID Connect provider.',
+    icon: Globe,
+  },
+  {
+    id: 'standalone_local',
+    provider: 'standalone_local',
+    title: 'Local accounts',
+    text: 'Email and password, managed in this console.',
+    icon: KeyRound,
+  },
 ];
 
 export function StepProvider({ wizard }: { wizard: IdpWizard }) {
-  const { form, set, showRank } = wizard;
+  const { form, set, showRank, providerChoice, iapProtected, localAuthEnabled } = wizard;
   return (
     <div className="space-y-5">
-      <div role="group" aria-label="Where people sign in" className="grid gap-3 sm:grid-cols-2">
+      <div role="group" aria-label="Where people sign in" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {PROVIDERS.map((p) => {
-          const selected = p.id === form.provider || (isLocalProvider(p.id) && isLocalProvider(form.provider));
-          const compatible = getProviderCompatibility(wizard.authMode, p.id, form.isPrimary);
+          const selected =
+            p.id === providerChoice ||
+            (isLocalProvider(p.provider) && isLocalProvider(form.provider));
+          const compatible = getProviderCompatibility(wizard.authMode, p.provider, form.isPrimary, {
+            iapProtected,
+            localAuthEnabled,
+          });
           return (
             <ChoiceTile
               key={p.id}
@@ -47,11 +96,11 @@ export function StepProvider({ wizard }: { wizard: IdpWizard }) {
           testId="wizard-source-name"
           className={showRank ? 'sm:col-span-6' : 'sm:col-span-12'}
           label="Name to show"
-          hint="People see it when they sign in."
+          hint="People see it on the sign-in screen."
           required
           minLength={2}
           maxLength={120}
-          placeholder="e.g. Corporate Workspace"
+          placeholder="e.g. Corporate Okta"
           value={form.name}
           onChange={wizard.setName}
         />

@@ -29,6 +29,29 @@ export const AuthModeSchema = z.enum([
   'dev_open',
 ]);
 
+export const AuthPostureModeSchema = z.enum([
+  'platform_only',
+  'hybrid',
+  'idp_only',
+  'iap_enforced',
+]);
+
+export const AuthMethodSchema = z.enum([
+  'password',
+  'oidc',
+  'saml',
+  'iap',
+  'partner_sso',
+  'break_glass',
+  'pat',
+]);
+
+export const AuthLoginMethodProtocolSchema = z.enum(['oidc', 'saml', 'iap']);
+
+export const AuthDiscoverStrategySchema = z.enum(['sso', 'local', 'choose']);
+
+export const EmailTransportSchema = z.enum(['smtp', 'webhook', 'none']);
+
 export const UnmappedUserPolicySchema = z.enum(['deny', 'jit_default_team']);
 
 export const IdpRoleManagementModeSchema = z.enum(['platform_managed', 'idp_group_mapped']);
@@ -1407,6 +1430,8 @@ export const UpdateUserInputSchema = z.object({
   role: UserRoleSchema.optional(),
   status: UserStatusSchema.optional(),
   statusSource: UserStatusSourceSchema.optional(),
+  idpProvider: IdpProviderSchema.optional(),
+  idpSubject: z.string().trim().min(1).max(200).optional(),
   citizenIdHash: z.string().trim().max(128).nullable().optional(),
   authoritativeSourceId: OptionalNullableSourceIdSchema.optional(),
   identityConflict: z.boolean().optional(),
@@ -1420,6 +1445,10 @@ export const AdminSetUserPasswordInputSchema = z.object({
 });
 
 export type AdminSetUserPasswordInput = z.infer<typeof AdminSetUserPasswordInputSchema>;
+
+export const SetUserPasswordInputSchema = AdminSetUserPasswordInputSchema;
+
+export type SetUserPasswordInput = AdminSetUserPasswordInput;
 
 export const ChangeOwnPasswordInputSchema = z.object({
   currentPassword: z.string().min(1).max(128),
@@ -2426,13 +2455,20 @@ export const IdpConfigSchema = z.object({
   samlEntityId: z.string().nullable().optional().default(null),
   samlSsoUrl: z.string().nullable().optional().default(null),
   samlCertificatePem: z.string().nullable().optional().default(null),
+  samlCertPem: z.string().nullable().optional(),
+  samlMetadataUrl: z.string().nullable().optional().default(null),
+  samlAllowIdpInitiated: z.boolean().optional().default(false),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
   roleManagementMode: IdpRoleManagementModeSchema.optional().default('platform_managed'),
   defaultTeamId: z.string().nullable().default(null),
   allowLocalSelfRegistration: z.boolean().default(false),
   bootstrapAdminRetired: z.boolean().default(false),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional().default(false),
+  requireAdminMfa: z.boolean().optional().default(false),
   syncIntervalMinutes: z.number().int().min(1).max(1440),
   lastSyncAt: z.string().nullable(),
+  lastVerifiedSsoAt: z.string().nullable().optional().default(null),
   lastVerifiedAdminSsoAt: z.string().nullable().optional().default(null),
   lastVerifiedAdminSsoEmail: z.string().nullable().optional().default(null),
   lastSyncMode: z.string().nullable().optional().default(null),
@@ -2465,11 +2501,17 @@ export const UpdateIdpConfigInputSchema = z.object({
   samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
   samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlAllowIdpInitiated: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   bootstrapAdminRetired: z.boolean().optional(),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
   syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
   lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
   lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().optional(),
@@ -2509,15 +2551,24 @@ export const IdpSourceConfigSchema = z.object({
   samlEntityId: z.string().nullable().optional().default(null),
   samlSsoUrl: z.string().nullable().optional().default(null),
   samlCertificatePem: z.string().nullable().optional().default(null),
+  samlCertPem: z.string().nullable().optional(),
+  samlMetadataUrl: z.string().nullable().optional().default(null),
+  samlAllowIdpInitiated: z.boolean().optional().default(false),
   clientSecretRef: z.string().nullable().optional().default(null),
   scimEnabled: z.boolean().optional().default(false),
   scimTokenConfigured: z.boolean().optional().default(false),
   allowLocalSelfRegistration: z.boolean().default(false),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional().default(false),
+  requireAdminMfa: z.boolean().optional().default(false),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
   roleManagementMode: IdpRoleManagementModeSchema.optional().default('platform_managed'),
   defaultTeamId: z.string().nullable().default(null),
   syncIntervalMinutes: z.number().int().min(1).max(1440).default(15),
   autoOffboardEnabled: z.boolean().default(false),
+  lastVerifiedSsoAt: z.string().nullable().optional().default(null),
+  lastVerifiedAdminSsoAt: z.string().nullable().optional().default(null),
+  lastVerifiedAdminSsoEmail: z.string().nullable().optional().default(null),
   lastLiveTestAt: z.string().nullable().default(null),
   lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().default(null),
   lastLiveTestSummary: z.string().nullable().default(null),
@@ -2528,6 +2579,8 @@ export const IdpSourceConfigSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
 });
+
+export const IdpSourceSchema = IdpSourceConfigSchema;
 
 export const CreateIdpSourceInputSchema = z.object({
   sourceId: SlugIdSchema.optional(),
@@ -2555,10 +2608,16 @@ export const CreateIdpSourceInputSchema = z.object({
   oidcCitizenIdClaim: z.string().trim().max(64).default(''),
   samlEntityId: OptionalNullableSamlEntityIdSchema.optional().default(null),
   samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
-  samlCertificatePem: OptionalNullableSamlCertSchema.optional().default(null),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
+  samlAllowIdpInitiated: z.boolean().optional().default(false),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional().default(null),
   scimEnabled: z.boolean().optional().default(false),
   allowLocalSelfRegistration: z.boolean().default(false),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional().default(null),
@@ -2592,14 +2651,23 @@ export const UpdateIdpSourceInputSchema = z.object({
   samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
   samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlAllowIdpInitiated: z.boolean().optional(),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
   scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
   autoOffboardEnabled: z.boolean().optional(),
+  lastVerifiedSsoAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastVerifiedAdminSsoAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastVerifiedAdminSsoEmail: OptionalNullableEmailSchema.optional(),
   lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
   lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().optional(),
   lastLiveTestSummary: z.string().trim().max(500).nullable().optional(),
@@ -2806,6 +2874,9 @@ export const IdpSourceStatusItemSchema = z.object({
   lastLiveTestAt: z.string().nullable(),
   lastLiveTestStatus: IdpLiveTestStatusSchema.nullable(),
   lastLiveTestSummary: z.string().nullable(),
+  lastVerifiedSsoAt: z.string().nullable().optional().default(null),
+  lastVerifiedAdminSsoAt: z.string().nullable().optional().default(null),
+  lastVerifiedAdminSsoEmail: z.string().nullable().optional().default(null),
   lastSyncAt: z.string().nullable(),
   lastSyncMode: z.string().nullable(),
   lastSyncGroupsDiscovered: z.number().int().min(0).nullable(),
@@ -2813,6 +2884,8 @@ export const IdpSourceStatusItemSchema = z.object({
   autoOffboardEnabled: z.boolean(),
   syncIntervalMinutes: z.number().int().min(1).max(1440),
   unmappedUserPolicy: UnmappedUserPolicySchema,
+  scimEnabled: z.boolean().optional(),
+  scimTokenConfigured: z.boolean().optional(),
 });
 
 export const IdpStatusSummarySchema = z.object({
@@ -2821,6 +2894,7 @@ export const IdpStatusSummarySchema = z.object({
   statusDetail: z.string(),
   remediation: z.string().nullable(),
   authMode: AuthModeSchema,
+  authPosture: AuthPostureModeSchema.optional(),
   deploymentProfile: DeploymentProfileSchema,
   activeProvider: IdpProviderSchema,
   primarySourceId: z.string().nullable(),
@@ -2830,6 +2904,9 @@ export const IdpStatusSummarySchema = z.object({
   lastVerifiedAdminSsoAt: z.string().nullable(),
   lastVerifiedAdminSsoEmail: z.string().nullable(),
   bootstrapAdminRetired: z.boolean(),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
   oidcRedirectUri: z.string(),
   controlPlaneServiceAccountEmail: z.string().nullable(),
   sources: z.array(IdpSourceStatusItemSchema),
@@ -2886,6 +2963,9 @@ export const IdpTestConnectionInputSchema = z.object({
   samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
   samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlAllowIdpInitiated: z.boolean().optional(),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
   scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
@@ -2918,6 +2998,8 @@ export const IdpTestConnectionInputSchema = z.object({
     .optional(),
   persistStatus: z.boolean().optional(),
 });
+
+export const IdpLiveTestInputSchema = IdpTestConnectionInputSchema;
 
 export const IdpSyncCandidateConfigSchema = UpdateIdpConfigInputSchema.extend({
   provider: IdpProviderSchema.optional(),
@@ -2970,12 +3052,15 @@ export const TokenExchangeInputSchema = z.object({
 export const PortalWhoAmIResponseSchema = z.object({
   authenticated: z.boolean(),
   authSource: PortalAuthSourceSchema,
+  authMethod: AuthMethodSchema.optional(),
   email: z.string().email().nullable(),
   user: UserSchema.nullable(),
   defaultTeamId: z.string().nullable(),
   onboardingCompleted: z.boolean().default(true),
   canSelfEnroll: z.boolean().default(false),
 });
+
+export const WhoAmIResponseSchema = PortalWhoAmIResponseSchema;
 
 export const SelfEnrollInputSchema = z.object({
   email: z
@@ -3571,9 +3656,15 @@ export const BootstrapIdpConfigSchema = z.object({
   samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
   samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlAllowIdpInitiated: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
   autoOffboardEnabled: z.boolean().optional(),
 });
 
@@ -3612,11 +3703,22 @@ export const EnabledOidcSourceSummarySchema = z.object({
   name: z.string().min(1),
   provider: IdpProviderSchema,
   isPrimary: z.boolean(),
-  allowedDomains: z.array(z.string()),
+  allowedDomains: z.array(z.string()).optional(),
+});
+
+export const EnabledSsoSourceSummarySchema = z.object({
+  sourceId: z.string().min(1),
+  name: z.string().min(1),
+  provider: IdpProviderSchema,
+  protocol: z.enum(['oidc', 'saml']),
+  isPrimary: z.boolean(),
+  startUrl: z.string().min(1),
+  allowedDomains: z.array(z.string()).optional(),
 });
 
 export const OpsCapabilitiesSchema = z.object({
   authMode: AuthModeSchema,
+  authPosture: AuthPostureModeSchema.optional(),
   seedMode: SeedModeSchema,
   enableGatewaySimulator: z.boolean(),
   liveGatewayConnected: z.boolean().default(false),
@@ -3624,7 +3726,11 @@ export const OpsCapabilitiesSchema = z.object({
   socViewerEnabled: z.boolean(),
   billingExportConfigured: z.boolean(),
   selfServeInviteRequired: z.boolean(),
-  selfServeAllowedDomains: z.array(z.string()),
+  selfServeAllowedDomains: z
+    .array(z.string())
+    .nullable()
+    .transform((v) => v ?? undefined)
+    .optional(),
   onboardingCompleted: z.boolean(),
   activeIdpProvider: IdpProviderSchema,
   oidcSsoReady: z.boolean(),
@@ -3633,17 +3739,34 @@ export const OpsCapabilitiesSchema = z.object({
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
   allowLocalSelfRegistration: z.boolean(),
   bootstrapAdminRetired: z.boolean(),
-  controlPlaneServiceAccountEmail: z.string().nullable(),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  allowBootstrapRecovery: z.boolean().optional(),
+  controlPlaneServiceAccountEmail: z.string().nullable().optional(),
   gcpProjectId: z.string().nullable().optional(),
   directVertexPaygConfigured: z.boolean().optional(),
   billingModel: z.literal('vertex_payg').optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
   allowManagedVaultApiKeys: z.boolean().optional(),
   allowPrivateVpcEndpoints: z.boolean().optional(),
-  allowedPrivateEndpointHosts: AllowedPrivateEndpointHostsSchema.optional(),
+  allowedPrivateEndpointHosts: AllowedPrivateEndpointHostsSchema.nullable()
+    .transform((v) => v ?? undefined)
+    .optional(),
   mtlsEnabled: z.boolean().optional(),
-  activePhase1KeyCount: z.number().int().min(0).optional(),
-  activeEnrolledDeviceCount: z.number().int().min(0).optional(),
+  activePhase1KeyCount: z
+    .number()
+    .int()
+    .min(0)
+    .nullable()
+    .transform((v) => v ?? undefined)
+    .optional(),
+  activeEnrolledDeviceCount: z
+    .number()
+    .int()
+    .min(0)
+    .nullable()
+    .transform((v) => v ?? undefined)
+    .optional(),
   orgTimeZone: z.string().optional(),
   deploymentProfile: DeploymentProfileSchema.optional(),
   zeroExposureBrokerEnabled: z.boolean().optional(),
@@ -3667,6 +3790,12 @@ export const OpsCapabilitiesSchema = z.object({
   billingCycleStartDay: z.number().int().min(1).max(28).optional(),
   deployedPromptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   enabledOidcSources: z.array(EnabledOidcSourceSummarySchema).optional(),
+  enabledSsoSources: z.array(EnabledSsoSourceSummarySchema).optional(),
+  emailTransport: EmailTransportSchema.nullable()
+    .transform((v) => v ?? undefined)
+    .optional(),
+  scimBaseUrl: z.string().nullable().optional(),
+  iapProtected: z.boolean().optional(),
 });
 
 export const MdmConfigProfileSchema = z.enum(['mtls', 'phase1', 'phase2', 'direct_paygo']);
@@ -3721,6 +3850,113 @@ export const AuthRegisterInputSchema = z.object({
 export const AuthLoginInputSchema = z.object({
   email: z.string().trim().email().transform((v) => v.toLowerCase()),
   password: z.string().min(1, 'Password is required').max(128),
+  totpCode: z
+    .string()
+    .trim()
+    .max(16)
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  recoveryCode: z
+    .string()
+    .trim()
+    .max(64)
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+});
+
+export const AuthSessionResponseSchema = z.object({
+  authenticated: z.literal(true),
+  user: UserSchema,
+  onboardingCompleted: z.boolean(),
+  authMethod: AuthMethodSchema.optional(),
+});
+
+export const MfaSetupResponseSchema = z.object({
+  secretBase32: z.string().min(1),
+  otpauthUri: z.string().min(1),
+  mfaEnabled: z.boolean(),
+  recoveryCodes: z.array(z.string().min(1)).optional(),
+});
+
+export const MfaEnrollResponseSchema = MfaSetupResponseSchema;
+
+export const MfaVerifyResponseSchema = z.object({
+  mfaEnabled: z.boolean(),
+  recoveryCodes: z.array(z.string().min(1)).optional(),
+});
+
+export const AuthLoginMethodProviderSchema = z.object({
+  sourceId: z.string().min(1),
+  name: z.string().min(1),
+  provider: IdpProviderSchema,
+  protocol: AuthLoginMethodProtocolSchema,
+  isPrimary: z.boolean(),
+  startUrl: z.string().min(1),
+  domainCount: z.number().int().min(0),
+});
+
+export const PublicLoginMethodsResponseSchema = z.object({
+  authPosture: AuthPostureModeSchema,
+  localAuthEnabled: z.boolean(),
+  allowSelfRegistration: z.boolean(),
+  onboardingCompleted: z.boolean(),
+  autoRedirectSso: z.boolean(),
+  iapProtected: z.boolean(),
+  breakGlassAvailable: z.boolean(),
+  hrdEnabled: z.boolean(),
+  providers: z.array(AuthLoginMethodProviderSchema),
+  deviceFlowSupported: z.boolean(),
+});
+
+export const AuthDiscoverInputSchema = z.object({
+  email: z.string().trim().email().transform((v) => v.toLowerCase()),
+});
+
+export const AuthDiscoverResponseSchema = z.object({
+  strategy: AuthDiscoverStrategySchema,
+  provider: AuthLoginMethodProviderSchema.optional(),
+});
+
+export const AuthPostureBlockerSchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+  severity: z.enum(['error', 'warning']).optional(),
+});
+
+export const VerifiedAdminSsoSourceSummarySchema = z.object({
+  sourceId: z.string().min(1),
+  name: z.string().min(1),
+  provider: IdpProviderSchema,
+  verifiedAt: z.string().min(1),
+  verifiedEmail: z.string().nullable().optional(),
+});
+
+export const UnlinkedLocalUserSampleSchema = z.object({
+  userId: z.string().min(1),
+  email: z.string().email(),
+  displayName: z.string().min(1),
+  role: UserRoleSchema,
+});
+
+export const AuthPostureReadinessResponseSchema = z.object({
+  currentPosture: AuthPostureModeSchema,
+  localAuthEnabled: z.boolean(),
+  autoRedirectSso: z.boolean(),
+  requireAdminMfa: z.boolean().optional(),
+  canDisableLocalAuth: z.boolean(),
+  blockers: z.array(AuthPostureBlockerSchema),
+  verifiedAdminSsoSources: z.array(VerifiedAdminSsoSourceSummarySchema),
+  unlinkedLocalUsersCount: z.number().int().min(0),
+  unlinkedLocalUsersSample: z.array(UnlinkedLocalUserSampleSchema),
+  unlinkedLocalDeviceCount: z.number().int().min(0),
+  breakGlassConfigured: z.boolean(),
+  enabledExternalSourceCount: z.number().int().min(0),
+});
+
+export const UpdateAuthPostureInputSchema = z.object({
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
 });
 
 export const OnboardingTestIdpInputSchema = z.object({
@@ -3741,6 +3977,9 @@ export const OnboardingTestIdpInputSchema = z.object({
   samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
   samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlAllowIdpInitiated: z.boolean().optional(),
   allowedDomains: z
     .array(NormalizedDomainSchema)
     .max(50)
@@ -3786,9 +4025,15 @@ export const OnboardingSaveIdpInputSchema = z.object({
   samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
   samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlAllowIdpInitiated: z.boolean().optional(),
   clientSecretRef: OptionalNullableClientSecretRefSchema.optional(),
   scimEnabled: z.boolean().optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
@@ -3954,6 +4199,9 @@ export const OnboardingSaveBillingInputSchema = z
 
 export const OnboardingCompleteInputSchema = z.object({
   retireBootstrapAdmin: z.boolean().optional(),
+  localAuthEnabled: z.boolean().optional(),
+  autoRedirectSso: z.boolean().optional(),
+  requireAdminMfa: z.boolean().optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
   gatewayPublicHost: z.string().trim().min(1).max(256).optional(),
   newAdminPassword: z
@@ -3963,6 +4211,12 @@ export const OnboardingCompleteInputSchema = z.object({
     ])
     .transform((v) => (v === '' ? undefined : v))
     .optional(),
+  samlEntityId: OptionalNullableSamlEntityIdSchema.optional(),
+  samlSsoUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlCertificatePem: OptionalNullableSamlCertSchema.optional(),
+  samlCertPem: OptionalNullableSamlCertSchema.optional(),
+  samlMetadataUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  samlAllowIdpInitiated: z.boolean().optional(),
 });
 
 export const OnboardingUserItemSchema = z.object({

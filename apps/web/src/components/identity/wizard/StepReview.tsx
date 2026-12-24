@@ -7,7 +7,7 @@ import { IconTile } from '../../ui/Chip';
 import type { IdpWizard } from './useIdpWizard';
 
 export function StepReview({ wizard }: { wizard: IdpWizard }) {
-  const { form, local, testResult, stale, ruleChanges, domains, foundGroups } = wizard;
+  const { form, local, isSaml, testResult, stale, ruleChanges, domains, foundGroups } = wizard;
   const checks = testResult?.checks ?? [];
   const passed = checks.filter((c) => c.status === 'pass').length;
   const clean = testResult?.overallStatus === 'passed';
@@ -18,38 +18,59 @@ export function StepReview({ wizard }: { wizard: IdpWizard }) {
         ? form.entraTenantId.trim() || form.entraIssuerUrl.trim()
         : form.provider === 'generic_oidc'
           ? form.oidcIssuerUrl.trim()
-          : '';
+          : form.provider === 'saml_sso'
+            ? form.samlEntityId.trim() || form.samlSsoUrl.trim()
+            : '';
   const changes = [
     ruleChanges.added > 0 ? `${ruleChanges.added} new` : '',
     ruleChanges.updated > 0 ? `${ruleChanges.updated} changed` : '',
     ruleChanges.removed > 0 ? `${ruleChanges.removed} removed` : '',
   ].filter(Boolean);
+  const byGroups = !local && form.roleManagementMode === 'idp_group_mapped';
   const facts: Array<{ icon: LucideIcon; label: string; value: string; note?: string }> = [
-    { icon: KeyRound, label: 'Source', value: form.name, note: sourceTypeLabel(form.provider) },
+    { icon: KeyRound, label: 'Source', value: form.name, note: wizard.oktaPreset ? 'Okta (OIDC)' : sourceTypeLabel(form.provider) },
     { icon: ListOrdered, label: 'Order', value: form.isPrimary ? 'Primary source' : 'Second source', note: `Priority ${form.priority}` },
     {
       icon: Link2,
       label: 'Connects to',
       value: local ? 'This console' : target || 'Not filled in',
-      note: domains.domains.length > 0 ? domains.domains.map((d) => `@${d}`).join(', ') : undefined,
+      note: [
+        domains.domains.length > 0 ? domains.domains.map((d) => `@${d}`).join(', ') : '',
+        !local && !isSaml && form.clientSecretRef.trim() ? 'Secret Manager ref set' : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || undefined,
     },
     {
       icon: Users,
-      label: 'People without a rule',
-      value: form.unmappedUserPolicy === 'deny' ? 'Cannot sign in' : 'Join a team',
-      note: form.unmappedUserPolicy === 'deny' ? undefined : form.defaultTeamId ? wizard.teamName(form.defaultTeamId) : 'The first active team',
+      label: 'New SSO users',
+      value: byGroups
+        ? form.unmappedUserPolicy === 'deny'
+          ? 'Must match a group rule'
+          : 'Join default team'
+        : 'Join default team',
+      note:
+        byGroups && form.unmappedUserPolicy === 'deny'
+          ? undefined
+          : form.defaultTeamId
+            ? wizard.teamName(form.defaultTeamId)
+            : 'The first active team',
     },
     {
       icon: RefreshCw,
       label: 'Sync',
-      value: `Every ${form.syncInterval} minutes`,
+      value: isSaml ? 'On sign-in (or SCIM)' : `Every ${form.syncInterval} minutes`,
       note: form.autoOffboard ? 'People who leave are offboarded' : 'Offboarding by hand',
     },
     {
       icon: Split,
-      label: 'Group rules',
-      value: local ? 'Not used' : pluralize(wizard.rules.length, 'rule'),
-      note: local ? undefined : changes.join(', ') || 'No changes',
+      label: 'Roles',
+      value: local
+        ? 'Managed in this console'
+        : byGroups
+          ? `From groups (${pluralize(wizard.rules.length, 'rule')})`
+          : 'Managed in this console',
+      note: byGroups ? changes.join(', ') || 'No changes' : 'Assigned on the People page',
     },
   ];
   return (
@@ -61,7 +82,7 @@ export function StepReview({ wizard }: { wizard: IdpWizard }) {
       ) : null}
       {testResult && !stale ? (
         <Notice tone={clean ? 'good' : 'warn'} icon={clean ? CircleCheck : TriangleAlert} testId="wizard-review-verification-stamp">
-          <strong className="font-semibold">{clean ? 'The test passed.' : 'The test passed with warnings.'}</strong>{' '}
+          <strong className="font-semibold">{clean ? 'The preflight test passed.' : 'The preflight test passed with warnings.'}</strong>{' '}
           {passed} of {checks.length} checks{foundGroups.length > 0 ? `, ${pluralize(foundGroups.length, 'group')} found` : ''}.
         </Notice>
       ) : null}
@@ -79,7 +100,7 @@ export function StepReview({ wizard }: { wizard: IdpWizard }) {
         ))}
       </dl>
 
-      {local ? null : (
+      {local || isSaml ? null : (
         <div className="border-t border-line pt-4">
           <CheckField
             id="wizard-run-initial-sync"

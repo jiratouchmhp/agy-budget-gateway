@@ -1154,7 +1154,11 @@ describe('Test email', () => {
 
 describe('Capabilities', () => {
   const read = async (app: BuiltApp) => {
-    const res = await app.app.inject({ url: '/api/v1/ops/capabilities' });
+    const cookie = await cookieFor(app, SEED_USER_IDS.priya);
+    const res = await app.app.inject({
+      url: '/api/v1/ops/capabilities',
+      headers: { cookie },
+    });
     const { emailTransport, iapProtected, scimBaseUrl } = res.json() as OpsCapabilities;
     return { emailTransport, iapProtected, scimBaseUrl };
   };

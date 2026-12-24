@@ -15,9 +15,14 @@ import type {
   AdminApiTokenStatus,
   AdminAuditEvent,
   AdminChangeKind,
+  AuthDiscoverResponse,
   AuthLoginInput,
+  AuthLoginMethodProvider,
+  AuthMethod,
   AuthMode,
   AuthPosture,
+  AuthPostureMode,
+  AuthPostureReadinessResponse,
   AuthRegisterInput,
   AuthSessionResponse,
   BillingPeriodClosure,
@@ -57,6 +62,7 @@ import type {
   DiscoveredIdpGroup,
   DisplayCurrency,
   EmergencyTopUpInput,
+  EnabledSsoSourceSummary,
   EnforcementScope,
   EnrollmentDeepLinks,
   ExecutionMode,
@@ -87,6 +93,8 @@ import type {
   IssuedKey,
   MdmBundleResponse,
   MdmConfigProfile,
+  MfaEnrollResponse,
+  MfaVerifyResponse,
   ModelArmorVerdict,
   ModelCandidateTestInput,
   ModelCandidateTestResponse,
@@ -124,6 +132,7 @@ import type {
   PromoteModelLifecycleInput,
   ProviderCredential,
   ProviderCredentialTestResponse,
+  PublicLoginMethodsResponse,
   PublicTeamOption,
   RevokePhase1KeysResponse,
   RevokeUserInput,
@@ -173,6 +182,7 @@ import type {
   TraceDetailResponse,
   TraceSpan,
   UnmappedUserPolicy,
+  UpdateAuthPostureInput,
   UpdateBUInput,
   UpdateIdpConfigInput,
   UpdateIdpGroupMappingInput,
@@ -195,20 +205,29 @@ import type {
 } from '@agy/shared';
 
 export type {
+  AuthDiscoverResponse,
+  AuthLoginMethodProvider,
+  AuthMethod,
   AuthPosture,
+  AuthPostureMode,
+  AuthPostureReadinessResponse,
   BulkApplyDailyCapMode,
   BulkAssignUsersInput,
   BulkAssignUsersResponse,
   DeleteScopeResponse,
   DisplayCurrency,
+  EnabledSsoSourceSummary,
   EnrollmentDeepLinks,
   IdpRoleManagementMode,
+  MfaEnrollResponse,
+  MfaVerifyResponse,
   PartnerHandoffDownloads,
   PartnerHandoffInstallCommands,
   PartnerHandoffResponse,
   PortalMeResponse,
   PortalScopeSummary,
   PrimaryDistributionChannel,
+  PublicLoginMethodsResponse,
   RolesMatrixResponse,
   SelfBootstrapResponse,
   SetupManifestArtifact,
@@ -218,6 +237,7 @@ export type {
   TenantConfigImportResult,
   TopSpenderRow,
   TopSpendersResponse,
+  UpdateAuthPostureInput,
 };
 
 export class ApiError extends Error {
@@ -291,6 +311,9 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
         !url.startsWith('/api/v1/auth/login') &&
         !url.startsWith('/api/v1/auth/register') &&
         !url.startsWith('/api/v1/auth/change-password') &&
+        !url.startsWith('/api/v1/auth/methods') &&
+        !url.startsWith('/api/v1/auth/discover') &&
+        !url.startsWith('/api/v1/auth/mfa/') &&
         !url.startsWith('/api/v1/portal/whoami')
       ) {
         for (const listener of unauthorizedListeners) {
@@ -307,12 +330,13 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
       (typeof errObj.error === 'string' && errObj.error) ||
       (typeof errObj.message === 'string' && errObj.message) ||
       `Request failed (${res.status})`;
-    throw new ApiError(
-      msg,
-      res.status,
-      typeof errObj.code === 'string' ? errObj.code : undefined,
-      errObj.details,
-    );
+    const resolvedCode =
+      typeof errObj.code === 'string'
+        ? errObj.code
+        : res.status === 401 && errObj.mfaRequired === true
+          ? 'MFA_REQUIRED'
+          : undefined;
+    throw new ApiError(msg, res.status, resolvedCode, errObj.details);
   }
 
   return parsed as T;
@@ -507,8 +531,19 @@ export function buildTopSpendersCsvUrl(params?: TopSpendersParams): string {
 }
 
 // ---------------------------------------------------------------------------
-// Self-Serve Session Authentication
+// Self-Serve Session Authentication & Dynamic Login
 // ---------------------------------------------------------------------------
+
+export async function getAuthMethods(): Promise<PublicLoginMethodsResponse> {
+  return requestJson<PublicLoginMethodsResponse>('/api/v1/auth/methods');
+}
+
+export async function discoverAuthMethod(email: string): Promise<AuthDiscoverResponse> {
+  return requestJson<AuthDiscoverResponse>('/api/v1/auth/discover', {
+    method: 'POST',
+    body: JSON.stringify({ email: email.trim() }),
+  });
+}
 
 export async function getAuthTeams(): Promise<PublicTeamOption[]> {
   const data = await requestJson<{ teams?: PublicTeamOption[] }>('/api/v1/auth/teams');
@@ -516,11 +551,19 @@ export async function getAuthTeams(): Promise<PublicTeamOption[]> {
 }
 
 export async function loginUser(input: AuthLoginInput): Promise<AuthSessionResponse> {
+  const payload: AuthLoginInput = {
+    email: input.email.trim(),
+    password: input.password,
+    ...(input.totpCode?.trim() ? { totpCode: input.totpCode.trim() } : {}),
+    ...(input.recoveryCode?.trim() ? { recoveryCode: input.recoveryCode.trim() } : {}),
+  };
   return requestJson<AuthSessionResponse>('/api/v1/auth/login', {
     method: 'POST',
-    body: JSON.stringify(input),
+    body: JSON.stringify(payload),
   });
 }
+
+export const login = loginUser;
 
 export async function registerUser(input: AuthRegisterInput): Promise<AuthSessionResponse> {
   return requestJson<AuthSessionResponse>('/api/v1/auth/register', {
@@ -546,8 +589,48 @@ export async function changeOwnPassword(
   });
 }
 
-export function getOidcLoginUrl(): string {
-  return '/api/v1/auth/oidc/start';
+export interface SsoStartUrlOptions {
+  sourceId?: string;
+  returnTo?: string | null;
+  mode?: 'login' | 'test';
+  loginHint?: string | null;
+}
+
+/**
+ * Appends validated same-origin `returnTo`, optional `mode`, and optional `login_hint`
+ * onto an OIDC or SAML start URL without duplicating existing query params.
+ */
+export function buildSsoStartUrl(baseStartUrl: string, options?: SsoStartUrlOptions): string {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'http://localhost';
+  const url = new URL(baseStartUrl, origin);
+  if (options?.sourceId?.trim()) {
+    url.searchParams.set('sourceId', options.sourceId.trim());
+  }
+  const safeReturnTo = options?.returnTo?.trim();
+  if (safeReturnTo && safeReturnTo.startsWith('/') && !safeReturnTo.startsWith('//')) {
+    url.searchParams.set('returnTo', safeReturnTo);
+  }
+  if (options?.mode) {
+    url.searchParams.set('mode', options.mode);
+  }
+  const hint = options?.loginHint?.trim();
+  if (hint && !url.pathname.includes('/saml/')) {
+    url.searchParams.set('login_hint', hint);
+  }
+  return `${url.pathname}${url.search}`;
+}
+
+export function getOidcLoginUrl(options?: SsoStartUrlOptions): string {
+  if (!options) return '/api/v1/auth/oidc/start';
+  return buildSsoStartUrl('/api/v1/auth/oidc/start', options);
+}
+
+export function getSamlLoginUrl(options?: SsoStartUrlOptions): string {
+  if (!options) return '/api/v1/auth/saml/start';
+  return buildSsoStartUrl('/api/v1/auth/saml/start', options);
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +647,12 @@ export interface OnboardingTestIdpInput {
   gcpClientId?: string;
   oidcIssuerUrl?: string;
   oidcClientId?: string;
+  samlEntityId?: string;
+  samlSsoUrl?: string;
+  samlCertificatePem?: string;
+  samlCertPem?: string;
+  samlMetadataUrl?: string;
+  samlAllowIdpInitiated?: boolean;
 }
 
 export interface OnboardingSaveIdpInput {
@@ -577,7 +666,16 @@ export interface OnboardingSaveIdpInput {
   oidcIssuerUrl?: string;
   oidcClientId?: string;
   oidcGroupsClaim?: string;
+  samlEntityId?: string;
+  samlSsoUrl?: string;
+  samlCertificatePem?: string;
+  samlCertPem?: string;
+  samlMetadataUrl?: string;
+  samlAllowIdpInitiated?: boolean;
   allowLocalSelfRegistration?: boolean;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
   roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
@@ -974,12 +1072,30 @@ export async function bulkAssignUsers(
 export async function setUserPassword(
   userId: string,
   password: string,
+  options?: { mustChangePassword?: boolean },
 ): Promise<{ updated: boolean; userId: string }> {
   return requestJson<{ updated: boolean; userId: string }>(
     `/api/v1/hierarchy/users/${encodeURIComponent(userId)}/password`,
     {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({
+        password,
+        ...(options?.mustChangePassword !== undefined
+          ? { mustChangePassword: options.mustChangePassword }
+          : {}),
+      }),
+    },
+  );
+}
+
+export async function resetUserMfa(
+  userId: string,
+): Promise<{ reset?: boolean; mfaEnabled: boolean; userId: string }> {
+  return requestJson<{ reset?: boolean; mfaEnabled: boolean; userId: string }>(
+    `/api/v1/hierarchy/users/${encodeURIComponent(userId)}/mfa/reset`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
     },
   );
 }
@@ -1356,6 +1472,30 @@ export async function getRolesMatrix(): Promise<RolesMatrixResponse> {
 
 export async function getIdpStatus(): Promise<IdpStatusSummary> {
   return requestJson<IdpStatusSummary>('/api/v1/identity/status');
+}
+
+export async function getAuthPostureReadiness(): Promise<AuthPostureReadinessResponse> {
+  return requestJson<AuthPostureReadinessResponse>('/api/v1/identity/auth-posture/readiness');
+}
+
+export interface UpdateAuthPostureResponse {
+  idpConfig?: IdpConfig;
+  readiness?: AuthPostureReadinessResponse;
+  authPosture?: AuthPostureMode;
+  localAuthEnabled?: boolean;
+  autoRedirectSso?: boolean;
+  requireAdminMfa?: boolean;
+  revokedLocalSessionsCount?: number;
+  revokedLocalDevicesCount?: number;
+}
+
+export async function updateAuthPosture(
+  input: UpdateAuthPostureInput,
+): Promise<UpdateAuthPostureResponse> {
+  return requestJson<UpdateAuthPostureResponse>('/api/v1/identity/auth-posture', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
 }
 
 export async function testIdpConnection(
@@ -3155,12 +3295,6 @@ export async function decideAccessReviewItem(
 // Wave 3: Local TOTP MFA (RFC 6238)
 // ---------------------------------------------------------------------------
 
-export interface MfaEnrollResponse {
-  secretBase32: string;
-  otpauthUri: string;
-  mfaEnabled: boolean;
-}
-
 export async function enrollMfa(): Promise<MfaEnrollResponse> {
   return requestJson<MfaEnrollResponse>('/api/v1/auth/mfa/enroll', {
     method: 'POST',
@@ -3168,8 +3302,8 @@ export async function enrollMfa(): Promise<MfaEnrollResponse> {
   });
 }
 
-export async function verifyMfa(totpCode: string): Promise<{ mfaEnabled: boolean }> {
-  return requestJson<{ mfaEnabled: boolean }>('/api/v1/auth/mfa/verify', {
+export async function verifyMfa(totpCode: string): Promise<MfaVerifyResponse> {
+  return requestJson<MfaVerifyResponse>('/api/v1/auth/mfa/verify', {
     method: 'POST',
     body: JSON.stringify({ totpCode, code: totpCode }),
   });

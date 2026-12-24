@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Redis } from 'ioredis';
 import type { AdminAuditEvent, TenantConfigExport, User } from '@agy/shared';
@@ -120,6 +121,7 @@ function buildSignedSamlResponse(params: {
   email: string;
   displayName: string;
   privateKey: crypto.KeyObject;
+  inResponseTo?: string;
   notBefore?: string;
   notOnOrAfter?: string;
   tamperAfterSign?: boolean;
@@ -179,8 +181,11 @@ function buildSignedSamlResponse(params: {
     signedAssertion = signedAssertion.replace(params.displayName, 'Tampered Name');
   }
 
+  const inResponseToAttr = params.inResponseTo
+    ? ` InResponseTo="${params.inResponseTo}"`
+    : '';
   const responseXml =
-    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${responseId}" Version="2.0" IssueInstant="${issueInstant}">` +
+    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${responseId}"${inResponseToAttr} Version="2.0" IssueInstant="${issueInstant}">` +
     `<saml:Issuer>${params.issuer}</saml:Issuer>` +
     `<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>` +
     signedAssertion +
@@ -1088,13 +1093,23 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     expect(loc).toContain('SigAlg=');
     expect(loc).toContain('Signature=');
 
-    // 3. ACS verifies signed assertion (cross-site form POST bypasses browser CSRF) and issues agy_session cookie
+    const redirectUrl = new URL(loc);
+    const relayState = redirectUrl.searchParams.get('RelayState') ?? '';
+    const samlReqXml = zlib
+      .inflateRawSync(Buffer.from(redirectUrl.searchParams.get('SAMLRequest') ?? '', 'base64'))
+      .toString('utf8');
+    const requestIdMatch = samlReqXml.match(/\bID="([^"]+)"/);
+    expect(requestIdMatch?.[1]).toBeTruthy();
+    const requestId = requestIdMatch![1];
+
+    // 3. ACS verifies signed assertion (with matching InResponseTo & RelayState; cross-site form POST bypasses browser CSRF) and issues agy_session cookie
     const spEntityId = `https://cp.enterprise.example/api/v1/auth/saml/metadata/${samlSource.sourceId}`;
     const validSamlResponse = buildSignedSamlResponse({
       issuer: 'https://okta.enterprise.example/app/exk123',
       audience: spEntityId,
       email: 'saml.user@enterprise.local',
       displayName: 'SAML User',
+      inResponseTo: requestId,
       privateKey,
     });
 
@@ -1108,7 +1123,7 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
         'sec-fetch-site': 'cross-site',
         'content-type': 'application/x-www-form-urlencoded',
       },
-      payload: `SAMLResponse=${encodeURIComponent(validSamlResponse)}`,
+      payload: `SAMLResponse=${encodeURIComponent(validSamlResponse)}&RelayState=${encodeURIComponent(relayState)}`,
     });
     expect(acsRes.statusCode).toBe(302);
     expect(extractSessionCookie(acsRes.headers['set-cookie'])).toContain(`${SESSION_COOKIE_NAME}=`);
@@ -1118,12 +1133,13 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
     expect(provisionedSamlUser).not.toBeNull();
     expect(provisionedSamlUser?.idpProvider).toBe('saml_sso');
 
-    // 4. Tampered SAML assertion signature is rejected with 401
+    // 4. Tampered SAML assertion signature is rejected with 401 (JSON) or 302 auth_error (browser)
     const tamperedSamlResponse = buildSignedSamlResponse({
       issuer: 'https://okta.enterprise.example/app/exk123',
       audience: spEntityId,
       email: 'saml.user@enterprise.local',
       displayName: 'SAML User',
+      inResponseTo: requestId,
       privateKey,
       tamperAfterSign: true,
     });
@@ -1133,9 +1149,10 @@ describe('Wave 3 Scale & Maturity Integration Suite', () => {
       headers: {
         host: 'cp.enterprise.example',
         'x-forwarded-proto': 'https',
+        accept: 'application/json',
         'content-type': 'application/x-www-form-urlencoded',
       },
-      payload: `SAMLResponse=${encodeURIComponent(tamperedSamlResponse)}`,
+      payload: `SAMLResponse=${encodeURIComponent(tamperedSamlResponse)}&RelayState=${encodeURIComponent(relayState)}`,
     });
     expect(badAcsRes.statusCode).toBe(401);
     expect(badAcsRes.json().code).toBe('INVALID_SAML_SIGNATURE');

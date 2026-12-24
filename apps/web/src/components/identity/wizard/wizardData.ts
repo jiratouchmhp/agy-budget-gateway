@@ -1,13 +1,21 @@
-import type { AuthMode, IdpProvider, IdpSourceConfig, UnmappedUserPolicy, UserRole } from '@agy/shared';
+import type {
+  AuthMode,
+  IdpProvider,
+  IdpRoleManagementMode,
+  IdpSourceConfig,
+  UnmappedUserPolicy,
+  UserRole,
+} from '@agy/shared';
 import { isLocalProvider } from '../../access/signInData';
 
 export type WizardStep = 1 | 2 | 3 | 4 | 5;
+export type WizardProviderChoice = IdpProvider | 'okta';
 
 export const WIZARD_STEPS: ReadonlyArray<{ step: WizardStep; label: string }> = [
   { step: 1, label: 'Source' },
   { step: 2, label: 'Connection' },
   { step: 3, label: 'Test' },
-  { step: 4, label: 'Groups and rules' },
+  { step: 4, label: 'Roles and sync' },
   { step: 5, label: 'Review' },
 ];
 
@@ -24,9 +32,10 @@ export interface StagedRule {
 
 export const EMPTY_FORM = {
   provider: 'gcp_cloud_identity' as IdpProvider,
-  name: 'Google Cloud Identity',
+  name: 'Google Workspace',
   isPrimary: true,
   priority: '10',
+  roleManagementMode: 'platform_managed' as IdpRoleManagementMode,
   gcpDomain: '',
   gcpCustomerId: '',
   gcpClientId: '',
@@ -39,6 +48,12 @@ export const EMPTY_FORM = {
   oidcScopes: 'openid email profile',
   oidcAcrValues: '',
   oidcCitizenIdClaim: '',
+  samlEntityId: '',
+  samlSsoUrl: '',
+  samlCertificatePem: '',
+  samlMetadataUrl: '',
+  samlAllowIdpInitiated: false,
+  clientSecretRef: '',
   allowLocalSelfRegistration: false,
   allowedDomains: '',
   unmappedUserPolicy: 'deny' as UnmappedUserPolicy,
@@ -48,17 +63,18 @@ export const EMPTY_FORM = {
 };
 export type WizardForm = typeof EMPTY_FORM;
 
-const DEFAULT_NAMES: Record<IdpProvider, string> = {
-  gcp_cloud_identity: 'Google Cloud Identity',
+const DEFAULT_NAMES: Record<WizardProviderChoice, string> = {
+  gcp_cloud_identity: 'Google Workspace',
   entra_id: 'Microsoft Entra ID',
-  generic_oidc: 'Company sign-in',
-  saml_sso: 'SAML sign-in',
+  okta: 'Okta',
+  generic_oidc: 'Company sign-in (OIDC)',
+  saml_sso: 'SAML 2.0 SSO',
   standalone_local: 'Local accounts',
   self_serve: 'Local accounts',
 };
 
-export const defaultSourceName = (provider: IdpProvider, second: boolean): string =>
-  second ? `${DEFAULT_NAMES[provider]} (second)` : DEFAULT_NAMES[provider];
+export const defaultSourceName = (choice: WizardProviderChoice, second: boolean): string =>
+  second ? `${DEFAULT_NAMES[choice]} (second)` : DEFAULT_NAMES[choice];
 
 export const entraIssuerFor = (tenantId: string): string =>
   tenantId.trim() ? `https://login.microsoftonline.com/${encodeURIComponent(tenantId.trim())}/v2.0` : '';
@@ -78,8 +94,49 @@ export function parseDomains(raw: string): { domains: string[]; invalid: string[
   return { domains: unique.filter(ok), invalid: unique.filter((d) => !ok(d)) };
 }
 
+/**
+ * Resolves initial wizard defaults when adding a new source.
+ * Crucially fixes Day-0 graduation: when only `standalone_local` exists (or no external IdP exists),
+ * defaults to an external IdP with `isPrimary: true` and `priority: '10'` instead of `standalone_local` + secondary.
+ */
+export function resolveNewWizardSourceDefaults({
+  existingSources,
+  defaultTeamId,
+}: {
+  authMode?: AuthMode;
+  existingSources: readonly IdpSourceConfig[];
+  defaultTeamId: string;
+}): WizardForm {
+  const externalSources = existingSources.filter((s) => !isLocalProvider(s.provider));
+  const isFirstExternal = externalSources.length === 0;
+
+  let provider: IdpProvider;
+  if (isFirstExternal) {
+    provider = 'gcp_cloud_identity';
+  } else if (!externalSources.some((s) => s.provider === 'gcp_cloud_identity')) {
+    provider = 'gcp_cloud_identity';
+  } else if (!externalSources.some((s) => s.provider === 'entra_id')) {
+    provider = 'entra_id';
+  } else {
+    provider = 'generic_oidc';
+  }
+
+  const maxPriority = existingSources.reduce((max, s) => Math.max(max, s.priority), 10);
+  return {
+    ...EMPTY_FORM,
+    provider,
+    name: defaultSourceName(provider, !isFirstExternal),
+    isPrimary: isFirstExternal,
+    priority: isFirstExternal ? '10' : String(Math.min(1000, maxPriority + 10)),
+    roleManagementMode: 'platform_managed',
+    defaultTeamId,
+  };
+}
+
 /** The fields that decide whether a connection works. A test is only valid for the values it was run with. */
 export function connectionOf(f: WizardForm) {
+  const isSaml = f.provider === 'saml_sso';
+  const isExternal = !isLocalProvider(f.provider);
   return {
     gcpDomain: f.gcpDomain.trim(),
     gcpCustomerId: f.gcpCustomerId.trim(),
@@ -93,19 +150,39 @@ export function connectionOf(f: WizardForm) {
     oidcScopes: f.oidcScopes.trim() || 'openid email profile',
     oidcAcrValues: f.oidcAcrValues.trim(),
     oidcCitizenIdClaim: f.oidcCitizenIdClaim.trim(),
+    ...(isSaml
+      ? {
+          samlEntityId: f.samlEntityId.trim() || null,
+          samlSsoUrl: f.samlSsoUrl.trim() || null,
+          samlCertificatePem: f.samlCertificatePem.trim() || null,
+          samlMetadataUrl: f.samlMetadataUrl.trim() || null,
+          samlAllowIdpInitiated: f.samlAllowIdpInitiated,
+        }
+      : {}),
+    ...(isExternal && !isSaml ? { clientSecretRef: f.clientSecretRef.trim() || null } : {}),
     allowLocalSelfRegistration: f.allowLocalSelfRegistration,
     allowedDomains: parseDomains(f.allowedDomains).domains,
   };
 }
 
-/** What happens to people without a rule, and how often everyone is synced. */
+/** What happens to people without a rule, how roles are assigned, and how often everyone is synced. */
 export function policyOf(f: WizardForm) {
+  const effectiveUnmappedPolicy: UnmappedUserPolicy =
+    !isLocalProvider(f.provider) && f.roleManagementMode === 'platform_managed'
+      ? 'jit_default_team'
+      : f.unmappedUserPolicy;
   return {
-    unmappedUserPolicy: f.unmappedUserPolicy,
+    roleManagementMode: f.roleManagementMode,
+    unmappedUserPolicy: effectiveUnmappedPolicy,
     defaultTeamId: f.defaultTeamId || null,
     syncIntervalMinutes: clampInterval(f.syncInterval),
     autoOffboardEnabled: f.autoOffboard,
   };
+}
+
+export function isOktaSourceLike(source: Pick<IdpSourceConfig, 'provider' | 'name' | 'oidcIssuerUrl'>): boolean {
+  if (source.provider !== 'generic_oidc') return false;
+  return /\bokta\b/i.test(source.name) || /okta(?:preview)?\.com/i.test(source.oidcIssuerUrl ?? '');
 }
 
 export function formOfSource(source: IdpSourceConfig, fallbackTeamId: string): WizardForm {
@@ -114,6 +191,7 @@ export function formOfSource(source: IdpSourceConfig, fallbackTeamId: string): W
     name: source.name,
     isPrimary: source.isPrimary,
     priority: String(source.priority),
+    roleManagementMode: source.roleManagementMode ?? 'platform_managed',
     gcpDomain: source.gcpDomain ?? '',
     gcpCustomerId: source.gcpCustomerId ?? '',
     gcpClientId: source.gcpClientId ?? '',
@@ -126,6 +204,12 @@ export function formOfSource(source: IdpSourceConfig, fallbackTeamId: string): W
     oidcScopes: source.oidcScopes || 'openid email profile',
     oidcAcrValues: source.oidcAcrValues ?? '',
     oidcCitizenIdClaim: source.oidcCitizenIdClaim ?? '',
+    samlEntityId: source.samlEntityId ?? '',
+    samlSsoUrl: source.samlSsoUrl ?? '',
+    samlCertificatePem: source.samlCertificatePem ?? source.samlCertPem ?? '',
+    samlMetadataUrl: source.samlMetadataUrl ?? '',
+    samlAllowIdpInitiated: Boolean(source.samlAllowIdpInitiated),
+    clientSecretRef: source.clientSecretRef ?? '',
     allowLocalSelfRegistration: Boolean(source.allowLocalSelfRegistration),
     allowedDomains: (source.allowedDomains ?? []).join(', '),
     unmappedUserPolicy: source.unmappedUserPolicy ?? 'deny',
@@ -140,49 +224,65 @@ export function getProviderCompatibility(
   authMode: AuthMode | undefined,
   providerId: IdpProvider,
   isPrimarySelection: boolean,
+  options?: { iapProtected?: boolean; localAuthEnabled?: boolean },
 ): { blocked: boolean; warning: string | null } {
-  if (!authMode || authMode === 'dev_open') {
-    return { blocked: false, warning: null };
+  const iapProtected = Boolean(options?.iapProtected || authMode === 'gcp_identity');
+  const localDisabled = options?.localAuthEnabled === false;
+
+  if (localDisabled && isLocalProvider(providerId)) {
+    return {
+      blocked: true,
+      warning: 'Platform password auth is disabled. Re-enable Platform Auth in Sign-in posture to add local accounts.',
+    };
   }
-  if (authMode === 'gcp_identity') {
+
+  if (iapProtected) {
     if (providerId === 'gcp_cloud_identity') return { blocked: false, warning: null };
     if (isLocalProvider(providerId)) {
       return {
         blocked: true,
-        warning:
-          'Google sign-in protects this site, so local password accounts are turned off.',
+        warning: 'Google sign-in protects this site, so local password accounts are turned off.',
+      };
+    }
+    if (providerId === 'saml_sso') {
+      return {
+        blocked: true,
+        warning: 'Google IAP intercepts sign-in requests before SAML 2.0 can start.',
       };
     }
     if (!isPrimarySelection) {
       return {
         blocked: false,
-        warning:
-          'Works next to Google sign-in, for directory sync and linked accounts.',
+        warning: 'Works next to Google sign-in, for directory sync and linked accounts.',
       };
     }
     return {
       blocked: true,
-      warning:
-        'Google sign-in is the primary source of this site. Add this one as a second source.',
+      warning: 'Google sign-in is the primary source of this site. Add this one as a second source.',
     };
   }
+
+  if (!authMode || authMode === 'dev_open') {
+    return { blocked: false, warning: null };
+  }
+
   if (authMode === 'oidc_sso') {
     if (isLocalProvider(providerId)) {
       return {
         blocked: true,
-        warning:
-          'This site uses single sign-on, so password accounts are turned off.',
+        warning: 'This site uses single sign-on, so password accounts are turned off.',
       };
     }
     return { blocked: false, warning: null };
   }
+
   if (authMode === 'local_pilot' || authMode === 'self_serve') {
     if (isLocalProvider(providerId)) return { blocked: false, warning: null };
     return {
       blocked: false,
-      warning:
-        'People sign in with passwords today. Connect and test this source now, and switch when you are ready.',
+      warning: 'Runs alongside Platform Auth in Hybrid mode until you switch to IdP-Only.',
     };
   }
+
   return { blocked: false, warning: null };
 }

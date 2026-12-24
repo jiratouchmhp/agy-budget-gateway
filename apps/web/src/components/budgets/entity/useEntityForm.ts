@@ -13,6 +13,7 @@ import {
   createBusinessUnit,
   createTeam,
   createUser,
+  resetUserMfa,
   setUserPassword,
   updateBusinessUnit,
   updateOrganization,
@@ -33,6 +34,38 @@ export type EntityDrawerState =
 
 export function isLocalIdpProvider(provider: IdpProvider | undefined): boolean {
   return provider === 'standalone_local' || provider === 'self_serve';
+}
+
+/** Resolves whether Platform email/password auth is currently allowed from `OpsCapabilities`. */
+export function isLocalAuthEnabledFromCapabilities(
+  capabilities: OpsCapabilities | null | undefined,
+): boolean {
+  if (!capabilities) return true;
+  if (typeof capabilities.localAuthEnabled === 'boolean') return capabilities.localAuthEnabled;
+  if (capabilities.authPosture === 'idp_only' || capabilities.authPosture === 'iap_enforced') {
+    return false;
+  }
+  if (capabilities.bootstrapAdminRetired === true) return false;
+  if (capabilities.authMode === 'gcp_identity') return false;
+  return true;
+}
+
+/** Picks the best default IdP provider when adding a new user, never picking local when disabled. */
+export function resolveDefaultUserIdpProvider(
+  capabilities: OpsCapabilities | null | undefined,
+  localAuthEnabled: boolean,
+): IdpProvider {
+  if (capabilities?.activeIdpProvider && !isLocalIdpProvider(capabilities.activeIdpProvider)) {
+    return capabilities.activeIdpProvider;
+  }
+  if (!localAuthEnabled) {
+    const firstSso = capabilities?.enabledSsoSources?.find((s) => !isLocalIdpProvider(s.provider));
+    if (firstSso) return firstSso.provider;
+    const firstOidc = capabilities?.enabledOidcSources?.find((s) => !isLocalIdpProvider(s.provider));
+    if (firstOidc) return firstOidc.provider;
+    return 'gcp_cloud_identity';
+  }
+  return 'standalone_local';
 }
 
 /** The values of the create and edit drawer, and saving them. One form serves the organization, units, teams and people. */
@@ -60,6 +93,7 @@ export function useEntityForm({
       : isOrgAdmin !== undefined
         ? isOrgAdmin
         : !actorRole || actorRole === 'org_admin';
+  const localAuthEnabled = isLocalAuthEnabledFromCapabilities(capabilities);
 
   const [orgId, setOrgId] = useState('');
   const [buId, setBuId] = useState('');
@@ -73,12 +107,19 @@ export function useEntityForm({
   const [entityStatus, setEntityStatus] = useState<'active' | 'inactive'>('active');
   const [idpProvider, setIdpProvider] = useState<IdpProvider>('standalone_local');
   const [initialPassword, setInitialPassword] = useState('');
+  const [initialMustChangePassword, setInitialMustChangePassword] = useState(true);
 
   const [resetPanelOpen, setResetPanelOpen] = useState(false);
   const [resetPassword, setResetPassword] = useState('');
+  const [resetMustChangePassword, setResetMustChangePassword] = useState(true);
   const [savingPassword, setSavingPassword] = useState(false);
   const [resetPasswordError, setResetPasswordError] = useState<string | null>(null);
   const [userHasLocalPassword, setUserHasLocalPassword] = useState(false);
+
+  const [userMfaEnabled, setUserMfaEnabled] = useState(false);
+  const [resetMfaConfirmOpen, setResetMfaConfirmOpen] = useState(false);
+  const [resettingMfa, setResettingMfa] = useState(false);
+  const [resetMfaError, setResetMfaError] = useState<string | null>(null);
 
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('');
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
@@ -105,10 +146,15 @@ export function useEntityForm({
     setDailyUsdLimit('');
     setExpiresAtDate('');
     setInitialPassword('');
+    setInitialMustChangePassword(true);
     setResetPanelOpen(false);
     setResetPassword('');
+    setResetMustChangePassword(true);
     setResetPasswordError(null);
     setUserHasLocalPassword(false);
+    setUserMfaEnabled(false);
+    setResetMfaConfirmOpen(false);
+    setResetMfaError(null);
 
     if (state.kind === 'edit-org') {
       setOrgId(state.org.orgId);
@@ -167,11 +213,7 @@ export function useEntityForm({
       setEmail('');
       setRole('developer');
       setStatus('active');
-      const defaultProvider: IdpProvider =
-        !capabilities?.activeIdpProvider || isLocalIdpProvider(capabilities.activeIdpProvider)
-          ? 'standalone_local'
-          : capabilities.activeIdpProvider;
-      setIdpProvider(defaultProvider);
+      setIdpProvider(resolveDefaultUserIdpProvider(capabilities, localAuthEnabled));
       setMonthlyUsdLimit('250');
       setDailyUsdLimit('35');
     } else if (state.kind === 'edit-user') {
@@ -184,8 +226,9 @@ export function useEntityForm({
       setStatus(state.user.userStatus);
       setIdpProvider(state.user.idpProvider);
       setUserHasLocalPassword(Boolean(state.user.hasLocalPassword));
+      setUserMfaEnabled(Boolean(state.user.mfaEnabled));
     }
-  }, [state, organizations, capabilities?.activeIdpProvider]);
+  }, [state, organizations, capabilities, localAuthEnabled]);
 
   useEffect(() => {
     if (!state || (state.kind !== 'user' && state.kind !== 'edit-user')) return;
@@ -264,12 +307,13 @@ export function useEntityForm({
           title: `Updated team "${name.trim()}"`,
         });
       } else if (state.kind === 'user') {
-        const trimmedPassword = initialPassword.trim();
-        if (
-          isLocalIdpProvider(idpProvider) &&
-          trimmedPassword.length > 0 &&
-          trimmedPassword.length < 10
-        ) {
+        const effectiveProvider: IdpProvider =
+          !localAuthEnabled && isLocalIdpProvider(idpProvider)
+            ? resolveDefaultUserIdpProvider(capabilities, false)
+            : idpProvider;
+        const allowInitialPassword = localAuthEnabled && isLocalIdpProvider(effectiveProvider);
+        const trimmedPassword = allowInitialPassword ? initialPassword.trim() : '';
+        if (allowInitialPassword && trimmedPassword.length > 0 && trimmedPassword.length < 10) {
           setError('Password must be at least 10 characters.');
           setSaving(false);
           return;
@@ -282,9 +326,9 @@ export function useEntityForm({
           email: email.trim().toLowerCase(),
           role,
           status,
-          idpProvider,
-          ...(isLocalIdpProvider(idpProvider) && trimmedPassword
-            ? { password: trimmedPassword }
+          idpProvider: effectiveProvider,
+          ...(allowInitialPassword && trimmedPassword
+            ? { password: trimmedPassword, mustChangePassword: initialMustChangePassword }
             : {}),
           monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
           dailyUsdLimit: dailyUsdLimit.trim() !== '' ? Number(dailyUsdLimit) : null,
@@ -293,7 +337,7 @@ export function useEntityForm({
           variant: 'success',
           title: `Added ${name.trim()}`,
           description:
-            isLocalIdpProvider(idpProvider) && trimmedPassword
+            allowInitialPassword && trimmedPassword
               ? 'Account, password, and budget caps are active right away.'
               : 'Account and budget caps are active right away.',
         });
@@ -321,7 +365,7 @@ export function useEntityForm({
   }
 
   async function handleSaveResetPassword() {
-    if (state?.kind !== 'edit-user') return;
+    if (state?.kind !== 'edit-user' || !localAuthEnabled) return;
     const trimmed = resetPassword.trim();
     if (trimmed.length < 10) {
       setResetPasswordError('Password must be at least 10 characters.');
@@ -330,20 +374,45 @@ export function useEntityForm({
     setResetPasswordError(null);
     setSavingPassword(true);
     try {
-      await setUserPassword(state.user.userId, trimmed);
+      await setUserPassword(state.user.userId, trimmed, {
+        mustChangePassword: resetMustChangePassword,
+      });
       setUserHasLocalPassword(true);
       setResetPassword('');
       setResetPanelOpen(false);
       pushToast({
         variant: 'success',
         title: `Password updated for ${state.user.displayName}`,
-        description: 'They can sign in with the new password right away.',
+        description: resetMustChangePassword
+          ? 'They will be asked to choose a new password on next sign-in.'
+          : 'They can sign in with the new password right away.',
       });
       onSaved();
     } catch (err) {
       setResetPasswordError(err instanceof Error ? err.message : 'Could not update password.');
     } finally {
       setSavingPassword(false);
+    }
+  }
+
+  async function handleConfirmResetMfa() {
+    if (state?.kind !== 'edit-user' || !canAssignOrgAdmin || resettingMfa) return;
+    setResetMfaError(null);
+    setResettingMfa(true);
+    try {
+      await resetUserMfa(state.user.userId);
+      setUserMfaEnabled(false);
+      setResetMfaConfirmOpen(false);
+      pushToast({
+        variant: 'success',
+        title: `Two-step verification reset for ${state.user.displayName}`,
+        description: 'They can sign in without a code and set up 2FA again in Account settings.',
+      });
+      onSaved();
+    } catch (err) {
+      setResetMfaError(err instanceof Error ? err.message : 'Could not reset two-step verification.');
+    } finally {
+      setResettingMfa(false);
     }
   }
 
@@ -357,8 +426,10 @@ export function useEntityForm({
   const isRoleDirectoryManaged =
     isEditingSyncedUser && capabilities?.roleManagementMode !== 'platform_managed';
   const canResetLocalPassword =
+    localAuthEnabled &&
     state?.kind === 'edit-user' &&
     (isLocalIdpProvider(state.user.idpProvider) || userHasLocalPassword);
+  const canResetUserMfa = state?.kind === 'edit-user' && canAssignOrgAdmin && userMfaEnabled;
 
   return {
     orgId,
@@ -385,14 +456,27 @@ export function useEntityForm({
     setIdpProvider,
     initialPassword,
     setInitialPassword,
+    initialMustChangePassword,
+    setInitialMustChangePassword,
     resetPanelOpen,
     setResetPanelOpen,
     resetPassword,
     setResetPassword,
+    resetMustChangePassword,
+    setResetMustChangePassword,
     savingPassword,
     resetPasswordError,
     setResetPasswordError,
     userHasLocalPassword,
+    userMfaEnabled,
+    canResetUserMfa,
+    resetMfaConfirmOpen,
+    setResetMfaConfirmOpen,
+    resettingMfa,
+    resetMfaError,
+    setResetMfaError,
+    handleConfirmResetMfa,
+    localAuthEnabled,
     monthlyUsdLimit,
     setMonthlyUsdLimit,
     dailyUsdLimit,

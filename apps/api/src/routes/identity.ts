@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   AdminKeysQuerySchema,
   CreateIdpGroupMappingInputSchema,
@@ -10,20 +10,30 @@ import {
   ResolveIdentityConflictInputSchema,
   RevokeUserInputSchema,
   SEGREGATION_OF_DUTIES_RULES,
+  UpdateAuthPostureInputSchema,
   UpdateIdpConfigInputSchema,
   UpdateIdpGroupMappingInputSchema,
   UpdateIdpSourceInputSchema,
   UpdateMultiIdpPoliciesInputSchema,
   type AdminKeyRecord,
   type AuthPosture,
+  type AuthPostureBlocker,
+  type AuthPostureReadinessResponse,
+  type IdpConfig,
   type IdpSourceConfig,
   type PaginatedKeysResponse,
   type RevokeUserResponse,
   type RolesMatrixResponse,
+  type UpdateIdpConfigInput,
   type User,
   type UserRole,
+  type VerifiedAdminSsoSourceSummary,
 } from '@agy/shared';
-import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
+import {
+  isExternalIdpProvider,
+  isExternalIdpSourceConfigured,
+  isStandaloneIdpProvider,
+} from '../config.js';
 import type { IdpDirectoryConfig } from '../services/idpDirectorySync.js';
 import {
   buildIdpStatusSummary,
@@ -31,7 +41,9 @@ import {
 } from '../services/idpLiveTest.js';
 import {
   idpSourceToConfig,
+  isExplicitPlatformManagedMode,
   markExplicitRoleManagementMode,
+  resolveEffectiveRoleManagementMode,
 } from '../services/multiIdpUserResolver.js';
 import {
   getAuthenticatedUser,
@@ -41,9 +53,476 @@ import {
   wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
+import {
+  computeAuthPostureMode,
+  isLocalAuthEnabledForDeployment,
+  resolveEnabledSsoLoginProviders,
+} from './models.js';
 import { resolveScimBaseUrl } from './scim.js';
 
+export async function evaluateAuthPostureReadiness(
+  services: AppServices,
+  req?: FastifyRequest,
+  overrides?: {
+    idpConfig?: IdpConfig;
+    allSources?: IdpSourceConfig[];
+  },
+): Promise<AuthPostureReadinessResponse> {
+  const [idpConfig, allSources, mappings, activeUsers, unlinkedSummary] = await Promise.all([
+    overrides?.idpConfig ? Promise.resolve(overrides.idpConfig) : services.repo.getIdpConfig(),
+    overrides?.allSources ? Promise.resolve(overrides.allSources) : services.repo.listIdpSources(),
+    services.repo.listIdpGroupMappings(),
+    services.repo.listUsers({ status: 'active' }),
+    services.repo.listUnlinkedLocalUsersAndDevices(25),
+  ]);
+
+  const resolvedProviders = resolveEnabledSsoLoginProviders(
+    idpConfig,
+    allSources,
+    services.config,
+  );
+  const enabledExternalSourceCount = resolvedProviders.length;
+  const localAuthEnabled = isLocalAuthEnabledForDeployment(services.config, idpConfig);
+  const currentPosture = computeAuthPostureMode({
+    config: services.config,
+    localAuthEnabled,
+    enabledExternalSourceCount,
+  });
+
+  const sourceById = new Map<string, IdpSourceConfig>(allSources.map((s) => [s.sourceId, s]));
+  const verifiedAdminSsoSources: VerifiedAdminSsoSourceSummary[] = [];
+  const validVerifiedAdminSources: VerifiedAdminSsoSourceSummary[] = [];
+
+  for (const providerSummary of resolvedProviders) {
+    const persisted = sourceById.get(providerSummary.sourceId) ?? null;
+    const verifiedAt =
+      persisted?.lastVerifiedAdminSsoAt?.trim() ||
+      (allSources.length === 0 ? idpConfig.lastVerifiedAdminSsoAt?.trim() || '' : '');
+    if (!verifiedAt) continue;
+
+    const verifiedEmail =
+      persisted?.lastVerifiedAdminSsoEmail ??
+      (allSources.length === 0 ? (idpConfig.lastVerifiedAdminSsoEmail ?? null) : null);
+
+    const summaryItem: VerifiedAdminSsoSourceSummary = {
+      sourceId: providerSummary.sourceId,
+      name: providerSummary.name,
+      provider: providerSummary.provider,
+      verifiedAt,
+      verifiedEmail,
+    };
+    verifiedAdminSsoSources.push(summaryItem);
+
+    const sameProviderSources = allSources.filter((s) => s.provider === providerSummary.provider);
+    const isSoleOrPrimary = Boolean(
+      persisted ? persisted.isPrimary || sameProviderSources.length <= 1 : true,
+    );
+    const sourceMappings = mappings.filter((m) => {
+      if (m.sourceId) {
+        return m.sourceId === providerSummary.sourceId && m.idpProvider === providerSummary.provider;
+      }
+      return m.idpProvider === providerSummary.provider && isSoleOrPrimary;
+    });
+    const effectiveRoleMode = resolveEffectiveRoleManagementMode({
+      configuredMode:
+        persisted?.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed',
+      sourceMappingsCount: sourceMappings.length,
+      unmappedUserPolicy: persisted?.unmappedUserPolicy ?? idpConfig.unmappedUserPolicy,
+      explicitlyPlatformManaged: isExplicitPlatformManagedMode(
+        services.repo,
+        persisted?.sourceId ?? null,
+      ),
+    });
+
+    const hasOrgAdminMapping = sourceMappings.some((m) => m.assignedRole === 'org_admin');
+    if (effectiveRoleMode === 'platform_managed' || hasOrgAdminMapping) {
+      validVerifiedAdminSources.push(summaryItem);
+    }
+  }
+
+  const iapIdentity = req ? getIapIdentity(req) : undefined;
+  const hasActiveIapOrgAdmin =
+    services.config.authMode === 'gcp_identity' &&
+    activeUsers.some(
+      (u: User) =>
+        u.role === 'org_admin' &&
+        u.status === 'active' &&
+        (u.idpProvider === 'gcp_cloud_identity' ||
+          u.idpSubject.startsWith('iap:') ||
+          (iapIdentity !== undefined &&
+            u.email.toLowerCase() === iapIdentity.email.toLowerCase())),
+    );
+
+  const blockers: AuthPostureBlocker[] = [];
+  if (enabledExternalSourceCount === 0 && !hasActiveIapOrgAdmin) {
+    blockers.push({
+      code: 'NO_ENABLED_EXTERNAL_IDP',
+      message:
+        'Connect and enable at least one external OIDC or SAML 2.0 identity provider before disabling Platform Auth.',
+      severity: 'error',
+    });
+  }
+
+  if (!hasActiveIapOrgAdmin) {
+    if (verifiedAdminSsoSources.length === 0) {
+      blockers.push({
+        code: 'SSO_ADMIN_UNVERIFIED',
+        message:
+          'Complete a real interactive SSO sign-in as an organization administrator on an enabled external IdP before disabling Platform Auth.',
+        severity: 'error',
+      });
+    } else if (validVerifiedAdminSources.length === 0) {
+      blockers.push({
+        code: 'ORG_ADMIN_GROUP_MAPPING_REQUIRED',
+        message:
+          'Add at least one org_admin group mapping on a verified IdP source when using idp_group_mapped role management.',
+        severity: 'error',
+      });
+    }
+  }
+
+  if (unlinkedSummary.unlinkedLocalUsersCount > 0) {
+    blockers.push({
+      code: 'UNLINKED_LOCAL_USERS_IMPACT',
+      message: `${unlinkedSummary.unlinkedLocalUsersCount} local-only user(s) and ${unlinkedSummary.unlinkedLocalDeviceCount} active workstation(s) will be signed out immediately and must re-authenticate via corporate SSO.`,
+      severity: 'warning',
+    });
+  }
+
+  const canDisableLocalAuth = blockers.every((b) => (b.severity ?? 'error') !== 'error');
+
+  return {
+    currentPosture,
+    localAuthEnabled,
+    autoRedirectSso:
+      Boolean(idpConfig.autoRedirectSso) && !localAuthEnabled && enabledExternalSourceCount === 1,
+    requireAdminMfa: Boolean(idpConfig.requireAdminMfa),
+    canDisableLocalAuth,
+    blockers,
+    verifiedAdminSsoSources,
+    unlinkedLocalUsersCount: unlinkedSummary.unlinkedLocalUsersCount,
+    unlinkedLocalUsersSample: unlinkedSummary.unlinkedLocalUsersSample,
+    unlinkedLocalDeviceCount: unlinkedSummary.unlinkedLocalDeviceCount,
+    breakGlassConfigured: services.config.allowBootstrapRecovery === true,
+    enabledExternalSourceCount,
+  };
+}
+
+function normalizeOptionalTrimmed(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Simulates applying an `UpdateIdpConfigInput` patch onto `(beforeConfig, allSources)` and
+ * validates both anti-lockout invariants BEFORE persisting:
+ * 1. Prevents simultaneous routing/certificate mutation + disabling Platform Auth in one request
+ *    (which would otherwise pass pre-patch readiness while wiping `lastVerifiedAdminSsoAt`).
+ * 2. Prevents converting or deconfiguring the last active external IdP while Platform Auth is
+ *    already disabled (`LAST_ACTIVE_IDP_REQUIRED`).
+ */
+export async function validateIdpConfigPostureSafety(
+  services: AppServices,
+  req: FastifyRequest,
+  beforeConfig: IdpConfig,
+  patch: UpdateIdpConfigInput,
+): Promise<
+  | { ok: true; readinessAfterPatch: AuthPostureReadinessResponse }
+  | {
+      ok: false;
+      statusCode: 409;
+      code: 'SSO_ADMIN_UNVERIFIED' | 'LAST_ACTIVE_IDP_REQUIRED';
+      error: string;
+      blockers?: AuthPostureBlocker[];
+    }
+> {
+  const allSources = await services.repo.listIdpSources();
+  const nextActiveProvider = patch.activeProvider ?? beforeConfig.activeProvider;
+  const nextEntraTenantId = patch.entraTenantId ?? beforeConfig.entraTenantId;
+  const nextEntraClientId = patch.entraClientId ?? beforeConfig.entraClientId;
+  const nextEntraIssuerUrl = patch.entraIssuerUrl ?? beforeConfig.entraIssuerUrl;
+  const nextGcpClientId = patch.gcpClientId ?? beforeConfig.gcpClientId;
+  const nextGcpDomain = patch.gcpDomain ?? beforeConfig.gcpDomain;
+  const nextGcpCustomerId = patch.gcpCustomerId ?? beforeConfig.gcpCustomerId;
+  const nextOidcIssuerUrl = patch.oidcIssuerUrl ?? beforeConfig.oidcIssuerUrl;
+  const nextOidcClientId = patch.oidcClientId ?? beforeConfig.oidcClientId;
+  const nextSamlEntityId =
+    patch.samlEntityId !== undefined
+      ? normalizeOptionalTrimmed(patch.samlEntityId)
+      : (beforeConfig.samlEntityId ?? null);
+  const nextSamlSsoUrl =
+    patch.samlSsoUrl !== undefined
+      ? normalizeOptionalTrimmed(patch.samlSsoUrl)
+      : (beforeConfig.samlSsoUrl ?? null);
+  const nextSamlCertPem =
+    patch.samlCertificatePem !== undefined
+      ? normalizeOptionalTrimmed(patch.samlCertificatePem)
+      : patch.samlCertPem !== undefined
+        ? normalizeOptionalTrimmed(patch.samlCertPem)
+        : (beforeConfig.samlCertificatePem ?? beforeConfig.samlCertPem ?? null);
+  const nextSamlMetadataUrl =
+    patch.samlMetadataUrl !== undefined
+      ? normalizeOptionalTrimmed(patch.samlMetadataUrl)
+      : (beforeConfig.samlMetadataUrl ?? null);
+
+  const routingOrCertChanged =
+    nextActiveProvider !== beforeConfig.activeProvider ||
+    nextEntraTenantId !== beforeConfig.entraTenantId ||
+    nextEntraClientId !== beforeConfig.entraClientId ||
+    nextEntraIssuerUrl !== beforeConfig.entraIssuerUrl ||
+    nextGcpClientId !== beforeConfig.gcpClientId ||
+    nextOidcIssuerUrl !== beforeConfig.oidcIssuerUrl ||
+    nextOidcClientId !== beforeConfig.oidcClientId ||
+    nextSamlEntityId !== (beforeConfig.samlEntityId ?? null) ||
+    nextSamlSsoUrl !== (beforeConfig.samlSsoUrl ?? null) ||
+    nextSamlCertPem !== (beforeConfig.samlCertificatePem ?? beforeConfig.samlCertPem ?? null) ||
+    nextSamlMetadataUrl !== (beforeConfig.samlMetadataUrl ?? null);
+
+  const nextBootstrapAdminRetired =
+    patch.localAuthEnabled !== undefined
+      ? !patch.localAuthEnabled
+      : (patch.bootstrapAdminRetired ?? beforeConfig.bootstrapAdminRetired);
+  const beforeLocalAuthEnabled = isLocalAuthEnabledForDeployment(services.config, beforeConfig);
+  const nextLocalAuthEnabled = isLocalAuthEnabledForDeployment(services.config, {
+    bootstrapAdminRetired: nextBootstrapAdminRetired,
+    localAuthEnabled: !nextBootstrapAdminRetired,
+  });
+
+  const candidateIdpConfig: IdpConfig = {
+    ...beforeConfig,
+    activeProvider: nextActiveProvider,
+    entraTenantId: nextEntraTenantId,
+    entraClientId: nextEntraClientId,
+    entraIssuerUrl: nextEntraIssuerUrl,
+    gcpClientId: nextGcpClientId,
+    gcpDomain: nextGcpDomain,
+    gcpCustomerId: nextGcpCustomerId,
+    oidcIssuerUrl: nextOidcIssuerUrl,
+    oidcClientId: nextOidcClientId,
+    samlEntityId: nextSamlEntityId,
+    samlSsoUrl: nextSamlSsoUrl,
+    samlCertificatePem: nextSamlCertPem,
+    samlCertPem: nextSamlCertPem,
+    samlMetadataUrl: nextSamlMetadataUrl,
+    roleManagementMode: patch.roleManagementMode ?? beforeConfig.roleManagementMode ?? 'platform_managed',
+    unmappedUserPolicy: patch.unmappedUserPolicy ?? beforeConfig.unmappedUserPolicy,
+    bootstrapAdminRetired: nextBootstrapAdminRetired,
+    localAuthEnabled: !nextBootstrapAdminRetired,
+    ...(routingOrCertChanged
+      ? {
+          lastVerifiedSsoAt: null,
+          lastVerifiedAdminSsoAt: null,
+          lastVerifiedAdminSsoEmail: null,
+        }
+      : {}),
+  };
+
+  const primaryIdx =
+    allSources.findIndex((s) => s.isPrimary) >= 0
+      ? allSources.findIndex((s) => s.isPrimary)
+      : allSources.length > 0
+        ? 0
+        : -1;
+  const candidateSources: IdpSourceConfig[] = allSources.map((src, idx) => {
+    if (idx !== primaryIdx) return src;
+    return {
+      ...src,
+      provider: nextActiveProvider,
+      entraTenantId: nextEntraTenantId,
+      entraClientId: nextEntraClientId,
+      entraIssuerUrl: nextEntraIssuerUrl,
+      gcpClientId: nextGcpClientId,
+      gcpDomain: nextGcpDomain,
+      gcpCustomerId: nextGcpCustomerId,
+      oidcIssuerUrl: nextOidcIssuerUrl,
+      oidcClientId: nextOidcClientId,
+      samlEntityId: nextSamlEntityId,
+      samlSsoUrl: nextSamlSsoUrl,
+      samlCertificatePem: nextSamlCertPem,
+      samlCertPem: nextSamlCertPem,
+      samlMetadataUrl: nextSamlMetadataUrl,
+      roleManagementMode:
+        patch.roleManagementMode ?? src.roleManagementMode ?? beforeConfig.roleManagementMode ?? 'platform_managed',
+      unmappedUserPolicy: patch.unmappedUserPolicy ?? src.unmappedUserPolicy,
+      ...(routingOrCertChanged
+        ? {
+            lastVerifiedSsoAt: null,
+            lastVerifiedAdminSsoAt: null,
+            lastVerifiedAdminSsoEmail: null,
+          }
+        : {}),
+    };
+  });
+
+  const readinessAfterPatch = await evaluateAuthPostureReadiness(services, req, {
+    idpConfig: candidateIdpConfig,
+    allSources: candidateSources,
+  });
+
+  const transitioningToIdpOnly = beforeLocalAuthEnabled && !nextLocalAuthEnabled;
+  if (transitioningToIdpOnly && !readinessAfterPatch.canDisableLocalAuth) {
+    const firstError = readinessAfterPatch.blockers.find((b) => (b.severity ?? 'error') === 'error');
+    return {
+      ok: false,
+      statusCode: 409,
+      code: 'SSO_ADMIN_UNVERIFIED',
+      error:
+        firstError?.message ??
+        'Cannot disable Platform Auth until an org_admin completes a verified SSO login on an enabled external IdP.',
+      blockers: readinessAfterPatch.blockers,
+    };
+  }
+
+  // While Platform Auth is already disabled (and not being re-enabled), forbid breaking/converting
+  // the last enabled external IdP source via PUT /identity/config or config import.
+  if (
+    !beforeLocalAuthEnabled &&
+    !nextLocalAuthEnabled &&
+    beforeConfig.bootstrapAdminRetired &&
+    readinessAfterPatch.enabledExternalSourceCount === 0
+  ) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: 'LAST_ACTIVE_IDP_REQUIRED',
+      error:
+        'Cannot convert to local or deconfigure the last active external identity provider while Platform Auth is disabled. Re-enable Platform Auth or configure another active external IdP first.',
+      blockers: readinessAfterPatch.blockers,
+    };
+  }
+
+  return { ok: true, readinessAfterPatch };
+}
+
 export function registerIdentityRoutes(app: FastifyInstance, services: AppServices): void {
+  // Canonical 3-Stage Sign-In Posture Readiness & Impact Preview (org_admin / bu_admin read)
+  app.get('/api/v1/identity/auth-posture/readiness', async (req) => {
+    return evaluateAuthPostureReadiness(services, req);
+  });
+
+  // Canonical 3-Stage Sign-In Posture Controller (org_admin only, CSRF-protected)
+  app.put('/api/v1/identity/auth-posture', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin') {
+      return reply.code(403).send({
+        error: 'Only organization administrators can modify authentication posture',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const input = parseOrReply(UpdateAuthPostureInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const [beforeConfig, readinessBefore] = await Promise.all([
+      services.repo.getIdpConfig(),
+      evaluateAuthPostureReadiness(services, req),
+    ]);
+
+    if (services.config.authMode === 'gcp_identity' && input.localAuthEnabled === true) {
+      return reply.code(409).send({
+        error: 'Platform password authentication cannot be enabled while AUTH_MODE=gcp_identity.',
+        code: 'IAP_ENFORCED',
+      });
+    }
+
+    const targetLocalAuthEnabled =
+      input.localAuthEnabled !== undefined
+        ? input.localAuthEnabled
+        : readinessBefore.localAuthEnabled;
+    const disablingLocalAuth =
+      readinessBefore.localAuthEnabled === true && targetLocalAuthEnabled === false;
+    const enablingLocalAuth =
+      readinessBefore.localAuthEnabled === false && targetLocalAuthEnabled === true;
+
+    if (disablingLocalAuth && !readinessBefore.canDisableLocalAuth) {
+      const firstError = readinessBefore.blockers.find((b) => (b.severity ?? 'error') === 'error');
+      return reply.code(409).send({
+        error:
+          firstError?.message ??
+          'Cannot disable Platform Auth until an org_admin completes a verified SSO login on an enabled external IdP.',
+        code: firstError?.code ?? 'SSO_ADMIN_UNVERIFIED',
+        blockers: readinessBefore.blockers,
+      });
+    }
+
+    const requestedAutoRedirect =
+      input.autoRedirectSso !== undefined
+        ? input.autoRedirectSso
+        : enablingLocalAuth
+          ? false
+          : Boolean(beforeConfig.autoRedirectSso);
+
+    if (requestedAutoRedirect === true) {
+      if (targetLocalAuthEnabled || readinessBefore.enabledExternalSourceCount !== 1) {
+        return reply.code(400).send({
+          error:
+            'Automatic SSO redirect requires IdP-Only mode (Platform Auth disabled) with exactly one enabled external identity provider.',
+          code: 'AUTO_REDIRECT_REQUIRES_SINGLE_IDP',
+        });
+      }
+    }
+
+    let revokedLocalSessionsCount = 0;
+    if (disablingLocalAuth) {
+      revokedLocalSessionsCount = await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
+    }
+
+    const updated = await services.repo.upsertIdpConfig({
+      ...(input.localAuthEnabled !== undefined
+        ? {
+            localAuthEnabled: input.localAuthEnabled,
+            bootstrapAdminRetired: !input.localAuthEnabled,
+          }
+        : {}),
+      ...(disablingLocalAuth ? { allowLocalSelfRegistration: false } : {}),
+      ...(input.autoRedirectSso !== undefined || enablingLocalAuth
+        ? { autoRedirectSso: enablingLocalAuth ? false : requestedAutoRedirect }
+        : {}),
+      ...(input.requireAdminMfa !== undefined
+        ? { requireAdminMfa: input.requireAdminMfa }
+        : {}),
+    });
+
+    const readinessAfter = await evaluateAuthPostureReadiness(services, req);
+
+    await recordAdminAudit(services, req, {
+      action: 'auth.posture_changed',
+      targetType: 'idp_config',
+      targetId: 'auth_posture',
+      summary: `Updated sign-in posture from '${readinessBefore.currentPosture}' to '${readinessAfter.currentPosture}' (localAuthEnabled=${readinessAfter.localAuthEnabled}, autoRedirectSso=${readinessAfter.autoRedirectSso}, revokedLocalSessions=${revokedLocalSessionsCount})`,
+      before: {
+        authPosture: readinessBefore.currentPosture,
+        localAuthEnabled: readinessBefore.localAuthEnabled,
+        autoRedirectSso: readinessBefore.autoRedirectSso,
+        requireAdminMfa: Boolean(beforeConfig.requireAdminMfa),
+      },
+      after: {
+        authPosture: readinessAfter.currentPosture,
+        localAuthEnabled: readinessAfter.localAuthEnabled,
+        autoRedirectSso: readinessAfter.autoRedirectSso,
+        requireAdminMfa: Boolean(updated.requireAdminMfa),
+        revokedLocalSessionsCount,
+        revokedLocalDevicesCount: disablingLocalAuth
+          ? readinessBefore.unlinkedLocalDeviceCount
+          : 0,
+      },
+    });
+
+    return {
+      idpConfig: updated,
+      readiness: readinessAfter,
+      authPosture: readinessAfter.currentPosture,
+      localAuthEnabled: readinessAfter.localAuthEnabled,
+      autoRedirectSso: readinessAfter.autoRedirectSso,
+      requireAdminMfa: Boolean(updated.requireAdminMfa),
+      revokedLocalSessionsCount,
+      revokedLocalDevicesCount: disablingLocalAuth
+        ? readinessBefore.unlinkedLocalDeviceCount
+        : 0,
+    };
+  });
+
   // Unified Multi-IdP Health, Status & Governance Summary
   app.get('/api/v1/identity/status', async (req) => {
     return buildIdpStatusSummary(services, req);
@@ -137,6 +616,20 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     if (input.roleManagementMode !== undefined) {
       markExplicitRoleManagementMode(services.repo, input.roleManagementMode, created.sourceId);
     }
+    const [postCreateConfig, postCreateSources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+    if (postCreateConfig.autoRedirectSso) {
+      const enabledCount = resolveEnabledSsoLoginProviders(
+        postCreateConfig,
+        postCreateSources,
+        services.config,
+      ).length;
+      if (enabledCount !== 1) {
+        await services.repo.upsertIdpConfig({ autoRedirectSso: false });
+      }
+    }
     await recordAdminAudit(services, req, {
       action: 'idp.source_create',
       targetType: 'idp_source',
@@ -171,6 +664,49 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           code: 'NOT_FOUND',
         });
       }
+
+      // Anti-lockout guard: block disabling, converting to standalone_local, or breaking the last
+      // enabled external IdP while Platform Auth is disabled (`localAuthEnabled === false`).
+      const [currentIdpConfig, allSourcesBeforePatch] = await Promise.all([
+        services.repo.getIdpConfig(),
+        services.repo.listIdpSources(),
+      ]);
+      const localAuthEnabledNow = isLocalAuthEnabledForDeployment(
+        services.config,
+        currentIdpConfig,
+      );
+      if (!localAuthEnabledNow && isExternalIdpProvider(existing.provider) && existing.enabled) {
+        const candidateSource: IdpSourceConfig = {
+          ...existing,
+          ...input,
+          samlCertificatePem:
+            input.samlCertificatePem !== undefined
+              ? input.samlCertificatePem
+              : input.samlCertPem !== undefined
+                ? input.samlCertPem
+                : existing.samlCertificatePem,
+        };
+        const isActiveConfiguredExternal = (src: IdpSourceConfig): boolean =>
+          src.enabled &&
+          isExternalIdpProvider(src.provider) &&
+          (isExternalIdpSourceConfigured(src) ||
+            resolveEnabledSsoLoginProviders(currentIdpConfig, [src], services.config).length > 0);
+
+        const candidateStillActiveExternal = isActiveConfiguredExternal(candidateSource);
+        if (!candidateStillActiveExternal) {
+          const otherActiveExternal = allSourcesBeforePatch.filter(
+            (s) => s.sourceId !== existing.sourceId && isActiveConfiguredExternal(s),
+          );
+          if (otherActiveExternal.length === 0) {
+            return reply.code(409).send({
+              error:
+                'Cannot disable, convert to local, or deconfigure the last active external identity provider while Platform Auth is disabled. Re-enable Platform Auth or configure another active external IdP first.',
+              code: 'LAST_ACTIVE_IDP_REQUIRED',
+            });
+          }
+        }
+      }
+
       if (input.defaultTeamId) {
         const team = await services.repo.getTeam(input.defaultTeamId);
         if (!team) {
@@ -187,6 +723,18 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       }
       if (input.roleManagementMode !== undefined) {
         markExplicitRoleManagementMode(services.repo, input.roleManagementMode, updated.sourceId);
+      }
+      if (currentIdpConfig.autoRedirectSso) {
+        const latestSources = await services.repo.listIdpSources();
+        const latestCfg = await services.repo.getIdpConfig();
+        const enabledCount = resolveEnabledSsoLoginProviders(
+          latestCfg,
+          latestSources,
+          services.config,
+        ).length;
+        if (enabledCount !== 1) {
+          await services.repo.upsertIdpConfig({ autoRedirectSso: false });
+        }
       }
       await recordAdminAudit(services, req, {
         action: 'idp.source_update',
@@ -300,7 +848,37 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         });
       }
 
-      const allSources = await services.repo.listIdpSources();
+      const [allSources, currentIdpConfig] = await Promise.all([
+        services.repo.listIdpSources(),
+        services.repo.getIdpConfig(),
+      ]);
+      const localAuthEnabledNow = isLocalAuthEnabledForDeployment(
+        services.config,
+        currentIdpConfig,
+      );
+      if (
+        !localAuthEnabledNow &&
+        existing.enabled &&
+        isExternalIdpProvider(existing.provider) &&
+        !(allSources.length <= 1 && services.config.authMode === 'gcp_identity' && !currentIdpConfig.bootstrapAdminRetired)
+      ) {
+        const remainingExternalActive = allSources.filter(
+          (s) =>
+            s.sourceId !== existing.sourceId &&
+            s.enabled &&
+            isExternalIdpProvider(s.provider) &&
+            (isExternalIdpSourceConfigured(s) ||
+              resolveEnabledSsoLoginProviders(currentIdpConfig, [s], services.config).length > 0),
+        );
+        if (remainingExternalActive.length === 0) {
+          return reply.code(409).send({
+            error:
+              'Cannot delete the last enabled external identity provider while Platform Auth is disabled. Re-enable Platform Auth or connect another external IdP first.',
+            code: 'LAST_ACTIVE_IDP_REQUIRED',
+          });
+        }
+      }
+
       if (allSources.length <= 1) {
         return reply.code(409).send({
           error: 'Cannot delete the final remaining identity provider source.',
@@ -452,58 +1030,73 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     if (!input) return;
     const before = await services.repo.getIdpConfig();
 
-    // ONB-01 Server-Side Lockout Guard: refuse switching bootstrapAdminRetired false -> true
-    // until an org_admin has completed a verified SSO login (with org_admin mapping when using
-    // idp_group_mapped) OR an active non-local / IAP org_admin exists.
-    if (input.bootstrapAdminRetired === true && !before.bootstrapAdminRetired) {
-      const effectiveProvider = input.activeProvider ?? before.activeProvider;
-      const effectiveRoleMode =
-        input.roleManagementMode ?? before.roleManagementMode ?? 'platform_managed';
-      const [mappings, activeUsers] = await Promise.all([
-        services.repo.listIdpGroupMappings(),
-        services.repo.listUsers({ status: 'active' }),
-      ]);
+    const wantsDisableLocalAuth =
+      (input.bootstrapAdminRetired === true || input.localAuthEnabled === false) &&
+      !before.bootstrapAdminRetired;
+    const wantsEnableLocalAuth =
+      (input.bootstrapAdminRetired === false || input.localAuthEnabled === true) &&
+      before.bootstrapAdminRetired;
 
-      const hasOrgAdminMapping = mappings.some(
-        (m) => m.idpProvider === effectiveProvider && m.assignedRole === 'org_admin',
-      );
-      const hasVerifiedAdminSso =
-        Boolean(before.lastVerifiedAdminSsoAt && before.lastVerifiedAdminSsoAt.trim()) &&
-        (effectiveRoleMode === 'platform_managed' || hasOrgAdminMapping);
+    if (wantsEnableLocalAuth && services.config.authMode === 'gcp_identity') {
+      return reply.code(409).send({
+        error: 'Platform password authentication cannot be enabled while AUTH_MODE=gcp_identity.',
+        code: 'IAP_ENFORCED',
+      });
+    }
 
-      const iapIdentity = getIapIdentity(req);
-      const hasActiveIapOrgAdmin =
-        services.config.authMode === 'gcp_identity' &&
-        activeUsers.some(
-          (u: User) =>
-            u.role === 'org_admin' &&
-            u.status === 'active' &&
-            (u.idpProvider === 'gcp_cloud_identity' ||
-              u.idpSubject.startsWith('iap:') ||
-              (iapIdentity !== undefined &&
-                u.email.toLowerCase() === iapIdentity.email.toLowerCase())),
-        );
+    // Strict Anti-Lockout Guard (shared with PUT /api/v1/identity/auth-posture):
+    // Evaluates readiness against the POST-PATCH candidate config & sources so simultaneous
+    // routing/certificate changes + disabling Platform Auth cannot bypass SSO verification,
+    // and deconfiguring the last active external IdP while already in IdP-Only is blocked.
+    const safetyCheck = await validateIdpConfigPostureSafety(services, req, before, input);
+    if (!safetyCheck.ok) {
+      return reply.code(safetyCheck.statusCode).send({
+        error: safetyCheck.error,
+        code: safetyCheck.code,
+        ...(safetyCheck.blockers ? { blockers: safetyCheck.blockers } : {}),
+      });
+    }
 
-      const hasNonLocalActiveOrgAdmin = activeUsers.some(
-        (u: User) =>
-          u.role === 'org_admin' &&
-          u.status === 'active' &&
-          isExternalIdpProvider(u.idpProvider) &&
-          !u.idpSubject.includes(':bootstrap:') &&
-          !u.idpSubject.includes(':onboarding:') &&
-          !u.idpSubject.startsWith('self-enroll:'),
-      );
+    let revokedLocalSessionsCount = 0;
+    if (wantsDisableLocalAuth) {
+      revokedLocalSessionsCount = await services.repo.bumpSessionVersionForUnlinkedLocalUsers();
+    }
 
-      if (!hasVerifiedAdminSso && !hasActiveIapOrgAdmin && !hasNonLocalActiveOrgAdmin) {
-        return reply.code(409).send({
+    if (input.autoRedirectSso === true) {
+      const readiness = safetyCheck.readinessAfterPatch;
+      const nextLocalAuthEnabled = wantsDisableLocalAuth
+        ? false
+        : wantsEnableLocalAuth
+          ? true
+          : readiness.localAuthEnabled;
+      if (nextLocalAuthEnabled || readiness.enabledExternalSourceCount !== 1) {
+        return reply.code(400).send({
           error:
-            'Cannot retire bootstrap admin password until an org_admin completes a verified SSO login (and an org_admin group mapping exists in idp_group_mapped mode) or a non-local active org_admin exists.',
-          code: 'SSO_ADMIN_UNVERIFIED',
+            'Automatic SSO redirect requires IdP-Only mode (Platform Auth disabled) with exactly one enabled external identity provider.',
+          code: 'AUTO_REDIRECT_REQUIRES_SINGLE_IDP',
         });
       }
     }
 
-    const updated = await services.repo.upsertIdpConfig(input);
+    const normalizedPatch = {
+      ...input,
+      ...(wantsDisableLocalAuth
+        ? {
+            bootstrapAdminRetired: true,
+            localAuthEnabled: false,
+            allowLocalSelfRegistration: false,
+          }
+        : {}),
+      ...(wantsEnableLocalAuth
+        ? {
+            bootstrapAdminRetired: false,
+            localAuthEnabled: true,
+            autoRedirectSso: false,
+          }
+        : {}),
+    };
+
+    const updated = await services.repo.upsertIdpConfig(normalizedPatch);
     if (input.roleManagementMode !== undefined) {
       markExplicitRoleManagementMode(services.repo, input.roleManagementMode);
     }
@@ -511,7 +1104,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       action: 'idp.config_update',
       targetType: 'idp_config',
       targetId: updated.activeProvider,
-      summary: `Updated IdP configuration (provider=${updated.activeProvider}, roleMode=${updated.roleManagementMode ?? 'platform_managed'}, autoOffboard=${updated.autoOffboardEnabled})`,
+      summary: `Updated IdP configuration (provider=${updated.activeProvider}, roleMode=${updated.roleManagementMode ?? 'platform_managed'}, autoOffboard=${updated.autoOffboardEnabled}, localAuthEnabled=${!updated.bootstrapAdminRetired})`,
       before: {
         activeProvider: before.activeProvider,
         gcpDomain: before.gcpDomain,
@@ -519,6 +1112,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         autoOffboardEnabled: before.autoOffboardEnabled,
         unmappedUserPolicy: before.unmappedUserPolicy,
         roleManagementMode: before.roleManagementMode ?? 'platform_managed',
+        bootstrapAdminRetired: before.bootstrapAdminRetired,
       },
       after: {
         activeProvider: updated.activeProvider,
@@ -527,6 +1121,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         autoOffboardEnabled: updated.autoOffboardEnabled,
         unmappedUserPolicy: updated.unmappedUserPolicy,
         roleManagementMode: updated.roleManagementMode ?? 'platform_managed',
+        bootstrapAdminRetired: updated.bootstrapAdminRetired,
+        ...(revokedLocalSessionsCount > 0 ? { revokedLocalSessionsCount } : {}),
       },
     });
     return updated;

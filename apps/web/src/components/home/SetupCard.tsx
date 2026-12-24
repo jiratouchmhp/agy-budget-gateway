@@ -7,7 +7,7 @@ import { cn } from '../../utils/cn';
 import { Card } from '../ui/Card';
 import { DonutChart, formatCount } from '../viz';
 
-interface Step {
+export interface SetupStepItem {
   id: string;
   title: string;
   /** What is true now, or why it is worth doing. */
@@ -15,6 +15,8 @@ interface Step {
   done: boolean;
   to: RouteInput | null;
   action: string;
+  /** Shows the action shortcut even when the Day-0 step is already active/complete. */
+  alwaysShowAction?: boolean;
 }
 
 /** The first weeks: one person, or hardly any requests. */
@@ -23,15 +25,51 @@ export const isNewInstallation = (home: HomeSummaryResponse) =>
   home.scope.scopeType === 'org' &&
   (home.adoption.provisionedUsersCount <= 1 || (home.spend.requestCount < 50 && home.changes.previousPeriodUsd === 0));
 
-export function setupSteps(session: Session, requests: number): Step[] {
-  const { capabilities: c, tree, setupFinished, access } = session;
+export function setupSteps(session: Session, requests: number): SetupStepItem[] {
+  const { capabilities: c, tree, setupFinished, access, localAuthEnabled } = session;
   const open = (page: 'access' | 'budgets' | 'people' | 'models' | 'settings', view?: string): RouteInput | null =>
     canOpenPage(page, access) ? { page, view } : null;
-  const signIn =
-    setupFinished ||
+
+  const hasExternalSso = Boolean(
     c.oidcSsoReady ||
-    c.authMode === 'gcp_identity' ||
-    (c.activeIdpProvider !== 'standalone_local' && c.activeIdpProvider !== 'self_serve');
+      c.authMode === 'gcp_identity' ||
+      c.iapProtected ||
+      (c.enabledSsoSources && c.enabledSsoSources.length > 0) ||
+      (c.activeIdpProvider !== 'standalone_local' && c.activeIdpProvider !== 'self_serve'),
+  );
+  const platformSignInActive = !hasExternalSso && (localAuthEnabled || setupFinished);
+
+  const signInStep: SetupStepItem = hasExternalSso
+    ? {
+        id: 'signin',
+        title: 'Corporate sign-in connected',
+        detail:
+          c.authPosture === 'idp_only' || c.authPosture === 'iap_enforced' || c.authMode === 'gcp_identity'
+            ? 'People sign in with their work accounts'
+            : 'Corporate SSO connected alongside platform sign-in',
+        done: true,
+        to: open('access'),
+        action: 'Open sign-in',
+      }
+    : platformSignInActive
+      ? {
+          id: 'signin',
+          title: 'Platform sign-in active',
+          detail: 'Connect Google Workspace, Entra ID, Okta, or SAML 2.0 anytime in Identity & Access',
+          done: true,
+          to: open('access'),
+          action: 'Connect IdP',
+          alwaysShowAction: true,
+        }
+      : {
+          id: 'signin',
+          title: 'Connect sign-in',
+          detail: 'Connect Google Workspace, Entra ID, Okta, or SAML 2.0 in Identity & Access',
+          done: false,
+          to: open('access'),
+          action: 'Open sign-in',
+        };
+
   const capped = (tree?.organizations[0]?.effectiveLimitUsd ?? 0) > 0;
   const units = tree?.organizations[0]?.businessUnits ?? [];
   const teams = units.reduce((n, u) => n + u.teams.length, 0);
@@ -39,15 +77,9 @@ export function setupSteps(session: Session, requests: number): Step[] {
   const laptop = (c.activeEnrolledDeviceCount ?? 0) > 0 || (c.activePhase1KeyCount ?? 0) > 0;
   const test = access.canTestModels ? open('models', 'test') : null;
   const email = c.emailTransport !== undefined && c.emailTransport !== 'none';
+
   return [
-    {
-      id: 'signin',
-      title: signIn ? 'Sign-in connected' : 'Connect sign-in',
-      detail: signIn ? 'People use their work accounts' : 'So people use their work accounts',
-      done: signIn,
-      to: open('access'),
-      action: 'Open sign-in',
-    },
+    signInStep,
     {
       id: 'caps',
       title: capped ? 'First caps set' : 'Set the first caps',
@@ -93,7 +125,7 @@ export function setupSteps(session: Session, requests: number): Step[] {
   ];
 }
 
-export function SetupCard({ steps, primary }: { steps: readonly Step[]; primary: boolean }) {
+export function SetupCard({ steps, primary }: { steps: readonly SetupStepItem[]; primary: boolean }) {
   const { openSetup } = useSession();
   const done = steps.filter((s) => s.done).length;
   return (
@@ -130,7 +162,7 @@ export function SetupCard({ steps, primary }: { steps: readonly Step[]; primary:
       </div>
       <ol className="mt-2 divide-y divide-line">
         {steps.map((s) => (
-          <li key={s.id} className="flex items-center gap-3 py-2">
+          <li key={s.id} data-testid={`setup-step-${s.id}`} className="flex items-center gap-3 py-2">
             <span
               aria-hidden="true"
               className={cn('grid size-7 shrink-0 place-items-center rounded-lg', s.done ? 'bg-good-soft text-good' : 'bg-well text-mid')}
@@ -144,7 +176,7 @@ export function SetupCard({ steps, primary }: { steps: readonly Step[]; primary:
               </p>
               <p className="text-small text-mid">{s.detail}</p>
             </div>
-            {!s.done && s.to ? (
+            {(!s.done || s.alwaysShowAction) && s.to ? (
               <Link to={s.to} className="ledger-btn-secondary ledger-btn-sm shrink-0">
                 {s.action}
               </Link>

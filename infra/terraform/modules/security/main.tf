@@ -241,6 +241,16 @@ resource "google_secret_manager_secret_iam_member" "control_plane_external_provi
   member    = "serviceAccount:${google_service_account.control_plane_sa.email}"
 }
 
+# Opt-in least-privilege Secret Manager access for customer-managed per-source IdP client secrets
+# (`agy-idp-*` or `agy-oidc-*` prefix only — strictly bound to control_plane_sa, never gateway_sa).
+resource "google_secret_manager_secret_iam_member" "control_plane_idp_client_secret_access" {
+  for_each  = toset(var.idp_client_secret_ids)
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.control_plane_sa.email}"
+}
+
 # NOTE (VPC Service Controls):
 # In production, enroll this project into your organization's VPC-SC perimeter
 # restricting `aiplatform.googleapis.com`, `modelarmor.googleapis.com`,

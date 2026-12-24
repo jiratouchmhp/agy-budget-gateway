@@ -56,7 +56,10 @@ MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-}"
 ZONE="${ZONE:-}"
 ENV_NAME="${ENV_NAME:-pilot}"
 MODE="${MODE:-multi_device}"
-AUTH_MODE="${AUTH_MODE:-gcp_identity}"
+AUTH_MODE="${AUTH_MODE:-local_pilot}"
+ENABLE_CONTROL_PLANE_IAP="${ENABLE_CONTROL_PLANE_IAP:-}"
+BOOTSTRAP_SKIP_WIZARD="${BOOTSTRAP_SKIP_WIZARD:-false}"
+ALLOW_BOOTSTRAP_RECOVERY="${ALLOW_BOOTSTRAP_RECOVERY:-false}"
 GCP_DIRECTORY_CUSTOMER_ID="${GCP_DIRECTORY_CUSTOMER_ID:-}"
 SEED_MODE="${SEED_MODE:-bootstrap}"
 BOOTSTRAP_CONFIG="${BOOTSTRAP_CONFIG:-}"
@@ -85,8 +88,9 @@ MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}
 #   LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<VERIFIED_DIGEST>"
 LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm:main-stable}"
 IDP_PROVIDER="${IDP_PROVIDER:-}"
-OIDC_ISSUER_URL="${OIDC_ISSUER_URL:-https://accounts.google.com}"
-OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-agy-gateway-oidc-client-id}"
+OIDC_ISSUER_URL="${OIDC_ISSUER_URL:-}"
+OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-}"
+IDP_CLIENT_SECRET_IDS="${IDP_CLIENT_SECRET_IDS:-}"
 FINOPS_VIEWER_GROUP_EMAIL="${FINOPS_VIEWER_GROUP_EMAIL:-}"
 SOC_AUDIT_GROUP_EMAIL="${SOC_AUDIT_GROUP_EMAIL:-}"
 ADMIN_USER_EMAIL="${ADMIN_USER_EMAIL:-}"
@@ -125,13 +129,21 @@ Deployment Options:
                                   Deployment access mode (default: multi_device).
                                   - multi_device : Zero-VM Cloud Run Admin Console + direct HTTPS Gateway.
                                   - internal_vpc : Private VPC + Regional Internal HTTPS ALB (*.corp.internal).
-  --auth-mode <gcp_identity|oidc_sso|local_pilot>
-                                  Control Plane authentication mode (default: gcp_identity).
-                                  - gcp_identity : Cloud Run built-in IAP / Google Cloud Identity SSO (zero password screen).
-                                  - oidc_sso     : Enterprise OIDC Auth Code + PKCE SSO (Entra ID / Okta / Google OAuth;
-                                                   Day-0 bootstrap admin retires on Step 4).
-                                  - local_pilot  : Standalone no-IdP email/password + optional self-registration
+  --auth-mode <local_pilot|oidc_sso|gcp_identity>
+                                  Control Plane authentication mode (default: local_pilot — Platform Auth First).
+                                  - local_pilot  : (Default) Zero IdP/IAP prereqs on Day 0; forced first-login password
+                                                   rotation + TOTP 2FA; connect OIDC/SAML IdPs & switch to IdP-Only in UI
                                                    (backwards-compatible alias: self_serve).
+                                  - oidc_sso     : Day-0 Enterprise OIDC Auth Code + PKCE SSO (Entra ID / Okta / Google OAuth).
+                                  - gcp_identity : Google Cloud Identity / Workspace SSO (opt-in Cloud Run IAP).
+  --enable-iap                    Opt in to Cloud Run built-in IAP on the Control Plane (default: false unless
+                                  MODE=multi_device and AUTH_MODE=gcp_identity).
+  --disable-iap                   Keep Cloud Run built-in IAP disabled.
+  --skip-wizard                   Set BOOTSTRAP_SKIP_WIZARD=true to land directly in Admin Console on first login.
+  --allow-bootstrap-recovery      SRE break-glass emergency flag (sets ALLOW_BOOTSTRAP_RECOVERY=true for /login?breakglass=1;
+                                  keep false during normal operations).
+  --idp-secret-ids "<csv>"        Optional comma-separated customer-managed Secret Manager secret IDs (`agy-idp-*` or
+                                  `agy-oidc-*`) granted roles/secretmanager.secretAccessor on control_plane_sa.
   --gcp-customer-id <C0...>       Google Workspace / Cloud Identity directory customer ID for live Cloud
                                   Identity Groups API sync. Auto-detected via gcloud organizations list
                                   when --auth-mode gcp_identity and omitted.
@@ -173,6 +185,9 @@ Environment Overrides:
   REQUIRE_PINNED_LITELLM_DIGEST (default: false; set true to fail builds without @sha256: digest)
   PINNED_BROKER_HOSTS (optional comma-separated broker/gateway host allowlist baked into agy-connect binaries),
   ENABLE_BOOTSTRAP_RESET_JOB (default: false), OIDC_SERVICE_ACCOUNT_ROLES, OIDC_CLIENT_SECRET_INITIAL,
+  BOOTSTRAP_SKIP_WIZARD (default: false), ALLOW_BOOTSTRAP_RECOVERY (default: false),
+  ENABLE_CONTROL_PLANE_IAP (default: false unless MODE=multi_device and AUTH_MODE=gcp_identity),
+  IDP_CLIENT_SECRET_IDS (optional comma-separated agy-idp-*/agy-oidc-* Secret Manager IDs),
   TF_BACKEND_PREFIX (default: agy/<PROJECT_ID>/<ENV> when backend "gcs" is configured),
   AR_REPO, MODEL_ARMOR_TEMPLATE_ID, IDP_PROVIDER, GCP_DIRECTORY_CUSTOMER_ID,
   OIDC_ISSUER_URL, OIDC_CLIENT_ID,
@@ -199,20 +214,20 @@ Custom Terraform Overrides:
   be loaded automatically on every deploy and destroy.
 
 Examples:
-  # 1. Zero-VM Multi-Device Cloud Run + IAP pilot on an existing project
+  # 1. Platform Auth First pilot (default: zero IdP/IAP prereqs; connect IdP & switch to IdP-Only in UI)
   bash infra/scripts/deploy.sh \
     --project my-corp-agy-pilot \
     --region asia-southeast1 \
-    --mode multi_device \
-    --iap-members "user:admin@corp.com,domain:corp.com" \
     --yes
 
-  # 2. Production HA multi-device deployment with custom domains & strict OIDC
+  # 2. Opt-in Google Workspace Cloud Run IAP production HA deployment
   bash infra/scripts/deploy.sh \
     --project my-corp-agy-prod \
     --env prod \
     --region us-central1 \
     --mode multi_device \
+    --auth-mode gcp_identity \
+    --enable-iap \
     --sizing ha_prod \
     --iap-members "group:eng-developers@corp.com" \
     --oidc-enforce true
@@ -261,6 +276,26 @@ while [[ $# -gt 0 ]]; do
       ;;
     --auth-mode)
       AUTH_MODE="${2:?Missing value for --auth-mode}"
+      shift 2
+      ;;
+    --enable-iap)
+      ENABLE_CONTROL_PLANE_IAP="true"
+      shift
+      ;;
+    --disable-iap)
+      ENABLE_CONTROL_PLANE_IAP="false"
+      shift
+      ;;
+    --skip-wizard|--bootstrap-skip-wizard)
+      BOOTSTRAP_SKIP_WIZARD="true"
+      shift
+      ;;
+    --allow-bootstrap-recovery)
+      ALLOW_BOOTSTRAP_RECOVERY="true"
+      shift
+      ;;
+    --idp-secret-ids)
+      IDP_CLIENT_SECRET_IDS="${2:?Missing value for --idp-secret-ids}"
       shift 2
       ;;
     --gcp-customer-id)
@@ -504,12 +539,28 @@ else
   PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-30}"
 fi
 
+if [[ "${AUTH_MODE}" == "gcp_identity" && -z "${OIDC_ISSUER_URL}" ]]; then
+  OIDC_ISSUER_URL="https://accounts.google.com"
+fi
+
+if [[ "${BOOTSTRAP_SKIP_WIZARD}" != "true" && "${BOOTSTRAP_SKIP_WIZARD}" != "false" ]]; then
+  echo "ERROR: BOOTSTRAP_SKIP_WIZARD must be 'true' or 'false' (got '${BOOTSTRAP_SKIP_WIZARD}')." >&2
+  exit 1
+fi
+
+if [[ "${ALLOW_BOOTSTRAP_RECOVERY}" != "true" && "${ALLOW_BOOTSTRAP_RECOVERY}" != "false" ]]; then
+  echo "ERROR: ALLOW_BOOTSTRAP_RECOVERY must be 'true' or 'false' (got '${ALLOW_BOOTSTRAP_RECOVERY}')." >&2
+  exit 1
+fi
+
 if [[ "${MODE}" == "multi_device" ]]; then
   ENABLE_INTERNAL_ALB="false"
-  if [[ "${AUTH_MODE}" == "gcp_identity" ]]; then
-    ENABLE_CONTROL_PLANE_IAP="true"
-  else
-    ENABLE_CONTROL_PLANE_IAP="false"
+  if [[ -z "${ENABLE_CONTROL_PLANE_IAP}" ]]; then
+    if [[ "${AUTH_MODE}" == "gcp_identity" ]]; then
+      ENABLE_CONTROL_PLANE_IAP="true"
+    else
+      ENABLE_CONTROL_PLANE_IAP="false"
+    fi
   fi
   CREATE_SELF_SIGNED_CERT="false"
   # Leave URLs empty by default so Terraform derives deterministic *.run.app URLs
@@ -517,7 +568,7 @@ if [[ "${MODE}" == "multi_device" ]]; then
   CONTROL_PLANE_PUBLIC_URL="${PORTAL_URL}"
 else
   ENABLE_INTERNAL_ALB="true"
-  ENABLE_CONTROL_PLANE_IAP="false"
+  ENABLE_CONTROL_PLANE_IAP="${ENABLE_CONTROL_PLANE_IAP:-false}"
   if [[ -n "${INTERNAL_ALB_SSL_CERT_ID}" ]]; then
     CREATE_SELF_SIGNED_CERT="false"
   else
@@ -525,6 +576,11 @@ else
   fi
   GATEWAY_PUBLIC_URL="${GATEWAY_URL:-https://agy-gateway.corp.internal}"
   CONTROL_PLANE_PUBLIC_URL="${PORTAL_URL:-https://ai-portal.corp.internal}"
+fi
+
+if [[ "${ENABLE_CONTROL_PLANE_IAP}" != "true" && "${ENABLE_CONTROL_PLANE_IAP}" != "false" ]]; then
+  echo "ERROR: ENABLE_CONTROL_PLANE_IAP must be 'true' or 'false' (got '${ENABLE_CONTROL_PLANE_IAP}')." >&2
+  exit 1
 fi
 
 TMP_DIR="$(mktemp -d /tmp/agy-deploy-XXXXXX)"
@@ -653,6 +709,31 @@ print(json.dumps(domains))
 PYEOF
 )"
 
+IDP_CLIENT_SECRET_IDS_HCL="$(python3 - "${IDP_CLIENT_SECRET_IDS}" <<'PYEOF'
+import json
+import re
+import sys
+
+pat = re.compile(r"^agy-(idp|oidc)-[A-Za-z0-9_-]+$")
+ids = []
+seen = set()
+for item in sys.argv[1].split(","):
+    s = item.strip()
+    if not s:
+        continue
+    if not pat.match(s):
+        sys.stderr.write(
+            f"ERROR: Invalid secret ID '{s}' in IDP_CLIENT_SECRET_IDS. "
+            "Must start with 'agy-idp-' or 'agy-oidc-' and contain only letters, digits, underscores, or hyphens.\n"
+        )
+        sys.exit(1)
+    if s not in seen:
+        seen.add(s)
+        ids.append(s)
+print(json.dumps(ids))
+PYEOF
+)"
+
 echo "================================================================================"
 echo " Antigravity Enterprise Budget Gateway — Unified GCP Deployment"
 echo " Account    : ${ACTIVE_ACCOUNT}"
@@ -665,8 +746,11 @@ else
 fi
 echo " Environment: ${ENV_NAME}"
 echo " Access Mode: ${MODE}"
-echo " Auth Mode  : ${AUTH_MODE} (IAP=${ENABLE_CONTROL_PLANE_IAP})"
+echo " Auth Mode  : ${AUTH_MODE} (IAP=${ENABLE_CONTROL_PLANE_IAP}, skip_wizard=${BOOTSTRAP_SKIP_WIZARD}, break_glass=${ALLOW_BOOTSTRAP_RECOVERY})"
 echo " Seed Mode  : ${SEED_MODE} (bootstrap=${BOOTSTRAP_CONFIG_FILE})"
+if [[ "${ALLOW_BOOTSTRAP_RECOVERY}" == "true" ]]; then
+  echo " [WARN]     : ALLOW_BOOTSTRAP_RECOVERY=true is active (reveals /login?breakglass=1 for org_admin recovery). Disable after IdP recovery."
+fi
 echo " Sizing     : ${SIZING} (PG=${PG_AVAILABILITY_TYPE}/${PG_TIER}, Redis=${REDIS_TIER}/${REDIS_MEMORY_SIZE_GB}GiB)"
 echo " OIDC Guard : ${OIDC_ENFORCE}"
 echo " Test VM    : ${ENABLE_TEST_VM}"
@@ -807,6 +891,8 @@ GCP_PROJECT_ID="${PROJECT_ID}" \
 GCP_REGION="${REGION}" \
 MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION}" \
 ENV_NAME="${ENV_NAME}" \
+AUTH_MODE="${AUTH_MODE}" \
+OIDC_CLIENT_ID="${OIDC_CLIENT_ID}" \
 AR_REPO="${AR_REPO}" \
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" \
 LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE}" \
@@ -1081,6 +1167,8 @@ access_mode                     = "${MODE}"
 auth_mode                       = "${AUTH_MODE}"
 seed_mode                       = "${SEED_MODE}"
 bootstrap_config_file           = "${BOOTSTRAP_CONFIG_FILE}"
+bootstrap_skip_wizard           = ${BOOTSTRAP_SKIP_WIZARD}
+allow_bootstrap_recovery        = ${ALLOW_BOOTSTRAP_RECOVERY}
 enable_console_soc_audit_viewer = ${ENABLE_CONSOLE_SOC_AUDIT_VIEWER}
 bq_billing_export_table         = "${BQ_BILLING_EXPORT_TABLE}"
 self_serve_allowed_domains      = ${ALLOWED_DOMAINS_HCL}
@@ -1107,6 +1195,7 @@ idp_provider               = "${IDP_PROVIDER}"
 gcp_directory_customer_id  = "${GCP_DIRECTORY_CUSTOMER_ID}"
 oidc_issuer_url            = "${OIDC_ISSUER_URL}"
 oidc_client_id             = "${OIDC_CLIENT_ID}"
+idp_client_secret_ids      = ${IDP_CLIENT_SECRET_IDS_HCL}
 oidc_enforce               = ${OIDC_ENFORCE}
 oidc_service_account_roles = "${OIDC_SERVICE_ACCOUNT_ROLES}"
 
@@ -1499,22 +1588,27 @@ EOF
   local_pilot|self_serve)
     cat <<EOF
 
-Next Steps — Day-0 Initial Platform Setup (Standalone Local Pilot Mode — secrets never printed to logs):
-  Bootstrap Admin Email: ${ADMIN_USER_EMAIL:-admin@example.com}
-  1) Retrieve the initial bootstrap admin password safely via Secret Manager:
-       gcloud secrets versions access latest --secret=agy-bootstrap-admin-password-${ENV_NAME} --project=${PROJECT_ID}
+Next Steps — 3-Stage Enterprise Identity Lifecycle (Platform Auth First — secrets never printed to logs):
+  Bootstrap Admin Email: ${ADMIN_USER_EMAIL:-admin@local.dev}
+  Stage 1 — Day-0 Platform Auth:
+    1) Retrieve the one-time bootstrap admin password safely via Secret Manager:
+         gcloud secrets versions access latest --secret=agy-bootstrap-admin-password-${ENV_NAME} --project=${PROJECT_ID}
+    2) Open ${ADMIN_CONSOLE_URL}, sign in, rotate your Day-0 password (required on first login),
+       and optionally enroll TOTP 2FA with backup recovery codes.
+  Stage 2 — Connect Corporate IdP (Hybrid Coexistence, Zero Redeploy):
+    - Open Identity and access -> Sign-in to connect Google Workspace, Microsoft Entra ID, Okta,
+      ThaID, or SAML 2.0, run Live Preflight + Real Interactive SSO Sign-In Test, and link accounts.
+  Stage 3 — Switch to IdP-Only:
+    - Click "Disable Platform Auth (Switch to IdP-Only)" once an org_admin has verified SSO.
+    - For post-rotation/IdP-only automation (scripts/verify.sh), mint a Scoped Admin API Token
+      under Settings -> API Tokens and export AGY_PAT="pat_agy_...".
 EOF
     if [[ "${SELF_SERVE_REQUIRE_INVITE_CODE}" == "true" ]]; then
       cat <<EOF
-  2) Retrieve the developer self-registration invite code safely via Secret Manager:
+  Optional — Retrieve the developer self-registration invite code safely via Secret Manager:
        gcloud secrets versions access latest --secret=agy-self-serve-invite-code-${ENV_NAME} --project=${PROJECT_ID}
 EOF
     fi
-    cat <<EOF
-  Open ${ADMIN_CONSOLE_URL} to launch the 4-Step Setup Wizard. Inside Step 1 and Step 4 you can
-  enable or disable developer self-registration, add initial developer accounts with personal budget
-  caps, and rotate to a permanent local admin password.
-EOF
     ;;
 esac
 
@@ -1578,8 +1672,8 @@ Run End-to-End Verification directly from this machine:
     --gateway-url "${GATEWAY_ENDPOINT_URL}" \\
     --control-plane-url "${ADMIN_CONSOLE_URL}"
 
-  # Read-only production verification (safe after closing Phase 1 static keys):
-  bash scripts/verify.sh --config "environments/${ENV_NAME}/deploy.env" --prod-safe
+  # Read-only production verification (pass AGY_PAT after rotating Day-0 password or switching to idp_only):
+  AGY_PAT="pat_agy_..." bash scripts/verify.sh --config "environments/${ENV_NAME}/deploy.env" --prod-safe
 EOF
   if [[ -n "${BOOTSTRAP_RESET_JOB}" ]]; then
     cat <<EOF

@@ -19,9 +19,9 @@ variable "environment" {
 }
 
 variable "access_mode" {
-  description = "Deployment access profile: 'multi_device' (public HTTPS Cloud Run Gateway with invoker_iam_disabled = true + Cloud Run built-in IAP Admin Console; zero VM/ALB) or 'internal_vpc' (INGRESS_TRAFFIC_INTERNAL_ONLY + Regional Internal HTTPS ALB + Private Cloud DNS)."
+  description = "Deployment access profile: 'multi_device' (default: public HTTPS Cloud Run Gateway with invoker_iam_disabled = true + Cloud Run Control Plane with optional opt-in IAP; zero VM/ALB) or 'internal_vpc' (INGRESS_TRAFFIC_INTERNAL_ONLY + Regional Internal HTTPS ALB + Private Cloud DNS)."
   type        = string
-  default     = "internal_vpc"
+  default     = "multi_device"
 
   validation {
     condition     = contains(["multi_device", "internal_vpc"], var.access_mode)
@@ -37,21 +37,33 @@ variable "enable_internal_alb" {
 }
 
 variable "enable_control_plane_iap" {
-  description = "Optional override to enable Cloud Run built-in Identity-Aware Proxy (IAP) on the Control Plane Admin Console. Defaults to true when access_mode is 'multi_device' and auth_mode is 'gcp_identity', and false otherwise."
+  description = "Opt-in toggle to enable Cloud Run built-in Identity-Aware Proxy (IAP) on the Control Plane Admin Console for Google-Workspace-native deployments (defaults to false for Platform-Auth-First onboarding; set true with auth_mode = 'gcp_identity' and iap_access_members to enable IAP)."
   type        = bool
-  default     = null
+  default     = false
   nullable    = true
 }
 
 variable "auth_mode" {
-  description = "Control Plane authentication mode: 'gcp_identity' (Cloud Run built-in IAP / Google Cloud Identity SSO), 'oidc_sso' (OIDC Authorization Code + PKCE SSO for Entra ID / Okta / Google OAuth with Day-0 bootstrap admin), or 'local_pilot' (standalone local email/password with optional self-registration; 'self_serve' accepted as backwards-compatible alias)."
+  description = "Control Plane authentication mode: 'local_pilot' (default Platform-Auth-First DB-managed 3-stage lifecycle: Day-0 local auth with forced password rotation -> Hybrid OIDC/SAML -> IdP-Only; 'self_serve' accepted as backwards-compatible alias), 'oidc_sso' (Day-0 OIDC Authorization Code + PKCE SSO for Entra ID / Okta / Google OAuth), or 'gcp_identity' (Google Cloud Identity / Workspace SSO with opt-in Cloud Run IAP)."
   type        = string
-  default     = "gcp_identity"
+  default     = "local_pilot"
 
   validation {
     condition     = contains(["gcp_identity", "oidc_sso", "local_pilot", "self_serve"], var.auth_mode)
     error_message = "auth_mode must be 'gcp_identity', 'oidc_sso', 'local_pilot', or 'self_serve'."
   }
+}
+
+variable "bootstrap_skip_wizard" {
+  description = "When true, passes BOOTSTRAP_SKIP_WIZARD=true so Day-0 bootstrap marks onboarding complete immediately and admins land directly in the Admin Console."
+  type        = bool
+  default     = false
+}
+
+variable "allow_bootstrap_recovery" {
+  description = "SRE break-glass emergency flag passed as ALLOW_BOOTSTRAP_RECOVERY. Keep false during normal operations; set true temporarily during an IdP outage to reveal /login?breakglass=1 for active org_admin break-glass accounts (requires TOTP MFA if enrolled and emits a high-severity audit alert)."
+  type        = bool
+  default     = false
 }
 
 variable "gcp_directory_customer_id" {
@@ -348,24 +360,40 @@ variable "prompt_audit_retention_days" {
 }
 
 variable "idp_provider" {
-  description = "Primary enterprise IdP adapter ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', or legacy 'self_serve')."
+  description = "Initial enterprise IdP adapter ('standalone_local' default for Day-0 Platform Auth First, 'entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', or legacy 'self_serve'). Additional OIDC and SAML 2.0 providers can be added post-deploy in the Admin Console."
   type        = string
-  default     = "entra_id"
+  default     = "standalone_local"
 
   validation {
-    condition     = contains(["entra_id", "gcp_cloud_identity", "generic_oidc", "standalone_local", "self_serve"], var.idp_provider)
-    error_message = "idp_provider must be 'entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', or 'self_serve'."
+    condition     = contains(["entra_id", "gcp_cloud_identity", "generic_oidc", "saml_sso", "standalone_local", "self_serve"], var.idp_provider)
+    error_message = "idp_provider must be 'entra_id', 'gcp_cloud_identity', 'generic_oidc', 'saml_sso', 'standalone_local', or 'self_serve'."
   }
 }
 
 variable "oidc_issuer_url" {
-  description = "OIDC Issuer URL (e.g., https://login.microsoftonline.com/<TENANT_ID>/v2.0, https://accounts.google.com, or https://<ORG>.okta.com/oauth2/default)."
+  description = "Optional Day-0 OIDC Issuer URL (e.g., https://login.microsoftonline.com/<TENANT_ID>/v2.0, https://accounts.google.com, or https://<ORG>.okta.com/oauth2/default). Leave empty on Day 0 when using Platform Auth First or configuring IdPs in the UI."
   type        = string
+  default     = ""
 }
 
 variable "oidc_client_id" {
-  description = "OIDC Application Client ID."
+  description = "Optional Day-0 OIDC Application Client ID. Leave empty on Day 0 when using Platform Auth First or configuring IdPs in the UI."
   type        = string
+  default     = ""
+}
+
+variable "idp_client_secret_ids" {
+  description = "Optional list of customer-managed Secret Manager secret IDs (strictly prefixed with 'agy-idp-' or 'agy-oidc-') holding per-source IdP client secrets (e.g., Entra ID, Okta, ThaID). Grants control_plane_sa per-secret roles/secretmanager.secretAccessor so IdP secrets can be added or rotated post-deploy with least privilege."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for secret_id in var.idp_client_secret_ids :
+      can(regex("^agy-(idp|oidc)-[A-Za-z0-9_-]+$", secret_id))
+    ])
+    error_message = "Every entry in idp_client_secret_ids must start with 'agy-idp-' or 'agy-oidc-' and contain only letters, digits, underscores, or hyphens."
+  }
 }
 
 variable "oidc_enforce" {

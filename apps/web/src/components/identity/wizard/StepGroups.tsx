@@ -1,11 +1,12 @@
 import type { UnmappedUserPolicy, UserRole } from '@agy/shared';
-import { Check, Plus, RefreshCw, Trash2, TriangleAlert } from 'lucide-react';
+import { Check, Plus, RefreshCw, Split, Trash2, TriangleAlert, UserCog } from 'lucide-react';
 import { cn } from '../../../utils/cn';
 import { formatRoleLabel, pluralize } from '../../../utils/format';
 import { MAPPABLE_ROLES } from '../../access/GroupRuleDrawer';
 import { PlannedActionsTable, PlannedChanges } from '../../access/SyncPreviewDrawer';
 import { Notice } from '../../access/controls';
-import { CheckField, Field, SelectField } from '../../access/fields';
+import { CheckField, ChoiceTile, Field, SelectField } from '../../access/fields';
+import { IconTile } from '../../ui/Chip';
 import type { IdpWizard } from './useIdpWizard';
 
 const MAX_GROUPS = 16;
@@ -112,9 +113,10 @@ function GroupRules({ wizard }: { wizard: IdpWizard }) {
 }
 
 export function StepGroups({ wizard }: { wizard: IdpWizard }) {
-  const { form, set, preview, status, passwordsOff } = wizard;
+  const { form, set, preview } = wizard;
   const actions = preview?.plannedActions ?? [];
-  const mayTurnOff = Boolean(status?.adminSsoVerified) || passwordsOff;
+  const byGroups = !wizard.local && form.roleManagementMode === 'idp_group_mapped';
+
   return (
     <div className="space-y-7">
       {wizard.testPassed ? null : (
@@ -131,26 +133,52 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
         </Notice>
       )}
 
-      {wizard.local ? null : <GroupRules wizard={wizard} />}
+      {!wizard.local ? (
+        <section className="space-y-3" role="group" aria-label="Where roles come from">
+          <h3 className="text-body font-semibold text-secondary-ink">Where roles come from</h3>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <ChoiceTile
+              testId="wizard-role-mode-platform-managed"
+              selected={form.roleManagementMode === 'platform_managed'}
+              onClick={() => set({ roleManagementMode: 'platform_managed' })}
+              icon={<IconTile icon={UserCog} size="sm" />}
+              title="This console (recommended)"
+              text="Admins assign roles on the People page. No group mapping is required."
+            />
+            <ChoiceTile
+              testId="wizard-role-mode-idp-group-mapped"
+              selected={form.roleManagementMode === 'idp_group_mapped'}
+              onClick={() => set({ roleManagementMode: 'idp_group_mapped' })}
+              icon={<IconTile icon={Split} size="sm" />}
+              title="Sign-in groups"
+              text="Directory groups decide each person’s team and role on sign-in and sync."
+            />
+          </div>
+        </section>
+      ) : null}
+
+      {byGroups ? <GroupRules wizard={wizard} /> : null}
 
       <section className="space-y-4">
         <h3 className="text-body font-semibold text-secondary-ink">People and sync</h3>
-        <div className="grid gap-4 sm:grid-cols-3">
-          <SelectField
-            id="wizard-unmapped-policy"
-            testId="wizard-unmapped-policy"
-            label="People without a rule"
-            value={form.unmappedUserPolicy}
-            onChange={(next) => set({ unmappedUserPolicy: next as UnmappedUserPolicy })}
-            options={[
-              { value: 'deny', label: 'Cannot sign in' },
-              { value: 'jit_default_team', label: 'Join the team on the right' },
-            ]}
-          />
+        <div className={cn('grid gap-4', byGroups || wizard.local ? 'sm:grid-cols-3' : 'sm:grid-cols-2')}>
+          {byGroups || wizard.local ? (
+            <SelectField
+              id="wizard-unmapped-policy"
+              testId="wizard-unmapped-policy"
+              label="People without a rule"
+              value={form.unmappedUserPolicy}
+              onChange={(next) => set({ unmappedUserPolicy: next as UnmappedUserPolicy })}
+              options={[
+                { value: 'deny', label: 'Cannot sign in' },
+                { value: 'jit_default_team', label: 'Join the team on the right' },
+              ]}
+            />
+          ) : null}
           <SelectField
             id="wizard-default-team"
             testId="wizard-default-team"
-            label="Team for new people"
+            label="Default team for new people"
             value={form.defaultTeamId}
             onChange={(defaultTeamId) => set({ defaultTeamId })}
             options={[
@@ -172,24 +200,19 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
         </div>
         <div className="space-y-3">
           <CheckField id="wizard-auto-offboard" testId="wizard-auto-offboard" checked={form.autoOffboard} onChange={(autoOffboard) => set({ autoOffboard })}>
-            Offboard people when they leave their groups
+            Offboard people when they leave the directory
           </CheckField>
-          {!wizard.local && form.isPrimary ? (
-            <CheckField
-              id="wizard-retire-bootstrap"
-              testId="wizard-retire-bootstrap"
-              disabled={!mayTurnOff}
-              checked={passwordsOff}
-              onChange={wizard.setPasswordsOff}
-              hint={mayTurnOff ? undefined : 'An organization admin has to use single sign-on once first.'}
-            >
-              Turn passwords off
-            </CheckField>
+          {!wizard.local ? (
+            <p className="text-caption text-muted">
+              Saving keeps Platform Auth active in Hybrid mode so nobody is locked out. Run{' '}
+              <strong className="font-semibold text-ink">Test SSO Sign-In</strong> afterwards, then
+              switch to IdP-Only from the Sign-in posture card.
+            </p>
           ) : null}
         </div>
       </section>
 
-      {wizard.local ? null : (
+      {wizard.local || wizard.isSaml ? null : (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-body font-semibold text-secondary-ink">What would change</h3>

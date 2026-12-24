@@ -16,44 +16,47 @@ project_id  = "my-gcp-project"
 region      = "us-central1"
 environment = "pilot"
 
-# --- 2. Ingress & Control Plane Auth Mode ---
+# --- 2. Ingress & Control Plane Auth Mode (Platform Auth First Default) ---
 # access_mode:
-#   - "multi_device" : Zero-VM Cloud Run HTTPS Gateway + Cloud Run Control Plane
+#   - "multi_device" : (Default) Zero-VM Cloud Run HTTPS Gateway + Cloud Run Control Plane
 #   - "internal_vpc" : INGRESS_TRAFFIC_INTERNAL_ONLY + Regional Internal HTTPS ALB
 #
 # auth_mode:
-#   - "gcp_identity" : Google Cloud Identity / Workspace SSO (Cloud Run IAP in multi_device)
-#   - "oidc_sso"     : Enterprise OIDC Auth Code + PKCE (Entra ID / Okta / Google OAuth)
-#   - "local_pilot"  : Standalone local email/password + optional self-registration
+#   - "local_pilot"  : (Default) Platform Auth First — zero IdP/IAP prereqs on Day 0, forced
+#                      first-login password rotation + TOTP 2FA, then connect OIDC/SAML IdPs
+#                      and switch to IdP-Only in-place from Identity & Access -> Sign-in.
+#   - "oidc_sso"     : Day-0 Enterprise OIDC Auth Code + PKCE (Entra ID / Okta / Google OAuth)
+#   - "gcp_identity" : Google Cloud Identity / Workspace SSO (opt in to Cloud Run IAP below)
 access_mode              = "multi_device"
-auth_mode                = "gcp_identity"
+auth_mode                = "local_pilot"
 enable_internal_alb      = false # Set true for internal_vpc
-enable_control_plane_iap = true  # True for multi_device + gcp_identity; false otherwise
+enable_control_plane_iap = false # Opt-in true for Google-Workspace-native Cloud Run IAP (auth_mode = "gcp_identity")
 enable_test_vm           = false
 
-# IAP authorized principals (required when enable_control_plane_iap = true).
+# IAP authorized principals (only required when enable_control_plane_iap = true).
 # Never grant "allUsers" or "allAuthenticatedUsers".
-iap_access_members = [
-  "user:admin@company.com",
-  "domain:company.com",
-]
-admin_user_email = "admin@company.com"
+iap_access_members = [] # e.g. ["user:admin@company.com", "domain:company.com"]
+admin_user_email   = "admin@company.com"
+
+# Day-0 onboarding & SRE emergency break-glass controls
+bootstrap_skip_wizard    = false # Set true to land directly in Admin Console on first login
+allow_bootstrap_recovery = false # SRE emergency break-glass only: keep false; set true temporarily during IdP outage for /login?breakglass=1
 
 # --- 3. Day-0 Bootstrap Config & Observability ---
 # Starter templates under config/templates/:
-#   - ../../config/starter-bootstrap.json         (neutral default)
+#   - ../../config/templates/standalone.json      (Default: Platform Auth First, self-registration off)
+#   - ../../config/starter-bootstrap.json         (Neutral default)
 #   - ../../config/templates/gcp-identity.json    (Google Cloud Identity / Workspace)
 #   - ../../config/templates/entra-id.json        (Microsoft Entra ID)
 #   - ../../config/templates/oidc.json            (Okta / Ping / Generic OIDC)
-#   - ../../config/templates/standalone.json      (No-IdP Standalone Local)
 seed_mode                       = "bootstrap" # "bootstrap" ($0 mock spend) | "demo" | "none"
-bootstrap_config_file           = "../../config/templates/gcp-identity.json"
+bootstrap_config_file           = "../../config/templates/standalone.json"
 enable_console_soc_audit_viewer = true # Set false for strict air-gapped SOC deployments
 bq_billing_export_table         = ""   # Optional: "billing-proj.dataset.gcp_billing_export_v1_XXXXXX"
 bq_agy_vertex_direct_table      = ""   # Optional Source 3A (Vertex AI PAYG Req/Resp BQ): "proj.ag_finops.vertex_request_response_logging"
 bq_agy_vertex_audit_table       = ""   # Optional Source 3B (Vertex AI PAYG Audit Sink BQ): "proj.ag_finops.cloudaudit_googleapis_com_data_access"
 
-# Standalone local_pilot self-registration controls (ignored outside local_pilot)
+# Optional local self-registration guardrails (disabled by default in standalone.json)
 self_serve_allowed_domains     = []
 self_serve_require_invite_code = false
 
@@ -79,14 +82,19 @@ pg_deletion_protection = false
 redis_tier             = "BASIC"
 redis_memory_size_gb   = 1
 
-# --- 7. Identity Provider & OIDC Verification ---
-# idp_provider: "gcp_cloud_identity" | "entra_id" | "generic_oidc" | "standalone_local"
-idp_provider                = "gcp_cloud_identity"
-gcp_directory_customer_id   = "C01234567" # Workspace / Cloud Identity customer ID
-oidc_issuer_url             = "https://accounts.google.com"
-oidc_client_id              = "agy-gateway-oidc-client-id"
-oidc_enforce                = false # Set true for ha_prod / strict OIDC JWT enforcement
+# --- 7. Identity Provider, OIDC & Per-Source IdP Secrets ---
+# idp_provider: "standalone_local" (default Day 0) | "gcp_cloud_identity" | "entra_id" | "generic_oidc" | "saml_sso"
+# Leave oidc_issuer_url and oidc_client_id empty on Day 0; add OIDC/SAML sources anytime in the UI.
+idp_provider                = "standalone_local"
+gcp_directory_customer_id   = "" # Optional: "C01234567" for Google Cloud Identity Groups API sync
+oidc_issuer_url             = "" # Optional Day-0 OIDC issuer (e.g. "https://accounts.google.com")
+oidc_client_id              = "" # Optional Day-0 OIDC client ID
+oidc_enforce                = false # Set true for ha_prod / strict cryptographic OIDC/session enforcement
 argolis_require_invoker_iam = true  # Enforces Cloud Run invoker IAM in internal_vpc mode
+
+# Optional customer-managed per-source IdP client secrets (strictly `agy-idp-*` or `agy-oidc-*`).
+# Terraform grants control_plane_sa per-secret roles/secretmanager.secretAccessor (least privilege).
+idp_client_secret_ids = [] # e.g. ["agy-idp-entra-prod", "agy-idp-okta-prod"]
 
 # --- 8. Split-Plane BigQuery IAM Groups, Model Armor & VPC CIDRs ---
 finops_viewer_group_email   = "" # e.g. "finops-viewers@company.com" (metadata-only Plane A)

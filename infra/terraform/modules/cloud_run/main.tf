@@ -24,8 +24,9 @@ locals {
   # Route 15-minute IdP sync through a Cloud Run v2 Job (invoked via Cloud Scheduler
   # oauth_token against run.googleapis.com) in multi_device mode (gcp_identity IAP,
   # oidc_sso, and local_pilot/self_serve cookie auth) or whenever Control Plane IAP is enabled.
-  use_idp_sync_job      = var.access_mode == "multi_device" || var.enable_control_plane_iap
-  use_finops_digest_job = var.enable_weekly_finops_digest && local.use_idp_sync_job
+  use_idp_sync_job         = var.access_mode == "multi_device" || var.enable_control_plane_iap
+  use_finops_digest_job    = var.enable_weekly_finops_digest && local.use_idp_sync_job
+  mount_oidc_client_secret = var.auth_mode == "oidc_sso" || trimspace(var.oidc_client_id) != ""
 
   # Inline ESM runner used by the weekly FinOps Digest Cloud Run v2 Job under IAP/multi_device
   # mode so digest delivery works without IAP 401s or hardened OIDC_SERVICE_ACCOUNT_ROLES 403s.
@@ -741,6 +742,14 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.admin_user_email
       }
       env {
+        name  = "BOOTSTRAP_SKIP_WIZARD"
+        value = var.bootstrap_skip_wizard ? "true" : "false"
+      }
+      env {
+        name  = "ALLOW_BOOTSTRAP_RECOVERY"
+        value = var.allow_bootstrap_recovery ? "true" : "false"
+      }
+      env {
         name  = "ENABLE_GATEWAY_SIMULATOR"
         value = "false"
       }
@@ -815,12 +824,15 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name  = "OIDC_CLIENT_ID"
         value = var.oidc_client_id
       }
-      env {
-        name = "OIDC_CLIENT_SECRET"
-        value_source {
-          secret_key_ref {
-            secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
-            version = "latest"
+      dynamic "env" {
+        for_each = local.mount_oidc_client_secret ? [1] : []
+        content {
+          name = "OIDC_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
+              version = "latest"
+            }
           }
         }
       }
@@ -1234,12 +1246,15 @@ resource "google_cloud_run_v2_job" "idp_directory_sync" {
           name  = "OIDC_CLIENT_ID"
           value = var.oidc_client_id
         }
-        env {
-          name = "OIDC_CLIENT_SECRET"
-          value_source {
-            secret_key_ref {
-              secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
-              version = "latest"
+        dynamic "env" {
+          for_each = local.mount_oidc_client_secret ? [1] : []
+          content {
+            name = "OIDC_CLIENT_SECRET"
+            value_source {
+              secret_key_ref {
+                secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
+                version = "latest"
+              }
             }
           }
         }
@@ -1451,6 +1466,10 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
           value = var.admin_user_email
         }
         env {
+          name  = "BOOTSTRAP_SKIP_WIZARD"
+          value = var.bootstrap_skip_wizard ? "true" : "false"
+        }
+        env {
           name  = "ENABLE_GATEWAY_SIMULATOR"
           value = "false"
         }
@@ -1494,12 +1513,15 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
           name  = "OIDC_CLIENT_ID"
           value = var.oidc_client_id
         }
-        env {
-          name = "OIDC_CLIENT_SECRET"
-          value_source {
-            secret_key_ref {
-              secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
-              version = "latest"
+        dynamic "env" {
+          for_each = local.mount_oidc_client_secret ? [1] : []
+          content {
+            name = "OIDC_CLIENT_SECRET"
+            value_source {
+              secret_key_ref {
+                secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
+                version = "latest"
+              }
             }
           }
         }

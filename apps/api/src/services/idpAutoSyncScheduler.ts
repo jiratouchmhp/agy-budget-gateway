@@ -1,12 +1,37 @@
 import type { IdpProvider } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
 import type { DetailedIdpSyncResult } from './idpAdapter.js';
+import { extractOktaBaseUrl } from './idpDirectorySync.js';
 
 const DEFAULT_SYNC_INTERVAL_MINUTES = 15;
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 
-function isDirectorySyncableProvider(provider: IdpProvider): boolean {
-  return provider === 'gcp_cloud_identity' || provider === 'entra_id';
+export interface DirectorySyncableProviderContext {
+  oidcIssuerUrl?: string | null;
+  clientSecretRef?: string | null;
+  directoryApiMode?: string | null;
+}
+
+/**
+ * Returns true for IdP providers with automated directory sync support:
+ * Google Cloud Identity, Microsoft Entra ID, and Okta (`generic_oidc` with Okta issuer + API credentials).
+ */
+export function isDirectorySyncableProvider(
+  provider: IdpProvider,
+  context?: DirectorySyncableProviderContext,
+): boolean {
+  if (provider === 'gcp_cloud_identity' || provider === 'entra_id') {
+    return true;
+  }
+  if (provider === 'generic_oidc' && context) {
+    const hasOktaBase =
+      extractOktaBaseUrl(context.oidcIssuerUrl, context.directoryApiMode) !== null;
+    const hasOktaCredentials = Boolean(
+      context.clientSecretRef?.trim() || process.env.OKTA_API_TOKEN?.trim(),
+    );
+    return hasOktaBase && hasOktaCredentials;
+  }
+  return false;
 }
 
 function clampSyncIntervalMinutes(raw: number | null | undefined): number {
@@ -38,8 +63,8 @@ export interface ScheduledIdpSyncTickOptions {
 
 /**
  * Executes one scheduled IdP directory reconciliation tick if an enabled external
- * directory-capable IdP (`gcp_cloud_identity` or `entra_id`) is configured and
- * `syncIntervalMinutes` has elapsed since its last sync (or `options.force === true`).
+ * directory-capable IdP (`gcp_cloud_identity`, `entra_id`, or Okta `generic_oidc`) is configured
+ * and `syncIntervalMinutes` has elapsed since its last sync (or `options.force === true`).
  */
 export async function runScheduledIdpSyncTick(
   services: AppServices,
@@ -56,7 +81,12 @@ export async function runScheduledIdpSyncTick(
   let isDue = false;
   if (idpSources.length > 0) {
     const syncableSources = idpSources.filter(
-      (s) => s.enabled && isDirectorySyncableProvider(s.provider),
+      (s) =>
+        s.enabled &&
+        isDirectorySyncableProvider(s.provider, {
+          oidcIssuerUrl: s.oidcIssuerUrl,
+          clientSecretRef: s.clientSecretRef,
+        }),
     );
     if (syncableSources.length === 0) {
       return null;
@@ -73,7 +103,11 @@ export async function runScheduledIdpSyncTick(
       });
     }
   } else {
-    if (!isDirectorySyncableProvider(idpConfig.activeProvider)) {
+    if (
+      !isDirectorySyncableProvider(idpConfig.activeProvider, {
+        oidcIssuerUrl: idpConfig.oidcIssuerUrl,
+      })
+    ) {
       return null;
     }
     const intervalMin = clampSyncIntervalMinutes(idpConfig.syncIntervalMinutes);
