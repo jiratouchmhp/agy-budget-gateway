@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  normalizeToolCategory,
+  TOOL_CATEGORY_SPELLINGS,
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_OPS_SETTINGS,
@@ -88,6 +90,7 @@ import {
   type SocAuditEvent,
   type SocCaseTriage,
   type SocTriageStatus,
+  type AdminChangeKind,
   type Team,
   type TopUpGrant,
   type TopUpRequest,
@@ -121,7 +124,37 @@ import {
   type UserRole,
   type UserStatus,
   type UserStatusSource,
+  clientSurfaceSpellings,
 } from '@agy/shared';
+import {
+  adminChangeKindClause,
+  adminChangesQuery,
+  mapAdminChangeGroup,
+  findingsQuery,
+  outcomesQuery,
+  recordStampsQuery,
+  spendGroupsQuery,
+  toFindingGroups,
+  toOutcomeGroups,
+  toSpendGroups,
+  toWeekHours,
+  weekHoursQuery,
+  type FindingFilter,
+  type FindingGroupRow,
+  type OutcomeGroupRow,
+  type OutcomeGrouping,
+  type ActiveDeviceGroup,
+  type RecordStamp,
+  type RecordStampSource,
+  type SeriesDialect,
+  type SeriesFilter,
+  type SeriesQuery,
+  type SpendGroupKey,
+  type SpendGroupRow,
+  type WeekHourRow,
+  APP_KEY_SQL,
+  type AdminChangeGroupRow,
+} from './seriesQueries.js';
 
 export interface ScopeAggregate {
   spendMicroUsd: number;
@@ -192,6 +225,8 @@ export interface UsageAnalyticsFilter {
   teamId?: string;
   userId?: string;
   sinceIso: string;
+  /** End of the window, not included. Without it the window runs up to now. */
+  untilIso?: string;
   modelId?: string;
   clientSurface?: string;
 }
@@ -236,6 +271,7 @@ export interface EfficiencySignalRow {
   over200kUsd: number;
   over272kRequests: number;
   over272kUsd: number;
+  totalUsd: number;
   status400Count: number;
   status403Count: number;
   status429Count: number;
@@ -294,10 +330,7 @@ export interface AttributionAndOutcomes {
   aiCoeOutcomes: AiCoeOutcomesSummary;
 }
 
-export type AttributionFilter = UsageAnalyticsFilter & {
-  /** End of the window, not included. */
-  untilIso?: string;
-};
+export type AttributionFilter = UsageAnalyticsFilter;
 
 /** One line of a grouped attribution query, before labels and shares are added. */
 export interface AttributionGroup {
@@ -394,6 +427,13 @@ export function emptyAttribution(): AttributionAndOutcomes {
 export const EXCLUDE_MODEL_CHECKS_SQL = `substr(lower(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
            AND substr(lower(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
            AND lower(COALESCE(client_surface, '')) <> 'ops-model-preflight'`;
+
+/**
+ * A request that prompt protection blocked. The local simulator records these with status 400 and
+ * the budget it checked, so the two rules that also answer 400 are named instead.
+ */
+export const PROTECTED_REQUEST_SQL = `COALESCE(http_status, 200) = 400
+                    AND COALESCE(triggered_scope, '') NOT IN ('tool_governance', 'request_limits')`;
 
 /** A call completed when it returned a success status and was not stopped by a budget. */
 export const COMPLETED_REQUEST_SQL = `COALESCE(http_status, 200) BETWEEN 200 AND 299 AND COALESCE(budget_action, 'ALLOW') <> 'BLOCK'`;
@@ -917,6 +957,8 @@ export interface ControlPlaneRepository {
       decisionNote: string | null;
       decidedAt: string;
       expiresAt: string | null;
+      /** Set when the approver chose another amount than the one asked for. */
+      approvedUsd?: number | null;
     },
   ): Promise<TopUpRequest | null>;
   cancelOrRevokeTopUpRequest(
@@ -1034,6 +1076,7 @@ export interface ControlPlaneRepository {
   getHourlyDemandSeries(
     filter: UsageAnalyticsFilter,
     timeZone?: string,
+    includeServedModel?: (servedModel: string) => boolean,
   ): Promise<HourlyDemandPoint[]>;
   /**
    * Spend by repository, project and workflow, plus how many calls completed, over every request
@@ -1044,6 +1087,34 @@ export interface ControlPlaneRepository {
     includeServedModel?: (servedModel: string) => boolean,
   ): Promise<AttributionAndOutcomes>;
   getEfficiencyAndFrictionSignals(filter: UsageAnalyticsFilter): Promise<EfficiencySignalRow[]>;
+
+  // Charts (`GET /api/v1/analytics/series`)
+  getSpendGroups(
+    filter: SeriesFilter,
+    groupBy: readonly SpendGroupKey[],
+    timeZone?: string,
+  ): Promise<SpendGroupRow[]>;
+  getOutcomeGroups(
+    filter: SeriesFilter,
+    grouping: OutcomeGrouping,
+    timeZone?: string,
+  ): Promise<OutcomeGroupRow[]>;
+  getWeekHours(filter: SeriesFilter, timeZone?: string): Promise<WeekHourRow[]>;
+  getFindingGroups(filter: FindingFilter, timeZone?: string): Promise<FindingGroupRow[]>;
+  /** Admin changes per local day, action and person. */
+  getAdminChangeGroups(
+    filter: { sinceIso: string; untilIso: string; buId?: string },
+    timeZone?: string,
+  ): Promise<AdminChangeGroupRow[]>;
+  listRecordStamps(
+    source: RecordStampSource,
+    filter: { sinceIso: string; untilIso: string },
+  ): Promise<RecordStamp[]>;
+  /** Connected devices by operating system, app version and how long ago they were last seen, most first. */
+  countActiveDevices(
+    seenSince: { day: string; week: string; month: string },
+    filter?: { buId?: string; teamId?: string },
+  ): Promise<ActiveDeviceGroup[]>;
   getRunawayBurstOutliers(
     filter: UsageAnalyticsFilter,
     thresholds: RunawayBurstThresholdOptions,
@@ -1069,6 +1140,7 @@ export interface ControlPlaneRepository {
   listSocAuditEvents(filter?: {
     buId?: string;
     verdict?: ModelArmorVerdict;
+    triageStatus?: SocTriageStatus;
     search?: string;
     fromIso?: string;
     toIso?: string;
@@ -1086,6 +1158,11 @@ export interface ControlPlaneRepository {
   }): Promise<SocFindingMetadataRow[]>;
   purgeExpiredSocAuditEvents(retentionDays: number): Promise<number>;
   getSocTriageMap(auditIds: string[]): Promise<Map<string, SocCaseTriage>>;
+  /** Findings someone has given this status. Findings nobody has looked at have no row and are not listed. */
+  listSocTriageIds(
+    statuses: readonly SocTriageStatus[],
+    options?: { sinceIso?: string; limit?: number },
+  ): Promise<string[]>;
   upsertSocTriage(
     auditId: string,
     input: UpsertSocCaseTriageInput & { updatedBy: string },
@@ -1143,6 +1220,7 @@ export interface ControlPlaneRepository {
   ): Promise<AdminAuditEvent>;
   listAdminAuditEvents(filter?: {
     action?: string;
+    kind?: AdminChangeKind;
     actorEmail?: string;
     buId?: string;
     search?: string;
@@ -1742,9 +1820,21 @@ function toDisplayCurrency(raw: unknown): DisplayCurrency {
   return 'USD';
 }
 
-/** SQLite expression for the local day (`YYYY-MM-DD`) or hour (`HH`) of `event_ts`. */
-function localTimeSql(part: 'day' | 'hour', timeZone: string | undefined, sinceIso: string): string {
-  const utcSql = part === 'day' ? 'substr(event_ts, 1, 10)' : 'substr(event_ts, 12, 2)';
+/**
+ * SQLite expression for the local day (`YYYY-MM-DD`), hour (`HH`) or weekday (0 is Sunday) of
+ * `event_ts`.
+ */
+function localTimeSql(
+  part: 'day' | 'hour' | 'weekday',
+  timeZone: string | undefined,
+  sinceIso: string,
+): string {
+  const utcSql =
+    part === 'day'
+      ? 'substr(event_ts, 1, 10)'
+      : part === 'hour'
+        ? 'substr(event_ts, 12, 2)'
+        : "strftime('%w', event_ts)";
   const steps = listUtcOffsetSteps(timeZone, sinceIso);
   if (steps.length === 0) return utcSql;
   const shiftSql = utcOffsetCaseSql(
@@ -1752,9 +1842,24 @@ function localTimeSql(part: 'day' | 'hour', timeZone: string | undefined, sinceI
     (iso) => `'${iso}'`,
     (minutes) => `'${minutes} minutes'`,
   );
-  const format = part === 'day' ? '%Y-%m-%d' : '%H';
+  const format = part === 'day' ? '%Y-%m-%d' : part === 'hour' ? '%H' : '%w';
   return `COALESCE(strftime('${format}', event_ts, ${shiftSql}), ${utcSql})`;
 }
+
+const SQLITE_SERIES: SeriesDialect = {
+  placeholder: () => '?',
+  localTime: (part, timeZone, sinceIso) => {
+    const sql = localTimeSql(part, timeZone, sinceIso);
+    if (part === 'day') return sql;
+    return part === 'hour' ? `CAST(${sql} AS INTEGER)` : `(CAST(${sql} AS INTEGER) + 6) % 7`;
+  },
+  hoursSince: (startSeconds) =>
+    `(CAST(strftime('%s', event_ts) AS INTEGER) - ${startSeconds}) / 3600`,
+  excludeModelChecks: EXCLUDE_MODEL_CHECKS_SQL,
+  protectedRequest: PROTECTED_REQUEST_SQL,
+  percentile: null,
+  contains: (col, needle) => `INSTR(${col}, ${needle}) > 0`,
+};
 
 function mapOpsRow(r: SqlRow): OpsSettings {
   return {
@@ -2179,7 +2284,7 @@ function mapToolUsageRow(r: SqlRow): ToolUsageEvent {
     authMethod: toNullStr(r.auth_method),
     servedModel: toNullStr(r.served_model),
     toolName: toStr(r.tool_name, 'unknown_tool'),
-    toolCategory: (toStr(r.tool_category, 'other') as ToolCategory),
+    toolCategory: normalizeToolCategory(toStr(r.tool_category)),
     mcpServer: toNullStr(r.mcp_server),
     stepType: toNullStr(r.step_type),
     status: (toStr(r.status, 'DONE') as ToolExecutionStatus),
@@ -3050,7 +3155,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         decision_note      TEXT,
         decided_at         TEXT,
         expires_at         TEXT,
-        created_at         TEXT NOT NULL
+        created_at         TEXT NOT NULL,
+        approved_usd       REAL
       );
 
       CREATE TABLE IF NOT EXISTS finops_events (
@@ -3674,6 +3780,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       if (!policyColNames.has(colName)) {
         this.db.exec(alterSql);
       }
+    }
+    const topupCols = this.db.prepare('PRAGMA table_info(topup_requests)').all() as SqlRow[];
+    if (!topupCols.some((c) => toStr(c.name) === 'approved_usd')) {
+      this.db.exec('ALTER TABLE topup_requests ADD COLUMN approved_usd REAL;');
     }
     const finopsCols = this.db.prepare('PRAGMA table_info(finops_events)').all() as SqlRow[];
     const finopsColNames = new Set(finopsCols.map((c) => toStr(c.name)));
@@ -5654,6 +5764,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       scopeId,
       scopeName,
       requestedUsd: toNum(r.requested_usd),
+      approvedUsd:
+        r.approved_usd === null || r.approved_usd === undefined ? null : toNum(r.approved_usd),
       durationDays: toNum(r.duration_days, 7),
       justification: toStr(r.justification),
       status: (() => {
@@ -5770,12 +5882,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       decisionNote: string | null;
       decidedAt: string;
       expiresAt: string | null;
+      /** Set when the approver chose another amount than the one asked for. */
+      approvedUsd?: number | null;
     },
   ): Promise<TopUpRequest | null> {
     const result = this.conn()
       .prepare(
         `UPDATE topup_requests
-         SET status = ?, approver_email = ?, decision_note = ?, decided_at = ?, expires_at = ?
+         SET status = ?, approver_email = ?, decision_note = ?, decided_at = ?, expires_at = ?,
+             approved_usd = ?
          WHERE request_id = ? AND status = 'pending'`,
       )
       .run(
@@ -5784,6 +5899,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.decisionNote,
         input.decidedAt,
         input.expiresAt,
+        input.approvedUsd ?? null,
         requestId,
       );
     if (Number(result.changes) === 0) return null;
@@ -5805,6 +5921,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         return null;
       }
 
+      const grantedUsd = existing.approvedUsd ?? existing.requestedUsd;
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const cleanReason =
@@ -5862,12 +5979,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
             let matchIdx = priorGrants.findIndex(
               (g) =>
                 !g.requestId &&
-                Math.abs(g.amountUsd - existing.requestedUsd) < 0.0001 &&
+                Math.abs(g.amountUsd - grantedUsd) < 0.0001 &&
                 (!existing.expiresAt || g.expiresAt === existing.expiresAt),
             );
             if (matchIdx === -1) {
               matchIdx = priorGrants.findIndex(
-                (g) => Math.abs(g.amountUsd - existing.requestedUsd) < 0.0001,
+                (g) => Math.abs(g.amountUsd - grantedUsd) < 0.0001,
               );
             }
             if (matchIdx !== -1) {
@@ -5876,8 +5993,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
             } else {
               // Fallback: subtract requestedUsd from aggregate active top-up if legacy single-grant row
               const totalPrior = priorGrants.reduce((sum, g) => sum + g.amountUsd, 0);
-              const remainder = Number(Math.max(0, totalPrior - existing.requestedUsd).toFixed(4));
-              revokedGrantUsd = Number(Math.min(totalPrior, existing.requestedUsd).toFixed(4));
+              const remainder = Number(Math.max(0, totalPrior - grantedUsd).toFixed(4));
+              revokedGrantUsd = Number(Math.min(totalPrior, grantedUsd).toFixed(4));
               nextGrants =
                 remainder > 0 && policy.tempTopupExpiresAt
                   ? [{ amountUsd: remainder, expiresAt: policy.tempTopupExpiresAt }]
@@ -7414,6 +7531,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<UsageAnalyticsBucketRow[]> {
     const clauses: string[] = ['event_ts >= ?', EXCLUDE_MODEL_CHECKS_SQL];
     const args: Array<string | number> = [filter.sinceIso];
+    if (filter.untilIso) {
+      clauses.push('event_ts < ?');
+      args.push(filter.untilIso);
+    }
     if (filter.orgId) {
       clauses.push('org_id = ?');
       args.push(filter.orgId);
@@ -7435,8 +7556,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       args.push(filter.modelId, filter.modelId);
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = ?');
-      args.push(filter.clientSurface);
+      const spellings = clientSurfaceSpellings(filter.clientSurface);
+      clauses.push(`${APP_KEY_SQL} IN (${spellings.map(() => '?').join(', ')})`);
+      args.push(...spellings);
     }
 
     const rows = this.conn()
@@ -7486,8 +7608,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async getEfficiencyAndFrictionSignals(
     filter: UsageAnalyticsFilter,
   ): Promise<EfficiencySignalRow[]> {
-    const clauses: string[] = ['event_ts >= ?'];
+    const clauses: string[] = ['event_ts >= ?', EXCLUDE_MODEL_CHECKS_SQL];
     const args: Array<string | number> = [filter.sinceIso];
+    if (filter.untilIso) {
+      clauses.push('event_ts < ?');
+      args.push(filter.untilIso);
+    }
     if (filter.orgId) {
       clauses.push('org_id = ?');
       args.push(filter.orgId);
@@ -7509,8 +7635,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       args.push(filter.modelId, filter.modelId);
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = ?');
-      args.push(filter.clientSurface);
+      const spellings = clientSurfaceSpellings(filter.clientSurface);
+      clauses.push(`${APP_KEY_SQL} IN (${spellings.map(() => '?').join(', ')})`);
+      args.push(...spellings);
     }
 
     const rows = this.conn()
@@ -7523,6 +7650,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                 SUM(CASE WHEN COALESCE(input_tokens, 0) > 200000 THEN COALESCE(estimated_usd, 0) ELSE 0 END) AS over_200k_usd,
                 SUM(CASE WHEN COALESCE(input_tokens, 0) > 272000 THEN 1 ELSE 0 END) AS over_272k_reqs,
                 SUM(CASE WHEN COALESCE(input_tokens, 0) > 272000 THEN COALESCE(estimated_usd, 0) ELSE 0 END) AS over_272k_usd,
+                COALESCE(SUM(estimated_usd), 0) AS total_usd,
                 SUM(CASE WHEN COALESCE(http_status, 200) = 400 THEN 1 ELSE 0 END) AS s400,
                 SUM(CASE WHEN COALESCE(http_status, 200) = 403 THEN 1 ELSE 0 END) AS s403,
                 SUM(CASE WHEN COALESCE(http_status, 200) = 429 OR (budget_action = 'BLOCK' AND COALESCE(http_status, 200) < 400) THEN 1 ELSE 0 END) AS s429,
@@ -7545,6 +7673,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       over200kUsd: toNum(r.over_200k_usd),
       over272kRequests: Math.round(toNum(r.over_272k_reqs)),
       over272kUsd: toNum(r.over_272k_usd),
+      totalUsd: toNum(r.total_usd),
       status400Count: Math.round(toNum(r.s400)),
       status403Count: Math.round(toNum(r.s403)),
       status429Count: Math.round(toNum(r.s429)),
@@ -7560,6 +7689,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<RawRunawayBurstRow[]> {
     const clauses: string[] = ['event_ts >= ?'];
     const args: Array<string | number> = [filter.sinceIso];
+    if (filter.untilIso) {
+      clauses.push('event_ts < ?');
+      args.push(filter.untilIso);
+    }
     if (filter.orgId) {
       clauses.push('org_id = ?');
       args.push(filter.orgId);
@@ -7581,8 +7714,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       args.push(filter.modelId, filter.modelId);
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = ?');
-      args.push(filter.clientSurface);
+      const spellings = clientSurfaceSpellings(filter.clientSurface);
+      clauses.push(`${APP_KEY_SQL} IN (${spellings.map(() => '?').join(', ')})`);
+      args.push(...spellings);
     }
 
     const limit = Math.max(1, Math.min(50, Math.floor(thresholds.limit ?? 20)));
@@ -7628,9 +7762,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async getHourlyDemandSeries(
     filter: UsageAnalyticsFilter,
     timeZone?: string,
+    includeServedModel?: (servedModel: string) => boolean,
   ): Promise<HourlyDemandPoint[]> {
     const clauses: string[] = ['event_ts >= ?', EXCLUDE_MODEL_CHECKS_SQL];
     const args: Array<string | number> = [filter.sinceIso];
+    if (filter.untilIso) {
+      clauses.push('event_ts < ?');
+      args.push(filter.untilIso);
+    }
     if (filter.orgId) {
       clauses.push('org_id = ?');
       args.push(filter.orgId);
@@ -7652,29 +7791,38 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       args.push(filter.modelId, filter.modelId);
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = ?');
-      args.push(filter.clientSurface);
+      const spellings = clientSurfaceSpellings(filter.clientSurface);
+      clauses.push(`${APP_KEY_SQL} IN (${spellings.map(() => '?').join(', ')})`);
+      args.push(...spellings);
     }
 
-    const rows = this.conn()
-      .prepare(
-        `SELECT CAST(${localTimeSql('hour', timeZone, filter.sinceIso)} AS INTEGER) AS hr,
+    const sql = includeServedModel
+      ? `SELECT CAST(${localTimeSql('hour', timeZone, filter.sinceIso)} AS INTEGER) AS hr,
+                served_model,
                 COUNT(*) AS req_count,
                 COALESCE(SUM(estimated_usd), 0) AS total_usd,
                 COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0) AS total_tokens
          FROM finops_events
          WHERE ${clauses.join(' AND ')}
-         GROUP BY 1`,
-      )
-      .all(...args) as SqlRow[];
+         GROUP BY 1, 2`
+      : `SELECT CAST(${localTimeSql('hour', timeZone, filter.sinceIso)} AS INTEGER) AS hr,
+                COUNT(*) AS req_count,
+                COALESCE(SUM(estimated_usd), 0) AS total_usd,
+                COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0) AS total_tokens
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY 1`;
+    const rows = this.conn().prepare(sql).all(...args) as SqlRow[];
 
     const byHour = new Map<number, { requests: number; usd: number; tokens: number }>();
     for (const r of rows) {
+      if (includeServedModel && !includeServedModel(toStr(r.served_model))) continue;
       const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+      const prev = byHour.get(hr) ?? { requests: 0, usd: 0, tokens: 0 };
       byHour.set(hr, {
-        requests: toNum(r.req_count),
-        usd: Number(toNum(r.total_usd).toFixed(4)),
-        tokens: Math.round(toNum(r.total_tokens)),
+        requests: prev.requests + toNum(r.req_count),
+        usd: Number((prev.usd + toNum(r.total_usd)).toFixed(4)),
+        tokens: prev.tokens + Math.round(toNum(r.total_tokens)),
       });
     }
 
@@ -7721,8 +7869,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       args.push(filter.modelId, filter.modelId);
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = ?');
-      args.push(filter.clientSurface);
+      const spellings = clientSurfaceSpellings(filter.clientSurface);
+      clauses.push(`${APP_KEY_SQL} IN (${spellings.map(() => '?').join(', ')})`);
+      args.push(...spellings);
     }
     if (includeServedModel) {
       const models = (
@@ -7791,6 +7940,110 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   }
 
   // -------------------------------------------------------------------------
+  // Charts
+  // -------------------------------------------------------------------------
+
+  private runSeries(query: SeriesQuery): SqlRow[] {
+    return this.conn()
+      .prepare(query.sql)
+      .all(...query.params.map((p) => p.value)) as SqlRow[];
+  }
+
+  public async getSpendGroups(
+    filter: SeriesFilter,
+    groupBy: readonly SpendGroupKey[],
+    timeZone?: string,
+  ): Promise<SpendGroupRow[]> {
+    return toSpendGroups(
+      this.runSeries(spendGroupsQuery(SQLITE_SERIES, 'finops_events', filter, groupBy, timeZone)),
+    );
+  }
+
+  public async getOutcomeGroups(
+    filter: SeriesFilter,
+    grouping: OutcomeGrouping,
+    timeZone?: string,
+  ): Promise<OutcomeGroupRow[]> {
+    return toOutcomeGroups(
+      this.runSeries(outcomesQuery(SQLITE_SERIES, 'finops_events', filter, grouping, timeZone)),
+    );
+  }
+
+  public async getWeekHours(filter: SeriesFilter, timeZone?: string): Promise<WeekHourRow[]> {
+    return toWeekHours(
+      this.runSeries(weekHoursQuery(SQLITE_SERIES, 'finops_events', filter, timeZone)),
+    );
+  }
+
+  public async getFindingGroups(
+    filter: FindingFilter,
+    timeZone?: string,
+  ): Promise<FindingGroupRow[]> {
+    return toFindingGroups(
+      this.runSeries(
+        findingsQuery(SQLITE_SERIES, 'soc_audit_events', 'detected_findings_json', filter, timeZone),
+      ),
+    );
+  }
+
+  public async getAdminChangeGroups(
+    filter: { sinceIso: string; untilIso: string; buId?: string },
+    timeZone?: string,
+  ): Promise<AdminChangeGroupRow[]> {
+    return this.runSeries(adminChangesQuery(SQLITE_SERIES, filter, timeZone)).map(mapAdminChangeGroup);
+  }
+
+  public async listRecordStamps(
+    source: RecordStampSource,
+    filter: { sinceIso: string; untilIso: string },
+  ): Promise<RecordStamp[]> {
+    return this.runSeries(recordStampsQuery(SQLITE_SERIES, source, filter)).map((r) => ({
+      id: toStr(r.id),
+      eventTs: toStr(r.event_ts),
+      scopeType: toStr(r.scope_type),
+      scopeId: toStr(r.scope_id),
+      userEmail: toNullStr(r.user_email),
+    }));
+  }
+
+  public async countActiveDevices(
+    seenSince: { day: string; week: string; month: string },
+    filter?: { buId?: string; teamId?: string },
+  ): Promise<ActiveDeviceGroup[]> {
+    const clauses = ["d.status = 'active'"];
+    const args = [seenSince.day, seenSince.week, seenSince.month];
+    if (filter?.buId) {
+      clauses.push('u.bu_id = ?');
+      args.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('u.team_id = ?');
+      args.push(filter.teamId);
+    }
+    const rows = this.conn()
+      .prepare(
+        `SELECT LOWER(d.os) AS os, d.client_version AS client_version,
+                CASE WHEN d.last_seen_at >= ? THEN 'day'
+                     WHEN d.last_seen_at >= ? THEN 'week'
+                     WHEN d.last_seen_at >= ? THEN 'month'
+                     ELSE 'older' END AS last_seen,
+                COUNT(*) AS device_count
+         FROM enrolled_devices d
+         LEFT JOIN users u ON u.user_id = d.user_id
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY 1, 2, 3
+         ORDER BY device_count DESC, 1, 2, 3`,
+      )
+      .all(...args) as SqlRow[];
+    return rows.map((r) => ({
+      os: toStr(r.os),
+      version: toStr(r.client_version),
+      lastSeen: toStr(r.last_seen) as ActiveDeviceGroup['lastSeen'],
+      count: toNum(r.device_count),
+    }));
+  }
+
+  // -------------------------------------------------------------------------
   // Plane B SOC Audit Events
   // -------------------------------------------------------------------------
 
@@ -7823,6 +8076,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async listSocAuditEvents(filter?: {
     buId?: string;
     verdict?: ModelArmorVerdict;
+    triageStatus?: SocTriageStatus;
     search?: string;
     fromIso?: string;
     toIso?: string;
@@ -7840,6 +8094,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.verdict) {
       clauses.push('model_armor_verdict = ?');
       params.push(filter.verdict);
+    }
+    if (filter?.triageStatus === 'open') {
+      clauses.push(`audit_id NOT IN (SELECT audit_id FROM soc_case_triage WHERE triage_status <> 'open')`);
+    } else if (filter?.triageStatus) {
+      clauses.push('audit_id IN (SELECT audit_id FROM soc_case_triage WHERE triage_status = ?)');
+      params.push(filter.triageStatus);
     }
     if (filter?.fromIso) {
       clauses.push('event_ts >= ?');
@@ -7952,6 +8212,24 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare('DELETE FROM soc_audit_events WHERE event_ts < ?')
       .run(cutoffIso);
     return Number(result.changes);
+  }
+
+  public async listSocTriageIds(
+    statuses: readonly SocTriageStatus[],
+    options?: { sinceIso?: string; limit?: number },
+  ): Promise<string[]> {
+    const clauses = [`triage_status IN (${statuses.map(() => '?').join(', ')})`];
+    const args: Array<string | number> = [...statuses];
+    if (options?.sinceIso) {
+      clauses.push('updated_at >= ?');
+      args.push(options.sinceIso);
+    }
+    const limitSql =
+      options?.limit && options.limit > 0 ? ` ORDER BY updated_at DESC LIMIT ${Math.floor(options.limit)}` : '';
+    const rows = this.conn()
+      .prepare(`SELECT audit_id FROM soc_case_triage WHERE ${clauses.join(' AND ')}${limitSql}`)
+      .all(...args) as SqlRow[];
+    return rows.map((r) => toStr(r.audit_id));
   }
 
   public async getSocTriageMap(auditIds: string[]): Promise<Map<string, SocCaseTriage>> {
@@ -8377,6 +8655,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async listAdminAuditEvents(filter?: {
     action?: string;
+    kind?: AdminChangeKind;
     actorEmail?: string;
     buId?: string;
     search?: string;
@@ -8391,6 +8670,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('action = ?');
       params.push(filter.action);
     }
+    if (filter?.kind) clauses.push(adminChangeKindClause(filter.kind));
     if (filter?.actorEmail) {
       clauses.push('LOWER(actor_email) = ?');
       params.push(filter.actorEmail.toLowerCase());
@@ -8693,8 +8973,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.toIso);
     }
     if (filter?.toolCategory) {
-      clauses.push('tool_category = ?');
-      params.push(filter.toolCategory);
+      const spellings = TOOL_CATEGORY_SPELLINGS[filter.toolCategory];
+      clauses.push(`LOWER(tool_category) IN (${spellings.map(() => '?').join(', ')})`);
+      params.push(...spellings);
     }
     if (filter?.mcpServer) {
       clauses.push(`LOWER(COALESCE(mcp_server, '')) = LOWER(?)`);

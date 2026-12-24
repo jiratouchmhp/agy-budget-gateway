@@ -1076,6 +1076,8 @@ export interface TopUpRequest {
   scopeId: string;
   scopeName: string;
   requestedUsd: number;
+  /** The amount granted, when the approver chose another amount than the one asked for. */
+  approvedUsd?: number | null;
   durationDays: number;
   justification: string;
   status: TopUpStatus;
@@ -1103,6 +1105,8 @@ export interface CreateTopUpInput {
 
 export interface DecideTopUpInput {
   decision: 'approved' | 'rejected';
+  /** Grants this amount instead of the one asked for. Only with `approved`. */
+  approvedUsd?: number;
   approverEmail?: string;
   decisionNote?: string;
 }
@@ -1714,6 +1718,8 @@ export interface AdminAuditEvent {
   auditId: string;
   eventTs: string;
   actorEmail: string;
+  /** The person's name, when they have an account. Only in lists of the console. */
+  actorName?: string | null;
   actorRole: string;
   action: string;
   targetType: string;
@@ -1748,6 +1754,7 @@ export interface FinOpsEvent {
   teamId: string;
   userId: string;
   userEmail: string;
+  userName?: string | null;
   clientSurface: string;
   requestedModel: string;
   servedModel: string;
@@ -1914,6 +1921,8 @@ export interface SocAuditEvent {
   redactedResponseText: string;
   clientIpHash: string | null;
   triage?: SocCaseTriage | null;
+  /** The person's name, when they have an account. Only in lists and details of the console. */
+  userName?: string | null;
 }
 
 /** OpenTelemetry waterfall span for gateway request tracing. */
@@ -1985,11 +1994,22 @@ export interface ComponentHealthCheck {
     | 'bigquery_soc'
     | 'cloud_trace'
     | 'idp_sync'
-    | 'provider_credentials';
+    | 'provider_credentials'
+    | 'model_armor'
+    | 'scheduled_checks'
+    | 'alert_delivery';
   label: string;
-  status: 'healthy' | 'degraded' | 'unconfigured' | 'down';
+  /** `needs_access`: the console may not read this status. It says nothing about the service itself. */
+  status: 'healthy' | 'degraded' | 'unconfigured' | 'down' | 'needs_access';
   latencyMs: number | null;
   detail: string;
+  /** The role the console's service account is missing, when the status is `needs_access`. */
+  missingRole?: { role: string; name: string };
+  /**
+   * Whether the gateway's own checks worked in the last 24 hours. Null when there is nothing to
+   * tell it from. Only for `model_armor`.
+   */
+  workedLast24h?: boolean | null;
 }
 
 export interface GatewaySloSummary {
@@ -2022,6 +2042,7 @@ export interface OpsHealthSummaryResponse {
     activePhase1Keys: number;
     expiringWithin7dKeys: number;
     activeLoopbackKeys: number;
+    activeEnrolledDevices?: number;
   };
   lastIdpSyncAt: string | null;
   expiringCredentials?: ExpiringCredentialAlert[];
@@ -2447,6 +2468,10 @@ export interface OpsCapabilities {
   mtlsEnabled?: boolean;
   /** Number of currently active (non-revoked, non-expired) Phase 1 static keys across the org. */
   activePhase1KeyCount?: number;
+  /** Number of currently active enrolled laptops/workstations across the org. */
+  activeEnrolledDeviceCount?: number;
+  /** Default IANA timezone used by the organization for reporting windows and daily resets. */
+  orgTimeZone?: string;
   /** Active deployment profile (`enterprise` | `government_citizen`). */
   deploymentProfile?: DeploymentProfile;
   /** True when the Zero-Key-Exposure ES256 + DPoP broker is enabled. */
@@ -2974,6 +2999,8 @@ export interface TokenUsageAnalyticsResponse {
   adoption?: {
     provisionedUsersCount: number;
     activeUsersCount: number;
+    activeUsers7dCount?: number;
+    activeUsers28dCount?: number;
     adoptionRatePct: number;
     medianSpendPerActiveUserUsd: number;
     avgSpendPerActiveUserUsd: number;
@@ -3494,6 +3521,7 @@ export interface ToolUsageEvent {
   teamId: string;
   userId: string;
   userEmail: string;
+  userName?: string | null;
   clientSurface: string;
   clientVersion: string | null;
   authMethod: string | null;
@@ -4023,6 +4051,8 @@ export interface PortalScopeSummary {
   effectiveLimitUsd: number;
   monthlyUncapped?: boolean;
   utilizationPct: number;
+  /** Share of the cap from which cheaper models answer. */
+  downgradePct?: number;
   status: UserNode['status'];
 }
 
@@ -4142,6 +4172,8 @@ export interface TopSpendersResponse {
     totalRequests: number;
     totalTokens: number;
     activeUsersCount: number;
+    usersWithSpendCount?: number;
+    inactiveUsersCount?: number;
   };
 }
 

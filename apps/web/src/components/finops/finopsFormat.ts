@@ -1,47 +1,13 @@
 import {
-  simulateWhatIfScenario,
+  computeCombinedMonthlySavings as computeSharedCombinedMonthlySavings,
   type DisplayCurrency,
   type FinOpsEfficiencyResponse,
   type FinOpsRecommendation,
+  type SavingsPart,
 } from '@agy/shared';
-import { formatDisplayCurrency } from '../../utils/format';
+import { formatDisplayCurrency, getActiveDisplayCurrency } from '../../utils/format';
 
-/**
- * Money formatting helpers following GUIDE.md:
- *  - Summaries: no cents from $100 up; cents below $100 (sub-cent below $0.01).
- *  - Tables: cents below $100; whole units from $100 up.
- *  - Chargeback month total: always includes cents.
- */
-export function formatSummaryMoney(
-  usd: number | null | undefined,
-  currency?: DisplayCurrency,
-  rate?: number,
-): string {
-  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  const isUsd = !currency || currency === 'USD';
-  if (!isUsd) {
-    return formatDisplayCurrency(safe, { currency, rate });
-  }
-  const abs = Math.abs(safe);
-  const decimals = abs === 0 || abs >= 100 ? 0 : abs < 0.01 ? 4 : 2;
-  return formatDisplayCurrency(safe, { currency, rate, decimals });
-}
-
-export function formatTableMoney(
-  usd: number | null | undefined,
-  currency?: DisplayCurrency,
-  rate?: number,
-): string {
-  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  const isUsd = !currency || currency === 'USD';
-  if (!isUsd) {
-    return formatDisplayCurrency(safe, { currency, rate });
-  }
-  const abs = Math.abs(safe);
-  const decimals = abs >= 100 ? 0 : abs > 0 && abs < 0.01 ? 4 : 2;
-  return formatDisplayCurrency(safe, { currency, rate, decimals });
-}
-
+/** An amount that always shows cents, for the total of a statement. */
 export function formatExactMoney(
   usd: number | null | undefined,
   currency?: DisplayCurrency,
@@ -54,21 +20,6 @@ export function formatExactMoney(
     rate,
     decimals: isZeroDec ? 0 : 2,
   });
-}
-
-export function formatUnitMoney(
-  usd: number | null | undefined,
-  currency?: DisplayCurrency,
-  rate?: number,
-): string {
-  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  const isUsd = !currency || currency === 'USD';
-  if (!isUsd) {
-    return formatDisplayCurrency(safe, { currency, rate });
-  }
-  const abs = Math.abs(safe);
-  const decimals = abs > 0 && abs < 0.01 ? 4 : abs > 0 && abs < 1 ? 3 : 2;
-  return formatDisplayCurrency(safe, { currency, rate, decimals });
 }
 
 /** Formats a date as "22 December" in the organization's time zone. */
@@ -172,20 +123,6 @@ export function getTodayDateKeyInTz(timeZone?: string): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-/** Formats a whole-dollar threshold cleanly without trailing `.00` (e.g. "$10", "$15"). */
-export function formatWholeMoney(
-  usd: number | null | undefined,
-  currency?: DisplayCurrency,
-  rate?: number,
-): string {
-  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  const isUsd = !currency || currency === 'USD';
-  if (!isUsd) {
-    return formatDisplayCurrency(safe, { currency, rate });
-  }
-  return formatDisplayCurrency(safe, { currency, rate, decimals: 0 });
-}
-
 /**
  * Rewrites legacy internal terms that may still arrive in server-generated recommendation
  * or anomaly strings so nothing internal ever appears on screen.
@@ -222,13 +159,32 @@ export function sanitizePlainText(raw: string): string {
     );
 }
 
+export type { SavingsPart };
+
 /**
- * Computes combined non-overlapping monthly savings across the triggered recommendations.
- *
- * Uses the simulator's sequential model (model routing -> prompt cache lift on remaining
- * blended rates -> reasoning effort discipline on remaining blended rates) so overlapping
- * levers are never counted twice, then adds any non-overlapping long-context surcharge
- * savings bounded by the monthly baseline.
+ * Adjusts the final part's USD amount by at most 1 display unit when all shown parts round
+ * to whole units, so the formatted part labels always sum to the formatted headline total.
+ */
+export function reconcileDisplayParts<T extends { usd: number }>(
+  totalUsd: number,
+  parts: readonly T[],
+): T[] {
+  if (parts.length < 2) return [...parts];
+  const { rate } = getActiveDisplayCurrency();
+  const totalShown = totalUsd * rate;
+  if (totalShown < 99.995) return [...parts];
+  if (!parts.every((p) => p.usd * rate >= 99.995)) return [...parts];
+  const totalWhole = Math.round(totalShown);
+  const headWhole = parts.slice(0, -1).reduce((s, p) => s + Math.round(p.usd * rate), 0);
+  const lastWhole = Math.max(0, totalWhole - headWhole);
+  const next = [...parts];
+  next[next.length - 1] = { ...next[next.length - 1], usd: lastWhole / rate };
+  return next;
+}
+
+/**
+ * Computes combined non-overlapping monthly savings across the triggered recommendations,
+ * delegating directly to the shared engine so `/home` and `/savings` always agree.
  */
 export function computeCombinedMonthlySavings(
   data: FinOpsEfficiencyResponse,
@@ -237,62 +193,18 @@ export function computeCombinedMonthlySavings(
   combinedMonthlyUsd: number;
   hasOverlapReduction: boolean;
   naiveSumUsd: number;
+  /** The same total by kind of change, for charts. The parts add up to `combinedMonthlyUsd`. */
+  parts: SavingsPart[];
 } {
-  const withSavings = activeRecommendations.filter(
-    (r) => typeof r.estimatedMonthlySavingsUsd === 'number' && r.estimatedMonthlySavingsUsd > 0,
+  const result = computeSharedCombinedMonthlySavings(
+    {
+      whatIfBaseline: data.whatIfBaseline,
+      cacheTargetPct: data.thresholds.cacheTargetPct,
+    },
+    activeRecommendations,
   );
-  if (withSavings.length === 0) {
-    return { combinedMonthlyUsd: 0, hasOverlapReduction: false, naiveSumUsd: 0 };
-  }
-
-  const naiveSumUsd = withSavings.reduce((s, r) => s + (r.estimatedMonthlySavingsUsd ?? 0), 0);
-  if (withSavings.length === 1) {
-    return {
-      combinedMonthlyUsd: Number(naiveSumUsd.toFixed(2)),
-      hasOverlapReduction: false,
-      naiveSumUsd: Number(naiveSumUsd.toFixed(2)),
-    };
-  }
-
-  const hasRouting = withSavings.some((r) => r.category === 'model_routing');
-  const hasCache = withSavings.some((r) => r.category === 'prompt_cache');
-  const hasThinking = withSavings.some((r) => r.category === 'thinking_tax');
-  const longContextSavings = withSavings
-    .filter((r) => r.category === 'long_context')
-    .reduce((s, r) => s + (r.estimatedMonthlySavingsUsd ?? 0), 0);
-
-  const defaultTarget =
-    data.whatIfBaseline.targetEconomyModels.find((m) => m.modelId === 'gemini-4-hydrogen')
-      ?.modelId ??
-    data.whatIfBaseline.targetEconomyModels[0]?.modelId ??
-    'gemini-4-hydrogen';
-
-  const sim = simulateWhatIfScenario(data.whatIfBaseline, {
-    frontierShiftPct: hasRouting ? 40 : 0,
-    targetEconomyModelId: defaultTarget,
-    targetCacheHitPct: hasCache ? data.thresholds.cacheTargetPct : 0,
-    thinkingReductionPct: hasThinking ? 35 : 0,
-    simulatedUserMonthlyCapUsd: null,
-  });
-
-  // Scale long-context surcharge savings by the remaining non-shifted share so we never double-count.
-  const remainingShare =
-    sim.baselineMonthlyUsd > 0
-      ? Math.max(0, sim.simulatedMonthlyUsd / sim.baselineMonthlyUsd)
-      : 1;
-  const adjustedLongContext = longContextSavings * remainingShare;
-
-  const rawCombined = sim.monthlySavingsUsd + adjustedLongContext;
-  const boundedCombined = Math.min(
-    naiveSumUsd,
-    sim.baselineMonthlyUsd > 0 ? sim.baselineMonthlyUsd : naiveSumUsd,
-    rawCombined > 0 ? rawCombined : naiveSumUsd,
-  );
-  const combinedMonthlyUsd = Number(boundedCombined.toFixed(2));
-
   return {
-    combinedMonthlyUsd,
-    hasOverlapReduction: naiveSumUsd - combinedMonthlyUsd >= 1,
-    naiveSumUsd: Number(naiveSumUsd.toFixed(2)),
+    ...result,
+    parts: reconcileDisplayParts(result.combinedMonthlyUsd, result.parts),
   };
 }

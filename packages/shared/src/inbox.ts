@@ -50,6 +50,17 @@ export interface InboxItem {
   openLabel: string;
 }
 
+/**
+ * Prompts that already had a secret or personal data masked, with nothing blocked. They need no decision, so they
+ * can be closed together. Only for people who may close security findings.
+ */
+export interface InboxRoutine {
+  /** Inbox items, and the prompts they stand for. */
+  items: number;
+  records: number;
+  types: Array<{ code: string; label: string; items: number }>;
+}
+
 export type InboxCounts = Record<InboxKind, number> & { all: number };
 
 export interface InboxResponse {
@@ -59,6 +70,10 @@ export interface InboxResponse {
   pageSize: number;
   total: number;
   totalPages: number;
+  /** Urgent items of every kind the person can see. */
+  urgent: number;
+  /** Null when there is nothing routine to close, or the person may not close it. */
+  routine: InboxRoutine | null;
   /** Kinds that could not be read just now. The screen says so instead of showing an empty list. */
   unavailable: InboxKind[];
   generatedAt: string;
@@ -83,6 +98,25 @@ export interface InboxRecord {
   where: string;
 }
 
+/** The numbers behind the drawing in the reading pane. The words next to it say the same. */
+export type InboxPicture =
+  | {
+      type: 'budget';
+      spentUsd: number;
+      capUsd: number;
+      /** The cap if the request is approved. Null when nothing is asked for. */
+      capAfterUsd: number | null;
+      likelyEndUsd: number | null;
+      warnPct: number;
+      cheaperPct: number;
+      /** The budget this one is part of. `addUsd` is what the request would let people spend on top. */
+      parent: { scopeType: ScopeType; name: string; spentUsd: number; capUsd: number; addUsd: number } | null;
+    }
+  | { type: 'people'; stopped: number; cheaper: number; warned: number }
+  | { type: 'spike'; observedUsd: number; usualUsd: number; perHour: boolean }
+  | { type: 'findings'; days: Array<{ date: string; masked: number; blocked: number }> }
+  | { type: 'progress'; done: number; total: number };
+
 /** Everything the reading pane shows. The server writes the words; the screen only lays them out. */
 export interface InboxItemDetail {
   item: InboxItem;
@@ -102,11 +136,26 @@ export interface InboxItemDetail {
   records: InboxRecord[];
   /** Largest amount this person may approve, or null when there is no limit. */
   maxApproveUsd: number | null;
+  picture: InboxPicture | null;
 }
 
 export interface InboxActionInput {
   action: 'acknowledge' | 'resolve';
   note?: string;
+}
+
+/** Closes routine findings. Only those that were on screen: anything newer than `seenAt` stays open. */
+export interface InboxCloseRoutineInput {
+  /** `generatedAt` of the list the person was looking at. */
+  seenAt: string;
+  note?: string;
+}
+
+export interface InboxCloseRoutineResponse {
+  ok: true;
+  items: number;
+  /** Prompts closed. */
+  closed: number;
 }
 
 export interface InboxActionResponse {

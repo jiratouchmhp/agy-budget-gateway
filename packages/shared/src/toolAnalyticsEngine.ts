@@ -1,4 +1,5 @@
 import { escapeFinOpsCsvCell } from './finopsEngine.js';
+import { TOOL_CATEGORY_LABELS } from './labels.js';
 import type {
   ClientFleetRow,
   HookOutcomeRow,
@@ -12,19 +13,6 @@ import type {
   ToolScopeBreakdownRow,
   ToolUsageEvent,
 } from './types.js';
-
-export const TOOL_CATEGORY_LABELS: Record<ToolCategory, string> = {
-  filesystem: 'Filesystem & Edits',
-  terminal: 'Terminal & Commands',
-  code_search: 'Code Search',
-  mcp: 'MCP Servers',
-  web_browser: 'Web & Browser',
-  subagent: 'Subagents & Workflows',
-  planning: 'Planning & Skills',
-  hook: 'Lifecycle Hooks',
-  command: 'IDE Commands',
-  other: 'Other Tools',
-};
 
 const FILESYSTEM_TOOLS = new Set([
   'read_file',

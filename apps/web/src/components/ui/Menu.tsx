@@ -1,10 +1,12 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { ChevronDown, MoreHorizontal } from 'lucide-react';
+import { ChevronDown, MoreHorizontal, type LucideIcon } from 'lucide-react';
 import { cn } from '../../utils/cn';
+import { Popover } from './Popover';
 
 export interface MenuItem {
   id: string;
   label: string;
+  icon?: LucideIcon;
   /** One short line under the label, when the label alone is not enough. */
   hint?: string;
   onSelect?: () => void;
@@ -20,6 +22,7 @@ export function MenuButton({
   items,
   align = 'right',
   icon = false,
+  leadIcon: LeadIcon,
   className,
   testId,
 }: {
@@ -28,23 +31,22 @@ export function MenuButton({
   align?: 'left' | 'right';
   /** Shows three dots instead of the label. The label is still read aloud. */
   icon?: boolean;
+  /** Shown before the label. */
+  leadIcon?: LucideIcon;
   className?: string;
   testId?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const listId = useId();
 
   useEffect(() => {
     if (!open) return;
-    listRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')?.focus();
-    const onPointer = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener('mousedown', onPointer);
-    return () => document.removeEventListener('mousedown', onPointer);
+    const frame = requestAnimationFrame(() =>
+      listRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')?.focus(),
+    );
+    return () => cancelAnimationFrame(frame);
   }, [open]);
 
   function close(returnFocus: boolean) {
@@ -65,18 +67,13 @@ export function MenuButton({
     else if (e.key === 'ArrowUp') go(at - 1);
     else if (e.key === 'Home') go(0);
     else if (e.key === 'End') go(options.length - 1);
-    else if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      close(true);
-    } else if (e.key === 'Tab') setOpen(false);
   }
 
   if (items.length === 0) return null;
 
   const itemClass = (item: MenuItem) =>
     cn(
-      'block w-full rounded-md px-2.5 py-2.5 sm:py-1.5 text-left text-body transition-colors focus:bg-well focus:outline-none',
+      'flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2.5 text-left text-small transition-colors focus:bg-well focus:outline-none sm:py-[7px]',
       item.disabled
         ? 'cursor-not-allowed text-muted'
         : item.danger
@@ -85,13 +82,16 @@ export function MenuButton({
     );
   const body = (item: MenuItem): ReactNode => (
     <>
-      <span className="block">{item.label}</span>
-      {item.hint ? <span className="block text-small text-muted">{item.hint}</span> : null}
+      {item.icon ? <item.icon className="mt-[3px] size-3.5 shrink-0 opacity-75" strokeWidth={1.75} aria-hidden="true" /> : null}
+      <span className="min-w-0">
+        <span className="block font-medium">{item.label}</span>
+        {item.hint ? <span className="block text-caption text-muted">{item.hint}</span> : null}
+      </span>
     </>
   );
 
   return (
-    <div ref={rootRef} className={cn('relative inline-block', className)}>
+    <div className={cn('inline-block', className)}>
       <button
         ref={triggerRef}
         type="button"
@@ -104,7 +104,7 @@ export function MenuButton({
         onClick={() => setOpen((v) => !v)}
         className={
           icon
-            ? 'grid size-10 sm:size-8 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40'
+            ? 'grid size-10 sm:size-8 place-items-center rounded-lg text-mid transition-[color,background-color,transform] hover:bg-well hover:text-ink active:scale-95 aria-expanded:bg-well aria-expanded:text-ink'
             : 'ledger-btn-secondary'
         }
       >
@@ -112,22 +112,27 @@ export function MenuButton({
           <MoreHorizontal className="size-4" strokeWidth={1.75} aria-hidden="true" />
         ) : (
           <>
+            {LeadIcon ? <LeadIcon className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" /> : null}
             {label}
-            <ChevronDown className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+            <ChevronDown
+              className={cn('size-3.5 text-muted transition-transform duration-200', open && 'rotate-180')}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
           </>
         )}
       </button>
       {open ? (
-        <div
-          ref={listRef}
+        <Popover
+          anchor={triggerRef}
+          panelRef={listRef}
+          align={align}
+          onClose={close}
           id={listId}
           role="menu"
           aria-label={label}
           onKeyDown={onListKeyDown}
-          className={cn(
-            'absolute z-40 mt-1.5 max-h-80 min-w-56 overflow-y-auto rounded-xl border border-line bg-card p-1.5 shadow-[var(--shadow-popover)]',
-            align === 'right' ? 'right-0' : 'left-0',
-          )}
+          className="max-h-80 min-w-52 max-w-[320px] overflow-y-auto p-1.5"
         >
           {items.map((item) =>
             item.href && !item.disabled ? (
@@ -161,7 +166,7 @@ export function MenuButton({
               </button>
             ),
           )}
-        </div>
+        </Popover>
       ) : null}
     </div>
   );

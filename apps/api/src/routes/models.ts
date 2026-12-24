@@ -214,6 +214,7 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     allIdpSources,
     controlPlaneServiceAccountEmail,
     activePhase1Keys,
+    activeEnrolledDevices,
   ] = await Promise.all([
     services.repo.getOpsSettings(),
     services.repo.getOnboardingState(),
@@ -221,6 +222,7 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     services.repo.listIdpSources(),
     services.idpDirectorySync.getControlPlaneServiceAccountEmail(),
     services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
+    services.repo.listEnrolledDevices({ status: 'active', page: 1, pageSize: 1 }),
   ]);
   const billingExportConfigured = Boolean(
     (opsSettings.bqBillingExportTable || services.config.bqBillingExportTable || '').trim(),
@@ -293,6 +295,8 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     allowManagedVaultApiKeys: opsSettings.allowManagedVaultApiKeys ?? true,
     mtlsEnabled: services.config.mtlsEnabled,
     activePhase1KeyCount: activePhase1Keys.length,
+    activeEnrolledDeviceCount: activeEnrolledDevices.total,
+    orgTimeZone: opsSettings.defaultResetTimezone || 'UTC',
     deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
     zeroExposureBrokerEnabled: opsSettings.zeroExposureBrokerEnabled ?? true,
     brokerPublicUrl: endpoints.brokerPublicUrl,
@@ -358,6 +362,23 @@ function mapMdmProvider(provider: ModelCatalogEntry['provider']): 'google' | 'an
     case 'custom_openai':
       return 'openai';
   }
+}
+
+/**
+ * Whether the gateway's own Model Armor checks worked. Null when nothing was sent, or when the
+ * source of these figures does not record the checks.
+ */
+export function didModelArmorWork(
+  slo: Pick<
+    ExtendedGatewaySloSummary,
+    'successCount' | 'modelArmorChecksCount' | 'modelArmorFailuresCount'
+  >,
+): boolean | null {
+  const { modelArmorChecksCount: checks, modelArmorFailuresCount: failures } = slo;
+  if (checks === null || checks === undefined) return null;
+  if ((failures ?? 0) > 0) return false;
+  if (checks > 0) return true;
+  return slo.successCount > 0 ? false : null;
 }
 
 function computePercentile(values: number[], percentile: number): number | null {
@@ -2262,15 +2283,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   const CLOUD_TRACE_PROBE_TIMEOUT_MS = 4_000;
   const MODEL_ARMOR_PROBE_TIMEOUT_MS = 3_000;
 
-  type ExtendedComponentHealthCheck = Omit<ComponentHealthCheck, 'id'> & {
-    id: ComponentHealthCheck['id'] | 'model_armor' | 'scheduled_checks' | 'alert_delivery';
-  };
-
-  interface ModelArmorProbeResult {
-    status: ComponentHealthCheck['status'];
-    latencyMs: number | null;
-    detail: string;
-  }
+  type ModelArmorProbeResult = Pick<
+    ComponentHealthCheck,
+    'status' | 'latencyMs' | 'detail' | 'missingRole'
+  >;
 
   interface CachedHealthProbes {
     cachedAtMs: number;
@@ -2389,10 +2405,29 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         };
       }
       if (res.status === 401 || res.status === 403) {
+        const body = await res.text().catch(() => '');
+        if (/SERVICE_DISABLED/.test(body)) {
+          return {
+            status: 'degraded',
+            latencyMs,
+            detail: 'The Model Armor API is turned off in this Google Cloud project.',
+          };
+        }
+        // The console may not read the template. The gateway uses its own account, so this says
+        // nothing about whether prompts are protected.
         return {
-          status: 'degraded',
+          status: 'needs_access',
           latencyMs,
-          detail: `Model Armor SDP endpoint reachable (${cleanLoc}) but IAM/auth check returned HTTP ${res.status}`,
+          ...(res.status === 403
+            ? {
+                detail:
+                  'The console may not read the status of Model Armor. Give its service account the role Model Armor Viewer.',
+                missingRole: { role: 'roles/modelarmor.viewer', name: 'Model Armor Viewer' },
+              }
+            : {
+                detail:
+                  'The console could not sign in to Model Armor to read its status. Check that it runs with its own service account.',
+              }),
         };
       }
       return {
@@ -2673,7 +2708,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       } = probes;
       const slo24h: ExtendedGatewaySloSummary = probes.bqSlo24h ?? localSlo24h!;
 
-      const components: ExtendedComponentHealthCheck[] = [];
+      const components: ComponentHealthCheck[] = [];
 
       components.push({
         id: 'postgres',
@@ -2772,19 +2807,24 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             : cloudTraceProbe.detail,
       });
 
+      const modelArmorWorked = didModelArmorWork(slo24h);
       components.push({
         id: 'model_armor',
         label: 'Google Cloud Model Armor (SDP)',
-        status:
-          opsSettings.modelArmorMode === 'disabled'
-            ? 'unconfigured'
-            : modelArmorProbe.status,
-        latencyMs:
-          opsSettings.modelArmorMode === 'disabled' ? null : modelArmorProbe.latencyMs,
-        detail:
-          opsSettings.modelArmorMode === 'disabled'
-            ? 'Model Armor disabled in Ops settings (modelArmorMode=disabled)'
-            : `${modelArmorProbe.detail} (mode=${opsSettings.modelArmorMode})`,
+        ...(opsSettings.modelArmorMode === 'disabled'
+          ? {
+              status: 'unconfigured' as const,
+              latencyMs: null,
+              detail: 'Model Armor disabled in Ops settings (modelArmorMode=disabled)',
+            }
+          : {
+              ...modelArmorProbe,
+              detail:
+                modelArmorProbe.status === 'needs_access'
+                  ? modelArmorProbe.detail
+                  : `${modelArmorProbe.detail} (mode=${opsSettings.modelArmorMode})`,
+              workedLast24h: modelArmorWorked,
+            }),
       });
 
       const isStandaloneLocal = idpConfig.activeProvider === 'standalone_local';
@@ -2871,6 +2911,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       });
 
       const nowMs = Date.now();
+      const [activeDevicesRes] = await Promise.all([
+        services.repo.listEnrolledDevices({ status: 'active', page: 1, pageSize: 1 }),
+      ]);
+      const activeEnrolledDevices = activeDevicesRes.total;
       const activeKeys = allKeys.filter((k) => !k.revokedAt && Date.parse(k.expiresAt) > nowMs);
       const activePhase1Keys = activeKeys.filter((k) => k.authPhase === 'phase1_portal').length;
       const activeLoopbackKeys = activeKeys.filter((k) => k.authPhase === 'phase2_broker').length;
@@ -2884,12 +2928,17 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           opsSettings.failClosedOnRedisError &&
           components.some((c) => c.id === 'redis' && c.status === 'down')) ||
         components.some((c) => c.id === 'gateway' && c.status === 'down');
+      // A status the console may not read is a fault only when the gateway shows one as well.
       const anyDegraded =
-        components.some((c) => c.status === 'degraded' || c.status === 'down') ||
+        components.some(
+          (c) =>
+            c.status === 'degraded' ||
+            c.status === 'down' ||
+            (c.status === 'needs_access' && c.workedLast24h === false),
+        ) ||
         slo24h.error5xxCount > 0;
 
-      const response: Omit<OpsHealthSummaryResponse, 'slo24h' | 'components'> & {
-        components: ExtendedComponentHealthCheck[];
+      const response: Omit<OpsHealthSummaryResponse, 'slo24h'> & {
         slo24h: ExtendedGatewaySloSummary;
       } = {
         generatedAt: probes.generatedAt,
@@ -2902,6 +2951,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           activePhase1Keys,
           expiringWithin7dKeys,
           activeLoopbackKeys,
+          activeEnrolledDevices,
         },
         lastIdpSyncAt: idpConfig.lastSyncAt,
         expiringCredentials: credScan.expiringCredentials,

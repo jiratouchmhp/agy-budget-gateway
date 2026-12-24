@@ -1,18 +1,16 @@
 import React from 'react';
-import type { FinOpsAnomaly, ModelCatalogEntry } from '@agy/shared';
-import { formatDateTime, formatShortDate } from '../../utils/format';
+import { addDaysToDateKey, type FinOpsAnomaly, type ModelCatalogEntry, type UsageTimeRange } from '@agy/shared';
 
 export type AuditTimeRange = '24h' | '7d' | '30d' | 'all';
 
 export const AUDIT_TIME_RANGES: ReadonlyArray<{
   id: AuditTimeRange;
   label: string;
-  hours: number | null;
 }> = [
-  { id: '24h', label: '24 hours', hours: 24 },
-  { id: '7d', label: '7 days', hours: 24 * 7 },
-  { id: '30d', label: '30 days', hours: 24 * 30 },
-  { id: 'all', label: 'All time', hours: null },
+  { id: '24h', label: '24 hours' },
+  { id: '7d', label: '7 days' },
+  { id: '30d', label: '30 days' },
+  { id: 'all', label: 'All time' },
 ];
 
 export function parseAuditTimeRange(
@@ -23,10 +21,75 @@ export function parseAuditTimeRange(
   return fallback;
 }
 
-export function computeAuditFromIso(range: AuditTimeRange): string | undefined {
-  const entry = AUDIT_TIME_RANGES.find((r) => r.id === range);
-  if (!entry || entry.hours === null) return undefined;
-  return new Date(Date.now() - entry.hours * 3_600_000).toISOString();
+/** Days the chart shows for a period. A shorter period keeps a week, so that a day can be compared with others. */
+export const RANGE_DAYS: Record<AuditTimeRange, number> = { '24h': 7, '7d': 7, '30d': 30, all: 90 };
+export const SERIES_RANGE: Record<AuditTimeRange, UsageTimeRange> = { '24h': '7d', '7d': '7d', '30d': '30d', all: '90d' };
+
+/** The day of a moment in the organization's time zone, as YYYY-MM-DD. */
+export function dayOf(moment: string | number | Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(moment));
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/** The moment a day starts in the organization's time zone. */
+export function startOfDay(day: string, timeZone: string): Date {
+  const utc = Date.parse(`${day}T00:00:00Z`);
+  const offsetAt = (ms: number) => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
+    }).formatToParts(new Date(ms));
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    return Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) - ms;
+  };
+  const guess = utc - offsetAt(utc);
+  // Once more, for the days on which the clock changes.
+  return new Date(utc - offsetAt(guess));
+}
+
+/** The last `count` days up to today, oldest first. */
+export function lastDays(count: number, timeZone: string): string[] {
+  const today = dayOf(Date.now(), timeZone);
+  return Array.from({ length: count }, (_, i) => addDaysToDateKey(today, i - count + 1));
+}
+
+/**
+ * From when and until when to list records. A day wins over a period. Periods start at midnight, like the
+ * columns of the chart, so that both show the same records. Only "24 hours" is counted back from now.
+ */
+export function auditWindow(range: AuditTimeRange, day: string | null, timeZone: string): { from?: string; to?: string } {
+  if (day) {
+    const end = startOfDay(addDaysToDateKey(day, 1), timeZone).getTime() - 1;
+    return { from: startOfDay(day, timeZone).toISOString(), to: new Date(end).toISOString() };
+  }
+  if (range === 'all') return {};
+  if (range === '24h') return { from: new Date(Date.now() - 24 * 3_600_000).toISOString() };
+  return { from: startOfDay(lastDays(RANGE_DAYS[range], timeZone)[0], timeZone).toISOString() };
+}
+
+const inWords = (day: string, options: Intl.DateTimeFormatOptions) =>
+  new Intl.DateTimeFormat('en-GB', { ...options, timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`));
+
+/** "22 Dec". */
+export const shortDay = (day: string) => inWords(day, { day: 'numeric', month: 'short' });
+/** "Tuesday 22 December". */
+export const longDay = (day: string) => inWords(day, { weekday: 'long', day: 'numeric', month: 'long' });
+
+/** "10:28" in the organization's time zone. */
+export function clockTime(iso: string, timeZone: string): string {
+  return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone }).format(new Date(iso));
+}
+
+/** A readable name for someone without an account in the console. */
+export function nameFromEmail(email: string): string {
+  const words = email.split('@')[0].split(/[._+-]+/).filter(Boolean);
+  return words.length > 0 ? words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') : email;
+}
+
+/** "Jordan Kim (jordan@…)" as the server writes people, split in two. */
+export function splitScopeName(scopeName: string): { name: string; email: string | null } {
+  const match = /^(.*?)\s*\(([^()]+@[^()]+)\)$/.exec(scopeName.trim());
+  return match ? { name: match[1].trim() || match[2].trim(), email: match[2].trim() } : { name: scopeName, email: null };
 }
 
 export function buildModelNameMap(models: readonly ModelCatalogEntry[]): Map<string, string> {
@@ -48,16 +111,17 @@ export function resolveFriendlyModelName(
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-export function describeAnomalySpendTime(anomaly: FinOpsAnomaly): string {
+/** The day the spend happened. A daily spike is only found the day after. */
+export function anomalyDay(anomaly: FinOpsAnomaly, timeZone: string): string {
   if (anomaly.anomalyType === 'daily_spike') {
     try {
       const parsed = JSON.parse(anomaly.detailJson ?? '{}') as { date?: unknown };
-      if (typeof parsed.date === 'string') return formatShortDate(parsed.date);
+      if (typeof parsed.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)) return parsed.date;
     } catch {
-      // Fallback to detection timestamp below
+      // Without a date the moment it was found is the best answer.
     }
   }
-  return formatDateTime(anomaly.detectedAt);
+  return dayOf(anomaly.detectedAt, timeZone);
 }
 
 const ADMIN_ACTION_LABELS: Readonly<Record<string, string>> = {

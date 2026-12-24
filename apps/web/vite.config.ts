@@ -29,7 +29,6 @@ export default defineConfig({
       output: {
         manualChunks: {
           vendor: ['react', 'react-dom', 'framer-motion'],
-          charts: ['recharts'],
           icons: ['lucide-react'],
           shared: ['@agy/shared'],
         },

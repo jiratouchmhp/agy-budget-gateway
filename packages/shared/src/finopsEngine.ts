@@ -259,10 +259,12 @@ export function resolveReportingWindow(params: {
 
   let startMs: number;
   let endMs = todayMs;
+  let billingTarget: { year: number; month: number } | null = null;
   if (params.month && /^\d{4}-\d{2}$/.test(params.month)) {
     const [year, monthNumber] = params.month.split('-').map(Number);
     startMs = monthStart(year, monthNumber);
     endMs = Math.min(monthStart(year, monthNumber + 1) - DAY_MS, todayMs);
+    billingTarget = { year, month: monthNumber };
   } else {
     switch (params.range) {
       case 'custom': {
@@ -276,6 +278,7 @@ export function resolveReportingWindow(params: {
       case 'last_month':
         startMs = monthStart(billingYear, billingMonthNumber - 1);
         endMs = monthStart(billingYear, billingMonthNumber) - DAY_MS;
+        billingTarget = { year: billingYear, month: billingMonthNumber - 1 };
         break;
       case '1d':
         startMs = todayMs;
@@ -304,6 +307,7 @@ export function resolveReportingWindow(params: {
       case 'mtd':
       default:
         startMs = monthStart(billingYear, billingMonthNumber);
+        billingTarget = { year: billingYear, month: billingMonthNumber };
     }
   }
 
@@ -311,8 +315,22 @@ export function resolveReportingWindow(params: {
   for (let ms = startMs; ms <= endMs; ms += DAY_MS) dayKeys.push(toDateKey(ms));
   const spanDays = Math.max(1, dayKeys.length);
   const previousKeys: string[] = [];
-  for (let back = spanDays; back >= 1; back -= 1) {
-    previousKeys.push(toDateKey(startMs - back * DAY_MS));
+  if (billingTarget) {
+    // Compare a billing month against the matching days of the previous billing month
+    // (or the whole previous billing month when the selected month is finished).
+    const prevStartMs = monthStart(billingTarget.year, billingTarget.month - 1);
+    const prevEndMs = startMs - DAY_MS;
+    const prevTotalDays = Math.max(1, Math.round((prevEndMs - prevStartMs) / DAY_MS) + 1);
+    const nextStartMs = monthStart(billingTarget.year, billingTarget.month + 1);
+    const isFullMonth = endMs >= nextStartMs - DAY_MS;
+    const prevCount = isFullMonth ? prevTotalDays : Math.min(spanDays, prevTotalDays);
+    for (let i = 0; i < prevCount; i += 1) {
+      previousKeys.push(toDateKey(prevStartMs + i * DAY_MS));
+    }
+  } else {
+    for (let back = spanDays; back >= 1; back -= 1) {
+      previousKeys.push(toDateKey(startMs - back * DAY_MS));
+    }
   }
   return { dayKeys, previousKeys };
 }
@@ -1481,5 +1499,111 @@ export function forecastMonthEnd(input: MonthEndForecastInput): MonthEndForecast
     avgDailyBurnUsd: Number(
       ((pace.weekday.usdPerDay * 5 + pace.weekend.usdPerDay * 2) / 7).toFixed(4),
     ),
+  };
+}
+
+export interface SavingsPart {
+  category: FinOpsRecommendation['category'];
+  usd: number;
+}
+
+/**
+ * Computes combined non-overlapping monthly savings across triggered recommendations.
+ * Shared by `/api/v1/home` and `/savings` so both views always report the exact same total.
+ */
+export function computeCombinedMonthlySavings(
+  params: { whatIfBaseline: WhatIfBaseline; cacheTargetPct: number },
+  activeRecommendations: readonly FinOpsRecommendation[],
+): {
+  combinedMonthlyUsd: number;
+  hasOverlapReduction: boolean;
+  naiveSumUsd: number;
+  parts: SavingsPart[];
+} {
+  const withSavings = activeRecommendations.filter(
+    (r) => typeof r.estimatedMonthlySavingsUsd === 'number' && r.estimatedMonthlySavingsUsd > 0,
+  );
+  if (withSavings.length === 0) {
+    return { combinedMonthlyUsd: 0, hasOverlapReduction: false, naiveSumUsd: 0, parts: [] };
+  }
+
+  const naiveSumUsd = withSavings.reduce((s, r) => s + (r.estimatedMonthlySavingsUsd ?? 0), 0);
+  if (withSavings.length === 1) {
+    const only = Number(naiveSumUsd.toFixed(2));
+    return {
+      combinedMonthlyUsd: only,
+      hasOverlapReduction: false,
+      naiveSumUsd: only,
+      parts: [{ category: withSavings[0].category, usd: only }],
+    };
+  }
+
+  const hasRouting = withSavings.some((r) => r.category === 'model_routing');
+  const hasCache = withSavings.some((r) => r.category === 'prompt_cache');
+  const hasThinking = withSavings.some((r) => r.category === 'thinking_tax');
+  const longContextSavings = withSavings
+    .filter((r) => r.category === 'long_context')
+    .reduce((s, r) => s + (r.estimatedMonthlySavingsUsd ?? 0), 0);
+
+  const defaultTarget =
+    params.whatIfBaseline.targetEconomyModels.find((m) => m.modelId === 'gemini-4-hydrogen')
+      ?.modelId ??
+    params.whatIfBaseline.targetEconomyModels[0]?.modelId ??
+    'gemini-4-hydrogen';
+
+  const sim = simulateWhatIfScenario(params.whatIfBaseline, {
+    frontierShiftPct: hasRouting ? 40 : 0,
+    targetEconomyModelId: defaultTarget,
+    targetCacheHitPct: hasCache ? params.cacheTargetPct : 0,
+    thinkingReductionPct: hasThinking ? 35 : 0,
+    simulatedUserMonthlyCapUsd: null,
+  });
+
+  // Scale long-context surcharge savings by the remaining non-shifted share so we never double-count.
+  const remainingShare =
+    sim.baselineMonthlyUsd > 0
+      ? Math.max(0, sim.simulatedMonthlyUsd / sim.baselineMonthlyUsd)
+      : 1;
+  const adjustedLongContext = longContextSavings * remainingShare;
+
+  const rawCombined = sim.monthlySavingsUsd + adjustedLongContext;
+  const boundedCombined = Math.min(
+    naiveSumUsd,
+    sim.baselineMonthlyUsd > 0 ? sim.baselineMonthlyUsd : naiveSumUsd,
+    rawCombined > 0 ? rawCombined : naiveSumUsd,
+  );
+  const combinedMonthlyUsd = Number(boundedCombined.toFixed(2));
+
+  const raw: SavingsPart[] = [
+    { category: 'model_routing', usd: sim.savingsByLever.modelRoutingUsd },
+    { category: 'prompt_cache', usd: hasCache ? sim.savingsByLever.promptCacheUsd : 0 },
+    { category: 'thinking_tax', usd: sim.savingsByLever.thinkingDisciplineUsd },
+    { category: 'long_context', usd: adjustedLongContext },
+  ];
+  const rawSum = raw.reduce((sum, p) => sum + p.usd, 0);
+  const parts =
+    rawSum > 0
+      ? raw
+          .filter((p) => p.usd > 0)
+          .map((p) => ({ ...p, usd: Number(((p.usd * combinedMonthlyUsd) / rawSum).toFixed(2)) }))
+      : withSavings.map((r) => ({
+          category: r.category,
+          usd: Number((((r.estimatedMonthlySavingsUsd ?? 0) * combinedMonthlyUsd) / naiveSumUsd).toFixed(2)),
+        }));
+
+  // Reconcile 1-cent / 1-dollar rounding residual on the last part so parts add up to combinedMonthlyUsd.
+  if (parts.length > 1) {
+    const sumInit = parts.slice(0, -1).reduce((s, p) => s + p.usd, 0);
+    parts[parts.length - 1] = {
+      ...parts[parts.length - 1],
+      usd: Number(Math.max(0, combinedMonthlyUsd - sumInit).toFixed(2)),
+    };
+  }
+
+  return {
+    combinedMonthlyUsd,
+    parts,
+    hasOverlapReduction: naiveSumUsd - combinedMonthlyUsd >= 1,
+    naiveSumUsd: Number(naiveSumUsd.toFixed(2)),
   };
 }

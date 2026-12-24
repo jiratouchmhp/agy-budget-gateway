@@ -112,10 +112,10 @@ Individual build and test targets:
 | Path | Responsibility |
 | :--- | :--- |
 | `setup.sh` | Day-0 prerequisite check (`--doctor`) and interactive or non-interactive environment wizard |
-| `packages/shared/src/` | Shared types (`types.ts`), Zod schemas (`schemas.ts`), pricing and micro-USD math (`pricing.ts`), FinOps engine (`finopsEngine.ts`), and tool analytics (`toolAnalyticsEngine.ts`) |
-| `apps/api/src/routes/` | Fastify HTTP routes: `alerts.ts`, `analytics.ts`, `auth.ts`, `broker.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `home.ts`, `identity.ts`, `inbox.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `setup.ts`, `tools.ts`, `topups.ts` |
-| `apps/api/src/services/` | Core services: `alertDispatcher.ts`, `bigqueryTelemetry.ts`, `brokerCrypto.ts`, `budgetEngine.ts`, `cloudTraceClient.ts`, `idpAdapter.ts`, `idpDirectorySync.ts`, `idpLiveTest.ts`, `inbox.ts`, `litellmClient.ts`, `modelArmorSim.ts`, `modelOnboardingService.ts`, `multiIdpUserResolver.ts`, `personalUsageService.ts`, `rateLimiter.ts`, `sessionAuth.ts`, `telemetryAggregator.ts` |
-| `apps/api/src/db/` | SQLite (`repository.ts`) and PostgreSQL (`pgRepository.ts`) stores, `bootstrap.ts` (`SEED_MODE=bootstrap`), and `seed.ts` (`SEED_MODE=demo`) |
+| `packages/shared/src/` | Shared types (`types.ts`, `series.ts`, `home.ts`), Zod schemas (`schemas.ts`), pricing and micro-USD math (`pricing.ts`), FinOps engine (`finopsEngine.ts`), tool analytics (`toolAnalyticsEngine.ts`), plain-language labels (`labels.ts`), and finding rules (`findings/`) |
+| `apps/api/src/routes/` | Fastify HTTP routes: `alerts.ts`, `analytics.ts`, `auth.ts`, `broker.ts`, `budgetLimits.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `home.ts`, `identity.ts`, `inbox.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `series.ts`, `setup.ts`, `tools.ts`, `topups.ts` |
+| `apps/api/src/services/` | Core services: `alertDispatcher.ts`, `bigqueryTelemetry.ts`, `brokerCrypto.ts`, `budgetEngine.ts`, `cloudTraceClient.ts`, `idpAdapter.ts`, `idpDirectorySync.ts`, `idpLiveTest.ts`, `inbox/`, `litellmClient.ts`, `modelArmorSim.ts`, `modelOnboardingService.ts`, `multiIdpUserResolver.ts`, `personalUsageService.ts`, `rateLimiter.ts`, `sessionAuth.ts`, `telemetryAggregator.ts` |
+| `apps/api/src/db/` | SQLite (`repository.ts`), PostgreSQL (`pgRepository.ts`), shared chart-series queries (`seriesQueries.ts`), `bootstrap.ts` (`SEED_MODE=bootstrap`), and `seed.ts` (`SEED_MODE=demo`) |
 | `apps/api/src/idpSyncJob.ts` | Cloud Run v2 Job entrypoint for scheduled 15-minute IdP directory sync |
 | `apps/api/src/maintenanceJob.ts` | Cloud Run v2 Job entrypoint for hourly unusual-spend checks, prompt retention, and expired top-up cleanup |
 | `apps/api/src/bootstrapResetJob.ts` | Cloud Run v2 Job entrypoint for scoped staging DB and Redis reset |

@@ -14,6 +14,7 @@ import type {
   AdminApiToken,
   AdminApiTokenStatus,
   AdminAuditEvent,
+  AdminChangeKind,
   AuthLoginInput,
   AuthMode,
   AuthPosture,
@@ -793,6 +794,10 @@ export interface PaginatedUsersParams {
   idpProvider?: IdpProvider;
   sourceId?: string;
   hasConflict?: boolean;
+  /** People who spent at least this much this month. */
+  minSpendUsd?: number;
+  /** People who spent less than this much this month. */
+  maxSpendUsd?: number;
   sortBy?: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
   page?: number;
   pageSize?: number;
@@ -813,6 +818,8 @@ export async function getPaginatedUsers(
     sourceId: params?.sourceId,
     hasConflict:
       params?.hasConflict === undefined ? undefined : params.hasConflict ? 'true' : 'false',
+    minSpendUsd: params?.minSpendUsd,
+    maxSpendUsd: params?.maxSpendUsd,
     sortBy: params?.sortBy,
     page: params?.page,
     pageSize: params?.pageSize,
@@ -834,6 +841,8 @@ export function buildUsersExportCsvUrl(params?: PaginatedUsersParams): string {
     sourceId: params?.sourceId,
     hasConflict:
       params?.hasConflict === undefined ? undefined : params.hasConflict ? 'true' : 'false',
+    minSpendUsd: params?.minSpendUsd,
+    maxSpendUsd: params?.maxSpendUsd,
     sortBy: params?.sortBy,
   });
   return `/api/v1/users/export.csv${qs}`;
@@ -2020,6 +2029,7 @@ export async function enforceSocRetention(): Promise<EnforceSocRetentionResponse
 
 export interface AdminAuditExportParams {
   action?: string;
+  kind?: AdminChangeKind;
   actorEmail?: string;
   buId?: string;
   search?: string;
@@ -2033,6 +2043,7 @@ export function exportAdminAuditUrl(
 ): string {
   const qs = toQueryString({
     action: params?.action,
+    kind: params?.kind,
     actorEmail: params?.actorEmail,
     buId: params?.buId,
     search: params?.search,
@@ -2065,6 +2076,7 @@ export function exportSocAuditUrl(params?: SocAuditExportParams): string {
 
 export async function getAdminAuditLogs(params?: {
   action?: string;
+  kind?: AdminChangeKind;
   actorEmail?: string;
   buId?: string;
   search?: string;
@@ -2077,6 +2089,7 @@ export async function getAdminAuditLogs(params?: {
   const page = params?.page ?? 1;
   const qs = toQueryString({
     action: params?.action,
+    kind: params?.kind,
     actorEmail: params?.actorEmail,
     buId: params?.buId,
     search: params?.search,

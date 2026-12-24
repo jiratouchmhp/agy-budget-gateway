@@ -6,11 +6,13 @@ import {
   TopUpsQuerySchema,
   computeEffectiveLimitUsd,
   computeUtilizationPct,
+  formatDisplayCurrency,
   microUsdToUsd,
   type BudgetPolicy,
   type OpsSettings,
   type TopUpRequest,
   type User,
+  type UserRole,
 } from '@agy/shared';
 import { dispatchAlert, type AlertSeverity } from '../services/alertDispatcher.js';
 import {
@@ -32,6 +34,8 @@ export interface TopUpWebhookNotificationParams {
   event: 'created' | 'approved' | 'rejected' | 'emergency' | 'auto_approved' | 'revoked';
   scopeLabel: string;
   amountUsd: number;
+  /** The amount asked for, when another amount was approved. */
+  requestedUsd?: number | null;
   durationDays: number;
   actorLabel: string;
   requesterLabel?: string;
@@ -76,8 +80,10 @@ export async function dispatchTopUpWebhookNotification(
         (noteText ? `\n\n**Justification:** ${noteText}` : '') +
         `\n\n[Review & Decide](${approvalLink})`;
     } else if (event === 'approved') {
+      const askedFor =
+        typeof params.requestedUsd === 'number' ? `$${params.requestedUsd.toFixed(2)}` : null;
       slackText =
-        `Top-Up Approved: ${actorLabel} approved +${usdStr} (${durationDays}d) for ${scopeLabel}` +
+        `Top-Up Approved: ${actorLabel} approved +${usdStr}${askedFor ? ` instead of the ${askedFor} asked for` : ''} (${durationDays}d) for ${scopeLabel}` +
         (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
         (params.expiresAt ? `; expires ${params.expiresAt}` : '') +
         (noteText ? `. Note: "${noteText}"` : '') +
@@ -89,6 +95,7 @@ export async function dispatchTopUpWebhookNotification(
         `**Approver:** ${actorLabel}` +
         (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
         `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
+        (askedFor ? `\n\n**Asked for:** +${askedFor}` : '') +
         (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
         (noteText ? `\n\n**Decision Note:** ${noteText}` : '');
     } else if (event === 'auto_approved') {
@@ -168,6 +175,9 @@ export async function dispatchTopUpWebhookNotification(
           event,
           scopeLabel,
           amountUsd,
+          ...(typeof params.requestedUsd === 'number'
+            ? { requestedUsd: params.requestedUsd }
+            : {}),
           durationDays,
           actorLabel,
           requesterLabel: params.requesterLabel ?? null,
@@ -206,6 +216,49 @@ export interface TopUpCanDecideContext {
   teamBuById?: ReadonlyMap<string, string> | null;
 }
 
+type TopUpThresholds = TopUpCanDecideContext['opsSettings'];
+
+/**
+ * The largest amount this role may grant, or null when there is no limit. The same limit applies
+ * to approving a request, to approving another amount, and to emergency budget.
+ */
+export function getTopUpLimitUsd(role: UserRole, opsSettings: TopUpThresholds): number | null {
+  const unitAdminFrom = opsSettings.topupBuAdminThresholdUsd ?? 0;
+  const orgAdminFrom = opsSettings.topupOrgAdminThresholdUsd ?? 0;
+  const limits =
+    role === 'bu_admin'
+      ? [orgAdminFrom]
+      : role === 'team_manager'
+        ? [unitAdminFrom, orgAdminFrom]
+        : [];
+  const set = limits.filter((usd) => usd > 0);
+  return set.length > 0 ? Math.min(...set) : null;
+}
+
+/** Why this role may not grant this amount, or null when it may. */
+function findTopUpLimitError(
+  role: UserRole,
+  amountUsd: number,
+  opsSettings: TopUpThresholds,
+): { error: string; code: string } | null {
+  if (role === 'org_admin') return null;
+  const unitAdminFrom = opsSettings.topupBuAdminThresholdUsd ?? 0;
+  const orgAdminFrom = opsSettings.topupOrgAdminThresholdUsd ?? 0;
+  if (orgAdminFrom > 0 && amountUsd > orgAdminFrom) {
+    return {
+      error: `Top-up amount ($${amountUsd.toFixed(2)}) exceeds the $${orgAdminFrom.toFixed(2)} Org Admin escalation ceiling and requires an organization administrator to approve.`,
+      code: 'TOPUP_THRESHOLD_REQUIRES_ORG_ADMIN',
+    };
+  }
+  if (role === 'team_manager' && unitAdminFrom > 0 && amountUsd > unitAdminFrom) {
+    return {
+      error: `Top-up amount ($${amountUsd.toFixed(2)}) exceeds the $${unitAdminFrom.toFixed(2)} BU Admin escalation ceiling and requires a business unit or organization administrator to approve.`,
+      code: 'TOPUP_THRESHOLD_REQUIRES_BU_ADMIN',
+    };
+  }
+  return null;
+}
+
 export interface TopUpCanDecideEvaluation {
   allowed: boolean;
   reason: TopUpCanDecideReason | null;
@@ -229,18 +282,7 @@ export function evaluateTopUpCanDecide(
   const buAdminThreshold = opsSettings.topupBuAdminThresholdUsd ?? 0;
   const orgAdminThreshold = opsSettings.topupOrgAdminThresholdUsd ?? 0;
 
-  let maxApproveUsd: number | null = null;
-  if (authUser?.role === 'bu_admin') {
-    maxApproveUsd = orgAdminThreshold > 0 ? orgAdminThreshold : null;
-  } else if (authUser?.role === 'team_manager') {
-    if (buAdminThreshold > 0 && orgAdminThreshold > 0) {
-      maxApproveUsd = Math.min(buAdminThreshold, orgAdminThreshold);
-    } else if (buAdminThreshold > 0) {
-      maxApproveUsd = buAdminThreshold;
-    } else if (orgAdminThreshold > 0) {
-      maxApproveUsd = orgAdminThreshold;
-    }
-  }
+  const maxApproveUsd = authUser ? getTopUpLimitUsd(authUser.role, opsSettings) : null;
 
   if (request.status !== 'pending') {
     return { allowed: false, reason: 'not_pending', maxApproveUsd };
@@ -311,6 +353,9 @@ export function canDecideTopUp(
 ): boolean {
   return evaluateTopUpCanDecide(request, ctx).allowed;
 }
+
+/** Undoes an approval when there is no budget left to add the amount to. */
+class MissingBudgetError extends Error {}
 
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
   // List Top-Up requests with role-scoped visibility, server-computed `canDecide`, and pagination
@@ -715,6 +760,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
+    const opsSettings = await services.repo.getOpsSettings();
     if (authUser) {
       const targetReq = await services.repo.getTopUpRequest(req.params.id);
       if (!targetReq) {
@@ -788,30 +834,14 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           });
         }
 
-        // Policy-driven Tiered Dollar Approval Ceilings
-        const opsSettings = await services.repo.getOpsSettings();
-        const orgAdminThreshold = opsSettings.topupOrgAdminThresholdUsd ?? 0;
-        const buAdminThreshold = opsSettings.topupBuAdminThresholdUsd ?? 0;
-
-        if (
-          orgAdminThreshold > 0 &&
-          targetReq.requestedUsd > orgAdminThreshold &&
-          authUser.role !== 'org_admin'
-        ) {
-          return reply.code(403).send({
-            error: `Top-up amount ($${targetReq.requestedUsd.toFixed(2)}) exceeds the $${orgAdminThreshold.toFixed(2)} Org Admin escalation ceiling and requires an organization administrator to approve.`,
-            code: 'TOPUP_THRESHOLD_REQUIRES_ORG_ADMIN',
-          });
-        }
-        if (
-          buAdminThreshold > 0 &&
-          targetReq.requestedUsd > buAdminThreshold &&
-          authUser.role === 'team_manager'
-        ) {
-          return reply.code(403).send({
-            error: `Top-up amount ($${targetReq.requestedUsd.toFixed(2)}) exceeds the $${buAdminThreshold.toFixed(2)} BU Admin escalation ceiling and requires a business unit or organization administrator to approve.`,
-            code: 'TOPUP_THRESHOLD_REQUIRES_BU_ADMIN',
-          });
+        // The amount asked for and the amount granted must both be within the approver's limit.
+        const limitError = findTopUpLimitError(
+          authUser.role,
+          Math.max(targetReq.requestedUsd, input.approvedUsd ?? 0),
+          opsSettings,
+        );
+        if (limitError) {
+          return reply.code(403).send(limitError);
         }
       }
     }
@@ -820,7 +850,14 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const nowIso = now.toISOString();
     const approverEmail = resolveActorEmail(req, 'org-admin@enterprise.local', input.approverEmail);
 
-    const txResult = await services.repo.withTransaction(async () => {
+    const money = (usd: number) =>
+      formatDisplayCurrency(usd, {
+        currency: opsSettings.displayCurrency,
+        exchangeRateToUsd: opsSettings.exchangeRateToUsd,
+      });
+
+    // The decision and the extra budget are saved together or not at all.
+    const decide = async () => {
       const existing = await services.repo.getTopUpRequest(req.params.id);
       if (!existing) {
         return { kind: 'not_found' as const };
@@ -834,13 +871,24 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           ? new Date(now.getTime() + existing.durationDays * 86_400_000).toISOString()
           : null;
 
+      const approvedUsd =
+        input.approvedUsd !== undefined &&
+        Math.abs(input.approvedUsd - existing.requestedUsd) >= 0.005
+          ? Number(input.approvedUsd.toFixed(4))
+          : null;
+      const note = input.decisionNote || null;
+
       // Atomically claim the pending request FIRST (`WHERE request_id = $6 AND status = 'pending'`)
       const updatedTopup = await services.repo.updateTopUpDecision(existing.requestId, {
         status: input.decision,
         approverEmail,
-        decisionNote: input.decisionNote ?? null,
+        decisionNote:
+          approvedUsd !== null
+            ? `Approved ${money(approvedUsd)} instead of ${money(existing.requestedUsd)}.${note ? ` ${note}` : ''}`
+            : note,
         decidedAt: nowIso,
         expiresAt,
+        approvedUsd,
       });
       if (!updatedTopup) {
         return { kind: 'already_decided' as const, status: 'decided' };
@@ -851,15 +899,26 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         updatedPolicy = await services.repo.applyTopUpToPolicy(
           existing.scopeType,
           existing.scopeId,
-          existing.requestedUsd,
+          approvedUsd ?? existing.requestedUsd,
           expiresAt,
           approverEmail,
           existing.requestId,
         );
+        if (!updatedPolicy) throw new MissingBudgetError();
       }
 
       return { kind: 'ok' as const, topup: updatedTopup, policy: updatedPolicy };
-    });
+    };
+    let txResult: Awaited<ReturnType<typeof decide>>;
+    try {
+      txResult = await services.repo.withTransaction(decide);
+    } catch (err) {
+      if (!(err instanceof MissingBudgetError)) throw err;
+      return reply.code(422).send({
+        error: 'This request is for a budget that no longer exists. It is still waiting for a decision.',
+        code: 'SCOPE_NOT_FOUND',
+      });
+    }
 
     if (txResult.kind === 'not_found') {
       return reply.code(404).send({ error: 'Top-up request not found', code: 'NOT_FOUND' });
@@ -875,15 +934,18 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       await services.budgetEngine.syncPolicyToRedis(txResult.policy);
     }
 
+    const { approvedUsd = null, requestedUsd } = txResult.topup;
+    const decidedUsd = approvedUsd ?? requestedUsd;
     await recordAdminAudit(services, req, {
       action: `topup.${input.decision}`,
       targetType: txResult.topup.scopeType,
       targetId: txResult.topup.scopeId,
-      summary: `${input.decision === 'approved' ? 'Approved' : 'Rejected'} $${txResult.topup.requestedUsd} top-up (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`,
+      summary: `${input.decision === 'approved' ? 'Approved' : 'Rejected'} $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`,
       after: {
         requestId: txResult.topup.requestId,
         decision: input.decision,
-        requestedUsd: txResult.topup.requestedUsd,
+        requestedUsd,
+        ...(approvedUsd !== null ? { approvedUsd } : {}),
         expiresAt: txResult.topup.expiresAt,
         decisionNote: txResult.topup.decisionNote,
       },
@@ -895,7 +957,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       log: req.log,
       event: input.decision,
       scopeLabel: `${txResult.topup.scopeType}:${txResult.topup.scopeName || txResult.topup.scopeId}`,
-      amountUsd: txResult.topup.requestedUsd,
+      amountUsd: decidedUsd,
+      requestedUsd: approvedUsd !== null ? requestedUsd : null,
       durationDays: txResult.topup.durationDays,
       actorLabel: approverEmail,
       requesterLabel: `${txResult.topup.requesterName} (${txResult.topup.requesterEmail})`,
@@ -972,6 +1035,13 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             code: 'FORBIDDEN_ROLE',
           });
         }
+      }
+    }
+    if (authUser) {
+      const opsSettings = await services.repo.getOpsSettings();
+      const limitError = findTopUpLimitError(authUser.role, input.amountUsd, opsSettings);
+      if (limitError) {
+        return reply.code(403).send(limitError);
       }
     }
 
@@ -1201,7 +1271,10 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       log: req.log,
       event: 'revoked',
       scopeLabel: `${targetReq.scopeType}:${targetReq.scopeName || targetReq.scopeId}`,
-      amountUsd: priorStatus === 'approved' ? result.revokedGrantUsd || targetReq.requestedUsd : targetReq.requestedUsd,
+      amountUsd:
+        priorStatus === 'approved'
+          ? result.revokedGrantUsd || (targetReq.approvedUsd ?? targetReq.requestedUsd)
+          : targetReq.requestedUsd,
       durationDays: targetReq.durationDays,
       actorLabel: actorEmail,
       requesterLabel: `${targetReq.requesterName} (${targetReq.requesterEmail})`,

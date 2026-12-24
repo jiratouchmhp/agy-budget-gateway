@@ -1,0 +1,221 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ModelCandidateTestResponse } from '@agy/shared';
+import { testCandidateModel } from '../../../api/client';
+import type { Tone } from '../../ui/tones';
+import { DEFAULT_PROBE_PROMPT } from './constants';
+import { deploymentBackendFor, formatCountdown } from './logic';
+import type { WizardForm, WizardStep } from './types';
+
+/** Changes whenever anything from steps 1 to 3 changes, so an old result never counts for a new model. */
+function fingerprintOf(form: WizardForm): string {
+  const key = form.oneTimeKey.trim();
+  return JSON.stringify([
+    form.sourceChoice,
+    form.provider,
+    form.tier,
+    form.modelId.trim().toLowerCase(),
+    form.displayName.trim(),
+    form.upstreamModelId.trim(),
+    form.vertexProject.trim().toLowerCase(),
+    form.vertexLocation.trim().toLowerCase(),
+    form.vertexEndpointId.trim(),
+    form.apiBase.trim().replace(/\/+$/, ''),
+    form.wireProtocol,
+    form.credentialId.trim(),
+    key.length,
+    key.length >= 4 ? `${key.slice(0, 2)}:${key.slice(-2)}` : '',
+    form.inputUsd.trim(),
+    form.outputUsd.trim(),
+    form.cachedUsd.trim(),
+    form.thinkingUsd.trim(),
+    form.longThreshold.trim(),
+    form.longMultiplier.trim(),
+    form.downgradeTarget.trim(),
+  ]);
+}
+
+function requestFor(form: WizardForm, probePrompt: string, keysAllowed: boolean): Record<string, unknown> {
+  const price = (text: string, fallback: number) => (Number.isFinite(Number(text)) ? Number(text) : fallback);
+  const payload: Record<string, unknown> = {
+    modelId: form.modelId.trim(),
+    displayName: form.displayName.trim() || form.modelId.trim(),
+    provider: form.provider,
+    tier: form.tier,
+    deploymentBackend: deploymentBackendFor(form.sourceChoice, form.provider),
+    wireProtocol: form.wireProtocol,
+    inputUsdPer1m: price(form.inputUsd, 2),
+    outputUsdPer1m: price(form.outputUsd, 10),
+    cachedInputUsdPer1m: price(form.cachedUsd, 0),
+    thinkingOutputUsdPer1m: price(form.thinkingUsd, 10),
+    longContextThreshold: Math.round(Number(form.longThreshold) || 1_000_000),
+    longContextMultiplier: Math.max(1, Number(form.longMultiplier) || 1),
+    probePrompt: probePrompt.trim() || DEFAULT_PROBE_PROMPT,
+    upstreamModelId: form.upstreamModelId.trim() || null,
+  };
+  if (form.sourceChoice === 'external_provider_key') {
+    payload.apiBase = form.apiBase.trim() || null;
+    payload.credentialId = form.credentialId.trim() || null;
+    if (keysAllowed && form.oneTimeKey.trim()) payload.inlineApiKey = form.oneTimeKey.trim();
+    return payload;
+  }
+  const dedicated = form.sourceChoice === 'vertex_dedicated_endpoint';
+  if (dedicated) payload.vertexEndpointId = form.vertexEndpointId.trim() || null;
+  payload.vertexProject = form.vertexProject.trim() || null;
+  payload.vertexLocation = form.vertexLocation.trim() || (dedicated ? 'us-central1' : 'global');
+  return payload;
+}
+
+export type CheckState = 'running' | 'passed' | 'failed' | 'changed' | 'expired' | 'error' | 'waiting';
+
+/** The live test in step 4, and whether its result still counts. */
+export function useModelCheck({
+  open,
+  step,
+  form,
+  keysAllowed,
+}: {
+  open: boolean;
+  step: WizardStep;
+  form: WizardForm;
+  keysAllowed: boolean;
+}) {
+  const [probePrompt, setProbePrompt] = useState(DEFAULT_PROBE_PROMPT);
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState<ModelCandidateTestResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [testedFingerprint, setTestedFingerprint] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [draftChosen, setDraftChosen] = useState(false);
+  const autoRunFor = useRef<string | null>(null);
+
+  const fingerprint = useMemo(() => fingerprintOf(form), [form]);
+  const stale = Boolean(testedFingerprint && testedFingerprint !== fingerprint);
+
+  const expiresAt = result?.verificationExpiresAt ?? null;
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : Number.NaN;
+  const remainingSec = Number.isFinite(expiresMs) ? Math.max(0, Math.floor((expiresMs - nowMs) / 1000)) : 0;
+  const expired = Number.isFinite(expiresMs) && expiresMs <= nowMs;
+
+  const passed = Boolean(
+    result && !stale && !expired && result.preFlightStatus === 'completed' && result.verificationToken,
+  );
+
+  useEffect(() => {
+    if (!open || !expiresAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(id);
+  }, [open, expiresAt]);
+
+  useEffect(() => {
+    if (stale) setDraftChosen(false);
+  }, [stale]);
+
+  const run = useCallback(async () => {
+    autoRunFor.current = fingerprint;
+    setRunning(true);
+    setError(null);
+    setDraftChosen(false);
+    try {
+      const res = await testCandidateModel(requestFor(form, probePrompt, keysAllowed));
+      setResult(res);
+      setTestedFingerprint(fingerprint);
+      setNowMs(Date.now());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'The checks could not run.');
+      setResult(null);
+      setTestedFingerprint(null);
+    } finally {
+      setRunning(false);
+    }
+  }, [fingerprint, form, probePrompt, keysAllowed]);
+
+  // Runs by itself when step 4 opens without a result for the current settings.
+  useEffect(() => {
+    if (!open || step !== 4 || running) return;
+    if ((!result || stale) && autoRunFor.current !== fingerprint) void run();
+  }, [open, step, running, result, stale, fingerprint, run]);
+
+  const reset = useCallback(() => {
+    setProbePrompt(DEFAULT_PROBE_PROMPT);
+    setResult(null);
+    setError(null);
+    setTestedFingerprint(null);
+    setDraftChosen(false);
+    autoRunFor.current = null;
+  }, []);
+
+  const count = (status: string) => result?.checks.filter((c) => c.status === status).length ?? 0;
+  const counts = {
+    pass: count('pass'),
+    warn: count('warn'),
+    fail: count('fail'),
+    skipped: count('skipped'),
+    total: result?.totalChecks ?? result?.checks.length ?? 0,
+  };
+
+  const state: CheckState = running
+    ? 'running'
+    : passed
+      ? 'passed'
+      : error
+        ? 'error'
+        : stale
+          ? 'changed'
+          : expired
+            ? 'expired'
+            : result
+              ? 'failed'
+              : 'waiting';
+
+  return {
+    state,
+    summary: summaryOf(state, counts, remainingSec),
+    running,
+    result,
+    error,
+    passed,
+    token: passed ? (result?.verificationToken ?? null) : null,
+    remaining: formatCountdown(remainingSec),
+    counts,
+    probePrompt,
+    setProbePrompt,
+    draftChosen,
+    setDraftChosen,
+    run,
+    reset,
+  };
+}
+
+export type ModelCheck = ReturnType<typeof useModelCheck>;
+
+function summaryOf(
+  state: CheckState,
+  counts: { pass: number; warn: number; total: number },
+  remainingSec: number,
+): { tone: Tone; chip: string; title: string; detail: string } {
+  switch (state) {
+    case 'running':
+      return { tone: 'blue', chip: 'Running', title: 'Testing the model', detail: 'This sends one short message.' };
+    case 'passed':
+      return {
+        tone: 'good',
+        chip: 'Passed',
+        title:
+          counts.warn > 0
+            ? `${counts.pass} of ${counts.total} checks passed, ${counts.warn} with advice`
+            : `${counts.pass} of ${counts.total} checks passed`,
+        detail: `Good for ${formatCountdown(remainingSec)}`,
+      };
+    case 'error':
+      return { tone: 'bad', chip: 'Failed', title: 'The checks could not run', detail: 'Try again in step 4.' };
+    case 'failed':
+      return { tone: 'bad', chip: 'Failed', title: 'Some checks failed', detail: 'Fix them, then run the checks again.' };
+    case 'changed':
+      return { tone: 'warn', chip: 'Run again', title: 'You changed something', detail: 'Run the checks again.' };
+    case 'expired':
+      return { tone: 'warn', chip: 'Run again', title: 'The result is too old', detail: 'Run the checks again.' };
+    case 'waiting':
+      return { tone: 'plain', chip: 'Not run yet', title: 'Not tested yet', detail: 'Runs in step 4.' };
+  }
+}

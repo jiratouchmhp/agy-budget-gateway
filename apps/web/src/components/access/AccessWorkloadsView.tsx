@@ -1,682 +1,393 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ServiceAccount, ServiceAccountStatus } from '@agy/shared';
-import { RefreshCw, Search, X } from 'lucide-react';
-import {
-  createServiceAccount,
-  listServiceAccounts,
-  revokeServiceAccount,
-} from '../../api/client';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { describeWorkloadBudgets, type SeriesResponse, type ServiceAccount, type ServiceAccountStatus } from '@agy/shared';
+import { Bot, ChartNoAxesColumn, Gauge, ShieldOff } from 'lucide-react';
+import { listServiceAccounts, revokeServiceAccount } from '../../api/client';
+import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
-import { formatDateTime, formatDisplayCurrency } from '../../utils/format';
-import { SlideOverDrawer } from '../SlideOverDrawer';
-import { StatusTag } from '../StatusTag';
+import { formatShortDate } from '../../utils/format';
 import { useToast } from '../ToastProvider';
+import { CapMeter, Legend } from '../ui/Bars';
+import { Card, Grid } from '../ui/Card';
+import { Chip, IconTile } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
-import { EmptyNote, LoadError, Skeleton } from '../ui/Page';
+import { EmptyArt } from '../ui/EmptyArt';
+import { LoadError, Skeleton } from '../ui/Page';
+import { Table, Th } from '../ui/Table';
+import { ColumnChart, Sparkline, formatMoney } from '../viz';
+import { WorkloadDrawer, useTeamOptions } from './WorkloadDrawer';
+import { FilterSelect, RefreshButton, SearchField, Toolbar, useSearchBox } from './controls';
+import { useWhen } from './useWhen';
 
-const WIF_ISSUER_PRESETS = [
-  {
-    id: 'github',
-    label: 'GitHub Actions',
-    issuer: 'https://token.actions.githubusercontent.com',
-    subjectHint: 'repo:org/repo:ref:refs/heads/main',
-  },
-  {
-    id: 'gcp',
-    label: 'Google Cloud',
-    issuer: 'https://accounts.google.com',
-    subjectHint: '105312345678901234567',
-  },
-  {
-    id: 'gitlab',
-    label: 'GitLab CI',
-    issuer: 'https://gitlab.com',
-    subjectHint: 'project_path:org/repo:ref_type:branch:ref:main',
-  },
+type Status = 'all' | ServiceAccountStatus;
+const STATUSES = [
+  { value: 'active', label: 'In use' },
+  { value: 'revoked', label: 'Revoked' },
+  { value: 'all', label: 'All statuses' },
 ] as const;
+const COLORS = ['var(--viz-1)', 'var(--viz-2)', 'var(--viz-3)', 'var(--viz-4)'];
+/** The server gives the spend of at most this many at once. */
+const MAX_WITH_SPEND = 100;
+const MAX_METERS = 6;
 
-type WorkloadStatusFilter = 'all' | ServiceAccountStatus;
+const toStatus = (raw: string | undefined): Status => (raw === 'revoked' || raw === 'all' ? raw : 'active');
 
-function parseStatus(raw: string | undefined): WorkloadStatusFilter {
-  if (raw === 'revoked' || raw === 'all') return raw;
-  return 'active';
-}
-
-export interface AccessWorkloadsViewProps {
-  createOpen: boolean;
-  onOpenCreate: () => void;
-  onCloseCreate: () => void;
-}
-
-export function AccessWorkloadsView({
-  createOpen,
-  onOpenCreate,
-  onCloseCreate,
-}: AccessWorkloadsViewProps) {
-  const { route, setParams } = useRoute();
-  const { role, tree } = useSession();
-  const { pushToast } = useToast();
-
-  const canManage = !role || role === 'org_admin' || role === 'bu_admin';
-  const urlQ = route.params.q ?? '';
-  const statusFilter = parseStatus(route.params.status);
-
-  const [searchInput, setSearchInput] = useState(urlQ);
-  const debounceRef = useRef<number | null>(null);
-  const [accounts, setAccounts] = useState<ServiceAccount[]>([]);
-  const [loading, setLoading] = useState(true);
+/** This month's spend of each workload. They spend under their own id, like a person. */
+function useWorkloadSpend(accounts: readonly ServiceAccount[] | null, tick: number) {
+  const ids = (accounts ?? []).slice(0, MAX_WITH_SPEND).map((a) => a.saId).join(',');
+  const [series, setSeries] = useState<SeriesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [reloadTick, setReloadTick] = useState(0);
-
-  const [workloadToRevoke, setWorkloadToRevoke] = useState<ServiceAccount | null>(null);
-  const [revoking, setRevoking] = useState(false);
-
-  // Create form state
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [selectedTeamId, setSelectedTeamId] = useState('');
-  const [wifIssuer, setWifIssuer] = useState<string>(WIF_ISSUER_PRESETS[0].issuer);
-  const [wifSubjectPattern, setWifSubjectPattern] = useState('');
-  const [allowedCidrsRaw, setAllowedCidrsRaw] = useState('');
-  const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('100');
-  const [creating, setCreating] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  const teamOptions = useMemo(() => {
-    const list: Array<{
-      orgId: string;
-      buId: string;
-      buName: string;
-      teamId: string;
-      teamName: string;
-    }> = [];
-    for (const org of tree?.organizations ?? []) {
-      for (const bu of org.businessUnits) {
-        for (const tm of bu.teams) {
-          if (!tm.active) continue;
-          list.push({
-            orgId: org.orgId,
-            buId: bu.buId,
-            buName: bu.name,
-            teamId: tm.teamId,
-            teamName: tm.name,
-          });
-        }
-      }
-    }
-    return list;
-  }, [tree]);
-
-  const teamLabelById = useMemo(
-    () => new Map(teamOptions.map((t) => [t.teamId, `${t.buName} / ${t.teamName}`])),
-    [teamOptions],
-  );
-
   useEffect(() => {
-    setSearchInput(urlQ);
-  }, [urlQ]);
-
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-    };
-  }, []);
-
-  // Reset create form when drawer opens
-  useEffect(() => {
-    if (!createOpen) return;
-    setName('');
-    setDescription('');
-    setSelectedTeamId(teamOptions[0]?.teamId ?? '');
-    setWifIssuer(WIF_ISSUER_PRESETS[0].issuer);
-    setWifSubjectPattern('');
-    setAllowedCidrsRaw('');
-    setMonthlyUsdLimit('100');
-    setFormError(null);
-  }, [createOpen, teamOptions]);
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
+    if (!ids) return;
+    const stop = new AbortController();
     setError(null);
-    listServiceAccounts({ status: statusFilter })
-      .then((list) => {
-        if (active) setAccounts(list);
-      })
+    getSeries(['spend_by_person'], { userIds: ids.split(',').map((id) => `sa:${id}`) }, stop.signal)
+      .then(setSeries)
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Unable to load workloads.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
+        if (!stop.signal.aborted) setError(err instanceof Error ? err.message : 'Try again in a moment.');
       });
-    return () => {
-      active = false;
-    };
-  }, [statusFilter, reloadTick]);
+    return () => stop.abort();
+  }, [ids, tick]);
+  const byId = useMemo(() => new Map((series?.spendByPerson ?? []).map((r) => [r.userId.replace(/^sa:/, ''), r])), [series]);
+  return { days: series?.days ?? [], byId, ready: Boolean(series), error };
+}
 
-  const handleSearchChange = useCallback(
-    (next: string) => {
-      setSearchInput(next);
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-      debounceRef.current = window.setTimeout(() => {
-        setParams({ q: next.trim() || undefined }, { replace: true });
-      }, 180);
-    },
-    [setParams],
+type Spend = ReturnType<typeof useWorkloadSpend>;
+
+function BudgetsCard({ accounts, spend, onRetry }: { accounts: readonly ServiceAccount[]; spend: Spend; onRetry: () => void }) {
+  const rows = accounts
+    .map((a) => ({ a, spentUsd: spend.byId.get(a.saId)?.totalUsd ?? 0, capUsd: a.monthlyUsdLimit }))
+    .sort((x, y) => (y.capUsd > 0 ? y.spentUsd / y.capUsd : 0) - (x.capUsd > 0 ? x.spentUsd / x.capUsd : 0));
+  return (
+    <Card
+      span={5}
+      icon={Gauge}
+      title="Spend against budget"
+      finding={spend.ready ? describeWorkloadBudgets(rows.map((r) => ({ name: r.a.name, ...r }))) : null}
+      info="Each workload has its own monthly budget. When it is used up, its requests stop until next month."
+      testId="workload-budgets-card"
+    >
+      {spend.error ? (
+        <LoadError what="Spend" detail={spend.error} onRetry={onRetry} />
+      ) : !spend.ready ? (
+        <Skeleton className="h-[230px] w-full" />
+      ) : (
+        <>
+          <ul className="space-y-3.5">
+            {rows.slice(0, MAX_METERS).map(({ a, spentUsd, capUsd }) => (
+              <li key={a.saId}>
+                <p className="mb-1.5 flex items-baseline justify-between gap-3 text-small">
+                  <span className="min-w-0 truncate font-medium text-ink" title={a.name}>
+                    {a.name}
+                  </span>
+                  <span className="shrink-0 font-mono-tabular text-mid">
+                    <b className="font-semibold text-ink">{formatMoney(spentUsd)}</b> of {formatMoney(capUsd)}
+                  </span>
+                </p>
+                <CapMeter usedPct={capUsd > 0 ? (100 * spentUsd) / capUsd : spentUsd > 0 ? 100 : 0} label={a.name} />
+              </li>
+            ))}
+          </ul>
+          {rows.length > MAX_METERS ? <p className="mt-3 text-small text-muted">{rows.length - MAX_METERS} more in the list</p> : null}
+        </>
+      )}
+    </Card>
+  );
+}
+
+function DailySpendCard({ accounts, spend, onRetry }: { accounts: readonly ServiceAccount[]; spend: Spend; onRetry: () => void }) {
+  const ranked = accounts
+    .map((a) => ({ id: a.saId, label: a.name, values: spend.byId.get(a.saId)?.values ?? [], total: spend.byId.get(a.saId)?.totalUsd ?? 0 }))
+    .filter((r) => r.total > 0)
+    .sort((x, y) => y.total - x.total);
+  const top = ranked.slice(0, ranked.length > COLORS.length ? COLORS.length - 1 : COLORS.length).map((r, i) => ({ ...r, color: COLORS[i] }));
+  const rest = ranked.slice(top.length);
+  const series =
+    rest.length > 0
+      ? [
+          ...top,
+          {
+            id: 'rest',
+            label: `${rest.length} others`,
+            color: 'var(--viz-0)',
+            total: rest.reduce((n, r) => n + r.total, 0),
+            values: spend.days.map((_, i) => rest.reduce((n, r) => n + (r.values[i] ?? 0), 0)),
+          },
+        ]
+      : top;
+  const total = series.reduce((n, r) => n + r.total, 0);
+  const labels = spend.days.map((d) => formatShortDate(d));
+  return (
+    <Card
+      span={7}
+      icon={ChartNoAxesColumn}
+      title="Spend by day"
+      finding={total > 0 ? `**${formatMoney(total)}** this month.` : null}
+      testId="workload-daily-card"
+    >
+      {spend.error ? (
+        <LoadError what="Spend" detail={spend.error} onRetry={onRetry} />
+      ) : !spend.ready ? (
+        <Skeleton className="h-[280px] w-full" />
+      ) : total === 0 ? (
+        <EmptyArt size="sm" title="No spend this month" detail="Columns appear here after the first request." />
+      ) : (
+        <ColumnChart
+          label="Spend of workloads by day"
+          height={220}
+          stacked
+          x={labels}
+          series={series}
+          header={<Legend items={series.map((r) => ({ label: r.label, color: r.color }))} />}
+          table={{
+            columns: ['Day', ...series.map((r) => r.label)],
+            rows: spend.days.map((_, i) => [labels[i], ...series.map((r) => formatMoney(r.values[i] ?? 0))]),
+          }}
+        />
+      )}
+    </Card>
+  );
+}
+
+export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; onOpen: () => void; onClose: () => void }) {
+  const { route, setParams } = useRoute();
+  const { role } = useSession();
+  const { pushToast } = useToast();
+  const when = useWhen();
+  const teams = useTeamOptions();
+  const canManage = !role || role === 'org_admin' || role === 'bu_admin';
+  const query = route.params.q ?? '';
+  const status = toStatus(route.params.status);
+
+  const [accounts, setAccounts] = useState<ServiceAccount[] | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const [toRevoke, setToRevoke] = useState<ServiceAccount | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
+  const spend = useWorkloadSpend(accounts, tick);
+  const reload = useCallback(() => setTick((t) => t + 1), []);
+
+  useEffect(() => {
+    let current = true;
+    setBusy(true);
+    setError(null);
+    listServiceAccounts({ status })
+      .then((list) => current && setAccounts(list))
+      .catch((err) => current && setError(err instanceof Error ? err.message : 'Unable to load workloads.'))
+      .finally(() => current && setBusy(false));
+    return () => {
+      current = false;
+    };
+  }, [status, tick]);
+
+  const teamNames = useMemo(() => new Map(teams.map((t) => [t.teamId, t])), [teams]);
+  const teamText = (id: string) => {
+    const team = teamNames.get(id);
+    return team ? `${team.buName} / ${team.teamName}` : id;
+  };
+  const shown = (accounts ?? []).filter((a) =>
+    [a.name, a.saId, a.description ?? '', a.wifIssuer, a.wifSubjectPattern, teamText(a.teamId), ...a.allowedCidrs]
+      .join(' ')
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
   );
 
-  const filteredAccounts = useMemo(() => {
-    const q = urlQ.trim().toLowerCase();
-    if (!q) return accounts;
-    return accounts.filter((sa) => {
-      const teamLabel = teamLabelById.get(sa.teamId) ?? sa.teamId;
-      return [
-        sa.name,
-        sa.saId,
-        sa.description ?? '',
-        sa.wifIssuer,
-        sa.wifSubjectPattern,
-        teamLabel,
-        ...sa.allowedCidrs,
-      ]
-        .join(' ')
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [accounts, urlQ, teamLabelById]);
-
-  async function handleCreateSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setFormError(null);
-    const trimmedName = name.trim();
-    if (trimmedName.length < 2) {
-      setFormError('Enter a workload name with at least 2 characters.');
-      return;
-    }
-    const targetTeam = teamOptions.find((t) => t.teamId === selectedTeamId);
-    if (!targetTeam) {
-      setFormError('Select the team that owns this workload.');
-      return;
-    }
-    const parsedLimit = Number(monthlyUsdLimit);
-    if (!Number.isFinite(parsedLimit) || parsedLimit < 0) {
-      setFormError('Monthly budget cap must be zero or greater.');
-      return;
-    }
-    const cidrs = allowedCidrsRaw
-      .split(/[,\n\s]+/)
-      .map((c) => c.trim())
-      .filter(Boolean);
-
-    setCreating(true);
-    try {
-      await createServiceAccount({
-        name: trimmedName,
-        description: description.trim() || null,
-        orgId: targetTeam.orgId,
-        buId: targetTeam.buId,
-        teamId: targetTeam.teamId,
-        wifIssuer: wifIssuer.trim(),
-        wifSubjectPattern: wifSubjectPattern.trim(),
-        allowedCidrs: cidrs,
-        monthlyUsdLimit: parsedLimit,
-      });
-      onCloseCreate();
-      pushToast({
-        variant: 'success',
-        title: `Added workload "${trimmedName}"`,
-        description: `Assigned to ${targetTeam.teamName} with a ${formatDisplayCurrency(parsedLimit)} monthly cap.`,
-      });
-      setReloadTick((t) => t + 1);
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to add workload.');
-    } finally {
-      setCreating(false);
-    }
-  }
-
-  async function handleConfirmRevoke() {
-    if (!workloadToRevoke) return;
-    const sa = workloadToRevoke;
+  async function revoke() {
+    if (!toRevoke) return;
+    const account = toRevoke;
     setRevoking(true);
     try {
-      await revokeServiceAccount(sa.saId, 'admin_console_revocation');
-      setWorkloadToRevoke(null);
-      pushToast({
-        variant: 'success',
-        title: `Revoked "${sa.name}"`,
-        description: 'Tokens presented by this workload will now be rejected.',
-      });
-      setReloadTick((t) => t + 1);
+      await revokeServiceAccount(account.saId, 'admin_console_revocation');
+      setToRevoke(null);
+      pushToast({ variant: 'success', title: `Revoked "${account.name}"`, description: 'Its requests are refused from now on.' });
+      reload();
     } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Could not revoke workload',
-        description: err instanceof Error ? err.message : 'Try again in a moment.',
-      });
+      pushToast({ variant: 'error', title: 'Could not revoke workload', description: err instanceof Error ? err.message : 'Try again in a moment.' });
     } finally {
       setRevoking(false);
     }
   }
 
-  const activePreset = WIF_ISSUER_PRESETS.find((p) => p.issuer === wifIssuer.trim());
+  const none = accounts?.length === 0;
+  const neverAny = none && status === 'active' && !query;
 
   return (
-    <div className="space-y-5" data-testid="workload-identities-panel">
-      <p className="max-w-[72ch] text-body text-mid">
-        Keyless identities for automated pipelines such as GitHub Actions, Google Cloud Build, and
-        GitLab CI, each with its own monthly budget cap.
-      </p>
+    <div data-testid="workload-identities-panel">
+      <Grid>
+        {none || (!accounts && error) ? null : (
+          <>
+            <BudgetsCard accounts={accounts ?? []} spend={spend} onRetry={reload} />
+            <DailySpendCard accounts={accounts ?? []} spend={spend} onRetry={reload} />
+          </>
+        )}
 
-      {/* Filter bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-64">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <input
+        <Card span={12} flush label="Workloads">
+          <Toolbar end={<RefreshButton label="Refresh workloads" busy={busy} onClick={reload} />}>
+            <SearchField
               id="workloads-search-input"
-              data-testid="workloads-search-input"
-              aria-label="Search workloads by name, issuer, or subject"
-              type="text"
-              placeholder="Search name, issuer, subject…"
-              value={searchInput}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              className="preline-search-soft h-10 sm:h-9 pr-8 pl-8 text-small"
+              testId="workloads-search-input"
+              label="Search workloads by name, issuer or subject"
+              placeholder="Search name, issuer, subject"
+              clearLabel="Clear workload search"
+              value={search}
+              onChange={setSearch}
             />
-            {searchInput ? (
-              <button
-                type="button"
-                aria-label="Clear workload search"
-                onClick={() => handleSearchChange('')}
-                className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-muted hover:text-ink"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
+            <FilterSelect
+              id="workloads-status-filter"
+              label="Filter workloads by status"
+              value={status}
+              onChange={(next) => setParams({ status: next === 'active' ? undefined : next }, { replace: true })}
+              options={STATUSES}
+            />
+          </Toolbar>
 
-          <select
-            id="workloads-status-filter"
-            aria-label="Filter workloads by status"
-            value={statusFilter}
-            onChange={(e) =>
-              setParams(
-                { status: e.target.value === 'active' ? undefined : e.target.value },
-                { replace: true },
-              )
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            <option value="active">Active workloads</option>
-            <option value="revoked">Revoked</option>
-            <option value="all">All statuses</option>
-          </select>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setReloadTick((t) => t + 1)}
-          disabled={loading}
-          className="ledger-btn-secondary h-10 sm:h-9"
-        >
-          <RefreshCw
-            className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
-            strokeWidth={1.75}
-            aria-hidden="true"
-          />
-          Refresh
-        </button>
-      </div>
-
-      {/* Table / Empty / Error */}
-      {error ? (
-        <LoadError
-          what="Workloads"
-          detail={error}
-          onRetry={() => setReloadTick((t) => t + 1)}
-        />
-      ) : loading && accounts.length === 0 ? (
-        <div className="space-y-3" aria-busy="true">
-          <Skeleton className="h-10 w-full" />
-          <Skeleton className="h-48 w-full" />
-        </div>
-      ) : filteredAccounts.length === 0 ? (
-        <EmptyNote
-          title={
-            urlQ.trim()
-              ? 'No workloads match your search'
-              : 'No workloads configured yet'
-          }
-          body="Add a workload identity to let CI pipelines call models with short-lived tokens and a monthly spend cap."
-          action={
-            urlQ.trim() ? (
-              <button
-                type="button"
-                onClick={() => handleSearchChange('')}
-                className="ledger-btn-secondary"
-              >
-                Clear search
-              </button>
-            ) : canManage ? (
-              <button type="button" onClick={onOpenCreate} className="ledger-btn-secondary">
-                Add workload
-              </button>
-            ) : undefined
-          }
-        />
-      ) : (
-        <div className="overflow-hidden rounded-xl border border-line bg-card">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[840px] border-collapse text-left text-body">
+          {error ? (
+            <div className="px-[18px] pb-[18px]">
+              <LoadError what="Workloads" detail={error} onRetry={reload} />
+            </div>
+          ) : !accounts ? (
+            <div className="px-[18px] pb-[18px]" aria-busy="true">
+              <Skeleton className="h-60 w-full" />
+            </div>
+          ) : shown.length === 0 ? (
+            <EmptyArt
+              className="border-t border-line"
+              scene={neverAny ? 'chart' : 'search'}
+              title={neverAny ? 'No workloads yet' : query.trim() ? 'No workloads match your search' : 'No workloads with this status'}
+              detail={neverAny ? 'Let a build pipeline call models without a stored key, with its own monthly budget.' : undefined}
+              action={
+                query.trim() ? (
+                  <button type="button" onClick={() => setSearch('')} className="ledger-btn-secondary">
+                    Clear search
+                  </button>
+                ) : canManage ? (
+                  <button type="button" onClick={onOpen} className="ledger-btn-secondary">
+                    Add workload
+                  </button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <Table bare label="Workloads" minWidth={940}>
               <thead>
                 <tr>
-                  <th scope="col" className="ledger-th">Workload</th>
-                  <th scope="col" className="ledger-th">Team</th>
-                  <th scope="col" className="ledger-th">Issuer and subject</th>
-                  <th scope="col" className="ledger-th">Allowed IPs</th>
-                  <th scope="col" className="ledger-th text-right">Monthly cap</th>
-                  <th scope="col" className="ledger-th">Last used</th>
-                  <th scope="col" className="ledger-th text-right">Action</th>
+                  <Th>Workload</Th>
+                  <Th>Team</Th>
+                  <Th>Signs in as</Th>
+                  <Th>Allowed addresses</Th>
+                  <Th>This month</Th>
+                  <Th>Last used</Th>
+                  <Th align="right">Action</Th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line">
-                {filteredAccounts.map((sa) => (
-                  <tr
-                    key={sa.saId}
-                    data-testid={`workload-row-${sa.saId}`}
-                    className="transition-colors hover:bg-surface-hover"
-                  >
-                    <td className="max-w-[200px] px-3.5 py-3">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-ink">{sa.name}</span>
-                        {sa.status === 'revoked' ? (
-                          <StatusTag label="Revoked" tone="blocked" />
-                        ) : null}
-                      </div>
-                      <p
-                        className="truncate text-small text-muted"
-                        title={sa.description ?? sa.saId}
-                      >
-                        {sa.description || sa.saId}
-                      </p>
-                    </td>
-                    <td className="max-w-[170px] px-3.5 py-3 text-small text-mid">
-                      <span
-                        className="block truncate"
-                        title={teamLabelById.get(sa.teamId) ?? sa.teamId}
-                      >
-                        {teamLabelById.get(sa.teamId) ?? sa.teamId}
-                      </span>
-                    </td>
-                    <td className="max-w-[240px] px-3.5 py-3 font-code text-caption">
-                      <p className="truncate text-ink" title={sa.wifIssuer}>
-                        {sa.wifIssuer}
-                      </p>
-                      <p className="truncate text-muted" title={sa.wifSubjectPattern}>
-                        {sa.wifSubjectPattern}
-                      </p>
-                    </td>
-                    <td className="max-w-[160px] px-3.5 py-3 font-mono-tabular text-small text-mid">
-                      {sa.allowedCidrs.length > 0 ? (
-                        <span
-                          className="block truncate"
-                          title={sa.allowedCidrs.join(', ')}
-                        >
-                          {sa.allowedCidrs.slice(0, 2).join(', ')}
-                          {sa.allowedCidrs.length > 2
-                            ? ` +${sa.allowedCidrs.length - 2}`
-                            : ''}
-                        </span>
-                      ) : (
-                        <span className="text-muted">Any address</span>
-                      )}
-                    </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular font-semibold text-ink whitespace-nowrap">
-                      {formatDisplayCurrency(sa.monthlyUsdLimit)}
-                    </td>
-                    <td className="px-3.5 py-3 font-mono-tabular text-small text-mid whitespace-nowrap">
-                      {sa.lastUsedAt ? formatDateTime(sa.lastUsedAt) : 'Not used yet'}
-                    </td>
-                    <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                      {canManage && sa.status === 'active' ? (
-                        <button
-                          type="button"
-                          data-testid={`revoke-workload-${sa.saId}`}
-                          onClick={() => setWorkloadToRevoke(sa)}
-                          className="ledger-btn-secondary h-9 sm:h-8 px-2.5 text-small text-status-blocked"
-                        >
-                          Revoke
-                        </button>
-                      ) : (
-                        <span className="text-small text-muted">—</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+              <tbody>
+                {shown.map((a) => {
+                  const row = spend.byId.get(a.saId);
+                  return (
+                    <tr key={a.saId} data-testid={`workload-row-${a.saId}`}>
+                      <td className="max-w-[230px]">
+                        <div className="flex items-center gap-2.5">
+                          <IconTile icon={Bot} tone={a.status === 'revoked' ? 'plain' : 'blue'} size="sm" />
+                          <div className="min-w-0">
+                            <p className="flex flex-wrap items-center gap-1.5 font-medium text-ink">
+                              {a.name}
+                              {a.status === 'revoked' ? <Chip tone="bad">Revoked</Chip> : null}
+                            </p>
+                            <p className="truncate text-caption text-muted" title={a.description ?? a.saId}>
+                              {a.description || a.saId}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="max-w-[170px]">
+                        <p className="truncate text-ink" title={teamText(a.teamId)}>
+                          {teamNames.get(a.teamId)?.teamName ?? a.teamId}
+                        </p>
+                        <p className="truncate text-caption text-muted" title={teamText(a.teamId)}>
+                          {teamNames.get(a.teamId)?.buName}
+                        </p>
+                      </td>
+                      <td className="max-w-[200px] font-code text-caption">
+                        <p className="truncate text-ink" title={a.wifSubjectPattern}>
+                          {a.wifSubjectPattern}
+                        </p>
+                        <p className="truncate text-muted" title={a.wifIssuer}>
+                          {a.wifIssuer}
+                        </p>
+                      </td>
+                      <td className="max-w-[130px] text-mid">
+                        {a.allowedCidrs.length > 0 ? (
+                          <span className="block truncate font-mono-tabular" title={a.allowedCidrs.join(', ')}>
+                            {a.allowedCidrs.slice(0, 2).join(', ')}
+                            {a.allowedCidrs.length > 2 ? ` +${a.allowedCidrs.length - 2}` : ''}
+                          </span>
+                        ) : (
+                          'All'
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap">
+                        {row ? (
+                          <span className="flex items-center gap-3">
+                            {row.totalUsd > 0 ? (
+                              <span className="w-[72px]">
+                                <Sparkline values={row.values} color="var(--viz-1)" label={`Spend of ${a.name} by day`} />
+                              </span>
+                            ) : null}
+                            <span className="font-mono-tabular">
+                              <b className="block font-semibold text-ink">{formatMoney(row.totalUsd)}</b>
+                              <span className="block text-caption text-muted">of {formatMoney(a.monthlyUsdLimit)}</span>
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="font-mono-tabular text-muted">Budget {formatMoney(a.monthlyUsdLimit)}</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap text-mid">{a.lastUsedAt ? when.time(a.lastUsedAt) : 'Not used yet'}</td>
+                      <td className="text-right whitespace-nowrap">
+                        {canManage && a.status === 'active' ? (
+                          <button
+                            type="button"
+                            data-testid={`revoke-workload-${a.saId}`}
+                            onClick={() => setToRevoke(a)}
+                            className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
+                          >
+                            Revoke
+                          </button>
+                        ) : (
+                          <span className="text-muted">–</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+            </Table>
+          )}
+        </Card>
+      </Grid>
 
-      {/* Add Workload Drawer */}
-      <SlideOverDrawer
-        open={createOpen}
-        onClose={() => !creating && onCloseCreate()}
-        title="Add workload"
-        subtitle="Register a keyless CI/CD identity with an OIDC issuer, subject rule, and monthly spend cap."
-        testId="create-workload-identity-drawer"
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={onCloseCreate}
-              disabled={creating}
-              className="ledger-btn-secondary"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="create-workload-identity-form"
-              data-testid="btn-submit-workload-identity"
-              disabled={creating}
-              className="ledger-btn-primary"
-            >
-              {creating ? 'Adding…' : 'Add workload'}
-            </button>
-          </>
-        }
-      >
-        <form
-          id="create-workload-identity-form"
-          onSubmit={handleCreateSubmit}
-          className="space-y-4"
-        >
-          {formError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
-            >
-              {formError}
-            </div>
-          ) : null}
+      <WorkloadDrawer open={open} onClose={onClose} onCreated={reload} />
 
-          <div>
-            <label htmlFor="wi-name" className="ledger-label">
-              Workload name
-            </label>
-            <input
-              id="wi-name"
-              data-testid="wi-name"
-              type="text"
-              required
-              minLength={2}
-              maxLength={120}
-              placeholder="e.g. github-pr-reviewer"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="ledger-input"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="wi-description" className="ledger-label">
-              Description (optional)
-            </label>
-            <input
-              id="wi-description"
-              type="text"
-              maxLength={500}
-              placeholder="Automated code review bot for payments repository"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              className="ledger-input"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="wi-team" className="ledger-label">
-                Owning team
-              </label>
-              <select
-                id="wi-team"
-                data-testid="wi-team"
-                required
-                value={selectedTeamId}
-                onChange={(e) => setSelectedTeamId(e.target.value)}
-                className="ledger-input"
-              >
-                <option value="">Select team…</option>
-                {teamOptions.map((tm) => (
-                  <option key={tm.teamId} value={tm.teamId}>
-                    {tm.buName} / {tm.teamName}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="wi-monthly-limit" className="ledger-label">
-                Monthly budget cap (USD)
-              </label>
-              <input
-                id="wi-monthly-limit"
-                data-testid="wi-monthly-limit"
-                type="number"
-                min="0"
-                step="1"
-                required
-                value={monthlyUsdLimit}
-                onChange={(e) => setMonthlyUsdLimit(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-3 border-t border-line pt-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label htmlFor="wi-issuer" className="ledger-label mb-0">
-                OIDC issuer URL
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {WIF_ISSUER_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    data-testid={`wi-preset-${preset.id}`}
-                    onClick={() => setWifIssuer(preset.issuer)}
-                    className={`rounded-md border px-2 py-1 text-caption font-medium transition-colors ${
-                      wifIssuer.trim() === preset.issuer
-                        ? 'border-plot bg-accent-subtle text-plot'
-                        : 'border-line bg-card text-mid hover:border-plot hover:text-plot'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <input
-              id="wi-issuer"
-              data-testid="wi-issuer"
-              type="url"
-              required
-              placeholder="https://token.actions.githubusercontent.com"
-              value={wifIssuer}
-              onChange={(e) => setWifIssuer(e.target.value)}
-              className="ledger-input font-code"
-            />
-
-            <div>
-              <label htmlFor="wi-subject-pattern" className="ledger-label">
-                Subject pattern
-              </label>
-              <input
-                id="wi-subject-pattern"
-                data-testid="wi-subject-pattern"
-                type="text"
-                required
-                maxLength={512}
-                placeholder={activePreset?.subjectHint ?? 'repo:org/repo:ref:refs/heads/main'}
-                value={wifSubjectPattern}
-                onChange={(e) => setWifSubjectPattern(e.target.value)}
-                className="ledger-input font-code"
-              />
-              <p className="ledger-hint">
-                Exact subject or wildcard matched against the signed OIDC <code>sub</code> claim.
-              </p>
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="wi-allowed-cidrs" className="ledger-label">
-              Allowed IP ranges (optional)
-            </label>
-            <input
-              id="wi-allowed-cidrs"
-              data-testid="wi-allowed-cidrs"
-              type="text"
-              placeholder="e.g. 34.120.0.0/16, 140.82.112.0/20"
-              value={allowedCidrsRaw}
-              onChange={(e) => setAllowedCidrsRaw(e.target.value)}
-              className="ledger-input font-code"
-            />
-            <p className="ledger-hint">
-              Comma-separated CIDR blocks. Leave blank to accept requests from any IP address.
-            </p>
-          </div>
-        </form>
-      </SlideOverDrawer>
-
-      {/* Revoke confirmation dialog */}
-      {workloadToRevoke ? (
+      {toRevoke ? (
         <Dialog
-          title={`Revoke "${workloadToRevoke.name}"?`}
+          title={`Revoke "${toRevoke.name}"?`}
+          icon={ShieldOff}
+          tone="bad"
           busy={revoking}
-          onClose={() => setWorkloadToRevoke(null)}
+          onClose={() => setToRevoke(null)}
           testId="revoke-workload-dialog"
           footer={
             <>
-              <button
-                type="button"
-                disabled={revoking}
-                onClick={() => setWorkloadToRevoke(null)}
-                className="ledger-btn-secondary"
-              >
+              <button type="button" disabled={revoking} onClick={() => setToRevoke(null)} className="ledger-btn-secondary">
                 Cancel
               </button>
               <button
                 type="button"
-                data-testid={`confirm-revoke-workload-${workloadToRevoke.saId}`}
+                data-testid={`confirm-revoke-workload-${toRevoke.saId}`}
                 disabled={revoking}
-                onClick={() => void handleConfirmRevoke()}
+                onClick={() => void revoke()}
                 className="ledger-btn-danger"
               >
                 {revoking ? 'Revoking…' : 'Revoke workload'}
@@ -685,9 +396,7 @@ export function AccessWorkloadsView({
           }
         >
           <p className="text-body text-mid">
-            Any pipeline authenticating as{' '}
-            <strong className="font-semibold text-ink">{workloadToRevoke.name}</strong> will be
-            rejected immediately.
+            Every pipeline that signs in as <strong className="font-semibold text-ink">{toRevoke.name}</strong> is refused from now on.
           </p>
         </Dialog>
       ) : null}

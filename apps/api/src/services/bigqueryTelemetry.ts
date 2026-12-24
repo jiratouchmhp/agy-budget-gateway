@@ -1,4 +1,5 @@
 import {
+  normalizeToolCategory,
   computeCostBreakdown,
   getDefaultModelPricing,
   isValidBigQueryTableFqn,
@@ -23,6 +24,8 @@ import {
   type ToolTelemetrySource,
   type ToolUsageEvent,
   type User,
+  clientSurfaceSpellings,
+  normalizeClientSurface,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import {
@@ -48,6 +51,27 @@ import {
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
 } from '../db/repository.js';
+import {
+  findingsQuery,
+  outcomesQuery,
+  spendGroupsQuery,
+  toFindingGroups,
+  toOutcomeGroups,
+  toSpendGroups,
+  toWeekHours,
+  weekHoursQuery,
+  type FindingFilter,
+  type FindingGroupRow,
+  type OutcomeGroupRow,
+  type OutcomeGrouping,
+  type SeriesDialect,
+  type SeriesFilter,
+  type SeriesQuery,
+  type SpendGroupKey,
+  type SpendGroupRow,
+  type WeekHourRow,
+  APP_KEY_SQL,
+} from '../db/seriesQueries.js';
 
 const GCP_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
@@ -88,7 +112,31 @@ const EXCLUDE_MODEL_CHECKS_CLAUSES = [
   "LOWER(COALESCE(client_surface, '')) != 'ops-model-preflight'",
 ] as const;
 
+const BIGQUERY_SERIES: SeriesDialect = {
+  placeholder: (index) => `@p${index}`,
+  localTime: (part, timeZone, _sinceIso, addParam) => {
+    const tz = addParam(normalizeIanaTimeZone(timeZone));
+    if (part === 'day') return `FORMAT_DATE('%Y-%m-%d', DATE(event_ts, ${tz}))`;
+    return part === 'hour'
+      ? `EXTRACT(HOUR FROM event_ts AT TIME ZONE ${tz})`
+      : `MOD(EXTRACT(DAYOFWEEK FROM event_ts AT TIME ZONE ${tz}) + 5, 7)`;
+  },
+  hoursSince: (startSeconds) => `DIV(UNIX_SECONDS(event_ts) - ${startSeconds}, 3600)`,
+  excludeModelChecks: EXCLUDE_MODEL_CHECKS_CLAUSES.join(' AND '),
+  // The gateway names the check that blocked a request.
+  protectedRequest:
+    "COALESCE(http_status, 200) = 400 AND STARTS_WITH(COALESCE(triggered_scope, ''), 'model_armor')",
+  percentile: (column, pct) => `APPROX_QUANTILES(${column}, 100 IGNORE NULLS)[SAFE_OFFSET(${pct})]`,
+  contains: (col, needle) => `STRPOS(${col}, ${needle}) > 0`,
+};
+
 export type ExtendedGatewaySloSummary = GatewaySloSummary & {
+  /**
+   * Prompts the gateway checked with Model Armor in this window, and how often the check itself
+   * failed. Null when the source does not record it.
+   */
+  modelArmorChecksCount?: number | null;
+  modelArmorFailuresCount?: number | null;
   availabilityPct: number;
   governanceBlocksCount: number;
   success2xxSharePct: number;
@@ -417,6 +465,10 @@ export class BigQueryTelemetryService {
     string,
     { expiresAtMs: number; value: AttributionAndOutcomes }
   >();
+  private readonly seriesCache = new Map<
+    string,
+    { expiresAtMs: number; value: Promise<Array<Record<string, unknown>>> }
+  >();
   private readonly socFindingsCache = new Map<
     string,
     { expiresAtMs: number; value: GroupedSocFindingBucket[] }
@@ -549,6 +601,7 @@ export class BigQueryTelemetryService {
     this.monthlyRollupCache.clear();
     this.attributionOutcomesCache.clear();
     this.socFindingsCache.clear();
+    this.seriesCache.clear();
   }
 
   private async getAccessToken(): Promise<string> {
@@ -1006,6 +1059,14 @@ export class BigQueryTelemetryService {
         parameterValue: { value: tz },
       },
     ];
+    if (filter.untilIso) {
+      clauses.push('event_ts < @untilTs');
+      params.push({
+        name: 'untilTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.untilIso },
+      });
+    }
     if (filter.orgId) {
       clauses.push('org_id = @orgId');
       params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
@@ -1027,11 +1088,11 @@ export class BigQueryTelemetryService {
       params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = @clientSurface');
+      clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
       params.push({
         name: 'clientSurface',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: filter.clientSurface },
+        parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
       });
     }
 
@@ -1083,12 +1144,13 @@ export class BigQueryTelemetryService {
       },
     ];
 
-    if (options?.untilIso) {
+    const untilIso = options?.untilIso ?? filter.untilIso;
+    if (untilIso) {
       clauses.push('event_ts < @untilTs');
       params.push({
         name: 'untilTs',
         parameterType: { type: 'TIMESTAMP' },
-        parameterValue: { value: options.untilIso },
+        parameterValue: { value: untilIso },
       });
     }
     if (filter.orgId) {
@@ -1112,11 +1174,11 @@ export class BigQueryTelemetryService {
       params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = @clientSurface');
+      clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
       params.push({
         name: 'clientSurface',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: filter.clientSurface },
+        parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
       });
     }
 
@@ -1168,6 +1230,224 @@ export class BigQueryTelemetryService {
       telemetrySource: 'custom_logs' as const,
       authMethod: 'gateway_key' as const,
     }));
+  }
+
+  /**
+   * Compact aggregate queries for `/api/v1/home` when BigQuery FinOps is enabled.
+   * Avoids grouping by `user_id × model × surface × day`, so row volume stays bounded
+   * (daily×model buckets + child spend + daily active counts + 1 row per active user).
+   */
+  public async getHomeSummaryAggregates(params: {
+    filter: UsageAnalyticsFilter;
+    timeZone?: string;
+    childScopeType: 'bu' | 'team' | 'user' | null;
+    rangeStartDate: string;
+    rangeEndDate: string;
+    previousStartDate: string;
+    previousEndDate: string;
+    userSinceIso: string;
+    sevenDaysAgoDate: string;
+    isPastMonth: boolean;
+  }): Promise<{
+    dailyModelBuckets: UsageAnalyticsBucketRow[];
+    childSpend: Array<{ period: 'current' | 'previous'; childId: string; usd: number }>;
+    dailyActiveUsers: Map<string, number>;
+    userSummary: Array<{ userId: string; monthSpendUsd: number; hadMonthEvent: boolean; had7dEvent: boolean }>;
+  }> {
+    if (!this.finopsTable) {
+      return {
+        dailyModelBuckets: [],
+        childSpend: [],
+        dailyActiveUsers: new Map(),
+        userSummary: [],
+      };
+    }
+    const projectId = this.finopsTable.split('.')[0];
+    const tz = normalizeIanaTimeZone(params.timeZone);
+    const { filter } = params;
+    const baseClauses: string[] = [...EXCLUDE_MODEL_CHECKS_CLAUSES];
+    const baseParams: BqQueryParameter[] = [
+      { name: 'tz', parameterType: { type: 'STRING' }, parameterValue: { value: tz } },
+    ];
+    if (filter.orgId) {
+      baseClauses.push('org_id = @orgId');
+      baseParams.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter.buId) {
+      baseClauses.push('bu_id = @buId');
+      baseParams.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter.teamId) {
+      baseClauses.push('team_id = @teamId');
+      baseParams.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter.userId) {
+      baseClauses.push('user_id = @userId');
+      baseParams.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+
+    const withTimeBounds = (sinceIso: string, untilIso?: string) => {
+      const clauses = ['event_ts >= @sinceTs', ...baseClauses];
+      const qParams: BqQueryParameter[] = [
+        { name: 'sinceTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: sinceIso } },
+        ...baseParams,
+      ];
+      if (untilIso) {
+        clauses.push('event_ts < @untilTs');
+        qParams.push({ name: 'untilTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: untilIso } });
+      }
+      return { where: clauses.join(' AND '), qParams };
+    };
+
+    const fullWindow = withTimeBounds(filter.sinceIso, filter.untilIso);
+    const dailyModelSql = `
+      SELECT
+        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+        requested_model,
+        served_model,
+        budget_action,
+        COUNT(*) AS req_count,
+        SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+        SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
+        SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+        SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+        SUM(COALESCE(estimated_usd, 0)) AS estimated_usd
+      FROM \`${this.finopsTable}\`
+      WHERE ${fullWindow.where}
+      GROUP BY 1, 2, 3, 4
+      ORDER BY usage_date ASC
+    `;
+
+    const childCol =
+      params.childScopeType === 'bu'
+        ? 'bu_id'
+        : params.childScopeType === 'team'
+          ? 'team_id'
+          : params.childScopeType === 'user'
+            ? 'user_id'
+            : null;
+    const childParams: BqQueryParameter[] = [
+      ...fullWindow.qParams,
+      { name: 'rangeStart', parameterType: { type: 'STRING' }, parameterValue: { value: params.rangeStartDate } },
+      { name: 'rangeEnd', parameterType: { type: 'STRING' }, parameterValue: { value: params.rangeEndDate } },
+      { name: 'prevStart', parameterType: { type: 'STRING' }, parameterValue: { value: params.previousStartDate } },
+      { name: 'prevEnd', parameterType: { type: 'STRING' }, parameterValue: { value: params.previousEndDate } },
+    ];
+    const childSql = childCol
+      ? `
+        WITH tagged AS (
+          SELECT
+            ${childCol} AS child_id,
+            FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+            COALESCE(estimated_usd, 0) AS estimated_usd
+          FROM \`${this.finopsTable}\`
+          WHERE ${fullWindow.where}
+            AND ${childCol} IS NOT NULL
+            AND ${childCol} != ''
+        )
+        SELECT
+          CASE
+            WHEN usage_date >= @rangeStart AND usage_date <= @rangeEnd THEN 'current'
+            WHEN usage_date >= @prevStart AND usage_date <= @prevEnd THEN 'previous'
+            ELSE NULL
+          END AS period,
+          child_id,
+          SUM(estimated_usd) AS spend_usd
+        FROM tagged
+        WHERE (usage_date >= @rangeStart AND usage_date <= @rangeEnd)
+           OR (usage_date >= @prevStart AND usage_date <= @prevEnd)
+        GROUP BY 1, 2
+      `
+      : null;
+
+    const userWindow = withTimeBounds(params.userSinceIso, filter.untilIso);
+    const dailyUsersSql = `
+      SELECT
+        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+        COUNT(DISTINCT NULLIF(user_id, '')) AS active_users
+      FROM \`${this.finopsTable}\`
+      WHERE ${userWindow.where}
+      GROUP BY 1
+    `;
+
+    const userSummaryParams: BqQueryParameter[] = [
+      ...userWindow.qParams,
+      { name: 'rangeStart', parameterType: { type: 'STRING' }, parameterValue: { value: params.rangeStartDate } },
+      { name: 'rangeEnd', parameterType: { type: 'STRING' }, parameterValue: { value: params.rangeEndDate } },
+      { name: 'sevenDaysAgo', parameterType: { type: 'STRING' }, parameterValue: { value: params.sevenDaysAgoDate } },
+    ];
+    const userSummarySql = `
+      WITH scoped AS (
+        SELECT
+          user_id,
+          FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+          COALESCE(estimated_usd, 0) AS estimated_usd
+        FROM \`${this.finopsTable}\`
+        WHERE ${userWindow.where}
+          AND user_id IS NOT NULL
+          AND user_id != ''
+      )
+      SELECT
+        user_id,
+        SUM(IF(usage_date >= @rangeStart AND usage_date <= @rangeEnd, estimated_usd, 0)) AS month_spend_usd,
+        MAX(IF(usage_date >= @rangeStart AND usage_date <= @rangeEnd, 1, 0)) AS had_month_event,
+        MAX(IF(usage_date >= @sevenDaysAgo, 1, 0)) AS had_7d_event
+      FROM scoped
+      GROUP BY 1
+    `;
+
+    const [dailyModelRows, childRows, dailyUserRows, userRows] = await Promise.all([
+      this.runQuery(projectId, dailyModelSql, fullWindow.qParams),
+      childSql ? this.runQuery(projectId, childSql, childParams) : Promise.resolve([]),
+      this.runQuery(projectId, dailyUsersSql, userWindow.qParams),
+      this.runQuery(projectId, userSummarySql, userSummaryParams),
+    ]);
+
+    const dailyModelBuckets: UsageAnalyticsBucketRow[] = dailyModelRows.map((r) => ({
+      usageDate: toStr(r.usage_date),
+      orgId: filter.orgId ?? '',
+      buId: filter.buId ?? '',
+      teamId: filter.teamId ?? '',
+      userId: filter.userId ?? '',
+      userEmail: '',
+      clientSurface: 'antigravity',
+      requestedModel: toStr(r.requested_model),
+      servedModel: toStr(r.served_model),
+      budgetAction: toStr(r.budget_action, 'ALLOW') as BudgetDecision,
+      requestCount: toNum(r.req_count),
+      inputTokens: toNum(r.input_tokens),
+      cachedInputTokens: toNum(r.cached_input_tokens),
+      outputTokens: toNum(r.output_tokens),
+      thinkingTokens: toNum(r.thinking_tokens),
+      estimatedUsd: toNum(r.estimated_usd),
+      hasSettledCost: true,
+      totalLatencyMs: 0,
+      telemetrySource: 'custom_logs' as const,
+      authMethod: 'gateway_key' as const,
+    }));
+
+    const childSpend = childRows
+      .filter((r) => toStr(r.period) === 'current' || toStr(r.period) === 'previous')
+      .map((r) => ({
+        period: toStr(r.period) as 'current' | 'previous',
+        childId: toStr(r.child_id),
+        usd: toNum(r.spend_usd),
+      }));
+
+    const dailyActiveUsers = new Map<string, number>();
+    for (const r of dailyUserRows) {
+      const date = toStr(r.usage_date);
+      if (date) dailyActiveUsers.set(date, Math.round(toNum(r.active_users)));
+    }
+
+    const userSummary = userRows.map((r) => ({
+      userId: toStr(r.user_id),
+      monthSpendUsd: toNum(r.month_spend_usd),
+      hadMonthEvent: toNum(r.had_month_event) > 0,
+      had7dEvent: !params.isPastMonth && toNum(r.had_7d_event) > 0,
+    }));
+
+    return { dailyModelBuckets, childSpend, dailyActiveUsers, userSummary };
   }
 
   /**
@@ -1237,11 +1517,11 @@ export class BigQueryTelemetryService {
       params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = @clientSurface');
+      clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
       params.push({
         name: 'clientSurface',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: filter.clientSurface },
+        parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
       });
     }
 
@@ -1343,7 +1623,9 @@ export class BigQueryTelemetryService {
       clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
     }
     if (filter.clientSurface) {
-      clauses.push(`client_surface = ${addString('clientSurface', filter.clientSurface)}`);
+      clauses.push(
+        `${APP_KEY_SQL} IN UNNEST(SPLIT(${addString('clientSurface', clientSurfaceSpellings(filter.clientSurface).join(','))}, ','))`,
+      );
     }
     if (includeServedModel) {
       const modelRows = await this.runQuery(
@@ -1450,6 +1732,11 @@ export class BigQueryTelemetryService {
    */
   public async getDirectVertexPaygBuckets(params: {
     sinceIso: string;
+    untilIso?: string;
+    /** Skip hourly grouping when the caller does not read hourly demand or week-hours. */
+    includeHourly?: boolean;
+    /** The local days that count towards `hourly`. All of them by default. */
+    hourlyDates?: { from: string; to: string };
     timeZone?: string;
     vertexDirectTable?: string | null;
     vertexAuditTable?: string | null;
@@ -1464,12 +1751,15 @@ export class BigQueryTelemetryService {
       modelId?: string;
       clientSurface?: string;
     };
+    includeServedModel?: (servedModel: string) => boolean;
   }): Promise<{
     configured: boolean;
     mode: 'vertex_req_resp' | 'vertex_audit_log' | 'none';
     targetTable: string | null;
     buckets: UsageAnalyticsBucketRow[];
     hourly: HourlyDemandPoint[];
+    /** Requests for each local day and hour. */
+    dayHours?: Array<{ date: string; hour: number; requestCount: number }>;
     lastEventAt: string | null;
   }> {
     const emptyHourly = (): HourlyDemandPoint[] =>
@@ -1519,13 +1809,21 @@ export class BigQueryTelemetryService {
     const targetTable = useDirectReqResp ? directTable : auditTable;
     const projectId = this.finopsProjectId || targetTable.split('.')[0];
     const tz = normalizeIanaTimeZone(params.timeZone);
+    const includeHourly = params.includeHourly !== false;
+    const hourSelectDirect = includeHourly
+      ? 'EXTRACT(HOUR FROM logging_time AT TIME ZONE @tz) AS hr'
+      : '0 AS hr';
+    const hourSelectAudit = includeHourly
+      ? 'EXTRACT(HOUR FROM timestamp AT TIME ZONE @tz) AS hr'
+      : '0 AS hr';
+    const groupByCols = includeHourly ? '1, 2, 4, 5, 6' : '1, 4, 5, 6';
 
     let rows: Array<Record<string, unknown>> = [];
     if (useDirectReqResp) {
       const sql = `
         SELECT
           FORMAT_DATE('%Y-%m-%d', DATE(logging_time, @tz)) AS usage_date,
-          EXTRACT(HOUR FROM logging_time AT TIME ZONE @tz) AS hr,
+          ${hourSelectDirect},
           FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(logging_time), 'UTC') AS last_event_ts,
           COALESCE(
             JSON_VALUE(full_request, '$.labels.principal_subject'),
@@ -1557,7 +1855,7 @@ export class BigQueryTelemetryService {
             0
           )) AS total_latency_ms
         FROM \`${directTable}\`
-        WHERE logging_time >= @sinceTs
+        WHERE logging_time >= @sinceTs${params.untilIso ? '\n          AND logging_time < @untilTs' : ''}
           AND NOT REGEXP_CONTAINS(
             LOWER(CONCAT(
               COALESCE(JSON_VALUE(full_request, '$.labels.user_email'), ''), ' ',
@@ -1567,10 +1865,10 @@ export class BigQueryTelemetryService {
             )),
             r'agy-gateway-sa|auth_method=gateway'
           )
-        GROUP BY 1, 2, 4, 5, 6
+        GROUP BY ${groupByCols}
         ORDER BY usage_date ASC
       `;
-      rows = await this.runQuery(projectId, sql, [
+      const qParams: BqQueryParameter[] = [
         {
           name: 'sinceTs',
           parameterType: { type: 'TIMESTAMP' },
@@ -1581,12 +1879,20 @@ export class BigQueryTelemetryService {
           parameterType: { type: 'STRING' },
           parameterValue: { value: tz },
         },
-      ]);
+      ];
+      if (params.untilIso) {
+        qParams.push({
+          name: 'untilTs',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: params.untilIso },
+        });
+      }
+      rows = await this.runQuery(projectId, sql, qParams);
     } else {
       const sql = `
         SELECT
           FORMAT_DATE('%Y-%m-%d', DATE(timestamp, @tz)) AS usage_date,
-          EXTRACT(HOUR FROM timestamp AT TIME ZONE @tz) AS hr,
+          ${hourSelectAudit},
           FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(timestamp), 'UTC') AS last_event_ts,
           COALESCE(
             NULLIF(protopayload_auditlog.authenticationInfo.principalSubject, ''),
@@ -1602,7 +1908,7 @@ export class BigQueryTelemetryService {
           SUM(COALESCE(SAFE_CAST(JSON_VALUE(protopayload_auditlog.responseJson, '$.usageMetadata.thoughtsTokenCount') AS INT64), 0)) AS thinking_tokens,
           0 AS total_latency_ms
         FROM \`${auditTable}\`
-        WHERE timestamp >= @sinceTs
+        WHERE timestamp >= @sinceTs${params.untilIso ? '\n          AND timestamp < @untilTs' : ''}
           AND protopayload_auditlog.serviceName = 'aiplatform.googleapis.com'
           AND REGEXP_CONTAINS(
             LOWER(COALESCE(protopayload_auditlog.methodName, '')),
@@ -1616,10 +1922,10 @@ export class BigQueryTelemetryService {
             LOWER(COALESCE(protopayload_auditlog.requestMetadata.callerSuppliedUserAgent, '')),
             r'auth_method=gateway'
           )
-        GROUP BY 1, 2, 4, 5, 6
+        GROUP BY ${groupByCols}
         ORDER BY usage_date ASC
       `;
-      rows = await this.runQuery(projectId, sql, [
+      const qParams: BqQueryParameter[] = [
         {
           name: 'sinceTs',
           parameterType: { type: 'TIMESTAMP' },
@@ -1630,11 +1936,21 @@ export class BigQueryTelemetryService {
           parameterType: { type: 'STRING' },
           parameterValue: { value: tz },
         },
-      ]);
+      ];
+      if (params.untilIso) {
+        qParams.push({
+          name: 'untilTs',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: params.untilIso },
+        });
+      }
+      rows = await this.runQuery(projectId, sql, qParams);
     }
 
     const bucketMap = new Map<string, UsageAnalyticsBucketRow>();
     const hourlyAgg = new Map<number, { requests: number; usd: number; tokens: number }>();
+    const { hourlyDates } = params;
+    const dayHours: Array<{ date: string; hour: number; requestCount: number }> = [];
     let lastEventAt: string | null = null;
 
     for (const r of rows) {
@@ -1664,7 +1980,13 @@ export class BigQueryTelemetryService {
       ) {
         continue;
       }
-      if (params.filter?.clientSurface && clientSurface !== params.filter.clientSurface) {
+      if (
+        params.filter?.clientSurface &&
+        normalizeClientSurface(clientSurface) !== normalizeClientSurface(params.filter.clientSurface)
+      ) {
+        continue;
+      }
+      if (params.includeServedModel && !params.includeServedModel(canonicalModel)) {
         continue;
       }
 
@@ -1690,14 +2012,19 @@ export class BigQueryTelemetryService {
         lastEventAt = parseBqTimestamp(ts);
       }
 
-      const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
-      const hHit = hourlyAgg.get(hr) ?? { requests: 0, usd: 0, tokens: 0 };
-      hHit.requests += reqCount;
-      hHit.usd += cost.costUsd;
-      hHit.tokens += inputTokens + outputTokens + thinkingTokens;
-      hourlyAgg.set(hr, hHit);
-
       const usageDate = toStr(r.usage_date);
+      if (includeHourly) {
+        const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+        if (!hourlyDates || (usageDate >= hourlyDates.from && usageDate <= hourlyDates.to)) {
+          const hHit = hourlyAgg.get(hr) ?? { requests: 0, usd: 0, tokens: 0 };
+          hHit.requests += reqCount;
+          hHit.usd += cost.costUsd;
+          hHit.tokens += inputTokens + outputTokens + thinkingTokens;
+          hourlyAgg.set(hr, hHit);
+        }
+        dayHours.push({ date: usageDate, hour: hr, requestCount: reqCount });
+      }
+
       const key = `${usageDate}|${orgId}|${buId}|${teamId}|${userId}|${clientSurface}|${canonicalModel}|${parsed.authMethod}`;
       const existing = bucketMap.get(key);
       if (existing) {
@@ -1753,6 +2080,7 @@ export class BigQueryTelemetryService {
         a.usageDate.localeCompare(b.usageDate),
       ),
       hourly,
+      dayHours,
       lastEventAt,
     };
   }
@@ -1760,6 +2088,7 @@ export class BigQueryTelemetryService {
   public async getHourlyDemandSeries(
     filter: UsageAnalyticsFilter,
     timeZone?: string,
+    includeServedModel?: (servedModel: string) => boolean,
   ): Promise<HourlyDemandPoint[]> {
     const empty = () =>
       Array.from({ length: 24 }, (_, hour) => ({
@@ -1785,6 +2114,14 @@ export class BigQueryTelemetryService {
         parameterValue: { value: tz },
       },
     ];
+    if (filter.untilIso) {
+      clauses.push('event_ts < @untilTs');
+      params.push({
+        name: 'untilTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.untilIso },
+      });
+    }
     if (filter.orgId) {
       clauses.push('org_id = @orgId');
       params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
@@ -1806,15 +2143,27 @@ export class BigQueryTelemetryService {
       params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = @clientSurface');
+      clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
       params.push({
         name: 'clientSurface',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: filter.clientSurface },
+        parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
       });
     }
 
-    const sql = `
+    const sql = includeServedModel
+      ? `
+      SELECT
+        EXTRACT(HOUR FROM event_ts AT TIME ZONE @tz) AS hr,
+        served_model,
+        COUNT(*) AS req_count,
+        SUM(COALESCE(estimated_usd, 0)) AS total_usd,
+        SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0)) AS total_tokens
+      FROM \`${this.finopsTable}\`
+      WHERE ${clauses.join(' AND ')}
+      GROUP BY 1, 2
+    `
+      : `
       SELECT
         EXTRACT(HOUR FROM event_ts AT TIME ZONE @tz) AS hr,
         COUNT(*) AS req_count,
@@ -1827,11 +2176,13 @@ export class BigQueryTelemetryService {
     const rows = await this.runQuery(projectId, sql, params);
     const byHour = new Map<number, { requests: number; usd: number; tokens: number }>();
     for (const r of rows) {
+      if (includeServedModel && !includeServedModel(toStr(r.served_model))) continue;
       const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+      const prev = byHour.get(hr) ?? { requests: 0, usd: 0, tokens: 0 };
       byHour.set(hr, {
-        requests: toNum(r.req_count),
-        usd: Number(toNum(r.total_usd).toFixed(4)),
-        tokens: Math.round(toNum(r.total_tokens)),
+        requests: prev.requests + toNum(r.req_count),
+        usd: Number((prev.usd + toNum(r.total_usd)).toFixed(4)),
+        tokens: prev.tokens + Math.round(toNum(r.total_tokens)),
       });
     }
     return Array.from({ length: 24 }, (_, hour) => {
@@ -2284,6 +2635,8 @@ export class BigQueryTelemetryService {
   public async listSocAuditEvents(filter?: {
     buId?: string;
     verdict?: ModelArmorVerdict;
+    /** Only these findings, or all but these. */
+    triage?: { ids: string[]; exclude: boolean };
     search?: string;
     sinceIso?: string;
     untilIso?: string;
@@ -2308,6 +2661,17 @@ export class BigQueryTelemetryService {
         name: 'verdict',
         parameterType: { type: 'STRING' },
         parameterValue: { value: filter.verdict },
+      });
+    }
+    if (filter?.triage && filter.triage.ids.length === 0 && !filter.triage.exclude) return { events: [], total: 0 };
+    if (filter?.triage && filter.triage.ids.length > 0) {
+      clauses.push(
+        `CONCAT('aud-', request_id) ${filter.triage.exclude ? 'NOT IN' : 'IN'} UNNEST(SPLIT(@triageIds, ','))`,
+      );
+      params.push({
+        name: 'triageIds',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filter.triage.ids.join(',') },
       });
     }
     const effectiveFrom = filter?.fromIso ?? filter?.sinceIso;
@@ -2629,6 +2993,84 @@ export class BigQueryTelemetryService {
     return job;
   }
 
+  /** Runs one chart query. The same question within the cache time is asked only once. */
+  private runSeries(table: string, query: SeriesQuery): Promise<Array<Record<string, unknown>>> {
+    const nowMs = this.now();
+    const cacheKey = JSON.stringify([query.sql, query.params.map((p) => p.value)]);
+    const cached = this.seriesCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) return cached.value;
+    for (const [key, entry] of this.seriesCache) {
+      if (nowMs >= entry.expiresAtMs) this.seriesCache.delete(key);
+    }
+    const value = this.runQuery(
+      table.split('.')[0],
+      query.sql,
+      query.params.map((p, i) => ({
+        name: `p${i + 1}`,
+        parameterType: { type: p.type === 'timestamp' ? 'TIMESTAMP' : 'STRING' },
+        parameterValue: { value: p.value },
+      })),
+    );
+    this.seriesCache.set(cacheKey, { expiresAtMs: nowMs + BQ_SUMMARY_CACHE_TTL_MS, value });
+    value.catch(() => this.seriesCache.delete(cacheKey));
+    return value;
+  }
+
+  public async getSpendGroups(
+    filter: SeriesFilter,
+    groupBy: readonly SpendGroupKey[],
+    timeZone?: string,
+  ): Promise<SpendGroupRow[]> {
+    if (!this.finopsTable) return [];
+    const table = `\`${this.finopsTable}\``;
+    return toSpendGroups(
+      await this.runSeries(
+        this.finopsTable,
+        spendGroupsQuery(BIGQUERY_SERIES, table, filter, groupBy, timeZone),
+      ),
+    );
+  }
+
+  public async getOutcomeGroups(
+    filter: SeriesFilter,
+    grouping: OutcomeGrouping,
+    timeZone?: string,
+  ): Promise<OutcomeGroupRow[]> {
+    if (!this.finopsTable) return [];
+    const table = `\`${this.finopsTable}\``;
+    return toOutcomeGroups(
+      await this.runSeries(
+        this.finopsTable,
+        outcomesQuery(BIGQUERY_SERIES, table, filter, grouping, timeZone),
+      ),
+    );
+  }
+
+  public async getWeekHours(filter: SeriesFilter, timeZone?: string): Promise<WeekHourRow[]> {
+    if (!this.finopsTable) return [];
+    const table = `\`${this.finopsTable}\``;
+    return toWeekHours(
+      await this.runSeries(
+        this.finopsTable,
+        weekHoursQuery(BIGQUERY_SERIES, table, filter, timeZone),
+      ),
+    );
+  }
+
+  public async getFindingGroups(
+    filter: FindingFilter,
+    timeZone?: string,
+  ): Promise<FindingGroupRow[]> {
+    if (!this.socTable) return [];
+    const table = `\`${this.socTable}\``;
+    return toFindingGroups(
+      await this.runSeries(
+        this.socTable,
+        findingsQuery(BIGQUERY_SERIES, table, 'detected_findings', filter, timeZone),
+      ),
+    );
+  }
+
   /**
    * Computes rolling Gateway SLO metrics (reliability, p50/p95 latency & TTFT, stage overhead, auth split)
    * over the requested lookback window from Plane A BigQuery FinOps.
@@ -2682,7 +3124,9 @@ export class BigQueryTelemetryService {
         APPROX_QUANTILES(IF(ttft_ms IS NOT NULL AND ttft_ms >= 0, ttft_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(50)] AS p50_ttft_ms,
         APPROX_QUANTILES(IF(ttft_ms IS NOT NULL AND ttft_ms >= 0, ttft_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_ttft_ms,
         ROUND(AVG(IF(budget_check_ms IS NOT NULL AND budget_check_ms >= 0, budget_check_ms, NULL)), 1) AS avg_budget_check_ms,
-        ROUND(AVG(IF(model_armor_ms IS NOT NULL AND model_armor_ms >= 0, model_armor_ms, NULL)), 1) AS avg_model_armor_ms
+        ROUND(AVG(IF(model_armor_ms IS NOT NULL AND model_armor_ms >= 0, model_armor_ms, NULL)), 1) AS avg_model_armor_ms,
+        COUNTIF(model_armor_ms > 0 AND COALESCE(error_code, '') != 'MODEL_ARMOR_UNAVAILABLE') AS model_armor_checks_count,
+        COUNTIF(error_code = 'MODEL_ARMOR_UNAVAILABLE') AS model_armor_failures_count
       FROM \`${this.finopsTable}\`
       WHERE event_ts >= @sinceTs
     `;
@@ -2742,6 +3186,8 @@ export class BigQueryTelemetryService {
       p95TtftMs: toOptNum(r.p95_ttft_ms),
       avgBudgetCheckMs: toOptNum(r.avg_budget_check_ms),
       avgModelArmorMs: toOptNum(r.avg_model_armor_ms),
+      modelArmorChecksCount: Math.round(toNum(r.model_armor_checks_count)),
+      modelArmorFailuresCount: Math.round(toNum(r.model_armor_failures_count)),
       authMethodCounts,
     };
   }
@@ -2762,7 +3208,7 @@ export class BigQueryTelemetryService {
     }
 
     const projectId = this.finopsTable.split('.')[0];
-    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
@@ -2770,6 +3216,14 @@ export class BigQueryTelemetryService {
         parameterValue: { value: filter.sinceIso },
       },
     ];
+    if (filter.untilIso) {
+      clauses.push('event_ts < @untilTs');
+      params.push({
+        name: 'untilTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.untilIso },
+      });
+    }
     if (filter.orgId) {
       clauses.push('org_id = @orgId');
       params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
@@ -2791,11 +3245,11 @@ export class BigQueryTelemetryService {
       params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = @clientSurface');
+      clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
       params.push({
         name: 'clientSurface',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: filter.clientSurface },
+        parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
       });
     }
 
@@ -2810,6 +3264,7 @@ export class BigQueryTelemetryService {
         SUM(IF(COALESCE(input_tokens, 0) > 200000, COALESCE(estimated_usd, 0), 0)) AS over_200k_usd,
         COUNTIF(COALESCE(input_tokens, 0) > 272000) AS over_272k_reqs,
         SUM(IF(COALESCE(input_tokens, 0) > 272000, COALESCE(estimated_usd, 0), 0)) AS over_272k_usd,
+        SUM(COALESCE(estimated_usd, 0)) AS total_usd,
         COUNTIF(COALESCE(http_status, 200) = 400) AS s400,
         COUNTIF(COALESCE(http_status, 200) = 403) AS s403,
         COUNTIF(COALESCE(http_status, 200) = 429 OR (budget_action = 'BLOCK' AND COALESCE(http_status, 200) < 400)) AS s429,
@@ -2832,6 +3287,7 @@ export class BigQueryTelemetryService {
       over200kUsd: toNum(r.over_200k_usd),
       over272kRequests: Math.round(toNum(r.over_272k_reqs)),
       over272kUsd: toNum(r.over_272k_usd),
+      totalUsd: toNum(r.total_usd),
       status400Count: Math.round(toNum(r.s400)),
       status403Count: Math.round(toNum(r.s403)),
       status429Count: Math.round(toNum(r.s429)),
@@ -2887,6 +3343,14 @@ export class BigQueryTelemetryService {
         parameterValue: { value: String(limit) },
       },
     ];
+    if (filter.untilIso) {
+      clauses.push('event_ts < @untilTs');
+      params.push({
+        name: 'untilTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.untilIso },
+      });
+    }
     if (filter.orgId) {
       clauses.push('org_id = @orgId');
       params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
@@ -2908,11 +3372,11 @@ export class BigQueryTelemetryService {
       params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
     }
     if (filter.clientSurface) {
-      clauses.push('client_surface = @clientSurface');
+      clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
       params.push({
         name: 'clientSurface',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: filter.clientSurface },
+        parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
       });
     }
 
@@ -3078,7 +3542,7 @@ export class BigQueryTelemetryService {
       authMethod: toNullStr(r.auth_method),
       servedModel: toNullStr(r.served_model),
       toolName: toStr(r.tool_name, 'unknown_tool'),
-      toolCategory: (toStr(r.tool_category, 'other') as ToolCategory),
+      toolCategory: normalizeToolCategory(toStr(r.tool_category)),
       mcpServer: toNullStr(r.mcp_server),
       stepType: toNullStr(r.step_type),
       status: (toStr(r.status, 'DONE') as ToolExecutionStatus),

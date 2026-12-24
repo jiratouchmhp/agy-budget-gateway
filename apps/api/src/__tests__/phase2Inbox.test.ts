@@ -468,7 +468,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     // - >3 people without pending requests collapsed into 1 grouped item linking to /people?status=near_cap
     const groupedPeople = orgBody.items.find((i) => i.id === 'budget:people');
     expect(groupedPeople).toBeDefined();
-    expect(groupedPeople!.title).toMatch(/^\d+ people passed a limit on their own budget$/);
+    expect(groupedPeople!.title).toMatch(/^\d+ people passed a limit$/);
     expect(groupedPeople!.openPath).toBe('/people?status=near_cap');
 
     // - People who already have an open request (Jordan Kim, Maya Lin) are excluded from budget alerts
@@ -715,7 +715,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     const res4 = (await built.app.inject({ method: 'GET', url: '/api/v1/inbox?kind=budget' })).json() as InboxResponse;
     expect(res4.counts.budget).toBe(1);
     expect(res4.items[0].id).toBe('budget:people');
-    expect(res4.items[0].title).toBe('4 people passed a limit on their own budget');
+    expect(res4.items[0].title).toBe('4 people passed a limit');
     expect(res4.items[0].openPath).toBe('/people?status=near_cap');
 
     // Closing the grouped `budget:people` item closes all 4 alerts and is idempotent
@@ -943,6 +943,100 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(auditLogs.events.map((e) => e.targetId)).toEqual(
       expect.arrayContaining([budgetId, 'anm-close-test', secId]),
     );
+  });
+
+  it('closes routine findings together, and leaves blocked attacks, started cases and newer findings open', async () => {
+    const built = await startTestApp({ authMode: 'local_pilot', seedMode: 'demo' });
+    const { repo } = built.services;
+    const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    const add = (id: string, who: string, code: string, verdict: 'MASKED' | 'BLOCKED', minutes: number, buId: string = SEED_BU_IDS.platform) =>
+      repo.insertSocAuditEvent({
+        auditId: id,
+        requestId: `req-${id}`,
+        traceId: `trace-${id}`,
+        eventTs: at(minutes),
+        userEmail: `${who}@acme-fin.internal`,
+        buId,
+        teamId: SEED_TEAM_IDS.paymentsCore,
+        servedModel: 'gemini-4-hydrogen',
+        modelArmorVerdict: verdict,
+        detectedFindings: [code],
+        redactedPromptJson: '[]',
+        redactedResponseText: '',
+        clientIpHash: null,
+      });
+    const cookies = Object.fromEntries(
+      await Promise.all(
+        (['priya', 'elena', 'david', 'chloe', 'alex', 'sophia'] as const).map(async (name) => [
+          name,
+          await cookieFor(built, (await repo.getUser(SEED_USER_IDS[name]))!),
+        ]),
+      ),
+    ) as Record<string, string>;
+    const list = async (who: string, query = '?kind=security&pageSize=100') =>
+      (await built.app.inject({ method: 'GET', url: `/api/v1/inbox${query}`, headers: { cookie: cookies[who] } })).json() as InboxResponse;
+    const close = (who: string, payload: object) =>
+      built.app.inject({ method: 'POST', url: '/api/v1/inbox/close-routine', headers: { cookie: cookies[who] }, payload });
+
+    // Clear what the demo data brings, so that the counts below are exact.
+    await close('priya', { seenAt: new Date().toISOString() });
+
+    await add('rt-key-1', 'routine.one', 'API_KEY_SECRET', 'MASKED', 30);
+    await add('rt-key-2', 'routine.one', 'API_KEY_SECRET', 'MASKED', 20);
+    await add('rt-card', 'routine.two', 'CREDIT_CARD', 'MASKED', 25);
+    await add('rt-other-unit', 'routine.three', 'EMAIL_ADDRESS', 'MASKED', 25, SEED_BU_IDS.digital);
+    await add('rt-attack', 'attacker', 'PROMPT_INJECTION', 'BLOCKED', 25);
+    await add('rt-attack-masked', 'attacker.two', 'PROMPT_INJECTION', 'MASKED', 25);
+    await add('rt-mixed-1', 'mixed', 'API_KEY_SECRET', 'MASKED', 25);
+    await add('rt-mixed-2', 'mixed', 'API_KEY_SECRET', 'BLOCKED', 24);
+    await add('rt-started', 'started', 'US_SSN', 'MASKED', 25);
+    await repo.upsertSocTriage('rt-started', { triageStatus: 'investigating', updatedBy: 'someone@acme-fin.internal' });
+
+    const before = await list('priya');
+    expect(before.routine).toEqual({
+      items: 3,
+      records: 4,
+      types: expect.arrayContaining([
+        { code: 'API_KEY_SECRET', label: 'Masked API key', items: 1 },
+        { code: 'CREDIT_CARD', label: 'Masked card number', items: 1 },
+        { code: 'EMAIL_ADDRESS', label: 'Masked email address', items: 1 },
+      ]),
+    });
+    expect((await list('priya', '')).urgent).toBeGreaterThanOrEqual(2);
+    // People who may not close findings are not offered it, and the server refuses them.
+    for (const who of ['chloe', 'alex', 'sophia']) expect((await close(who, { seenAt: before.generatedAt })).statusCode).toBe(403);
+    expect((await list('sophia', '')).routine).toBeNull();
+    expect((await close('priya', {})).statusCode).toBe(400);
+
+    // A unit admin sees and closes their own unit only.
+    expect((await list('elena')).routine?.items).toBe(2);
+    const seenAt = at(22);
+    const partly = await close('elena', { seenAt, note: 'Weekly check' });
+    expect(partly.statusCode).toBe(200);
+    expect(partly.json()).toEqual({ ok: true, items: 2, closed: 2 });
+    // The prompt that came in after the list was read is still there.
+    expect((await list('elena')).routine).toMatchObject({ items: 1, records: 1 });
+
+    const all = await close('priya', { seenAt: new Date().toISOString() });
+    expect(all.json()).toEqual({ ok: true, items: 2, closed: 2 });
+    expect((await close('priya', { seenAt: new Date().toISOString() })).json()).toEqual({ ok: true, items: 0, closed: 0 });
+
+    const after = await list('priya');
+    expect(after.routine).toBeNull();
+    expect(after.items.map((i) => i.id)).toEqual(
+      expect.arrayContaining([
+        'security:attacker@acme-fin.internal:PROMPT_INJECTION',
+        'security:attacker.two@acme-fin.internal:PROMPT_INJECTION',
+        'security:mixed@acme-fin.internal:API_KEY_SECRET',
+        'security:started@acme-fin.internal:US_SSN',
+      ]),
+    );
+    const others = (r: InboxResponse) => [r.counts.request, r.counts.budget, r.counts.spend, r.counts.access];
+    expect(others(after)).toEqual(others(before));
+
+    const audit = await repo.listAdminAuditEvents({ action: 'inbox.close_routine', limit: 20 });
+    expect(audit.events[0].summary).toBe('Closed 2 routine findings (2 prompts) together');
+    expect(audit.events.some((e) => e.summary.includes('Weekly check') && e.buId === SEED_BU_IDS.platform)).toBe(true);
   });
 
   // -------------------------------------------------------------------------

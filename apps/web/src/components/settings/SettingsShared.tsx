@@ -1,9 +1,8 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect } from 'react';
+import { Lock } from 'lucide-react';
 import { cn } from '../../utils/cn';
-import { StatusTag } from '../StatusTag';
-import { Section } from '../ui/Page';
 
-/** Accessible on/off switch with calm hairline styling. */
+/** An on/off switch. The words next to it say what it does; `label` repeats them for screen readers. */
 export function ToggleSwitch({
   id,
   checked,
@@ -29,18 +28,22 @@ export function ToggleSwitch({
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={cn(
-        'relative inline-flex h-6 w-10 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
-        checked ? 'border-plot bg-plot' : 'border-line-strong bg-well',
-      )}
+      className="group inline-flex min-h-10 min-w-10 shrink-0 items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0 sm:min-w-0"
     >
       <span
         aria-hidden="true"
         className={cn(
-          'inline-block size-4 rounded-full bg-white shadow-xs transition-transform',
-          checked ? 'translate-x-5' : 'translate-x-0.5',
+          'inline-flex h-[22px] w-[38px] items-center rounded-full transition-colors duration-200',
+          checked ? 'bg-[var(--plot-fill)]' : 'bg-subtle',
         )}
-      />
+      >
+        <span
+          className={cn(
+            'inline-block size-[18px] rounded-full bg-white shadow-[0_1px_3px_rgb(0_0_0/0.3)] transition-transform duration-200 ease-smooth',
+            checked ? 'translate-x-[18px]' : 'translate-x-0.5',
+          )}
+        />
+      </span>
     </button>
   );
 }
@@ -58,107 +61,13 @@ export function useUnsavedChangesGuard(dirty: boolean) {
   }, [dirty]);
 }
 
-/** A hairline-separated settings section with optional per-section save action. */
-export function SettingsSection({
-  title,
-  hint,
-  dirty = false,
-  saving = false,
-  canEdit = true,
-  saveLabel = 'Save changes',
-  onSave,
-  onReset,
-  extraAction,
-  testId,
-  children,
-}: {
-  title: string;
-  hint?: string;
-  dirty?: boolean;
-  saving?: boolean;
-  canEdit?: boolean;
-  saveLabel?: string;
-  onSave?: () => void;
-  onReset?: () => void;
-  extraAction?: ReactNode;
-  testId?: string;
-  children: ReactNode;
-}) {
-  return (
-    <Section
-      title={title}
-      hint={hint}
-      testId={testId}
-      className="border-t border-line pt-7 first:border-t-0 first:pt-0"
-      action={
-        <div className="flex flex-wrap items-center gap-2">
-          {extraAction}
-          {canEdit && dirty ? <StatusTag label="Unsaved" tone="alert" /> : null}
-        </div>
-      }
-    >
-      <div className="space-y-4">
-        {children}
-        {canEdit && onSave ? (
-          <div className="flex flex-wrap items-center gap-2.5 pt-2">
-            <button
-              type="button"
-              disabled={saving || !dirty}
-              onClick={onSave}
-              className={cn(
-                'ledger-btn-secondary',
-                dirty && !saving && 'border-plot text-plot',
-              )}
-            >
-              {saving ? 'Saving…' : saveLabel}
-            </button>
-            {dirty && onReset ? (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={onReset}
-                className="ledger-btn-secondary text-mid"
-              >
-                Discard
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-    </Section>
-  );
-}
-
-/** Clean read-only hairline rows for viewers (never disabled gray inputs). */
-export function ReadOnlySettingRows({
-  rows,
-}: {
-  rows: ReadonlyArray<{ label: string; hint?: string; value: ReactNode }>;
-}) {
-  return (
-    <dl className="divide-y divide-line border-y border-line">
-      {rows.map((row) => (
-        <div
-          key={row.label}
-          className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1 py-3"
-        >
-          <dt className="min-w-0 flex-1">
-            <p className="text-body font-medium text-ink">{row.label}</p>
-            {row.hint ? <p className="mt-0.5 text-small text-muted">{row.hint}</p> : null}
-          </dt>
-          <dd className="text-right text-body font-medium text-ink">{row.value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
 export function ReadOnlyNotice({ message }: { message?: string }) {
   return (
     <p
       data-testid="ops-readonly-banner"
-      className="border-y border-line py-3 text-body text-mid"
+      className="flex items-center gap-2.5 rounded-xl border border-line bg-card px-4 py-3 text-body text-mid shadow-ledger"
     >
+      <Lock className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
       {message ?? 'Read-only view. Organization administrators can change these settings.'}
     </p>
   );

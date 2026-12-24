@@ -1,3 +1,4 @@
+import { MotionConfig } from 'framer-motion';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getRoleCapabilities,
@@ -27,6 +28,8 @@ import { ErrorBanner, LoadingLedger } from './components/PageState';
 import { MobileTopBar, Sidebar } from './components/Sidebar';
 import { ThemeProvider } from './components/ThemeProvider';
 import { ToastProvider, useToast } from './components/ToastProvider';
+import { assignUnitColors } from './components/ui/colors';
+import { PageBarSlot } from './components/ui/PageBar';
 import {
   clearDeviceApproval,
   readDeviceApproval,
@@ -43,6 +46,7 @@ import {
   type Route,
 } from './routes';
 import { SessionContext, type Session } from './session';
+import { cn } from './utils/cn';
 import { setActiveDisplayCurrency } from './utils/format';
 
 const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
@@ -122,7 +126,7 @@ class PageErrorBoundary extends React.Component<
   render() {
     if (this.state.message === null) return this.props.children;
     return (
-      <div role="alert" className="border-y border-line py-6">
+      <div role="alert" className="ledger-surface p-6">
         <h1 className="text-title font-semibold text-ink">This page stopped working</h1>
         <p className="mt-1 max-w-[72ch] text-body text-mid">
           Nothing was changed. Load it again, and if it still fails, send your administrator this
@@ -159,6 +163,7 @@ function Console() {
   const [inboxSettled, setInboxSettled] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [pageBarSlot, setPageBarSlot] = useState<HTMLElement | null>(null);
 
   const load = useCallback(async (showSpinner: boolean) => {
     if (showSpinner) setBooting(true);
@@ -221,7 +226,9 @@ function Console() {
   const reloadTree = useCallback(async () => {
     setTreeError(null);
     try {
-      setTree(await getHierarchy({ includeUsers: false }));
+      const next = await getHierarchy({ includeUsers: false });
+      assignUnitColors(next);
+      setTree(next);
     } catch (err) {
       setTreeError(err instanceof Error ? err.message : 'Units and teams could not be loaded.');
     }
@@ -456,12 +463,18 @@ function Console() {
             onSignOut={() => void handleSignOut()}
             signingOut={signingOut}
           />
-          <main id="main" className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-8 lg:px-11 lg:py-8">
-            <PageErrorBoundary key={`${allowedRoute.page}/${allowedRoute.view ?? ''}`}>
-              <Suspense fallback={<LoadingLedger rows={4} />}>
-                <PageOutlet page={allowedRoute.page} />
-              </Suspense>
-            </PageErrorBoundary>
+          <main id="main" className="app-main flex min-w-0 flex-1 flex-col">
+            {/* `PageBar` puts itself here, so it can reach from edge to edge and stay in view. */}
+            <div ref={setPageBarSlot} className={cn('z-20 lg:sticky', usesConsole ? 'lg:top-0' : 'lg:top-14')} />
+            <div className="mx-auto w-full max-w-[1360px] flex-1 px-4 pt-[18px] pb-10 sm:px-7 lg:pt-[22px] lg:pb-12">
+              <PageBarSlot.Provider value={pageBarSlot}>
+                <PageErrorBoundary key={`${allowedRoute.page}/${allowedRoute.view ?? ''}`}>
+                  <Suspense fallback={<LoadingLedger rows={4} />}>
+                    <PageOutlet page={allowedRoute.page} />
+                  </Suspense>
+                </PageErrorBoundary>
+              </PageBarSlot.Provider>
+            </div>
           </main>
         </div>
         {usesConsole ? (
@@ -482,11 +495,13 @@ function Console() {
 export function App() {
   return (
     <ThemeProvider>
-      <ToastProvider>
-        <RouterProvider>
-          <Console />
-        </RouterProvider>
-      </ToastProvider>
+      <MotionConfig reducedMotion="user">
+        <ToastProvider>
+          <RouterProvider>
+            <Console />
+          </RouterProvider>
+        </ToastProvider>
+      </MotionConfig>
     </ThemeProvider>
   );
 }

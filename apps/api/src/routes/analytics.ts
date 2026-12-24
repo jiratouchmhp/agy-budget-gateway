@@ -15,6 +15,7 @@ import {
   getMonthFraction,
   isFirstPartyModel,
   microUsdToUsd,
+  normalizeClientSurface,
   resolveModelAlias,
   resolvePersonBudgetStatus,
   type AdoptionFunnelStage,
@@ -63,11 +64,12 @@ import {
   makeFallbackPolicy,
   parseOrReply,
   recordAdminAudit,
+  resolveReportScope,
   type AppServices,
 } from './context.js';
 import { listMergedBudgetAlerts } from './logs.js';
 
-function isInternalPreFlightProbe(
+export function isInternalPreFlightProbe(
   bucket: Pick<UsageAnalyticsBucketRow, 'servedModel' | 'requestedModel' | 'clientSurface'>,
 ): boolean {
   const served = (bucket.servedModel || '').trim().toLowerCase();
@@ -80,7 +82,10 @@ function isInternalPreFlightProbe(
   );
 }
 
-function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEntry>): ModelProvider {
+export function inferProvider(
+  modelId: string,
+  catalogById: Map<string, ModelCatalogEntry>,
+): ModelProvider {
   const resolved = resolveModelAlias(modelId);
   const fromCatalog = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
   if (fromCatalog) return fromCatalog.provider;
@@ -90,6 +95,29 @@ function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEnt
   if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
   if (lower.includes('grok')) return 'xai';
   return 'google';
+}
+
+/**
+ * Clients write their name in more than one way (`vscode`, `vscode-ext`). Returns a function that
+ * gives every spelling of an app the one used most, so the app has a single row in each report.
+ */
+function groupAppSpellings(
+  buckets: ReadonlyArray<Pick<UsageAnalyticsBucketRow, 'clientSurface' | 'requestCount'>>,
+): (clientSurface: string) => string {
+  const requests = new Map<string, number>();
+  for (const b of buckets) {
+    const spelling = b.clientSurface || 'antigravity';
+    requests.set(spelling, (requests.get(spelling) ?? 0) + b.requestCount);
+  }
+  const mostUsed = new Map<string, string>();
+  for (const [spelling] of [...requests].sort((a, b) => b[1] - a[1])) {
+    const app = normalizeClientSurface(spelling);
+    if (!mostUsed.has(app)) mostUsed.set(app, spelling);
+  }
+  return (clientSurface) => {
+    const spelling = clientSurface || 'antigravity';
+    return mostUsed.get(normalizeClientSurface(spelling)) ?? spelling;
+  };
 }
 
 function isGcpBillingReconciledModel(
@@ -242,6 +270,11 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       timeZone,
     );
 
+    const isHistorical = rangeEndDate < todayDate;
+    const sevenDaysAgoDate = addDaysToDateKey(todayDate, -6);
+    const twentyEightDaysAgoDate = addDaysToDateKey(todayDate, -27);
+    const twentyEightDaysSinceIso = getLocalMidnightIsoInTz(twentyEightDaysAgoDate, timeZone);
+
     // Exact UTC 7-day window for GCP Cloud Billing export reconciliation (independent of org local timezone)
     const utcTodayKey = getUtcDateKey(now);
     const [uy, um, ud] = utcTodayKey.split('-').map(Number);
@@ -253,13 +286,17 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const utc7StartDate = utc7DayKeys[0];
     const utc7SinceIso = `${utc7StartDate}T00:00:00.000Z`;
 
-    const fetchSinceIso = [
-      sinceIso,
-      previousSinceIso,
-      monthStartIso,
-      forecastSinceIso,
-      utc7SinceIso,
-    ].sort()[0];
+    const fetchSinceIso = isHistorical
+      ? [sinceIso, previousSinceIso].sort()[0]
+      : [
+          sinceIso,
+          previousSinceIso,
+          monthStartIso,
+          forecastSinceIso,
+          utc7SinceIso,
+          twentyEightDaysSinceIso,
+        ].sort()[0];
+    const fetchUntilIso = isHistorical ? untilIso : undefined;
 
     const needsUsersInTree =
       query.scopeType === 'team' ||
@@ -267,14 +304,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       authUser?.role === 'developer' ||
       authUser?.role === 'team_manager';
 
-    const [tree, catalog, allActiveOrgUsers] = await Promise.all([
+    const [tree, catalog, allOrgUsers] = await Promise.all([
       buildHierarchyTree(services, {
         includeUsers: needsUsersInTree,
         authUser,
       }),
       services.repo.listModels(),
-      services.repo.listUsers({ status: 'active' }),
+      services.repo.listUsers(),
     ]);
+    const allActiveOrgUsers = allOrgUsers.filter((u) => u.status === 'active');
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
@@ -297,98 +335,24 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       ),
     );
 
-    // Resolve effective scope with strict role-based isolation
-    let scopeType: ScopeType;
-    let scopeId: string;
-
-    if (authUser?.role === 'developer') {
-      if (
-        (query.scopeType && query.scopeType !== 'user') ||
-        (query.scopeId && query.scopeId !== authUser.userId)
-      ) {
-        return reply.code(403).send({
-          error: 'Developers can only view their own token usage analytics',
-          code: 'FORBIDDEN_USER_SCOPE',
-        });
-      }
-      scopeType = 'user';
-      scopeId = authUser.userId;
-    } else if (authUser?.role === 'team_manager') {
-      const requestedType = query.scopeType ?? 'team';
-      const requestedId = query.scopeId ?? authUser.teamId;
-      if (requestedType === 'org' || requestedType === 'bu') {
-        return reply.code(403).send({
-          error: 'Team managers can only view usage analytics for their own team and team members',
-          code: 'FORBIDDEN_TEAM_SCOPE',
-        });
-      }
-      if (requestedType === 'team' && requestedId !== authUser.teamId) {
-        return reply.code(403).send({
-          error: 'Team managers cannot inspect another team usage analytics',
-          code: 'FORBIDDEN_TEAM_SCOPE',
-        });
-      }
-      if (requestedType === 'user') {
-        const targetUser = userById.get(requestedId);
-        if (!targetUser || targetUser.teamId !== authUser.teamId) {
-          return reply.code(403).send({
-            error: 'Team managers can only inspect users belonging to their own team',
-            code: 'FORBIDDEN_TEAM_SCOPE',
-          });
-        }
-      }
-      scopeType = requestedType;
-      scopeId = requestedId;
-    } else if (authUser?.role === 'bu_admin') {
-      const requestedType = query.scopeType ?? 'bu';
-      const requestedId = query.scopeId ?? authUser.buId;
-      if (requestedType === 'org') {
-        scopeType = 'bu';
-        scopeId = authUser.buId;
-      } else if (requestedType === 'bu') {
-        if (requestedId !== authUser.buId) {
-          return reply.code(403).send({
-            error: 'BU admins can only view usage analytics for their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
-          });
-        }
-        scopeType = 'bu';
-        scopeId = authUser.buId;
-      } else if (requestedType === 'team') {
-        const targetTeam = teamById.get(requestedId);
-        if (!targetTeam || targetTeam.buId !== authUser.buId) {
-          return reply.code(403).send({
-            error: 'BU admins can only inspect teams belonging to their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
-          });
-        }
-        scopeType = 'team';
-        scopeId = requestedId;
-      } else {
-        const targetUser = userById.get(requestedId);
-        if (!targetUser || targetUser.buId !== authUser.buId) {
-          return reply.code(403).send({
-            error: 'BU admins can only inspect users belonging to their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
-          });
-        }
-        scopeType = 'user';
-        scopeId = requestedId;
-      }
-    } else {
-      scopeType = query.scopeType ?? 'org';
-      if (query.scopeId) {
-        scopeId = query.scopeId;
-      } else if (scopeType === 'org') {
-        scopeId = primaryOrg?.orgId ?? 'org-enterprise';
-      } else if (scopeType === 'bu') {
-        scopeId = primaryOrg?.businessUnits[0]?.buId ?? '';
-      } else if (scopeType === 'team') {
-        scopeId = primaryOrg?.businessUnits[0]?.teams[0]?.teamId ?? '';
-      } else {
-        scopeId = primaryOrg?.businessUnits[0]?.teams[0]?.users[0]?.userId ?? '';
-      }
+    const firstUnit = primaryOrg?.businessUnits[0];
+    const scope = resolveReportScope(query, authUser, {
+      teamBuId: (teamId) => teamById.get(teamId)?.buId,
+      person: (userId) => userById.get(userId),
+      defaultScopeId: (type) =>
+        type === 'org'
+          ? (primaryOrg?.orgId ?? 'org-enterprise')
+          : type === 'bu'
+            ? (firstUnit?.buId ?? '')
+            : type === 'team'
+              ? (firstUnit?.teams[0]?.teamId ?? '')
+              : (firstUnit?.teams[0]?.users[0]?.userId ?? ''),
+    });
+    if (!scope.allowed) {
+      return reply.code(403).send({ error: scope.error, code: scope.code });
     }
+    const { scopeType } = scope;
+    let { scopeId } = scope;
 
     // Resolve selected scope metadata (name, budget cap, LiteLLM rate limits)
     let scopeName = scopeId;
@@ -468,12 +432,13 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       clientSurface: query.clientSurface || undefined,
     };
 
-    const scopedActiveUsers = allActiveOrgUsers.filter((u) => {
+    const scopedAllUsers = allOrgUsers.filter((u) => {
       if (scopeType === 'user') return u.userId === scopeId;
       if (scopeType === 'team') return u.teamId === scopeId;
       if (scopeType === 'bu') return u.buId === scopeId;
       return true;
     });
+    const scopedActiveUsers = scopedAllUsers.filter((u) => u.status === 'active');
 
     const billingExportTable = (
       opsSettings.bqBillingExportTable ||
@@ -545,13 +510,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       fetchUnifiedTelemetry({
         services,
         opsSettings,
-        users: scopedActiveUsers,
+        users: scopedAllUsers,
         catalog,
         primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
         source: query.source,
         windowKeys: dayKeys,
         fetchSinceIso,
+        fetchUntilIso,
         hourlySinceIso: sinceIso,
+        hourlyUntilIso: untilIso,
         filter: bucketFilter,
         providerFilter: query.provider,
         allowOrgWideLitellm,
@@ -647,6 +614,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     let blockedCount = 0;
     let frontierSpendUsd = 0;
     const activeUsers = new Set<string>();
+    const activeUsers7d = new Set<string>();
+    const activeUsers28d = new Set<string>();
     const activeUsersByBu = new Map<string, Set<string>>();
     const activeUsersByTeam = new Map<string, Set<string>>();
     const userWindowSpend = new Map<string, number>();
@@ -696,11 +665,21 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
             ? 'user'
             : 'surface';
 
+    const appSpelling = groupAppSpellings(filteredBuckets);
+
     for (const b of filteredBuckets) {
       const calc = computeUsageCost(b, catalogById);
 
       if (b.usageDate >= monthStartDate && b.usageDate <= todayDate) {
         mtdSpendUsd += calc.totalUsd;
+      }
+      if (!isHistorical && b.userId) {
+        if (b.usageDate >= sevenDaysAgoDate && b.usageDate <= todayDate) {
+          activeUsers7d.add(b.userId);
+        }
+        if (b.usageDate >= twentyEightDaysAgoDate && b.usageDate <= todayDate) {
+          activeUsers28d.add(b.userId);
+        }
       }
       spendByDay.set(b.usageDate, (spendByDay.get(b.usageDate) ?? 0) + calc.totalUsd);
 
@@ -768,7 +747,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       mEntry.requestCount += b.requestCount;
       modelMap.set(resolvedModel, mEntry);
 
-      const surfKey = b.clientSurface || 'antigravity';
+      const surfKey = appSpelling(b.clientSurface);
       const sEntry = surfaceMap.get(surfKey) ?? { requestCount: 0, totalTokens: 0, totalUsd: 0 };
       sEntry.requestCount += b.requestCount;
       sEntry.totalTokens += calc.totalTokens;
@@ -1211,6 +1190,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const scopedActiveUserIds = new Set(scopedActiveUsers.map((u) => u.userId));
     const provisionedUsersCount = scopedActiveUsers.length;
     const activeProvisionedUsersCount = countProvisionedActive(activeUsers, scopedActiveUserIds);
+    const activeProvisionedUsers7dCount = countProvisionedActive(activeUsers7d, scopedActiveUserIds);
+    const activeProvisionedUsers28dCount = countProvisionedActive(activeUsers28d, scopedActiveUserIds);
     const adoptionRatePct =
       provisionedUsersCount > 0
         ? Number((Math.min(100, (activeProvisionedUsersCount / provisionedUsersCount) * 100)).toFixed(1))
@@ -1340,12 +1321,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const rawDistribution = SPEND_BUCKET_DEFS.map((def) => {
       let count = 0;
       for (const u of scopedActiveUsers) {
+        const isActiveInPeriod = activeUsers.has(u.userId);
         const sp = userWindowSpend.get(u.userId) ?? 0;
         if (def.maxUsd === 0) {
-          if (sp === 0) count += 1;
+          if (!isActiveInPeriod) count += 1;
+        } else if (def.id === '1_10') {
+          if (isActiveInPeriod && sp < (def.maxUsd ?? 10)) count += 1;
         } else if (def.maxUsd === null) {
-          if (sp >= def.minUsd) count += 1;
-        } else if (sp >= def.minUsd && sp < def.maxUsd) {
+          if (isActiveInPeriod && sp >= def.minUsd) count += 1;
+        } else if (isActiveInPeriod && sp >= def.minUsd && sp < def.maxUsd) {
           count += 1;
         }
       }
@@ -1729,6 +1713,12 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       adoption: {
         provisionedUsersCount,
         activeUsersCount: activeProvisionedUsersCount,
+        ...(isHistorical
+          ? {}
+          : {
+              activeUsers7dCount: activeProvisionedUsers7dCount,
+              activeUsers28dCount: activeProvisionedUsers28dCount,
+            }),
         adoptionRatePct,
         medianSpendPerActiveUserUsd,
         avgSpendPerActiveUserUsd: Number(avgSpendPerActiveUserUsd.toFixed(2)),
@@ -1794,7 +1784,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const billingCycleStartDay = normalizeBillingCycleStartDay(
       opsSettings.billingCycleStartDay ?? 1,
     );
-    const { sinceIso, dayKeys, rangeStartDate, rangeEndDate } = resolveUsageWindow(
+    const { sinceIso, untilIso, dayKeys, rangeStartDate, rangeEndDate } = resolveUsageWindow(
       query,
       now,
       timeZone,
@@ -1863,6 +1853,9 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       source: query.source,
       windowKeys: dayKeys,
       fetchSinceIso: sinceIso,
+      fetchUntilIso: untilIso,
+      includeHeatmap: false,
+      includeHourly: false,
       hourlySinceIso: sinceIso,
       filter: bucketFilter,
       providerFilter: query.provider,
@@ -2115,7 +2108,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       opsSettings.billingCycleStartDay ?? 1,
     );
     const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
-    const { sinceIso, dayKeys, rangeStartDate, rangeEndDate } = resolveUsageWindow(
+    const { sinceIso, untilIso, dayKeys, rangeStartDate, rangeEndDate } = resolveUsageWindow(
       query,
       now,
       timeZone,
@@ -2180,68 +2173,37 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const policyByKey = new Map(allPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
 
-    // Enforce strict RBAC scoping for team_manager and bu_admin
-    let scopeType: ScopeType = query.scopeType ?? 'org';
-    let scopeId = query.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
-    let clamped = false;
-
-    if (authUser?.role === 'team_manager') {
-      if (!query.scopeType || query.scopeType === 'org' || query.scopeType === 'bu') {
-        scopeType = 'team';
-        scopeId = authUser.teamId;
-        clamped = true;
-      } else if (scopeType === 'team' && scopeId !== authUser.teamId) {
-        reply.code(403).send({
-          error: 'Team managers can only view top spenders for their own team',
-          code: 'FORBIDDEN_TEAM_SCOPE',
-        });
-        return null;
-      } else if (scopeType === 'user') {
-        const target = userById.get(scopeId);
-        if (!target || target.teamId !== authUser.teamId) {
-          reply.code(403).send({
-            error: 'Team managers can only inspect users within their own team',
-            code: 'FORBIDDEN_TEAM_SCOPE',
-          });
-          return null;
-        }
-      }
-    } else if (authUser?.role === 'bu_admin') {
-      if (!query.scopeType || query.scopeType === 'org') {
-        scopeType = 'bu';
-        scopeId = authUser.buId;
-        clamped = true;
-      } else if (scopeType === 'bu' && scopeId !== authUser.buId) {
-        reply.code(403).send({
-          error: 'BU admins can only view top spenders for their own business unit',
-          code: 'FORBIDDEN_BU_SCOPE',
-        });
-        return null;
-      } else if (scopeType === 'team') {
-        const tm = teamById.get(scopeId);
-        if (!tm || tm.buId !== authUser.buId) {
-          reply.code(403).send({
-            error: 'BU admins can only inspect teams within their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
-          });
-          return null;
-        }
-      } else if (scopeType === 'user') {
-        const target = userById.get(scopeId);
-        if (!target || target.buId !== authUser.buId) {
-          reply.code(403).send({
-            error: 'BU admins can only inspect users within their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
-          });
-          return null;
-        }
-      }
-    } else if (!query.scopeId) {
-      if (scopeType === 'org') scopeId = primaryOrg?.orgId ?? 'org-enterprise';
-      else if (scopeType === 'bu') scopeId = bus[0]?.buId ?? '';
-      else if (scopeType === 'team') scopeId = teams[0]?.teamId ?? '';
-      else scopeId = allUsers[0]?.userId ?? '';
+    const scope = resolveReportScope(
+      query,
+      authUser,
+      {
+        teamBuId: (teamId) => teamById.get(teamId)?.buId,
+        person: (userId) => userById.get(userId),
+        defaultScopeId: (type) =>
+          type === 'org'
+            ? (primaryOrg?.orgId ?? 'org-enterprise')
+            : type === 'bu'
+              ? (bus[0]?.buId ?? '')
+              : type === 'team'
+                ? (teams[0]?.teamId ?? '')
+                : (allUsers[0]?.userId ?? ''),
+      },
+      {
+        widerThanTeam: 'narrow',
+        messages: {
+          otherTeam: 'Team managers can only view top spenders for their own team',
+          personOutsideTeam: 'Team managers can only inspect users within their own team',
+          otherUnit: 'BU admins can only view top spenders for their own business unit',
+          teamOutsideUnit: 'BU admins can only inspect teams within their own business unit',
+          personOutsideUnit: 'BU admins can only inspect users within their own business unit',
+        },
+      },
+    );
+    if (!scope.allowed) {
+      reply.code(403).send({ error: scope.error, code: scope.code });
+      return null;
     }
+    const { scopeType, scopeId, narrowed: clamped } = scope;
 
     let scopeName = scopeId;
     if (scopeType === 'org') {
@@ -2288,16 +2250,28 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       }
       return true;
     });
+    const scopedAllUsers = allUsers.filter((u) => {
+      if (!inScope(u.buId, u.teamId, u.userId)) return false;
+      const emailKey = u.email?.trim().toLowerCase();
+      if (emailKey) {
+        const canonical = userByEmailLower.get(emailKey);
+        if (canonical && canonical.userId !== u.userId) return false;
+      }
+      return true;
+    });
 
     const unified = await fetchUnifiedTelemetry({
       services,
       opsSettings,
-      users: scopedActiveUsers,
+      users: scopedAllUsers,
       catalog,
       primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
       source: query.source,
       windowKeys: dayKeys,
       fetchSinceIso: sinceIso,
+      fetchUntilIso: untilIso,
+      includeHeatmap: false,
+      includeHourly: false,
       hourlySinceIso: sinceIso,
       filter: {
         orgId: scopeType === 'org' ? scopeId : undefined,
@@ -2375,7 +2349,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     }
 
     const candidateUserIds = new Set<string>([
-      ...scopedActiveUsers.map((u) => u.userId),
+      ...scopedAllUsers.map((u) => u.userId),
       ...aggByUser.keys(),
     ]);
 
@@ -2536,6 +2510,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const totalRequests = rankedRows.reduce((sum, r) => sum + r.requestCount, 0);
     const totalTokens = rankedRows.reduce((sum, r) => sum + r.totalTokens, 0);
     const activeUsersCount = rankedRows.filter((r) => r.requestCount > 0 || r.spendUsd > 0).length;
+    const usersWithSpendCount = rankedRows.filter((r) => r.spendUsd > 0).length;
+    const inactiveUsersCount = rankedRows.filter((r) => r.userStatus !== 'active').length;
 
     return {
       rows: rankedRows,
@@ -2563,6 +2539,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
           totalRequests,
           totalTokens,
           activeUsersCount,
+          usersWithSpendCount,
+          inactiveUsersCount,
         },
       },
     };

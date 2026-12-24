@@ -1,423 +1,212 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { DisplayCurrency, ToolCategory, ToolTelemetrySource } from '@agy/shared';
+import { useEffect, useMemo, useState } from 'react';
+import { TOOL_CATEGORY_LABELS, type ToolCategory, type ToolTelemetrySource } from '@agy/shared';
 import {
   buildToolAnalyticsExportCsvUrl,
   buildUsageExportCsvUrl,
+  getFinOpsEfficiency,
   getToolUsageAnalytics,
   getUsageAnalytics,
-  type ExtendedTokenUsageAnalyticsResponse,
-  type ExtendedToolUsageAnalyticsResponse,
+  type ToolAnalyticsParams,
+  type UsageAnalyticsParams,
 } from '../api/client';
-import {
-  AdoptionPeopleView,
-  type ActiveWindowSnapshot,
-} from '../components/adoption/AdoptionPeopleView';
-import { AdoptionToolsView } from '../components/adoption/AdoptionToolsView';
+import { getSeries } from '../api/series';
+import type { ActiveWindow } from '../components/adoption/activeWindow';
+import { PeopleView } from '../components/adoption/PeopleView';
+import { ToolsView, type ToolSort } from '../components/adoption/ToolsView';
+import { getTodayDateKeyInTz } from '../components/finops/finopsFormat';
+import { useRequest } from '../components/finops/useRequest';
+import { Card, Grid } from '../components/ui/Card';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
-import { LoadError, PageHeader, Skeleton, ViewTabs } from '../components/ui/Page';
-import { ScopeBar, usePeriod, useScope } from '../components/ui/ScopeBar';
+import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
+import { PageBar } from '../components/ui/PageBar';
+import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
 import { activeView, allowedViews } from '../routes';
 import { useSession } from '../session';
 
-/** Computes an inclusive 28-day UTC date window (`YYYY-MM-DD`). */
-function last28DaysWindow(): { from: string; to: string } {
-  const now = new Date();
-  const to = now.toISOString().slice(0, 10);
-  const fromDate = new Date(now.getTime() - 27 * 86_400_000);
-  const from = fromDate.toISOString().slice(0, 10);
-  return { from, to };
-}
+export type ChildSort = NonNullable<UsageAnalyticsParams['childSort']>;
 
-async function fetch28DayUsageSnapshot(
-  scopeType: string,
-  scopeId: string,
-  signal: AbortSignal,
-): Promise<ActiveWindowSnapshot | null> {
-  const { from, to } = last28DaysWindow();
-  const params = new URLSearchParams({
-    scopeType,
-    scopeId,
-    range: 'custom',
-    from,
-    to,
-    childPageSize: '1',
-  });
-  const res = await fetch(`/api/v1/analytics/usage?${params.toString()}`, {
-    credentials: 'include',
-    headers: { Accept: 'application/json' },
-    signal,
-  });
-  if (!res.ok) return null;
-  const body = (await res.json()) as ExtendedTokenUsageAnalyticsResponse;
-  if (!body.adoption) return null;
-  return {
-    activeUsers: body.adoption.activeUsersCount,
-    provisionedUsers: body.adoption.provisionedUsersCount,
-    adoptionRatePct: body.adoption.adoptionRatePct,
-  };
-}
+const SOURCES: readonly string[] = ['gateway_wire', 'client_otlp'] satisfies ToolTelemetrySource[];
 
 export function AdoptionPage() {
-  const { route, navigate } = useRoute();
-  const { access, can, capabilities } = useSession();
+  const { route, navigate, setParams } = useRoute();
+  const { access, can } = useSession();
   const scope = useScope();
   const period = usePeriod();
-
-  const view = activeView(route) ?? 'people';
   const scopeType = scope?.scopeType;
   const scopeId = scope?.scopeId;
-  const range = period.range;
-  const month = period.month;
+  const { range } = period;
+  const month = period.month ?? undefined;
+  const tools = (activeView(route) ?? 'people') === 'tools';
 
-  // People view state
-  const [usage, setUsage] = useState<ExtendedTokenUsageAnalyticsResponse | null>(null);
-  const [loadingUsage, setLoadingUsage] = useState(true);
-  const [usageError, setUsageError] = useState<string | null>(null);
-  const [active7d, setActive7d] = useState<ActiveWindowSnapshot | null>(null);
-  const [active28d, setActive28d] = useState<ActiveWindowSnapshot | null>(null);
-  const [windowsLoading, setWindowsLoading] = useState(false);
+  // Search and filters live in the address. The order and the page of a table do not.
+  const search = route.params.q ?? '';
+  const category = route.params.kind && route.params.kind in TOOL_CATEGORY_LABELS ? (route.params.kind as ToolCategory) : 'all';
+  const source = route.params.source && SOURCES.includes(route.params.source) ? (route.params.source as ToolTelemetrySource) : 'all';
+  const [childSort, setChildSort] = useState<ChildSort>('spend_desc');
+  const [toolSort, setToolSort] = useState<ToolSort>('invocations_desc');
+  const [pageSize, setPageSize] = useState(25);
+  const listKey = JSON.stringify([tools, scopeType, scopeId, range, month, search, category, source, childSort, toolSort, pageSize]);
+  const [paging, setPaging] = useState({ listKey, page: 1 });
+  const page = paging.listKey === listKey ? paging.page : 1;
+  const setPage = (next: number) => setPaging({ listKey, page: next });
 
-  const [childSearch, setChildSearch] = useState('');
-  const [childSort, setChildSort] = useState<
-    'spend_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc'
-  >('spend_desc');
-  const [childPage, setChildPage] = useState(1);
-  const [childPageSize, setChildPageSize] = useState(25);
-
-  // Tools view state
-  const [toolsData, setToolsData] = useState<ExtendedToolUsageAnalyticsResponse | null>(null);
-  const [loadingTools, setLoadingTools] = useState(true);
-  const [toolsError, setToolsError] = useState<string | null>(null);
-  const [toolCategory, setToolCategory] = useState<'all' | ToolCategory>('all');
-  const [toolSource, setToolSource] = useState<'all' | ToolTelemetrySource>('all');
-  const [toolSearch, setToolSearch] = useState('');
-  const [toolSort, setToolSort] = useState<
-    'invocations_desc' | 'spend_desc' | 'error_rate_desc' | 'latency_desc' | 'name_asc'
-  >('invocations_desc');
-  const [toolPage, setToolPage] = useState(1);
-  const [toolPageSize, setToolPageSize] = useState(25);
-
-  const [reloadTick, setReloadTick] = useState(0);
-
-  const displayCurrency: DisplayCurrency = capabilities.displayCurrency ?? 'USD';
-  const exchangeRateToUsd =
-    typeof capabilities.exchangeRateToUsd === 'number' &&
-    Number.isFinite(capabilities.exchangeRateToUsd) &&
-    capabilities.exchangeRateToUsd > 0
-      ? capabilities.exchangeRateToUsd
-      : 1;
-
-  // Reset pagination when scope or period changes.
+  // A filter of one view means nothing on the other one.
   useEffect(() => {
-    setChildPage(1);
-    setToolPage(1);
-  }, [scopeType, scopeId, range, month]);
+    if (!tools && (route.params.kind || route.params.source)) setParams({ kind: undefined, source: undefined });
+  }, [tools, route.params.kind, route.params.source, setParams]);
 
-  // People view: main usage analytics (once per visit / filter change).
-  useEffect(() => {
-    if (view !== 'people' || !scopeType || !scopeId) return;
-    const controller = new AbortController();
-    setLoadingUsage(true);
-    setUsageError(null);
-    getUsageAnalytics(
-      {
-        scopeType,
-        scopeId,
-        range,
-        month: month ?? undefined,
-        childSearch: childSearch.trim() || undefined,
-        childSort,
-        childPage,
-        childPageSize,
-      },
-      { signal: controller.signal },
-    )
-      .then((res) => {
-        setUsage(res);
-        // Reuse 7d window directly when the main period already IS 7d so we never double-fetch.
-        if (range === '7d' && !month && res.adoption) {
-          setActive7d({
-            activeUsers: res.adoption.activeUsersCount,
-            provisionedUsers: res.adoption.provisionedUsersCount,
-            adoptionRatePct: res.adoption.adoptionRatePct,
-          });
-        }
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setUsageError(err instanceof Error ? err.message : 'Adoption data could not be loaded.');
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingUsage(false);
-      });
-    return () => controller.abort();
-  }, [
-    view,
-    scopeType,
-    scopeId,
-    range,
-    month,
-    childSearch,
-    childSort,
-    childPage,
-    childPageSize,
-    reloadTick,
-  ]);
+  const base = { scopeType, scopeId, range, month };
+  const people = !tools && scopeId ? scopeId : null;
+  const group = scopeType === 'user' ? null : people;
 
-  // People view: 7-day and 28-day active people snapshots (keyed only on scope, never on pagination).
-  useEffect(() => {
-    if (view !== 'people' || !scopeType || !scopeId || scopeType === 'user') return;
-    const controller = new AbortController();
-    setWindowsLoading(true);
-    const need7dFetch = !(range === '7d' && !month);
+  const usageQuery: UsageAnalyticsParams = { ...base, childSearch: search || undefined, childSort, childPage: page, childPageSize: pageSize };
+  const usage = useRequest(people && JSON.stringify(usageQuery), (signal) => getUsageAnalytics(usageQuery, { signal }));
+  const efficiency = useRequest(people && JSON.stringify(base), (signal) => getFinOpsEfficiency(base, { signal }));
 
-    Promise.all([
-      need7dFetch
-        ? getUsageAnalytics(
-            { scopeType, scopeId, range: '7d', childPageSize: 1 },
-            { signal: controller.signal },
-          )
-            .then((res): ActiveWindowSnapshot | null =>
-              res.adoption
-                ? {
-                    activeUsers: res.adoption.activeUsersCount,
-                    provisionedUsers: res.adoption.provisionedUsersCount,
-                    adoptionRatePct: res.adoption.adoptionRatePct,
-                  }
-                : null,
-            )
-            .catch(() => null)
-        : Promise.resolve(null),
-      fetch28DayUsageSnapshot(scopeType, scopeId, controller.signal).catch(() => null),
-    ])
-      .then(([snap7, snap28]) => {
-        if (controller.signal.aborted) return;
-        if (need7dFetch) setActive7d(snap7);
-        setActive28d(snap28);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setWindowsLoading(false);
-      });
+  const lastDay = usage.data?.dailySeries?.[usage.data.dailySeries.length - 1]?.date;
+  const isPastPeriod = Boolean(
+    usage.data && (lastDay ? lastDay < getTodayDateKeyInTz(usage.data.timezone) : Boolean(month)),
+  );
 
-    return () => controller.abort();
-  }, [view, scopeType, scopeId, range === '7d' && !month, reloadTick]);
+  // Derive 7-day and 28-day active counts from the primary usage payload instead of issuing two redundant full queries.
+  // Live rolling 7d/28d counts are hidden for closed historical periods (e.g. a past billing month).
+  const last7 = useMemo(() => {
+    const a = usage.data?.adoption;
+    const count = a?.activeUsers7dCount;
+    const total = a?.provisionedUsersCount ?? 0;
+    const data: ActiveWindow | null =
+      !isPastPeriod && group && typeof count === 'number' && total > 0
+        ? { activeUsers: count, people: total, pct: (100 * count) / total }
+        : null;
+    return { data, loading: usage.loading, error: usage.error, reload: usage.reload };
+  }, [isPastPeriod, group, usage.data?.adoption, usage.loading, usage.error, usage.reload]);
 
-  // Tools view: tool & agent usage analytics (once per visit / filter change).
-  useEffect(() => {
-    if (view !== 'tools' || !scopeType || !scopeId) return;
-    const controller = new AbortController();
-    setLoadingTools(true);
-    setToolsError(null);
-    getToolUsageAnalytics(
-      {
-        scopeType,
-        scopeId,
-        range,
-        month: month ?? undefined,
-        toolCategory,
-        telemetrySource: toolSource,
-        search: toolSearch.trim() || undefined,
-        sortBy: toolSort,
-        page: toolPage,
-        pageSize: toolPageSize,
-      },
-      { signal: controller.signal },
-    )
-      .then((res) => {
-        setToolsData(res);
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setToolsError(err instanceof Error ? err.message : 'Tool usage data could not be loaded.');
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingTools(false);
-      });
-    return () => controller.abort();
-  }, [
-    view,
-    scopeType,
-    scopeId,
-    range,
-    month,
-    toolCategory,
-    toolSource,
-    toolSearch,
-    toolSort,
-    toolPage,
-    toolPageSize,
-    reloadTick,
-  ]);
+  const last28 = useMemo(() => {
+    const a = usage.data?.adoption;
+    const count = a?.activeUsers28dCount;
+    const total = a?.provisionedUsersCount ?? 0;
+    const data: ActiveWindow | null =
+      !isPastPeriod && group && typeof count === 'number' && total > 0
+        ? { activeUsers: count, people: total, pct: (100 * count) / total }
+        : null;
+    return { data, loading: usage.loading, error: usage.error, reload: usage.reload };
+  }, [isPastPeriod, group, usage.data?.adoption, usage.loading, usage.error, usage.reload]);
 
-  const handleRetry = useCallback(() => {
-    setReloadTick((t) => t + 1);
-  }, []);
+  const active = efficiency.data?.concentration.activeUsersCount ?? 0;
+  const spread = useRequest(group && active > 0 && active < 10 ? JSON.stringify(base) : null, (signal) => getSeries(['people_spread'], base, signal));
+
+  const toolQuery: ToolAnalyticsParams = {
+    ...base,
+    toolCategory: category,
+    telemetrySource: source,
+    search: search || undefined,
+    sortBy: toolSort,
+  };
+  const toolKey = tools && scopeId ? JSON.stringify([toolQuery, page, pageSize]) : null;
+  const toolUse = useRequest(toolKey, (signal) => getToolUsageAnalytics({ ...toolQuery, page, pageSize }, { signal }));
 
   const exportItems = useMemo<MenuItem[]>(() => {
     if (!scopeType || !scopeId) return [];
-    if (view === 'tools') {
-      const items: MenuItem[] = [
+    if (!tools) {
+      return [
         {
-          id: 'tools-csv',
-          label: 'Download tools CSV',
-          hint: 'Tool calls, error rates, and attributed spend',
-          href: buildToolAnalyticsExportCsvUrl({
-            scopeType,
-            scopeId,
-            range,
-            month: month ?? undefined,
-            toolCategory,
-            telemetrySource: toolSource,
-            search: toolSearch.trim() || undefined,
-            sortBy: toolSort,
-          }),
+          id: 'usage-csv',
+          label: 'Download adoption CSV',
+          hint: 'Spend, active people, and adoption by unit or team',
+          href: buildUsageExportCsvUrl({ scopeType, scopeId, range, month }),
         },
       ];
-      if (can.canViewFinopsAndToolAudit) {
-        items.push({
-          id: 'open-tool-log',
-          label: 'Open tool call log',
-          hint: 'Inspect individual tool calls in Costs',
-          onSelect: () => navigate({ page: 'costs', view: 'tools' }),
-        });
-      }
-      return items;
     }
-
-    return [
+    const items: MenuItem[] = [
       {
-        id: 'usage-csv',
-        label: 'Download adoption CSV',
-        hint: 'Spend, active people, and adoption by unit or team',
-        href: buildUsageExportCsvUrl({
+        id: 'tools-csv',
+        label: 'Download tools CSV',
+        hint: 'Tool calls, error rates, and attributed spend',
+        href: buildToolAnalyticsExportCsvUrl({
           scopeType,
           scopeId,
           range,
-          month: month ?? undefined,
+          month,
+          toolCategory: category,
+          telemetrySource: source,
+          search: search || undefined,
+          sortBy: toolSort,
         }),
       },
     ];
-  }, [
-    view,
-    scopeType,
-    scopeId,
-    range,
-    month,
-    toolCategory,
-    toolSource,
-    toolSearch,
-    toolSort,
-    can.canViewFinopsAndToolAudit,
-    navigate,
-  ]);
+    if (can.canViewFinopsAndToolAudit) {
+      items.push({
+        id: 'open-tool-log',
+        label: 'Open tool call log',
+        hint: 'Inspect individual tool calls in Costs',
+        onSelect: () => navigate({ page: 'costs', view: 'tools' }),
+      });
+    }
+    return items;
+  }, [tools, scopeType, scopeId, range, month, category, source, search, toolSort, can.canViewFinopsAndToolAudit, navigate]);
 
-  const resolvedScopeLabel =
-    scope?.scopeType === 'user'
-      ? (usage?.scope.scopeName ?? toolsData?.scope.scopeName ?? scope.label)
-      : scope?.label;
+  const shown = tools ? toolUse : usage;
+  const scopeLabel = scopeType === 'user' ? (usage.data?.scope.scopeName ?? toolUse.data?.scope.scopeName ?? scope?.label) : scope?.label;
+  const { q: _q, kind: _kind, source: _source, ...carried } = route.params;
 
   return (
-    <div className="space-y-6" data-testid="adoption-page">
-      <PageHeader
+    <div className="space-y-5" data-testid="adoption-page">
+      <PageBar
         title="Adoption and value"
-        lede="How widely AI coding tools are used across teams, what each active person costs, and which tools people rely on."
-        actions={
-          exportItems.length > 0 ? (
-            <MenuButton label="Export" items={exportItems} testId="adoption-export-menu" />
-          ) : undefined
-        }
+        scope="all"
+        scopeLabel={scopeLabel}
+        actions={exportItems.length > 0 ? <MenuButton label="Export" items={exportItems} testId="adoption-export-menu" /> : undefined}
       />
-      <ViewTabs
-        page="adoption"
-        views={allowedViews('adoption', access)}
-        active={view}
-        params={route.params}
-      />
-      <ScopeBar periods="all" scopeLabel={resolvedScopeLabel} />
+      <ViewTabs page="adoption" views={allowedViews('adoption', access)} active={tools ? 'tools' : 'people'} params={carried} />
 
-      {view === 'tools' ? (
-        !scope || (loadingTools && !toolsData) ? (
-          <div className="space-y-6 pt-2">
-            <div className="grid grid-cols-1 gap-6 border-y border-line py-6 sm:grid-cols-2 lg:grid-cols-4">
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-            </div>
-            <Skeleton className="h-56 w-full" />
-          </div>
-        ) : toolsError && !toolsData ? (
-          <LoadError what="Tool usage" detail={toolsError} onRetry={handleRetry} />
-        ) : toolsData ? (
-          <AdoptionToolsView
-            data={toolsData}
-            displayCurrency={displayCurrency}
-            exchangeRateToUsd={exchangeRateToUsd}
-            categoryFilter={toolCategory}
-            onCategoryFilterChange={(cat) => {
-              setToolCategory(cat);
-              setToolPage(1);
-            }}
-            sourceFilter={toolSource}
-            onSourceFilterChange={(src) => {
-              setToolSource(src);
-              setToolPage(1);
-            }}
-            search={toolSearch}
-            onSearchChange={(val) => {
-              setToolSearch(val);
-              setToolPage(1);
-            }}
-            sortBy={toolSort}
-            onSortByChange={(val) => {
-              setToolSort(val);
-              setToolPage(1);
-            }}
-            page={toolPage}
-            pageSize={toolPageSize}
-            onPageChange={setToolPage}
-            onPageSizeChange={setToolPageSize}
+      {shown.error && !shown.data ? (
+        <LoadError what={tools ? 'Tool use' : 'Adoption and value'} detail={shown.error} onRetry={shown.reload} />
+      ) : tools && toolUse.data ? (
+        <div aria-busy={toolUse.loading} className={toolUse.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
+          <ToolsView
+            data={toolUse.data}
+            category={category}
+            source={source}
+            search={search}
+            onFilter={(next) => setParams(next)}
+            sort={toolSort}
+            onSort={setToolSort}
+            page={page}
+            pageSize={pageSize}
+            onPage={setPage}
+            onPageSize={setPageSize}
           />
-        ) : null
-      ) : !scope || (loadingUsage && !usage) ? (
-        <div className="space-y-6 pt-2">
-          <div className="grid grid-cols-1 gap-6 border-y border-line py-6 sm:grid-cols-2 lg:grid-cols-4">
-            <Skeleton className="h-16 w-full" />
-            <Skeleton className="h-16 w-full" />
-            <Skeleton className="h-16 w-full" />
-            <Skeleton className="h-16 w-full" />
-          </div>
-          <Skeleton className="h-44 w-full" />
-          <Skeleton className="h-64 w-full" />
         </div>
-      ) : usageError && !usage ? (
-        <LoadError what="Adoption and value" detail={usageError} onRetry={handleRetry} />
-      ) : usage ? (
-        <AdoptionPeopleView
-          data={usage}
-          active7d={active7d}
-          active28d={active28d}
-          windowsLoading={windowsLoading}
-          periodLabel={period.label}
-          displayCurrency={displayCurrency}
-          exchangeRateToUsd={exchangeRateToUsd}
-          childSearch={childSearch}
-          onChildSearchChange={(val) => {
-            setChildSearch(val);
-            setChildPage(1);
-          }}
-          childSort={childSort}
-          onChildSortChange={(val) => {
-            setChildSort(val);
-            setChildPage(1);
-          }}
-          childPage={childPage}
-          childPageSize={childPageSize}
-          onChildPageChange={setChildPage}
-          onChildPageSizeChange={setChildPageSize}
-        />
-      ) : null}
+      ) : !tools && usage.data ? (
+        <div aria-busy={usage.loading} className={usage.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
+          <PeopleView
+            data={usage.data}
+            efficiency={efficiency}
+            last7={last7}
+            last28={last28}
+            spread={spread}
+            table={{
+              search,
+              onSearch: (q) => setParams({ q: q || undefined }),
+              sort: childSort,
+              onSort: setChildSort,
+              page,
+              pageSize,
+              onPage: setPage,
+              onPageSize: setPageSize,
+            }}
+          />
+        </div>
+      ) : (
+        <Grid>
+          {(tools ? [12, 5, 7] : [4, 8, 5, 7]).map((span, i) => (
+            <Card key={i} span={span as 4 | 5 | 7 | 8 | 12} label="Loading">
+              <Skeleton className={i < 2 ? 'h-[330px] w-full' : 'h-[240px] w-full'} />
+            </Card>
+          ))}
+        </Grid>
+      )}
     </div>
   );
 }

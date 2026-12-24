@@ -122,27 +122,30 @@ export function getLocalMidnightIsoInTz(dateKey: string, tz?: string | null): st
   const d = Number(dStr);
   const approxUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
   if (safeTz === 'UTC') return new Date(approxUtcMs).toISOString();
-  // Determine offset at approxUtcMs by formatting it in safeTz
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: safeTz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).formatToParts(new Date(approxUtcMs));
-  const py = Number(parts.find((p) => p.type === 'year')?.value ?? y);
-  const pm = Number(parts.find((p) => p.type === 'month')?.value ?? m);
-  const pd = Number(parts.find((p) => p.type === 'day')?.value ?? d);
-  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
-  const ph = rawHour === 24 ? 0 : rawHour;
-  const pmin = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
-  const psec = Number(parts.find((p) => p.type === 'second')?.value ?? 0);
-  const asUtcMs = Date.UTC(py, pm - 1, pd, ph, pmin, psec, 0);
-  const offsetMs = asUtcMs - approxUtcMs;
-  return new Date(approxUtcMs - offsetMs).toISOString();
+  const offsetAt = (ms: number): number => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: safeTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(ms));
+    const py = Number(parts.find((p) => p.type === 'year')?.value ?? y);
+    const pm = Number(parts.find((p) => p.type === 'month')?.value ?? m);
+    const pd = Number(parts.find((p) => p.type === 'day')?.value ?? d);
+    const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+    const ph = rawHour === 24 ? 0 : rawHour;
+    const pmin = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    const psec = Number(parts.find((p) => p.type === 'second')?.value ?? 0);
+    const asUtcMs = Date.UTC(py, pm - 1, pd, ph, pmin, psec, 0);
+    return asUtcMs - ms;
+  };
+  // Second pass handles DST transition days where the offset at local midnight differs from UTC midnight.
+  const firstCandidate = approxUtcMs - offsetAt(approxUtcMs);
+  return new Date(approxUtcMs - offsetAt(firstCandidate)).toISOString();
 }
 
 export function getUtcMonthStartIso(now: Date = new Date()): string {

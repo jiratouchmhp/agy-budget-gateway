@@ -1,8 +1,22 @@
-import type { AuthMode, DeploymentProfile, IdpProvider, UserRole } from '@agy/shared';
-import type { OnboardingCompleteInput } from '@agy/shared';
+import type {
+  AuthMode,
+  DeploymentProfile,
+  IdpProvider,
+  OnboardingCompleteInput,
+  OnboardingHierarchySummary,
+  UserRole,
+} from '@agy/shared';
+import { KeyRound, Rocket, ShieldCheck, Wallet, type LucideIcon } from 'lucide-react';
 import type { OnboardingSaveIdpInput } from '../../api/client';
 
 export type WizardStep = 1 | 2 | 3 | 4;
+
+/** How laptops prove who they are. */
+export type LaptopSignIn = 'zero_exposure' | 'mtls' | 'phase1';
+
+export type LaptopApp = 'ide_extension' | 'desktop_installer';
+
+export type SetupTeam = OnboardingHierarchySummary['teams'][number];
 
 export interface EditableMappingRow {
   localId: string;
@@ -49,11 +63,6 @@ export interface EditablePilotUserRow {
   tempPassword: string;
 }
 
-export interface UserBudgetLookup {
-  monthlyUsdLimit: number;
-  dailyUsdLimit: number | null;
-}
-
 export interface ExtendedSaveIdpInput extends OnboardingSaveIdpInput {
   deploymentProfile?: DeploymentProfile;
   oidcScopes?: string;
@@ -68,40 +77,19 @@ export interface ExtendedCompleteInput extends OnboardingCompleteInput {
   oidcCitizenIdClaim?: string;
 }
 
-export const STEP_META: Array<{
+export const STEPS: ReadonlyArray<{
   step: WizardStep;
+  icon: LucideIcon;
+  /** In the list of steps. */
+  label: string;
   title: string;
-  shortLabel: string;
-  whyItMatters: string;
+  /** What the step decides, in a few words. */
+  about: string;
 }> = [
-  {
-    step: 1,
-    title: 'Connect sign-in',
-    shortLabel: 'Sign-in',
-    whyItMatters:
-      'Choose how people prove who they are so teams and budgets follow real accounts automatically.',
-  },
-  {
-    step: 2,
-    title: 'Set budgets and teams',
-    shortLabel: 'Budgets',
-    whyItMatters:
-      'Set monthly spending limits for your organization, business units, and teams before anyone starts calling models.',
-  },
-  {
-    step: 3,
-    title: 'Choose roles and access',
-    shortLabel: 'Roles',
-    whyItMatters:
-      'Decide whether admins assign roles here or derive them from your identity provider groups.',
-  },
-  {
-    step: 4,
-    title: 'Sync people and finish setup',
-    shortLabel: 'Activate',
-    whyItMatters:
-      'Bring in your team members, pick how laptops connect, and open the console for everyone.',
-  },
+  { step: 1, icon: KeyRound, label: 'Sign-in', title: 'Connect sign-in', about: 'Who people are' },
+  { step: 2, icon: Wallet, label: 'Budgets', title: 'Set budgets and teams', about: 'Caps for units and teams' },
+  { step: 3, icon: ShieldCheck, label: 'Roles', title: 'Choose roles and access', about: 'Who may do what' },
+  { step: 4, icon: Rocket, label: 'People', title: 'Add people and finish', about: 'Access and laptops' },
 ];
 
 export function isStandaloneProvider(provider: IdpProvider): boolean {
@@ -123,13 +111,13 @@ export function getIdpIncompatibilityReason(
   if (authMode === 'gcp_identity') {
     if (providerId === 'gcp_cloud_identity') return null;
     if (providerId === 'standalone_local') {
-      return 'Unavailable while Google Cloud IAP sign-in is active.';
+      return 'Not possible while Google sign-in protects this console.';
     }
-    return 'Requires company OIDC sign-in mode to be enabled on this deployment.';
+    return 'Company OIDC sign-in is not turned on for this deployment.';
   }
   if (authMode === 'oidc_sso') {
     if (providerId === 'standalone_local') {
-      return 'Unavailable while company OIDC sign-in mode is enforced on this deployment.';
+      return 'Not possible while this deployment requires company OIDC sign-in.';
     }
     return null;
   }
@@ -142,11 +130,11 @@ export function parseStrictBudgetCap(
 ): { ok: true; value: number } | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (trimmed === '') {
-    return { ok: false, error: `${fieldLabel} cannot be blank (enter a dollar amount or 0).` };
+    return { ok: false, error: `${fieldLabel} cannot be blank. Enter an amount in dollars, or 0.` };
   }
   const num = Number(trimmed);
   if (!Number.isFinite(num) || num < 0) {
-    return { ok: false, error: `${fieldLabel} must be a valid non-negative number.` };
+    return { ok: false, error: `${fieldLabel} must be 0 or more.` };
   }
   return { ok: true, value: num };
 }

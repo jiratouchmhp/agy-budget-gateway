@@ -3,6 +3,7 @@ import type { ScopeType, UsageTimeRange } from '@agy/shared';
 import { AsyncScopePicker } from '../AsyncScopePicker';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
+import { PeriodPicker } from './PeriodPicker';
 
 export interface SelectedScope {
   scopeType: ScopeType;
@@ -105,78 +106,63 @@ const ALLOWED_SCOPES: Record<string, ScopeType[]> = {
   bu_admin: ['bu', 'team', 'user'],
 };
 
-/**
- * The two choices every FinOps page starts from: whose spend, and which period.
- * Both live in the address, so a shared link opens the same view.
- */
-export function ScopeBar({
+/** Whose spend, and which period. Both live in the address, so a shared link opens the same view. */
+export function ScopePickers({
   periods = 'months',
   scopeLabel,
-  children,
+  align = 'left',
 }: {
   /** `months` for pages about a billing month, `all` for pages that also accept rolling ranges, `none` to hide it. */
   periods?: 'months' | 'all' | 'none';
   /** The person's name once the page has loaded it. The address only carries an id. */
   scopeLabel?: string;
-  /** Extra filters or actions, placed on the right. */
-  children?: React.ReactNode;
+  /** Which side of the buttons their panels line up with. */
+  align?: 'left' | 'right';
 }) {
   const { setParams } = useRoute();
   const { tree, role, teamId } = useSession();
   const scope = useScope();
   const period = usePeriod();
   const months = useMemo(() => recentMonths(12), []);
+  // The current month by its name. The server decides which month that is.
+  const currentMonth = tree?.billingMonth && /^\d{4}-\d{2}$/.test(tree.billingMonth) ? monthLabel(tree.billingMonth).split(' ')[0] : null;
+  const showsNow = period.month === null && period.range === 'mtd';
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {scope ? (
-          <AsyncScopePicker
-            tree={tree}
-            value={{
-              scopeType: scope.scopeType,
-              scopeId: scope.scopeId,
-              label: scope.scopeType === 'user' ? (scopeLabel ?? scope.label) : scope.label,
-            }}
-            allowedScopeTypes={ALLOWED_SCOPES[role ?? ''] ?? ['org', 'bu', 'team', 'user']}
-            userTeamId={role === 'team_manager' ? teamId : null}
-            onChange={(next) =>
-              setParams({ scopeType: next.scopeType, scopeId: next.scopeId }, { replace: false })
-            }
-          />
-        ) : null}
-        {periods === 'none' ? null : (
-          <select
-            aria-label="Period"
-            data-testid="period-select"
-            value={period.month ?? period.range}
-            onChange={(e) => {
-              const value = e.target.value;
-              const isMonth = /^\d{4}-\d{2}$/.test(value);
-              setParams(
-                {
-                  month: isMonth ? value : undefined,
-                  range: isMonth || value === 'mtd' ? undefined : value,
-                },
-                { replace: false },
-              );
-            }}
-            className="h-10 sm:h-9 rounded-lg border border-line-strong bg-card pr-8 pl-3 text-body font-medium text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            {(periods === 'all' ? RANGES : RANGES.slice(0, 1)).map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.label}
-              </option>
-            ))}
-            {months.map((m) => (
-              <option key={m} value={m}>
-                {monthLabel(m)}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-      {children ? <div className="flex flex-wrap items-center gap-2">{children}</div> : null}
-    </div>
+    <>
+      {scope ? (
+        <AsyncScopePicker
+          tree={tree}
+          value={{
+            scopeType: scope.scopeType,
+            scopeId: scope.scopeId,
+            label: scope.scopeType === 'user' ? (scopeLabel ?? scope.label) : scope.label,
+          }}
+          allowedScopeTypes={ALLOWED_SCOPES[role ?? ''] ?? ['org', 'bu', 'team', 'user']}
+          userTeamId={role === 'team_manager' ? teamId : null}
+          align={align}
+          className="min-w-0"
+          onChange={(next) => setParams({ scopeType: next.scopeType, scopeId: next.scopeId }, { replace: false })}
+        />
+      ) : (
+        <span aria-hidden="true" className="h-[34px] w-44 animate-pulse rounded-[9px] bg-well" />
+      )}
+      {periods === 'none' ? null : (
+        <PeriodPicker
+          value={period.month ?? period.range}
+          label={showsNow ? (currentMonth ?? period.label) : period.label}
+          ranges={periods === 'all' ? RANGES : RANGES.slice(0, 1)}
+          months={months}
+          align={align}
+          onChange={(value) => {
+            const isMonth = /^\d{4}-\d{2}$/.test(value);
+            setParams(
+              { month: isMonth ? value : undefined, range: isMonth || value === 'mtd' ? undefined : value },
+              { replace: false },
+            );
+          }}
+        />
+      )}
+    </>
   );
 }

@@ -1,29 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
-import type {
-  IdpLiveTestCheck,
-  IdpLiveTestCheckStatus,
-  IdpLiveTestResponse,
-  IdpLiveTestStatus,
-  IdpTestUserResolutionPreview,
-} from '@agy/shared';
-import {
-  AlertTriangle,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Copy,
-  MinusCircle,
-  RefreshCw,
-  UserCheck,
-  XCircle,
-} from 'lucide-react';
-import { StatusTag } from '../StatusTag';
-import { formatDateTime, formatRelativeTime, formatRoleLabel } from '../../utils/format';
+import { useEffect, useState } from 'react';
+import type { IdpLiveTestCheck, IdpLiveTestCheckStatus, IdpLiveTestResponse, IdpTestUserResolutionPreview } from '@agy/shared';
+import { Check, ChevronDown, Minus, RefreshCw, TriangleAlert, UserCheck, X, type LucideIcon } from 'lucide-react';
+import { cn } from '../../utils/cn';
+import { formatLatency, formatRelativeTime, formatRoleLabel, pluralize } from '../../utils/format';
+import { CopyChip, useCopy } from '../access/controls';
+import { Field } from '../access/fields';
+import { Chip } from '../ui/Chip';
+import { Face } from '../ui/Face';
+import { TONE_SOFT, type Tone } from '../ui/tones';
+import { DonutChart, formatCount } from '../viz';
 
 export interface IdpLiveTestChecklistProps {
   result: IdpLiveTestResponse | null;
   loading: boolean;
+  /** The settings have changed since this test. */
   stale?: boolean;
   onRerun?: () => void;
   testUserEmail?: string;
@@ -34,117 +24,60 @@ export interface IdpLiveTestChecklistProps {
   compact?: boolean;
 }
 
-interface CopyableTarget {
-  value: string;
-  kind: 'email' | 'url';
-}
+const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
+const URL_IN_TEXT = /https:\/\/[^\s"'`<>)\]},;]+/;
 
-const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
-const URL_PATTERN = /https:\/\/[^\s"'`<>)\]},;]+/;
-
-function trimTrailingPunctuation(raw: string): string {
-  return raw.replace(/[.,:;!?]+$/, '');
-}
-
-function extractCopyableTarget(
-  check: IdpLiveTestCheck,
-  serviceAccountEmail?: string | null,
-): CopyableTarget | null {
-  const remediation = check.remediation ?? '';
-
-  const emailMatch = EMAIL_PATTERN.exec(remediation);
-  if (emailMatch) {
-    return { value: emailMatch[0], kind: 'email' };
+/** An address in the advice that someone will want to paste somewhere else. */
+function copyableIn(check: IdpLiveTestCheck, serviceAccount?: string | null): { value: string; name: string } | null {
+  const advice = check.remediation ?? '';
+  const email = EMAIL.exec(advice)?.[0];
+  if (email) return { value: email, name: 'Copy email' };
+  const url = URL_IN_TEXT.exec(advice)?.[0];
+  if (url) return { value: url.replace(/[.,:;!?]+$/, ''), name: 'Copy address' };
+  const meta = (keys: string[], ok: (v: string) => boolean) =>
+    keys.map((k) => check.metadata?.[k]).find((v): v is string => typeof v === 'string' && ok(v.trim()))?.trim();
+  const metaEmail = meta(['serviceAccountEmail', 'service_account_email', 'email'], (v) => EMAIL.test(v));
+  if (metaEmail) return { value: metaEmail, name: 'Copy email' };
+  const metaUrl = meta(['redirectUri', 'redirect_uri', 'jwksUri', 'jwks_uri', 'issuer', 'url'], (v) => v.startsWith('https://'));
+  if (metaUrl) return { value: metaUrl, name: 'Copy address' };
+  if (serviceAccount && EMAIL.test(serviceAccount) && advice.toLowerCase().includes('service account')) {
+    return { value: serviceAccount.trim(), name: 'Copy email' };
   }
-
-  const urlMatch = URL_PATTERN.exec(remediation);
-  if (urlMatch) {
-    return { value: trimTrailingPunctuation(urlMatch[0]), kind: 'url' };
-  }
-
-  if (check.metadata) {
-    const metaEmailKeys = ['serviceAccountEmail', 'service_account_email', 'email'];
-    for (const key of metaEmailKeys) {
-      const val = check.metadata[key];
-      if (typeof val === 'string' && EMAIL_PATTERN.test(val)) {
-        return { value: val.trim(), kind: 'email' };
-      }
-    }
-    const metaUrlKeys = ['redirectUri', 'redirect_uri', 'jwksUri', 'jwks_uri', 'issuer', 'url'];
-    for (const key of metaUrlKeys) {
-      const val = check.metadata[key];
-      if (typeof val === 'string' && val.trim().startsWith('https://')) {
-        return { value: val.trim(), kind: 'url' };
-      }
-    }
-  }
-
-  if (
-    serviceAccountEmail &&
-    remediation.toLowerCase().includes('service account') &&
-    EMAIL_PATTERN.test(serviceAccountEmail)
-  ) {
-    return { value: serviceAccountEmail.trim(), kind: 'email' };
-  }
-
   return null;
 }
 
-function overallBadgeSpec(status: IdpLiveTestStatus): {
-  label: string;
-  tone: 'healthy' | 'alert' | 'blocked';
-} {
-  switch (status) {
-    case 'passed':
-      return { label: 'All Checks Passed', tone: 'healthy' };
-    case 'warning':
-      return { label: 'Connected with Warnings', tone: 'alert' };
-    case 'failed':
-      return { label: 'Action Required', tone: 'blocked' };
-  }
-}
+const CHECK: Record<IdpLiveTestCheckStatus, { icon: LucideIcon; tone: Tone; label: string; color: string }> = {
+  pass: { icon: Check, tone: 'good', label: 'Passed', color: 'var(--good-fill)' },
+  warn: { icon: TriangleAlert, tone: 'warn', label: 'Warning', color: 'var(--warn-fill)' },
+  fail: { icon: X, tone: 'bad', label: 'Failed', color: 'var(--bad-fill)' },
+  skipped: { icon: Minus, tone: 'plain', label: 'Skipped', color: 'var(--viz-0)' },
+};
 
-function renderCheckIcon(status: IdpLiveTestCheckStatus) {
-  switch (status) {
-    case 'pass':
-      return <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} />;
-    case 'warn':
-      return (
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" strokeWidth={1.75} />
-      );
-    case 'fail':
-      return <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" strokeWidth={1.75} />;
-    case 'skipped':
-      return <MinusCircle className="mt-0.5 h-4 w-4 shrink-0 text-muted" strokeWidth={1.75} />;
-  }
-}
+/** What each check is about, in the words of the person who runs it. */
+const CHECK_NAMES: Record<string, string> = {
+  auth_mode_compatibility: 'Works with this site',
+  oidc_discovery: 'The provider answers',
+  jwks_keys: 'Signing keys',
+  client_credentials: 'Client ID and secret',
+  directory_api: 'Reading people and groups',
+  admin_lockout_safety: 'Admins can still get in',
+  session_secret: 'Secret for sessions',
+  active_admin: 'An active organization admin',
+};
 
-function remediationBoxClasses(status: IdpLiveTestCheckStatus): string {
-  switch (status) {
-    case 'fail':
-      return 'border-status-blocked-border bg-status-blocked-bg/45 text-ink';
-    case 'warn':
-      return 'border-status-alert-border bg-status-alert-bg/45 text-ink';
-    case 'pass':
-    case 'skipped':
-      return 'border-line bg-paper text-mid';
-  }
-}
+const OVERALL = {
+  passed: { title: 'Everything works', tone: 'good' },
+  warning: { title: 'It works, with warnings', tone: 'warn' },
+  failed: { title: 'Something needs fixing', tone: 'bad' },
+} as const;
 
-function userPreviewOutcomeSpec(outcome: IdpTestUserResolutionPreview['outcome']): {
-  label: string;
-  tone: 'healthy' | 'cobalt' | 'blocked';
-} {
-  switch (outcome) {
-    case 'mapped':
-      return { label: 'Mapped', tone: 'healthy' };
-    case 'jit_default_team':
-      return { label: 'Default team', tone: 'cobalt' };
-    case 'denied':
-      return { label: 'Denied', tone: 'blocked' };
-  }
-}
+const OUTCOME: Record<IdpTestUserResolutionPreview['outcome'], { label: string; tone: Tone }> = {
+  mapped: { label: 'Gets in by a rule', tone: 'good' },
+  jit_default_team: { label: 'Joins the default team', tone: 'blue' },
+  denied: { label: 'Cannot sign in', tone: 'bad' },
+};
 
+/** What a test of a sign-in source found, check by check. */
 export function IdpLiveTestChecklist({
   result,
   loading,
@@ -157,190 +90,103 @@ export function IdpLiveTestChecklist({
   showUserTester = false,
   compact = false,
 }: IdpLiveTestChecklistProps) {
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [showAllGroups, setShowAllGroups] = useState(false);
-  const [userTesterOpen, setUserTesterOpen] = useState(Boolean(result?.userPreview));
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (result?.userPreview) {
-      setUserTesterOpen(true);
-    }
-  }, [result?.userPreview]);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
-
-  function handleCopy(key: string, value: string) {
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(value);
-    }
-    setCopiedId(key);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedId((prev) => (prev === key ? null : prev));
-    }, 1800);
-  }
-
-  if (!result && loading) {
-    return (
-      <div
-        data-testid="idp-live-test-loading"
-        className={`ledger-surface bg-card ${compact ? 'px-3.5 py-3' : 'px-5 py-4'}`}
-        aria-busy="true"
-      >
-        <div className="flex items-center gap-2.5">
-          <RefreshCw className="h-4 w-4 animate-spin text-plot" strokeWidth={1.75} />
-          <div>
-            <p className="text-small font-semibold text-ink">Running live IdP verification…</p>
-            <p className="text-caption text-muted">
-              Checking discovery metadata, JWKS signature keys, directory permissions, and group
-              resolution.
-            </p>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const { copied, copy } = useCopy();
+  const [allGroups, setAllGroups] = useState(false);
+  const [showPassed, setShowPassed] = useState(false);
 
   if (!result) {
-    return null;
+    return loading ? (
+      <div data-testid="idp-live-test-loading" aria-busy="true" className="flex items-center gap-4 rounded-2xl border border-line bg-card p-[18px]">
+        <span className="grid size-11 shrink-0 place-items-center rounded-full bg-accent-subtle text-plot">
+          <RefreshCw className="size-5 animate-spin" strokeWidth={1.75} aria-hidden="true" />
+        </span>
+        <div>
+          <p className="text-body font-semibold text-secondary-ink">Testing the connection</p>
+          <p className="text-small text-mid">Address, keys, permissions and groups. This takes a few seconds.</p>
+        </div>
+      </div>
+    ) : null;
   }
 
-  const badge = overallBadgeSpec(result.overallStatus);
   const checks = result.checks ?? [];
-  const passCount = checks.filter((c) => c.status === 'pass').length;
-  const warnCount = checks.filter((c) => c.status === 'warn').length;
-  const failCount = checks.filter((c) => c.status === 'fail').length;
-  const discoveredGroups = result.discoveredGroups ?? [];
-  const maxVisibleGroups = compact ? 5 : 8;
-  const visibleGroups = showAllGroups
-    ? discoveredGroups
-    : discoveredGroups.slice(0, maxVisibleGroups);
-  const hiddenGroupsCount = Math.max(0, discoveredGroups.length - visibleGroups.length);
-
-  const headerPad = compact ? 'px-3.5 py-2.5' : 'px-4 py-3';
-  const rowPad = compact ? 'px-3.5 py-2.5' : 'px-4 py-3';
+  const groups = result.discoveredGroups ?? [];
+  const maxGroups = compact ? 5 : 8;
+  const overall = OVERALL[result.overallStatus];
+  const parts = (['pass', 'warn', 'fail', 'skipped'] as const).map((s) => {
+    const n = checks.filter((c) => c.status === s).length;
+    return { id: s, label: CHECK[s].label, value: n, color: CHECK[s].color, display: formatCount(n) };
+  });
 
   return (
-    <div
-      data-testid="idp-live-test-checklist"
-      className="ledger-surface overflow-hidden bg-card"
-    >
-      {/* Header summary bar */}
-      <div
-        className={`flex flex-wrap items-center justify-between gap-2.5 border-b border-line bg-paper ${headerPad}`}
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusTag label={badge.label} tone={badge.tone} />
-          {stale ? (
-            <span data-testid="idp-live-test-stale-pill">
-              <StatusTag label="Config changed — re-test" tone="alert" />
-            </span>
-          ) : null}
-          <span className="font-mono-tabular text-caption text-mid">
-            {Math.round(result.totalLatencyMs)} ms
-          </span>
-          <span className="text-line">·</span>
-          <span
-            className="font-mono-tabular text-caption text-muted"
-            title={formatDateTime(result.testedAt)}
-          >
-            Tested {formatRelativeTime(result.testedAt)}
-          </span>
-          {checks.length > 0 ? (
-            <>
-              <span className="hidden text-line sm:inline">·</span>
-              <span className="hidden font-mono-tabular text-caption text-muted sm:inline">
-                {passCount} passed
-                {warnCount > 0 ? ` · ${warnCount} warn` : ''}
-                {failCount > 0 ? ` · ${failCount} failed` : ''}
-              </span>
-            </>
-          ) : null}
-        </div>
-
-        {onRerun ? (
-          <button
-            type="button"
-            data-testid="idp-live-test-rerun-btn"
-            disabled={loading}
-            onClick={onRerun}
-            className={`ledger-btn-secondary ${compact ? 'h-7 px-2.5 text-caption' : 'h-8 px-3 text-small'}`}
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
-              strokeWidth={1.75}
+    <div data-testid="idp-live-test-checklist" className="overflow-hidden rounded-2xl border border-line bg-card">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3 px-[18px] py-4">
+        {checks.length > 0 ? (
+          <div className="w-[76px] shrink-0">
+            <DonutChart
+              label="Checks by result"
+              height={76}
+              thickness={8}
+              format={formatCount}
+              parts={parts}
+              centre={
+                <b className="text-small font-semibold text-secondary-ink">
+                  {parts[0].value}/{checks.length}
+                </b>
+              }
             />
-            {loading ? 'Testing…' : 'Re-run Test'}
+          </div>
+        ) : null}
+        <div className="min-w-0 flex-1 basis-56">
+          <p className="flex flex-wrap items-center gap-2 text-lead font-semibold text-secondary-ink">
+            {overall.title}
+            {stale ? (
+              <span data-testid="idp-live-test-stale-pill">
+                <Chip tone="warn">Settings changed since</Chip>
+              </span>
+            ) : null}
+          </p>
+          {result.message ? <p className="text-small text-mid">{result.message}</p> : null}
+          <p className="mt-0.5 text-caption text-muted">
+            Tested {formatRelativeTime(result.testedAt)} in {formatLatency(result.totalLatencyMs)}
+          </p>
+        </div>
+        {onRerun ? (
+          <button type="button" data-testid="idp-live-test-rerun-btn" disabled={loading} onClick={onRerun} className="ledger-btn-secondary">
+            <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
+            {loading ? 'Testing…' : 'Test again'}
           </button>
         ) : null}
       </div>
 
-      {/* Plain-English overall message if helpful */}
-      {result.message ? (
-        <div className={`border-b border-line bg-card ${compact ? 'px-3.5 py-2' : 'px-4 py-2.5'}`}>
-          <p className="text-small leading-relaxed text-mid">{result.message}</p>
-        </div>
-      ) : null}
-
-      {/* Diagnostic checklist */}
       {checks.length > 0 ? (
-        <ul className="divide-y divide-line" data-testid="idp-live-test-checks">
+        <ul className="divide-y divide-line border-t border-line" data-testid="idp-live-test-checks">
           {checks.map((check) => {
-            const copyTarget = check.remediation
-              ? extractCopyableTarget(check, result.controlPlaneServiceAccountEmail)
-              : null;
-            const isCopied = copiedId === check.id;
+            const look = CHECK[check.status];
+            const target = check.remediation ? copyableIn(check, result.controlPlaneServiceAccountEmail) : null;
             return (
-              <li
-                key={check.id}
-                data-testid={`idp-check-${check.id}`}
-                className={`flex items-start gap-2.5 ${rowPad}`}
-              >
-                {renderCheckIcon(check.status)}
+              <li key={check.id} data-testid={`idp-check-${check.id}`} className="flex items-start gap-3 px-[18px] py-3">
+                <span role="img" aria-label={look.label} className={cn('mt-px grid size-[22px] shrink-0 place-items-center rounded-full', TONE_SOFT[look.tone])}>
+                  <look.icon className="size-3" strokeWidth={2.5} aria-hidden="true" />
+                </span>
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-small font-semibold text-ink">{check.label}</span>
+                  <p className="flex items-baseline justify-between gap-3 text-small font-semibold text-ink">
+                    <span title={check.label}>{CHECK_NAMES[check.id] ?? check.label}</span>
                     {typeof check.latencyMs === 'number' ? (
-                      <span className="rounded border border-line bg-paper px-1.5 py-0.5 font-mono-tabular text-caption text-muted">
-                        {Math.round(check.latencyMs)} ms
-                      </span>
+                      <span className="shrink-0 font-mono-tabular text-caption font-normal text-muted">{formatLatency(check.latencyMs)}</span>
                     ) : null}
-                  </div>
-                  <p className="mt-0.5 text-small leading-relaxed text-mid">{check.detail}</p>
-
+                  </p>
+                  {check.status === 'pass' && !showPassed ? null : <p className="text-small break-words text-mid">{check.detail}</p>}
                   {check.remediation ? (
-                    <div
-                      className={`mt-2 flex flex-wrap items-start justify-between gap-2 rounded-lg border px-3 py-2 text-caption leading-relaxed ${remediationBoxClasses(check.status)}`}
-                    >
-                      <p className="min-w-0 flex-1 break-words">{check.remediation}</p>
-                      {copyTarget ? (
-                        <button
-                          type="button"
-                          data-testid={`idp-check-copy-${check.id}`}
-                          onClick={() => handleCopy(check.id, copyTarget.value)}
-                          title={`Copy ${copyTarget.value}`}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-card px-2 py-1 font-mono-tabular text-caption font-medium text-ink transition-colors hover:border-plot hover:text-plot"
-                        >
-                          {isCopied ? (
-                            <Check className="h-3 w-3 text-positive" strokeWidth={2} />
-                          ) : (
-                            <Copy className="h-3 w-3 text-mid" strokeWidth={1.75} />
-                          )}
-                          {isCopied
-                            ? 'Copied'
-                            : copyTarget.kind === 'email'
-                              ? 'Copy email'
-                              : 'Copy URL'}
-                        </button>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-paper px-3 py-2 text-small text-ink">
+                      <p className="min-w-0 flex-1 basis-56 break-words">{check.remediation}</p>
+                      {target ? (
+                        <CopyChip
+                          testId={`idp-check-copy-${check.id}`}
+                          name={target.name}
+                          value={target.value}
+                          copied={copied === check.id}
+                          onCopy={() => copy(check.id, target.value)}
+                        />
                       ) : null}
                     </div>
                   ) : null}
@@ -348,210 +194,151 @@ export function IdpLiveTestChecklist({
               </li>
             );
           })}
+          {parts[0].value > 0 ? (
+            <li className="px-[18px] py-2">
+              <button
+                type="button"
+                aria-expanded={showPassed}
+                onClick={() => setShowPassed((v) => !v)}
+                className="min-h-8 rounded text-small font-medium text-plot underline-offset-2 hover:underline"
+              >
+                {showPassed ? 'Hide details of passed checks' : 'Show details of passed checks'}
+              </button>
+            </li>
+          ) : null}
         </ul>
       ) : null}
 
-      {/* Discovered Live Groups preview row */}
-      {discoveredGroups.length > 0 ? (
-        <div
-          data-testid="idp-live-test-discovered-groups"
-          className={`border-t border-line bg-paper ${rowPad}`}
-        >
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-caption font-semibold text-ink">
-              {discoveredGroups.length} live group{discoveredGroups.length === 1 ? '' : 's'}{' '}
-              discovered:
-            </span>
-            {visibleGroups.map((group) => (
-              <span
-                key={`${group.provider}-${group.groupId}`}
-                title={group.groupId}
-                className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-caption text-ink"
-              >
-                <span className="max-w-[180px] truncate">{group.displayName}</span>
-                {typeof group.memberCount === 'number' ? (
-                  <span className="text-caption text-muted">({group.memberCount})</span>
-                ) : null}
-              </span>
-            ))}
-            {hiddenGroupsCount > 0 ? (
-              <button
-                type="button"
-                onClick={() => setShowAllGroups(true)}
-                className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-caption font-medium text-plot hover:border-plot"
-              >
-                +{hiddenGroupsCount} more
-              </button>
-            ) : showAllGroups && discoveredGroups.length > maxVisibleGroups ? (
-              <button
-                type="button"
-                onClick={() => setShowAllGroups(false)}
-                className="rounded-md border border-line bg-card px-2 py-0.5 text-caption font-medium text-mid hover:text-ink"
-              >
-                Show fewer
-              </button>
-            ) : null}
-          </div>
+      {groups.length > 0 ? (
+        <div data-testid="idp-live-test-discovered-groups" className="flex flex-wrap items-center gap-1.5 border-t border-line px-[18px] py-3">
+          <span className="mr-1 text-small font-semibold text-ink">{pluralize(groups.length, 'group')} found</span>
+          {(allGroups ? groups : groups.slice(0, maxGroups)).map((g) => (
+            <Chip key={`${g.provider}-${g.groupId}`} title={g.groupId}>
+              {g.displayName}
+              {typeof g.memberCount === 'number' ? ` ${g.memberCount}` : ''}
+            </Chip>
+          ))}
+          {groups.length > maxGroups ? (
+            <button type="button" onClick={() => setAllGroups((v) => !v)} className="rounded px-1 text-small font-medium text-plot underline-offset-2 hover:underline">
+              {allGroups ? 'Show fewer' : `${groups.length - maxGroups} more`}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
-      {/* Optional collapsible Test User / Group Access Resolution panel */}
       {showUserTester ? (
-        <div
-          data-testid="idp-live-test-user-tester"
-          className="border-t border-line bg-card"
-        >
-          <button
-            type="button"
-            data-testid="idp-live-test-user-tester-toggle"
-            aria-expanded={userTesterOpen}
-            onClick={() => setUserTesterOpen((prev) => !prev)}
-            className={`flex w-full items-center justify-between gap-2 text-left transition-colors hover:bg-surface-hover ${rowPad}`}
+        <PersonTester
+          preview={result.userPreview ?? null}
+          loading={loading}
+          onRerun={onRerun}
+          email={testUserEmail}
+          onEmail={onTestUserEmailChange}
+          groups={sampleGroups}
+          onGroups={onSampleGroupsChange}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** Tries one person: would they get in, and as what? */
+function PersonTester({
+  preview,
+  loading,
+  onRerun,
+  email,
+  onEmail,
+  groups,
+  onGroups,
+}: {
+  preview: IdpTestUserResolutionPreview | null;
+  loading: boolean;
+  onRerun?: () => void;
+  email: string;
+  onEmail?: (next: string) => void;
+  groups: string;
+  onGroups?: (next: string) => void;
+}) {
+  const [open, setOpen] = useState(Boolean(preview));
+  useEffect(() => {
+    if (preview) setOpen(true);
+  }, [preview]);
+  const ready = !loading && onRerun && (email.trim() || groups.trim());
+
+  return (
+    <div data-testid="idp-live-test-user-tester" className="border-t border-line">
+      <button
+        type="button"
+        data-testid="idp-live-test-user-tester-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex min-h-11 w-full items-center gap-2 px-[18px] py-2.5 text-left text-small font-semibold text-ink transition-colors hover:bg-row-hover focus-visible:-outline-offset-2"
+      >
+        <UserCheck className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+        Try it with one person
+        {preview ? <Chip tone={OUTCOME[preview.outcome].tone}>{OUTCOME[preview.outcome].label}</Chip> : null}
+        <ChevronDown className={cn('ml-auto size-4 text-muted transition-transform duration-200', open && 'rotate-180')} aria-hidden="true" />
+      </button>
+      {open ? (
+        <div className="space-y-4 px-[18px] pt-1 pb-[18px]">
+          {/* Not a form: the setup page puts this inside its own form. */}
+          <div
+            role="group"
+            aria-label="Person to try"
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' || !(e.target instanceof HTMLInputElement)) return;
+              e.preventDefault();
+              if (ready) onRerun?.();
+            }}
+            className="grid items-end gap-3 sm:grid-cols-[1fr_1fr_auto]"
           >
-            <span className="flex items-center gap-2 text-small font-medium text-ink">
-              {userTesterOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
-              )}
-              <UserCheck className="h-3.5 w-3.5 text-plot" strokeWidth={1.75} />
-              Test user and group access resolution
-            </span>
-            {result.userPreview ? (
-              <StatusTag
-                label={userPreviewOutcomeSpec(result.userPreview.outcome).label}
-                tone={userPreviewOutcomeSpec(result.userPreview.outcome).tone}
-                mono
-              />
-            ) : (
-              <span className="text-caption text-muted">Preview unit, team, and role</span>
-            )}
-          </button>
-
-          {userTesterOpen ? (
-            <div className={`border-t border-line bg-paper space-y-3 ${rowPad}`}>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-end">
-                <div className="sm:col-span-5">
-                  <label htmlFor="idp-test-user-email" className="ledger-label">
-                    Test User Email
-                  </label>
-                  <input
-                    id="idp-test-user-email"
-                    data-testid="idp-test-user-email"
-                    type="email"
-                    placeholder="engineer@company.com"
-                    value={testUserEmail}
-                    onChange={(e) => onTestUserEmailChange?.(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && onRerun && !loading) {
-                        e.preventDefault();
-                        onRerun();
-                      }
-                    }}
-                    className="ledger-input font-mono-tabular"
-                  />
+            <Field
+              id="idp-test-user-email"
+              testId="idp-test-user-email"
+              label="Email"
+              type="email"
+              placeholder="engineer@company.example.com"
+              value={email}
+              onChange={(next) => onEmail?.(next)}
+            />
+            <Field
+              id="idp-test-sample-groups"
+              testId="idp-test-sample-groups"
+              label="Groups to try (optional)"
+              placeholder="eng-platform, ai-admins"
+              value={groups}
+              onChange={(next) => onGroups?.(next)}
+            />
+            <button type="button" data-testid="idp-test-access-btn" disabled={!ready} onClick={() => onRerun?.()} className="ledger-btn-secondary">
+              {loading ? 'Testing…' : 'Try'}
+            </button>
+          </div>
+          {preview ? (
+            <div data-testid="idp-live-test-user-preview" className="rounded-xl bg-paper p-3.5">
+              <div className="flex flex-wrap items-center gap-3">
+                <Face name={preview.email} size={34} />
+                <div className="min-w-0 flex-1 basis-40">
+                  <p className="text-body font-semibold break-all text-ink">{preview.email}</p>
+                  <p className="text-small text-mid">
+                    {[preview.resolvedRole ? formatRoleLabel(preview.resolvedRole) : '', preview.resolvedTeamName, preview.resolvedBuName]
+                      .filter(Boolean)
+                      .join(', ') || 'No team or role'}
+                  </p>
                 </div>
-                <div className="sm:col-span-5">
-                  <label htmlFor="idp-test-sample-groups" className="ledger-label">
-                    Sample Groups (Optional, comma-separated)
-                  </label>
-                  <input
-                    id="idp-test-sample-groups"
-                    data-testid="idp-test-sample-groups"
-                    type="text"
-                    placeholder="eng-platform, ai-admins"
-                    value={sampleGroups}
-                    onChange={(e) => onSampleGroupsChange?.(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && onRerun && !loading) {
-                        e.preventDefault();
-                        onRerun();
-                      }
-                    }}
-                    className="ledger-input font-mono-tabular"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <button
-                    type="button"
-                    data-testid="idp-test-access-btn"
-                    disabled={loading || !onRerun || (!testUserEmail.trim() && !sampleGroups.trim())}
-                    onClick={() => onRerun?.()}
-                    className="ledger-btn-primary h-9 w-full px-3 text-small"
-                  >
-                    {loading ? 'Testing…' : 'Test Access'}
-                  </button>
-                </div>
+                <Chip tone={OUTCOME[preview.outcome].tone}>{OUTCOME[preview.outcome].label}</Chip>
               </div>
-
-              {result.userPreview ? (
-                <div
-                  data-testid="idp-live-test-user-preview"
-                  className="rounded-lg border border-line bg-card p-3 space-y-2.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusTag
-                        label={userPreviewOutcomeSpec(result.userPreview.outcome).label}
-                        tone={userPreviewOutcomeSpec(result.userPreview.outcome).tone}
-                        mono
-                      />
-                      <span className="font-mono-tabular text-small font-medium text-ink">
-                        {result.userPreview.email}
-                      </span>
-                    </div>
-                    {result.userPreview.resolvedMappingId ? (
-                      <span className="font-mono-tabular text-caption text-muted">
-                        rule: {result.userPreview.resolvedMappingId}
-                      </span>
-                    ) : null}
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-2 rounded-md border border-line bg-paper px-3 py-2 text-small sm:grid-cols-3">
-                    <div>
-                      <p className="text-caption font-medium text-muted">
-                        Business Unit
-                      </p>
-                      <p className="mt-0.5 font-medium text-ink">
-                        {result.userPreview.resolvedBuName ?? '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-caption font-medium text-muted">
-                        Team
-                      </p>
-                      <p className="mt-0.5 font-medium text-ink">
-                        {result.userPreview.resolvedTeamName ?? '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-caption font-medium text-muted">
-                        Assigned Role
-                      </p>
-                      <p className="mt-0.5 font-medium text-ink">
-                        {result.userPreview.resolvedRole
-                          ? formatRoleLabel(result.userPreview.resolvedRole)
-                          : '—'}
-                      </p>
-                    </div>
-                  </div>
-
-                  {result.userPreview.matchedGroups.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-caption text-muted">Matched groups:</span>
-                      {result.userPreview.matchedGroups.map((g) => (
-                        <span
-                          key={g}
-                          className="rounded border border-blue-2 bg-blue-1/50 px-1.5 py-0.5 font-mono-tabular text-caption text-blue-5"
-                        >
-                          {g}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  <p className="text-small leading-relaxed text-mid">{result.userPreview.reason}</p>
-                </div>
+              <p className="mt-2.5 text-small text-mid" title={preview.resolvedMappingId ? `Rule ${preview.resolvedMappingId}` : undefined}>
+                {preview.reason}
+              </p>
+              {preview.matchedGroups.length > 0 ? (
+                <p className="mt-2 flex flex-wrap items-center gap-1.5 text-small text-mid">
+                  Matching groups:
+                  {preview.matchedGroups.map((g) => (
+                    <Chip key={g} tone="blue">
+                      {g}
+                    </Chip>
+                  ))}
+                </p>
               ) : null}
             </div>
           ) : null}

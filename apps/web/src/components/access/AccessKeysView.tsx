@@ -1,435 +1,341 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { AdminKeyRecord, PaginatedKeysResponse } from '@agy/shared';
-import { RefreshCw, Search, X } from 'lucide-react';
+import { KeyRound, ShieldOff } from 'lucide-react';
 import { getAdminKeys, revokeAdminKey } from '../../api/client';
 import { useRoute } from '../../router';
-import { formatDateTime } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
-import { StatusTag } from '../StatusTag';
 import { useToast } from '../ToastProvider';
+import { Legend } from '../ui/Bars';
+import { Card, Grid } from '../ui/Card';
+import { Chip } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
-import { EmptyNote, LoadError, Skeleton, Stat } from '../ui/Page';
+import { EmptyArt } from '../ui/EmptyArt';
+import { LoadError, Skeleton } from '../ui/Page';
+import { Table, Th } from '../ui/Table';
+import { DonutChart, formatCount } from '../viz';
+import { KeyExpiryCard } from './SummaryCards';
+import {
+  FilterSelect,
+  PersonCell,
+  RefreshButton,
+  SearchField,
+  Toolbar,
+  daysTone,
+  describeRevokeReason,
+  useSearchBox,
+} from './controls';
+import { useAccessSummary } from './useAccessSummary';
+import { useWhen } from './useWhen';
 
-type KeyStatusFilter = 'active' | 'expiring_soon' | 'expired' | 'revoked' | 'all';
-type KeyTypeFilter = 'all' | 'phase1_portal' | 'phase2_broker';
+const STATUSES = [
+  { value: 'active', label: 'In use' },
+  { value: 'expiring_soon', label: 'Expiring in 7 days' },
+  { value: 'expired', label: 'Expired' },
+  { value: 'revoked', label: 'Revoked' },
+  { value: 'all', label: 'All statuses' },
+] as const;
+const TYPES = [
+  { value: 'all', label: 'All key types' },
+  { value: 'phase1_portal', label: 'Personal keys' },
+  { value: 'phase2_broker', label: 'Local sign-in keys' },
+] as const;
 
-function parseKeyStatus(raw: string | undefined): KeyStatusFilter {
-  if (raw === 'expiring_soon' || raw === 'expired' || raw === 'revoked' || raw === 'all') {
-    return raw;
-  }
-  return 'active';
-}
+type Status = (typeof STATUSES)[number]['value'];
+type KeyType = (typeof TYPES)[number]['value'];
 
-function parseKeyType(raw: string | undefined): KeyTypeFilter {
-  if (raw === 'phase1_portal' || raw === 'phase2_broker') return raw;
-  return 'all';
-}
+const pick = <T extends string>(options: ReadonlyArray<{ value: T }>, raw: string | undefined, fallback: T): T =>
+  options.find((o) => o.value === raw)?.value ?? fallback;
 
-function formatKeyType(phase: AdminKeyRecord['authPhase']): string {
-  switch (phase) {
-    case 'phase1_portal':
-      return 'Personal key';
-    case 'phase2_broker':
-      return 'Local sign-in key';
-    case 'mtls_cert':
-      return 'Device certificate';
-    default:
-      return phase;
-  }
-}
+const KEY_TYPES: Record<string, string> = {
+  phase1_portal: 'Personal key',
+  phase2_broker: 'Local sign-in key',
+  mtls_cert: 'Device certificate',
+};
 
-function renderNonNormalStatus(status: AdminKeyRecord['status']) {
-  switch (status) {
-    case 'expiring_soon':
-      return <StatusTag label="Expiring soon" tone="alert" />;
-    case 'expired':
-      return <StatusTag label="Expired" tone="neutral" />;
-    case 'revoked':
-      return <StatusTag label="Revoked" tone="blocked" />;
-    case 'active':
-    default:
-      return null;
-  }
+function KeyMixCard({ summary }: { summary: PaginatedKeysResponse['summary'] | undefined }) {
+  const active = summary?.activeCount ?? 0;
+  const personal = summary?.phase1ActiveCount ?? 0;
+  const local = summary?.phase2ActiveCount ?? 0;
+  const parts = [
+    { id: 'personal', label: 'Personal keys', value: personal, color: 'var(--viz-1)' },
+    { id: 'local', label: 'Local sign-in keys', value: local, color: 'var(--viz-2)' },
+    { id: 'other', label: 'Other', value: Math.max(0, active - personal - local), color: 'var(--viz-0)' },
+  ].filter((p) => p.value > 0);
+  const soon = summary?.expiringWithin7dCount ?? 0;
+  const revoked = summary?.revokedCount ?? 0;
+  return (
+    <Card
+      span={4}
+      icon={KeyRound}
+      title="Keys in use"
+      finding={soon > 0 ? `**${soon.toLocaleString('en-US')}** to replace within 7 days.` : null}
+      info="For laptops that cannot use the app's own sign-in yet. Revoking a key stops it at once."
+      testId="access-key-mix-card"
+    >
+      {!summary ? (
+        <Skeleton className="h-[240px] w-full" />
+      ) : active === 0 ? (
+        <EmptyArt size="sm" scene="list" title="None right now" />
+      ) : (
+        <>
+          <DonutChart
+            label="Keys in use by type"
+            height={184}
+            format={formatCount}
+            parts={parts.map((p) => ({ ...p, display: formatCount(p.value) }))}
+            centre={
+              <>
+                <b className="block text-title font-semibold text-secondary-ink">{formatCount(active)}</b>
+                <span className="text-caption text-muted">{active === 1 ? 'key' : 'keys'}</span>
+              </>
+            }
+          />
+          <Legend className="mt-3" items={parts.map((p) => ({ label: p.label, color: p.color, display: formatCount(p.value) }))} />
+        </>
+      )}
+      {revoked > 0 ? <p className="mt-2 text-small text-muted">{revoked.toLocaleString('en-US')} revoked so far</p> : null}
+    </Card>
+  );
 }
 
 export function AccessKeysView() {
   const { route, setParams } = useRoute();
   const { pushToast } = useToast();
+  const when = useWhen();
+  const summary = useAccessSummary();
 
-  const urlQ = route.params.q ?? '';
-  const statusFilter = parseKeyStatus(route.params.status);
-  const authPhaseFilter = parseKeyType(route.params.source);
+  const query = route.params.q ?? '';
+  const status: Status = pick(STATUSES, route.params.status, 'active');
+  const type: KeyType = pick(TYPES, route.params.source, 'all');
+  const filters = `${status}|${type}|${query}`;
+  const filtered = Boolean(query || status !== 'active' || type !== 'all');
 
-  const [searchInput, setSearchInput] = useState(urlQ);
-  const debounceRef = useRef<number | null>(null);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(25);
-  const [reloadTick, setReloadTick] = useState(0);
-
+  const [place, setPlace] = useState({ page: 1, size: 25, of: '' });
+  const page = place.of === filters ? place.page : 1;
+  const [tick, setTick] = useState(0);
   const [data, setData] = useState<PaginatedKeysResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [keyToRevoke, setKeyToRevoke] = useState<AdminKeyRecord | null>(null);
+  const [toRevoke, setToRevoke] = useState<AdminKeyRecord | null>(null);
   const [revoking, setRevoking] = useState(false);
+  const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
 
   useEffect(() => {
-    setSearchInput(urlQ);
-  }, [urlQ]);
-
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    setPage(1);
-  }, [statusFilter, authPhaseFilter, urlQ]);
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
+    let current = true;
+    setBusy(true);
     setError(null);
-    getAdminKeys({
-      status: statusFilter,
-      authPhase: authPhaseFilter,
-      search: urlQ || undefined,
-      page,
-      pageSize,
-    })
-      .then((res) => {
-        if (active) setData(res);
-      })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Unable to load static keys.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    getAdminKeys({ status, authPhase: type, search: query || undefined, page, pageSize: place.size })
+      .then((res) => current && setData(res))
+      .catch((err) => current && setError(err instanceof Error ? err.message : 'Unable to load keys.'))
+      .finally(() => current && setBusy(false));
     return () => {
-      active = false;
+      current = false;
     };
-  }, [statusFilter, authPhaseFilter, urlQ, page, pageSize, reloadTick]);
+  }, [status, type, query, page, place.size, tick]);
 
-  const handleSearchChange = useCallback(
-    (next: string) => {
-      setSearchInput(next);
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-      debounceRef.current = window.setTimeout(() => {
-        setParams({ q: next.trim() || undefined }, { replace: true });
-      }, 200);
-    },
-    [setParams],
-  );
+  const reload = useCallback(() => {
+    setTick((t) => t + 1);
+    summary.reload();
+  }, [summary.reload]);
 
-  async function handleConfirmRevoke() {
-    if (!keyToRevoke) return;
-    const key = keyToRevoke;
+  function showOnly(nextStatus: Status | undefined) {
+    setSearch('');
+    setParams({ q: undefined, status: nextStatus, source: undefined }, { replace: true });
+  }
+
+  async function revoke() {
+    if (!toRevoke) return;
+    const key = toRevoke;
     setRevoking(true);
     try {
       await revokeAdminKey(key.keyId, 'admin_console_single_key_revocation');
-      setKeyToRevoke(null);
-      pushToast({
-        variant: 'success',
-        title: `Revoked key ${key.keyPrefix}`,
-        description: `Stopped gateway access for ${key.userEmail} and recorded the change in the audit log.`,
-      });
-      setReloadTick((t) => t + 1);
+      setToRevoke(null);
+      pushToast({ variant: 'success', title: `Revoked key ${key.keyPrefix}`, description: `${key.userEmail} can no longer use it.` });
+      reload();
     } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Could not revoke key',
-        description: err instanceof Error ? err.message : 'Try again in a moment.',
-      });
+      pushToast({ variant: 'error', title: 'Could not revoke key', description: err instanceof Error ? err.message : 'Try again in a moment.' });
     } finally {
       setRevoking(false);
     }
   }
 
-  const summary = data?.summary;
-  const hasFilters = Boolean(urlQ || statusFilter !== 'active' || authPhaseFilter !== 'all');
+  const s = data?.summary;
+  const never = Boolean(s) && !filtered && s!.activeCount === 0 && s!.revokedCount === 0;
 
   return (
-    <div className="space-y-6" data-testid="active-keys-page">
-      <p className="max-w-[72ch] text-body text-mid">
-        Static keys for workstations that cannot use a managed device connection yet. Revoking a
-        key stops it immediately.
-      </p>
+    <div data-testid="active-keys-page">
+      <Grid>
+        {never ? null : (
+          <>
+            <KeyExpiryCard summary={summary} span={8} title="When keys expire" height={236} withTable />
+            <KeyMixCard summary={s} />
+          </>
+        )}
 
-      {/* Quiet hairline summary metrics */}
-      {summary ? (
-        <div className="grid grid-cols-2 gap-6 border-y border-line py-4 sm:grid-cols-4">
-          <Stat label="Active keys" value={summary.activeCount.toLocaleString('en-US')} />
-          <Stat
-            label="Expiring in 7 days"
-            value={summary.expiringWithin7dCount.toLocaleString('en-US')}
-            tone={summary.expiringWithin7dCount > 0 ? 'watch' : 'plain'}
-            note={summary.expiringWithin7dCount > 0 ? 'Rotate soon' : undefined}
-          />
-          <Stat
-            label="Personal keys"
-            value={summary.phase1ActiveCount.toLocaleString('en-US')}
-          />
-          <Stat label="Revoked" value={summary.revokedCount.toLocaleString('en-US')} />
-        </div>
-      ) : null}
-
-      {/* Filter toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-64">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <input
+        <Card span={12} flush label="Keys">
+          <Toolbar end={<RefreshButton id="keys-refresh-btn" label="Refresh keys" busy={busy} onClick={reload} />}>
+            <SearchField
               id="keys-search-input"
-              data-testid="keys-search-input"
-              aria-label="Search static keys by person, email, alias, or prefix"
-              type="text"
-              placeholder="Search person, alias, prefix…"
-              value={searchInput}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              className="preline-search-soft h-10 sm:h-9 pr-8 pl-8 text-small"
+              testId="keys-search-input"
+              label="Search keys by person, email, name or first letters"
+              placeholder="Search person, name, key"
+              clearLabel="Clear key search"
+              value={search}
+              onChange={setSearch}
             />
-            {searchInput ? (
-              <button
-                type="button"
-                aria-label="Clear key search"
-                onClick={() => handleSearchChange('')}
-                className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-muted hover:text-ink"
-              >
-                <X className="size-3.5" aria-hidden="true" />
+            <FilterSelect
+              id="keys-status-filter"
+              label="Filter keys by status"
+              value={status}
+              onChange={(next) => setParams({ status: next === 'active' ? undefined : next }, { replace: true })}
+              options={STATUSES}
+            />
+            <FilterSelect
+              id="keys-phase-filter"
+              label="Filter keys by type"
+              value={type}
+              onChange={(next) => setParams({ source: next === 'all' ? undefined : next }, { replace: true })}
+              options={TYPES}
+            />
+            {filtered ? (
+              <button type="button" onClick={() => showOnly(undefined)} className="ledger-btn-secondary">
+                Reset filters
               </button>
             ) : null}
-          </div>
+          </Toolbar>
 
-          <select
-            id="keys-status-filter"
-            aria-label="Filter keys by status"
-            value={statusFilter}
-            onChange={(e) =>
-              setParams(
-                { status: e.target.value === 'active' ? undefined : e.target.value },
-                { replace: true },
-              )
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            <option value="active">Active keys</option>
-            <option value="expiring_soon">Expiring in 7 days</option>
-            <option value="expired">Expired</option>
-            <option value="revoked">Revoked</option>
-            <option value="all">All statuses</option>
-          </select>
-
-          <select
-            id="keys-phase-filter"
-            aria-label="Filter keys by type"
-            value={authPhaseFilter}
-            onChange={(e) =>
-              setParams(
-                { source: e.target.value === 'all' ? undefined : e.target.value },
-                { replace: true },
-              )
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            <option value="all">All key types</option>
-            <option value="phase1_portal">Personal key</option>
-            <option value="phase2_broker">Local sign-in key</option>
-          </select>
-
-          {hasFilters ? (
-            <button
-              type="button"
-              onClick={() => {
-                setSearchInput('');
-                setParams({ q: undefined, status: undefined, source: undefined }, { replace: true });
-              }}
-              className="ledger-btn-secondary h-10 sm:h-9 px-3 py-1"
+          {error ? (
+            <div className="px-[18px] pb-[18px]">
+              <LoadError what="Keys" detail={error} onRetry={reload} />
+            </div>
+          ) : !data ? (
+            <div className="px-[18px] pb-[18px]" aria-busy="true">
+              <Skeleton className="h-[420px] w-full" />
+            </div>
+          ) : data.items.length === 0 ? (
+            <EmptyArt
+              className="border-t border-line"
+              scene={filtered ? 'search' : 'done'}
+              title={filtered ? 'No keys match these filters' : 'No keys in use'}
+              detail={filtered ? undefined : 'Laptops use short-lived sign-in instead of keys.'}
+              action={
+                filtered ? (
+                  <button type="button" onClick={() => showOnly('all')} className="ledger-btn-secondary">
+                    Show all keys
+                  </button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <Table
+              bare
+              label="Keys"
+              minWidth={860}
+              footer={
+                data.total > place.size || page > 1 ? (
+                  <PaginationBar
+                    page={data.page}
+                    pageSize={data.pageSize}
+                    total={data.total}
+                    totalPages={data.totalPages}
+                    itemLabel="keys"
+                    onPageChange={(next) => setPlace((p) => ({ ...p, page: next, of: filters }))}
+                    onPageSizeChange={(size) => setPlace({ page: 1, size, of: filters })}
+                  />
+                ) : null
+              }
             >
-              Reset filters
-            </button>
-          ) : null}
-        </div>
-
-        <button
-          type="button"
-          id="keys-refresh-btn"
-          onClick={() => setReloadTick((t) => t + 1)}
-          disabled={loading}
-          className="ledger-btn-secondary h-10 sm:h-9"
-        >
-          <RefreshCw
-            className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
-            strokeWidth={1.75}
-            aria-hidden="true"
-          />
-          Refresh
-        </button>
-      </div>
-
-      {/* Table */}
-      {error ? (
-        <LoadError
-          what="Static keys"
-          detail={error}
-          onRetry={() => setReloadTick((t) => t + 1)}
-        />
-      ) : loading && !data ? (
-        <div className="space-y-3" aria-busy="true">
-          <Skeleton className="h-10 w-full" />
-          <Skeleton className="h-64 w-full" />
-        </div>
-      ) : !data || data.items.length === 0 ? (
-        <EmptyNote
-          title={hasFilters ? 'No static keys match these filters' : 'No active static keys'}
-          body="Workstations connected with managed device sign-in do not need static keys."
-          action={
-            hasFilters ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchInput('');
-                  setParams({ q: undefined, status: 'all', source: undefined }, { replace: true });
-                }}
-                className="ledger-btn-secondary"
-              >
-                Show all keys
-              </button>
-            ) : undefined
-          }
-        />
-      ) : (
-        <div className="overflow-hidden rounded-xl border border-line bg-card">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[820px] border-collapse text-left text-body">
               <thead>
                 <tr>
-                  <th scope="col" className="ledger-th">Person</th>
-                  <th scope="col" className="ledger-th">Unit and team</th>
-                  <th scope="col" className="ledger-th">Key</th>
-                  <th scope="col" className="ledger-th">Type</th>
-                  <th scope="col" className="ledger-th">Expires</th>
-                  <th scope="col" className="ledger-th text-right">Action</th>
+                  <Th>Person</Th>
+                  <Th>Unit and team</Th>
+                  <Th>Key</Th>
+                  <Th>Type</Th>
+                  <Th>Expires</Th>
+                  <Th align="right">Action</Th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line">
-                {data.items.map((item) => {
-                  const canRevoke = item.status === 'active' || item.status === 'expiring_soon';
-                  const statusBadge = renderNonNormalStatus(item.status);
-                  return (
-                    <tr
-                      key={item.keyId}
-                      data-testid={`key-row-${item.keyId}`}
-                      className="transition-colors hover:bg-surface-hover"
-                    >
-                      <td className="max-w-[220px] px-3.5 py-3">
-                        <p className="font-medium text-ink">{item.userDisplayName}</p>
-                        <p className="truncate text-small text-muted" title={item.userEmail}>
-                          {item.userEmail}
-                        </p>
-                      </td>
-                      <td className="max-w-[180px] px-3.5 py-3 text-small">
-                        <p className="text-ink">{item.buName}</p>
-                        <p className="text-muted">{item.teamName}</p>
-                      </td>
-                      <td className="max-w-[220px] px-3.5 py-3">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-code text-small font-medium text-ink">
-                            {item.keyPrefix}
-                          </span>
-                          {statusBadge}
-                        </div>
-                        <p className="truncate text-small text-muted" title={item.keyAlias}>
-                          {item.keyAlias}
-                        </p>
-                      </td>
-                      <td className="px-3.5 py-3 text-small text-mid whitespace-nowrap">
-                        {formatKeyType(item.authPhase)}
-                      </td>
-                      <td className="px-3.5 py-3 font-mono-tabular text-small whitespace-nowrap">
-                        {item.revokedAt ? (
-                          <div>
-                            <p className="text-status-blocked">
-                              Revoked {formatDateTime(item.revokedAt)}
-                            </p>
-                            {item.revokedReason ? (
-                              <p className="text-caption text-muted">{item.revokedReason}</p>
-                            ) : null}
-                          </div>
-                        ) : (
-                          <div>
-                            <p className="text-ink">{formatDateTime(item.expiresAt)}</p>
-                            {item.daysRemaining !== null ? (
-                              <p className="text-caption text-muted">
-                                {item.daysRemaining} {item.daysRemaining === 1 ? 'day' : 'days'} left
-                              </p>
-                            ) : null}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                        {canRevoke ? (
-                          <button
-                            type="button"
-                            data-testid={`revoke-key-${item.keyId}`}
-                            onClick={() => setKeyToRevoke(item)}
-                            className="ledger-btn-secondary h-9 sm:h-8 px-2.5 text-small text-status-blocked"
-                          >
-                            Revoke
-                          </button>
-                        ) : (
-                          <span className="text-small text-muted">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+              <tbody>
+                {data.items.map((item) => (
+                  <tr key={item.keyId} data-testid={`key-row-${item.keyId}`}>
+                    <td className="max-w-[240px]">
+                      <PersonCell name={item.userDisplayName} email={item.userEmail} />
+                    </td>
+                    <td className="max-w-[200px]">
+                      <p className="text-ink">{item.teamName}</p>
+                      <p className="text-caption text-muted">{item.buName}</p>
+                    </td>
+                    <td className="max-w-[220px]">
+                      <p className="font-code font-medium text-ink">{item.keyPrefix}</p>
+                      <p className="truncate text-caption text-muted" title={item.keyAlias}>
+                        {item.keyAlias}
+                      </p>
+                    </td>
+                    <td className="whitespace-nowrap text-mid">{KEY_TYPES[item.authPhase] ?? item.authPhase}</td>
+                    <td className="whitespace-nowrap">
+                      {item.revokedAt ? (
+                        <>
+                          <Chip tone="bad">Revoked</Chip>
+                          <p className="mt-0.5 text-caption text-muted">
+                            {when.day(item.revokedAt)}
+                            {item.revokedReason ? `, ${describeRevokeReason(item.revokedReason).toLowerCase()}` : ''}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          {item.status === 'expired' ? (
+                            <Chip>Expired</Chip>
+                          ) : item.daysRemaining === null ? (
+                            <Chip>No end date</Chip>
+                          ) : (
+                            <Chip tone={daysTone(item.daysRemaining)}>
+                              {item.daysRemaining === 0 ? 'Today' : `${item.daysRemaining} ${item.daysRemaining === 1 ? 'day' : 'days'} left`}
+                            </Chip>
+                          )}
+                          <p className="mt-0.5 text-caption text-muted">{when.time(item.expiresAt)}</p>
+                        </>
+                      )}
+                    </td>
+                    <td className="text-right whitespace-nowrap">
+                      {item.status === 'active' || item.status === 'expiring_soon' ? (
+                        <button
+                          type="button"
+                          data-testid={`revoke-key-${item.keyId}`}
+                          onClick={() => setToRevoke(item)}
+                          className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
+                        >
+                          Revoke
+                        </button>
+                      ) : (
+                        <span className="text-muted">–</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
-            </table>
-          </div>
+            </Table>
+          )}
+        </Card>
+      </Grid>
 
-          {data.total > pageSize || page > 1 ? (
-            <PaginationBar
-              page={data.page}
-              pageSize={data.pageSize}
-              total={data.total}
-              totalPages={data.totalPages}
-              itemLabel="keys"
-              onPageChange={setPage}
-              onPageSizeChange={(sz) => {
-                setPageSize(sz);
-                setPage(1);
-              }}
-            />
-          ) : null}
-        </div>
-      )}
-
-      {keyToRevoke ? (
+      {toRevoke ? (
         <Dialog
-          title={`Revoke key ${keyToRevoke.keyPrefix}?`}
+          title={`Revoke key ${toRevoke.keyPrefix}?`}
+          icon={ShieldOff}
+          tone="bad"
           busy={revoking}
-          onClose={() => setKeyToRevoke(null)}
+          onClose={() => setToRevoke(null)}
           testId="revoke-key-dialog"
           footer={
             <>
-              <button
-                type="button"
-                disabled={revoking}
-                onClick={() => setKeyToRevoke(null)}
-                className="ledger-btn-secondary"
-              >
+              <button type="button" disabled={revoking} onClick={() => setToRevoke(null)} className="ledger-btn-secondary">
                 Cancel
               </button>
               <button
                 type="button"
-                data-testid={`confirm-revoke-key-${keyToRevoke.keyId}`}
+                data-testid={`confirm-revoke-key-${toRevoke.keyId}`}
                 disabled={revoking}
-                onClick={() => void handleConfirmRevoke()}
+                onClick={() => void revoke()}
                 className="ledger-btn-danger"
               >
                 {revoking ? 'Revoking…' : 'Revoke key'}
@@ -438,10 +344,8 @@ export function AccessKeysView() {
           }
         >
           <p className="text-body text-mid">
-            This immediately stops{' '}
-            <span className="font-code text-ink">{keyToRevoke.keyPrefix}</span> ({keyToRevoke.keyAlias}
-            ) for <strong className="font-semibold text-ink">{keyToRevoke.userDisplayName}</strong>.
-            Any tool still using this key will fail to connect.
+            Any tool that <strong className="font-semibold text-ink">{toRevoke.userDisplayName}</strong> uses with this key (
+            {toRevoke.keyAlias}) stops working at once.
           </p>
         </Dialog>
       ) : null}

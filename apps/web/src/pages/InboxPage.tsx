@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   INBOX_KINDS,
-  type DisplayCurrency,
   type InboxCounts,
   type InboxItemDetail,
   type InboxKind,
@@ -11,21 +10,18 @@ import {
 import { getInbox, getInboxItem } from '../api/inbox';
 import { InboxDetailPane } from '../components/inbox/InboxDetailPane';
 import { InboxList } from '../components/inbox/InboxList';
-import { EmptyNote, LoadError, PageHeader, Skeleton, linkClass } from '../components/ui/Page';
+import { InboxSummary } from '../components/inbox/InboxSummary';
+import { KIND_LABELS } from '../components/inbox/kinds';
+import { Card } from '../components/ui/Card';
+import { EmptyArt } from '../components/ui/EmptyArt';
+import { LoadError, Skeleton, linkClass } from '../components/ui/Page';
+import { PageBar } from '../components/ui/PageBar';
 import { Link, useRoute } from '../router';
 import { canOpenPage } from '../routes';
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
 
-const PAGE_SIZE = 25;
-
-const KIND_LABELS: Record<InboxKind, string> = {
-  request: 'Requests',
-  budget: 'Budgets',
-  spend: 'Spend',
-  security: 'Security',
-  access: 'Access',
-};
+const PAGE_SIZE = 8;
 
 function visibleKindsForRole(role: UserRole | null, counts: InboxCounts | null): InboxKind[] {
   let base: InboxKind[];
@@ -50,15 +46,7 @@ function visibleKindsForRole(role: UserRole | null, counts: InboxCounts | null):
   return INBOX_KINDS.map((k) => k.id).filter((k) => base.includes(k) || counts[k] > 0);
 }
 
-function isInboxKind(raw: string | undefined): raw is InboxKind {
-  return (
-    raw === 'request' ||
-    raw === 'budget' ||
-    raw === 'spend' ||
-    raw === 'security' ||
-    raw === 'access'
-  );
-}
+const isInboxKind = (raw: string | undefined): raw is InboxKind => INBOX_KINDS.some((k) => k.id === raw);
 
 function useIsDesktop(): boolean {
   const [desktop, setDesktop] = useState(() =>
@@ -75,13 +63,15 @@ function useIsDesktop(): boolean {
   return desktop;
 }
 
+/** List and reading pane side by side from a normal laptop width on, one below the other before that. */
+const Columns = ({ children }: { children: ReactNode }) => (
+  <div className="grid grid-cols-1 items-start gap-[18px] lg:grid-cols-12">{children}</div>
+);
+
 export function InboxPage() {
   const { route, setParams } = useRoute();
-  const { access, capabilities, role, refreshInbox, reloadTree } = useSession();
+  const { access, role, refreshInbox, reloadTree } = useSession();
   const isDesktop = useIsDesktop();
-
-  const currency: DisplayCurrency = capabilities.displayCurrency ?? 'USD';
-  const exchangeRateToUsd = capabilities.exchangeRateToUsd ?? 1;
 
   const activeKind: InboxKind | null = isInboxKind(route.params.kind) ? route.params.kind : null;
   const urlItemId = route.params.item ?? null;
@@ -115,7 +105,11 @@ export function InboxPage() {
       },
       ctrl.signal,
     )
-      .then((res) => setList(res))
+      .then((res) => {
+        setList(res);
+        // The last item of the last page was closed: go back to the page that is now the last one.
+        if (res.items.length === 0 && res.page > res.totalPages) setPage(res.totalPages);
+      })
       .catch((err) => {
         if (ctrl.signal.aborted) return;
         setListError(err instanceof Error ? err.message : 'Inbox could not be loaded.');
@@ -184,186 +178,135 @@ export function InboxPage() {
       }
       setDetail(null);
       setListReloadKey((k) => k + 1);
+      setDetailReloadKey((k) => k + 1);
       refreshInbox();
       if (opts.reloadTree) void reloadTree();
     },
     [items, refreshInbox, reloadTree, selectedId, setParams],
   );
 
-  const visibleKinds = useMemo(
-    () => visibleKindsForRole(role, list?.counts ?? null),
-    [role, list?.counts],
-  );
+  const handleCleared = useCallback(() => {
+    setParams({ item: undefined }, { replace: true });
+    setDetail(null);
+    setPage(1);
+    setListReloadKey((k) => k + 1);
+    setDetailReloadKey((k) => k + 1);
+    refreshInbox();
+  }, [refreshInbox, setParams]);
 
-  const unavailableLabels = useMemo(
-    () => (list?.unavailable ?? []).map((k) => KIND_LABELS[k]),
-    [list?.unavailable],
-  );
-
+  const visibleKinds = useMemo(() => visibleKindsForRole(role, list?.counts ?? null), [role, list?.counts]);
+  const unavailable = (list?.unavailable ?? []).map((k) => KIND_LABELS[k]);
   const showMobileDetail = !isDesktop && Boolean(urlItemId);
+  const updated = list ? new Date(list.generatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : null;
+
+  const body = () => {
+    if (!list) {
+      return listError ? (
+        <LoadError what="Inbox" detail={listError} onRetry={() => setListReloadKey((k) => k + 1)} />
+      ) : (
+        <Columns>
+          <Card label="Loading" className="lg:col-span-12">
+            <Skeleton className="h-[52px] w-full" />
+          </Card>
+          <Card label="Loading" className="lg:col-span-5">
+            <div className="space-y-3">
+              {[0, 1, 2, 3, 4, 5].map((i) => (
+                <Skeleton key={i} className="h-14 w-full" />
+              ))}
+            </div>
+          </Card>
+          <Card label="Loading" className="hidden lg:col-span-7 lg:flex">
+            <Skeleton className="h-[430px] w-full" />
+          </Card>
+        </Columns>
+      );
+    }
+    if (items.length === 0 && !urlItemId && !listLoading) {
+      const elsewhere = activeKind !== null && list.counts.all > 0;
+      return (
+        <Columns>
+          {elsewhere ? <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} /> : null}
+          <Card label="Nothing waiting" className="lg:col-span-12">
+            <EmptyArt
+              scene="done"
+              title={elsewhere ? `No open ${KIND_LABELS[activeKind].toLowerCase()} items` : 'Nothing is waiting for you'}
+              detail={elsewhere ? undefined : 'Requests, limits, unusual spend, security findings and access tasks show up here.'}
+              action={
+                elsewhere ? (
+                  <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
+                    Show all {list.counts.all}
+                  </Link>
+                ) : null
+              }
+            />
+          </Card>
+        </Columns>
+      );
+    }
+    return (
+      <Columns>
+        {showMobileDetail ? null : <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} />}
+        <Card flush label="Waiting items" className={cn('px-2 py-1.5 lg:col-span-5', showMobileDetail && 'hidden')}>
+          {items.length > 0 ? (
+            <InboxList
+              items={items}
+              selectedId={selectedId}
+              onSelect={handleSelectItem}
+              page={list.page}
+              totalPages={list.totalPages}
+              total={list.total}
+              onPageChange={setPage}
+            />
+          ) : (
+            <EmptyArt
+              size="sm"
+              scene="done"
+              title="Nothing else is waiting here"
+              action={
+                <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
+                  Show all
+                </Link>
+              }
+            />
+          )}
+        </Card>
+        {selectedId && (isDesktop || showMobileDetail) ? (
+          <Card label="Selected item" className="lg:sticky lg:top-[76px] lg:col-span-7 lg:min-h-[440px]">
+            <InboxDetailPane
+              detail={detail}
+              loading={detailLoading}
+              error={detailError}
+              onRetry={() => setDetailReloadKey((k) => k + 1)}
+              onBackMobile={showMobileDetail ? handleBackMobile : undefined}
+              onCompleted={handleActionCompleted}
+            />
+          </Card>
+        ) : null}
+      </Columns>
+    );
+  };
 
   return (
-    <div className="space-y-6" data-testid="inbox-page">
-      <PageHeader title="Inbox" />
-
-      {/* Kind filter tabs with live counts */}
-      <nav
-        aria-label="Inbox filters"
-        className="no-scrollbar flex gap-6 overflow-x-auto border-b border-line"
-      >
-        <Link
-          to={{ page: 'inbox' }}
-          aria-current={activeKind === null ? 'page' : undefined}
-          className={cn(
-            '-mb-px shrink-0 rounded-t border-b-2 pt-2 pb-2.5 sm:pt-1 text-body font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-            activeKind === null
-              ? 'border-plot text-ink'
-              : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
-          )}
-        >
-          All
-          {list ? (
-            <span className="ml-1.5 font-mono-tabular text-muted">
-              {list.counts.all.toLocaleString('en-US')}
-            </span>
-          ) : null}
-        </Link>
-
-        {visibleKinds.map((kind) => {
-          const active = activeKind === kind;
-          const count = list?.counts[kind];
-          return (
-            <Link
-              key={kind}
-              to={{ page: 'inbox', params: { kind } }}
-              aria-current={active ? 'page' : undefined}
-              className={cn(
-                '-mb-px shrink-0 rounded-t border-b-2 pt-2 pb-2.5 sm:pt-1 text-body font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                active
-                  ? 'border-plot text-ink'
-                  : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
-              )}
-            >
-              {KIND_LABELS[kind]}
-              {count !== undefined ? (
-                <span className="ml-1.5 font-mono-tabular text-muted">
-                  {count.toLocaleString('en-US')}
-                </span>
-              ) : null}
+    <div className="space-y-[18px]" data-testid="inbox-page">
+      <PageBar
+        title="Inbox"
+        note={updated ? `Updated ${updated}` : undefined}
+        actions={
+          canOpenPage('audit', access) ? (
+            <Link to={{ page: 'audit' }} className="ledger-btn-secondary">
+              Closed items
             </Link>
-          );
-        })}
-      </nav>
-
-      {/* Partial source failure notice */}
-      {unavailableLabels.length > 0 ? (
-        <div
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-card px-3.5 py-2.5 text-small text-mid shadow-[var(--shadow-ledger)]"
-        >
-          <span>
-            Could not load {unavailableLabels.join(', ')} right now. Other waiting items are shown
-            below.
-          </span>
-          <button
-            type="button"
-            onClick={() => setListReloadKey((k) => k + 1)}
-            className="ledger-btn-secondary"
-          >
-            Try again
-          </button>
-        </div>
-      ) : null}
-
-      {/* Main master-detail body */}
-      {listLoading && !list ? (
-        <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-          <div className="space-y-3 lg:col-span-5">
-            {[0, 1, 2, 3, 4].map((i) => (
-              <Skeleton key={i} className="h-16 w-full" />
-            ))}
-          </div>
-          <div className="hidden space-y-4 lg:col-span-7 lg:block">
-            <Skeleton className="h-7 w-2/3" />
-            <Skeleton className="h-24 w-full" />
-            <Skeleton className="h-32 w-full" />
-          </div>
-        </div>
-      ) : listError && !list ? (
+          ) : undefined
+        }
+      />
+      {unavailable.length > 0 ? (
         <LoadError
-          what="Inbox"
-          detail={listError}
+          what={unavailable.join(', ')}
+          detail="Everything else that waits is shown below."
           onRetry={() => setListReloadKey((k) => k + 1)}
         />
-      ) : items.length === 0 && !urlItemId ? (
-        <EmptyNote
-          title="Nothing is waiting for you"
-          body={
-            activeKind
-              ? `No open ${KIND_LABELS[activeKind].toLowerCase()} items right now.`
-              : 'Requests for more budget, limit alerts, unusual spend, security findings, and access tasks appear here when they need a decision.'
-          }
-          action={
-            activeKind && (list?.counts.all ?? 0) > 0 ? (
-              <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
-                Show all {list?.counts.all} waiting items
-              </Link>
-            ) : null
-          }
-        />
-      ) : (
-        <div className="grid grid-cols-1 items-start rounded-xl border border-line bg-card shadow-[var(--shadow-ledger)] lg:grid-cols-12 lg:divide-x lg:divide-line">
-          {/* Left column: item list (hidden on mobile while viewing an item's detail) */}
-          <div className={cn('min-w-0 p-4 lg:col-span-5', showMobileDetail && 'hidden lg:block')}>
-            {items.length > 0 ? (
-              <InboxList
-                items={items}
-                selectedId={selectedId}
-                onSelect={handleSelectItem}
-                page={list?.page ?? 1}
-                totalPages={list?.totalPages ?? 1}
-                total={list?.total ?? items.length}
-                onPageChange={(next) => setPage(next)}
-              />
-            ) : (
-              <EmptyNote
-                title="Nothing is waiting in this filter"
-                body="The item you opened may have been closed or belongs to another filter."
-                action={
-                  <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
-                    Show all waiting items
-                  </Link>
-                }
-              />
-            )}
-          </div>
-
-          {/* Right column: reading pane (shown on desktop, or on mobile when `?item=` is selected) */}
-          <div className={cn('min-w-0 p-6 lg:sticky lg:top-8 lg:col-span-7', !showMobileDetail && 'hidden lg:block')}>
-            {selectedId ? (
-              <InboxDetailPane
-                detail={detail}
-                loading={detailLoading}
-                error={detailError}
-                onRetry={() => setDetailReloadKey((k) => k + 1)}
-                onBackMobile={showMobileDetail ? handleBackMobile : undefined}
-                onCompleted={handleActionCompleted}
-                currency={currency}
-                exchangeRateToUsd={exchangeRateToUsd}
-              />
-            ) : null}
-          </div>
-        </div>
-      )}
-
-      {/* Footer link to Audit log */}
-      {canOpenPage('audit', access) ? (
-        <footer className="border-t border-line pt-4">
-          <Link to={{ page: 'audit' }} className={`${linkClass} text-body`}>
-            View closed items in Audit log
-          </Link>
-        </footer>
       ) : null}
+      {body()}
     </div>
   );
 }

@@ -922,8 +922,16 @@ describe('Billing months', () => {
       billingCycleStartDay,
       billingMonth: getMonthKey(new Date(`${todayKey}T00:00:00Z`), 'UTC', billingCycleStartDay),
     });
-    expect(previousKeys).toHaveLength(dayKeys.length);
-    expect(addDaysToDateKey(previousKeys[previousKeys.length - 1], 1)).toBe(dayKeys[0]);
+    const isMonthlyWindow = Boolean(month) || range === 'mtd' || range === 'last_month';
+    if (isMonthlyWindow) {
+      // Billing-month windows compare against matching days of the previous billing month
+      // (or the entire previous billing month when the selected month is finished).
+      expect(previousKeys.length).toBeGreaterThan(0);
+      expect(previousKeys[previousKeys.length - 1] < dayKeys[0]).toBe(true);
+    } else {
+      expect(previousKeys).toHaveLength(dayKeys.length);
+      expect(addDaysToDateKey(previousKeys[previousKeys.length - 1], 1)).toBe(dayKeys[0]);
+    }
     return `${dayKeys[0]} to ${dayKeys[dayKeys.length - 1]}`;
   };
 
@@ -987,6 +995,10 @@ describe('Billing months', () => {
       expect(byMonth.summary.totalActualSpendUsd).toBe(expected);
 
       expect((await o.get('/api/v1/analytics/digest/preview?range=mtd')).mtdSpendUsd).toBe(expected);
+      // The message for a finished month has the spend of that month, not of the running one.
+      const [year, number] = c.month.split('-').map(Number);
+      const finished = new Date(Date.UTC(year, number - 2, 1)).toISOString().slice(0, 7);
+      expect(await o.get(`/api/v1/analytics/digest/preview?month=${finished}`)).toMatchObject({ mtdSpendUsd: 64, projectedEomUsd: 64 });
 
       const focus = csvRows((await o.request('/api/v1/analytics/focus/export.csv?range=mtd')).body);
       expect(focus.every((r) => r.ChargePeriodStart >= c.from)).toBe(true);

@@ -6,6 +6,7 @@ import { cn } from '../utils/cn';
 import { formatRoleLabel, pluralize } from '../utils/format';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { useToast } from './ToastProvider';
+import { Face } from './ui/Face';
 
 export interface AssignMembersTarget {
   team: TeamNode;
@@ -363,6 +364,7 @@ export function AssignMembersDrawer({
                           aria-label={`Select ${u.displayName}`}
                           className="mt-1 size-4 shrink-0 rounded border-line accent-plot disabled:cursor-not-allowed"
                         />
+                        <Face name={u.displayName} className={disabled ? 'opacity-50' : undefined} />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span

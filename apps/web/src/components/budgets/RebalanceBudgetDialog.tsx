@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeftRight } from 'lucide-react';
 import type { BusinessUnitNode } from '@agy/shared';
 import { rebalanceBudget, type RebalanceBudgetResponse } from '../../api/client';
-import { cn } from '../../utils/cn';
 import { formatDisplayCurrency } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
-import type { FlatTeam } from './budgetsUtils';
+import { Segmented } from '../ui/KpiTabs';
+import { formatCapMoney, type FlatTeam } from './budgetsUtils';
 
 export interface RebalanceBudgetDialogProps {
   open: boolean;
@@ -13,6 +14,53 @@ export interface RebalanceBudgetDialogProps {
   onApplied: () => void;
   units: readonly BusinessUnitNode[];
   teams: readonly FlatTeam[];
+}
+
+interface MoveOption {
+  id: string;
+  label: string;
+  limitUsd: number;
+  usedUsd: number;
+}
+
+/** Both caps drawn to the same scale, as they would be after the move. */
+function MovePicture({ from, to, amountUsd }: { from?: MoveOption; to?: MoveOption; amountUsd: number }) {
+  if (!from || !to || from.id === to.id) return null;
+  const rows = [
+    { ...from, after: Math.max(0, from.limitUsd - amountUsd) },
+    { ...to, after: to.limitUsd + amountUsd },
+  ];
+  const widest = Math.max(...rows.map((r) => Math.max(r.after, r.limitUsd, r.usedUsd)), 1e-9);
+  return (
+    <div data-viz="MoveBudget" className="space-y-3 rounded-2xl border border-line bg-paper/60 p-4">
+      {rows.map((r) => {
+        const over = r.usedUsd > r.after;
+        return (
+          <div key={r.id}>
+            <p className="flex items-baseline justify-between gap-3 text-small">
+              <span className="min-w-0 truncate text-ink" title={r.label}>
+                {r.label}
+              </span>
+              <span className="shrink-0 font-mono-tabular text-muted">
+                {formatCapMoney(r.limitUsd)} → <b className="font-semibold text-ink">{formatCapMoney(r.after)}</b>
+              </span>
+            </p>
+            <div className="mt-1.5 h-2.5 w-full rounded-full">
+              <div className="relative h-full overflow-hidden rounded-full bg-line-strong/50 transition-[width] duration-300 ease-smooth" style={{ width: `${Math.max(1, (100 * r.after) / widest)}%` }}>
+                <div
+                  className="h-full rounded-full transition-[width,background-color] duration-300"
+                  style={{ width: `${r.after > 0 ? Math.min(100, (100 * r.usedUsd) / r.after) : 100}%`, background: over ? 'var(--bad-fill)' : 'var(--viz-1)' }}
+                />
+              </div>
+            </div>
+            <p className={`mt-1 text-caption ${over ? 'font-medium text-status-blocked' : 'text-muted'}`}>
+              {over ? `${formatCapMoney(r.usedUsd - r.after)} more is already spent` : `${formatCapMoney(r.after - r.usedUsd)} left`}
+            </p>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function RebalanceBudgetDialog({
@@ -40,7 +88,9 @@ export function RebalanceBudgetDialog({
         .map((t) => ({
           id: t.teamId,
           label: `${t.name} (${t.buName})`,
+          shortLabel: t.name,
           limitUsd: t.effectiveLimitUsd,
+          usedUsd: t.monthlySpendUsd,
           leftUsd: Math.max(0, t.effectiveLimitUsd - t.monthlySpendUsd),
         })),
     [teams],
@@ -53,7 +103,9 @@ export function RebalanceBudgetDialog({
         .map((u) => ({
           id: u.buId,
           label: u.name,
+          shortLabel: u.name,
           limitUsd: u.effectiveLimitUsd,
+          usedUsd: u.monthlySpendUsd,
           leftUsd: Math.max(0, u.effectiveLimitUsd - u.monthlySpendUsd),
         })),
     [units],
@@ -151,6 +203,7 @@ export function RebalanceBudgetDialog({
   return (
     <Dialog
       title="Move budget between teams"
+      icon={ArrowLeftRight}
       busy={previewing || applying}
       onClose={onClose}
       testId="rebalance-budget-modal"
@@ -187,8 +240,7 @@ export function RebalanceBudgetDialog({
     >
       <div className="space-y-4">
         <p className="text-small text-mid">
-          Shift unused monthly cap from one {level === 'team' ? 'team' : 'business unit'} to
-          another without raising the organization total.
+          The organization total stays the same.
         </p>
 
         {error ? (
@@ -203,28 +255,15 @@ export function RebalanceBudgetDialog({
         {cappedTeams.length >= 2 && cappedUnits.length >= 2 ? (
           <div className="flex items-center justify-between gap-2">
             <span className="text-small font-medium text-mid">Move between</span>
-            <div className="inline-flex rounded-lg border border-line bg-well p-0.5 text-caption">
-              <button
-                type="button"
-                onClick={() => switchLevel('team')}
-                className={cn(
-                  'rounded-md px-2.5 py-1 font-medium transition-colors',
-                  level === 'team' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
-                )}
-              >
-                Teams
-              </button>
-              <button
-                type="button"
-                onClick={() => switchLevel('bu')}
-                className={cn(
-                  'rounded-md px-2.5 py-1 font-medium transition-colors',
-                  level === 'bu' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
-                )}
-              >
-                Business units
-              </button>
-            </div>
+            <Segmented
+              label="Move between"
+              value={level}
+              onChange={switchLevel}
+              options={[
+                { id: 'team', label: 'Teams' },
+                { id: 'bu', label: 'Business units' },
+              ]}
+            />
           </div>
         ) : null}
 
@@ -252,8 +291,7 @@ export function RebalanceBudgetDialog({
                 <option value="">Choose source…</option>
                 {options.map((opt) => (
                   <option key={opt.id} value={opt.id}>
-                    {opt.label} ({formatDisplayCurrency(opt.leftUsd, { decimals: 0 })} left of{' '}
-                    {formatDisplayCurrency(opt.limitUsd, { decimals: 0 })})
+                    {opt.shortLabel} · {formatDisplayCurrency(opt.leftUsd, { decimals: 0 })} left
                   </option>
                 ))}
               </select>
@@ -276,7 +314,7 @@ export function RebalanceBudgetDialog({
                 <option value="">Choose destination…</option>
                 {options.map((opt) => (
                   <option key={opt.id} value={opt.id}>
-                    {opt.label} (cap {formatDisplayCurrency(opt.limitUsd, { decimals: 0 })})
+                    {opt.shortLabel} · cap {formatDisplayCurrency(opt.limitUsd, { decimals: 0 })}
                   </option>
                 ))}
               </select>
@@ -300,6 +338,12 @@ export function RebalanceBudgetDialog({
                 className="ledger-input font-mono-tabular"
               />
             </div>
+
+            <MovePicture
+              from={options.find((o) => o.id === fromScopeId)}
+              to={options.find((o) => o.id === toScopeId)}
+              amountUsd={Math.max(0, Number(amountUsd) || 0)}
+            />
 
             <div>
               <label htmlFor="rebalance-reason" className="ledger-label">

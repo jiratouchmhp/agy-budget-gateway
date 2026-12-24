@@ -5,7 +5,7 @@ import { cn } from '../../utils/cn';
 import { formatDisplayCurrency, pluralize } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
-import { FactList } from '../ui/Page';
+import { Face } from '../ui/Face';
 import type { DirectoryPerson, FlatTeam } from './budgetsUtils';
 
 export interface BulkApplyCapDrawerProps {
@@ -201,7 +201,7 @@ export function BulkApplyCapDrawer({
       open={open}
       onClose={onClose}
       title="Set cap for many people"
-      subtitle="Preview who is affected before updating personal monthly and daily caps."
+      subtitle="Personal monthly and daily caps. You see who is affected first."
       testId="bulk-apply-drawer"
       footer={
         <>
@@ -253,28 +253,6 @@ export function BulkApplyCapDrawer({
       }
     >
       <form id="bulk-apply-form" onSubmit={handleSubmit} className="space-y-5">
-        <FactList
-          className="border-y border-line"
-          items={[
-            { label: 'Applies to', value: targetLabel },
-            {
-              label: 'New monthly cap',
-              value: monthlyUncapped
-                ? 'No personal cap'
-                : formatDisplayCurrency(Number(monthlyUsd) || 0, { decimals: 0 }),
-            },
-            {
-              label: 'Daily cap',
-              value:
-                dailyCapMode === 'keep'
-                  ? 'Keep each person’s current limit'
-                  : dailyCapMode === 'remove'
-                    ? 'Remove daily cap'
-                    : `${formatDisplayCurrency(Number(dailyUsd) || 0, { decimals: 0 })} / day`,
-            },
-          ]}
-        />
-
         {error ? (
           <div
             role="alert"
@@ -513,7 +491,10 @@ export function BulkApplyCapDrawer({
                     key={su.userId}
                     className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-caption"
                   >
-                    <span className="font-medium text-ink">{su.displayName}</span>
+                    <span className="flex items-center gap-2 text-small font-medium text-ink">
+                      <Face name={su.displayName} size={24} />
+                      {su.displayName}
+                    </span>
                     <span className="font-mono-tabular text-mid">
                       {su.currentMonthlyUncapped
                         ? 'No cap'

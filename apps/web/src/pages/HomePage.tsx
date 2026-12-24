@@ -1,372 +1,261 @@
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import {
-  describeMonth,
-  type DisplayCurrency,
-  type InboxResponse,
-  type ScopeType,
-} from '@agy/shared';
-import { buildExecutiveReportUrl } from '../api/client';
+import { startTransition, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Check, Info, Share2, TriangleAlert } from 'lucide-react';
+import { describeMonth, type HomeSummaryResponse, type MonthSummaryResult, type ScopeType, type SeriesKind } from '@agy/shared';
+import { buildExecutiveReportUrl, getPaginatedUsers } from '../api/client';
+import { getHomeSummary } from '../api/home';
 import { getInbox } from '../api/inbox';
-import { getHomeSummary, type HomeSummaryResponse } from '../components/home/api';
-import { AttentionList } from '../components/home/AttentionList';
-import { HomeBottomSummaries } from '../components/home/HomeBottomSummaries';
-import { MonthPaceChart } from '../components/home/MonthPaceChart';
-import { SetupChecklist } from '../components/home/SetupChecklist';
+import { getSeries } from '../api/series';
+import { AttentionCard, ATTENTION_ROWS } from '../components/home/AttentionCard';
+import { ChangeCard } from '../components/home/ChangeCard';
+import { SetupCard, isNewInstallation, setupSteps } from '../components/home/SetupCard';
+import { ActivityCard, ModelsCard, OutcomesCard, SavingsCard } from '../components/home/SmallCards';
+import { SpendCard } from '../components/home/SpendCard';
+import { TeamsCard } from '../components/home/TeamsCard';
+import { useLoad } from '../components/home/useLoad';
 import { useToast } from '../components/ToastProvider';
+import { Card, Grid, Outlook, type CardProps } from '../components/ui/Card';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
 import { LoadError, Skeleton } from '../components/ui/Page';
-import { ScopeBar, usePeriod } from '../components/ui/ScopeBar';
+import { PageBar } from '../components/ui/PageBar';
+import { usePeriod } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
+import { canOpenPage } from '../routes';
 import { useSession } from '../session';
 
-/**
- * Renders `describeMonth(...).subline` with bold emphasis on actual spend, cap, and rounded
- * forecast — and attaches `data-total-usd` to the actual spend figure so checks verify parity
- * against the database.
- */
-function renderSublineWithTotals(
-  subline: string,
-  spentFormatted: string,
-  spentUsd: number,
-  capFormatted: string | null,
-  forecastFormatted: string | null,
-): ReactNode {
-  const tokens: Array<{ text: string; isTotal: boolean }> = [
-    { text: spentFormatted, isTotal: true },
-  ];
-  if (capFormatted && capFormatted !== spentFormatted) {
-    tokens.push({ text: capFormatted, isTotal: false });
-  }
-  if (
-    forecastFormatted &&
-    forecastFormatted !== spentFormatted &&
-    forecastFormatted !== capFormatted
-  ) {
-    tokens.push({ text: forecastFormatted, isTotal: false });
-  }
+const SCOPES = new Set<string>(['org', 'bu', 'team', 'user']);
 
-  let cursor = 0;
-  let totalTagged = false;
-  const nodes: ReactNode[] = [];
-  let keyIdx = 0;
+/** Days with requests from which the 90-day calendar has something to say. */
+const DAYS_FOR_CALENDAR = 8;
 
-  while (cursor < subline.length) {
-    let bestPos = -1;
-    let bestToken: { text: string; isTotal: boolean } | null = null;
-    for (const tok of tokens) {
-      const idx = subline.indexOf(tok.text, cursor);
-      if (idx >= 0 && (bestPos < 0 || idx < bestPos)) {
-        bestPos = idx;
-        bestToken = tok;
-      }
-    }
-    if (bestPos < 0 || !bestToken) {
-      nodes.push(<Fragment key={keyIdx++}>{subline.slice(cursor)}</Fragment>);
-      break;
-    }
-    if (bestPos > cursor) {
-      nodes.push(<Fragment key={keyIdx++}>{subline.slice(cursor, bestPos)}</Fragment>);
-    }
-    if (bestToken.isTotal && !totalTagged) {
-      totalTagged = true;
-      nodes.push(
-        <strong
-          key={keyIdx++}
-          data-total-usd={spentUsd}
-          className="font-mono-tabular font-semibold text-ink"
-        >
-          {bestToken.text}
-        </strong>,
-      );
-    } else {
-      nodes.push(
-        <strong key={keyIdx++} className="font-mono-tabular font-semibold text-ink">
-          {bestToken.text}
-        </strong>,
-      );
-    }
-    cursor = bestPos + bestToken.text.length;
-  }
-
-  if (!totalTagged) {
-    return (
-      <>
+/** The sentence under the headline with its amounts in bold. The first one carries the exact total for checks. */
+function withTotals(summary: MonthSummaryResult, spentUsd: number): ReactNode {
+  const amounts = [summary.spentFormatted, summary.capFormatted, summary.forecastFormatted].filter((a): a is string => a !== null);
+  const parts = summary.subline.split(new RegExp(`(${amounts.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![\\d,])`));
+  const first = parts.indexOf(summary.spentFormatted);
+  return (
+    <>
+      {first < 0 ? (
         <span className="sr-only" data-total-usd={spentUsd}>
-          {spentFormatted}
+          {summary.spentFormatted}
         </span>
-        {nodes}
-      </>
-    );
-  }
-  return nodes;
+      ) : null}
+      {parts.map((part, i) =>
+        i % 2 === 1 ? (
+          <b key={i} data-total-usd={i === first ? spentUsd : undefined}>
+            {part}
+          </b>
+        ) : (
+          part
+        ),
+      )}
+    </>
+  );
 }
 
-const VALID_SCOPES = new Set<ScopeType>(['org', 'bu', 'team', 'user']);
+function outlookLook(home: HomeSummaryResponse, summary: MonthSummaryResult) {
+  if (summary.tone === 'good') return { icon: Check, tone: 'good' as const };
+  if (summary.tone === 'plain') return { icon: Info, tone: 'blue' as const };
+  // Red is for a budget that is gone, amber for one that will be.
+  const cap = home.scope.effectiveLimitUsd;
+  const gone = summary.tone === 'bad' && (home.scope.budgetStatus === 'blocked' || (cap !== null && home.spend.totalUsd >= cap));
+  return { icon: TriangleAlert, tone: gone ? ('bad' as const) : ('warn' as const) };
+}
+
+function LoadingCards() {
+  return (
+    <>
+      <div className="flex items-center gap-3.5">
+        <Skeleton className="size-11 rounded-[13px]" />
+        <div className="space-y-1.5">
+          <Skeleton className="h-6 w-80 max-w-[60vw]" />
+          <Skeleton className="h-4 w-[30rem] max-w-[60vw]" />
+        </div>
+      </div>
+      <Grid>
+        <Card span={8} wide label="Loading">
+          <Skeleton className="h-[420px] w-full" />
+        </Card>
+        <Card span={4} wide label="Loading">
+          <Skeleton className="h-[420px] w-full" />
+        </Card>
+      </Grid>
+    </>
+  );
+}
 
 export function HomePage() {
   const { route } = useRoute();
-  const { access, capabilities, openSetup, role, treeError, reloadTree } = useSession();
+  const session = useSession();
+  const { access, capabilities, openSetup, role, treeError, reloadTree, refreshInbox } = session;
   const { pushToast } = useToast();
   const period = usePeriod();
+  const month = period.month ?? undefined;
 
-  const currency: DisplayCurrency = capabilities.displayCurrency ?? 'USD';
-  const exchangeRateToUsd = capabilities.exchangeRateToUsd ?? 1;
+  // The address is read directly, so the figures do not wait for the list of units and teams.
+  const scopeType = SCOPES.has(route.params.scopeType ?? '') ? (route.params.scopeType as ScopeType) : undefined;
+  const scopeId = scopeType ? route.params.scopeId : undefined;
 
-  // Read explicit URL scope params directly so Home loads in parallel with the shell's tree
-  // instead of waiting for `getHierarchy` to finish first.
-  const urlScopeType = VALID_SCOPES.has(route.params.scopeType as ScopeType)
-    ? (route.params.scopeType as ScopeType)
-    : undefined;
-  const urlScopeId = urlScopeType ? route.params.scopeId : undefined;
-  const selectedMonth = period.month ?? undefined;
+  const summaryLoad = useLoad(
+    [scopeType, scopeId, month].join('|'),
+    (signal) => getHomeSummary({ scopeType, scopeId, month }, signal),
+    'Spend could not be loaded.',
+    true,
+  );
+  const home = summaryLoad.data;
+  const inbox = useLoad('inbox', (signal) => getInbox({ pageSize: ATTENTION_ROWS }, signal), 'Inbox items could not be loaded.');
 
-  const [home, setHome] = useState<HomeSummaryResponse | null>(null);
-  const [homeLoading, setHomeLoading] = useState(true);
-  const [homeError, setHomeError] = useState<string | null>(null);
-  const [homeReloadKey, setHomeReloadKey] = useState(0);
-
-  const [inbox, setInbox] = useState<InboxResponse | null>(null);
-  const [inboxLoading, setInboxLoading] = useState(true);
-  const [inboxError, setInboxError] = useState<string | null>(null);
-  const [inboxReloadKey, setInboxReloadKey] = useState(0);
-
-  // Single lightweight summary call per scope + month
+  // The headline and the first chart are painted before the other cards are drawn.
+  const [showRest, setShowRest] = useState(false);
+  const ready = home !== null;
   useEffect(() => {
-    const ctrl = new AbortController();
-    setHomeLoading(true);
-    setHomeError(null);
-    getHomeSummary(
-      {
-        scopeType: urlScopeType,
-        scopeId: urlScopeId,
-        month: selectedMonth,
+    if (!ready) return;
+    const frame = requestAnimationFrame(() => startTransition(() => setShowRest(true)));
+    return () => cancelAnimationFrame(frame);
+  }, [ready]);
+
+  const scope = home?.scope;
+  const spentDays = home ? [...home.dailySeries, ...home.previousDays].filter((d) => d.totalUsd > 0).length : 0;
+  const hasChange = home !== null && home.changes.previousPeriodUsd > 0;
+  const showCalendar = home !== null && !home.isPastMonth && spentDays >= DAYS_FOR_CALENDAR;
+  const showOutcomes = home !== null && (!hasChange || !showCalendar);
+  const currentTeam = scope?.scopeType === 'team' && !home?.isPastMonth;
+
+  const include: SeriesKind[] = [
+    ...(scope?.scopeType === 'org' || scope?.scopeType === 'bu' ? (['spend_by_child'] as const) : []),
+    ...(scope?.scopeType === 'team' && home?.isPastMonth ? (['vendors_by_child'] as const) : []),
+    ...(showOutcomes ? (['outcomes_by_day'] as const) : []),
+  ];
+  const place = scope ? { scopeType: scope.scopeType, scopeId: scope.scopeId } : {};
+  const series = useLoad(
+    scope && include.length > 0 ? [scope.scopeId, home?.billingMonth, include.join()].join('|') : null,
+    (signal) => getSeries(include, { ...place, range: 'mtd', month: home?.isPastMonth ? month : undefined }, signal),
+    'This breakdown could not be loaded.',
+  );
+  const people = useLoad(
+    scope && currentTeam ? scope.scopeId : null,
+    (signal) => getPaginatedUsers({ teamId: scope?.scopeId, userStatus: 'active', sortBy: 'spend_desc', pageSize: 12 }, { signal }),
+    'People could not be loaded.',
+  );
+  const calendar = useLoad(
+    scope && showCalendar ? scope.scopeId : null,
+    (signal) => getSeries(['outcomes_by_day'], { ...place, range: '90d' }, signal),
+    'Activity could not be loaded.',
+  );
+
+  const { displayCurrency: currency, exchangeRateToUsd } = capabilities;
+  const summary = useMemo(
+    () =>
+      home &&
+      describeMonth({
+        billingMonth: home.billingMonth,
+        billingCycleStartDay: home.billingCycleStartDay,
+        isPastMonth: home.isPastMonth,
+        spentUsd: home.spend.totalUsd,
+        capUsd: home.scope.effectiveLimitUsd,
+        monthlyUncapped: home.scope.monthlyUncapped,
+        enforcementMode: home.scope.enforcementMode,
+        budgetStatus: home.scope.budgetStatus,
+        downgradePct: home.scope.downgradePct,
+        hardStopPct: home.scope.hardStopPct,
+        ...home.forecast,
+        currency: currency ?? 'USD',
+        exchangeRateToUsd: exchangeRateToUsd ?? 1,
+      }),
+    [home, currency, exchangeRateToUsd],
+  );
+
+  const reportScopeType = scope?.scopeType ?? scopeType;
+  const reportScopeId = scope?.scopeId ?? scopeId;
+  const canPrint = role === null || role === 'org_admin' || role === 'bu_admin' || role === 'finops_viewer';
+  const shareItems: MenuItem[] = [
+    {
+      id: 'copy-link',
+      label: 'Copy link',
+      hint: 'Opens this scope, month and chart',
+      onSelect: () => {
+        const failed = () =>
+          pushToast({ variant: 'error', title: 'Could not copy link', description: 'Copy the address from your browser bar instead.' });
+        if (!navigator.clipboard) return failed();
+        navigator.clipboard.writeText(window.location.href).then(() => pushToast({ variant: 'success', title: 'Link copied' }), failed);
       },
-      ctrl.signal,
-    )
-      .then((res) => setHome(res))
-      .catch((err) => {
-        if (ctrl.signal.aborted) return;
-        setHomeError(err instanceof Error ? err.message : 'Spend data could not be loaded.');
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setHomeLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [urlScopeType, urlScopeId, selectedMonth, homeReloadKey]);
+    },
+    ...(canPrint && reportScopeType && reportScopeId && reportScopeType !== 'user'
+      ? [
+          {
+            id: 'executive-report',
+            label: 'Open printable report',
+            hint: 'A summary to print or save as PDF',
+            href: buildExecutiveReportUrl({ scopeType: reportScopeType, scopeId: reportScopeId, range: 'mtd', month, format: 'html' }),
+          },
+        ]
+      : []),
+  ];
 
-  // Top 3 Inbox items (distinct pageSize=3 from App shell's pageSize=1 count poll)
-  useEffect(() => {
-    const ctrl = new AbortController();
-    setInboxLoading(true);
-    setInboxError(null);
-    getInbox({ pageSize: 3 }, ctrl.signal)
-      .then((res) => setInbox(res))
-      .catch((err) => {
-        if (ctrl.signal.aborted) return;
-        setInboxError(err instanceof Error ? err.message : 'Inbox items could not be loaded.');
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setInboxLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [inboxReloadKey]);
+  function handleDecided() {
+    refreshInbox();
+    void reloadTree();
+    inbox.reload();
+    summaryLoad.reload();
+    if (currentTeam) people.reload();
+    else series.reload();
+  }
 
-  const handleInboxMutated = useCallback(() => {
-    setInboxReloadKey((k) => k + 1);
-    setHomeReloadKey((k) => k + 1);
-  }, []);
+  function cards(home: HomeSummaryResponse, summary: MonthSummaryResult) {
+    const isOrgAdmin = role === null || role === 'org_admin';
+    const steps = isOrgAdmin && isNewInstallation(home) ? setupSteps(session, home.spend.requestCount) : [];
+    const showSetup = steps.some((s) => !s.done);
+    const empty = home.spend.requestCount === 0 && home.spend.totalUsd === 0;
+    const setupFirst = showSetup && empty && openSetup !== null;
+    const isPerson = home.scope.scopeType === 'user';
 
-  const monthSummary = useMemo(() => {
-    if (!home) return null;
-    return describeMonth({
-      billingMonth: home.billingMonth,
-      billingCycleStartDay: home.billingCycleStartDay,
-      isPastMonth: home.isPastMonth,
-      spentUsd: home.spend.totalUsd,
-      capUsd: home.scope.effectiveLimitUsd,
-      monthlyUncapped: home.scope.monthlyUncapped,
-      enforcementMode: home.scope.enforcementMode,
-      budgetStatus: home.scope.budgetStatus,
-      downgradePct: home.scope.downgradePct,
-      hardStopPct: home.scope.hardStopPct,
-      daysElapsed: home.forecast.daysElapsed,
-      daysInMonth: home.forecast.daysInMonth,
-      historyDaysWithSpend: home.forecast.historyDaysWithSpend,
-      projectedEndUsd: home.forecast.projectedEndUsd,
-      likelyLowUsd: home.forecast.likelyLowUsd,
-      likelyHighUsd: home.forecast.likelyHighUsd,
-      projectedCapDate: home.forecast.projectedCapDate,
-      projectedDowngradeDate: home.forecast.projectedDowngradeDate,
-      currency,
-      exchangeRateToUsd,
-    });
-  }, [home, currency, exchangeRateToUsd]);
-
-  const canOpenExecutiveReport =
-    role === null || role === 'org_admin' || role === 'bu_admin' || role === 'finops_viewer';
-
-  const resolvedScopeType = home?.scope.scopeType ?? urlScopeType;
-  const resolvedScopeId = home?.scope.scopeId ?? urlScopeId;
-
-  const shareItems = useMemo<MenuItem[]>(() => {
-    const items: MenuItem[] = [
-      {
-        id: 'copy-link',
-        label: 'Copy link',
-        hint: 'Copies this view with the selected scope and month',
-        onSelect: () => {
-          void navigator.clipboard
-            ?.writeText(window.location.href)
-            .then(() => {
-              pushToast({ variant: 'success', title: 'Link copied' });
-            })
-            .catch(() => {
-              pushToast({
-                variant: 'error',
-                title: 'Could not copy link',
-                description: 'Copy the address from your browser bar instead.',
-              });
-            });
-        },
-      },
-    ];
-    if (canOpenExecutiveReport && resolvedScopeType && resolvedScopeId && resolvedScopeType !== 'user') {
-      items.push({
-        id: 'executive-report',
-        label: 'Open printable report',
-        hint: 'Opens a summary ready to print or save as PDF',
-        href: buildExecutiveReportUrl({
-          scopeType: resolvedScopeType,
-          scopeId: resolvedScopeId,
-          range: 'mtd',
-          month: selectedMonth,
-          format: 'html',
-        }),
-      });
+    const small: Array<(span: CardProps['span'], wide: boolean) => ReactNode> = [];
+    if (showSetup) {
+      small.push((span) => <AttentionCard key="attention" inbox={inbox} onDecided={handleDecided} noPrimary={setupFirst} span={span} rows={4} />);
     }
-    return items;
-  }, [canOpenExecutiveReport, pushToast, resolvedScopeId, resolvedScopeType, selectedMonth]);
+    if (!empty && !isPerson) small.push((span, wide) => <ModelsCard key="models" home={home} span={span} wide={wide} />);
+    if (!empty && canOpenPage('savings', access)) small.push((span, wide) => <SavingsCard key="savings" home={home} span={span} wide={wide} />);
+    if (showCalendar) small.push((span, wide) => <ActivityCard key="activity" home={home} calendar={calendar} span={span} wide={wide} />);
+    else if (hasChange) small.push((span, wide) => <OutcomesCard key="outcomes" series={series} span={span} wide={wide} />);
+    const smallSpan: CardProps['span'] = small.length === 1 ? 12 : small.length === 3 ? 4 : 6;
 
-  const isEmptyInstallation =
-    home !== null &&
-    !home.isPastMonth &&
-    home.scope.scopeType === 'org' &&
-    home.spend.totalUsd === 0 &&
-    home.spend.requestCount === 0;
-
-  const canShowForecastOnChart =
-    monthSummary !== null &&
-    monthSummary.forecastFormatted !== null &&
-    home !== null &&
-    !home.isPastMonth;
+    return (
+      <Grid>
+        <SpendCard home={home} summary={summary} height={showSetup ? 360 : undefined} />
+        {showSetup ? (
+          <SetupCard steps={steps} primary={setupFirst} />
+        ) : (
+          <AttentionCard inbox={inbox} onDecided={handleDecided} noPrimary={false} span={4} />
+        )}
+        {showRest ? (
+          <>
+            {isPerson ? <ModelsCard home={home} span={7} wide /> : <TeamsCard home={home} series={series} people={currentTeam ? people : null} />}
+            {hasChange ? <ChangeCard home={home} /> : <OutcomesCard series={series} span={5} wide />}
+            {small.map((card, i) => card(smallSpan, small.length === 3 && i === 2))}
+          </>
+        ) : null}
+      </Grid>
+    );
+  }
 
   return (
-    <div className="space-y-6" data-testid="home-page">
-      {/* Top row: Scope & Month on the left, Share menu on the right */}
-      <ScopeBar
-        periods="months"
-        scopeLabel={resolvedScopeType === 'user' ? home?.scope.scopeName : undefined}
-      >
-        <MenuButton label="Share" items={shareItems} testId="home-share-menu" />
-      </ScopeBar>
-
-      {treeError && !home ? (
-        <LoadError
-          what="Organization scopes"
-          detail={treeError}
-          onRetry={() => void reloadTree()}
-        />
-      ) : null}
-
-      {/* Headline & plain-language summary */}
-      <header className="space-y-1.5">
-        {homeLoading && !home ? (
-          <>
-            <h1 className="sr-only">Home</h1>
-            <Skeleton className="h-9 w-96 max-w-full" />
-            <Skeleton className="h-5 w-[34rem] max-w-full" />
-          </>
-        ) : homeError && !home ? (
-          <>
-            <h1 className="text-display font-semibold text-ink">Home</h1>
-            <div className="pt-2">
-              <LoadError
-                what="Month summary"
-                detail={homeError}
-                onRetry={() => setHomeReloadKey((k) => k + 1)}
-              />
-            </div>
-          </>
-        ) : monthSummary && home ? (
-          <>
-            <h1 className="text-display font-semibold text-balance text-ink">
-              {monthSummary.headline}
-            </h1>
-            <p className="max-w-[74ch] text-lead text-mid">
-              {renderSublineWithTotals(
-                monthSummary.subline,
-                monthSummary.spentFormatted,
-                home.spend.totalUsd,
-                monthSummary.capFormatted,
-                monthSummary.forecastFormatted,
-              )}
-            </p>
-          </>
-        ) : (
-          <h1 className="text-display font-semibold text-ink">Home</h1>
-        )}
-      </header>
-
-      {/* Middle 2-column split: cumulative spend chart (or setup checklist) + Needs your attention */}
-      <div className="grid grid-cols-1 items-start gap-8 rounded-xl border border-line bg-card p-6 shadow-[var(--shadow-ledger)] lg:grid-cols-12">
-        <div className="min-w-0 lg:col-span-7">
-          {homeLoading && !home ? (
-            <Skeleton className="h-[226px] w-full" />
-          ) : isEmptyInstallation && home ? (
-            <SetupChecklist requestCount={home.spend.requestCount} />
-          ) : home && monthSummary ? (
-            <MonthPaceChart
-              billingMonth={home.billingMonth}
-              billingCycleStartDay={home.billingCycleStartDay}
-              isPastMonth={home.isPastMonth}
-              dailySeries={home.dailySeries}
-              spentUsd={home.spend.totalUsd}
-              capUsd={home.scope.effectiveLimitUsd}
-              monthlyUncapped={home.scope.monthlyUncapped}
-              projectedEndUsd={home.forecast.projectedEndUsd}
-              likelyLowUsd={home.forecast.likelyLowUsd}
-              likelyHighUsd={home.forecast.likelyHighUsd}
-              showForecast={canShowForecastOnChart}
-              currency={currency}
-              exchangeRateToUsd={exchangeRateToUsd}
-            />
-          ) : null}
-        </div>
-
-        <div className="min-w-0 lg:col-span-5">
-          <AttentionList
-            items={inbox?.items ?? []}
-            totalWaiting={inbox?.counts.all ?? 0}
-            loading={inboxLoading && !inbox}
-            error={inboxError}
-            onRetry={() => setInboxReloadKey((k) => k + 1)}
-            onMutated={handleInboxMutated}
-            suppressPrimaryButton={isEmptyInstallation && Boolean(openSetup)}
-            currency={currency}
-            exchangeRateToUsd={exchangeRateToUsd}
-          />
-        </div>
-      </div>
-
-      {/* Bottom 3-column summary (omitted on a brand-new $0 installation) */}
-      {!isEmptyInstallation && home ? (
-        <HomeBottomSummaries
-          access={access}
-          home={home}
-          currency={currency}
-          exchangeRateToUsd={exchangeRateToUsd}
-        />
-      ) : null}
+    <div className="space-y-[18px]" data-testid="home-page">
+      <PageBar
+        title="Home"
+        scope="months"
+        scopeLabel={scope?.scopeType === 'user' ? scope.scopeName : undefined}
+        actions={<MenuButton label="Share" leadIcon={Share2} items={shareItems} testId="home-share-menu" />}
+      />
+      {treeError && !home ? <LoadError what="Units and teams" detail={treeError} onRetry={() => void reloadTree()} /> : null}
+      {home && summary ? (
+        <>
+          <Outlook {...outlookLook(home, summary)} title={summary.headline} detail={withTotals(summary, home.spend.totalUsd)} testId="home-outlook" />
+          {cards(home, summary)}
+        </>
+      ) : summaryLoad.error ? (
+        <LoadError what="This month" detail={summaryLoad.error} onRetry={summaryLoad.reload} />
+      ) : (
+        <LoadingCards />
+      )}
     </div>
   );
 }

@@ -6,32 +6,40 @@ import type {
   TopUpStatus,
   UserStatus,
 } from '@agy/shared';
+import type { LucideIcon } from 'lucide-react';
+import { cn } from '../utils/cn';
+import { TONE_SOFT } from './ui/tones';
 
 export type TagTone = 'healthy' | 'alert' | 'downgraded' | 'blocked' | 'neutral' | 'cobalt';
 
 const TONE_CLASSES: Record<TagTone, string> = {
-  healthy: 'bg-positive-soft text-positive border-status-healthy-border',
-  alert: 'bg-status-alert-bg text-status-alert border-status-alert-border',
-  downgraded: 'bg-status-downgraded-bg text-status-downgraded border-status-downgraded-border',
-  blocked: 'bg-status-blocked-bg text-status-blocked border-status-blocked-border',
-  neutral: 'bg-well text-mid border-line',
-  cobalt: 'bg-blue-1 text-blue-5 border-blue-2',
+  healthy: TONE_SOFT.good,
+  alert: TONE_SOFT.warn,
+  downgraded: TONE_SOFT.hot,
+  blocked: TONE_SOFT.bad,
+  neutral: TONE_SOFT.plain,
+  cobalt: TONE_SOFT.blue,
 };
 
 interface StatusTagProps {
   label: string;
   tone: TagTone;
   mono?: boolean;
+  icon?: LucideIcon;
   className?: string;
 }
 
-export function StatusTag({ label, tone, mono = false, className = '' }: StatusTagProps) {
+export function StatusTag({ label, tone, mono = false, icon: Icon, className }: StatusTagProps) {
   return (
     <span
-      className={`inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-caption font-medium leading-4 ${
-        mono ? 'font-mono-tabular' : ''
-      } ${TONE_CLASSES[tone]} ${className}`}
+      className={cn(
+        'inline-flex min-h-[22px] items-center gap-1 rounded-full px-2 py-[3px] text-caption font-semibold whitespace-nowrap',
+        mono && 'font-mono-tabular',
+        TONE_CLASSES[tone],
+        className,
+      )}
     >
+      {Icon ? <Icon className="size-3 shrink-0" strokeWidth={2} aria-hidden="true" /> : null}
       {label}
     </span>
   );

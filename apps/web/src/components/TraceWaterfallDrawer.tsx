@@ -1,16 +1,32 @@
 import { useEffect, useState } from 'react';
-import type { TraceDetailResponse, TraceSpan } from '@agy/shared';
+import { describeSlowestStep, type TraceDetailResponse, type TraceSpan } from '@agy/shared';
 import {
-  ChevronDown,
   ChevronRight,
+  Clock,
+  Database,
   ExternalLink,
   FileText,
+  Globe,
+  KeyRound,
+  ListTree,
+  ShieldCheck,
+  Sparkles,
+  Timer,
+  Wallet,
+  Wrench,
+  type LucideIcon,
 } from 'lucide-react';
 import { getTraceDetail } from '../api/client';
+import { cn } from '../utils/cn';
 import { formatLatency } from '../utils/format';
 import { SlideOverDrawer } from './SlideOverDrawer';
-import { StatusTag } from './StatusTag';
+import { Legend, SplitBar } from './ui/Bars';
+import { Finding } from './ui/Card';
+import { Chip, IconTile } from './ui/Chip';
+import { NEUTRAL_COLOR, SERIES_COLORS } from './ui/colors';
+import { EmptyArt } from './ui/EmptyArt';
 import { FactList, LoadError, Skeleton } from './ui/Page';
+import type { Tone } from './ui/tones';
 
 interface TraceWaterfallDrawerProps {
   traceId: string | null;
@@ -18,35 +34,120 @@ interface TraceWaterfallDrawerProps {
   onClose: () => void;
 }
 
-const SPAN_BAR_COLOR: Record<TraceSpan['status'], string> = {
-  ok: 'bg-blue-4',
-  warning: 'bg-status-downgraded',
-  error: 'bg-status-blocked',
+const STEP: Record<TraceSpan['status'], { color: string; tone: Tone; label: string }> = {
+  ok: { color: 'var(--viz-1)', tone: 'good', label: 'OK' },
+  warning: { color: 'var(--warn-fill)', tone: 'warn', label: 'Warning' },
+  error: { color: 'var(--bad-fill)', tone: 'bad', label: 'Failed' },
 };
 
-const SPAN_NODE_DOT: Record<TraceSpan['status'], string> = {
-  ok: 'bg-positive-fill',
-  warning: 'bg-status-downgraded',
-  error: 'bg-status-blocked',
+function stepIcon(name: string): LucideIcon {
+  if (name.startsWith('execute_tool')) return Wrench;
+  if (/auth|sign/i.test(name)) return KeyRound;
+  if (/budget/i.test(name)) return Wallet;
+  if (/armor/i.test(name)) return ShieldCheck;
+  if (/vertex|model|stream/i.test(name)) return Sparkles;
+  return Globe;
+}
+
+/** The steps right under the request itself, with the time that no step explains. */
+function timeSplit(spans: readonly TraceSpan[], totalMs: number) {
+  const ids = new Set(spans.map((s) => s.spanId));
+  const tops = spans.filter((s) => !s.parentSpanId || !ids.has(s.parentSpanId));
+  const isWrapper =
+    tops.length === 1 &&
+    spans.length > 1 &&
+    (tops[0].name === 'agy.gateway.request' || tops[0].durationMs >= totalMs * 0.9);
+  const steps = isWrapper ? spans.filter((s) => s.parentSpanId === tops[0].spanId) : spans;
+  const parts = steps
+    .filter((s) => s.durationMs > 0)
+    .sort((a, b) => a.startOffsetMs - b.startOffsetMs)
+    .map((s, i) => ({ id: s.spanId, label: getSpanDisplayName(s.name), value: s.durationMs, color: (SERIES_COLORS[i] ?? NEUTRAL_COLOR) as string }));
+  const known = parts.reduce((a, p) => a + p.value, 0);
+  // Steps that ran at the same time do not add up to the request, so they are not shown as parts of it.
+  if (parts.length < 2 || known > totalMs * 1.02) return null;
+  const rest = totalMs - known;
+  if (rest > totalMs * 0.01) parts.push({ id: 'rest', label: 'Between steps', value: rest, color: NEUTRAL_COLOR });
+  return parts.map((p) => ({ ...p, display: formatLatency(p.value) }));
+}
+
+function getServiceDisplayName(service: string): string {
+  switch (service) {
+    case 'agy-gateway':
+      return 'Gateway';
+    case 'budget-engine':
+      return 'Budget check';
+    case 'gcp-model-armor':
+      return 'Safety filter';
+    case 'vertex-model-garden':
+    case 'vertex-ai':
+      return 'Model host';
+    case 'tool-runtime':
+    case 'agy-tool-runtime':
+      return 'Tool runner';
+    default:
+      return service.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+}
+
+const ATTRIBUTE_LABELS: Record<string, string> = {
+  'auth.mechanism': 'Sign-in method',
+  'enduser.id': 'Person',
+  'enduser.email': 'Email',
+  'gen_ai.system': 'Provider',
+  'gen_ai.request.model': 'Requested model',
+  'gen_ai.response.model': 'Served model',
+  'gen_ai.usage.input_tokens': 'Input tokens',
+  'gen_ai.usage.output_tokens': 'Output tokens',
+  'gen_ai.usage.cached_input_tokens': 'Cached tokens',
+  'http.status_code': 'Response status',
+  'budget.action': 'Budget decision',
+  'budget.decision': 'Budget decision',
+  'budget.utilization_pct': 'Cap used',
+  'model_armor.verdict': 'Safety check',
+  'model_armor.action': 'Safety action',
+  'tool.name': 'Tool',
+  'tool.category': 'Tool kind',
+  'tool.status': 'Tool result',
+  'mcp.server': 'MCP server',
+  request_id: 'Request ID',
+  user_id: 'Person',
+  bu_id: 'Unit',
+  team_id: 'Team',
 };
 
-function getTraceSourceBadge(source: TraceDetailResponse['source']): {
-  label: string;
-  tone: 'healthy' | 'cobalt' | 'alert' | 'neutral';
-} {
+function formatAttributeLabel(key: string): string {
+  if (ATTRIBUTE_LABELS[key]) return ATTRIBUTE_LABELS[key];
+  if (key.includes('sha256') || key.includes('virtual_key')) return 'Key fingerprint';
+  return key
+    .replace(/^(gen_ai|agy|http|gcp)\./i, '')
+    .replace(/[._-]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function formatAttributeValue(key: string, value: unknown): string {
+  const str = String(value);
+  if (key === 'auth.mechanism') {
+    if (str === 'virtual_key' || str === 'virtual_key_sha256') return 'Virtual key';
+    if (str === 'citizen_dpop' || str === 'phase2_broker') return 'Secure device sign-in';
+    if (str === 'mtls_cert') return 'Device certificate';
+  }
+  return str;
+}
+
+function getTraceSource(source: TraceDetailResponse['source']): string {
   switch (source) {
     case 'cloud_trace':
-      return { label: 'Cloud Trace', tone: 'healthy' };
+      return 'Cloud Trace';
     case 'bigquery_measured':
-      return { label: 'Measured telemetry', tone: 'cobalt' };
+      return 'Measured';
     case 'bigquery_estimated':
-      return { label: 'Estimated timing', tone: 'alert' };
+      return 'Estimated';
     case 'bigquery':
-      return { label: 'BigQuery', tone: 'neutral' };
+      return 'BigQuery';
     case 'sql':
-      return { label: 'Recorded log', tone: 'neutral' };
+      return 'Recorded log';
     default:
-      return { label: 'Live session', tone: 'neutral' };
+      return 'Live session';
   }
 }
 
@@ -69,18 +170,6 @@ function getSpanDisplayName(name: string): string {
         return name.slice('execute_tool '.length);
       }
       return name;
-  }
-}
-
-function getSpanStatusLabel(status: TraceSpan['status']): string {
-  switch (status) {
-    case 'error':
-      return 'Failed';
-    case 'warning':
-      return 'Warning';
-    case 'ok':
-    default:
-      return 'OK';
   }
 }
 
@@ -183,7 +272,8 @@ export function TraceWaterfallDrawer({
   }, [traceId, preloadedSpans, reloadTick]);
 
   const totalMs = Math.max(trace?.totalDurationMs ?? 1, 1);
-  const sourceBadge = getTraceSourceBadge(trace?.source);
+  const parts = trace ? timeSplit(trace.spans, totalMs) : null;
+  const finding = parts ? describeSlowestStep(parts, totalMs) : null;
   const spanDepths = trace ? computeSpanDepthMap(trace.spans) : new Map<string, number>();
 
   return (
@@ -242,202 +332,128 @@ export function TraceWaterfallDrawer({
           onRetry={() => setReloadTick((n) => n + 1)}
         />
       ) : trace && trace.spans.length > 0 ? (
-        <div className="space-y-6">
-          <FactList
-            items={[
-              {
-                label: 'Timing source',
-                value: <StatusTag label={sourceBadge.label} tone={sourceBadge.tone} />,
-              },
-              {
-                label: 'Total duration',
-                value: formatLatency(trace.totalDurationMs),
-              },
-              {
-                label: 'Steps recorded',
-                value: String(trace.spans.length),
-              },
-              {
-                label: 'Trace ID',
-                value: (
-                  <span
-                    title={trace.traceId}
-                    className="inline-block max-w-[280px] truncate align-bottom font-code text-small font-medium text-ink"
-                  >
-                    {trace.traceId}
-                  </span>
-                ),
-              },
-              {
-                label: 'Request ID',
-                value: (
-                  <span
-                    title={trace.requestId}
-                    className="inline-block max-w-[280px] truncate align-bottom font-code text-small font-medium text-mid"
-                  >
-                    {trace.requestId}
-                  </span>
-                ),
-              },
-            ]}
-          />
+        <div className="space-y-5">
+          <dl className="grid grid-cols-3 gap-2.5">
+            {[
+              { icon: Timer, label: 'Total time', value: formatLatency(trace.totalDurationMs) },
+              { icon: ListTree, label: 'Steps', value: String(trace.spans.length) },
+              { icon: trace.source === 'cloud_trace' ? Clock : Database, label: 'Timing', value: getTraceSource(trace.source) },
+            ].map((f) => (
+              <div key={f.label} className="flex min-w-0 items-center gap-2.5 rounded-2xl border border-line bg-card p-3 shadow-[var(--elevation-card)]">
+                <IconTile icon={f.icon} className="max-sm:hidden" />
+                <div className="min-w-0">
+                  <dt className="text-caption text-mid">{f.label}</dt>
+                  <dd className="truncate font-mono-tabular text-body font-semibold text-secondary-ink" title={f.value}>
+                    {f.value}
+                  </dd>
+                </div>
+              </div>
+            ))}
+          </dl>
 
-          <div className="overflow-hidden rounded-xl border border-line bg-card">
-            <div className="grid grid-cols-12 border-b border-line bg-paper px-3.5 py-2 text-caption font-medium text-muted">
-              <div className="col-span-5 pl-5">Step</div>
-              <div className="col-span-7 flex justify-between font-mono-tabular">
-                <span>0ms</span>
-                <span>{formatLatency(Math.round(totalMs * 0.5))}</span>
+          {parts ? (
+            <section aria-label="Where the time went" className="rounded-2xl border border-line bg-card p-4 shadow-[var(--elevation-card)]">
+              <h3 className="text-body font-semibold text-secondary-ink">Where the time went</h3>
+              {finding ? <Finding text={finding} /> : null}
+              <SplitBar className="mt-3.5" height={26} label="Time by step" parts={parts} />
+              <Legend className="mt-3" items={parts} />
+            </section>
+          ) : null}
+
+          <section aria-label="Steps" className="overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]">
+            <div className="grid grid-cols-12 gap-2 border-b border-line bg-head px-3.5 py-2 text-caption font-medium text-mid">
+              <div className="col-span-5">Step</div>
+              <div className="col-span-7 flex justify-between pr-[74px] font-mono-tabular">
+                <span>0</span>
+                <span>{formatLatency(Math.round(totalMs / 2))}</span>
                 <span>{formatLatency(totalMs)}</span>
               </div>
             </div>
 
-            <div className="divide-y divide-line">
-              {trace.spans.map((span, idx) => {
-                const leftPct = Math.min(98, (span.startOffsetMs / totalMs) * 100);
-                const widthPct = Math.max(
-                  2.5,
-                  Math.min(100 - leftPct, (span.durationMs / totalMs) * 100),
-                );
-                const isExpanded = expandedSpanId === span.spanId;
-                const attrEntries = Object.entries(span.attributes ?? {});
+            <ul className="divide-y divide-line">
+              {trace.spans.map((span, i) => {
+                const left = Math.min(98, (span.startOffsetMs / totalMs) * 100);
+                const width = Math.max(1.5, Math.min(100 - left, (span.durationMs / totalMs) * 100));
+                const open = expandedSpanId === span.spanId;
+                const details = Object.entries(span.attributes ?? {});
                 const depth = spanDepths.get(span.spanId) ?? 0;
-                const isFirst = idx === 0;
-                const isLast = idx === trace.spans.length - 1;
-
+                const step = STEP[span.status] ?? STEP.ok;
                 return (
-                  <div key={span.spanId} className="relative bg-card">
+                  <li key={span.spanId}>
                     <button
                       type="button"
-                      aria-expanded={isExpanded}
-                      onClick={() => setExpandedSpanId(isExpanded ? null : span.spanId)}
-                      className="grid w-full grid-cols-12 items-center gap-2 px-3.5 py-3 text-left transition-colors hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40"
+                      aria-expanded={open}
+                      onClick={() => setExpandedSpanId(open ? null : span.spanId)}
+                      className="grid w-full grid-cols-12 items-center gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-row-hover focus-visible:-outline-offset-2"
                     >
-                      <div className="relative col-span-5 flex min-w-0 items-center gap-2">
-                        <div
-                          aria-hidden="true"
-                          className="relative flex w-4 shrink-0 flex-col items-center self-stretch"
-                        >
-                          {!isFirst ? (
-                            <span className="absolute -top-3 bottom-1/2 w-px bg-line" />
-                          ) : null}
-                          {!isLast || isExpanded ? (
-                            <span className="absolute top-1/2 -bottom-3 w-px bg-line" />
-                          ) : null}
-                          <span
-                            className={`relative z-10 my-auto h-2.5 w-2.5 rounded-full ring-2 ring-card ${SPAN_NODE_DOT[span.status]}`}
-                          />
-                        </div>
-
-                        <div
-                          className="flex min-w-0 flex-1 items-center gap-1.5"
-                          style={{ paddingLeft: depth > 0 ? `${depth * 10}px` : undefined }}
-                        >
-                          {isExpanded ? (
-                            <ChevronDown
-                              className="size-3.5 shrink-0 text-muted"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <ChevronRight
-                              className="size-3.5 shrink-0 text-muted"
-                              aria-hidden="true"
-                            />
-                          )}
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <p
-                                title={span.name}
-                                className="truncate text-small font-semibold text-ink"
-                              >
-                                {getSpanDisplayName(span.name)}
-                              </p>
-                              {span.name.startsWith('execute_tool') ? (
-                                <span className="shrink-0 rounded bg-accent-subtle px-1.5 py-0 text-caption font-medium text-plot">
-                                  Tool
-                                </span>
-                              ) : null}
-                            </div>
-                            <p title={span.service} className="truncate text-caption text-muted">
-                              {span.service}
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="col-span-7 flex items-center gap-2.5">
-                        <div className="relative h-5 flex-1 rounded bg-well">
-                          <span className="pointer-events-none absolute top-0 bottom-0 left-1/4 w-px bg-line/70" />
-                          <span className="pointer-events-none absolute top-0 bottom-0 left-1/2 w-px bg-line/70" />
-                          <span className="pointer-events-none absolute top-0 bottom-0 left-3/4 w-px bg-line/70" />
-                          <div
-                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                            className={`absolute top-1 bottom-1 rounded-sm ${SPAN_BAR_COLOR[span.status]}`}
-                          />
-                        </div>
-                        <span className="w-16 shrink-0 text-right font-mono-tabular text-caption font-medium text-mid">
-                          {formatLatency(span.durationMs)}
+                      <span className="col-span-5 flex min-w-0 items-center gap-2" style={{ paddingLeft: depth * 10 }}>
+                        <ChevronRight className={cn('size-3.5 shrink-0 text-muted transition-transform duration-200', open && 'rotate-90')} aria-hidden="true" />
+                        <IconTile icon={stepIcon(span.name)} tone={span.status === 'ok' ? 'blue' : step.tone} size="sm" className="max-sm:hidden" />
+                        <span className="min-w-0">
+                          <span title={span.name} className="block truncate text-small font-semibold text-ink">
+                            {getSpanDisplayName(span.name)}
+                          </span>
+                          <span title={span.service} className="block truncate text-caption text-muted">
+                            {span.name.startsWith('execute_tool') ? `Tool · ${getServiceDisplayName(span.service)}` : getServiceDisplayName(span.service)}
+                          </span>
                         </span>
-                      </div>
+                      </span>
+                      <span className="col-span-7 flex items-center gap-2.5">
+                        <span className="relative h-5 flex-1 rounded-md bg-well">
+                          {[25, 50, 75].map((at) => (
+                            <span key={at} style={{ left: `${at}%` }} className="absolute inset-y-0 w-px bg-line" />
+                          ))}
+                          <span
+                            style={{ left: `${left}%`, width: `${width}%`, background: step.color, animationDelay: `${Math.min(i, 10) * 40}ms` }}
+                            className="anim-grow-x absolute inset-y-1 rounded-[4px]"
+                          />
+                        </span>
+                        <span className="w-16 shrink-0 text-right font-mono-tabular text-caption font-medium text-mid">{formatLatency(span.durationMs)}</span>
+                      </span>
                     </button>
 
-                    {isExpanded ? (
-                      <div className="relative border-t border-line/70 bg-paper/75 py-3 pr-4 pl-10">
-                        {!isLast ? (
-                          <span
-                            aria-hidden="true"
-                            className="absolute top-0 bottom-0 left-[21px] w-px bg-line"
-                          />
-                        ) : null}
+                    {open ? (
+                      <div className="anim-fade border-t border-line bg-paper px-4 py-3">
                         <div className="mb-2 flex items-center justify-between">
-                          <span className="text-caption font-medium text-mid">
-                            Details
-                          </span>
-                          <StatusTag
-                            label={getSpanStatusLabel(span.status)}
-                            tone={
-                              span.status === 'error'
-                                ? 'blocked'
-                                : span.status === 'warning'
-                                  ? 'downgraded'
-                                  : 'healthy'
-                            }
-                          />
+                          <span className="text-caption font-medium text-mid">Details</span>
+                          <Chip tone={step.tone}>{step.label}</Chip>
                         </div>
-                        {attrEntries.length > 0 ? (
-                          <dl className="divide-y divide-line/60">
-                            {attrEntries.map(([k, v]) => (
-                              <div
-                                key={k}
-                                className="flex items-baseline justify-between gap-4 py-1.5 text-caption"
-                              >
-                                <dt title={k} className="shrink-0 font-code text-muted">
-                                  {k}
-                                </dt>
-                                <dd
-                                  title={String(v)}
-                                  className="min-w-0 truncate text-right font-code font-medium text-ink"
-                                >
-                                  {String(v)}
-                                </dd>
-                              </div>
-                            ))}
+                        {details.length > 0 ? (
+                          <dl className="divide-y divide-line">
+                            {details.map(([name, value]) => {
+                              const prettyVal = formatAttributeValue(name, value);
+                              return (
+                                <div key={name} className="flex items-baseline justify-between gap-4 py-1.5 text-caption">
+                                  <dt title={name} className="shrink-0 text-muted">
+                                    {formatAttributeLabel(name)}
+                                  </dt>
+                                  <dd title={prettyVal} className="min-w-0 truncate text-right font-mono-tabular font-medium text-ink">
+                                    {prettyVal}
+                                  </dd>
+                                </div>
+                              );
+                            })}
                           </dl>
                         ) : (
                           <p className="text-small text-muted">No extra details recorded.</p>
                         )}
                       </div>
                     ) : null}
-                  </div>
+                  </li>
                 );
               })}
-            </div>
-          </div>
+            </ul>
+          </section>
+
+          <FactList
+            items={[
+              { label: 'Trace ID', value: <span className="inline-block max-w-[280px] truncate align-bottom font-code text-small font-medium" title={trace.traceId}>{trace.traceId}</span> },
+              { label: 'Request ID', value: <span className="inline-block max-w-[280px] truncate align-bottom font-code text-small font-medium" title={trace.requestId}>{trace.requestId}</span> },
+            ]}
+          />
         </div>
       ) : (
-        <p className="py-8 text-center text-body text-muted">
-          No timeline steps were recorded for this request.
-        </p>
+        <EmptyArt scene="list" title="No steps were recorded for this request" />
       )}
     </SlideOverDrawer>
   );

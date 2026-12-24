@@ -73,13 +73,55 @@
   /* Preline v5 Shadows */
   --elevation-ledger: 0 1px 2px 0 rgb(0 0 0 / 0.05);
   --elevation-drawer: -12px 0 36px rgb(2 6 23 / 0.1), -1px 0 0 var(--line);
-  --elevation-popover: 0 4px 16px rgb(2 6 23 / 0.08), 0 1px 3px rgb(2 6 23 / 0.04);
+  --elevation-popover: 0 6px 24px rgb(16 24 40 / 0.14), 0 1px 3px rgb(16 24 40 / 0.1);
   --elevation-floating: 0 2px 8px rgb(2 6 23 / 0.12), 0 16px 40px -12px rgb(2 6 23 / 0.3);
 
   --shadow-ledger: var(--elevation-ledger);
   --shadow-drawer: var(--elevation-drawer);
   --shadow-popover: var(--elevation-popover);
   --shadow-floating: var(--elevation-floating);
+
+  /* Table and list headers. Darker than the page so a header reads as a header. */
+  --head: #eef2f7;
+  --row-hover: #f5f9ff;
+
+  /* Charts. Blue leads; the others only appear when a chart compares different kinds. */
+  --viz-1: #155dfc;
+  --viz-2: #00b8db;
+  --viz-3: #a684ff;
+  --viz-4: #00786f;
+  --viz-0: #cad5e2;
+  --viz-1-strong: #193cb8;
+  --heat-1: #dbeafe;
+  --heat-2: #a9cfff;
+  --heat-3: #6aa8ff;
+  --heat-4: #3b82f6;
+  --heat-5: #155dfc;
+
+  /* Status: text, fill and soft background. Never used to tell kinds apart. */
+  --good: #007a33;
+  --good-fill: #00a63e;
+  --good-soft: #e9f9ef;
+  --warn: #9a4808;
+  --warn-fill: #f59e0b;
+  --warn-soft: #fef3c7;
+  --hot: #b03a0a;
+  --hot-fill: #f97316;
+  --hot-soft: #ffedd5;
+  --bad: #b91c1c;
+  --bad-fill: #e5283a;
+  --bad-soft: #fee2e2;
+
+  /* Motion: short, once. */
+  --ease-calm: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-draw: cubic-bezier(0.3, 0.7, 0.2, 1);
+
+  --elevation-card: 0 1px 2px rgb(16 24 40 / 0.05), 0 8px 24px -16px rgb(16 24 40 / 0.18);
+  --elevation-card-hover: 0 2px 4px rgb(16 24 40 / 0.05), 0 18px 36px -16px rgb(16 24 40 / 0.28);
+  --elevation-button: 0 1px 1px rgb(16 24 40 / 0.04);
+  --elevation-button-primary: 0 1px 2px rgb(21 93 252 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.18);
+  --scrim: rgb(16 24 40 / 0.36);
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' fill='none' stroke='%235f6775' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' viewBox='0 0 24 24'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
   --font-sans: "Inter", "Noto Sans Thai", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -152,8 +194,43 @@ html.dark {
 
   --elevation-ledger: 0 1px 2px 0 rgb(0 0 0 / 0.32);
   --elevation-drawer: -12px 0 36px rgb(0 0 0 / 0.45), -1px 0 0 var(--line);
-  --elevation-popover: 0 6px 20px rgb(0 0 0 / 0.4), 0 1px 3px rgb(0 0 0 / 0.25);
+  --elevation-popover: 0 8px 28px rgb(0 0 0 / 0.55), 0 1px 3px rgb(0 0 0 / 0.3);
   --elevation-floating: 0 4px 12px rgb(0 0 0 / 0.45), 0 16px 40px -12px rgb(0 0 0 / 0.65);
+
+  --head: #313131;
+  --row-hover: #2b2f38;
+
+  --viz-1: #4d8dff;
+  --viz-2: #53eafd;
+  --viz-3: #c4b4ff;
+  --viz-4: #00bba7;
+  --viz-0: #5b6472;
+  --viz-1-strong: #a9cfff;
+  --heat-1: rgb(59 130 246 / 0.2);
+  --heat-2: rgb(59 130 246 / 0.42);
+  --heat-3: #3f7fe0;
+  --heat-4: #4d8dff;
+  --heat-5: #6aa9ff;
+
+  --good: #4ade80;
+  --good-fill: #22c55e;
+  --good-soft: rgb(34 197 94 / 0.15);
+  --warn: #fbbf24;
+  --warn-fill: #f59e0b;
+  --warn-soft: rgb(245 158 11 / 0.16);
+  --hot: #fb923c;
+  --hot-fill: #f97316;
+  --hot-soft: rgb(249 115 22 / 0.17);
+  --bad: #fca5a5;
+  --bad-fill: #ef4444;
+  --bad-soft: rgb(239 68 68 / 0.17);
+
+  --elevation-card: 0 1px 2px rgb(0 0 0 / 0.35);
+  --elevation-card-hover: 0 2px 4px rgb(0 0 0 / 0.4), 0 18px 36px -16px rgb(0 0 0 / 0.7);
+  --elevation-button: 0 1px 1px rgb(0 0 0 / 0.25);
+  --elevation-button-primary: 0 1px 2px rgb(0 0 0 / 0.4), inset 0 1px 0 rgb(255 255 255 / 0.16);
+  --scrim: rgb(0 0 0 / 0.62);
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' fill='none' stroke='%23a1a1a1' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round' viewBox='0 0 24 24'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
   color-scheme: dark;
 }
@@ -193,6 +270,28 @@ html.dark {
   --color-chart-cyan: var(--chart-cyan);
   --color-chart-violet: var(--chart-violet);
   --color-chart-orange: var(--chart-orange);
+
+  --color-head: var(--head);
+  --color-row-hover: var(--row-hover);
+  --color-plot-fill: var(--plot-fill);
+  --color-viz-0: var(--viz-0);
+  --color-viz-1: var(--viz-1);
+  --color-viz-2: var(--viz-2);
+  --color-viz-3: var(--viz-3);
+  --color-viz-4: var(--viz-4);
+  --color-good: var(--good);
+  --color-good-fill: var(--good-fill);
+  --color-good-soft: var(--good-soft);
+  --color-warn: var(--warn);
+  --color-warn-fill: var(--warn-fill);
+  --color-warn-soft: var(--warn-soft);
+  --color-hot: var(--hot);
+  --color-hot-fill: var(--hot-fill);
+  --color-hot-soft: var(--hot-soft);
+  --color-bad: var(--bad);
+  --color-bad-fill: var(--bad-fill);
+  --color-bad-soft: var(--bad-soft);
+  --color-scrim: var(--scrim);
 
   /* Semantic App Aliases mapped to Preline v5 Tokens */
   --color-canvas: var(--canvas);
@@ -261,6 +360,10 @@ html.dark {
   --shadow-drawer: var(--elevation-drawer);
   --shadow-popover: var(--elevation-popover);
   --shadow-floating: var(--elevation-floating);
+  --shadow-card: var(--elevation-card);
+  --shadow-card-hover: var(--elevation-card-hover);
+
+  --ease-smooth: var(--ease-calm);
 }
 
 @layer base {
@@ -291,6 +394,26 @@ html.dark {
   select:not(:disabled) {
     cursor: pointer;
   }
+
+  :focus-visible {
+    outline: 2px solid var(--plot);
+    outline-offset: 2px;
+  }
+
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"] {
+    accent-color: var(--plot-fill);
+  }
+}
+
+/* Every select looks the same: our own arrow instead of the browser's. */
+select:not([multiple]):not([size]) {
+  appearance: none;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 0.6rem center;
+  padding-right: 1.9rem;
 }
 
 /* Aligned digits for money, percentages, counts and times */
@@ -315,18 +438,18 @@ pre,
   .preline-card {
     background-color: var(--card);
     border: 1px solid var(--line);
-    border-radius: 12px;
-    box-shadow: var(--shadow-ledger);
+    border-radius: 16px;
+    box-shadow: var(--elevation-card);
   }
 
   .preline-search-soft {
     width: 100%;
     min-width: 0;
-    min-height: 2.25rem;
+    min-height: 2.125rem;
     background-color: var(--well);
     border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 0.45rem 0.75rem;
+    border-radius: 9px;
+    padding: 0.375rem 0.75rem;
     font-size: 0.8125rem;
     line-height: 1.25rem;
     color: var(--ink);
@@ -356,8 +479,8 @@ pre,
     height: 1.25rem;
     padding: 0 0.375rem;
     border-radius: 9999px;
-    background-color: var(--secondary-ink);
-    color: var(--card);
+    background-color: var(--plot-fill);
+    color: #ffffff;
     font-size: 0.75rem;
     line-height: 1;
     font-weight: 600;
@@ -394,18 +517,18 @@ pre,
   .ledger-surface {
     background-color: var(--card);
     border: 1px solid var(--line);
-    border-radius: 12px;
-    box-shadow: var(--shadow-ledger);
+    border-radius: 16px;
+    box-shadow: var(--elevation-card);
   }
 
   .ledger-input {
     width: 100%;
     min-width: 0;
-    min-height: 2.25rem;
+    min-height: 2.125rem;
     background-color: var(--card);
     border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 0.45rem 0.75rem;
+    border-radius: 9px;
+    padding: 0.375rem 0.75rem;
     font-size: 0.8125rem;
     line-height: 1.25rem;
     color: var(--ink);
@@ -458,107 +581,164 @@ pre,
     cursor: not-allowed;
   }
 
-  .ledger-btn-primary {
+  .ledger-btn-primary,
+  .ledger-btn-secondary,
+  .ledger-btn-danger {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 0.4rem;
-    white-space: nowrap;
-    background-color: var(--plot-fill);
-    color: #ffffff;
-    font-weight: 500;
+    gap: 0.4375rem;
+    min-height: 2.125rem;
+    padding: 0.375rem 0.8125rem;
+    border: 1px solid var(--line);
+    border-radius: 9px;
     font-size: 0.8125rem;
     line-height: 1.25rem;
-    padding: 0.45rem 0.9rem;
-    border-radius: 8px;
-    border: 1px solid var(--plot-fill);
-    box-shadow: 0 1px 2px color-mix(in srgb, var(--plot-fill) 22%, transparent);
-    transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease, box-shadow 140ms ease;
+    font-weight: 500;
+    white-space: nowrap;
+    transition:
+      transform 120ms ease,
+      background-color 150ms ease,
+      border-color 150ms ease,
+      box-shadow 150ms ease,
+      opacity 150ms ease;
+  }
+
+  .ledger-btn-primary {
+    background-color: var(--plot-fill);
+    border-color: var(--plot-fill);
+    color: #ffffff;
+    box-shadow: var(--elevation-button-primary);
+  }
+
+  .ledger-btn-secondary {
+    background-color: var(--card);
+    color: var(--ink);
+    box-shadow: var(--elevation-button);
+  }
+
+  .ledger-btn-danger {
+    background-color: var(--bad-soft);
+    border-color: var(--status-blocked-border);
+    color: var(--bad);
   }
 
   .ledger-btn-primary:hover:not(:disabled) {
     background-color: var(--plot-hover);
     border-color: var(--plot-hover);
-    box-shadow: 0 2px 6px color-mix(in srgb, var(--plot-hover) 26%, transparent);
   }
 
-  .ledger-btn-primary:active:not(:disabled) {
-    transform: scale(0.985);
-  }
-
-  .ledger-btn-primary:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  .ledger-btn-secondary {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.4rem;
-    white-space: nowrap;
-    background-color: var(--card);
-    color: var(--ink);
-    font-weight: 500;
-    font-size: 0.8125rem;
-    line-height: 1.25rem;
-    padding: 0.45rem 0.9rem;
-    border-radius: 8px;
-    border: 1px solid var(--line);
-    box-shadow: var(--shadow-ledger);
-    transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease;
-  }
-
-  .ledger-btn-secondary:hover:not(:disabled) {
+  .ledger-btn-secondary:hover:not(:disabled),
+  .ledger-btn-secondary[aria-expanded="true"] {
     background-color: var(--well);
     border-color: var(--line-strong);
-  }
-
-  .ledger-btn-secondary:active:not(:disabled) {
-    transform: scale(0.985);
-  }
-
-  .ledger-btn-secondary:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  .ledger-btn-danger {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.4rem;
-    white-space: nowrap;
-    background-color: var(--status-blocked-bg);
-    color: var(--status-blocked);
-    font-weight: 500;
-    font-size: 0.8125rem;
-    line-height: 1.25rem;
-    padding: 0.45rem 0.9rem;
-    border-radius: 8px;
-    border: 1px solid var(--status-blocked-border);
-    transition: background-color 140ms ease, border-color 140ms ease;
   }
 
   .ledger-btn-danger:hover:not(:disabled) {
     background-color: var(--status-blocked-hover-bg);
   }
 
+  .ledger-btn-primary:active:not(:disabled),
+  .ledger-btn-secondary:active:not(:disabled),
+  .ledger-btn-danger:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .ledger-btn-primary:disabled,
+  .ledger-btn-secondary:disabled,
   .ledger-btn-danger:disabled {
-    opacity: 0.55;
+    opacity: 0.5;
+    box-shadow: none;
     cursor: not-allowed;
   }
 
-  /* Crisp Preline Table Header */
+  /* Smaller, for buttons inside rows and cards. */
+  .ledger-btn-sm {
+    min-height: 1.875rem;
+    padding: 0.25rem 0.6875rem;
+  }
+
+  /* Set `aria-busy` while a request is running: the button shows a spinner and stays its own size or wider. */
+  .ledger-btn-primary[aria-busy="true"],
+  .ledger-btn-secondary[aria-busy="true"],
+  .ledger-btn-danger[aria-busy="true"] {
+    opacity: 0.85;
+    cursor: progress;
+  }
+
+  .ledger-btn-primary[aria-busy="true"]::before,
+  .ledger-btn-secondary[aria-busy="true"]::before,
+  .ledger-btn-danger[aria-busy="true"]::before {
+    content: "";
+    width: 0.875rem;
+    height: 0.875rem;
+    border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+    border-top-color: currentColor;
+    border-radius: 9999px;
+    animation: spin 700ms linear infinite;
+  }
+
+  /* Tables. The header is tinted, rows light up under the pointer, and the outer corners follow the card. */
   .ledger-th {
     font-size: 0.75rem;
-    font-weight: 600;
-    color: var(--muted);
-    background-color: var(--paper);
+    line-height: 1rem;
+    font-weight: 500;
+    color: var(--mid);
+    background-color: var(--head);
     border-bottom: 1px solid var(--line);
-    padding: 0.65rem 0.875rem;
+    padding: 0.625rem 0.875rem;
     text-align: left;
     white-space: nowrap;
+  }
+
+  table:has(.ledger-th) > tbody > tr {
+    transition: background-color 120ms ease;
+  }
+
+  table:has(.ledger-th) > tbody > tr:hover {
+    background-color: var(--row-hover);
+  }
+
+  .rounded-xl > .overflow-x-auto:has(> table):first-child {
+    border-top-left-radius: 11px;
+    border-top-right-radius: 11px;
+  }
+
+  .rounded-xl > .overflow-x-auto:has(> table):last-child {
+    border-bottom-left-radius: 11px;
+    border-bottom-right-radius: 11px;
+  }
+
+  .data-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    text-align: left;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+  }
+
+  .data-table > tbody > tr > td,
+  .data-table > tbody > tr > th {
+    padding: 0.625rem 0.875rem;
+    border-bottom: 1px solid var(--line);
+    vertical-align: middle;
+    font-weight: 400;
+  }
+
+  .data-table > tbody:last-child > tr:last-child > * {
+    border-bottom: 0;
+  }
+
+  .data-table > thead > tr > .ledger-th {
+    position: sticky;
+    top: var(--table-top, 0px);
+    z-index: 2;
+  }
+
+  .data-table > tbody > tr[aria-selected="true"],
+  .data-table > tbody > tr[data-selected="true"] {
+    background-color: var(--accent-subtle);
   }
 
   /* Signature Positive Delta Chip */
@@ -584,6 +764,181 @@ pre,
     .preline-search-soft {
       min-height: 2.5rem;
     }
+  }
+}
+
+/*
+  Page grid: twelve columns that follow the width of the page, not of the window. Below 1040 px a card takes half
+  the row (`data-wide` takes all of it), and below 680 px every card takes the full row.
+*/
+.card-grid-box {
+  container-type: inline-size;
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.card-grid > * {
+  grid-column: span var(--span, 12);
+  min-width: 0;
+}
+
+@container (max-width: 920px) {
+  .card-grid > * {
+    grid-column: span 6;
+  }
+
+  .card-grid > [data-wide],
+  .card-grid > :not([data-span]) {
+    grid-column: span 12;
+  }
+}
+
+@container (max-width: 680px) {
+  .card-grid {
+    gap: 14px;
+  }
+
+  .card-grid > * {
+    grid-column: span 12;
+  }
+}
+
+.card-grid > :nth-child(2) { --i: 1; }
+.card-grid > :nth-child(3) { --i: 2; }
+.card-grid > :nth-child(4) { --i: 3; }
+.card-grid > :nth-child(5) { --i: 4; }
+.card-grid > :nth-child(6) { --i: 5; }
+.card-grid > :nth-child(7) { --i: 6; }
+.card-grid > :nth-child(8) { --i: 7; }
+.card-grid > :nth-child(9) { --i: 8; }
+.card-grid > :nth-child(n + 10) { --i: 9; }
+
+/* Sticky table headers stop under the page bar. */
+@media (min-width: 64rem) {
+  .app-main:has([data-page-bar]) {
+    --page-bar-height: 58px;
+  }
+}
+
+/* Figures in a card: side by side, two by two on narrow cards. */
+.kpi-tabs > button + button {
+  border-left-width: 1px;
+}
+
+@container (max-width: 680px) {
+  .kpi-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  .kpi-tabs > button:nth-of-type(odd) {
+    border-left-width: 0;
+  }
+
+  .kpi-tabs > button:nth-of-type(n + 3) {
+    border-top-width: 1px;
+  }
+}
+
+/* A slider whose track is drawn behind it, so only the handle shows. */
+.plan-range {
+  appearance: none;
+  background: transparent;
+  cursor: grab;
+}
+.plan-range:active { cursor: grabbing; }
+.plan-range::-webkit-slider-runnable-track { height: 100%; background: transparent; }
+.plan-range::-moz-range-track { height: 100%; background: transparent; }
+.plan-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  border: 2px solid var(--secondary-ink);
+  border-radius: 9999px;
+  background: var(--card);
+  box-shadow: 0 1px 3px rgb(16 24 40 / 0.25);
+  transition: box-shadow 140ms ease;
+}
+.plan-range::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--secondary-ink);
+  border-radius: 9999px;
+  background: var(--card);
+}
+.plan-range:hover::-webkit-slider-thumb { box-shadow: 0 0 0 6px color-mix(in srgb, var(--plot) 14%, transparent); }
+.plan-range:focus-visible { outline: none; }
+.plan-range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--plot) 40%, transparent); }
+.plan-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--plot) 40%, transparent); }
+
+/* A bar with no limit. */
+.hatch-soft {
+  background-color: var(--well);
+  background-image: repeating-linear-gradient(-55deg, var(--line-strong) 0 1.5px, transparent 1.5px 7px);
+}
+
+/*
+  Motion. Each runs once when the element appears. `--i` is the place in a row of things and `--d` a delay.
+  They fill backwards only: a finished animation leaves no transform behind, so dialogs inside stay in place.
+*/
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+@keyframes grow-x { from { transform: scaleX(0); } }
+@keyframes grow-y { from { transform: scaleY(0); } }
+@keyframes pop { from { opacity: 0; transform: scale(0.96); } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes reveal {
+  from { clip-path: inset(-20px 100% -20px 0); }
+  to { clip-path: inset(-20px -20px -20px 0); }
+}
+@keyframes draw { from { stroke-dasharray: 0 var(--c); } }
+@keyframes ring {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--warn-fill) 55%, transparent); }
+  80%, 100% { box-shadow: 0 0 0 8px transparent; }
+}
+@keyframes drawer-in { from { transform: translateX(100%); } }
+@keyframes drawer-in-left { from { transform: translateX(-100%); } }
+@keyframes drawer-out { to { transform: translateX(100%); } }
+@keyframes drawer-out-left { to { transform: translateX(-100%); } }
+@keyframes pop-out { to { opacity: 0; transform: scale(0.97); } }
+@keyframes fade-out { to { opacity: 0; } }
+
+.anim-rise { animation: rise 380ms var(--ease-calm) backwards; animation-delay: calc(var(--i, 0) * 45ms); }
+.anim-grow-x { animation: grow-x 700ms var(--ease-calm) backwards; animation-delay: var(--d, 0ms); transform-origin: left; }
+.anim-grow-y { animation: grow-y 500ms var(--ease-calm) backwards; animation-delay: var(--d, 0ms); transform-box: fill-box; transform-origin: bottom; }
+.anim-reveal { animation: reveal 750ms var(--ease-draw) backwards; animation-delay: var(--d, 0ms); }
+.anim-draw { animation: draw 800ms var(--ease-draw) backwards; animation-delay: var(--d, 0ms); }
+.anim-fade { animation: fade 350ms ease backwards; animation-delay: var(--d, 0ms); }
+.anim-pop { animation: pop 180ms var(--ease-calm) backwards; }
+.anim-ring { animation: ring 1.8s infinite; }
+.anim-scrim { animation: fade 180ms ease backwards; }
+.anim-drawer { animation: drawer-in 280ms var(--ease-calm) backwards; }
+.anim-drawer-left { animation: drawer-in-left 260ms var(--ease-calm) backwards; }
+
+/* A copy of a dialog, drawer or menu that fades out after the real one is gone. See `useClosingCopy`. */
+.closing-copy,
+.closing-copy * {
+  animation: none !important;
+  transition: none !important;
+  pointer-events: none !important;
+}
+.closing-copy { animation: fade-out 160ms ease forwards !important; }
+.closing-copy .anim-pop { animation: pop-out 140ms ease forwards !important; }
+.closing-copy .anim-drawer { animation: drawer-out 200ms ease-in forwards !important; }
+.closing-copy .anim-drawer-left { animation: drawer-out-left 200ms ease-in forwards !important; }
+
+/* People who ask their computer for less motion get the finished picture at once. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
   }
 }
 

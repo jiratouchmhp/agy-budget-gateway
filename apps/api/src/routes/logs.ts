@@ -9,6 +9,7 @@ import {
   type BudgetAlertEvent,
   type FinOpsEvent,
   type SocAuditEvent,
+  type SocTriageStatus,
   type ToolUsageEvent,
   type TraceDetailResponse,
   type TraceSpan,
@@ -53,6 +54,31 @@ function enforceSocOrAuditRole(
     return { allowed: false };
   }
   return { allowed: true, authUser };
+}
+
+/** Findings can live in BigQuery while their review status is in the database, so the list is matched by ID. */
+async function readTriageIds(
+  services: AppServices,
+  status: SocTriageStatus | undefined,
+  sinceIso?: string,
+): Promise<{ ids: string[]; exclude: boolean } | undefined> {
+  if (!status) return undefined;
+  const options = { sinceIso, limit: 5000 };
+  // A finding nobody has looked at has no status yet and counts as open.
+  if (status === 'open') {
+    const closed = await services.repo.listSocTriageIds(
+      ['investigating', 'resolved', 'false_positive'],
+      options,
+    );
+    return { ids: closed, exclude: true };
+  }
+  return { ids: await services.repo.listSocTriageIds([status], options), exclude: false };
+}
+
+/** Display names of people by email, in lower case. */
+async function readNames(services: AppServices, emails: string[]): Promise<Map<string, string>> {
+  const users = await services.repo.listUsersByIdsOrEmails({ emails });
+  return new Map(users.map((u) => [u.email.toLowerCase(), u.displayName]));
 }
 
 const AlertsQuerySchema = z.object({
@@ -423,8 +449,13 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const res = services.bqTelemetry.isFinOpsEnabled
       ? await services.bqTelemetry.listFinOpsEvents(effectiveFilter)
       : await services.repo.listFinOpsEvents(effectiveFilter);
+    const names = await readNames(services, res.events.map((e) => e.userEmail));
     return {
       ...res,
+      events: res.events.map((e) => ({
+        ...e,
+        userName: names.get(e.userEmail.toLowerCase()) ?? null,
+      })),
       page: query.page ?? Math.floor(offset / query.limit) + 1,
       limit: query.limit,
     };
@@ -569,13 +600,20 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       buId: authUser?.role === 'bu_admin' ? authUser.buId : query.buId,
     };
     const res = services.bqTelemetry.isSocEnabled
-      ? await services.bqTelemetry.listSocAuditEvents(effectiveFilter)
+      ? await services.bqTelemetry.listSocAuditEvents({
+          ...effectiveFilter,
+          triage: await readTriageIds(services, query.triageStatus, effectiveFilter.fromIso),
+        })
       : await services.repo.listSocAuditEvents(effectiveFilter);
 
-    const triageMap = await services.repo.getSocTriageMap(res.events.map((e) => e.auditId));
+    const [triageMap, names] = await Promise.all([
+      services.repo.getSocTriageMap(res.events.map((e) => e.auditId)),
+      readNames(services, res.events.map((e) => e.userEmail)),
+    ]);
     const eventsWithTriage: SocAuditEvent[] = res.events.map((ev) => ({
       ...ev,
       triage: triageMap.get(ev.auditId) ?? null,
+      userName: names.get(ev.userEmail.toLowerCase()) ?? null,
     }));
 
     const accessReason = extractSocAccessReason(req);
@@ -628,7 +666,10 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       buId: authUser?.role === 'bu_admin' ? authUser.buId : query.buId,
     };
     const res = services.bqTelemetry.isSocEnabled
-      ? await services.bqTelemetry.listSocAuditEvents(effectiveFilter)
+      ? await services.bqTelemetry.listSocAuditEvents({
+          ...effectiveFilter,
+          triage: await readTriageIds(services, query.triageStatus, effectiveFilter.fromIso),
+        })
       : await services.repo.listSocAuditEvents(effectiveFilter);
 
     const triageMap = await services.repo.getSocTriageMap(res.events.map((e) => e.auditId));
@@ -723,6 +764,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
 
     const triageMap = await services.repo.getSocTriageMap([record.auditId]);
     const triage = triageMap.get(record.auditId) ?? null;
+    const names = await readNames(services, [record.userEmail]);
     const accessReason = extractSocAccessReason(req);
 
     await recordAdminAudit(services, req, {
@@ -739,7 +781,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         reason: accessReason,
       },
     });
-    return { ...record, triage };
+    return { ...record, triage, userName: names.get(record.userEmail.toLowerCase()) ?? null };
   });
 
   // Plane B Case Triage Workflow (org_admin, bu_admin [BU-scoped], security_auditor)
@@ -809,6 +851,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const effectiveBuId = authUser?.role === 'bu_admin' ? authUser.buId : query.buId;
     const res = await services.repo.listAdminAuditEvents({
       action: query.action,
+      kind: query.kind,
       actorEmail: query.actorEmail,
       buId: effectiveBuId,
       search: query.search,
@@ -817,8 +860,10 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       limit: query.limit,
       offset,
     });
+    const names = await readNames(services, res.events.map((e) => e.actorEmail));
     return {
       ...res,
+      events: res.events.map((e) => ({ ...e, actorName: names.get(e.actorEmail.toLowerCase()) ?? null })),
       page: query.page ?? Math.floor(offset / query.limit) + 1,
       limit: query.limit,
     };
@@ -836,6 +881,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
 
     const res = await services.repo.listAdminAuditEvents({
       action: query.action,
+      kind: query.kind,
       actorEmail: query.actorEmail,
       buId: effectiveBuId,
       search: query.search,
@@ -922,6 +968,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
 
     const res = await services.repo.listAdminAuditEvents({
       action: query.action,
+      kind: query.kind,
       actorEmail: query.actorEmail,
       buId: effectiveBuId,
       search: query.search,

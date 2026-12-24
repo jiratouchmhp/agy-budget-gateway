@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { ZodType, ZodTypeDef } from 'zod';
+import { z, type ZodType } from 'zod';
 import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
@@ -682,7 +682,7 @@ export function getIapIdentity(req: FastifyRequest): IapIdentity | undefined {
 }
 
 export function parseOrReply<TOut, TIn = TOut>(
-  schema: ZodType<TOut, ZodTypeDef, TIn>,
+  schema: ZodType<TOut, TIn>,
   data: unknown,
   reply: FastifyReply,
 ): TOut | null {
@@ -691,7 +691,7 @@ export function parseOrReply<TOut, TIn = TOut>(
     reply.code(400).send({
       error: 'Validation failed',
       code: 'VALIDATION_ERROR',
-      details: result.error.flatten(),
+      details: z.flattenError(result.error),
     });
     return null;
   }
@@ -718,6 +718,125 @@ export function makeFallbackPolicy(scopeType: ScopeType, scopeId: string): Budge
     updatedBy: null,
     updatedAt: new Date().toISOString(),
   };
+}
+
+/** What a caller may see of the organization, looked up by the report that asks. */
+export interface ReportScopeDirectory {
+  teamBuId(teamId: string): string | undefined;
+  person(userId: string): { teamId: string; buId: string } | undefined;
+  /** The scope to show when a person without a fixed scope names only its type. */
+  defaultScopeId(scopeType: ScopeType): string;
+}
+
+/** The sentence for each kind of refusal, in the words of the report. */
+export interface ReportScopeMessages {
+  widerThanTeam: string;
+  otherTeam: string;
+  personOutsideTeam: string;
+  otherUnit: string;
+  teamOutsideUnit: string;
+  personOutsideUnit: string;
+}
+
+const REPORT_SCOPE_MESSAGES: ReportScopeMessages = {
+  widerThanTeam: 'Team managers can only view usage analytics for their own team and team members',
+  otherTeam: 'Team managers cannot inspect another team usage analytics',
+  personOutsideTeam: 'Team managers can only inspect users belonging to their own team',
+  otherUnit: 'BU admins can only view usage analytics for their own business unit',
+  teamOutsideUnit: 'BU admins can only inspect teams belonging to their own business unit',
+  personOutsideUnit: 'BU admins can only inspect users belonging to their own business unit',
+};
+
+export type ReportScopeResult =
+  | {
+      allowed: true;
+      scopeType: ScopeType;
+      scopeId: string;
+      /** The caller asked for more than their own unit or team and was given that instead. */
+      narrowed: boolean;
+    }
+  | { allowed: false; error: string; code: string };
+
+/**
+ * Decides which part of the organization a report covers. Every report uses it, so a unit admin
+ * never sees another unit and a team manager never sees another team, whatever the address says.
+ *
+ * A unit admin who asks for the organization gets their own unit. A team manager who asks for more
+ * than their team gets their own team (`narrow`), or is refused (`deny`).
+ */
+export function resolveReportScope(
+  query: { scopeType?: ScopeType; scopeId?: string },
+  authUser: Pick<User, 'role' | 'userId' | 'teamId' | 'buId'> | undefined,
+  directory: ReportScopeDirectory,
+  options: { widerThanTeam?: 'deny' | 'narrow'; messages?: Partial<ReportScopeMessages> } = {},
+): ReportScopeResult {
+  const narrow = options.widerThanTeam === 'narrow';
+  const messages = { ...REPORT_SCOPE_MESSAGES, ...options.messages };
+  const allow = (scopeType: ScopeType, scopeId: string, narrowed = false): ReportScopeResult => ({
+    allowed: true,
+    scopeType,
+    scopeId,
+    narrowed,
+  });
+  const refuse = (error: string, code: string): ReportScopeResult => ({
+    allowed: false,
+    error,
+    code,
+  });
+
+  if (authUser?.role === 'developer') {
+    if (
+      (query.scopeType && query.scopeType !== 'user') ||
+      (query.scopeId && query.scopeId !== authUser.userId)
+    ) {
+      return refuse(
+        'Developers can only view their own token usage analytics',
+        'FORBIDDEN_USER_SCOPE',
+      );
+    }
+    return allow('user', authUser.userId);
+  }
+
+  if (authUser?.role === 'team_manager') {
+    if (narrow && (!query.scopeType || query.scopeType === 'org' || query.scopeType === 'bu')) {
+      return allow('team', authUser.teamId, true);
+    }
+    const scopeType = query.scopeType ?? 'team';
+    const scopeId =
+      query.scopeId ?? (scopeType === 'team' ? authUser.teamId : directory.defaultScopeId(scopeType));
+    if (scopeType === 'org' || scopeType === 'bu') {
+      return refuse(messages.widerThanTeam, 'FORBIDDEN_TEAM_SCOPE');
+    }
+    if (scopeType === 'team' && scopeId !== authUser.teamId) {
+      return refuse(messages.otherTeam, 'FORBIDDEN_TEAM_SCOPE');
+    }
+    if (scopeType === 'user' && directory.person(scopeId)?.teamId !== authUser.teamId) {
+      return refuse(messages.personOutsideTeam, 'FORBIDDEN_TEAM_SCOPE');
+    }
+    return allow(scopeType, scopeId);
+  }
+
+  if (authUser?.role === 'bu_admin') {
+    if (query.scopeType === 'org' || (narrow && !query.scopeType)) {
+      return allow('bu', authUser.buId, true);
+    }
+    const scopeType = query.scopeType ?? 'bu';
+    const scopeId =
+      query.scopeId ?? (scopeType === 'bu' ? authUser.buId : directory.defaultScopeId(scopeType));
+    if (scopeType === 'bu' && scopeId !== authUser.buId) {
+      return refuse(messages.otherUnit, 'FORBIDDEN_BU_SCOPE');
+    }
+    if (scopeType === 'team' && directory.teamBuId(scopeId) !== authUser.buId) {
+      return refuse(messages.teamOutsideUnit, 'FORBIDDEN_BU_SCOPE');
+    }
+    if (scopeType === 'user' && directory.person(scopeId)?.buId !== authUser.buId) {
+      return refuse(messages.personOutsideUnit, 'FORBIDDEN_BU_SCOPE');
+    }
+    return allow(scopeType, scopeId);
+  }
+
+  const scopeType = query.scopeType ?? 'org';
+  return allow(scopeType, query.scopeId ?? directory.defaultScopeId(scopeType));
 }
 
 const BUDGET_STATUS_RANK: Record<BudgetStatus, number> = {
@@ -868,6 +987,21 @@ export function buildMetrics(params: {
   };
 }
 
+function redactSpendMetrics(metrics: ScopeBudgetMetrics): ScopeBudgetMetrics {
+  return {
+    ...metrics,
+    monthlySpendUsd: 0,
+    monthlySpendMicroUsd: 0,
+    inflightUsd: 0,
+    dailySpendUsd: 0,
+    utilizationPct: 0,
+    dailyUtilizationPct: null,
+    requestCount: 0,
+    downgradedCount: 0,
+    blockedCount: 0,
+  };
+}
+
 export async function buildHierarchyTree(
   services: AppServices,
   options: { includeUsers?: boolean; authUser?: User } = {},
@@ -905,23 +1039,35 @@ export async function buildHierarchyTree(
     includeUsers ? services.repo.listIssuedKeys({ activeOnly: true }) : Promise.resolve([]),
   ]);
 
-  // Scope isolation for bu_admin & team_manager callers
+  // Scope isolation for bu_admin, team_manager, and developer callers
   const bus =
-    authUser?.role === 'bu_admin' || authUser?.role === 'team_manager'
+    authUser?.role === 'bu_admin' ||
+    authUser?.role === 'team_manager' ||
+    authUser?.role === 'developer'
       ? allBus.filter((b) => b.buId === authUser.buId)
       : allBus;
   const teams =
-    authUser?.role === 'team_manager'
+    authUser?.role === 'team_manager' || authUser?.role === 'developer'
       ? allTeams.filter((t) => t.teamId === authUser.teamId)
       : authUser?.role === 'bu_admin'
         ? allTeams.filter((t) => t.buId === authUser.buId)
         : allTeams;
   const users =
-    authUser?.role === 'team_manager'
-      ? allUsers.filter((u) => u.teamId === authUser.teamId)
-      : authUser?.role === 'bu_admin'
-        ? allUsers.filter((u) => u.buId === authUser.buId)
-        : allUsers;
+    authUser?.role === 'developer'
+      ? allUsers.filter((u) => u.userId === authUser.userId)
+      : authUser?.role === 'team_manager'
+        ? allUsers.filter((u) => u.teamId === authUser.teamId)
+        : authUser?.role === 'bu_admin'
+          ? allUsers.filter((u) => u.buId === authUser.buId)
+          : allUsers;
+
+  const hideOrgSpend =
+    authUser?.role === 'bu_admin' ||
+    authUser?.role === 'team_manager' ||
+    authUser?.role === 'developer';
+  const hideBuSpend =
+    authUser?.role === 'team_manager' || authUser?.role === 'developer';
+  const hideTeamSpend = authUser?.role === 'developer';
 
   // Merge live Memorystore Redis spend & inflight counters written by LiteLLM callbacks.py.
   // When includeUsers=false (1,000+ user overview/structure views), skip per-user Redis MGET fan-out.
@@ -1037,7 +1183,7 @@ export async function buildHierarchyTree(
     });
     const node: TeamNode = {
       ...t,
-      ...metrics,
+      ...(hideTeamSpend ? redactSpendMetrics(metrics) : metrics),
       userCount: teamUserCount,
       users: teamUsers,
     };
@@ -1071,7 +1217,7 @@ export async function buildHierarchyTree(
     });
     const node: BusinessUnitNode = {
       ...b,
-      ...metrics,
+      ...(hideBuSpend ? redactSpendMetrics(metrics) : metrics),
       teamCount: buTeams.length,
       userCount: buUserCount,
       teams: buTeams,
@@ -1106,7 +1252,7 @@ export async function buildHierarchyTree(
     });
     return {
       ...o,
-      ...metrics,
+      ...(hideOrgSpend ? redactSpendMetrics(metrics) : metrics),
       buCount: orgBus.length,
       teamCount,
       userCount,

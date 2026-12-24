@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelCatalogEntry } from '@agy/shared';
-import { X } from 'lucide-react';
+import { Download, ListFilter } from 'lucide-react';
 import {
   buildExecutiveReportUrl,
   buildFinOpsExportCsvUrl,
@@ -8,7 +8,7 @@ import {
   buildUsageExportCsvUrl,
   getModels,
 } from '../api/client';
-import { CostsOverviewView } from '../components/costs/CostsOverviewView';
+import { CostsOverviewView, OverviewSkeleton } from '../components/costs/CostsOverviewView';
 import { CostsPeopleView } from '../components/costs/CostsPeopleView';
 import { CostsRequestsView } from '../components/costs/CostsRequestsView';
 import { CostsToolsView } from '../components/costs/CostsToolsView';
@@ -16,6 +16,7 @@ import {
   PROVIDER_FILTER_OPTIONS,
   TELEMETRY_SOURCE_OPTIONS,
   computePeriodIsoBounds,
+  formatClientSurfaceLabel,
   getTodayUtcYmd,
   parseProviderFilter,
   parseTelemetrySource,
@@ -23,16 +24,18 @@ import {
   resolveRequestResultFilter,
   telemetrySourceLabel,
 } from '../components/costs/costsUtils';
+import { FilterPill } from '../components/costs/parts';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
-import { LoadError, PageHeader, Skeleton, ViewTabs } from '../components/ui/Page';
-import { ScopeBar, usePeriod, useScope } from '../components/ui/ScopeBar';
+import { LoadError, ViewTabs } from '../components/ui/Page';
+import { PageBar } from '../components/ui/PageBar';
+import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
 import { activeView, allowedViews } from '../routes';
 import { useSession } from '../session';
 
 export function CostsPage() {
   const { route, setParams } = useRoute();
-  const { access, can, treeError, reloadTree } = useSession();
+  const { access, can, capabilities, treeError, reloadTree } = useSession();
   const scope = useScope();
   const period = usePeriod();
   const view = activeView(route) ?? 'overview';
@@ -76,11 +79,14 @@ export function CostsPage() {
     view === 'overview' || view === 'people'
       ? parseTelemetrySource(route.params.source)
       : 'all';
+  const app = view === 'overview' ? (route.params.app ?? null) : null;
 
-  const todayUtcYmd = useMemo(() => getTodayUtcYmd(), []);
+  const billingCycleStartDay = capabilities.billingCycleStartDay ?? 1;
+  const orgTimeZone = capabilities.orgTimeZone ?? 'UTC';
+  const todayYmd = useMemo(() => getTodayUtcYmd(orgTimeZone), [orgTimeZone]);
   const requestBounds = useMemo(
-    () => computePeriodIsoBounds(period, todayUtcYmd),
-    [period, todayUtcYmd],
+    () => computePeriodIsoBounds(period, todayYmd, { billingCycleStartDay, timeZone: orgTimeZone }),
+    [period, todayYmd, billingCycleStartDay, orgTimeZone],
   );
 
   const exportItems = useMemo<MenuItem[]>(() => {
@@ -102,6 +108,7 @@ export function CostsPage() {
           month,
           source: telemetrySource === 'all' ? undefined : telemetrySource,
           provider: provider === 'all' ? undefined : provider,
+          clientSurface: app ?? undefined,
         }),
       },
       {
@@ -168,6 +175,7 @@ export function CostsPage() {
     period.month,
     telemetrySource,
     provider,
+    app,
     view,
     route.params.q,
     route.params.kind,
@@ -184,7 +192,7 @@ export function CostsPage() {
         const active = provider === opt.id;
         items.push({
           id: `provider-${opt.id}`,
-          label: opt.id === 'all' ? 'All providers' : `Provider: ${opt.label}`,
+          label: opt.id === 'all' ? 'All vendors' : `Vendor: ${opt.label}`,
           hint: active ? 'Selected' : undefined,
           onSelect: () =>
             setParams({ kind: opt.id === 'all' ? undefined : opt.id }, { replace: true }),
@@ -206,69 +214,62 @@ export function CostsPage() {
     return items;
   }, [view, provider, telemetrySource, setParams]);
 
-  const activeFilterCount =
-    (view === 'overview' && provider !== 'all' ? 1 : 0) +
-    ((view === 'overview' || view === 'people') && telemetrySource !== 'all' ? 1 : 0);
+  const hasMenu = view === 'overview' || view === 'people';
+  const pills = [
+    provider !== 'all' ? (
+      <FilterPill
+        key="provider"
+        name="Vendor"
+        value={providerFilterLabel(provider)}
+        onRemove={() => setParams({ kind: undefined }, { replace: true })}
+        testId="costs-filter-pill-provider"
+      />
+    ) : null,
+    app ? (
+      <FilterPill
+        key="app"
+        name="App"
+        value={formatClientSurfaceLabel(app)}
+        onRemove={() => setParams({ app: undefined }, { replace: true })}
+        testId="costs-filter-pill-app"
+      />
+    ) : null,
+    telemetrySource !== 'all' ? (
+      <FilterPill
+        key="source"
+        name="Source"
+        value={telemetrySourceLabel(telemetrySource)}
+        onRemove={() => setParams({ source: undefined }, { replace: true })}
+        testId="costs-filter-pill-source"
+      />
+    ) : null,
+  ].filter(Boolean);
 
   return (
-    <div className="space-y-6" data-testid="costs-page">
-      <PageHeader
+    <div className="space-y-[18px]" data-testid="costs-page">
+      <PageBar
         title="Costs"
+        scope="all"
+        scopeLabel={resolvedScopeName ?? undefined}
         actions={
-          <MenuButton
-            label="Export"
-            items={exportItems}
-            align="right"
-            testId="costs-export-menu"
-          />
+          <>
+            {hasMenu ? (
+              <MenuButton
+                label={pills.length > 0 ? `Filters (${pills.length})` : 'Filters'}
+                leadIcon={ListFilter}
+                items={filterMenuItems}
+                align="right"
+                testId="costs-filters-menu"
+              />
+            ) : null}
+            <MenuButton label="Export" leadIcon={Download} items={exportItems} align="right" testId="costs-export-menu" />
+          </>
         }
       />
 
-      <ViewTabs
-        page="costs"
-        views={views}
-        active={view}
-        params={{ range: route.params.range }}
-      />
+      <ViewTabs page="costs" views={views} active={view} params={{ range: route.params.range }} />
 
-      <ScopeBar periods="all" scopeLabel={resolvedScopeName ?? undefined}>
-        {view === 'overview' || view === 'people' ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {view === 'overview' && provider !== 'all' ? (
-              <button
-                type="button"
-                data-testid="costs-filter-pill-provider"
-                aria-label={`Remove provider filter ${providerFilterLabel(provider)}`}
-                onClick={() => setParams({ kind: undefined }, { replace: true })}
-                className="inline-flex min-h-10 sm:min-h-9 items-center gap-1.5 rounded-full border border-accent-border bg-accent-subtle px-3 text-small font-medium text-plot transition-colors hover:bg-blue-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-              >
-                <span>Provider: {providerFilterLabel(provider)}</span>
-                <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              </button>
-            ) : null}
-
-            {telemetrySource !== 'all' ? (
-              <button
-                type="button"
-                data-testid="costs-filter-pill-source"
-                aria-label={`Remove source filter ${telemetrySourceLabel(telemetrySource)}`}
-                onClick={() => setParams({ source: undefined }, { replace: true })}
-                className="inline-flex min-h-10 sm:min-h-9 items-center gap-1.5 rounded-full border border-accent-border bg-accent-subtle px-3 text-small font-medium text-plot transition-colors hover:bg-blue-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-              >
-                <span>Source: {telemetrySourceLabel(telemetrySource)}</span>
-                <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              </button>
-            ) : null}
-
-            <MenuButton
-              label={activeFilterCount > 0 ? `Filters (${activeFilterCount})` : 'Filters'}
-              items={filterMenuItems}
-              align="right"
-              testId="costs-filters-menu"
-            />
-          </div>
-        ) : null}
-      </ScopeBar>
+      {pills.length > 0 ? <div className="flex flex-wrap items-center gap-2">{pills}</div> : null}
 
       {!scope ? (
         treeError ? (
@@ -278,15 +279,7 @@ export function CostsPage() {
             onRetry={() => void reloadTree()}
           />
         ) : (
-          <div className="space-y-6" aria-busy="true">
-            <div className="grid grid-cols-2 gap-6 border-y border-line py-5 lg:grid-cols-4">
-              <Skeleton className="h-16" />
-              <Skeleton className="h-16" />
-              <Skeleton className="h-16" />
-              <Skeleton className="h-16" />
-            </div>
-            <Skeleton className="h-64 w-full" />
-          </div>
+          <OverviewSkeleton />
         )
       ) : view === 'people' ? (
         <CostsPeopleView
@@ -305,6 +298,7 @@ export function CostsPage() {
           period={period}
           provider={provider}
           source={telemetrySource}
+          app={app}
           canViewRequests={can.canViewFinopsAndToolAudit}
           onResolvedScopeName={handleResolvedScopeName}
         />

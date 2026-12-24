@@ -1059,9 +1059,18 @@ describe('Wave 2 Enterprise Capabilities Integration Suite', () => {
     });
     const auditorCookie = await buildCookieForUser(built, auditor);
 
-    const listAnomaliesRes = await built.app.inject({
+    // Security auditor can read anomalies without triggering org-wide sweeps,
+    // while ?evaluate=true is restricted to org_admin only.
+    const evalAsAuditorRes = await built.app.inject({
       method: 'GET',
       url: '/api/v1/analytics/anomalies?evaluate=true',
+      headers: { cookie: auditorCookie },
+    });
+    expect(evalAsAuditorRes.statusCode).toBe(403);
+
+    const listAnomaliesRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/analytics/anomalies',
       headers: { cookie: auditorCookie },
     });
     expect(listAnomaliesRes.statusCode).toBe(200);

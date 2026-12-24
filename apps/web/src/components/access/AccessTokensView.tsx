@@ -1,633 +1,393 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AdminApiToken, AdminApiTokenStatus, UserRole } from '@agy/shared';
-import { Check, Copy, RefreshCw, Search, X } from 'lucide-react';
-import {
-  createAdminApiToken,
-  listAdminApiTokens,
-  revokeAdminApiToken,
-} from '../../api/client';
+import { describeTokenExpiry, type AdminApiToken, type AdminApiTokenStatus } from '@agy/shared';
+import { Activity, Check, Clock, Copy, KeyRound, ShieldAlert, ShieldOff, X } from 'lucide-react';
+import { listAdminApiTokens, revokeAdminApiToken } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
-import { formatDateTime, formatRoleLabel } from '../../utils/format';
-import { SlideOverDrawer } from '../SlideOverDrawer';
-import { StatusTag } from '../StatusTag';
+import { formatRoleLabel } from '../../utils/format';
 import { useToast } from '../ToastProvider';
+import { BarList, Legend } from '../ui/Bars';
+import { Card, Grid } from '../ui/Card';
+import { Chip, IconTile } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
-import { EmptyNote, LoadError, Skeleton } from '../ui/Page';
+import { EmptyArt } from '../ui/EmptyArt';
+import { LoadError, Skeleton } from '../ui/Page';
+import { Table, Th } from '../ui/Table';
+import { DonutChart, formatCount } from '../viz';
+import { TokenDrawer, type NewToken } from './TokenDrawer';
+import { FilterSelect, Notice, RefreshButton, SearchField, Toolbar, daysTone, daysUntil, useSearchBox } from './controls';
+import { useWhen } from './useWhen';
 
-const ORG_ADMIN_TOKEN_ROLES: UserRole[] = [
-  'org_admin',
-  'bu_admin',
-  'team_manager',
-  'finops_viewer',
-  'security_auditor',
-  'developer',
-];
+type Status = 'all' | AdminApiTokenStatus;
+const STATUSES = [
+  { value: 'active', label: 'In use' },
+  { value: 'revoked', label: 'Revoked' },
+  { value: 'all', label: 'All statuses' },
+] as const;
+const MAX_BARS = 8;
+const MONTH_MS = 30 * 86_400_000;
 
-const BU_ADMIN_TOKEN_ROLES: UserRole[] = ['bu_admin', 'team_manager', 'developer'];
+const toStatus = (raw: string | undefined): Status => (raw === 'revoked' || raw === 'all' ? raw : 'active');
+const daysText = (days: number) => (days === 0 ? 'Expired' : days === 1 ? '1 day' : `${days.toLocaleString('en-US')} days`);
 
-type TokenStatusFilter = 'all' | AdminApiTokenStatus;
-
-function parseStatus(raw: string | undefined): TokenStatusFilter {
-  if (raw === 'revoked' || raw === 'all') return raw;
-  return 'active';
+function DaysLeftCard({ tokens }: { tokens: readonly AdminApiToken[] }) {
+  const dated = tokens
+    .map((t) => ({ t, days: daysUntil(t.expiresAt) }))
+    .sort((a, b) => (a.days ?? Infinity) - (b.days ?? Infinity));
+  const withEnd = dated.filter((d): d is { t: AdminApiToken; days: number } => d.days !== null);
+  const never = dated.length - withEnd.length;
+  return (
+    <Card span={8} icon={Clock} title="Days left" finding={describeTokenExpiry(dated.map((d) => ({ daysLeft: d.days })))} testId="token-days-card">
+      {withEnd.length === 0 ? (
+        <EmptyArt size="sm" scene="done" title="No token has an end date" detail="An end date limits the harm when a token leaks." />
+      ) : (
+        <>
+          <BarList
+            label="Days left on each token"
+            items={withEnd.slice(0, MAX_BARS).map(({ t, days }) => ({
+              id: t.tokenId,
+              label: t.name,
+              value: days,
+              display: daysText(days),
+              color: days <= 7 ? 'var(--bad-fill)' : days <= 30 ? 'var(--warn-fill)' : 'var(--viz-1)',
+            }))}
+          />
+          {withEnd.length > MAX_BARS || never > 0 ? (
+            <p className="mt-3.5 text-small text-muted">
+              {[
+                withEnd.length > MAX_BARS ? `${withEnd.length - MAX_BARS} more with an end date` : '',
+                never > 0 ? `${never} without an end date` : '',
+              ]
+                .filter(Boolean)
+                .join(', ')}
+            </p>
+          ) : null}
+        </>
+      )}
+    </Card>
+  );
 }
 
-export interface AccessTokensViewProps {
-  createOpen: boolean;
-  onOpenCreate: () => void;
-  onCloseCreate: () => void;
+function LastUseCard({ tokens }: { tokens: readonly AdminApiToken[] }) {
+  const never = tokens.filter((t) => !t.lastUsedAt).length;
+  const recent = tokens.filter((t) => t.lastUsedAt && Date.now() - Date.parse(t.lastUsedAt) < MONTH_MS).length;
+  const parts = [
+    { id: 'recent', label: 'Last 30 days', value: recent, color: 'var(--viz-1)' },
+    { id: 'older', label: 'Longer ago', value: tokens.length - recent - never, color: 'var(--heat-2)' },
+    { id: 'never', label: 'Never', value: never, color: 'var(--viz-0)' },
+  ].filter((p) => p.value > 0);
+  return (
+    <Card span={4} icon={Activity} title="Last used" finding={never > 0 ? `**${never} of ${tokens.length}** never used.` : null} testId="token-use-card">
+      <DonutChart
+        label="Tokens by when they were last used"
+        height={150}
+        format={formatCount}
+        parts={parts.map((p) => ({ ...p, display: formatCount(p.value) }))}
+        centre={
+          <>
+            <b className="block text-title font-semibold text-secondary-ink">{formatCount(tokens.length)}</b>
+            <span className="text-caption text-muted">{tokens.length === 1 ? 'token' : 'tokens'}</span>
+          </>
+        }
+      />
+      <Legend className="mt-3" items={parts.map((p) => ({ label: p.label, color: p.color, display: formatCount(p.value) }))} />
+    </Card>
+  );
 }
 
-export function AccessTokensView({
-  createOpen,
-  onOpenCreate,
-  onCloseCreate,
-}: AccessTokensViewProps) {
-  const { route, setParams } = useRoute();
-  const { role: sessionRole, capabilities, tree } = useSession();
+/** Shows a new token once, with a button to copy it. */
+function NewTokenNotice({ token, onClose }: { token: NewToken; onClose: () => void }) {
   const { pushToast } = useToast();
-
-  const isBuAdmin = sessionRole === 'bu_admin';
-  const canManage = !sessionRole || sessionRole === 'org_admin' || isBuAdmin;
-  const availableRoles = isBuAdmin ? BU_ADMIN_TOKEN_ROLES : ORG_ADMIN_TOKEN_ROLES;
-
-  const urlQ = route.params.q ?? '';
-  const statusFilter = parseStatus(route.params.status);
-
-  const [searchInput, setSearchInput] = useState(urlQ);
-  const debounceRef = useRef<number | null>(null);
-  const [tokens, setTokens] = useState<AdminApiToken[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [reloadTick, setReloadTick] = useState(0);
-
-  const [tokenToRevoke, setTokenToRevoke] = useState<AdminApiToken | null>(null);
-  const [revoking, setRevoking] = useState(false);
-
-  // One-time reveal
-  const [revealedToken, setRevealedToken] = useState<{
-    name: string;
-    rawToken: string;
-  } | null>(null);
-  const [copiedRawToken, setCopiedRawToken] = useState(false);
-
-  // Create form state
-  const [name, setName] = useState('');
-  const [tokenRole, setTokenRole] = useState<UserRole>(isBuAdmin ? 'bu_admin' : 'finops_viewer');
-  const [buId, setBuId] = useState('');
-  const [scopesRaw, setScopesRaw] = useState('');
-  const [expiresInDays, setExpiresInDays] = useState('90');
-  const [creating, setCreating] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  const buOptions = useMemo(
-    () => (tree?.organizations?.[0]?.businessUnits ?? []).filter((b) => b.active),
-    [tree],
-  );
-  const buNameById = useMemo(
-    () => new Map(buOptions.map((b) => [b.buId, b.name])),
-    [buOptions],
-  );
-
-  useEffect(() => {
-    setSearchInput(urlQ);
-  }, [urlQ]);
-
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   useEffect(() => {
     return () => {
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
-
-  useEffect(() => {
-    if (!createOpen) return;
-    setName('');
-    setTokenRole(isBuAdmin ? 'bu_admin' : 'finops_viewer');
-    setBuId('');
-    setScopesRaw('');
-    setExpiresInDays('90');
-    setFormError(null);
-  }, [createOpen, isBuAdmin]);
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError(null);
-    listAdminApiTokens({ status: statusFilter })
-      .then((list) => {
-        if (active) setTokens(list);
-      })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Unable to load API tokens.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [statusFilter, reloadTick]);
-
-  const handleSearchChange = useCallback(
-    (next: string) => {
-      setSearchInput(next);
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-      debounceRef.current = window.setTimeout(() => {
-        setParams({ q: next.trim() || undefined }, { replace: true });
-      }, 180);
-    },
-    [setParams],
-  );
-
-  const filteredTokens = useMemo(() => {
-    const q = urlQ.trim().toLowerCase();
-    if (!q) return tokens;
-    return tokens.filter((t) =>
-      [t.name, t.tokenPrefix, t.role, t.buId ?? '', buNameById.get(t.buId ?? '') ?? '', ...t.scopes]
-        .join(' ')
-        .toLowerCase()
-        .includes(q),
-    );
-  }, [tokens, urlQ, buNameById]);
-
-  async function handleCopyRawToken(raw: string) {
+  async function copy() {
     try {
-      await navigator.clipboard.writeText(raw);
-      setCopiedRawToken(true);
-      window.setTimeout(() => setCopiedRawToken(false), 1800);
+      await navigator.clipboard.writeText(token.rawToken);
+      setCopied(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
     } catch {
       pushToast({ variant: 'warning', title: 'Select and copy the token manually' });
     }
   }
+  return (
+    <Notice
+      tone="good"
+      icon={KeyRound}
+      role="status"
+      testId="admin-token-one-time-reveal"
+      action={
+        <div className="flex shrink-0 items-center gap-2">
+          <button type="button" data-testid="btn-copy-admin-token" onClick={() => void copy()} className="ledger-btn-secondary">
+            {copied ? <Check className="size-3.5 text-good" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+            {copied ? 'Copied' : 'Copy token'}
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss one-time API token"
+            onClick={onClose}
+            className="grid size-10 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink sm:size-8"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
+        </div>
+      }
+    >
+      <p className="text-body font-semibold text-ink">Copy the token for “{token.name}” now</p>
+      <p className="mt-0.5 text-mid">
+        You cannot see it again after closing this. Send it as <code>Authorization: Bearer &lt;token&gt;</code>.
+      </p>
+      <code
+        data-testid="admin-token-raw-value"
+        className="mt-2 block overflow-x-auto rounded-lg border border-line bg-card px-3 py-2 text-small text-ink select-all"
+      >
+        {token.rawToken}
+      </code>
+    </Notice>
+  );
+}
 
-  async function handleCreateSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setFormError(null);
-    const trimmedName = name.trim();
-    if (trimmedName.length < 2) {
-      setFormError('Token name must be at least 2 characters.');
-      return;
-    }
-    const scopes = scopesRaw
-      .split(/[,\n\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const parsedDays = expiresInDays === 'never' ? null : Number(expiresInDays);
+export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onOpen: () => void; onClose: () => void }) {
+  const { route, setParams } = useRoute();
+  const { role, capabilities, tree } = useSession();
+  const { pushToast } = useToast();
+  const when = useWhen();
+  const canManage = !role || role === 'org_admin' || role === 'bu_admin';
+  const query = route.params.q ?? '';
+  const status = toStatus(route.params.status);
 
-    setCreating(true);
-    try {
-      const res = await createAdminApiToken({
-        name: trimmedName,
-        role: tokenRole,
-        buId: buId || null,
-        scopes,
-        expiresInDays: parsedDays && parsedDays > 0 ? parsedDays : null,
-      });
-      onCloseCreate();
-      setRevealedToken({ name: trimmedName, rawToken: res.rawToken });
-      setCopiedRawToken(false);
-      pushToast({
-        variant: 'success',
-        title: `Created API token "${trimmedName}"`,
-        description: 'Copy the token now — it will not be shown again.',
-      });
-      setReloadTick((t) => t + 1);
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to create API token.');
-    } finally {
-      setCreating(false);
-    }
-  }
+  const [tokens, setTokens] = useState<AdminApiToken[] | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const [toRevoke, setToRevoke] = useState<AdminApiToken | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const [created, setCreated] = useState<NewToken | null>(null);
+  const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
+  const reload = useCallback(() => setTick((t) => t + 1), []);
 
-  async function handleConfirmRevoke() {
-    if (!tokenToRevoke) return;
-    const tk = tokenToRevoke;
+  useEffect(() => {
+    let current = true;
+    setBusy(true);
+    setError(null);
+    listAdminApiTokens({ status })
+      .then((list) => current && setTokens(list))
+      .catch((err) => current && setError(err instanceof Error ? err.message : 'Unable to load API tokens.'))
+      .finally(() => current && setBusy(false));
+    return () => {
+      current = false;
+    };
+  }, [status, tick]);
+
+  const units = useMemo(
+    () => new Map((tree?.organizations ?? []).flatMap((o) => o.businessUnits).map((b) => [b.buId, b.name])),
+    [tree],
+  );
+  const unitText = (id: string | null) => (id ? (units.get(id) ?? id) : 'Whole organization');
+  const shown = (tokens ?? []).filter((t) =>
+    [t.name, t.tokenPrefix, t.role, formatRoleLabel(t.role), t.buId ?? '', unitText(t.buId), ...t.scopes]
+      .join(' ')
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
+  );
+  const inUse = (tokens ?? []).filter((t) => t.status === 'active');
+
+  async function revoke() {
+    if (!toRevoke) return;
+    const token = toRevoke;
     setRevoking(true);
     try {
-      await revokeAdminApiToken(tk.tokenId);
-      setTokenToRevoke(null);
-      pushToast({
-        variant: 'success',
-        title: `Revoked token "${tk.name}"`,
-        description: `Requests using ${tk.tokenPrefix}… are rejected immediately.`,
-      });
-      setReloadTick((t) => t + 1);
+      await revokeAdminApiToken(token.tokenId);
+      setToRevoke(null);
+      pushToast({ variant: 'success', title: `Revoked token "${token.name}"`, description: 'Requests with it are refused from now on.' });
+      reload();
     } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Could not revoke token',
-        description: err instanceof Error ? err.message : 'Try again in a moment.',
-      });
+      pushToast({ variant: 'error', title: 'Could not revoke token', description: err instanceof Error ? err.message : 'Try again in a moment.' });
     } finally {
       setRevoking(false);
     }
   }
 
+  const neverAny = tokens?.length === 0 && status === 'active' && !query;
+
   return (
-    <div className="space-y-5" data-testid="admin-api-tokens-panel">
-      <p className="max-w-[72ch] text-body text-mid">
-        Scoped bearer tokens for scripts, Terraform, and scheduled exports calling the admin API.
-      </p>
-
-      {/* Honest IAP notice when Google sign-in protects the deployment */}
+    <div className="space-y-[18px]" data-testid="admin-api-tokens-panel">
       {capabilities.iapProtected ? (
-        <div
-          data-testid="admin-tokens-iap-notice"
-          className="rounded-xl border border-line bg-paper px-4 py-3 text-body text-mid"
-        >
-          <strong className="font-semibold text-ink">
-            A token alone is not enough on this site.
-          </strong>{' '}
-          Google sign-in protects this deployment, so any script using a token must also pass
-          Google sign-in. Otherwise requests are blocked before the token is checked.
-        </div>
+        <Notice icon={ShieldAlert} testId="admin-tokens-iap-notice">
+          <strong className="font-semibold">A token alone is not enough on this site.</strong> Google sign-in protects it, so a
+          script has to pass Google sign-in too.
+        </Notice>
       ) : null}
+      {created ? <NewTokenNotice token={created} onClose={() => setCreated(null)} /> : null}
 
-      {/* One-time revealed secret */}
-      {revealedToken ? (
-        <div
-          role="status"
-          data-testid="admin-token-one-time-reveal"
-          className="space-y-2.5 rounded-xl border border-status-healthy-border bg-positive-soft/60 px-4 py-3.5"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
-              <p className="text-body font-semibold text-positive">
-                Copy the token for “{revealedToken.name}” now
-              </p>
-              <p className="text-small text-mid">
-                Only a hash is stored on the server, so this value cannot be shown again once you
-                close this notice. Send it in the{' '}
-                <code>Authorization: Bearer &lt;token&gt;</code> header.
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                data-testid="btn-copy-admin-token"
-                onClick={() => void handleCopyRawToken(revealedToken.rawToken)}
-                className="ledger-btn-secondary h-9"
-              >
-                {copiedRawToken ? (
-                  <Check className="size-3.5 text-positive" aria-hidden="true" />
-                ) : (
-                  <Copy className="size-3.5" aria-hidden="true" />
-                )}
-                {copiedRawToken ? 'Copied' : 'Copy token'}
-              </button>
-              <button
-                type="button"
-                aria-label="Dismiss one-time API token"
-                onClick={() => setRevealedToken(null)}
-                className="grid size-9 place-items-center rounded-lg border border-line bg-card text-mid hover:bg-well hover:text-ink"
-              >
-                <X className="size-4" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-          <code
-            data-testid="admin-token-raw-value"
-            className="block overflow-x-auto rounded-lg border border-status-healthy-border/70 bg-card px-3 py-2 text-small text-ink select-all"
-          >
-            {revealedToken.rawToken}
-          </code>
-        </div>
-      ) : null}
+      <Grid>
+        {!tokens && !error ? (
+          <>
+            <Card span={8} icon={Clock} title="Days left">
+              <Skeleton className="h-[230px] w-full" />
+            </Card>
+            <Card span={4} icon={Activity} title="Last used">
+              <Skeleton className="h-[230px] w-full" />
+            </Card>
+          </>
+        ) : inUse.length > 0 ? (
+          <>
+            <DaysLeftCard tokens={inUse} />
+            <LastUseCard tokens={inUse} />
+          </>
+        ) : null}
 
-      {/* Filter toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-64">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <input
+        <Card span={12} flush label="API tokens">
+          <Toolbar end={<RefreshButton label="Refresh API tokens" busy={busy} onClick={reload} />}>
+            <SearchField
               id="admin-tokens-search-input"
-              data-testid="admin-tokens-search-input"
-              aria-label="Search API tokens by name, prefix, role, or scope"
-              type="text"
-              placeholder="Search name, prefix, role…"
-              value={searchInput}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              className="preline-search-soft h-10 sm:h-9 pr-8 pl-8 text-small"
+              testId="admin-tokens-search-input"
+              label="Search API tokens by name, first letters, role or limit"
+              placeholder="Search name, token, role"
+              clearLabel="Clear token search"
+              value={search}
+              onChange={setSearch}
             />
-            {searchInput ? (
-              <button
-                type="button"
-                aria-label="Clear token search"
-                onClick={() => handleSearchChange('')}
-                className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-muted hover:text-ink"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
+            <FilterSelect
+              id="admin-tokens-status-filter"
+              label="Filter API tokens by status"
+              value={status}
+              onChange={(next) => setParams({ status: next === 'active' ? undefined : next }, { replace: true })}
+              options={STATUSES}
+            />
+          </Toolbar>
 
-          <select
-            id="admin-tokens-status-filter"
-            aria-label="Filter API tokens by status"
-            value={statusFilter}
-            onChange={(e) =>
-              setParams(
-                { status: e.target.value === 'active' ? undefined : e.target.value },
-                { replace: true },
-              )
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            <option value="active">Active tokens</option>
-            <option value="revoked">Revoked</option>
-            <option value="all">All statuses</option>
-          </select>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setReloadTick((t) => t + 1)}
-          disabled={loading}
-          className="ledger-btn-secondary h-10 sm:h-9"
-        >
-          <RefreshCw
-            className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
-            strokeWidth={1.75}
-            aria-hidden="true"
-          />
-          Refresh
-        </button>
-      </div>
-
-      {/* Table */}
-      {error ? (
-        <LoadError
-          what="API tokens"
-          detail={error}
-          onRetry={() => setReloadTick((t) => t + 1)}
-        />
-      ) : loading && tokens.length === 0 ? (
-        <div className="space-y-3" aria-busy="true">
-          <Skeleton className="h-10 w-full" />
-          <Skeleton className="h-44 w-full" />
-        </div>
-      ) : filteredTokens.length === 0 ? (
-        <EmptyNote
-          title={urlQ.trim() ? 'No API tokens match your search' : 'No API tokens created yet'}
-          body="Create a scoped token for automated exports, Terraform, or internal tools."
-          action={
-            urlQ.trim() ? (
-              <button
-                type="button"
-                onClick={() => handleSearchChange('')}
-                className="ledger-btn-secondary"
-              >
-                Clear search
-              </button>
-            ) : canManage ? (
-              <button type="button" onClick={onOpenCreate} className="ledger-btn-secondary">
-                Create API token
-              </button>
-            ) : undefined
-          }
-        />
-      ) : (
-        <div className="overflow-hidden rounded-xl border border-line bg-card">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[780px] border-collapse text-left text-body">
+          {error ? (
+            <div className="px-[18px] pb-[18px]">
+              <LoadError what="API tokens" detail={error} onRetry={reload} />
+            </div>
+          ) : !tokens ? (
+            <div className="px-[18px] pb-[18px]" aria-busy="true">
+              <Skeleton className="h-60 w-full" />
+            </div>
+          ) : shown.length === 0 ? (
+            <EmptyArt
+              className="border-t border-line"
+              scene={neverAny ? 'list' : 'search'}
+              title={neverAny ? 'No API tokens yet' : query.trim() ? 'No API tokens match your search' : 'No API tokens with this status'}
+              detail={neverAny ? 'Create one for scheduled exports, Terraform or your own tools.' : undefined}
+              action={
+                query.trim() ? (
+                  <button type="button" onClick={() => setSearch('')} className="ledger-btn-secondary">
+                    Clear search
+                  </button>
+                ) : canManage ? (
+                  <button type="button" onClick={onOpen} className="ledger-btn-secondary">
+                    Create API token
+                  </button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <Table bare label="API tokens" minWidth={860}>
               <thead>
                 <tr>
-                  <th scope="col" className="ledger-th">Token</th>
-                  <th scope="col" className="ledger-th">Role and unit</th>
-                  <th scope="col" className="ledger-th">Scopes</th>
-                  <th scope="col" className="ledger-th">Expires</th>
-                  <th scope="col" className="ledger-th">Last used</th>
-                  <th scope="col" className="ledger-th text-right">Action</th>
+                  <Th>Token</Th>
+                  <Th>Role and unit</Th>
+                  <Th>Limited to</Th>
+                  <Th>Expires</Th>
+                  <Th>Last used</Th>
+                  <Th align="right">Action</Th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line">
-                {filteredTokens.map((tk) => (
-                  <tr
-                    key={tk.tokenId}
-                    data-testid={`admin-token-row-${tk.tokenId}`}
-                    className="transition-colors hover:bg-surface-hover"
-                  >
-                    <td className="max-w-[220px] px-3.5 py-3">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-ink">{tk.name}</span>
-                        {tk.status === 'revoked' ? (
-                          <StatusTag label="Revoked" tone="blocked" />
-                        ) : null}
-                      </div>
-                      <p className="font-code text-caption text-muted">{tk.tokenPrefix}…</p>
-                    </td>
-                    <td className="px-3.5 py-3 text-small whitespace-nowrap">
-                      <p className="font-medium text-ink">{formatRoleLabel(tk.role)}</p>
-                      <p className="text-muted">
-                        {tk.buId ? (buNameById.get(tk.buId) ?? tk.buId) : 'Whole organization'}
-                      </p>
-                    </td>
-                    <td className="max-w-[200px] px-3.5 py-3 text-small text-mid">
-                      {tk.scopes.length > 0 ? (
-                        <span
-                          className="block truncate font-code text-caption"
-                          title={tk.scopes.join(', ')}
-                        >
-                          {tk.scopes.slice(0, 3).join(', ')}
-                          {tk.scopes.length > 3 ? ` +${tk.scopes.length - 3}` : ''}
-                        </span>
-                      ) : (
-                        <span className="text-muted">All role endpoints</span>
-                      )}
-                    </td>
-                    <td className="px-3.5 py-3 font-mono-tabular text-small text-ink whitespace-nowrap">
-                      {tk.expiresAt ? formatDateTime(tk.expiresAt) : 'No expiration'}
-                    </td>
-                    <td className="px-3.5 py-3 font-mono-tabular text-small text-mid whitespace-nowrap">
-                      {tk.lastUsedAt ? formatDateTime(tk.lastUsedAt) : 'Not used yet'}
-                    </td>
-                    <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                      {canManage && tk.status === 'active' ? (
-                        <button
-                          type="button"
-                          data-testid={`revoke-admin-token-${tk.tokenId}`}
-                          onClick={() => setTokenToRevoke(tk)}
-                          className="ledger-btn-secondary h-9 sm:h-8 px-2.5 text-small text-status-blocked"
-                        >
-                          Revoke
-                        </button>
-                      ) : (
-                        <span className="text-small text-muted">—</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+              <tbody>
+                {shown.map((t) => {
+                  const days = daysUntil(t.expiresAt);
+                  return (
+                    <tr key={t.tokenId} data-testid={`admin-token-row-${t.tokenId}`}>
+                      <td className="max-w-[240px]">
+                        <div className="flex items-center gap-2.5">
+                          <IconTile icon={KeyRound} tone={t.status === 'revoked' ? 'plain' : 'blue'} size="sm" />
+                          <div className="min-w-0">
+                            <p className="flex flex-wrap items-center gap-1.5 font-medium text-ink">
+                              {t.name}
+                              {t.status === 'revoked' ? <Chip tone="bad">Revoked</Chip> : null}
+                            </p>
+                            <p className="font-code text-caption text-muted">{t.tokenPrefix}…</p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <p className="text-ink">{formatRoleLabel(t.role)}</p>
+                        <p className="text-caption text-muted">{unitText(t.buId)}</p>
+                      </td>
+                      <td className="max-w-[200px] text-mid">
+                        {t.scopes.length > 0 ? (
+                          <span className="block truncate font-code text-caption" title={t.scopes.join(', ')}>
+                            {t.scopes.slice(0, 3).join(', ')}
+                            {t.scopes.length > 3 ? ` +${t.scopes.length - 3}` : ''}
+                          </span>
+                        ) : (
+                          'What the role allows'
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <Chip tone={t.status === 'revoked' ? 'plain' : days !== null && days <= 7 ? 'bad' : daysTone(days, 30)}>
+                          {days === null ? 'No end date' : days === 0 ? 'Expired' : `${daysText(days)} left`}
+                        </Chip>
+                        {t.expiresAt ? <p className="mt-0.5 text-caption text-muted">{when.day(t.expiresAt)}</p> : null}
+                      </td>
+                      <td className="whitespace-nowrap text-mid">{t.lastUsedAt ? when.time(t.lastUsedAt) : 'Not used yet'}</td>
+                      <td className="text-right whitespace-nowrap">
+                        {canManage && t.status === 'active' ? (
+                          <button
+                            type="button"
+                            data-testid={`revoke-admin-token-${t.tokenId}`}
+                            onClick={() => setToRevoke(t)}
+                            className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
+                          >
+                            Revoke
+                          </button>
+                        ) : (
+                          <span className="text-muted">–</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+            </Table>
+          )}
+        </Card>
+      </Grid>
 
-      {/* Create API Token Drawer */}
-      <SlideOverDrawer
-        open={createOpen}
-        onClose={() => !creating && onCloseCreate()}
-        title="Create API token"
-        subtitle="The token is shown once after creation and verified by hash on every API call."
-        testId="create-admin-token-drawer"
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={onCloseCreate}
-              disabled={creating}
-              className="ledger-btn-secondary"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="create-admin-token-form"
-              data-testid="btn-submit-admin-token"
-              disabled={creating}
-              className="ledger-btn-primary"
-            >
-              {creating ? 'Creating…' : 'Create API token'}
-            </button>
-          </>
-        }
-      >
-        <form id="create-admin-token-form" onSubmit={handleCreateSubmit} className="space-y-4">
-          {formError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
-            >
-              {formError}
-            </div>
-          ) : null}
+      <TokenDrawer
+        open={open}
+        onClose={onClose}
+        onCreated={(token) => {
+          setCreated(token);
+          reload();
+        }}
+      />
 
-          <div>
-            <label htmlFor="pat-name" className="ledger-label">
-              Token name
-            </label>
-            <input
-              id="pat-name"
-              data-testid="pat-name"
-              type="text"
-              required
-              minLength={2}
-              maxLength={120}
-              placeholder="e.g. terraform-finops-exporter"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="ledger-input"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="pat-role" className="ledger-label">
-                Role
-              </label>
-              <select
-                id="pat-role"
-                data-testid="pat-role"
-                value={tokenRole}
-                onChange={(e) => setTokenRole(e.target.value as UserRole)}
-                className="ledger-input"
-              >
-                {availableRoles.map((r) => (
-                  <option key={r} value={r}>
-                    {formatRoleLabel(r)}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="pat-expires" className="ledger-label">
-                Expiration
-              </label>
-              <select
-                id="pat-expires"
-                data-testid="pat-expires"
-                value={expiresInDays}
-                onChange={(e) => setExpiresInDays(e.target.value)}
-                className="ledger-input"
-              >
-                <option value="30">30 days</option>
-                <option value="90">90 days (recommended)</option>
-                <option value="180">180 days</option>
-                <option value="365">365 days</option>
-                <option value="never">No expiration</option>
-              </select>
-            </div>
-          </div>
-
-          {!isBuAdmin && buOptions.length > 0 ? (
-            <div>
-              <label htmlFor="pat-bu" className="ledger-label">
-                Business unit scope (optional)
-              </label>
-              <select
-                id="pat-bu"
-                value={buId}
-                onChange={(e) => setBuId(e.target.value)}
-                className="ledger-input"
-              >
-                <option value="">Whole organization</option>
-                {buOptions.map((b) => (
-                  <option key={b.buId} value={b.buId}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : null}
-
-          <div>
-            <label htmlFor="pat-scopes" className="ledger-label">
-              Scope tags (optional, comma-separated)
-            </label>
-            <input
-              id="pat-scopes"
-              data-testid="pat-scopes"
-              type="text"
-              placeholder="e.g. finops:read, budgets:write, users:read"
-              value={scopesRaw}
-              onChange={(e) => setScopesRaw(e.target.value)}
-              className="ledger-input font-code"
-            />
-            <p className="ledger-hint">
-              Leave blank to allow all endpoints permitted by the selected role.
-            </p>
-          </div>
-        </form>
-      </SlideOverDrawer>
-
-      {/* Revoke confirmation dialog */}
-      {tokenToRevoke ? (
+      {toRevoke ? (
         <Dialog
-          title={`Revoke "${tokenToRevoke.name}"?`}
+          title={`Revoke "${toRevoke.name}"?`}
+          icon={ShieldOff}
+          tone="bad"
           busy={revoking}
-          onClose={() => setTokenToRevoke(null)}
+          onClose={() => setToRevoke(null)}
           testId="revoke-admin-token-dialog"
           footer={
             <>
-              <button
-                type="button"
-                disabled={revoking}
-                onClick={() => setTokenToRevoke(null)}
-                className="ledger-btn-secondary"
-              >
+              <button type="button" disabled={revoking} onClick={() => setToRevoke(null)} className="ledger-btn-secondary">
                 Cancel
               </button>
               <button
                 type="button"
-                data-testid={`confirm-revoke-admin-token-${tokenToRevoke.tokenId}`}
+                data-testid={`confirm-revoke-admin-token-${toRevoke.tokenId}`}
                 disabled={revoking}
-                onClick={() => void handleConfirmRevoke()}
+                onClick={() => void revoke()}
                 className="ledger-btn-danger"
               >
                 {revoking ? 'Revoking…' : 'Revoke token'}
@@ -636,9 +396,7 @@ export function AccessTokensView({
           }
         >
           <p className="text-body text-mid">
-            Any script or integration sending{' '}
-            <span className="font-code text-ink">{tokenToRevoke.tokenPrefix}…</span> will lose
-            access immediately.
+            Every script that sends <span className="font-code text-ink">{toRevoke.tokenPrefix}…</span> loses access at once.
           </p>
         </Dialog>
       ) : null}

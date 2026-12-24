@@ -1,0 +1,171 @@
+import { useState } from 'react';
+import type { ModelCatalogEntry } from '@agy/shared';
+import { ArrowUpFromLine, Play, UsersRound, Zap } from 'lucide-react';
+import { Link } from '../../../router';
+import { formatModelRate, formatProviderLabel, formatTierLabel } from '../../../utils/format';
+import { SlideOverDrawer } from '../../SlideOverDrawer';
+import { BarList } from '../../ui/Bars';
+import { VendorMark } from '../../ui/Face';
+import { FactList } from '../../ui/Page';
+import { DraftCheck } from './DraftCheck';
+import { ModelEditForm } from './ModelEditForm';
+import { QuickCheck } from './QuickCheck';
+import { backendName, fallbacksOf, lifecycleOf, shortRate, whoCanUse } from './modelText';
+import type { ModelCatalogState } from './useModelCatalog';
+
+/** One model: what it costs, its checks, and for administrators everything that can be changed. */
+export function ModelDrawer({
+  model,
+  catalog,
+  onClose,
+  onDelete,
+}: {
+  model: ModelCatalogEntry | null;
+  catalog: ModelCatalogState;
+  onClose: () => void;
+  onDelete: (model: ModelCatalogEntry) => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const { canManage } = catalog;
+  return (
+    <SlideOverDrawer
+      open={model !== null}
+      onClose={onClose}
+      title={model?.displayName ?? 'Model'}
+      subtitle={model ? `${formatProviderLabel(model.provider)}, ${backendName(model)}` : undefined}
+      widthClass="max-w-xl"
+      testId="model-editor-drawer"
+      footer={
+        model && canManage ? (
+          <>
+            <button type="button" onClick={onClose} disabled={saving} className="ledger-btn-secondary">
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="model-editor-form"
+              id="model-editor-save"
+              data-testid="model-editor-save"
+              disabled={saving}
+              aria-busy={saving}
+              className="ledger-btn-primary"
+            >
+              {saving ? 'Saving…' : 'Save changes'}
+            </button>
+          </>
+        ) : (
+          <button type="button" onClick={onClose} className="ledger-btn-secondary">
+            Close
+          </button>
+        )
+      }
+    >
+      {model ? <DrawerBody key={model.modelId} model={model} catalog={catalog} onClose={onClose} onDelete={onDelete} onSaving={setSaving} /> : null}
+    </SlideOverDrawer>
+  );
+}
+
+function DrawerBody({
+  model,
+  catalog,
+  onClose,
+  onDelete,
+  onSaving,
+}: {
+  model: ModelCatalogEntry;
+  catalog: ModelCatalogState;
+  onClose: () => void;
+  onDelete: (model: ModelCatalogEntry) => void;
+  onSaving: (saving: boolean) => void;
+}) {
+  const [checking, setChecking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const { canManage, canOpenTest, names, teamNames } = catalog;
+  const lifecycle = lifecycleOf(model);
+  const { lowBudget, onError } = fallbacksOf(model, names);
+  const actions = [
+    canOpenTest && model.enabled ? (
+      <Link
+        key="test"
+        to={{ page: 'models', view: 'test', params: { q: model.modelId } }}
+        data-testid="drawer-test-model-link"
+        className="ledger-btn-secondary"
+      >
+        <Play className="size-3.5" aria-hidden="true" />
+        Test this model
+      </Link>
+    ) : null,
+    canManage && model.enabled ? (
+      <button
+        key="check"
+        type="button"
+        data-testid="btn-quick-model-probe"
+        disabled={busy || checking}
+        onClick={() => setChecking(true)}
+        className="ledger-btn-secondary"
+      >
+        <Zap className="size-3.5" aria-hidden="true" />
+        {busy ? 'Checking…' : 'Quick check'}
+      </button>
+    ) : null,
+    canManage && lifecycle === 'pilot' ? (
+      <button key="promote" type="button" disabled={catalog.promotingId === model.modelId} onClick={() => void catalog.promote(model)} className="ledger-btn-secondary">
+        <UsersRound className="size-3.5" aria-hidden="true" />
+        Open to everyone
+      </button>
+    ) : null,
+    canManage && model.enabled && model.routeSyncStatus === 'drift_missing_in_gateway' ? (
+      <button key="sync" type="button" disabled={catalog.syncingId === model.modelId} onClick={() => void catalog.sync(model)} className="ledger-btn-secondary">
+        <ArrowUpFromLine className="size-3.5" aria-hidden="true" />
+        Send to the gateway
+      </button>
+    ) : null,
+  ].filter(Boolean);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <VendorMark provider={model.provider} size={38} />
+        {actions}
+      </div>
+      {checking ? <QuickCheck model={model} onClose={() => setChecking(false)} onRunning={setBusy} /> : null}
+      {lifecycle === 'draft' && canManage ? <DraftCheck model={model} teams={catalog.teams} onTurnedOn={catalog.reload} /> : null}
+      {canManage ? (
+        <ModelEditForm
+          model={model}
+          models={catalog.models ?? []}
+          onSaving={onSaving}
+          onSaved={async () => {
+            onClose();
+            await catalog.reload();
+          }}
+          onDelete={() => onDelete(model)}
+        />
+      ) : (
+        <>
+          <section className="rounded-2xl border border-line p-4">
+            <h3 className="mb-3.5 text-body font-semibold text-ink">Price for 1M tokens</h3>
+            <BarList
+              label="Price for 1 million tokens"
+              items={[
+                { id: 'input', label: 'Input', value: model.inputUsdPer1m, color: 'var(--viz-1)' },
+                { id: 'cached', label: 'Cached input', value: model.cachedInputUsdPer1m, color: 'var(--heat-2)' },
+                { id: 'output', label: 'Output', value: model.outputUsdPer1m, color: 'var(--viz-2)' },
+              ].map((p) => ({ ...p, display: shortRate(p.value) }))}
+            />
+          </section>
+          <FactList
+            items={[
+              { label: 'Model ID', value: <span className="font-code">{model.modelId}</span> },
+              { label: 'Tier', value: formatTierLabel(model.tier) },
+              { label: 'Who can use it', value: whoCanUse(model, teamNames) },
+              { label: 'Reasoning, 1M tokens', value: formatModelRate(model.thinkingOutputUsdPer1m) },
+              { label: 'On a low budget', value: lowBudget ?? 'Stays on this model' },
+              { label: 'After an error', value: onError.length > 0 ? onError.join(', then ') : 'Nothing takes over' },
+            ]}
+          />
+        </>
+      )}
+    </div>
+  );
+}

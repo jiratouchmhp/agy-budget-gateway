@@ -1,21 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  ModelCatalogEntry,
-  ToolCategory,
-  ToolExecutionStatus,
-  ToolTelemetrySource,
-  ToolUsageEvent,
-} from '@agy/shared';
-import { Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { ModelCatalogEntry, ToolCategory, ToolExecutionStatus, ToolTelemetrySource, ToolUsageEvent } from '@agy/shared';
 import { getToolLogsPage } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
-import { formatDateTime, formatLatency, formatTokens } from '../../utils/format';
+import { cn } from '../../utils/cn';
+import { formatDateTime, formatLatency } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
-import { StatusTag } from '../StatusTag';
 import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
-import { EmptyNote, LoadError, Skeleton } from '../ui/Page';
+import { Card, Grid } from '../ui/Card';
+import { IconTile } from '../ui/Chip';
+import { EmptyArt } from '../ui/EmptyArt';
+import { Face } from '../ui/Face';
+import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
+import { Table, Th } from '../ui/Table';
+import { formatCount } from '../viz';
+import { ToolCharts, toolIcon } from './ToolCharts';
 import {
   TOOL_CATEGORY_OPTIONS,
   TOOL_SOURCE_OPTIONS,
@@ -25,11 +25,14 @@ import {
   computePeriodIsoBounds,
   describeToolStatus,
   formatClientSurfaceLabel,
+  formatTokenCount,
   formatToolCategoryLabel,
   formatToolSourceLabel,
   getTodayUtcYmd,
   resolveModelDisplayName,
 } from './costsUtils';
+import { useAddressSearch } from './hooks';
+import { FilterSelect, ResultChip, SearchBox } from './parts';
 
 interface CostsToolsViewProps {
   scope: SelectedScope;
@@ -43,7 +46,7 @@ const VALID_SOURCES = new Set<string>(TOOL_SOURCE_OPTIONS.map((o) => o.value).fi
 
 export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
   const { route, setParams } = useRoute();
-  const { tree } = useSession();
+  const { tree, capabilities } = useSession();
 
   const urlQ = route.params.q ?? '';
   const categoryFilter = (
@@ -57,10 +60,8 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
   ) as '' | ToolTelemetrySource;
   const selectedTraceId = route.params.item ?? null;
 
-  const [searchInput, setSearchInput] = useState(urlQ);
-  const [page, setPage] = useState(1);
+  const [search, onSearch] = useAddressSearch();
   const [pageSize, setPageSize] = useState(25);
-  const debounceRef = useRef<number | null>(null);
 
   const [items, setItems] = useState<ToolUsageEvent[]>([]);
   const [total, setTotal] = useState(0);
@@ -68,32 +69,26 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
-  const todayUtcYmd = useMemo(() => getTodayUtcYmd(), []);
+  const billingCycleStartDay = capabilities.billingCycleStartDay ?? 1;
+  const orgTimeZone = capabilities.orgTimeZone ?? 'UTC';
+  const todayYmd = useMemo(() => getTodayUtcYmd(orgTimeZone), [orgTimeZone]);
   const { from: fromIso, to: toIso } = useMemo(
-    () => computePeriodIsoBounds(period, todayUtcYmd),
-    [period, todayUtcYmd],
+    () => computePeriodIsoBounds(period, todayYmd, { billingCycleStartDay, timeZone: orgTimeZone }),
+    [period, todayYmd, billingCycleStartDay, orgTimeZone],
   );
 
   const { buNames, teamNames } = useMemo(() => buildTreeNameLookups(tree), [tree]);
   const modelNames = useMemo(() => buildModelNameLookup(models), [models]);
 
-  useEffect(() => {
-    setSearchInput(urlQ);
-  }, [urlQ]);
-
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-    };
-  }, []);
-
   const buId = scope.scopeType === 'bu' ? scope.scopeId : undefined;
   const teamId = scope.scopeType === 'team' ? scope.scopeId : undefined;
   const userId = scope.scopeType === 'user' ? scope.scopeId : undefined;
 
-  useEffect(() => {
-    setPage(1);
-  }, [buId, teamId, userId, fromIso, toIso, categoryFilter, statusFilter, sourceFilter, urlQ]);
+  // A new selection starts again at the first page, without asking for a page that is not wanted.
+  const selection = [buId, teamId, userId, fromIso, toIso, categoryFilter, statusFilter, sourceFilter, urlQ].join('|');
+  const [paging, setPaging] = useState({ selection, page: 1 });
+  const page = paging.selection === selection ? paging.page : 1;
+  const setPage = (next: number) => setPaging({ selection, page: next });
 
   useEffect(() => {
     let active = true;
@@ -144,17 +139,6 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
     reloadTick,
   ]);
 
-  const handleSearchChange = useCallback(
-    (next: string) => {
-      setSearchInput(next);
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-      debounceRef.current = window.setTimeout(() => {
-        setParams({ q: next.trim() || undefined }, { replace: true });
-      }, 220);
-    },
-    [setParams],
-  );
-
   const openTrace = useCallback(
     (traceId: string) => {
       setParams({ item: traceId }, { replace: false });
@@ -168,250 +152,180 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
 
   const hasFilters = Boolean(urlQ || categoryFilter || statusFilter || sourceFilter);
 
-  const clearAllFilters = useCallback(() => {
-    setSearchInput('');
-    setParams(
-      { q: undefined, kind: undefined, status: undefined, source: undefined },
-      { replace: true },
-    );
-  }, [setParams]);
-
-  if (loading && items.length === 0) {
-    return (
-      <div className="space-y-4" aria-busy="true">
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-96 w-full" />
-      </div>
-    );
-  }
-
-  if (error && items.length === 0) {
-    return (
-      <LoadError
-        what="Tool calls"
-        detail={error}
-        onRetry={() => setReloadTick((n) => n + 1)}
-      />
-    );
-  }
+  // One empty picture says enough, so the charts stay away until there is something to draw.
+  const nothingYet = !loading && !error && !hasFilters && total === 0;
+  const clearAllFilters = () => setParams({ q: undefined, kind: undefined, status: undefined, source: undefined }, { replace: true });
+  const retry = () => setReloadTick((n) => n + 1);
 
   return (
-    <div className="space-y-4" data-testid="costs-tools">
-      {error ? (
-        <LoadError
-          what="Latest tool calls"
-          detail={error}
-          onRetry={() => setReloadTick((n) => n + 1)}
-        />
-      ) : null}
+    <div className="space-y-[18px]" data-testid="costs-tools">
+      <Grid>
+        {nothingYet ? null : (
+          <ToolCharts
+            scope={scope}
+            period={period}
+            wait={loading && items.length === 0 && !error}
+            category={categoryFilter}
+            onCategory={(next) => setParams({ kind: next === categoryFilter ? undefined : next }, { replace: true })}
+          />
+        )}
 
-      {/* Filter bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-64">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              data-testid="costs-tools-search"
-              aria-label="Search tool calls by tool name, MCP server, or email"
-              value={searchInput}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              placeholder="Search tool, MCP, or email…"
-              className="preline-search-soft h-10 sm:h-9 w-full py-1 pr-8 pl-8 text-small"
-            />
-            {searchInput ? (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => handleSearchChange('')}
-                className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-muted hover:text-ink"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </button>
-            ) : null}
+        <Card span={12} flush label="Tool calls" className={cn('transition-opacity duration-200', loading && items.length > 0 && 'opacity-70')}>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
+            <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto">
+              <SearchBox
+                testId="costs-tools-search"
+                label="Search tool calls by tool name, MCP server, or email"
+                placeholder="Search tool, MCP, or email…"
+                value={search}
+                onChange={onSearch}
+              />
+              <FilterSelect
+                testId="costs-tools-category-filter"
+                label="Filter by tool category"
+                value={categoryFilter}
+                options={TOOL_CATEGORY_OPTIONS}
+                onChange={(v) => setParams({ kind: v || undefined }, { replace: true })}
+              />
+              <FilterSelect
+                testId="costs-tools-status-filter"
+                label="Filter by tool result"
+                value={statusFilter}
+                options={TOOL_STATUS_OPTIONS}
+                onChange={(v) => setParams({ status: v || undefined }, { replace: true })}
+              />
+              <FilterSelect
+                testId="costs-tools-source-filter"
+                label="Filter by capture source"
+                value={sourceFilter}
+                options={TOOL_SOURCE_OPTIONS}
+                onChange={(v) => setParams({ source: v || undefined }, { replace: true })}
+              />
+              {hasFilters ? (
+                <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
+                  Clear filters
+                </button>
+              ) : null}
+            </div>
+            {loading && items.length === 0 ? null : (
+              <p className="font-mono-tabular text-small text-mid">
+                <b className="font-semibold text-ink">{formatCount(total)}</b> {total === 1 ? 'tool call' : 'tool calls'}
+              </p>
+            )}
           </div>
 
-          <select
-            aria-label="Filter by tool category"
-            data-testid="costs-tools-category-filter"
-            value={categoryFilter}
-            onChange={(e) =>
-              setParams({ kind: e.target.value || undefined }, { replace: true })
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            {TOOL_CATEGORY_OPTIONS.map((opt) => (
-              <option key={opt.value || 'all'} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by tool result"
-            data-testid="costs-tools-status-filter"
-            value={statusFilter}
-            onChange={(e) =>
-              setParams({ status: e.target.value || undefined }, { replace: true })
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            {TOOL_STATUS_OPTIONS.map((opt) => (
-              <option key={opt.value || 'all'} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by capture source"
-            data-testid="costs-tools-source-filter"
-            value={sourceFilter}
-            onChange={(e) =>
-              setParams({ source: e.target.value || undefined }, { replace: true })
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            {TOOL_SOURCE_OPTIONS.map((opt) => (
-              <option key={opt.value || 'all'} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          {hasFilters ? (
-            <button
-              type="button"
-              onClick={clearAllFilters}
-              className="ledger-btn-secondary h-10 sm:h-9 px-3 py-1"
-            >
-              Clear filters
-            </button>
+          {error ? (
+            <div className="px-[18px] pb-4">
+              <LoadError what="Tool calls" detail={error} onRetry={retry} />
+            </div>
           ) : null}
-        </div>
-
-        <p className="font-mono-tabular text-small text-muted">
-          {total === 0
-            ? 'No tool calls'
-            : `${total.toLocaleString('en-US')} ${total === 1 ? 'tool call' : 'tool calls'}`}
-        </p>
-      </div>
-
-      {/* Tool calls table */}
-      {items.length === 0 ? (
-        <EmptyNote
-          title={hasFilters ? 'No tool calls match these filters' : 'No tool calls yet'}
-          body={
-            hasFilters
-              ? 'Try widening the period or clearing a filter.'
-              : 'Tool calls appear here once people run agent workflows that read files, run terminal commands, or call MCP servers. File paths, commands, and output are never stored.'
-          }
-          action={
-            hasFilters ? (
-              <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
-                Clear filters
-              </button>
-            ) : undefined
-          }
-        />
-      ) : (
-        <div className="overflow-hidden rounded-xl border border-line bg-card">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[840px] border-collapse text-left text-body">
+          {loading && items.length === 0 ? (
+            <div className="px-[18px] pb-[18px]" aria-busy="true">
+              <Skeleton className="h-96 w-full" />
+            </div>
+          ) : items.length === 0 ? (
+            error ? null : (
+              <EmptyArt
+                scene={hasFilters ? 'search' : 'list'}
+                title={hasFilters ? 'No tool calls match these filters' : 'No tool calls yet'}
+                detail={hasFilters ? undefined : 'They appear once agents read files, run commands or call MCP servers. File paths, commands and output are never stored.'}
+                action={
+                  hasFilters ? (
+                    <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
+                      Clear filters
+                    </button>
+                  ) : undefined
+                }
+              />
+            )
+          ) : (
+            <Table
+              bare
+              label="Tool calls"
+              minWidth={1000}
+              footer={
+                total > pageSize || page > 1 ? (
+                  <PaginationBar
+                    page={page}
+                    pageSize={pageSize}
+                    total={total}
+                    totalPages={Math.max(1, Math.ceil(total / pageSize))}
+                    itemLabel="tool calls"
+                    onPageChange={setPage}
+                    onPageSizeChange={(next) => {
+                      setPageSize(next);
+                      setPage(1);
+                    }}
+                  />
+                ) : undefined
+              }
+            >
               <thead>
                 <tr>
-                  <th scope="col" className="ledger-th">Time</th>
-                  <th scope="col" className="ledger-th">Person</th>
-                  <th scope="col" className="ledger-th">Tool</th>
-                  <th scope="col" className="ledger-th">Source</th>
-                  <th scope="col" className="ledger-th">Result</th>
-                  <th scope="col" className="ledger-th text-right">Duration</th>
-                  <th scope="col" className="ledger-th text-right">Size</th>
-                  <th scope="col" className="ledger-th text-right">Details</th>
+                  <Th>Time</Th>
+                  <Th>Person</Th>
+                  <Th>Tool</Th>
+                  <Th>Source</Th>
+                  <Th>Result</Th>
+                  <Th align="right">Duration</Th>
+                  <Th align="right">Size</Th>
+                  <Th align="right">Details</Th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line">
+              <tbody>
                 {items.map((ev) => {
-                  const statusSpec = describeToolStatus(ev.status);
-                  const teamLabel = teamNames.get(ev.teamId) ?? buNames.get(ev.buId);
-                  const surfaceLabel = `${formatClientSurfaceLabel(ev.clientSurface)}${ev.clientVersion ? ` ${ev.clientVersion}` : ''}`;
-                  const personMeta = [teamLabel, surfaceLabel].filter(Boolean).join(' · ');
-                  const modelLabel = ev.servedModel
-                    ? resolveModelDisplayName(ev.servedModel, modelNames)
-                    : null;
-                  const sizeLabel = ev.resultEstTokens
-                    ? `${formatTokens(ev.resultEstTokens)} tokens`
+                  const result = describeToolStatus(ev.status);
+                  const app = `${formatClientSurfaceLabel(ev.clientSurface)}${ev.clientVersion ? ` ${ev.clientVersion}` : ''}`;
+                  const meta = [teamNames.get(ev.teamId) ?? buNames.get(ev.buId), app].filter(Boolean).join(' · ');
+                  const detail = [formatToolCategoryLabel(ev.toolCategory), ev.mcpServer || null, ev.servedModel ? resolveModelDisplayName(ev.servedModel, modelNames) : null]
+                    .filter(Boolean)
+                    .join(' · ');
+                  const size = ev.resultEstTokens
+                    ? `${formatTokenCount(ev.resultEstTokens)} tokens`
                     : ev.toolSchemaEstTokens
-                      ? `${formatTokens(ev.toolSchemaEstTokens)} schema`
+                      ? `${formatTokenCount(ev.toolSchemaEstTokens)} schema`
                       : ev.argBytes
                         ? `${ev.argBytes.toLocaleString('en-US')} bytes`
                         : 'Not measured';
-
                   return (
                     <tr
                       key={ev.eventId}
                       data-testid={`costs-tool-row-${ev.eventId}`}
-                      onClick={() => {
-                        if (ev.traceId) openTrace(ev.traceId);
-                      }}
-                      className={
-                        ev.traceId
-                          ? 'cursor-pointer transition-colors hover:bg-surface-hover'
-                          : 'hover:bg-surface-hover/50'
-                      }
+                      onClick={() => ev.traceId && openTrace(ev.traceId)}
+                      className={ev.traceId ? 'cursor-pointer' : undefined}
                     >
-                      <td className="px-3.5 py-3 font-mono-tabular text-small text-muted whitespace-nowrap">
-                        {formatDateTime(ev.eventTs)}
-                      </td>
-                      <td className="px-3.5 py-3">
-                        <p
-                          title={ev.userEmail}
-                          className="max-w-[220px] truncate text-body font-medium text-ink"
-                        >
-                          {ev.userEmail}
-                        </p>
-                        <p className="mt-0.5 text-caption text-muted">
-                          {personMeta}
-                        </p>
-                      </td>
-                      <td className="px-3.5 py-3">
-                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                          <span className="font-code text-small font-semibold text-ink">
-                            {ev.toolName}
-                          </span>
-                          <span className="text-caption text-muted">
-                            {formatToolCategoryLabel(ev.toolCategory)}
-                          </span>
+                      <td className="font-mono-tabular whitespace-nowrap text-muted">{formatDateTime(ev.eventTs)}</td>
+                      <td>
+                        <div className="flex items-center gap-2.5">
+                          <Face name={ev.userName || ev.userEmail} />
+                          <div className="min-w-0">
+                            <p title={ev.userEmail} className="max-w-[185px] truncate font-medium text-ink">
+                              {ev.userName || ev.userEmail}
+                            </p>
+                            <p title={meta} className="max-w-[185px] truncate text-caption text-muted">
+                              {meta}
+                            </p>
+                          </div>
                         </div>
-                        {ev.mcpServer || modelLabel ? (
-                          <p className="mt-0.5 text-caption text-muted">
-                            {[ev.mcpServer ? `MCP: ${ev.mcpServer}` : null, modelLabel]
-                              .filter(Boolean)
-                              .join(' · ')}
-                          </p>
-                        ) : null}
                       </td>
-                      <td className="px-3.5 py-3 text-small text-mid whitespace-nowrap">
-                        {formatToolSourceLabel(ev.telemetrySource)}
+                      <td>
+                        <div className="flex items-center gap-2.5">
+                          <IconTile icon={toolIcon(ev.toolCategory)} size="sm" />
+                          <div className="min-w-0">
+                            <p className="font-code font-semibold text-ink">{ev.toolName}</p>
+                            <p title={detail} className="max-w-[190px] truncate text-caption text-muted">
+                              {detail}
+                            </p>
+                          </div>
+                        </div>
                       </td>
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        {statusSpec.isAbnormal ? (
-                          <StatusTag label={statusSpec.label} tone={statusSpec.tone} />
-                        ) : (
-                          <span className="text-small text-mid">{statusSpec.label}</span>
-                        )}
+                      <td className="whitespace-nowrap text-mid">{formatToolSourceLabel(ev.telemetrySource)}</td>
+                      <td>
+                        <ResultChip label={result.label} tone={result.tone} />
                       </td>
-                      <td className="px-3.5 py-3 text-right font-mono-tabular text-mid whitespace-nowrap">
-                        {ev.durationMs !== null ? formatLatency(ev.durationMs) : 'Not measured'}
-                      </td>
-                      <td className="px-3.5 py-3 text-right font-mono-tabular text-small text-mid whitespace-nowrap">
-                        {sizeLabel}
-                      </td>
-                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                      <td className="text-right font-mono-tabular whitespace-nowrap">{ev.durationMs !== null ? formatLatency(ev.durationMs) : 'Not measured'}</td>
+                      <td className="text-right font-mono-tabular whitespace-nowrap text-mid">{size}</td>
+                      <td className="text-right whitespace-nowrap">
                         {ev.traceId ? (
                           <button
                             type="button"
@@ -419,37 +333,22 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                               e.stopPropagation();
                               openTrace(ev.traceId!);
                             }}
-                            className="ledger-btn-secondary h-9 sm:h-8 px-2.5 py-1 text-small"
+                            className="ledger-btn-secondary ledger-btn-sm"
                           >
                             Timeline
                           </button>
                         ) : (
-                          <span className="text-caption text-muted">No trace</span>
+                          <span className="text-caption text-muted">No timeline</span>
                         )}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
-            </table>
-          </div>
-
-          {total > pageSize || page > 1 ? (
-            <PaginationBar
-              page={page}
-              pageSize={pageSize}
-              total={total}
-              totalPages={Math.max(1, Math.ceil(total / pageSize))}
-              itemLabel="tool calls"
-              onPageChange={setPage}
-              onPageSizeChange={(next) => {
-                setPageSize(next);
-                setPage(1);
-              }}
-            />
-          ) : null}
-        </div>
-      )}
+            </Table>
+          )}
+        </Card>
+      </Grid>
 
       <TraceWaterfallDrawer traceId={selectedTraceId} onClose={closeTrace} />
     </div>

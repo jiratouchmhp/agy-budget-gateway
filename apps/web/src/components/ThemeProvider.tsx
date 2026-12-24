@@ -154,10 +154,17 @@ const THEME_OPTIONS: ThemeOption[] = [
   { value: 'system', label: 'System', ariaLabel: 'Use system theme', Icon: Monitor },
 ];
 
+const THEME_OPTIONS_TH: ThemeOption[] = [
+  { value: 'light', label: 'สว่าง', ariaLabel: 'เปลี่ยนเป็นธีมสว่าง', Icon: Sun },
+  { value: 'dark', label: 'มืด', ariaLabel: 'เปลี่ยนเป็นธีมมืด', Icon: Moon },
+  { value: 'system', label: 'ตามระบบ', ariaLabel: 'ใช้ธีมตามระบบ', Icon: Monitor },
+];
+
 export interface ThemeSegmentedToggleProps {
   className?: string;
   showLabels?: boolean;
   size?: 'sm' | 'md';
+  locale?: 'en' | 'th';
 }
 
 /**
@@ -167,20 +174,22 @@ export function ThemeSegmentedToggle({
   className = '',
   showLabels = false,
   size = 'sm',
+  locale = 'en',
 }: ThemeSegmentedToggleProps) {
   const { preference, setPreference } = useTheme();
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const options = locale === 'th' ? THEME_OPTIONS_TH : THEME_OPTIONS;
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
       event.preventDefault();
-      const nextIdx = (idx + 1) % THEME_OPTIONS.length;
-      setPreference(THEME_OPTIONS[nextIdx].value);
+      const nextIdx = (idx + 1) % options.length;
+      setPreference(options[nextIdx].value);
       buttonRefs.current[nextIdx]?.focus();
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
       event.preventDefault();
-      const prevIdx = (idx - 1 + THEME_OPTIONS.length) % THEME_OPTIONS.length;
-      setPreference(THEME_OPTIONS[prevIdx].value);
+      const prevIdx = (idx - 1 + options.length) % options.length;
+      setPreference(options[prevIdx].value);
       buttonRefs.current[prevIdx]?.focus();
     }
   };
@@ -192,15 +201,15 @@ export function ThemeSegmentedToggle({
         : 'h-8 w-8'
       : showLabels
         ? 'px-2 py-1 text-caption'
-        : 'h-7 w-7';
+        : 'size-9 sm:size-7';
 
   return (
     <div
       role="radiogroup"
-      aria-label="Color theme"
+      aria-label={locale === 'th' ? 'ธีมสี' : 'Color theme'}
       className={`inline-flex items-center rounded-lg border border-line bg-well p-0.5 ${className}`}
     >
-      {THEME_OPTIONS.map((option, idx) => {
+      {options.map((option, idx) => {
         const active = preference === option.value;
         const Icon = option.Icon;
         return (

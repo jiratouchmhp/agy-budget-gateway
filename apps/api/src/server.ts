@@ -65,6 +65,7 @@ import {
 import { registerAlertRoutes } from './routes/alerts.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerBudgetLimitRoutes } from './routes/budgetLimits.js';
 import { registerBrokerRoutes } from './routes/broker.js';
 import { registerFinOpsRoutes } from './routes/finops.js';
 import { registerFinOpsAdvancedRoutes } from './routes/finopsAdvanced.js';
@@ -82,6 +83,7 @@ import { registerPartnerAuthRoutes } from './routes/partnerAuth.js';
 import { registerPortalRoutes } from './routes/portal.js';
 import { registerSamlSsoRoutes } from './routes/samlSso.js';
 import { registerScimRoutes } from './routes/scim.js';
+import { registerSeriesRoutes } from './routes/series.js';
 import { registerServiceAccountRoutes } from './routes/serviceAccounts.js';
 import { registerSetupRoutes } from './routes/setup.js';
 import { registerToolRoutes } from './routes/tools.js';
@@ -628,6 +630,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       pathname === '/api/v1/users/export.csv' ||
       pathname === '/api/v1/roles/matrix' ||
       pathname === '/api/v1/analytics/usage/export.csv' ||
+      pathname === '/api/v1/analytics/series' ||
       pathname === '/api/v1/analytics/efficiency' ||
       pathname === '/api/v1/analytics/chargeback' ||
       pathname === '/api/v1/analytics/focus/export.csv' ||
@@ -642,6 +645,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       pathname.startsWith('/api/v1/logs/traces/'))
   ) {
     return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor'];
+  }
+  // The rule for all budgets: read by everyone who can open Guardrails, changed by organization admins.
+  if (pathname === '/api/v1/budgets/limits') {
+    return m === 'GET' || m === 'HEAD' ? ['org_admin', 'bu_admin'] : ['org_admin'];
   }
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
@@ -1796,9 +1803,11 @@ export async function buildApp(
   registerOverviewRoutes(app, services);
   registerHomeRoutes(app, services);
   registerAnalyticsRoutes(app, services);
+  registerSeriesRoutes(app, services);
   registerFinOpsRoutes(app, services);
   registerFinOpsAdvancedRoutes(app, services);
   registerToolRoutes(app, services);
+  registerBudgetLimitRoutes(app, services);
   registerHierarchyRoutes(app, services);
   registerModelAndOpsRoutes(app, services);
   registerTopUpRoutes(app, services);
@@ -1830,12 +1839,12 @@ export async function buildApp(
       prefix: '/',
       wildcard: false,
       cacheControl: false,
-      setHeaders: (res, filePath) => {
+      setHeaders: (reply, filePath) => {
         const normalized = filePath.split(path.sep).join('/');
         if (normalized.includes('/assets/')) {
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          reply.header('Cache-Control', 'public, max-age=31536000, immutable');
         } else if (path.basename(filePath) === 'index.html') {
-          res.setHeader('Cache-Control', 'no-cache');
+          reply.header('Cache-Control', 'no-cache');
         }
       },
     });

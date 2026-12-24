@@ -1,0 +1,123 @@
+import { ChartNoAxesColumn, CirclePause, CirclePlus, KeyRound, LogOut, Pencil, RotateCcw, Trash2 } from 'lucide-react';
+import { useRoute } from '../../router';
+import { useSession } from '../../session';
+import type { DirectoryPerson } from '../budgets/budgetsUtils';
+import type { EntityDrawerState } from '../CreateEntityDrawer';
+import type { ScopeDeleteTarget } from '../ScopeDeleteModal';
+import type { TopUpDrawerTarget } from '../TopUpDrawer';
+import type { MenuItem } from '../ui/Menu';
+import type { ConfirmAction } from './usePeopleActions';
+
+/** The row menu of a person, with only what the signed-in person may do. */
+export function usePersonMenu({
+  canViewIdentity,
+  openIdentitiesDrawer,
+  setEntityDrawer,
+  setTopUpTarget,
+  setDeleteTarget,
+  setConfirmAction,
+  restore,
+}: {
+  canViewIdentity: boolean;
+  openIdentitiesDrawer: (person: DirectoryPerson) => void;
+  setEntityDrawer: (state: EntityDrawerState) => void;
+  setTopUpTarget: (target: TopUpDrawerTarget) => void;
+  setDeleteTarget: (target: ScopeDeleteTarget) => void;
+  setConfirmAction: (action: ConfirmAction) => void;
+  restore: (person: DirectoryPerson) => Promise<void>;
+}) {
+  const { navigate } = useRoute();
+  const { userId: currentUserId } = useSession();
+
+  return function buildPersonMenu(
+    u: DirectoryPerson,
+    opts: {
+      canManageThisUser: boolean;
+      canEmergencyTopUpUser: boolean;
+      canRequestTopUpUser: boolean;
+    },
+  ): MenuItem[] {
+    const items: MenuItem[] = [
+      {
+        id: 'see-costs',
+        icon: ChartNoAxesColumn,
+        label: 'See costs',
+        onSelect: () =>
+          navigate({ page: 'costs', params: { scopeType: 'user', scopeId: u.userId } }),
+      },
+    ];
+
+    if (opts.canManageThisUser) {
+      items.push({
+        id: 'edit-details',
+        icon: Pencil,
+        label: 'Edit details',
+        onSelect: () => setEntityDrawer({ kind: 'edit-user', user: u }),
+      });
+    }
+
+    if (canViewIdentity) {
+      items.push({
+        id: 'identities',
+        icon: KeyRound,
+        label: u.identityConflict ? 'Resolve sign-in conflict' : 'Sign-in identities',
+        onSelect: () => openIdentitiesDrawer(u),
+      });
+    }
+
+    if (opts.canEmergencyTopUpUser || opts.canRequestTopUpUser) {
+      items.push({
+        id: 'topup',
+        icon: CirclePlus,
+        label: opts.canEmergencyTopUpUser ? 'Give extra budget' : 'Ask for extra budget',
+        onSelect: () =>
+          setTopUpTarget({
+            mode: opts.canEmergencyTopUpUser ? 'emergency' : 'request',
+            scopeType: 'user',
+            scopeId: u.userId,
+            scopeName: u.displayName,
+            targetUserRole: u.role,
+            requesterUserId: currentUserId ?? undefined,
+            monthlySpendUsd: u.monthlySpendUsd,
+            effectiveLimitUsd: u.effectiveLimitUsd,
+            monthlyUncapped: u.monthlyUncapped || u.policy.monthlyUncapped,
+            activeTopupUsd: u.activeTopupUsd,
+            status: u.effectiveStatus ?? u.status,
+          }),
+      });
+    }
+
+    if (opts.canManageThisUser) {
+      if (u.userStatus === 'active') {
+        items.push({
+          id: 'suspend',
+        icon: CirclePause,
+          label: 'Suspend access',
+          onSelect: () => setConfirmAction({ kind: 'single_suspend', user: u }),
+        });
+        items.push({
+          id: 'offboard',
+        icon: LogOut,
+          label: 'Mark as left company',
+          onSelect: () => setConfirmAction({ kind: 'single_offboard', user: u }),
+        });
+      } else {
+        items.push({
+          id: 'restore',
+        icon: RotateCcw,
+          label: 'Restore access',
+          onSelect: () => void restore(u),
+        });
+      }
+      items.push({
+        id: 'delete',
+        icon: Trash2,
+        label: 'Remove access permanently',
+        danger: true,
+        onSelect: () => setDeleteTarget({ kind: 'user', user: u }),
+      });
+    }
+
+    return items;
+  };
+}

@@ -4,6 +4,9 @@ import { Building2, ChevronDown, Search, User, Users, X } from 'lucide-react';
 import { getPaginatedUsers } from '../api/client';
 import { cn } from '../utils/cn';
 import { formatSpendPrecise, pluralize } from '../utils/format';
+import { colorFor } from './ui/colors';
+import { Face } from './ui/Face';
+import { Popover } from './ui/Popover';
 
 export interface ScopeSelection {
   scopeType: ScopeType;
@@ -18,6 +21,7 @@ interface AsyncScopePickerProps {
   allowedScopeTypes: ScopeType[];
   userTeamId?: string | null;
   onChange: (next: ScopeSelection) => void;
+  align?: 'left' | 'right';
   className?: string;
 }
 
@@ -61,6 +65,7 @@ export function AsyncScopePicker({
   allowedScopeTypes,
   userTeamId = null,
   onChange,
+  align = 'left',
   className,
 }: AsyncScopePickerProps) {
   const [open, setOpen] = useState(false);
@@ -71,7 +76,6 @@ export function AsyncScopePicker({
   const [userTotal, setUserTotal] = useState(0);
   const [loadingUsers, setLoadingUsers] = useState(false);
 
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -93,24 +97,7 @@ export function AsyncScopePicker({
   useEffect(() => {
     if (!open) return;
     const t = window.setTimeout(() => inputRef.current?.focus(), 20);
-    const onDocClick = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        closePopover(true);
-      }
-    };
-    document.addEventListener('mousedown', onDocClick);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      window.clearTimeout(t);
-      document.removeEventListener('mousedown', onDocClick);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => window.clearTimeout(t);
   }, [open]);
 
   // Debounced async directory search whenever the "Person" tab is open
@@ -278,34 +265,39 @@ export function AsyncScopePicker({
     value.scopeType === 'user' ? User : value.scopeType === 'team' ? Users : Building2;
 
   return (
-    <div ref={containerRef} className={cn('relative', className)}>
+    <div className={className}>
       <button
         ref={triggerRef}
         type="button"
         id="scope-picker-trigger"
         data-testid="analytics-scope-entity"
+        aria-label={`${SCOPE_LABELS[value.scopeType]}: ${value.label}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         onClick={() => setOpen((v) => !v)}
-        className="flex min-h-10 sm:min-h-9 items-center gap-2 rounded-lg border border-line-strong bg-card px-3 text-body font-medium text-ink transition-colors hover:bg-well/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+        className="ledger-btn-secondary max-w-full"
       >
-        <ScopeIcon className="size-3.5 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
-        <span className="text-caption font-medium text-muted">
-          {SCOPE_LABELS[value.scopeType]}:
-        </span>
-        <span className="max-w-[200px] truncate" title={value.label}>
+        <ScopeIcon className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+        <span className="max-w-[200px] truncate" title={`${SCOPE_LABELS[value.scopeType]}: ${value.label}`}>
           {value.label}
         </span>
-        <ChevronDown className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+        <ChevronDown
+          className={cn('size-3.5 shrink-0 text-muted transition-transform duration-200', open && 'rotate-180')}
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
       </button>
 
       {open ? (
-        <div
+        <Popover
+          anchor={triggerRef}
+          align={align}
+          onClose={closePopover}
           id={popoverId}
           role="dialog"
           aria-label="Choose scope"
-          className="absolute left-0 z-40 mt-1.5 w-[360px] max-w-[92vw] rounded-xl border border-line bg-card p-2.5 shadow-[var(--shadow-popover)]"
+          className="w-[360px] max-w-[calc(100vw-20px)] p-2.5"
         >
           {allowedScopeTypes.length > 1 ? (
             <div
@@ -364,7 +356,7 @@ export function AsyncScopePicker({
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
               placeholder={SCOPE_SEARCH_PLACEHOLDERS[activeTab]}
-              className="min-h-10 sm:min-h-9 w-full rounded-lg border border-line bg-paper py-1.5 pr-8 pl-8 text-body text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
+              className="min-h-10 sm:min-h-9 w-full rounded-[9px] border border-line bg-paper py-1.5 pr-8 pl-8 text-body text-ink transition-colors placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
             />
             {query ? (
               <button
@@ -414,7 +406,7 @@ export function AsyncScopePicker({
                           selectOption(opt);
                         }}
                         className={cn(
-                          'flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors',
+                          'flex cursor-pointer items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors',
                           selected
                             ? 'bg-accent-subtle text-ink'
                             : isHighlighted
@@ -422,7 +414,16 @@ export function AsyncScopePicker({
                               : 'hover:bg-well/70',
                         )}
                       >
-                        <div className="min-w-0">
+                        {activeTab === 'user' ? (
+                          <Face name={opt.label} size={28} />
+                        ) : activeTab === 'org' ? null : (
+                          <span
+                            aria-hidden="true"
+                            style={{ background: colorFor('unit', opt.id) }}
+                            className="size-[9px] shrink-0 rounded-[3px]"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
                           <p className="truncate text-body font-medium text-ink" title={opt.label}>
                             {opt.label}
                           </p>
@@ -441,18 +442,18 @@ export function AsyncScopePicker({
                 </div>
                 {activeTab === 'user' && userTotal > userResults.length ? (
                   <p className="mt-1.5 border-t border-line px-2 pt-1.5 text-caption text-muted">
-                    Showing top {userResults.length} of {userTotal.toLocaleString('en-US')} people —
-                    type to narrow
+                    Showing top {userResults.length} of {userTotal.toLocaleString('en-US')} people.
+                    Type to narrow it down
                   </p>
                 ) : activeTab === 'team' && staticOptions.length > 20 && !qLower ? (
                   <p className="mt-1.5 border-t border-line px-2 pt-1.5 text-caption text-muted">
-                    {staticOptions.length.toLocaleString('en-US')} teams — type to filter
+                    {staticOptions.length.toLocaleString('en-US')} teams. Type to filter
                   </p>
                 ) : null}
               </>
             )}
           </div>
-        </div>
+        </Popover>
       ) : null}
     </div>
   );

@@ -5,7 +5,8 @@ import { AuditAlertsView } from '../components/audit/AuditAlertsView';
 import { AuditChangesView } from '../components/audit/AuditChangesView';
 import { AuditRequestsView } from '../components/audit/AuditRequestsView';
 import { AuditSecurityView } from '../components/audit/AuditSecurityView';
-import { PageHeader, ViewTabs } from '../components/ui/Page';
+import { ViewTabs } from '../components/ui/Page';
+import { PageBar } from '../components/ui/PageBar';
 import { useRoute } from '../router';
 import { activeView, allowedViews } from '../routes';
 import { useSession } from '../session';
@@ -39,8 +40,8 @@ export function AuditPage() {
   }, [view]);
 
   return (
-    <div className="space-y-6" data-testid="audit-page">
-      <PageHeader title="Audit log" />
+    <div className="space-y-5" data-testid="audit-page">
+      <PageBar title="Audit log" />
       <ViewTabs page="audit" views={views} active={view} />
 
       {view === 'alerts' ? (

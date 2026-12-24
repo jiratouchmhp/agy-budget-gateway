@@ -67,6 +67,7 @@ locals {
     "roles/logging.logWriter", # Structured Cloud Logging
     "roles/bigquery.jobUser",  # Execute FinOps reconciliation queries (dataset-level READER granted in observability)
     "roles/cloudtrace.user",   # Read live Gateway OpenTelemetry spans in Trace Waterfall Drawer & System Health
+    "roles/modelarmor.viewer", # Read the Model Armor template for System Health (never prompts, never changes)
     # NOTE: Pub/Sub publish access is scoped strictly to the budget_alerts topic in modules/observability.
   ]
 

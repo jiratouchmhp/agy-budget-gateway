@@ -569,6 +569,12 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
     let newlyDetectedCount = 0;
 
     if (query.evaluate) {
+      if (authUser && authUser.role !== 'org_admin') {
+        return reply.code(403).send({
+          error: 'Only organization administrators can run spend checks',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
       try {
         const sweep = await evaluateAndPersistSeasonalAnomalies(services, {
           minUsd: query.minUsd,

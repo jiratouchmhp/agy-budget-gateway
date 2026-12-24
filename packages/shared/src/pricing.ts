@@ -735,7 +735,12 @@ export function computeActivityHeatmapAndStreaks(
     } else {
       runningStreak = 0;
     }
-    if (tokens > peakDayTokens || (tokens === peakDayTokens && costUsd > peakDayCostUsd && active)) {
+    if (
+      active &&
+      (peakDayDate === null ||
+        costUsd > peakDayCostUsd ||
+        (costUsd === peakDayCostUsd && tokens > peakDayTokens))
+    ) {
       peakDayTokens = tokens;
       peakDayCostUsd = costUsd;
       peakDayDate = date;

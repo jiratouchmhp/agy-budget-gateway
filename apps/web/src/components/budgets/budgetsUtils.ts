@@ -1,5 +1,4 @@
 import type {
-  BudgetStatus,
   BusinessUnitNode,
   OrgNode,
   PaginatedUsersResponse,
@@ -7,26 +6,12 @@ import type {
   TeamNode,
 } from '@agy/shared';
 import { formatDisplayCurrency, isLocalDisplayCurrencyActive } from '../../utils/format';
+import { money } from '../viz/text';
 
 export type FlatTeam = TeamNode & { buName: string };
 export type DirectoryPerson = PaginatedUsersResponse['items'][number];
 
 const EXPANDED_UNITS_KEY = 'agy.budgets.expandedUnits';
-
-/**
- * Money in tables: cents below $100, whole dollars from $100 up (or 4 decimals below $0.01).
- * Honors the organization's configured display currency.
- */
-export function formatTableMoney(usd: number | null | undefined): string {
-  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  if (isLocalDisplayCurrencyActive()) {
-    return formatDisplayCurrency(safe);
-  }
-  const abs = Math.abs(safe);
-  if (abs === 0) return '$0';
-  if (abs >= 100) return formatDisplayCurrency(safe, { decimals: 0 });
-  return formatDisplayCurrency(safe, { decimals: abs < 0.01 ? 4 : 2 });
-}
 
 /**
  * Money for caps: whole dollars from $100 up, cents below $100 when fractional.
@@ -43,6 +28,11 @@ export function formatCapMoney(usd: number | null | undefined): string {
   return formatDisplayCurrency(safe, { decimals: 2 });
 }
 
+/** Share of a cap that is used. The server rounds its own figure, which turns a few cents into zero. */
+export function usedPercent(n: { monthlySpendUsd: number; effectiveLimitUsd: number; utilizationPct: number }): number {
+  return n.effectiveLimitUsd > 0 ? (100 * n.monthlySpendUsd) / n.effectiveLimitUsd : n.utilizationPct;
+}
+
 export function formatLeftMoney(
   spendUsd: number,
   limitUsd: number,
@@ -51,38 +41,14 @@ export function formatLeftMoney(
   if (uncapped) return { text: 'No cap', over: false };
   const diff = limitUsd - spendUsd;
   if (diff < -0.005) {
-    return { text: `Over by ${formatTableMoney(Math.abs(diff))}`, over: true };
+    return { text: `Over by ${money(Math.abs(diff))}`, over: true };
   }
-  return { text: formatTableMoney(Math.max(0, diff)), over: false };
+  return { text: money(Math.max(0, diff)), over: false };
 }
 
 export interface StatusNote {
   label: string;
   toneClass: string;
-}
-
-/**
- * Returns a plain-language status note ONLY when status is not normal (`healthy`).
- * Healthy rows intentionally return `null` so status marks mean something.
- */
-export function describeAbnormalBudgetStatus(
-  status: BudgetStatus,
-  alertPct1?: number,
-): StatusNote | null {
-  switch (status) {
-    case 'blocked':
-      return { label: 'Stopped at cap', toneClass: 'text-status-blocked' };
-    case 'downgraded':
-      return { label: 'On a cheaper model', toneClass: 'text-status-downgraded' };
-    case 'alert':
-      return {
-        label: alertPct1 ? `Past ${alertPct1}%` : 'Near cap',
-        toneClass: 'text-status-alert',
-      };
-    case 'healthy':
-    default:
-      return null;
-  }
 }
 
 /**

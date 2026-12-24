@@ -1,158 +1,64 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { DisplayCurrency, FinOpsEfficiencyResponse } from '@agy/shared';
-import {
-  getFinOpsEfficiency,
-  getUsageAnalytics,
-  type ExtendedTokenUsageAnalyticsResponse,
-} from '../api/client';
+import { getSeries } from '../api/series';
+import { getFinOpsEfficiency, getUsageAnalytics } from '../api/client';
 import { SavingsOpportunitiesView } from '../components/savings/SavingsOpportunitiesView';
 import { SavingsPlannerView } from '../components/savings/SavingsPlannerView';
-import { LoadError, PageHeader, Skeleton, ViewTabs } from '../components/ui/Page';
-import { ScopeBar, usePeriod, useScope } from '../components/ui/ScopeBar';
+import { useRequest } from '../components/finops/useRequest';
+import { Card, Grid } from '../components/ui/Card';
+import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
+import { PageBar } from '../components/ui/PageBar';
+import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
 import { activeView, allowedViews } from '../routes';
 import { useSession } from '../session';
 
 export function SavingsPage() {
   const { route } = useRoute();
-  const { access, capabilities } = useSession();
+  const { access } = useSession();
   const scope = useScope();
   const period = usePeriod();
-
   const view = activeView(route) ?? 'opportunities';
-  const scopeType = scope?.scopeType;
-  const scopeId = scope?.scopeId;
-  const range = period.range;
-  const month = period.month;
 
-  const [efficiency, setEfficiency] = useState<FinOpsEfficiencyResponse | null>(null);
-  const [loadingEff, setLoadingEff] = useState(true);
-  const [effError, setEffError] = useState<string | null>(null);
+  const query = {
+    scopeType: scope?.scopeType,
+    scopeId: scope?.scopeId,
+    range: period.range,
+    month: period.month ?? undefined,
+  };
+  const key = scope ? JSON.stringify(query) : null;
+  const opportunities = view === 'opportunities';
 
-  const [usage, setUsage] = useState<ExtendedTokenUsageAnalyticsResponse | null>(null);
-  const [loadingUsage, setLoadingUsage] = useState(false);
+  // Both views use the efficiency report. The rest is only for the charts of the first one.
+  const efficiency = useRequest(key, (signal) => getFinOpsEfficiency(query, { signal }));
+  const usage = useRequest(opportunities ? key : null, (signal) => getUsageAnalytics({ ...query, childPageSize: 1 }, { signal }));
+  const lengths = useRequest(opportunities ? key : null, (signal) => getSeries(['prompt_lengths'], query, signal));
 
-  const [reloadTick, setReloadTick] = useState(0);
-
-  const displayCurrency: DisplayCurrency = capabilities.displayCurrency ?? 'USD';
-  const exchangeRateToUsd =
-    typeof capabilities.exchangeRateToUsd === 'number' &&
-    Number.isFinite(capabilities.exchangeRateToUsd) &&
-    capabilities.exchangeRateToUsd > 0
-      ? capabilities.exchangeRateToUsd
-      : 1;
-
-  // Load efficiency data once per scope & period (shared between Opportunities and Try a change).
-  useEffect(() => {
-    if (!scopeType || !scopeId) return;
-    const controller = new AbortController();
-    setLoadingEff(true);
-    setEffError(null);
-    getFinOpsEfficiency(
-      {
-        scopeType,
-        scopeId,
-        range,
-        month: month ?? undefined,
-      },
-      { signal: controller.signal },
-    )
-      .then((res) => {
-        setEfficiency(res);
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setEffError(err instanceof Error ? err.message : 'Savings analysis could not be loaded.');
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingEff(false);
-      });
-    return () => controller.abort();
-  }, [scopeType, scopeId, range, month, reloadTick]);
-
-  // Load realized savings summary only on Opportunities view (once per scope & period).
-  useEffect(() => {
-    if (view !== 'opportunities' || !scopeType || !scopeId) return;
-    const controller = new AbortController();
-    setLoadingUsage(true);
-    getUsageAnalytics(
-      {
-        scopeType,
-        scopeId,
-        range,
-        month: month ?? undefined,
-        childPageSize: 1,
-      },
-      { signal: controller.signal },
-    )
-      .then((res) => {
-        setUsage(res);
-      })
-      .catch(() => {
-        // Realized savings is supplementary; Opportunities still works from efficiency data.
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingUsage(false);
-      });
-    return () => controller.abort();
-  }, [view, scopeType, scopeId, range, month, reloadTick]);
-
-  const handleRetry = useCallback(() => {
-    setReloadTick((t) => t + 1);
-  }, []);
-
-  const resolvedScopeLabel =
-    scope?.scopeType === 'user'
-      ? (efficiency?.scope.scopeName ?? usage?.scope.scopeName ?? scope.label)
-      : scope?.label;
+  const data = efficiency.data;
+  const scopeLabel = scope?.scopeType === 'user' ? (data?.scope.scopeName ?? scope.label) : scope?.label;
 
   return (
-    <div className="space-y-6" data-testid="savings-page">
-      <PageHeader
-        title="Savings"
-        lede="Where money can be saved without slowing teams down, and how much you have already kept."
-      />
-      <ViewTabs
-        page="savings"
-        views={allowedViews('savings', access)}
-        active={view}
-        params={route.params}
-      />
-      <ScopeBar periods="all" scopeLabel={resolvedScopeLabel} />
+    <div className="space-y-5" data-testid="savings-page">
+      <PageBar title="Savings" scope="all" scopeLabel={scopeLabel} />
+      <ViewTabs page="savings" views={allowedViews('savings', access)} active={view} params={route.params} />
 
-      {!scope || (loadingEff && !efficiency) ? (
-        <div className="space-y-6 pt-2">
-          <div className="grid grid-cols-1 gap-6 border-y border-line py-6 md:grid-cols-2">
-            <Skeleton className="h-24 w-full" />
-            <Skeleton className="h-24 w-full" />
-          </div>
-          <Skeleton className="h-48 w-full" />
-          <Skeleton className="h-40 w-full" />
+      {data ? (
+        <div aria-busy={efficiency.loading} className={efficiency.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
+          {view === 'plan' ? (
+            <SavingsPlannerView key={`${data.scope.scopeId}:${data.range}:${data.month}`} efficiency={data} onPolicyApplied={efficiency.reload} />
+          ) : (
+            <SavingsOpportunitiesView efficiency={data} usage={usage} lengths={lengths} />
+          )}
         </div>
-      ) : effError && !efficiency ? (
-        <LoadError what="Savings" detail={effError} onRetry={handleRetry} />
-      ) : efficiency ? (
-        view === 'plan' ? (
-          <SavingsPlannerView
-            baseline={efficiency.whatIfBaseline}
-            scopeName={efficiency.scope.scopeName}
-            scopeType={efficiency.scope.scopeType}
-            scopeId={efficiency.scope.scopeId}
-            displayCurrency={displayCurrency}
-            exchangeRateToUsd={exchangeRateToUsd}
-            onPolicyApplied={handleRetry}
-          />
-        ) : (
-          <SavingsOpportunitiesView
-            efficiency={efficiency}
-            usage={usage}
-            usageLoading={loadingUsage}
-            periodLabel={period.label}
-            displayCurrency={displayCurrency}
-            exchangeRateToUsd={exchangeRateToUsd}
-          />
-        )
-      ) : null}
+      ) : efficiency.error ? (
+        <LoadError what="Savings" detail={efficiency.error} onRetry={efficiency.reload} />
+      ) : (
+        <Grid>
+          {[7, 5, 4, 4, 4].map((span, i) => (
+            <Card key={i} span={span as 4 | 5 | 7} label="Loading">
+              <Skeleton className={i < 2 ? 'h-[272px] w-full' : 'h-[236px] w-full'} />
+            </Card>
+          ))}
+        </Grid>
+      )}
     </div>
   );
 }

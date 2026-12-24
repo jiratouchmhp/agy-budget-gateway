@@ -8,7 +8,7 @@
  */
 
 import { useId } from 'react';
-import type { ModelProvider } from '@agy/shared';
+import { type ModelProvider } from '@agy/shared';
 import { cn } from '../../utils/cn';
 
 interface IconProps {
@@ -173,22 +173,6 @@ export function AntigravityLogo({ size = 22, className }: IconProps) {
           <feGaussianBlur stdDeviation="3.303" />
         </filter>
       </defs>
-    </svg>
-  );
-}
-
-/** Monochrome Google Antigravity A-arch silhouette for subtle inline badges. */
-export function AntigravityMark({ size = 16, className }: IconProps) {
-  return (
-    <svg
-      aria-hidden="true"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className={cn('shrink-0', className)}
-    >
-      <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" />
     </svg>
   );
 }
@@ -423,15 +407,15 @@ export function ModelVendorIcon({
   const resolved = inferVendorFromModel(modelId, provider);
 
   const colorMap: Record<ModelProvider, { text: string; bg: string }> = {
-    google: { text: 'text-[#3186ff]', bg: 'bg-[#ebf3ff]' },
-    anthropic: { text: 'text-[#d97757]', bg: 'bg-[#fdf1ec]' },
-    openai: { text: 'text-[#0a0c10]', bg: 'bg-[#f3f4f6]' },
-    xai: { text: 'text-[#334155]', bg: 'bg-[#f1f5f9]' },
-    meta: { text: 'text-[#0082fb]', bg: 'bg-[#ebf4ff]' },
-    mistral: { text: 'text-[#ea580c]', bg: 'bg-[#fff3eb]' },
-    deepseek: { text: 'text-[#2563eb]', bg: 'bg-[#eff6ff]' },
-    azure_openai: { text: 'text-[#0078d4]', bg: 'bg-[#ebf5ff]' },
-    custom_openai: { text: 'text-[#475569]', bg: 'bg-[#f1f5f9]' },
+    google: { text: 'text-[#3186ff]', bg: 'bg-well' },
+    anthropic: { text: 'text-[#d97757]', bg: 'bg-well' },
+    openai: { text: 'text-ink', bg: 'bg-well' },
+    xai: { text: 'text-ink', bg: 'bg-well' },
+    meta: { text: 'text-[#0082fb]', bg: 'bg-well' },
+    mistral: { text: 'text-[#ea580c]', bg: 'bg-well' },
+    deepseek: { text: 'text-[#2563eb]', bg: 'bg-well' },
+    azure_openai: { text: 'text-[#0078d4]', bg: 'bg-well' },
+    custom_openai: { text: 'text-mid', bg: 'bg-well' },
   };
   const palette = colorMap[resolved];
 
@@ -470,40 +454,6 @@ export function ModelVendorIcon({
       style={{ width: size + 10, height: size + 10 }}
     >
       {icon}
-    </span>
-  );
-}
-
-export function formatAntigravitySurfaceLabel(raw: string): string {
-  const lower = (raw || 'antigravity').toLowerCase().trim();
-  if (lower === 'cli' || lower === 'agy-cli' || lower === 'agy_cli') return 'agy CLI';
-  if (lower === 'vscode' || lower === 'vs-code') return 'Antigravity · VS Code';
-  if (lower === 'visual_studio' || lower === 'visual-studio') return 'Antigravity · Visual Studio';
-  if (lower === 'acp' || lower === 'jetbrains') return 'Antigravity · JetBrains ACP';
-  if (lower === 'hub' || lower === 'desktop' || lower === 'antigravity') return 'Antigravity Hub';
-  if (lower === 'antigravity-direct') return 'Antigravity Direct (Vertex PAYG)';
-  if (lower === 'antigravity-gateway') return 'Antigravity Gateway (PAYG)';
-  if (lower === 'ops-model-test') return 'Ops Live Probe';
-  if (lower === 'simulator') return 'Gateway Simulator';
-  return raw;
-}
-
-export function AntigravitySurfaceBadge({
-  surface,
-  className,
-}: {
-  surface: string;
-  className?: string;
-}) {
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1.5 rounded-md border border-line bg-paper px-2 py-0.5 text-caption font-medium text-ink',
-        className,
-      )}
-    >
-      <AntigravityMark size={11} className="text-blue-4" />
-      <span>{formatAntigravitySurfaceLabel(surface)}</span>
     </span>
   );
 }

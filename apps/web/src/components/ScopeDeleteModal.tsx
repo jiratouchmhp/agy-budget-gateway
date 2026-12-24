@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { BusinessUnitNode, TeamNode, UserNode } from '@agy/shared';
+import { Trash2 } from 'lucide-react';
 import { deleteBusinessUnit, deleteTeam, deleteUser } from '../api/client';
 import { formatRoleLabel, pluralize } from '../utils/format';
 import { useToast } from './ToastProvider';
@@ -132,6 +133,8 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
   return (
     <Dialog
       title={title}
+      icon={Trash2}
+      tone="bad"
       busy={deleting}
       onClose={onClose}
       testId="scope-delete-modal"

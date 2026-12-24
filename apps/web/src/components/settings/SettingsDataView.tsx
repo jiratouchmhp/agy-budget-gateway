@@ -1,377 +1,353 @@
 import { useEffect, useState } from 'react';
-import type {
-  ConcreteTelemetrySourceId,
-  OpsSettings,
-  TestTelemetrySourceResponse,
-} from '@agy/shared';
-import { Check, Copy } from 'lucide-react';
-import { ApiError, testTelemetrySource, updateOpsSettings } from '../../api/client';
+import { describeUsageSources, type ConcreteTelemetrySourceId, type OpsSettings, type TestTelemetrySourceResponse } from '@agy/shared';
+import { ArrowUpRight, Database, ListChecks, Network, ReceiptText, ScrollText, ShieldCheck, SquareTerminal } from 'lucide-react';
+import { getOpsHealthSummary, testTelemetrySource, type ExtendedOpsHealthSummaryResponse } from '../../api/client';
 import { useSession } from '../../session';
-import { cn } from '../../utils/cn';
 import { sanitizePlainText } from '../finops/finopsFormat';
-import { useToast } from '../ToastProvider';
-import {
-  ReadOnlySettingRows,
-  SettingsSection,
-  useUnsavedChangesGuard,
-} from './SettingsShared';
+import { Card, Grid } from '../ui/Card';
+import { Dialog } from '../ui/Dialog';
+import { FactList, LoadError, Skeleton } from '../ui/Page';
+import { RequestPath, type PathStep } from '../viz';
+import { Code, CopyButton, Field, SettingsCard, TestResult } from './SettingsCard';
+import { useSettings, useSettingsCard } from './settingsStore';
+import { usageSources, type UsageSource } from './usageSources';
 
-const SOURCE_LABELS: Record<ConcreteTelemetrySourceId, string> = {
-  custom_logs: 'Gateway request logs',
-  litellm: 'LiteLLM usage logs',
-  antigravity_direct: 'Direct Vertex AI table',
+type TestId = 'log' | 'proxy' | 'direct' | 'audit';
+type Results = Partial<Record<TestId, Pick<TestTelemetrySourceResponse, 'ok' | 'message'>>>;
+
+const SOURCE: Record<TestId, ConcreteTelemetrySourceId> = {
+  log: 'custom_logs',
+  proxy: 'litellm',
+  direct: 'antigravity_direct',
+  audit: 'antigravity_direct',
 };
 
-export function SettingsDataView({
-  settings,
-  canEdit,
-  onSaved,
-  onReload,
-}: {
-  settings: OpsSettings;
-  canEdit: boolean;
-  onSaved: (updated: OpsSettings) => Promise<void>;
-  onReload: () => Promise<void>;
-}) {
+/** The answer in words. A failed read keeps the server's reason, because that says what to fix. */
+function wordsFor(id: TestId, { ok, status, message, rowCountSampled }: TestTelemetrySourceResponse): string {
+  if (status === 'not_configured')
+    return id === 'proxy' ? 'Not set up. The address of LiteLLM is part of the deployment settings.' : 'Not set up. Enter a table first.';
+  if (!ok) return `Cannot be read: ${sanitizePlainText(message)}`;
+  if (id === 'proxy') return sanitizePlainText(message);
+  return rowCountSampled === undefined ? 'It can be read.' : `It can be read, ${rowCountSampled.toLocaleString('en-US')} rows checked.`;
+}
+
+/** Asks the server to read a source now. One test at a time. */
+function useSourceTests() {
+  const [running, setRunning] = useState<TestId | null>(null);
+  const [results, setResults] = useState<Results>({});
+  async function test(id: TestId, table?: string) {
+    setRunning(id);
+    let result: Results[TestId];
+    try {
+      const answer = await testTelemetrySource({ source: SOURCE[id], ...(table === undefined ? {} : { tableFqn: table.trim() || null }) });
+      result = { ok: answer.ok, message: wordsFor(id, answer) };
+    } catch (err) {
+      result = { ok: false, message: err instanceof Error ? err.message : 'The test could not run.' };
+    }
+    setResults((now) => ({ ...now, [id]: result }));
+    setRunning(null);
+  }
+  const forget = (id: TestId) => setResults((now) => ({ ...now, [id]: undefined }));
+  return { running, results, test, forget };
+}
+type SourceTests = ReturnType<typeof useSourceTests>;
+
+function TestButton({ id, tests, table, name, long }: { id: TestId; tests: SourceTests; table?: string; name: string; long?: boolean }) {
+  return (
+    <button
+      type="button"
+      aria-label={`Test ${name}`}
+      disabled={tests.running !== null || table?.trim() === ''}
+      aria-busy={tests.running === id || undefined}
+      onClick={() => void tests.test(id, table)}
+      className="ledger-btn-secondary ledger-btn-sm shrink-0"
+    >
+      {long ? `Test ${name.toLowerCase()}` : 'Test'}
+    </button>
+  );
+}
+
+function Outcome({ id, tests }: { id: TestId; tests: SourceTests }) {
+  const result = tests.results[id];
+  return result ? <TestResult ok={result.ok}>{result.message}</TestResult> : null;
+}
+
+function pathSteps(sources: UsageSource[], health: ExtendedOpsHealthSummaryResponse, results: Results): PathStep[] {
+  const status = (id: string) => health.components.find((c) => c.id === id)?.status;
+  const requests = health.slo24h.totalRequests;
+  const has = (id: UsageSource['id']) => sources.some((s) => s.id === id && s.setUp);
+  const log = status('bigquery_finops');
+  const gateway = status('gateway');
+
+  /** A test someone just ran says more than the last regular check. */
+  const tested = (step: PathStep, result: Results[TestId]): PathStep =>
+    result ? { ...step, state: result.ok ? 'ok' : 'attention', detail: result.ok ? 'Test passed' : 'Test failed' } : step;
+  const known = (id: 'direct' | 'bill', icon: PathStep['icon'], label: string): PathStep => ({
+    id,
+    icon,
+    label,
+    detail: has(id) ? 'Set up' : 'Not set up',
+    state: has(id) ? 'ok' : 'off',
+  });
+
+  return [
+    {
+      id: 'requests',
+      icon: Network,
+      label: 'Last 24 hours',
+      detail: requests > 0 ? `${requests.toLocaleString('en-US')} ${requests === 1 ? 'request' : 'requests'}` : 'No requests',
+      state: requests > 0 ? 'ok' : 'off',
+    },
+    tested(
+      {
+        id: 'log',
+        icon: ScrollText,
+        label: 'Request log',
+        detail: log === undefined || log === 'unconfigured' ? 'In the console' : log === 'healthy' ? 'In BigQuery' : 'Cannot be read',
+        state: log === 'degraded' || log === 'down' ? 'attention' : 'ok',
+      },
+      results.log,
+    ),
+    tested(
+      {
+        id: 'proxy',
+        icon: ListChecks,
+        label: 'LiteLLM',
+        detail: !has('proxy') ? 'Not set up' : gateway === 'healthy' ? 'Connected' : 'Not reachable',
+        state: !has('proxy') ? 'off' : gateway === 'healthy' ? 'ok' : 'attention',
+      },
+      results.proxy,
+    ),
+    tested(known('direct', ArrowUpRight, 'Direct calls'), results.direct ?? results.audit),
+    known('bill', ReceiptText, 'Google bill'),
+  ];
+}
+
+function PathCard({ tests }: { tests: SourceTests }) {
+  const { settings, canEdit } = useSettings();
   const { capabilities } = useSession();
-  const { pushToast } = useToast();
-
-  const [billingTable, setBillingTable] = useState(settings.bqBillingExportTable ?? '');
-  const [directTable, setDirectTable] = useState(settings.bqAgyVertexDirectTable ?? '');
-  const [auditTable, setAuditTable] = useState(settings.bqAgyVertexAuditTable ?? '');
-  const [saving, setSaving] = useState(false);
-
-  const [testingKey, setTestingKey] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, TestTelemetrySourceResponse>>({});
-  const [copiedCmd, setCopiedCmd] = useState(false);
-
+  const [health, setHealth] = useState<ExtendedOpsHealthSummaryResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    setBillingTable(settings.bqBillingExportTable ?? '');
-    setDirectTable(settings.bqAgyVertexDirectTable ?? '');
-    setAuditTable(settings.bqAgyVertexAuditTable ?? '');
-  }, [settings]);
+    let active = true;
+    setError(null);
+    getOpsHealthSummary()
+      .then((h) => active && setHealth(h))
+      .catch((err) => active && setError(err instanceof Error ? err.message : 'Try again.'));
+    return () => {
+      active = false;
+    };
+  }, [attempt]);
 
-  const dirty =
-    billingTable.trim() !== (settings.bqBillingExportTable ?? '') ||
-    directTable.trim() !== (settings.bqAgyVertexDirectTable ?? '') ||
-    auditTable.trim() !== (settings.bqAgyVertexAuditTable ?? '');
+  const sources = usageSources(settings, capabilities);
+  const rows = [
+    { id: 'log' as const, title: 'Request log' },
+    { id: 'proxy' as const, title: 'LiteLLM' },
+  ];
+  return (
+    <Card
+      icon={Database}
+      title="Where the numbers come from"
+      finding={describeUsageSources(sources.filter((s) => s.setUp).length, sources.length)}
+      info="Every request is written to the request log. LiteLLM counts the same requests again, direct calls are added, and the Google bill shows what was really charged."
+    >
+      {error ? (
+        <LoadError what="The live state" detail={error} onRetry={() => setAttempt((n) => n + 1)} />
+      ) : health ? (
+        <RequestPath
+          label="How usage reaches the console"
+          height={76}
+          steps={pathSteps(sources, health, tests.results)}
+          live={health.slo24h.totalRequests > 0}
+        />
+      ) : (
+        <Skeleton className="h-[76px] w-full" />
+      )}
+      {canEdit ? (
+        <ul className="mt-4 grid gap-x-8 gap-y-3 border-t border-line pt-4 lg:grid-cols-2">
+          {rows.map((r) => (
+            <li key={r.id} className="space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <b className="min-w-0 text-small font-semibold text-ink">{r.title}</b>
+                <TestButton id={r.id} tests={tests} name={r.title} />
+              </div>
+              <Outcome id={r.id} tests={tests} />
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </Card>
+  );
+}
 
-  useUnsavedChangesGuard(canEdit && dirty);
+const tableValue = (table: string | null | undefined, elsewhere = false) =>
+  table ? <Code>{table}</Code> : elsewhere ? 'Set at deployment' : 'Not set up';
 
-  const retentionDays =
-    capabilities.deployedPromptAuditRetentionDays ?? settings.promptAuditRetentionDays;
-  const sinkProject = capabilities.gcpProjectId || '<YOUR_GCP_PROJECT_ID>';
-  const sinkCommand = `gcloud logging sinks create vertex-direct-usage-sink \\
-  bigquery.googleapis.com/projects/${sinkProject}/datasets/ai_usage \\
-  --project=${sinkProject} \\
+function BillCard() {
+  const { settings } = useSettings();
+  const { capabilities } = useSession();
+  const card = useSettingsCard('bill', { table: settings.bqBillingExportTable ?? '' });
+  const setUp = capabilities.billingExportConfigured;
+  return (
+    <SettingsCard
+      state={card}
+      icon={ReceiptText}
+      tone={setUp ? 'blue' : 'plain'}
+      title="Google bill"
+      finding={setUp ? 'Connected' : 'Estimates only'}
+      info="The billing export of Google Cloud in BigQuery. With it, the console compares its estimates with what you were charged."
+      facts={[{ label: 'Table', value: tableValue(settings.bqBillingExportTable, setUp) }]}
+      onSave={() => void card.submit(() => ({ bqBillingExportTable: card.value.table.trim() || null }), 'Billing table saved')}
+      form={
+        <Field label="Billing export table" htmlFor="ops-bq-billing-table" hint="Leave empty if you have none.">
+          <input
+            id="ops-bq-billing-table"
+            data-testid="ops-bq-billing-table"
+            type="text"
+            placeholder="project.dataset.gcp_billing_export_v1_…"
+            value={card.value.table}
+            onChange={(e) => card.set({ table: e.target.value })}
+            className="ledger-input font-code"
+          />
+        </Field>
+      }
+    />
+  );
+}
+
+function logExportCommand(project: string) {
+  return `gcloud logging sinks create vertex-direct-usage-sink \\
+  bigquery.googleapis.com/projects/${project}/datasets/ai_usage \\
+  --project=${project} \\
   --use-partitioned-tables \\
   --log-filter='protoPayload.serviceName="aiplatform.googleapis.com" AND protoPayload.methodName:("GenerateContent" OR "RawPredict") AND NOT protoPayload.authenticationInfo.principalEmail:"agy-gateway-sa"'`;
+}
 
-  async function handleSaveTables() {
-    if (!canEdit) return;
-    setSaving(true);
-    try {
-      const updated = await updateOpsSettings({
-        bqBillingExportTable: billingTable.trim() || null,
-        bqAgyVertexDirectTable: directTable.trim() || null,
-        bqAgyVertexAuditTable: auditTable.trim() || null,
-        expectedUpdatedAt: settings.updatedAt,
-      });
-      await onSaved(updated);
-      pushToast({ variant: 'success', title: 'Usage data sources saved' });
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
-        pushToast({
-          variant: 'warning',
-          title: 'Settings changed elsewhere',
-          description: 'Reloaded the latest saved values. Review and save again.',
-        });
-        await onReload();
-      } else {
-        pushToast({
-          variant: 'error',
-          title: 'Could not save usage data sources',
-          description: err instanceof Error ? err.message : 'Save failed.',
-        });
-      }
-    } finally {
-      setSaving(false);
-    }
-  }
+function DirectCallsCard({ tests }: { tests: SourceTests }) {
+  const { settings } = useSettings();
+  const { capabilities } = useSession();
+  const card = useSettingsCard('direct-calls', {
+    direct: settings.bqAgyVertexDirectTable ?? '',
+    audit: settings.bqAgyVertexAuditTable ?? '',
+  });
+  const [showCommand, setShowCommand] = useState(false);
+  const { direct, audit } = card.value;
+  const setUp = usageSources(settings, capabilities).some((s) => s.id === 'direct' && s.setUp);
+  const elsewhere = setUp && !settings.bqAgyVertexDirectTable && !settings.bqAgyVertexAuditTable;
+  const command = logExportCommand(capabilities.gcpProjectId || '<YOUR_GCP_PROJECT_ID>');
 
-  async function handleTestSource(
-    resultKey: string,
-    source: ConcreteTelemetrySourceId,
-    tableFqn?: string,
-  ) {
-    if (!canEdit) return;
-    setTestingKey(resultKey);
-    try {
-      const res = await testTelemetrySource({
-        source,
-        ...(tableFqn !== undefined ? { tableFqn: tableFqn.trim() || null } : {}),
-      });
-      setTestResults((prev) => ({ ...prev, [resultKey]: res }));
-      pushToast({
-        variant: res.ok ? 'success' : 'warning',
-        title: res.ok
-          ? `${SOURCE_LABELS[source]} verified`
-          : `${SOURCE_LABELS[source]} needs attention`,
-        description: sanitizePlainText(res.message),
-      });
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Source test failed',
-        description: err instanceof Error ? err.message : 'Could not test data source.',
-      });
-    } finally {
-      setTestingKey(null);
-    }
-  }
-
-  function renderTestOutcome(key: string) {
-    const res = testResults[key];
-    if (!res) return null;
-    return (
-      <p
-        role="status"
-        className={cn('mt-1.5 text-small', res.ok ? 'text-positive' : 'text-status-alert')}
-      >
-        {sanitizePlainText(res.message)}
-      </p>
-    );
-  }
+  const tables = [
+    { id: 'direct' as const, input: 'ops-bq-vertex-direct-table', label: 'Usage table', value: direct, example: 'project.dataset.request_response_logging' },
+    { id: 'audit' as const, input: 'ops-bq-vertex-audit-table', label: 'Audit log table', value: audit, example: 'project.dataset.cloudaudit_googleapis_com_data_access' },
+  ];
 
   return (
-    <div className="space-y-8">
-      {/* Built-in gateway telemetry checks */}
-      <SettingsSection
-        title="Gateway telemetry checks"
-        hint="Verify that gateway request logs and LiteLLM usage records are arriving normally."
-        canEdit={false}
-      >
-        <div className="divide-y divide-line border-y border-line">
-          <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
-            <div className="min-w-0 flex-1">
-              <p className="text-body font-medium text-ink">Gateway request logs</p>
-              <p className="mt-0.5 text-small text-muted">
-                Primary source for per-person budgets, cost breakdowns, and latency tracking.
-              </p>
-              {renderTestOutcome('custom_logs')}
-            </div>
-            {canEdit ? (
-              <button
-                type="button"
-                disabled={testingKey !== null}
-                onClick={() => void handleTestSource('custom_logs', 'custom_logs')}
-                className="ledger-btn-secondary shrink-0"
-              >
-                {testingKey === 'custom_logs' ? 'Testing…' : 'Test source'}
-              </button>
-            ) : null}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
-            <div className="min-w-0 flex-1">
-              <p className="text-body font-medium text-ink">LiteLLM usage logs</p>
-              <p className="mt-0.5 text-small text-muted">
-                Cross-checks token counts and provider responses against gateway logs.
-              </p>
-              {renderTestOutcome('litellm')}
-            </div>
-            {canEdit ? (
-              <button
-                type="button"
-                disabled={testingKey !== null}
-                onClick={() => void handleTestSource('litellm', 'litellm')}
-                className="ledger-btn-secondary shrink-0"
-              >
-                {testingKey === 'litellm' ? 'Testing…' : 'Test source'}
-              </button>
-            ) : null}
+    <SettingsCard
+      state={card}
+      icon={ArrowUpRight}
+      tone={setUp ? 'blue' : 'plain'}
+      title="Direct calls"
+      finding={setUp ? 'Tracked' : 'Off'}
+      info="Counts calls that skip the gateway: people who call Vertex AI with their own Google identity. The audit log table is the fallback when request logging is off in Vertex AI."
+      facts={tables.map((t) => ({
+        label: t.label,
+        value: tableValue(settings[t.id === 'direct' ? 'bqAgyVertexDirectTable' : 'bqAgyVertexAuditTable'], elsewhere && t.id === 'direct'),
+      }))}
+      onSave={() =>
+        void card.submit(
+          () => ({ bqAgyVertexDirectTable: direct.trim() || null, bqAgyVertexAuditTable: audit.trim() || null }),
+          'Tables for direct calls saved',
+        )
+      }
+      form={
+        <>
+          {tables.map((t) => (
+            <Field key={t.id} label={t.label} htmlFor={t.input}>
+              <div className="flex items-center gap-2">
+                <input
+                  id={t.input}
+                  data-testid={t.input}
+                  type="text"
+                  placeholder={t.example}
+                  value={t.value}
+                  onChange={(e) => {
+                    card.set({ [t.id]: e.target.value });
+                    tests.forget(t.id);
+                  }}
+                  className="ledger-input font-code"
+                />
+                <TestButton id={t.id} tests={tests} table={t.value} name={t.label} />
+              </div>
+            </Field>
+          ))}
+        </>
+      }
+    >
+      {card.canEdit ? (
+        <div className="order-1 space-y-2.5">
+          <Outcome id="direct" tests={tests} />
+          <Outcome id="audit" tests={tests} />
+          <div className="flex flex-wrap gap-2">
+            {card.editing
+              ? null
+              : tables
+                  .filter((t) => t.value.trim())
+                  .map((t) => <TestButton key={t.id} id={t.id} tests={tests} table={t.value} name={t.label} long />)}
+            <button type="button" onClick={() => setShowCommand(true)} className="ledger-btn-secondary ledger-btn-sm">
+              <SquareTerminal className="size-3.5" aria-hidden="true" />
+              Log export command
+            </button>
           </div>
         </div>
-      </SettingsSection>
+      ) : null}
+      {showCommand ? (
+        <Dialog
+          title="Send audit logs to BigQuery"
+          icon={SquareTerminal}
+          size="lg"
+          onClose={() => setShowCommand(false)}
+          footer={<CopyButton text={command} label="Copy command" />}
+        >
+          <p className="text-body text-mid">Run this once in Google Cloud. It creates the audit log table that you can enter here.</p>
+          <pre className="mt-3 rounded-xl border border-line bg-paper p-3 font-code text-caption break-words whitespace-pre-wrap text-ink">{command}</pre>
+        </Dialog>
+      ) : null}
+    </SettingsCard>
+  );
+}
 
-      {/* BigQuery tables */}
-      <SettingsSection
-        title="BigQuery billing and direct usage tables"
-        hint="Optional BigQuery tables used to reconcile actual Google Cloud bills and track direct Vertex AI calls outside the gateway."
-        canEdit={canEdit}
-        dirty={dirty}
-        saving={saving}
-        saveLabel="Save tables"
-        onSave={() => void handleSaveTables()}
-        onReset={() => {
-          setBillingTable(settings.bqBillingExportTable ?? '');
-          setDirectTable(settings.bqAgyVertexDirectTable ?? '');
-          setAuditTable(settings.bqAgyVertexAuditTable ?? '');
-        }}
-      >
-        {!canEdit ? (
-          <ReadOnlySettingRows
-            rows={[
-              {
-                label: 'BigQuery billing export table',
-                hint: 'Reconciles estimated costs with actual Google Cloud billing.',
-                value: settings.bqBillingExportTable ? (
-                  <span className="font-code">{settings.bqBillingExportTable}</span>
-                ) : (
-                  'Not configured'
-                ),
-              },
-              {
-                label: 'Direct Vertex AI usage table',
-                hint: 'Tracks token usage for direct Vertex AI callers.',
-                value: settings.bqAgyVertexDirectTable ? (
-                  <span className="font-code">{settings.bqAgyVertexDirectTable}</span>
-                ) : (
-                  'Not configured'
-                ),
-              },
-              {
-                label: 'Cloud Audit logs table',
-                hint: 'Fallback attribution table for direct Vertex AI calls.',
-                value: settings.bqAgyVertexAuditTable ? (
-                  <span className="font-code">{settings.bqAgyVertexAuditTable}</span>
-                ) : (
-                  'Not configured'
-                ),
-              },
-            ]}
-          />
-        ) : (
-          <div className="max-w-3xl space-y-5">
-            <div>
-              <label htmlFor="ops-bq-billing-table" className="ledger-label whitespace-normal">
-                BigQuery billing export table
-              </label>
-              <input
-                id="ops-bq-billing-table"
-                data-testid="ops-bq-billing-table"
-                type="text"
-                placeholder="project.billing_export.gcp_billing_export_v1_…"
-                value={billingTable}
-                onChange={(e) => setBillingTable(e.target.value)}
-                className="ledger-input font-code"
-              />
-              <p className="ledger-hint">
-                Matches gateway cost estimates against your actual Google Cloud bill. Leave blank if
-                not configured.
-              </p>
-            </div>
+function RecordsCard({ settings }: { settings: OpsSettings }) {
+  const { capabilities } = useSession();
+  const days = capabilities.deployedPromptAuditRetentionDays ?? settings.promptAuditRetentionDays;
+  return (
+    <Card
+      span={4}
+      icon={ShieldCheck}
+      testId="ops-deployed-soc-retention"
+      title="Prompt records"
+      info="Security findings and prompt records are removed by a scheduled check. The number of days is part of the deployment settings."
+    >
+      <FactList
+        className="-my-2"
+        items={[
+          { label: 'Kept for', value: `${days} days` },
+          { label: 'Changed in', value: 'Deployment settings' },
+        ]}
+      />
+    </Card>
+  );
+}
 
-            <div>
-              <label htmlFor="ops-bq-vertex-direct-table" className="ledger-label whitespace-normal">
-                Direct Vertex AI usage table
-              </label>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="ops-bq-vertex-direct-table"
-                  data-testid="ops-bq-vertex-direct-table"
-                  type="text"
-                  placeholder="project.dataset.vertex_request_response_logging"
-                  value={directTable}
-                  onChange={(e) => setDirectTable(e.target.value)}
-                  className="ledger-input font-code"
-                />
-                <button
-                  type="button"
-                  disabled={testingKey !== null || !directTable.trim()}
-                  onClick={() =>
-                    void handleTestSource('direct', 'antigravity_direct', directTable)
-                  }
-                  className="ledger-btn-secondary shrink-0"
-                >
-                  {testingKey === 'direct' ? 'Testing…' : 'Test source'}
-                </button>
-              </div>
-              <p className="ledger-hint">
-                Captures token counts for people calling Vertex AI directly with their own identity.
-              </p>
-              {renderTestOutcome('direct')}
-            </div>
-
-            <div>
-              <label htmlFor="ops-bq-vertex-audit-table" className="ledger-label whitespace-normal">
-                Cloud Audit logs table (optional fallback)
-              </label>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="ops-bq-vertex-audit-table"
-                  data-testid="ops-bq-vertex-audit-table"
-                  type="text"
-                  placeholder="project.dataset.cloudaudit_googleapis_com_data_access"
-                  value={auditTable}
-                  onChange={(e) => setAuditTable(e.target.value)}
-                  className="ledger-input font-code"
-                />
-                <button
-                  type="button"
-                  disabled={testingKey !== null || !auditTable.trim()}
-                  onClick={() => void handleTestSource('audit', 'antigravity_direct', auditTable)}
-                  className="ledger-btn-secondary shrink-0"
-                >
-                  {testingKey === 'audit' ? 'Testing…' : 'Test source'}
-                </button>
-              </div>
-              <p className="ledger-hint">
-                Attributes direct Vertex AI usage from Cloud Audit Logs when request-response
-                logging is off.
-              </p>
-              {renderTestOutcome('audit')}
-            </div>
-
-            <details className="rounded-xl border border-line bg-paper p-3.5 text-small">
-              <summary className="cursor-pointer font-medium text-ink">
-                Show command to create a Cloud Audit log export sink
-              </summary>
-              <div className="mt-3 space-y-2">
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(sinkCommand);
-                      setCopiedCmd(true);
-                      window.setTimeout(() => setCopiedCmd(false), 1600);
-                    }}
-                    className="ledger-btn-secondary"
-                  >
-                    {copiedCmd ? (
-                      <Check className="size-3.5 text-positive" aria-hidden="true" />
-                    ) : (
-                      <Copy className="size-3.5" aria-hidden="true" />
-                    )}
-                    {copiedCmd ? 'Copied' : 'Copy command'}
-                  </button>
-                </div>
-                <pre className="overflow-x-auto rounded-lg border border-line bg-card p-3 font-code text-caption leading-relaxed text-ink">
-                  {sinkCommand}
-                </pre>
-              </div>
-            </details>
-          </div>
-        )}
-      </SettingsSection>
-
-      {/* Prompt audit retention */}
-      <SettingsSection
-        title="Prompt audit retention"
-        hint="How long security findings and prompt audit records are kept before automatic cleanup."
-        canEdit={false}
-        testId="ops-deployed-soc-retention"
-      >
-        <ReadOnlySettingRows
-          rows={[
-            {
-              label: 'Retention window',
-              hint: 'Configured in deployment settings and enforced automatically by scheduled checks.',
-              value: `${retentionDays} days`,
-            },
-          ]}
-        />
-      </SettingsSection>
-    </div>
+export function SettingsDataView() {
+  const { settings } = useSettings();
+  const tests = useSourceTests();
+  return (
+    <Grid>
+      <PathCard tests={tests} />
+      <BillCard />
+      <DirectCallsCard tests={tests} />
+      <RecordsCard settings={settings} />
+    </Grid>
   );
 }

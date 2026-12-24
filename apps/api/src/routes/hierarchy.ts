@@ -73,6 +73,8 @@ interface ParsedUsersQuery {
   idpProvider?: IdpProvider;
   sourceId?: string;
   hasConflict?: boolean;
+  minSpendUsd?: number;
+  maxSpendUsd?: number;
   sortBy: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
   page: number;
   pageSize: number;
@@ -367,6 +369,8 @@ async function queryUsersWithMultiIdp(
 
     if (query.role && u.role !== query.role) continue;
     if (query.budgetStatus && budgetStatus !== query.budgetStatus) continue;
+    if (query.minSpendUsd !== undefined && metrics.monthlySpendUsd < query.minSpendUsd) continue;
+    if (query.maxSpendUsd !== undefined && metrics.monthlySpendUsd >= query.maxSpendUsd) continue;
     if (!matchesMultiIdpFilters(u, query, index)) continue;
 
     const buName = buNameById.get(u.buId) ?? u.buId;

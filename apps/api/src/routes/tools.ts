@@ -642,10 +642,20 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       ? await services.bqTelemetry.listToolUsageEvents(effectiveFilter)
       : await services.repo.listToolUsageEvents(effectiveFilter);
 
+    const uniqueEmails = [...new Set(res.events.map((e) => e.userEmail).filter(Boolean))];
+    const users =
+      uniqueEmails.length > 0
+        ? await services.repo.listUsersByIdsOrEmails({ emails: uniqueEmails })
+        : [];
+    const nameByEmail = new Map(users.map((u) => [u.email.toLowerCase(), u.displayName]));
+
     const out: PaginatedToolLogsResponse = {
       generatedAt: new Date().toISOString(),
       source: useBq ? 'bigquery' : 'sql',
-      items: res.events,
+      items: res.events.map((e) => ({
+        ...e,
+        userName: nameByEmail.get(e.userEmail.toLowerCase()) ?? null,
+      })),
       total: res.total,
       page: query.page,
       pageSize: query.pageSize,

@@ -24,8 +24,13 @@ import {
   type TokenVelocitySummary,
   type UsageTimeRange,
   type User,
+  normalizeClientSurface,
 } from '@agy/shared';
-import type { UsageAnalyticsBucketRow, UsageAnalyticsFilter } from '../db/repository.js';
+import type {
+  EfficiencySignalRow,
+  UsageAnalyticsBucketRow,
+  UsageAnalyticsFilter,
+} from '../db/repository.js';
 import type { AppServices } from '../routes/context.js';
 import {
   getDateKeyInTz,
@@ -68,6 +73,31 @@ export function resolveUsageWindow(
   };
 }
 
+/** Requests past the prompt length from which this model charges more per token, and their cost. */
+export function longContextUse(
+  signals: Pick<
+    EfficiencySignalRow,
+    | 'over100kRequests'
+    | 'over100kUsd'
+    | 'over200kRequests'
+    | 'over200kUsd'
+    | 'over272kRequests'
+    | 'over272kUsd'
+  >,
+  pricing: Pick<ModelCatalogEntry, 'longContextMultiplier' | 'longContextThreshold'> | undefined,
+): { requests: number; costUsd: number } {
+  if (!pricing || pricing.longContextMultiplier <= 1 || pricing.longContextThreshold <= 0) {
+    return { requests: 0, costUsd: 0 };
+  }
+  if (pricing.longContextThreshold <= 100_000) {
+    return { requests: signals.over100kRequests, costUsd: signals.over100kUsd };
+  }
+  if (pricing.longContextThreshold <= 200_000) {
+    return { requests: signals.over200kRequests, costUsd: signals.over200kUsd };
+  }
+  return { requests: signals.over272kRequests, costUsd: signals.over272kUsd };
+}
+
 export interface UnifiedTelemetryParams {
   services: AppServices;
   opsSettings: OpsSettings;
@@ -77,7 +107,15 @@ export interface UnifiedTelemetryParams {
   source: TelemetrySourceId;
   windowKeys: string[];
   fetchSinceIso: string;
+  /** Optional exclusive upper bound for usage bucket queries (ignored when includeHeatmap is true). */
+  fetchUntilIso?: string;
+  /** Set false for callers that do not use the 90-day heatmap to avoid scanning 90 days on SQLite/PG. */
+  includeHeatmap?: boolean;
+  /** Set false for callers that do not use the 24-hour demand series. */
+  includeHourly?: boolean;
   hourlySinceIso: string;
+  /** End of the hourly series, not included. */
+  hourlyUntilIso?: string;
   filter: Omit<UsageAnalyticsFilter, 'sinceIso'>;
   providerFilter?: string;
   allowOrgWideLitellm: boolean;
@@ -167,7 +205,10 @@ function applyPostFilters(
         return false;
       }
     }
-    if (filter.clientSurface && b.clientSurface !== filter.clientSurface) {
+    if (
+      filter.clientSurface &&
+      normalizeClientSurface(b.clientSurface) !== normalizeClientSurface(filter.clientSurface)
+    ) {
       return false;
     }
     if (providerFilter && providerFilter !== 'all') {
@@ -225,7 +266,11 @@ export async function fetchUnifiedTelemetry(
     source,
     windowKeys,
     fetchSinceIso,
+    fetchUntilIso,
+    includeHeatmap = true,
+    includeHourly = true,
     hourlySinceIso,
+    hourlyUntilIso,
     filter,
     providerFilter,
     allowOrgWideLitellm,
@@ -238,10 +283,16 @@ export async function fetchUnifiedTelemetry(
   const heatmapStartIso = getLocalMidnightIsoInTz(addDaysToDateKey(todayKey, -89), timeZone);
   const useBigQueryFinOps = services.bqTelemetry.isFinOpsEnabled;
   const useDedicatedBqHeatmap =
-    useBigQueryFinOps && (!providerFilter || providerFilter === 'all');
-  const effectiveSinceIso = useDedicatedBqHeatmap
-    ? fetchSinceIso
-    : [fetchSinceIso, heatmapStartIso].sort()[0];
+    includeHeatmap && useBigQueryFinOps && (!providerFilter || providerFilter === 'all');
+  const effectiveSinceIso =
+    includeHeatmap && !useDedicatedBqHeatmap
+      ? [fetchSinceIso, heatmapStartIso].sort()[0]
+      : fetchSinceIso;
+  const effectiveUntilIso = includeHeatmap && !useDedicatedBqHeatmap ? undefined : fetchUntilIso;
+  const includeServedModel =
+    providerFilter && providerFilter !== 'all'
+      ? (servedModel: string) => inferProvider(servedModel, catalogById) === providerFilter
+      : undefined;
   const rangeStartDate = windowKeys[0] ?? todayKey;
 
   const vertexDirectTable = (
@@ -262,11 +313,11 @@ export async function fetchUnifiedTelemetry(
   const [customBucketsRaw, customHeatmapRows, customHourly, litellmRes, directRes] = await Promise.all([
     (useBigQueryFinOps
       ? services.bqTelemetry.getUsageAnalyticsBuckets(
-          { ...filter, sinceIso: effectiveSinceIso },
+          { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
           timeZone,
         )
       : services.repo.getUsageAnalyticsBuckets(
-          { ...filter, sinceIso: effectiveSinceIso },
+          { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
           timeZone,
         )
     ).catch((err) => {
@@ -280,13 +331,20 @@ export async function fetchUnifiedTelemetry(
       : Promise.resolve(
           [] as Array<{ date: string; tokens: number; costUsd: number; requests: number; activeTimeMs: number }>,
         ),
-    (useBigQueryFinOps
-      ? services.bqTelemetry.getHourlyDemandSeries(
-          { ...filter, sinceIso: hourlySinceIso },
-          timeZone,
-        )
-      : services.repo.getHourlyDemandSeries({ ...filter, sinceIso: hourlySinceIso }, timeZone)
-    ).catch(() => emptyHourlySeries()),
+    includeHourly
+      ? (useBigQueryFinOps
+          ? services.bqTelemetry.getHourlyDemandSeries(
+              { ...filter, sinceIso: hourlySinceIso, untilIso: hourlyUntilIso },
+              timeZone,
+              includeServedModel,
+            )
+          : services.repo.getHourlyDemandSeries(
+              { ...filter, sinceIso: hourlySinceIso, untilIso: hourlyUntilIso },
+              timeZone,
+              includeServedModel,
+            )
+        ).catch(() => emptyHourlySeries())
+      : Promise.resolve(emptyHourlySeries()),
     allowOrgWideLitellm && services.litellmClient.isRemote
       ? services.litellmClient.getNativeDailyActivityBuckets({
           startDate: rangeStartDate,
@@ -311,6 +369,14 @@ export async function fetchUnifiedTelemetry(
     services.bqTelemetry
       .getDirectVertexPaygBuckets({
         sinceIso: effectiveSinceIso,
+        untilIso: effectiveUntilIso,
+        includeHourly,
+        hourlyDates: {
+          from: getDateKeyInTz(new Date(hourlySinceIso), timeZone),
+          to: hourlyUntilIso
+            ? getDateKeyInTz(new Date(Date.parse(hourlyUntilIso) - 1), timeZone)
+            : todayKey,
+        },
         timeZone,
         vertexDirectTable,
         vertexAuditTable,
@@ -318,6 +384,7 @@ export async function fetchUnifiedTelemetry(
         primaryOrgId,
         catalogById,
         filter,
+        includeServedModel,
       })
       .catch((err) => {
         directError =

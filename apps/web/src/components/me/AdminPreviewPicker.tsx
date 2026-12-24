@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PaginatedUsersResponse } from '@agy/shared';
-import { Check, ChevronDown, Loader2, Search, X } from 'lucide-react';
+import { Check, ChevronDown, Search, X } from 'lucide-react';
 import { getPaginatedUsers } from '../../api/client';
 import type { PortalCopy } from '../../i18n/portalCopy';
+import { cn } from '../../utils/cn';
+import { Face } from '../ui/Face';
+import { Skeleton } from '../ui/Page';
+import { Popover } from '../ui/Popover';
 
 export interface AdminPreviewPickerProps {
   selectedUserId: string;
@@ -14,10 +18,7 @@ export interface AdminPreviewPickerProps {
   onSelect: (user: PaginatedUsersResponse['items'][number]) => void;
 }
 
-/**
- * Async person switcher for admins previewing `/me` across 1,000+ person organizations.
- * Queries `GET /api/v1/users?q=...&userStatus=active&page=1&pageSize=20` with 250ms debounce.
- */
+/** Lets an admin look at My usage of someone else. The server searches, because there can be thousands of people. */
 export function AdminPreviewPicker({
   selectedUserId,
   selectedDisplayName,
@@ -33,7 +34,7 @@ export function AdminPreviewPicker({
   const [results, setResults] = useState<PaginatedUsersResponse['items']>(initialUsers);
   const [total, setTotal] = useState<number>(initialUsers.length);
   const [searching, setSearching] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -44,22 +45,8 @@ export function AdminPreviewPicker({
 
   useEffect(() => {
     if (!open) return;
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 20);
-    const onMouseDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.clearTimeout(focusTimer);
-      document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
+    return () => window.clearTimeout(timer);
   }, [open]);
 
   useEffect(() => {
@@ -100,39 +87,39 @@ export function AdminPreviewPicker({
   }, [open, query, excludeOrgAdmins]);
 
   return (
-    <div ref={containerRef} className="relative">
+    <>
       <button
+        ref={buttonRef}
         type="button"
         id="admin-portal-preview-select"
         data-testid="admin-portal-preview-select"
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={tp.adminPreviewAria}
+        aria-label={`${tp.adminPreviewAria}: ${selectedDisplayName}`}
+        title={`${selectedDisplayName} (${selectedEmail})`}
         onClick={() => setOpen((v) => !v)}
-        className="flex min-h-10 sm:min-h-0 sm:h-9 w-full max-w-[320px] items-center justify-between gap-2 rounded-lg border border-line bg-card px-3 text-left text-small text-ink shadow-[var(--shadow-ledger)] transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+        className="ledger-btn-secondary max-w-full pl-1.5 sm:max-w-[240px]"
       >
-        <span className="flex min-w-0 flex-1 items-center gap-2">
-          <Search className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
-          <span className="truncate font-medium text-ink" title={`${selectedDisplayName} (${selectedEmail})`}>
-            {selectedDisplayName}
-          </span>
-        </span>
+        <Face name={selectedDisplayName || selectedEmail} size={24} />
+        <span className="truncate">{selectedDisplayName}</span>
         <ChevronDown className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
       </button>
 
       {open ? (
-        <div
+        <Popover
+          anchor={buttonRef}
+          align="right"
           role="dialog"
           aria-label={tp.adminPreviewAria}
           data-testid="admin-portal-preview-popover"
-          className="absolute right-0 top-full z-40 mt-1.5 w-[320px] max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-card p-2.5 shadow-[var(--shadow-popover)]"
+          onClose={(returnFocus) => {
+            setOpen(false);
+            if (returnFocus) buttonRef.current?.focus();
+          }}
+          className="w-[340px] max-w-[calc(100vw-1.25rem)] p-2.5"
         >
           <div className="relative">
-            <Search
-              className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
+            <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted" strokeWidth={1.75} aria-hidden="true" />
             <input
               ref={inputRef}
               type="text"
@@ -141,77 +128,72 @@ export function AdminPreviewPicker({
               placeholder={tp.adminPreviewSearchPlaceholder}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              className="ledger-input py-1.5 pr-7 pl-8 text-small"
+              className="ledger-input pr-9 pl-9"
             />
             {query ? (
               <button
                 type="button"
                 aria-label={copy.common.clearSearch}
                 onClick={() => setQuery('')}
-                className="absolute top-2 right-2 rounded p-0.5 text-muted hover:text-ink"
+                className="absolute top-1/2 right-1.5 grid size-7 -translate-y-1/2 place-items-center rounded-lg text-muted hover:bg-well hover:text-ink"
               >
                 <X className="size-3.5" aria-hidden="true" />
               </button>
             ) : null}
           </div>
 
-          <div role="listbox" aria-label={tp.adminPreviewAria} className="mt-2 max-h-64 overflow-y-auto">
+          <div role="listbox" aria-label={tp.adminPreviewAria} aria-busy={searching} className="mt-2 h-72 space-y-0.5 overflow-y-auto">
             {searching ? (
-              <div className="flex items-center justify-center gap-2 py-6 text-small text-muted">
-                <Loader2 className="size-3.5 animate-spin text-plot" aria-hidden="true" />
-                <span>{tp.adminPreviewSearching}</span>
-              </div>
+              <>
+                <span className="sr-only">{tp.adminPreviewSearching}</span>
+                {[0, 1, 2, 3, 4].map((i) => (
+                  <Skeleton key={i} className="h-[52px] w-full" />
+                ))}
+              </>
             ) : results.length === 0 ? (
-              <p className="py-6 text-center text-small text-muted">{tp.adminPreviewNoResults}</p>
+              <p className="py-10 text-center text-small text-muted">{tp.adminPreviewNoResults}</p>
             ) : (
-              <ul className="space-y-0.5">
-                {results.map((item) => {
-                  const isSelected = item.userId === selectedUserId;
-                  return (
-                    <li key={item.userId}>
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        data-testid={`admin-preview-option-${item.userId}`}
-                        onClick={() => {
-                          onSelect(item);
-                          setOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                          isSelected ? 'bg-accent-subtle text-ink' : 'hover:bg-well/70'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate text-small font-medium text-ink" title={item.displayName}>
-                            {item.displayName}
-                          </p>
-                          <p
-                            className="truncate font-mono-tabular text-caption text-muted"
-                            title={`${item.email} · ${item.teamName}`}
-                          >
-                            {item.email} · {item.teamName}
-                          </p>
-                        </div>
-                        {isSelected ? (
-                          <Check className="size-3.5 shrink-0 text-plot" strokeWidth={2} aria-hidden="true" />
-                        ) : null}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+              results.map((item) => {
+                const isSelected = item.userId === selectedUserId;
+                return (
+                  <button
+                    key={item.userId}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-testid={`admin-preview-option-${item.userId}`}
+                    onClick={() => {
+                      onSelect(item);
+                      setOpen(false);
+                    }}
+                    className={cn(
+                      'flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors',
+                      isSelected ? 'bg-accent-subtle' : 'hover:bg-row-hover',
+                    )}
+                  >
+                    <Face name={item.displayName || item.email} size={30} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-small font-medium text-ink" title={item.displayName}>
+                        {item.displayName}
+                      </span>
+                      <span className="block truncate text-caption text-muted" title={`${item.email} · ${item.teamName}`}>
+                        {item.teamName} · {item.email}
+                      </span>
+                    </span>
+                    {isSelected ? <Check className="size-4 shrink-0 text-plot" strokeWidth={2} aria-hidden="true" /> : null}
+                  </button>
+                );
+              })
             )}
           </div>
 
           {!searching && total > results.length ? (
-            <p className="mt-1.5 border-t border-line px-2 pt-1.5 text-caption text-muted">
-              {tp.adminPreviewShowingPrefix} {results.length} {tp.adminPreviewShowingOf}{' '}
-              {total.toLocaleString('en-US')} {tp.adminPreviewShowingSuffix}
+            <p className="mt-1.5 border-t border-line px-2 pt-2 text-caption text-muted">
+              {tp.adminPreviewShowingPrefix} {results.length} {tp.adminPreviewShowingOf} {total.toLocaleString('en-US')} {tp.adminPreviewShowingSuffix}
             </p>
           ) : null}
-        </div>
+        </Popover>
       ) : null}
-    </div>
+    </>
   );
 }

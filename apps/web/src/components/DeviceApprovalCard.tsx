@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import type { DeploymentProfile } from '@agy/shared';
-import { AlertCircle, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, Check, Laptop, MonitorSmartphone, ShieldAlert } from 'lucide-react';
 import {
   ApiError,
   approveBrokerDevice,
@@ -13,10 +13,15 @@ import {
   usePortalLocale,
   type PortalCopy,
 } from '../i18n/portalCopy';
-import { formatDateTime } from '../utils/format';
+import { cn } from '../utils/cn';
+import { AntigravityLogo } from './icons/BrandIcons';
+import { osName } from './me/connect/connection';
+import { makeMyFormat } from './me/format';
 import { ThemeSegmentedToggle } from './ThemeProvider';
 import { useToast } from './ToastProvider';
-import { Skeleton } from './ui/Page';
+import { IconTile } from './ui/Chip';
+import { Face } from './ui/Face';
+import { FactList, Skeleton } from './ui/Page';
 
 interface DeviceApprovalCardProps {
   initialEnrollmentId?: string | null;
@@ -33,14 +38,6 @@ function formatUserCodeInput(raw: string): string {
     return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
   }
   return cleaned;
-}
-
-function formatOsName(os: string): string {
-  const lower = os.toLowerCase();
-  if (lower === 'darwin' || lower === 'macos') return 'macOS';
-  if (lower === 'windows') return 'Windows';
-  if (lower === 'linux') return 'Linux';
-  return os;
 }
 
 function mapApprovalErrorMessage(err: unknown, copy: PortalCopy['deviceApproval']): string {
@@ -83,6 +80,7 @@ export function DeviceApprovalCard({
   const { pushToast } = useToast();
   const { locale, setLocale, copy } = usePortalLocale();
   const t = copy.deviceApproval;
+  const format = useMemo(() => makeMyFormat(locale, Intl.DateTimeFormat().resolvedOptions().timeZone), [locale]);
 
   const trimmedEnrollmentId = initialEnrollmentId?.trim() ?? '';
   const hasEnrollmentId = trimmedEnrollmentId.length > 0;
@@ -134,7 +132,7 @@ export function DeviceApprovalCard({
   const hasCompleteCode = normalizedChars.length === 8;
   const canSubmit = hasCompleteCode && !loadingPending && !pendingError;
 
-  async function handleApprove(e: React.FormEvent) {
+  async function handleApprove(e: FormEvent) {
     e.preventDefault();
     if (!hasCompleteCode) {
       setError(t.errors.USER_CODE_REQUIRED);
@@ -153,7 +151,7 @@ export function DeviceApprovalCard({
       pushToast({
         variant: 'success',
         title: t.titleApproved,
-        description: `${res.deviceName} (${formatOsName(res.os)} / ${res.arch})`,
+        description: `${res.deviceName} (${osName(res.os)} / ${res.arch})`,
       });
     } catch (err) {
       setError(mapApprovalErrorMessage(err, t));
@@ -162,18 +160,19 @@ export function DeviceApprovalCard({
     }
   }
 
+  const person = userDisplayName || userEmail;
+  const cell = (testId: string, value: ReactNode) => <span data-testid={testId}>{value}</span>;
+
   return (
-    <div
-      data-testid="device-approval-page"
-      className="flex min-h-screen flex-col justify-between bg-canvas text-ink"
-    >
+    <div data-testid="device-approval-page" className="flex min-h-screen flex-col bg-canvas text-ink">
       <header className="border-b border-line bg-card">
         <div className="mx-auto flex h-14 max-w-[960px] items-center justify-between gap-3 px-4 sm:px-8">
-          <div className="min-w-0">
-            <span className="text-lead font-semibold tracking-[-0.01em] text-ink">
-              Antigravity <span className="font-medium text-muted">FinOps</span>
+          <span className="flex min-w-0 items-center gap-2.5 text-lead font-semibold tracking-[-0.01em] text-ink">
+            <AntigravityLogo size={22} />
+            <span className="truncate">
+              Antigravity <span className="font-normal text-muted">FinOps</span>
             </span>
-          </div>
+          </span>
           <div className="flex shrink-0 items-center gap-2">
             <ThemeSegmentedToggle size="sm" />
             <PortalLocaleToggle locale={locale} onChange={setLocale} />
@@ -181,234 +180,174 @@ export function DeviceApprovalCard({
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-[500px] flex-1 flex-col justify-center px-4 py-10 sm:px-6">
-        <section data-testid="device-approval-card" className="space-y-6">
-          <div>
-            <p className="text-small text-muted">
-              {deploymentProfile === 'government_citizen' ? t.badgeCitizen : t.eyebrow}
-            </p>
-            <h1 className="mt-1 text-display font-semibold text-ink">
-              {approvedDevice ? t.titleApproved : t.titlePending}
-            </h1>
-            <p className="mt-1.5 text-body text-mid">
-              {approvedDevice ? t.subtitleApproved : t.subtitlePending}
-            </p>
+      <main className="mx-auto flex w-full max-w-[520px] flex-1 flex-col justify-center px-4 py-8 sm:px-6">
+        <section
+          data-testid="device-approval-card"
+          className="anim-rise overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]"
+        >
+          {/* The laptop, and the person whose budget it will use. */}
+          <div aria-hidden="true" className="flex items-center justify-center gap-3 border-b border-line bg-paper px-6 py-6">
+            <IconTile icon={Laptop} size="lg" tone={approvedDevice ? 'good' : 'blue'} />
+            <span className={cn('w-14 border-t-2', approvedDevice ? 'border-solid border-[var(--good-fill)]' : 'border-dashed border-line-strong')} />
+            <span
+              className={cn(
+                'grid size-7 place-items-center rounded-full',
+                approvedDevice ? 'bg-good-soft text-good' : 'bg-well text-muted',
+              )}
+            >
+              {approvedDevice ? <Check className="size-4" strokeWidth={2.25} /> : <MonitorSmartphone className="size-4" strokeWidth={1.75} />}
+            </span>
+            <span className={cn('w-14 border-t-2', approvedDevice ? 'border-solid border-[var(--good-fill)]' : 'border-dashed border-line-strong')} />
+            <Face name={person} size={44} />
           </div>
 
-          {/* Signed-in account line */}
-          <div className="border-y border-line py-3">
-            <p className="text-caption font-medium text-muted">{t.signedInAs}</p>
-            <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2">
-              {userDisplayName ? (
-                <span className="text-body font-semibold text-ink">{userDisplayName}</span>
-              ) : null}
-              <span
-                data-testid="device-approval-email"
-                className="font-mono-tabular text-small text-mid"
-              >
-                {userEmail}
-              </span>
+          <div className="space-y-5 px-5 py-5 sm:px-6">
+            <div className="text-center">
+              <p className="text-small text-muted">{deploymentProfile === 'government_citizen' ? t.badgeCitizen : t.eyebrow}</p>
+              <h1 className="mt-0.5 text-title font-semibold tracking-[-0.02em] text-secondary-ink">
+                {approvedDevice ? t.titleApproved : t.titlePending}
+              </h1>
+              <p className="mt-1 text-small text-mid">
+                {t.signedInAs} {userDisplayName ? <span className="font-semibold text-ink">{userDisplayName}</span> : null}{' '}
+                <span data-testid="device-approval-email" className="break-all">
+                  {userEmail}
+                </span>
+              </p>
             </div>
-          </div>
 
-          {approvedDevice ? (
-            <div data-testid="device-approval-success" className="space-y-5">
-              <div className="rounded-lg border border-status-healthy-border bg-positive-soft p-4">
-                <div className="flex items-start gap-2.5">
-                  <CheckCircle2
-                    className="mt-0.5 size-4 shrink-0 text-positive"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  <div className="space-y-1 text-small">
-                    <p className="font-semibold text-positive">{t.approvedHeading}</p>
-                    <p className="text-body text-ink">
-                      <strong className="font-semibold">{approvedDevice.deviceName}</strong> ·{' '}
-                      <span className="font-mono-tabular text-mid">
-                        {formatOsName(approvedDevice.os)} / {approvedDevice.arch}
-                      </span>
-                    </p>
-                    <p className="text-mid">{t.approvedBody}</p>
-                  </div>
+            {approvedDevice ? (
+              <div data-testid="device-approval-success" className="space-y-5">
+                <div className="rounded-xl border border-status-healthy-border bg-good-soft p-4 text-small">
+                  <p className="font-semibold text-good">{t.approvedHeading}</p>
+                  <p className="mt-1 text-body text-ink">
+                    <strong className="font-semibold">{approvedDevice.deviceName}</strong> · {osName(approvedDevice.os)} / {approvedDevice.arch}
+                  </p>
+                  <p className="mt-1 text-mid">{t.approvedBody}</p>
                 </div>
-              </div>
-
-              <button
-                type="button"
-                id="btn-device-approval-workspace"
-                data-testid="btn-device-approval-workspace"
-                onClick={onDone}
-                className="ledger-btn-primary w-full py-2.5 text-body"
-              >
-                {t.btnOpenWorkspace}
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={handleApprove} className="space-y-5">
-              {/* Phishing check warning */}
-              <div
-                data-testid="device-approval-phishing-warning"
-                className="flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg px-3.5 py-3 text-small"
-              >
-                <AlertTriangle
-                  className="mt-0.5 size-4 shrink-0 text-status-alert"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <div className="space-y-0.5">
-                  <p className="font-semibold text-status-alert">{t.phishingWarningTitle}</p>
-                  <p className="text-ink">{t.phishingWarningBody}</p>
-                </div>
-              </div>
-
-              {/* Pending device details */}
-              {hasEnrollmentId ? (
-                <div
-                  data-testid="device-approval-pending-meta"
-                  className="space-y-3 rounded-lg border border-line bg-paper p-4"
-                >
-                  <p className="text-small font-semibold text-ink">{t.deviceDetailsTitle}</p>
-
-                  {loadingPending ? (
-                    <div className="space-y-2 py-1">
-                      <p className="text-small text-muted">{t.loadingDeviceDetails}</p>
-                      <Skeleton className="h-4 w-3/4" />
-                      <Skeleton className="h-4 w-1/2" />
-                    </div>
-                  ) : pendingError ? (
-                    <div
-                      role="alert"
-                      data-testid="device-approval-pending-error"
-                      className="flex items-start gap-2 rounded-md border border-status-blocked-border bg-status-blocked-bg px-3 py-2 text-small text-status-blocked"
-                    >
-                      <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                      <span>{pendingError}</span>
-                    </div>
-                  ) : pendingMeta ? (
-                    <dl className="divide-y divide-line text-small">
-                      <div className="flex items-baseline justify-between gap-4 py-2">
-                        <dt className="text-muted">{t.fieldDeviceName}</dt>
-                        <dd
-                          data-testid="pending-device-name"
-                          className="text-right font-semibold text-ink"
-                        >
-                          {pendingMeta.deviceName}
-                        </dd>
-                      </div>
-                      <div className="flex items-baseline justify-between gap-4 py-2">
-                        <dt className="text-muted">{t.fieldPlatform}</dt>
-                        <dd
-                          data-testid="pending-device-platform"
-                          className="text-right font-mono-tabular text-ink"
-                        >
-                          {formatOsName(pendingMeta.os)} / {pendingMeta.arch}
-                        </dd>
-                      </div>
-                      <div className="flex items-baseline justify-between gap-4 py-2">
-                        <dt className="text-muted">{t.fieldClientVersion}</dt>
-                        <dd
-                          data-testid="pending-device-version"
-                          className="text-right font-mono-tabular text-ink"
-                        >
-                          {pendingMeta.clientVersion}
-                        </dd>
-                      </div>
-                      <div className="flex items-baseline justify-between gap-4 py-2">
-                        <dt className="text-muted">{t.fieldIpPrefix}</dt>
-                        <dd
-                          data-testid="pending-device-ip"
-                          className="text-right font-mono-tabular text-ink"
-                        >
-                          {pendingMeta.requestIpPrefix ?? t.ipUnavailable}
-                        </dd>
-                      </div>
-                      <div className="flex flex-wrap items-baseline justify-between gap-4 py-2">
-                        <dt className="text-muted">{t.fieldRequestedAt}</dt>
-                        <dd
-                          data-testid="pending-device-requested-at"
-                          className="text-right font-mono-tabular text-ink"
-                        >
-                          {formatDateTime(pendingMeta.createdAt)}
-                          {pendingMeta.expiresAt ? (
-                            <span className="ml-2 text-caption text-muted">
-                              ({t.fieldExpiresAt}: {formatDateTime(pendingMeta.expiresAt)})
-                            </span>
-                          ) : null}
-                        </dd>
-                      </div>
-                    </dl>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {/* Verification code input */}
-              <div>
-                <label htmlFor="device-approval-code" className="ledger-label">
-                  {t.codeLabel}
-                </label>
-                <input
-                  id="device-approval-code"
-                  data-testid="device-approval-code"
-                  type="text"
-                  required
-                  autoFocus={!pendingError}
-                  autoComplete="off"
-                  spellCheck={false}
-                  maxLength={9}
-                  disabled={loadingPending || Boolean(pendingError)}
-                  placeholder="XXXX-XXXX"
-                  value={userCode}
-                  onChange={(e) => {
-                    setUserCode(formatUserCodeInput(e.target.value));
-                    if (error) setError(null);
-                  }}
-                  className="ledger-input text-center font-mono-tabular text-lead font-semibold"
-                />
-                <p className="ledger-hint">{t.codeHint}</p>
-              </div>
-
-              {error ? (
-                <div
-                  role="alert"
-                  data-testid="device-approval-error"
-                  className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
-                >
-                  <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                  <span>{error}</span>
-                </div>
-              ) : null}
-
-              <p className="text-small text-mid">{t.infoFooterNote}</p>
-
-              <div className="flex flex-col gap-2.5 pt-1 sm:flex-row-reverse">
-                <button
-                  type="submit"
-                  id="btn-approve-device"
-                  data-testid="btn-approve-device"
-                  disabled={submitting || !canSubmit}
-                  className="ledger-btn-primary flex-1 py-2.5 text-body"
-                >
-                  {submitting ? t.btnApproving : t.btnApprove}
-                </button>
                 <button
                   type="button"
-                  id="btn-cancel-device-approval"
-                  data-testid="btn-cancel-device-approval"
-                  disabled={submitting}
+                  id="btn-device-approval-workspace"
+                  data-testid="btn-device-approval-workspace"
                   onClick={onDone}
-                  className="ledger-btn-secondary py-2.5 text-body"
+                  className="ledger-btn-primary w-full py-2.5 text-body"
                 >
-                  {copy.common.cancel}
+                  {t.btnOpenWorkspace}
                 </button>
               </div>
-            </form>
-          )}
+            ) : (
+              <form onSubmit={(e) => void handleApprove(e)} className="space-y-5">
+                <div
+                  data-testid="device-approval-phishing-warning"
+                  className="flex items-start gap-3 rounded-xl border border-status-alert-border bg-warn-soft px-3.5 py-3 text-small"
+                >
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" strokeWidth={1.75} aria-hidden="true" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-warn">{t.phishingWarningTitle}</p>
+                    <p className="text-ink">{t.phishingWarningBody}</p>
+                  </div>
+                </div>
+
+                {hasEnrollmentId ? (
+                  <div data-testid="device-approval-pending-meta" aria-busy={loadingPending} className="rounded-xl border border-line px-4 py-3">
+                    <p className="text-small font-semibold text-ink">{t.deviceDetailsTitle}</p>
+                    {loadingPending ? (
+                      <div className="space-y-2.5 py-2">
+                        <span className="sr-only">{t.loadingDeviceDetails}</span>
+                        {[0, 1, 2, 3, 4].map((i) => (
+                          <Skeleton key={i} className="h-7 w-full" />
+                        ))}
+                      </div>
+                    ) : pendingError ? (
+                      <p
+                        role="alert"
+                        data-testid="device-approval-pending-error"
+                        className="mt-2 flex items-start gap-2 rounded-lg bg-bad-soft px-3 py-2 text-small text-bad"
+                      >
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                        <span>{pendingError}</span>
+                      </p>
+                    ) : pendingMeta ? (
+                      <FactList
+                        className="mt-1"
+                        items={[
+                          { label: t.fieldDeviceName, value: cell('pending-device-name', pendingMeta.deviceName) },
+                          { label: t.fieldPlatform, value: cell('pending-device-platform', `${osName(pendingMeta.os)} / ${pendingMeta.arch}`) },
+                          { label: t.fieldClientVersion, value: cell('pending-device-version', pendingMeta.clientVersion) },
+                          { label: t.fieldIpPrefix, value: cell('pending-device-ip', pendingMeta.requestIpPrefix ?? t.ipUnavailable) },
+                          { label: t.fieldRequestedAt, value: cell('pending-device-requested-at', format.time(pendingMeta.createdAt)) },
+                          ...(pendingMeta.expiresAt ? [{ label: t.fieldExpiresAt, value: format.time(pendingMeta.expiresAt) }] : []),
+                        ]}
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div>
+                  <label htmlFor="device-approval-code" className="ledger-label">
+                    {t.codeLabel}
+                  </label>
+                  <input
+                    id="device-approval-code"
+                    data-testid="device-approval-code"
+                    type="text"
+                    required
+                    autoFocus={!pendingError}
+                    autoComplete="off"
+                    spellCheck={false}
+                    maxLength={9}
+                    disabled={loadingPending || Boolean(pendingError)}
+                    placeholder="XXXX-XXXX"
+                    value={userCode}
+                    onChange={(e) => {
+                      setUserCode(formatUserCodeInput(e.target.value));
+                      if (error) setError(null);
+                    }}
+                    className="ledger-input h-12 text-center font-mono-tabular text-title font-semibold tracking-[0.12em]"
+                  />
+                  <p className="ledger-hint">{t.codeHint}</p>
+                </div>
+
+                {error ? (
+                  <p
+                    role="alert"
+                    data-testid="device-approval-error"
+                    className="flex items-start gap-2.5 rounded-xl border border-status-blocked-border bg-bad-soft px-3.5 py-2.5 text-small text-bad"
+                  >
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                    <span>{error}</span>
+                  </p>
+                ) : null}
+
+                <div className="flex flex-col gap-2.5 sm:flex-row-reverse">
+                  <button
+                    type="submit"
+                    id="btn-approve-device"
+                    data-testid="btn-approve-device"
+                    aria-busy={submitting || undefined}
+                    disabled={submitting || !canSubmit}
+                    className="ledger-btn-primary flex-1 py-2.5 text-body"
+                  >
+                    {submitting ? t.btnApproving : t.btnApprove}
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-cancel-device-approval"
+                    data-testid="btn-cancel-device-approval"
+                    disabled={submitting}
+                    onClick={onDone}
+                    className="ledger-btn-secondary py-2.5 text-body"
+                  >
+                    {copy.common.cancel}
+                  </button>
+                </div>
+                <p className="text-small text-muted">{t.infoFooterNote}</p>
+              </form>
+            )}
+          </div>
         </section>
       </main>
 
-      <footer className="border-t border-line bg-card py-3.5 text-center text-caption text-muted">
-        {t.footerNote}
-      </footer>
+      <footer className="px-4 py-4 text-center text-caption text-muted">{t.footerNote}</footer>
     </div>
   );
 }

@@ -60,7 +60,13 @@ curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/<REQUEST_UUID>/decide" \
   -H "Authorization: Bearer <TOKEN>" -H "Content-Type: application/json" \
   -d '{"decision":"approved","approverEmail":"manager@company.com","decisionNote":"Approved for release sprint"}'
 
-# Issue an emergency override (org_admin or bu_admin; bypasses approval queue):
+# Approve another amount than the one asked for. The message and the audit log show both amounts:
+curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/<REQUEST_UUID>/decide" \
+  -H "Authorization: Bearer <TOKEN>" -H "Content-Type: application/json" \
+  -d '{"decision":"approved","approvedUsd":200}'
+
+# Issue an emergency override (org_admin or bu_admin; bypasses approval queue).
+# A bu_admin has the same amount limit here as when approving a request:
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/emergency" \
   -H "Authorization: Bearer <TOKEN>" -H "Content-Type: application/json" \
   -d '{"scopeType":"team","scopeId":"<TEAM_ID>","amountUsd":500,"durationDays":3,"reason":"SEV-1 mitigation","operatorEmail":"oncall@company.com"}'
@@ -72,7 +78,7 @@ Configure Slack/Teams webhooks (verify via `POST /api/v1/ops/test-webhook`) and 
 
 | Cadence | Console View & Endpoint | Operational Action |
 | :--- | :--- | :--- |
-| **Daily check** | **Home** & **Inbox** (`/home`, `/inbox`) | Check month-end pace in one glance and approve waiting requests, acknowledge cap alerts, or resolve unusual spend and security findings. |
+| **Daily check** | **Home** & **Inbox** (`/home`, `/inbox`) | Check month-end pace in one glance and approve waiting requests, acknowledge cap alerts, or resolve unusual spend and security findings. **Clear routine findings** in Inbox closes prompts whose secret was already masked, after a confirmation, and writes one entry to the audit log. Blocked attacks, requests, and budget alerts stay open. |
 | **Monday briefing** | **Chargeback** (`POST /api/v1/analytics/digest/send`) | Send the Executive FinOps Digest on demand, or set `enable_weekly_finops_digest = true` in Terraform for automated Monday `08:00 UTC` delivery. |
 | **Mid-month triage** | **Costs** & **Savings** (`GET /api/v1/analytics/efficiency`) | Inspect daily spend and token mix for spikes, review cache/long-context opportunities and runaway bursts, and jump straight to **Requests** or **Budgets**. |
 | **Policy modeling** | **Savings → Try a change** (`/savings/plan`) | Adjust the levers against live history to estimate monthly savings and preview how many people would hit 90% downgrade or 100% hard stop. |

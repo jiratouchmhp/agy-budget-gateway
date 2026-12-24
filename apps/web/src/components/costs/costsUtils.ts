@@ -1,21 +1,26 @@
-import type {
-  BudgetDecision,
-  FinOpsEvent,
-  FinOpsStatusClass,
-  HierarchyTreeResponse,
-  ModelCatalogEntry,
-  TelemetrySourceId,
-  ToolCategory,
-  ToolExecutionStatus,
-  ToolTelemetrySource,
+import {
+  TOOL_CATEGORY_LABELS,
+  addDaysToDateKey,
+  resolveReportingWindow,
+  type BudgetDecision,
+  type FinOpsEvent,
+  type FinOpsStatusClass,
+  type HierarchyTreeResponse,
+  type ModelCatalogEntry,
+  type TelemetrySourceId,
+  type ToolCategory,
+  type ToolExecutionStatus,
+  type ToolTelemetrySource,
 } from '@agy/shared';
 import type { SelectedPeriod } from '../ui/ScopeBar';
-import type { TagTone } from '../StatusTag';
+import type { Tone } from '../ui/tones';
 import {
   formatDisplayCurrency,
   formatProviderLabel,
   isLocalDisplayCurrencyActive,
 } from '../../utils/format';
+
+export { formatClientSurfaceLabel, formatToolCategoryLabel } from '@agy/shared';
 
 export type ProviderFilter = 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
 
@@ -65,100 +70,33 @@ export function providerFilterLabel(provider: ProviderFilter): string {
   return formatProviderLabel(provider);
 }
 
-/**
- * Money in summaries: no cents from $100 up; cents below $100; sub-cent below $0.01.
- * Follows the organization's configured display currency.
- */
-export function formatMoneySummary(usd: number | null | undefined): string {
-  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  if (isLocalDisplayCurrencyActive()) {
-    return formatDisplayCurrency(safe);
-  }
-  const abs = Math.abs(safe);
-  if (abs === 0 || abs >= 100) {
-    return formatDisplayCurrency(safe, { decimals: 0 });
-  }
-  return formatDisplayCurrency(safe, { decimals: abs < 0.01 ? 4 : 2 });
-}
-
-/**
- * Money in tables: cents below $100, whole dollars from $100 up (or 4 decimals below $0.01).
- */
-export function formatMoneyTable(usd: number | null | undefined): string {
-  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  if (isLocalDisplayCurrencyActive()) {
-    return formatDisplayCurrency(safe);
-  }
-  const abs = Math.abs(safe);
-  if (abs === 0) return '$0.00';
-  if (abs >= 100) return formatDisplayCurrency(safe, { decimals: 0 });
-  return formatDisplayCurrency(safe, { decimals: abs < 0.01 ? 4 : 2 });
-}
-
-/**
- * Money for a single request row: keeps sub-cent precision below $1.
- */
+/** Money for a single request row: keeps sub-cent precision below $1. */
 export function formatMoneyRequest(usd: number | null | undefined): string {
   const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
   if (isLocalDisplayCurrencyActive()) {
     return formatDisplayCurrency(safe);
   }
   const abs = Math.abs(safe);
-  if (abs === 0) return '$0.00';
+  if (abs === 0) return '$0';
+  if (abs < 0.0001) return 'under $0.0001';
   if (abs < 1) return formatDisplayCurrency(safe, { decimals: 4 });
   return formatDisplayCurrency(safe, { decimals: 2 });
 }
 
-/**
- * Compact axis tick formatter for charts.
- */
-export function formatMoneyAxis(usd: number): string {
-  if (isLocalDisplayCurrencyActive()) {
-    return formatDisplayCurrency(usd, { compact: true });
-  }
-  const abs = Math.abs(usd);
-  if (abs === 0) return '$0';
-  if (abs >= 1_000_000) return `$${(usd / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `$${(usd / 1_000).toFixed(abs >= 10_000 ? 0 : 1)}k`;
-  if (abs >= 10) return `$${Math.round(usd)}`;
-  return `$${usd.toFixed(abs < 1 ? 2 : 1)}`;
+/** "6.47B", "24.1M", "3.2K". */
+export function formatTokenCount(tokens: number): string {
+  const n = Number.isFinite(tokens) ? tokens : 0;
+  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 1 : 2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}K`;
+  return Math.round(n).toLocaleString('en-US');
 }
 
-export function formatClientSurfaceLabel(raw: string | null | undefined): string {
-  const value = (raw ?? '').trim();
-  if (!value) return 'Unknown app';
-  switch (value.toLowerCase()) {
-    case 'antigravity-ide':
-    case 'antigravity_ide':
-      return 'Antigravity IDE';
-    case 'antigravity-cli':
-    case 'antigravity_cli':
-      return 'Antigravity CLI';
-    case 'vscode':
-    case 'vs-code':
-      return 'VS Code';
-    case 'vscode-ext':
-    case 'vscode_ext':
-      return 'VS Code extension';
-    case 'jetbrains':
-      return 'JetBrains';
-    case 'cursor':
-      return 'Cursor';
-    case 'claude-code':
-      return 'Claude Code';
-    case 'web':
-    case 'browser':
-      return 'Browser workspace';
-    case 'ci':
-    case 'ci-agent':
-      return 'CI runner';
-    case 'api':
-      return 'API client';
-    default:
-      return value
-        .replace(/[_-]+/g, ' ')
-        .replace(/\b\w/g, (ch) => ch.toUpperCase());
-  }
+/** A share as a whole number that never hides a small one. */
+export function formatShare(pct: number): string {
+  if (pct > 0 && pct < 0.5) return 'under 1%';
+  if (pct < 100 && pct >= 99.5) return 'over 99%';
+  return `${Math.round(pct)}%`;
 }
 
 export function formatWorkflowLabel(raw: string | null | undefined): string {
@@ -177,48 +115,85 @@ export function formatWorkflowLabel(raw: string | null | undefined): string {
   }
 }
 
-/**
- * Converts a ScopeBar period into deterministic UTC ISO bounds so Effects never re-fire on render.
- */
-export function computePeriodIsoBounds(
-  period: SelectedPeriod,
-  todayUtcYmd: string,
-): { from?: string; to?: string } {
-  if (period.month) {
-    const [y, m] = period.month.split('-').map(Number);
-    const start = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0));
-    const end = new Date(Date.UTC(y, m, 1, 0, 0, 0, 0) - 1);
-    return { from: start.toISOString(), to: end.toISOString() };
-  }
-
-  const [y, m, d] = todayUtcYmd.split('-').map(Number);
-  const startOfToday = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
-  const dayMs = 86_400_000;
-
-  switch (period.range) {
-    case '1d':
-      return { from: new Date(startOfToday).toISOString() };
-    case '7d':
-      return { from: new Date(startOfToday - 6 * dayMs).toISOString() };
-    case '14d':
-      return { from: new Date(startOfToday - 13 * dayMs).toISOString() };
-    case '30d':
-      return { from: new Date(startOfToday - 29 * dayMs).toISOString() };
-    case '90d':
-      return { from: new Date(startOfToday - 89 * dayMs).toISOString() };
-    case 'qtd': {
-      const qMonth = Math.floor((m - 1) / 3) * 3;
-      return { from: new Date(Date.UTC(y, qMonth, 1, 0, 0, 0, 0)).toISOString() };
-    }
-    case 'ytd':
-      return { from: new Date(Date.UTC(y, 0, 1, 0, 0, 0, 0)).toISOString() };
-    case 'mtd':
-    default:
-      return { from: new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0)).toISOString() };
+function zonedMidnightUtcMs(ymd: string, timeZone: string): number {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const guess = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  if (!timeZone || timeZone === 'UTC') return guess;
+  const offsetAt = (ms: number): number => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(ms));
+    const n = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    const asUtc = Date.UTC(n('year'), n('month') - 1, n('day'), n('hour') % 24, n('minute'), n('second'));
+    return asUtc - ms;
+  };
+  try {
+    // Second pass handles DST transition days where the offset at local midnight differs from UTC midnight.
+    const first = guess - offsetAt(guess);
+    return guess - offsetAt(first);
+  } catch {
+    return guess;
   }
 }
 
-export function getTodayUtcYmd(): string {
+/**
+ * Converts a ScopeBar period into deterministic UTC ISO bounds matching the server's
+ * billing cycle start day and organization time zone.
+ */
+export function computePeriodIsoBounds(
+  period: SelectedPeriod,
+  todayYmd: string,
+  options?: { billingCycleStartDay?: number; timeZone?: string },
+): { from?: string; to?: string } {
+  const timeZone = options?.timeZone || 'UTC';
+  const startDay = Math.max(1, Math.min(28, Math.floor(options?.billingCycleStartDay || 1)));
+  const [ty, tm, td] = todayYmd.split('-').map(Number);
+  const bmRef = td < startDay ? new Date(Date.UTC(ty, tm - 2, 1)) : new Date(Date.UTC(ty, tm - 1, 1));
+  const billingMonth = `${bmRef.getUTCFullYear()}-${String(bmRef.getUTCMonth() + 1).padStart(2, '0')}`;
+
+  const { dayKeys } = resolveReportingWindow({
+    range: period.range,
+    todayKey: todayYmd,
+    billingMonth,
+    billingCycleStartDay: startDay,
+    month: period.month,
+  });
+  if (dayKeys.length === 0) return {};
+  const firstKey = dayKeys[0];
+  const lastKey = dayKeys[dayKeys.length - 1];
+  const from = new Date(zonedMidnightUtcMs(firstKey, timeZone)).toISOString();
+  if (period.month || lastKey < todayYmd) {
+    const nextDay = addDaysToDateKey(lastKey, 1);
+    const to = new Date(zonedMidnightUtcMs(nextDay, timeZone) - 1).toISOString();
+    return { from, to };
+  }
+  return { from };
+}
+
+export function getTodayUtcYmd(timeZone?: string): string {
+  if (timeZone && timeZone !== 'UTC') {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(new Date());
+      const y = parts.find((p) => p.type === 'year')?.value;
+      const m = parts.find((p) => p.type === 'month')?.value;
+      const d = parts.find((p) => p.type === 'day')?.value;
+      if (y && m && d) return `${y}-${m}-${d}`;
+    } catch {
+      // fall back to UTC
+    }
+  }
   return new Date().toISOString().slice(0, 10);
 }
 
@@ -280,8 +255,7 @@ export function resolveRequestResultFilter(raw?: string): {
 
 export interface RequestResultDisplay {
   label: string;
-  tone: TagTone;
-  isAbnormal: boolean;
+  tone: Tone;
 }
 
 export function describeRequestResult(ev: FinOpsEvent): RequestResultDisplay {
@@ -293,7 +267,7 @@ export function describeRequestResult(ev: FinOpsEvent): RequestResultDisplay {
     code.includes('PROMPT_BLOCKED') ||
     code.includes('CONTENT_BLOCKED')
   ) {
-    return { label: 'Blocked by Model Armor', tone: 'blocked', isAbnormal: true };
+    return { label: 'Blocked by Model Armor', tone: 'bad' };
   }
 
   if (ev.httpStatus === 429) {
@@ -303,9 +277,9 @@ export function describeRequestResult(ev: FinOpsEvent): RequestResultDisplay {
       code.includes('RATE_LIMIT') ||
       code.includes('RESOURCE_EXHAUSTED');
     if (isUpstream) {
-      return { label: 'Provider rate limit', tone: 'alert', isAbnormal: true };
+      return { label: 'Provider rate limit', tone: 'warn' };
     }
-    return { label: 'Stopped at cap', tone: 'blocked', isAbnormal: true };
+    return { label: 'Stopped at cap', tone: 'bad' };
   }
 
   if (
@@ -315,51 +289,30 @@ export function describeRequestResult(ev: FinOpsEvent): RequestResultDisplay {
     code.includes('FORBIDDEN') ||
     code.includes('CLIENT_ONLY')
   ) {
-    return { label: 'Not allowed by policy', tone: 'alert', isAbnormal: true };
+    return { label: 'Not allowed by policy', tone: 'warn' };
   }
 
   if (ev.httpStatus >= 500 || ev.httpStatus >= 400) {
-    return { label: 'Failed', tone: 'blocked', isAbnormal: true };
+    return { label: 'Failed', tone: 'bad' };
   }
 
   if (ev.budgetAction === 'BLOCK') {
-    return { label: 'Stopped at cap', tone: 'blocked', isAbnormal: true };
+    return { label: 'Stopped at cap', tone: 'bad' };
   }
 
   if (ev.budgetAction === 'DOWNGRADE' || ev.wasDowngraded) {
-    return { label: 'Moved to a cheaper model', tone: 'downgraded', isAbnormal: true };
+    return { label: 'Moved to a cheaper model', tone: 'hot' };
   }
 
-  return { label: 'Answered', tone: 'neutral', isAbnormal: false };
+  return { label: 'Answered', tone: 'good' };
 }
 
 export const TOOL_CATEGORY_OPTIONS: ReadonlyArray<{ value: '' | ToolCategory; label: string }> = [
   { value: '', label: 'All categories' },
-  { value: 'filesystem', label: 'Files' },
-  { value: 'terminal', label: 'Terminal' },
-  { value: 'code_search', label: 'Code search' },
-  { value: 'mcp', label: 'MCP' },
-  { value: 'web_browser', label: 'Web and browser' },
-  { value: 'subagent', label: 'Subagent' },
-  { value: 'planning', label: 'Planning' },
-  { value: 'hook', label: 'Hooks' },
-  { value: 'command', label: 'Commands' },
-  { value: 'other', label: 'Other' },
+  ...(Object.entries(TOOL_CATEGORY_LABELS) as Array<[ToolCategory, string]>).map(
+    ([value, label]) => ({ value, label }),
+  ),
 ];
-
-export function formatToolCategoryLabel(cat: string): string {
-  const found = TOOL_CATEGORY_OPTIONS.find((opt) => opt.value === cat);
-  if (found) return found.label;
-  switch (cat) {
-    case 'shell':
-      return 'Terminal';
-    case 'web':
-    case 'browser':
-      return 'Web and browser';
-    default:
-      return cat.replace(/[_-]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
-  }
-}
 
 export const TOOL_STATUS_OPTIONS: ReadonlyArray<{
   value: '' | ToolExecutionStatus;
@@ -375,21 +328,20 @@ export const TOOL_STATUS_OPTIONS: ReadonlyArray<{
 
 export function describeToolStatus(status: ToolExecutionStatus): {
   label: string;
-  tone: TagTone;
-  isAbnormal: boolean;
+  tone: Tone;
 } {
   switch (status) {
     case 'ERROR':
-      return { label: 'Failed', tone: 'blocked', isAbnormal: true };
+      return { label: 'Failed', tone: 'bad' };
     case 'DENIED':
-      return { label: 'Denied', tone: 'blocked', isAbnormal: true };
+      return { label: 'Denied', tone: 'bad' };
     case 'CANCELED':
-      return { label: 'Canceled', tone: 'alert', isAbnormal: true };
+      return { label: 'Canceled', tone: 'warn' };
     case 'PROPOSED':
-      return { label: 'Proposed', tone: 'neutral', isAbnormal: true };
+      return { label: 'Proposed', tone: 'plain' };
     case 'DONE':
     default:
-      return { label: 'Completed', tone: 'neutral', isAbnormal: false };
+      return { label: 'Completed', tone: 'good' };
   }
 }
 

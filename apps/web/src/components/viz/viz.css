@@ -1,0 +1,43 @@
+/*
+  How charts draw in. Each class plays once. VizFrame sets data-drawn when the drawing is finished, which switches
+  every one of them off, so a resize, a theme change or a return from the table never plays them again.
+*/
+@keyframes viz-reveal {
+  from { clip-path: inset(-20px 100% -20px 0); }
+  to { clip-path: inset(-20px -20px -20px 0); }
+}
+@keyframes viz-grow-x { from { transform: scaleX(0); } }
+@keyframes viz-grow-y { from { transform: scaleY(0); } }
+@keyframes viz-sweep { from { stroke-dasharray: 0 var(--viz-turn); } }
+@keyframes viz-fade { from { opacity: 0; } }
+@keyframes viz-pop { from { opacity: 0; transform: scale(0.95); } }
+@keyframes viz-card { from { opacity: 0; transform: translateY(4px); } }
+@keyframes viz-travel {
+  0% { transform: translateX(0); opacity: 0; }
+  20%, 80% { opacity: 1; }
+  100% { transform: translateX(var(--viz-run)); opacity: 0; }
+}
+@keyframes viz-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--warn-fill) 55%, transparent); }
+  80%, 100% { box-shadow: 0 0 0 8px transparent; }
+}
+
+.viz-reveal { animation: viz-reveal 750ms cubic-bezier(0.3, 0.7, 0.2, 1) both; animation-delay: var(--viz-delay, 0ms); }
+.viz-grow-x { animation: viz-grow-x 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both; animation-delay: var(--viz-delay, 0ms); transform-origin: left; }
+.viz-grow-y { animation: viz-grow-y 500ms cubic-bezier(0.2, 0.8, 0.2, 1) both; animation-delay: var(--viz-delay, 0ms); transform-box: view-box; }
+.viz-sweep { animation: viz-sweep 800ms cubic-bezier(0.3, 0.7, 0.2, 1) both; animation-delay: var(--viz-delay, 0ms); }
+.viz-fade { animation: viz-fade 350ms both; animation-delay: var(--viz-delay, 550ms); }
+.viz-pop { animation: viz-pop 400ms cubic-bezier(0.2, 0.8, 0.2, 1) both; animation-delay: var(--viz-delay, 0ms); }
+[data-drawn] :is(.viz-reveal, .viz-grow-x, .viz-grow-y, .viz-sweep, .viz-fade, .viz-pop) { animation: none; }
+
+.viz-card { animation: viz-card 120ms ease-out both; }
+.viz-travel { animation: viz-travel 1500ms linear infinite both; animation-delay: var(--viz-delay, 0ms); }
+.viz-pulse { animation: viz-pulse 1800ms infinite; }
+
+/* Keeps a label readable where it crosses a line. */
+.viz-halo { paint-order: stroke; stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
+
+@media (prefers-reduced-motion: reduce) {
+  .viz-reveal, .viz-grow-x, .viz-grow-y, .viz-sweep, .viz-fade, .viz-pop, .viz-card, .viz-pulse { animation: none; }
+  .viz-travel { display: none; }
+}

@@ -1,0 +1,54 @@
+import { AlertTriangle, CheckCircle2, MinusCircle, XCircle, type LucideIcon } from 'lucide-react';
+import type { ModelCandidateTestCheck } from '@agy/shared';
+import { cn } from '../../../utils/cn';
+import { formatLatency } from '../../../utils/format';
+import { InfoButton } from '../../ui/Card';
+import { Chip, IconTile } from '../../ui/Chip';
+import type { Tone } from '../../ui/tones';
+import { CHECK_LABEL } from './constants';
+
+export const ROW_LOOK: Record<ModelCandidateTestCheck['status'], { icon: LucideIcon; tone: Tone; label: string }> = {
+  pass: { icon: CheckCircle2, tone: 'good', label: 'Passed' },
+  warn: { icon: AlertTriangle, tone: 'warn', label: 'Advice' },
+  fail: { icon: XCircle, tone: 'bad', label: 'Failed' },
+  skipped: { icon: MinusCircle, tone: 'plain', label: 'Skipped' },
+};
+
+/** One check of a model: its result, how long it took, and what to do when it did not pass. Goes in a list. */
+export function CheckRow({ check }: { check: ModelCandidateTestCheck }) {
+  const look = ROW_LOOK[check.status];
+  const label = CHECK_LABEL[check.id] ?? check.label;
+  const quiet = check.status === 'pass';
+  return (
+    <li className="flex items-start gap-3 px-[18px] py-3">
+      <IconTile icon={look.icon} tone={look.tone} size="sm" />
+      <div className="min-w-0 flex-1">
+        <div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="text-small font-semibold text-ink">{label}</span>
+          {quiet ? <InfoButton label={`About: ${label}`} text={<span className="break-words">{check.detail}</span>} /> : null}
+          <span className="ml-auto flex items-center gap-2">
+            {typeof check.latencyMs === 'number' ? (
+              <span className="font-mono-tabular text-caption text-muted">{formatLatency(check.latencyMs)}</span>
+            ) : null}
+            <span className="hidden text-caption text-muted sm:inline">
+              {check.severity === 'critical' ? 'must pass' : 'advice only'}
+            </span>
+            <Chip tone={look.tone}>{look.label}</Chip>
+          </span>
+        </div>
+        {quiet ? null : <p className="mt-0.5 text-small break-words text-mid">{check.detail}</p>}
+        {check.remediation ? (
+          <p
+            className={cn(
+              'mt-2 rounded-lg px-3 py-2 text-small break-words text-ink',
+              check.status === 'fail' ? 'bg-bad-soft' : 'bg-warn-soft',
+            )}
+          >
+            <span className="font-semibold">What to do: </span>
+            {check.remediation}
+          </p>
+        ) : null}
+      </div>
+    </li>
+  );
+}

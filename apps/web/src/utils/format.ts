@@ -158,19 +158,22 @@ export function formatUsdSubtitle(usd: number | null | undefined, decimals?: num
  */
 export function formatModelRate(usd: number | null | undefined): string {
   const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  const abs = Math.abs(safe);
+  const { currency, rate } = getActiveDisplayCurrency();
+  const converted = safe * rate;
+  const abs = Math.abs(converted);
   let decimals = 2;
-  if (Math.round(abs * 10_000) % 10 !== 0) {
-    decimals = 4;
-  } else if (Math.round(abs * 1_000) % 10 !== 0) {
-    decimals = 3;
+  if (currency === 'JPY' || currency === 'IDR') {
+    decimals = abs > 0 && abs < 1 ? 2 : 0;
+  } else if (currency === 'USD' || abs < 1) {
+    if (Math.round(abs * 10_000) % 10 !== 0) {
+      decimals = 4;
+    } else if (Math.round(abs * 1_000) % 10 !== 0) {
+      decimals = 3;
+    }
+  } else if (abs >= 100) {
+    decimals = 0;
   }
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  }).format(safe);
+  return formatDisplayCurrency(safe, { decimals });
 }
 
 export function formatCompactUsd(usd: number | null | undefined): string {
@@ -200,7 +203,7 @@ export function formatSpendPrecise(amount: number | null | undefined): string {
 
 export function pluralize(count: number, singular: string, plural?: string): string {
   const safe = typeof count === 'number' && Number.isFinite(count) ? count : 0;
-  return `${safe} ${safe === 1 ? singular : (plural ?? `${singular}s`)}`;
+  return `${safe.toLocaleString('en-US')} ${safe === 1 ? singular : (plural ?? `${singular}s`)}`;
 }
 
 export function formatTokens(count: number | null | undefined): string {
@@ -403,6 +406,7 @@ export function formatAuthMethodLabel(raw: string | null | undefined): string {
   if (!trimmed) return 'Unknown';
   switch (trimmed.toLowerCase()) {
     case 'phase1_portal':
+    case 'virtual_key':
       return 'Key';
     case 'phase2_broker':
       return 'Secure connection';

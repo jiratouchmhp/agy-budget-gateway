@@ -1,6 +1,9 @@
-import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
+import { Check, Info, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import { cn } from '../utils/cn';
+import { IconTile } from './ui/Chip';
+import type { Tone } from './ui/tones';
 
 export type ToastVariant = 'success' | 'error' | 'warning' | 'info';
 
@@ -18,8 +21,29 @@ interface ToastContextValue {
 
 const ToastContext = createContext<ToastContextValue | null>(null);
 
+const TOAST_LOOK: Record<ToastVariant, { icon: LucideIcon; tone: Tone }> = {
+  success: { icon: Check, tone: 'good' },
+  error: { icon: X, tone: 'bad' },
+  warning: { icon: TriangleAlert, tone: 'warn' },
+  info: { icon: Info, tone: 'blue' },
+};
+
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [dialogOpen, setDialogOpen] = useState(false);
+
+  // Move toasts out of the bottom right while a dialog is open so they do not cover its primary button.
+  useEffect(() => {
+    if (toasts.length === 0) {
+      setDialogOpen(false);
+      return;
+    }
+    const check = () => setDialogOpen(Boolean(document.querySelector('[role="dialog"], [data-toast-clear-bottom]')));
+    check();
+    const obs = new MutationObserver(check);
+    obs.observe(document.body, { childList: true, subtree: true });
+    return () => obs.disconnect();
+  }, [toasts.length > 0]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -33,32 +57,6 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     }, 5200);
   }, []);
 
-  const variantConfig: Record<
-    ToastVariant,
-    { icon: React.ReactNode; barClass: string; iconClass: string }
-  > = {
-    success: {
-      icon: <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
-      barClass: 'border-l-positive',
-      iconClass: 'text-positive',
-    },
-    error: {
-      icon: <XCircle className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
-      barClass: 'border-l-status-blocked',
-      iconClass: 'text-status-blocked',
-    },
-    warning: {
-      icon: <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
-      barClass: 'border-l-status-alert',
-      iconClass: 'text-status-alert',
-    },
-    info: {
-      icon: <Info className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />,
-      barClass: 'border-l-plot',
-      iconClass: 'text-plot',
-    },
-  };
-
   const contextValue = useMemo(
     () => ({ pushToast, dismissToast }),
     [pushToast, dismissToast],
@@ -70,11 +68,14 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       <div
         id="global-toast-region"
         aria-live="polite"
-        className="pointer-events-none fixed inset-x-4 bottom-5 z-50 flex flex-col gap-2 sm:left-auto sm:right-5 sm:w-full sm:max-w-sm"
+        className={cn(
+          'pointer-events-none fixed inset-x-4 z-[70] flex flex-col gap-2 sm:left-auto sm:right-5 sm:w-full sm:max-w-sm',
+          dialogOpen ? 'top-4' : 'bottom-5',
+        )}
       >
         <AnimatePresence initial={false}>
           {toasts.map((t) => {
-            const cfg = variantConfig[t.variant];
+            const look = TOAST_LOOK[t.variant];
             return (
               <motion.div
                 key={t.id}
@@ -83,10 +84,10 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 8, scale: 0.98 }}
                 transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                className={`pointer-events-auto flex items-start gap-3 rounded-xl border border-line border-l-3 ${cfg.barClass} bg-card px-3.5 py-3 shadow-[var(--shadow-popover)]`}
+                className="pointer-events-auto flex items-start gap-3 rounded-2xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]"
               >
-                <span className={`mt-0.5 ${cfg.iconClass}`}>{cfg.icon}</span>
-                <div className="min-w-0 flex-1">
+                <IconTile icon={look.icon} tone={look.tone} size="sm" />
+                <div className="min-w-0 flex-1 self-center">
                   <p className="text-small font-semibold text-ink-primary">{t.title}</p>
                   {t.description ? (
                     <p className="mt-0.5 text-small leading-relaxed text-ink-secondary">
@@ -98,7 +99,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                   type="button"
                   onClick={() => dismissToast(t.id)}
                   aria-label="Dismiss notification"
-                  className="rounded p-1 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                  className="relative grid size-7 shrink-0 place-items-center rounded-lg text-muted transition-colors before:absolute before:-inset-1.5 hover:bg-well hover:text-ink sm:before:hidden"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>

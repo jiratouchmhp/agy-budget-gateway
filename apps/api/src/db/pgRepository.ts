@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import {
+  normalizeToolCategory,
+  TOOL_CATEGORY_SPELLINGS,
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   computeActiveTopupUsd,
@@ -117,6 +119,8 @@ import {
   type UserRole,
   type UserStatus,
   type UserStatusSource,
+  clientSurfaceSpellings,
+  type AdminChangeKind,
 } from '@agy/shared';
 import {
   ATTRIBUTION_KEY_SQL,
@@ -125,6 +129,7 @@ import {
   ATTRIBUTION_WORKFLOW_LIMIT,
   COMPLETED_REQUEST_SQL,
   EXCLUDE_MODEL_CHECKS_SQL,
+  PROTECTED_REQUEST_SQL,
   defaultSourceNameForProvider,
   emptyAttribution,
   listUtcOffsetSteps,
@@ -173,6 +178,35 @@ import {
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
 } from './repository.js';
+import {
+  adminChangeKindClause,
+  adminChangesQuery,
+  mapAdminChangeGroup,
+  findingsQuery,
+  outcomesQuery,
+  recordStampsQuery,
+  spendGroupsQuery,
+  toFindingGroups,
+  toOutcomeGroups,
+  toSpendGroups,
+  toWeekHours,
+  weekHoursQuery,
+  type FindingFilter,
+  type FindingGroupRow,
+  type OutcomeGroupRow,
+  type OutcomeGrouping,
+  type ActiveDeviceGroup,
+  type RecordStamp,
+  type RecordStampSource,
+  type SeriesDialect,
+  type SeriesFilter,
+  type SeriesQuery,
+  type SpendGroupKey,
+  type SpendGroupRow,
+  type WeekHourRow,
+  APP_KEY_SQL,
+  type AdminChangeGroupRow,
+} from './seriesQueries.js';
 
 type PgRow = Record<string, unknown>;
 
@@ -556,8 +590,15 @@ function toDisplayCurrency(raw: unknown): DisplayCurrency {
   return 'USD';
 }
 
-/** PostgreSQL expression for the local day (`YYYY-MM-DD`) or hour (0-23) of `event_ts`. */
-function localTimeSql(part: 'day' | 'hour', timeZone: string | undefined, sinceIso: string): string {
+/**
+ * PostgreSQL expression for the local day (`YYYY-MM-DD`), hour (0-23) or weekday (0 is Monday) of
+ * `event_ts`.
+ */
+function localTimeSql(
+  part: 'day' | 'hour' | 'weekday',
+  timeZone: string | undefined,
+  sinceIso: string,
+): string {
   const steps = listUtcOffsetSteps(timeZone, sinceIso);
   const utcSql = "event_ts AT TIME ZONE 'UTC'";
   const localSql =
@@ -568,10 +609,22 @@ function localTimeSql(part: 'day' | 'hour', timeZone: string | undefined, sinceI
           (iso) => `'${iso}'::timestamptz`,
           (minutes) => String(minutes),
         )}) * INTERVAL '1 minute'`;
-  return part === 'day'
-    ? `TO_CHAR(${localSql}, 'YYYY-MM-DD')`
-    : `EXTRACT(HOUR FROM ${localSql})::int`;
+  if (part === 'day') return `TO_CHAR(${localSql}, 'YYYY-MM-DD')`;
+  return part === 'hour'
+    ? `EXTRACT(HOUR FROM ${localSql})::int`
+    : `(EXTRACT(ISODOW FROM ${localSql})::int - 1)`;
 }
+
+const POSTGRES_SERIES: SeriesDialect = {
+  placeholder: (index, type) => (type === 'timestamp' ? `$${index}::timestamptz` : `$${index}`),
+  localTime: (part, timeZone, sinceIso) => localTimeSql(part, timeZone, sinceIso),
+  hoursSince: (startSeconds) =>
+    `FLOOR((EXTRACT(EPOCH FROM event_ts) - ${startSeconds}) / 3600)::int`,
+  excludeModelChecks: EXCLUDE_MODEL_CHECKS_SQL,
+  protectedRequest: PROTECTED_REQUEST_SQL,
+  percentile: (column, pct) => `PERCENTILE_DISC(${pct / 100}) WITHIN GROUP (ORDER BY ${column})`,
+  contains: (col, needle) => `POSITION(${needle} IN ${col}) > 0`,
+};
 
 function mapOpsRow(r: PgRow): OpsSettings {
   return {
@@ -1008,7 +1061,7 @@ function mapToolUsageRow(r: PgRow): ToolUsageEvent {
     authMethod: toNullStr(r.auth_method),
     servedModel: toNullStr(r.served_model),
     toolName: String(r.tool_name ?? 'unknown_tool'),
-    toolCategory: String(r.tool_category ?? 'other') as ToolCategory,
+    toolCategory: normalizeToolCategory(String(r.tool_category ?? '')),
     mcpServer: toNullStr(r.mcp_server),
     stepType: toNullStr(r.step_type),
     status: String(r.status ?? 'DONE') as ToolExecutionStatus,
@@ -2238,6 +2291,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       );
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS decision_note TEXT;
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS approved_usd NUMERIC(14, 4);
 
       CREATE TABLE IF NOT EXISTS finops_events (
         event_id             TEXT PRIMARY KEY,
@@ -4274,6 +4328,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       scopeId,
       scopeName,
       requestedUsd: toNum(r.requested_usd),
+      approvedUsd:
+        r.approved_usd === null || r.approved_usd === undefined ? null : toNum(r.approved_usd),
       durationDays: toNum(r.duration_days, 7),
       justification: String(r.justification),
       status: (() => {
@@ -4399,12 +4455,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       decisionNote: string | null;
       decidedAt: string;
       expiresAt: string | null;
+      approvedUsd?: number | null;
     },
   ): Promise<TopUpRequest | null> {
     const res = await this.query(
       `UPDATE topup_requests
        SET status = $1, approver_email = $2, decision_note = $3,
-           decided_at = $4::timestamptz, expires_at = $5::timestamptz
+           decided_at = $4::timestamptz, expires_at = $5::timestamptz, approved_usd = $7
        WHERE request_id::text = $6 AND status = 'pending'
        RETURNING request_id`,
       [
@@ -4414,6 +4471,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.decidedAt,
         input.expiresAt,
         requestId,
+        input.approvedUsd ?? null,
       ],
     );
     if (!res.rowCount) return null;
@@ -4435,6 +4493,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         return null;
       }
 
+      const grantedUsd = existing.approvedUsd ?? existing.requestedUsd;
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const cleanReason =
@@ -4492,12 +4551,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
             let matchIdx = priorGrants.findIndex(
               (g) =>
                 !g.requestId &&
-                Math.abs(g.amountUsd - existing.requestedUsd) < 0.0001 &&
+                Math.abs(g.amountUsd - grantedUsd) < 0.0001 &&
                 (!existing.expiresAt || g.expiresAt === existing.expiresAt),
             );
             if (matchIdx === -1) {
               matchIdx = priorGrants.findIndex(
-                (g) => Math.abs(g.amountUsd - existing.requestedUsd) < 0.0001,
+                (g) => Math.abs(g.amountUsd - grantedUsd) < 0.0001,
               );
             }
             if (matchIdx !== -1) {
@@ -4505,8 +4564,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               nextGrants = priorGrants.filter((_, idx) => idx !== matchIdx);
             } else {
               const totalPrior = priorGrants.reduce((sum, g) => sum + g.amountUsd, 0);
-              const remainder = Number(Math.max(0, totalPrior - existing.requestedUsd).toFixed(4));
-              revokedGrantUsd = Number(Math.min(totalPrior, existing.requestedUsd).toFixed(4));
+              const remainder = Number(Math.max(0, totalPrior - grantedUsd).toFixed(4));
+              revokedGrantUsd = Number(Math.min(totalPrior, grantedUsd).toFixed(4));
               nextGrants =
                 remainder > 0 && policy.tempTopupExpiresAt
                   ? [{ amountUsd: remainder, expiresAt: policy.tempTopupExpiresAt }]
@@ -6020,6 +6079,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       return `$${args.length}`;
     };
 
+    if (filter.untilIso) clauses.push(`event_ts < ${addParam(filter.untilIso)}::timestamptz`);
     if (filter.orgId) clauses.push(`org_id = ${addParam(filter.orgId)}`);
     if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
     if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
@@ -6029,7 +6089,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
     }
     if (filter.clientSurface) {
-      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+      clauses.push(
+        `${APP_KEY_SQL} IN (${clientSurfaceSpellings(filter.clientSurface).map((s) => addParam(s)).join(', ')})`,
+      );
     }
 
     const res = await this.query(
@@ -6078,12 +6140,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async getEfficiencyAndFrictionSignals(
     filter: UsageAnalyticsFilter,
   ): Promise<EfficiencySignalRow[]> {
-    const clauses: string[] = ['event_ts >= $1::timestamptz'];
+    const clauses: string[] = ['event_ts >= $1::timestamptz', EXCLUDE_MODEL_CHECKS_SQL];
     const args: unknown[] = [filter.sinceIso];
     const addParam = (val: unknown): string => {
       args.push(val);
       return `$${args.length}`;
     };
+    if (filter.untilIso) clauses.push(`event_ts < ${addParam(filter.untilIso)}::timestamptz`);
     if (filter.orgId) clauses.push(`org_id = ${addParam(filter.orgId)}`);
     if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
     if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
@@ -6093,7 +6156,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
     }
     if (filter.clientSurface) {
-      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+      clauses.push(
+        `${APP_KEY_SQL} IN (${clientSurfaceSpellings(filter.clientSurface).map((s) => addParam(s)).join(', ')})`,
+      );
     }
 
     const res = await this.query(
@@ -6105,6 +6170,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               COALESCE(SUM(estimated_usd) FILTER (WHERE COALESCE(input_tokens, 0) > 200000), 0)::double precision AS over_200k_usd,
               COUNT(*) FILTER (WHERE COALESCE(input_tokens, 0) > 272000)::int AS over_272k_reqs,
               COALESCE(SUM(estimated_usd) FILTER (WHERE COALESCE(input_tokens, 0) > 272000), 0)::double precision AS over_272k_usd,
+              COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
               COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 400)::int AS s400,
               COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 403)::int AS s403,
               COUNT(*) FILTER (WHERE COALESCE(http_status, 200) = 429 OR (budget_action = 'BLOCK' AND COALESCE(http_status, 200) < 400))::int AS s429,
@@ -6127,6 +6193,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       over200kUsd: toNum(r.over_200k_usd),
       over272kRequests: Math.round(toNum(r.over_272k_reqs)),
       over272kUsd: toNum(r.over_272k_usd),
+      totalUsd: toNum(r.total_usd),
       status400Count: Math.round(toNum(r.s400)),
       status403Count: Math.round(toNum(r.s403)),
       status429Count: Math.round(toNum(r.s429)),
@@ -6146,6 +6213,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       args.push(val);
       return `$${args.length}`;
     };
+    if (filter.untilIso) clauses.push(`event_ts < ${addParam(filter.untilIso)}::timestamptz`);
     if (filter.orgId) clauses.push(`org_id = ${addParam(filter.orgId)}`);
     if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
     if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
@@ -6155,7 +6223,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
     }
     if (filter.clientSurface) {
-      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+      clauses.push(
+        `${APP_KEY_SQL} IN (${clientSurfaceSpellings(filter.clientSurface).map((s) => addParam(s)).join(', ')})`,
+      );
     }
 
     const minUsdParam = addParam(thresholds.minHourlyUsd);
@@ -6201,6 +6271,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async getHourlyDemandSeries(
     filter: UsageAnalyticsFilter,
     timeZone?: string,
+    includeServedModel?: (servedModel: string) => boolean,
   ): Promise<HourlyDemandPoint[]> {
     const clauses: string[] = ['event_ts >= $1::timestamptz', EXCLUDE_MODEL_CHECKS_SQL];
     const args: unknown[] = [filter.sinceIso];
@@ -6209,6 +6280,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       return `$${args.length}`;
     };
 
+    if (filter.untilIso) clauses.push(`event_ts < ${addParam(filter.untilIso)}::timestamptz`);
     if (filter.orgId) clauses.push(`org_id = ${addParam(filter.orgId)}`);
     if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
     if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
@@ -6218,27 +6290,38 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
     }
     if (filter.clientSurface) {
-      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+      clauses.push(
+        `${APP_KEY_SQL} IN (${clientSurfaceSpellings(filter.clientSurface).map((s) => addParam(s)).join(', ')})`,
+      );
     }
 
-    const res = await this.query(
-      `SELECT ${localTimeSql('hour', timeZone, filter.sinceIso)} AS hr,
-              COUNT(*)::int AS req_count,
-              COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
-              COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0)::bigint AS total_tokens
-       FROM finops_events
-       WHERE ${clauses.join(' AND ')}
-       GROUP BY 1`,
-      args,
-    );
+    const sql = includeServedModel
+      ? `SELECT ${localTimeSql('hour', timeZone, filter.sinceIso)} AS hr,
+                served_model,
+                COUNT(*)::int AS req_count,
+                COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
+                COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0)::bigint AS total_tokens
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY 1, 2`
+      : `SELECT ${localTimeSql('hour', timeZone, filter.sinceIso)} AS hr,
+                COUNT(*)::int AS req_count,
+                COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
+                COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0)::bigint AS total_tokens
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY 1`;
+    const res = await this.query(sql, args);
 
     const byHour = new Map<number, { requests: number; usd: number; tokens: number }>();
     for (const r of res.rows) {
+      if (includeServedModel && !includeServedModel(String(r.served_model ?? ''))) continue;
       const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+      const prev = byHour.get(hr) ?? { requests: 0, usd: 0, tokens: 0 };
       byHour.set(hr, {
-        requests: toNum(r.req_count),
-        usd: Number(toNum(r.total_usd).toFixed(4)),
-        tokens: Math.round(toNum(r.total_tokens)),
+        requests: prev.requests + toNum(r.req_count),
+        usd: Number((prev.usd + toNum(r.total_usd)).toFixed(4)),
+        tokens: prev.tokens + Math.round(toNum(r.total_tokens)),
       });
     }
 
@@ -6275,7 +6358,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
     }
     if (filter.clientSurface) {
-      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+      clauses.push(
+        `${APP_KEY_SQL} IN (${clientSurfaceSpellings(filter.clientSurface).map((s) => addParam(s)).join(', ')})`,
+      );
     }
     if (includeServedModel) {
       const res = await this.query(
@@ -6342,6 +6427,120 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     );
   }
 
+  // Charts
+  private async runSeries(query: SeriesQuery): Promise<PgRow[]> {
+    const res = await this.query(
+      query.sql,
+      query.params.map((p) => p.value),
+    );
+    return res.rows;
+  }
+
+  public async getSpendGroups(
+    filter: SeriesFilter,
+    groupBy: readonly SpendGroupKey[],
+    timeZone?: string,
+  ): Promise<SpendGroupRow[]> {
+    return toSpendGroups(
+      await this.runSeries(
+        spendGroupsQuery(POSTGRES_SERIES, 'finops_events', filter, groupBy, timeZone),
+      ),
+    );
+  }
+
+  public async getOutcomeGroups(
+    filter: SeriesFilter,
+    grouping: OutcomeGrouping,
+    timeZone?: string,
+  ): Promise<OutcomeGroupRow[]> {
+    return toOutcomeGroups(
+      await this.runSeries(
+        outcomesQuery(POSTGRES_SERIES, 'finops_events', filter, grouping, timeZone),
+      ),
+    );
+  }
+
+  public async getWeekHours(filter: SeriesFilter, timeZone?: string): Promise<WeekHourRow[]> {
+    return toWeekHours(
+      await this.runSeries(weekHoursQuery(POSTGRES_SERIES, 'finops_events', filter, timeZone)),
+    );
+  }
+
+  public async getFindingGroups(
+    filter: FindingFilter,
+    timeZone?: string,
+  ): Promise<FindingGroupRow[]> {
+    return toFindingGroups(
+      await this.runSeries(
+        findingsQuery(
+          POSTGRES_SERIES,
+          'soc_audit_events',
+          'detected_findings_json::text',
+          filter,
+          timeZone,
+        ),
+      ),
+    );
+  }
+
+  public async getAdminChangeGroups(
+    filter: { sinceIso: string; untilIso: string; buId?: string },
+    timeZone?: string,
+  ): Promise<AdminChangeGroupRow[]> {
+    const rows = await this.runSeries(adminChangesQuery(POSTGRES_SERIES, filter, timeZone));
+    return rows.map(mapAdminChangeGroup);
+  }
+
+  public async listRecordStamps(
+    source: RecordStampSource,
+    filter: { sinceIso: string; untilIso: string },
+  ): Promise<RecordStamp[]> {
+    const rows = await this.runSeries(recordStampsQuery(POSTGRES_SERIES, source, filter));
+    return rows.map((r) => ({
+      id: String(r.id),
+      eventTs: toIso(r.event_ts),
+      scopeType: String(r.scope_type),
+      scopeId: String(r.scope_id),
+      userEmail: toNullStr(r.user_email),
+    }));
+  }
+
+  public async countActiveDevices(
+    seenSince: { day: string; week: string; month: string },
+    filter?: { buId?: string; teamId?: string },
+  ): Promise<ActiveDeviceGroup[]> {
+    const clauses = ["d.status = 'active'"];
+    const args: unknown[] = [seenSince.day, seenSince.week, seenSince.month];
+    if (filter?.buId) {
+      args.push(filter.buId);
+      clauses.push(`u.bu_id = $${args.length}`);
+    }
+    if (filter?.teamId) {
+      args.push(filter.teamId);
+      clauses.push(`u.team_id = $${args.length}`);
+    }
+    const res = await this.query(
+      `SELECT LOWER(d.os) AS os, d.client_version AS client_version,
+              CASE WHEN d.last_seen_at >= $1::timestamptz THEN 'day'
+                   WHEN d.last_seen_at >= $2::timestamptz THEN 'week'
+                   WHEN d.last_seen_at >= $3::timestamptz THEN 'month'
+                   ELSE 'older' END AS last_seen,
+              COUNT(*)::int AS device_count
+       FROM enrolled_devices d
+       LEFT JOIN users u ON u.user_id = d.user_id
+       WHERE ${clauses.join(' AND ')}
+       GROUP BY 1, 2, 3
+       ORDER BY device_count DESC, 1, 2, 3`,
+      args,
+    );
+    return res.rows.map((r) => ({
+      os: String(r.os),
+      version: String(r.client_version ?? ''),
+      lastSeen: String(r.last_seen) as ActiveDeviceGroup['lastSeen'],
+      count: toNum(r.device_count),
+    }));
+  }
+
   // Plane B SOC Audit Events
   public async insertSocAuditEvent(event: SocAuditEvent): Promise<void> {
     await this.query(
@@ -6373,6 +6572,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async listSocAuditEvents(filter?: {
     buId?: string;
     verdict?: ModelArmorVerdict;
+    triageStatus?: SocTriageStatus;
     search?: string;
     fromIso?: string;
     toIso?: string;
@@ -6390,6 +6590,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.verdict) {
       params.push(filter.verdict);
       clauses.push(`model_armor_verdict = $${params.length}`);
+    }
+    if (filter?.triageStatus === 'open') {
+      clauses.push(`audit_id NOT IN (SELECT audit_id FROM soc_case_triage WHERE triage_status <> 'open')`);
+    } else if (filter?.triageStatus) {
+      params.push(filter.triageStatus);
+      clauses.push(`audit_id IN (SELECT audit_id FROM soc_case_triage WHERE triage_status = $${params.length})`);
     }
     if (filter?.fromIso) {
       params.push(filter.fromIso);
@@ -6503,6 +6709,25 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [cutoffIso],
     );
     return res.rowCount ?? 0;
+  }
+
+  public async listSocTriageIds(
+    statuses: readonly SocTriageStatus[],
+    options?: { sinceIso?: string; limit?: number },
+  ): Promise<string[]> {
+    const clauses = ['triage_status = ANY($1::text[])'];
+    const args: unknown[] = [[...statuses]];
+    if (options?.sinceIso) {
+      args.push(options.sinceIso);
+      clauses.push(`updated_at >= $${args.length}::timestamptz`);
+    }
+    const limitSql =
+      options?.limit && options.limit > 0 ? ` ORDER BY updated_at DESC LIMIT ${Math.floor(options.limit)}` : '';
+    const res = await this.query(
+      `SELECT audit_id FROM soc_case_triage WHERE ${clauses.join(' AND ')}${limitSql}`,
+      args,
+    );
+    return res.rows.map((r) => String(r.audit_id));
   }
 
   public async getSocTriageMap(auditIds: string[]): Promise<Map<string, SocCaseTriage>> {
@@ -6891,6 +7116,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async listAdminAuditEvents(filter?: {
     action?: string;
+    kind?: AdminChangeKind;
     actorEmail?: string;
     buId?: string;
     search?: string;
@@ -6905,6 +7131,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.action);
       clauses.push(`action = $${params.length}`);
     }
+    if (filter?.kind) clauses.push(adminChangeKindClause(filter.kind));
     if (filter?.actorEmail) {
       params.push(filter.actorEmail.toLowerCase());
       clauses.push(`LOWER(actor_email) = $${params.length}`);
@@ -7188,7 +7415,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.toIso);
       clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
-    if (filter?.toolCategory) add('tool_category =', filter.toolCategory);
+    if (filter?.toolCategory) {
+      params.push([...TOOL_CATEGORY_SPELLINGS[filter.toolCategory]]);
+      clauses.push(`LOWER(tool_category) = ANY($${params.length}::text[])`);
+    }
     if (filter?.mcpServer) {
       params.push(filter.mcpServer);
       clauses.push(`LOWER(COALESCE(mcp_server, '')) = LOWER($${params.length})`);

@@ -1515,12 +1515,13 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     );
     const fetchSinceIso = [sinceIso, monthStartIso, forecastSinceIso].sort()[0];
 
-    const [tree, catalog, allActiveUsers, existingClosure] = await Promise.all([
+    const [tree, catalog, allOrgUsers, existingClosure] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser: auth.authUser }),
       services.repo.listModels(),
-      services.repo.listUsers({ status: 'active' }),
+      services.repo.listUsers(),
       services.repo.getBillingPeriodClosure(targetBillingMonth),
     ]);
+    const allActiveUsers = allOrgUsers.filter((u) => u.status === 'active');
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
@@ -1570,20 +1571,21 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     const effectiveBudgetUsd =
       scopeNode && !scopeMonthlyUncapped ? scopeNode.effectiveLimitUsd : null;
 
-    const scopedUsers = allActiveUsers.filter((u) =>
+    const scopedAllUsers = allOrgUsers.filter((u) =>
       scopeType === 'team'
         ? u.teamId === scopeId
         : scopeType === 'bu'
           ? u.buId === scopeId
           : true,
     );
+    const scopedUsers = scopedAllUsers.filter((u) => u.status === 'active');
     const scopedUserIds = new Set(scopedUsers.map((u) => u.userId));
 
     const [unified, commitmentsRes, periodSnapshot] = await Promise.all([
       fetchUnifiedTelemetry({
         services,
         opsSettings,
-        users: scopedUsers,
+        users: scopedAllUsers,
         catalog,
         primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
         source: 'all',

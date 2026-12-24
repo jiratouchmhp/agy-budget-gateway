@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { ModelCatalogEntry, PaginatedUsersResponse } from '@agy/shared';
 import { Search, X } from 'lucide-react';
 import { getModels, getPaginatedUsers } from '../api/client';
@@ -7,12 +8,18 @@ import { MENU, PAGES, allowedViews, canOpenPage, type PageId, type RouteInput } 
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
 import { formatProviderLabel, formatSpendPrecise } from '../utils/format';
+import { PAGE_ICONS } from './pageIcons';
+import { IconTile } from './ui/Chip';
+import { colorFor } from './ui/colors';
+import { Face, VendorMark } from './ui/Face';
+import { useClosingCopy } from './ui/motion';
 
 interface Result {
   id: string;
   title: string;
   detail: string;
   aside?: string;
+  mark: ReactNode;
   to: RouteInput;
 }
 
@@ -53,8 +60,20 @@ const PAGE_WORDS: Partial<Record<string, string>> = {
   'settings/workstations': 'device broker mtls',
 };
 
+function unitMark(id: string): ReactNode {
+  return (
+    <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-well">
+      <span style={{ background: colorFor('unit', id) }} className="size-[9px] rounded-[3px]" />
+    </span>
+  );
+}
+
 /** Find a page, person, team or model. People are searched on the server, so any directory size works. */
 export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return open ? createPortal(<SearchPanel onClose={onClose} />, document.body) : null;
+}
+
+function SearchPanel({ onClose }: { onClose: () => void }) {
   const { navigate } = useRouter();
   const { access, tree } = useSession();
   const [query, setQuery] = useState('');
@@ -62,18 +81,17 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
   const [searching, setSearching] = useState(false);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [selected, setSelected] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const listId = useId();
   const q = query.trim().toLowerCase();
 
+  useClosingCopy(rootRef);
   const canSearchPeople = canOpenPage('costs', access);
 
   useEffect(() => {
-    if (!open) return;
     const before = document.activeElement as HTMLElement | null;
-    setQuery('');
-    setSelected(0);
     inputRef.current?.focus();
     if (canOpenPage('models', access)) {
       getModels()
@@ -83,10 +101,10 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
       setModels([]);
     }
     return () => before?.focus?.();
-  }, [open, access]);
+  }, [access]);
 
   useEffect(() => {
-    if (!open || !canSearchPeople || q.length < 2) {
+    if (!canSearchPeople || q.length < 2) {
       setPeople(null);
       setSearching(false);
       return;
@@ -103,7 +121,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
       current = false;
       window.clearTimeout(timer);
     };
-  }, [open, q]);
+  }, [canSearchPeople, q]);
 
   const groups = useMemo<ResultGroup[]>(() => {
     const has = (...parts: Array<string | null | undefined>) =>
@@ -115,14 +133,16 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
       .flatMap<Result>((page) => {
         const spec = PAGES[page];
         const views = allowedViews(page, access);
+        const mark = <IconTile icon={PAGE_ICONS[page]} tone="plain" size="sm" />;
         const rows: Result[] = [
-          { id: `page:${page}`, title: spec.label, detail: '', to: { page } },
+          { id: `page:${page}`, title: spec.label, detail: '', mark, to: { page } },
           ...views
             .filter((v) => v.id !== spec.views[0]?.id)
             .map((v) => ({
               id: `page:${page}/${v.id}`,
               title: v.label,
               detail: spec.label,
+              mark,
               to: { page, view: v.id },
             })),
         ];
@@ -140,6 +160,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
           id: `bu:${u.buId}`,
           title: u.name,
           detail: 'Business unit',
+          mark: unitMark(u.buId),
           aside: formatSpendPrecise(u.monthlySpendUsd),
           to: { page: 'costs' as const, params: { scopeType: 'bu', scopeId: u.buId } },
         })),
@@ -150,6 +171,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
             id: `team:${t.teamId}`,
             title: t.name,
             detail: `Team in ${u.name}`,
+            mark: unitMark(t.teamId),
             aside: formatSpendPrecise(t.monthlySpendUsd),
             to: { page: 'costs' as const, params: { scopeType: 'team', scopeId: t.teamId } },
           })),
@@ -164,6 +186,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
           id: `user:${u.userId}`,
           title: u.displayName,
           detail: `${u.email} · ${u.teamName}`,
+          mark: <Face name={u.displayName} size={28} />,
           aside: formatSpendPrecise(u.monthlySpendUsd),
           to: { page: 'costs' as const, params: { scopeType: 'user', scopeId: u.userId } },
         })),
@@ -179,6 +202,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
                 id: `model:${m.modelId}`,
                 title: m.displayName,
                 detail: formatProviderLabel(m.provider),
+                mark: <VendorMark provider={m.provider} />,
                 to: { page: 'models' as const, params: { q: m.modelId } },
               }))
           : [],
@@ -193,8 +217,6 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
   useEffect(() => {
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [at, groups]);
-
-  if (!open) return null;
 
   function choose(result: Result | undefined) {
     if (!result) return;
@@ -222,7 +244,8 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-ink/25 px-4 pt-[10vh] dark:bg-black/60"
+      ref={rootRef}
+      className="anim-scrim fixed inset-0 z-50 flex items-start justify-center bg-scrim px-4 pt-[10vh]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -232,7 +255,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
         aria-modal="true"
         aria-label="Search"
         data-testid="command-search-modal"
-        className="w-full max-w-xl overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-floating)]"
+        className="anim-pop w-full max-w-xl overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--shadow-floating)]"
       >
         <div className="flex h-13 items-center gap-3 border-b border-line px-4">
           <Search className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
@@ -254,7 +277,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
             type="button"
             onClick={onClose}
             aria-label="Close search"
-            className="grid size-9 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+            className="grid size-9 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-well hover:text-ink"
           >
             <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -275,11 +298,12 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
                     onMouseMove={() => index !== at && setSelected(index)}
                     onClick={() => choose(r)}
                     className={cn(
-                      'flex cursor-pointer items-baseline justify-between gap-4 rounded-lg px-2.5 py-2',
-                      index === at && 'bg-well',
+                      'flex cursor-pointer items-center gap-3 rounded-[10px] px-2.5 py-1.5',
+                      index === at && 'bg-accent-subtle',
                     )}
                   >
-                    <span className="min-w-0 truncate text-body text-ink" title={r.detail ? `${r.title} · ${r.detail}` : r.title}>
+                    <span aria-hidden="true">{r.mark}</span>
+                    <span className="min-w-0 flex-1 truncate text-body text-ink" title={r.detail ? `${r.title} · ${r.detail}` : r.title}>
                       {r.title}
                       {r.detail ? <span className="ml-2 text-small text-muted">{r.detail}</span> : null}
                     </span>
@@ -303,6 +327,18 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
             </p>
           ) : null}
         </div>
+        <p aria-hidden="true" className="hidden items-center gap-4 border-t border-line bg-paper/60 px-4 py-2 text-caption text-muted sm:flex">
+          {[
+            ['↑↓', 'Move'],
+            ['↵', 'Open'],
+            ['Esc', 'Close'],
+          ].map(([key, what]) => (
+            <span key={key} className="flex items-center gap-1.5">
+              <kbd className="rounded-[5px] border border-line bg-card px-[5px] leading-[18px]">{key}</kbd>
+              {what}
+            </span>
+          ))}
+        </p>
       </div>
     </div>
   );

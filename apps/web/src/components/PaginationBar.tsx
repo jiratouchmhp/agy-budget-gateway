@@ -23,7 +23,7 @@ export function PaginationBar({
   const to = Math.min(page * pageSize, total);
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-card px-5 py-3 text-small text-mid">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-b-[inherit] border-t border-line bg-card px-4 py-2.5 text-small text-mid">
       <span className="font-mono-tabular">
         Showing <strong className="font-semibold text-ink">{from.toLocaleString('en-US')}</strong>–
         <strong className="font-semibold text-ink">{to.toLocaleString('en-US')}</strong> of{' '}
@@ -39,7 +39,7 @@ export function PaginationBar({
               aria-label="Rows per page"
               value={pageSize}
               onChange={(e) => onPageSizeChange(Number(e.target.value))}
-              className="h-10 sm:h-8 rounded-lg border border-line bg-card px-2 font-mono-tabular text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+              className="h-10 rounded-[9px] border border-line bg-card px-2.5 font-mono-tabular text-small text-ink transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:h-[30px]"
             >
               <option value={25}>25</option>
               <option value={50}>50</option>
@@ -54,12 +54,12 @@ export function PaginationBar({
             disabled={page <= 1}
             onClick={() => onPageChange(Math.max(1, page - 1))}
             aria-label="Previous page"
-            className="inline-flex h-10 sm:h-8 items-center gap-1 rounded-lg border border-line bg-card px-2.5 text-small font-medium text-ink transition-colors hover:bg-well focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 disabled:cursor-not-allowed disabled:opacity-45"
+            className="ledger-btn-secondary ledger-btn-sm max-sm:min-w-10"
           >
             <ChevronLeft className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Previous
+            <span className="max-sm:sr-only">Previous</span>
           </button>
-          <span className="px-2 font-mono-tabular text-small text-mid">
+          <span className="px-2 font-mono-tabular text-small whitespace-nowrap text-mid">
             {page} / {Math.max(1, totalPages)}
           </span>
           <button
@@ -67,9 +67,9 @@ export function PaginationBar({
             disabled={page >= totalPages}
             onClick={() => onPageChange(Math.min(totalPages, page + 1))}
             aria-label="Next page"
-            className="inline-flex h-10 sm:h-8 items-center gap-1 rounded-lg border border-line bg-card px-2.5 text-small font-medium text-ink transition-colors hover:bg-well focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 disabled:cursor-not-allowed disabled:opacity-45"
+            className="ledger-btn-secondary ledger-btn-sm max-sm:min-w-10"
           >
-            Next
+            <span className="max-sm:sr-only">Next</span>
             <ChevronRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           </button>
         </div>

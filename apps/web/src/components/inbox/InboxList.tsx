@@ -1,6 +1,7 @@
 import { useRef, type KeyboardEvent } from 'react';
 import type { InboxItem } from '@agy/shared';
 import { cn } from '../../utils/cn';
+import { ItemMark } from './kinds';
 
 export interface InboxListProps {
   items: readonly InboxItem[];
@@ -61,16 +62,13 @@ export function InboxList({
   }
 
   return (
-    <div className="min-w-0">
-      <ul
-        aria-label="Waiting items"
-        className="divide-y divide-line border-b border-line"
-      >
+    <div className="flex min-w-0 flex-1 flex-col">
+      <ul aria-label="Waiting items">
         {items.map((item, idx) => {
           const isSelected = item.id === selectedId;
           const age = formatCompactAge(item.openedAt);
           return (
-            <li key={item.id}>
+            <li key={item.id} className="border-line not-last:border-b">
               <button
                 ref={(el) => {
                   btnRefs.current[idx] = el;
@@ -81,32 +79,24 @@ export function InboxList({
                 onClick={() => onSelect(item.id)}
                 onKeyDown={(e) => handleKeyDown(e, idx)}
                 className={cn(
-                  'flex w-full items-start justify-between gap-4 px-3.5 py-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40',
-                  isSelected
-                    ? 'bg-accent-subtle text-ink'
-                    : 'bg-transparent text-ink hover:bg-well/60',
+                  'my-1 flex w-full items-center gap-3 rounded-xl px-2 py-2.5 text-left transition-colors focus-visible:-outline-offset-2',
+                  isSelected ? 'bg-accent-subtle' : 'hover:bg-row-hover',
                 )}
               >
-                <div className="min-w-0 flex-1">
-                  <p className="text-body font-semibold text-ink">{item.title}</p>
-                  <p className="mt-0.5 text-small text-mid">
-                    {item.detail}
-                    {item.urgent ? (
-                      <span className="ml-2 inline-flex items-center gap-1 text-caption font-medium text-status-blocked">
-                        <span
-                          aria-hidden="true"
-                          className="inline-block size-1.5 rounded-full bg-status-blocked"
-                        />
-                        Urgent
-                      </span>
-                    ) : null}
-                  </p>
-                </div>
-                {age ? (
-                  <span className="shrink-0 pt-0.5 font-mono-tabular text-small text-muted whitespace-nowrap">
-                    {age}
-                  </span>
-                ) : null}
+                <ItemMark item={item} />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-body font-semibold text-ink">{item.title}</span>
+                  <span className="block text-small text-mid">{item.detail}</span>
+                </span>
+                <span className="flex shrink-0 flex-col items-end text-caption text-muted">
+                  {age ? <span className="font-mono-tabular whitespace-nowrap">{age}</span> : null}
+                  {item.urgent ? (
+                    <span className="flex items-center gap-1.5 font-medium text-bad">
+                      <span aria-hidden="true" className="size-[7px] rounded-full bg-bad-fill" />
+                      Urgent
+                    </span>
+                  ) : null}
+                </span>
               </button>
             </li>
           );
@@ -114,16 +104,16 @@ export function InboxList({
       </ul>
 
       {totalPages > 1 ? (
-        <div className="mt-3 flex items-center justify-between gap-3 px-1">
+        <div className="mt-auto flex items-center justify-between gap-3 border-t border-line px-2 pt-3 pb-2">
           <p className="text-small text-muted font-mono-tabular">
-            Page {page} of {totalPages} ({total.toLocaleString('en-US')} total)
+            {page} / {totalPages} · {total.toLocaleString('en-US')}
           </p>
           <div className="flex items-center gap-2">
             <button
               type="button"
               disabled={page <= 1}
               onClick={() => onPageChange(page - 1)}
-              className="ledger-btn-secondary"
+              className="ledger-btn-secondary ledger-btn-sm"
             >
               Previous
             </button>
@@ -131,7 +121,7 @@ export function InboxList({
               type="button"
               disabled={page >= totalPages}
               onClick={() => onPageChange(page + 1)}
-              className="ledger-btn-secondary"
+              className="ledger-btn-secondary ledger-btn-sm"
             >
               Next
             </button>

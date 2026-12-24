@@ -4,9 +4,10 @@ import type { InboxKind } from '@agy/shared';
 import {
   InboxHttpError,
   closeInboxItem,
+  closeRoutineFindings,
   getInboxItemDetail,
   listInbox,
-} from '../services/inbox.js';
+} from '../services/inbox/index.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -34,6 +35,10 @@ const InboxCloseBodySchema = z.object({
     .union([z.literal(''), z.null(), z.string().trim().max(1000)])
     .transform((val) => (typeof val === 'string' && val.length > 0 ? val : undefined))
     .optional(),
+});
+
+const InboxCloseRoutineBodySchema = InboxCloseBodySchema.pick({ note: true }).extend({
+  seenAt: z.iso.datetime({ offset: true }),
 });
 
 export function registerInboxRoutes(app: FastifyInstance, services: AppServices): void {
@@ -120,6 +125,31 @@ export function registerInboxRoutes(app: FastifyInstance, services: AppServices)
           error: err.message,
           code: err.code,
         });
+      }
+      throw err;
+    }
+  });
+
+  // Close every masked-secret finding on the person's list together. Never blocked attacks, requests or alerts.
+  app.post('/api/v1/inbox/close-routine', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    const input = parseOrReply(InboxCloseRoutineBodySchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    try {
+      const result = await closeRoutineFindings(services, {
+        authUser,
+        actorEmail: resolveActorEmail(req, 'ops-admin@enterprise.local'),
+        seenAt: input.seenAt,
+        note: input.note,
+      });
+      if (result.audit) {
+        await recordAdminAudit(services, req, { action: 'inbox.close_routine', ...result.audit, buId: result.audit.buId ?? null });
+      }
+      return result.response;
+    } catch (err) {
+      if (err instanceof InboxHttpError) {
+        return reply.code(err.statusCode).send({ error: err.message, code: err.code });
       }
       throw err;
     }

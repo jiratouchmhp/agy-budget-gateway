@@ -2,77 +2,54 @@ import { useMemo, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { ModelCatalog } from '../components/models/ModelCatalog';
 import { ModelTest } from '../components/models/ModelTest';
-import { ProviderCredentialsTab } from '../components/models/ProviderCredentialsTab';
-import { PageHeader, ViewTabs } from '../components/ui/Page';
+import { ProviderKeys } from '../components/models/ProviderKeys';
+import { ViewTabs } from '../components/ui/Page';
+import { PageBar } from '../components/ui/PageBar';
 import { useRoute } from '../router';
 import { activeView, allowedViews } from '../routes';
 import { useSession } from '../session';
 
-const VIEW_LEDE: Record<string, string> = {
-  catalog: 'Which models people can use, what each costs, and what happens on error or low budget.',
-  credentials: 'Connected providers and keys for models hosted outside Google Cloud.',
-  test: 'Send a real request to check the answer, exact cost, budget rules, and prompt protection.',
-};
-
 export function ModelsPage() {
   const { route } = useRoute();
   const { access, can, capabilities } = useSession();
-
   const view = activeView(route) ?? 'catalog';
   const views = useMemo(() => allowedViews('models', access), [access]);
+  const [adding, setAdding] = useState<'model' | 'key' | null>(null);
 
-  const [addModelOpen, setAddModelOpen] = useState(false);
-  const [addKeyOpen, setAddKeyOpen] = useState(false);
-
-  const primaryAction =
-    view === 'catalog' && can.canManageModelsAndVault ? (
-      <button
-        type="button"
-        id="btn-onboard-model"
-        data-testid="btn-onboard-model"
-        onClick={() => setAddModelOpen(true)}
-        className="ledger-btn-primary"
-      >
-        <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-        Add model
-      </button>
-    ) : view === 'credentials' && can.canManageModelsAndVault ? (
-      <button
-        type="button"
-        id="btn-add-external-credential"
-        data-testid="btn-add-external-credential"
-        onClick={() => setAddKeyOpen(true)}
-        className="ledger-btn-primary"
-      >
-        <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-        Add provider key
-      </button>
-    ) : null;
+  const action = (id: string, label: string, what: 'model' | 'key') => (
+    <button type="button" id={id} data-testid={id} onClick={() => setAdding(what)} className="ledger-btn-primary">
+      <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+      {label}
+    </button>
+  );
 
   return (
-    <div className="space-y-6" data-testid="models-page">
-      <PageHeader
+    <div className="space-y-[18px]" data-testid="models-page">
+      <PageBar
         title="Models"
-        lede={VIEW_LEDE[view] ?? VIEW_LEDE.catalog}
-        actions={primaryAction}
+        actions={
+          !can.canManageModelsAndVault
+            ? null
+            : view === 'catalog'
+              ? action('btn-onboard-model', 'Add model', 'model')
+              : view === 'credentials'
+                ? action('btn-add-external-credential', 'Add provider key', 'key')
+                : null
+        }
       />
       <ViewTabs page="models" views={views} active={view} />
-
       {view === 'credentials' ? (
-        <ProviderCredentialsTab
-          canManageCredentials={can.canManageModelsAndVault}
-          allowManagedVaultApiKeys={capabilities.allowManagedVaultApiKeys}
+        <ProviderKeys
+          canManage={can.canManageModelsAndVault}
+          vaultAllowed={capabilities.allowManagedVaultApiKeys}
           gcpProjectId={capabilities.gcpProjectId ?? null}
-          addDrawerOpen={addKeyOpen}
-          onAddDrawerOpenChange={setAddKeyOpen}
+          addOpen={adding === 'key'}
+          onAddOpenChange={(open) => setAdding(open ? 'key' : null)}
         />
       ) : view === 'test' ? (
         <ModelTest />
       ) : (
-        <ModelCatalog
-          wizardOpen={addModelOpen}
-          onWizardOpenChange={setAddModelOpen}
-        />
+        <ModelCatalog wizardOpen={adding === 'model'} onWizardOpenChange={(open) => setAdding(open ? 'model' : null)} />
       )}
     </div>
   );

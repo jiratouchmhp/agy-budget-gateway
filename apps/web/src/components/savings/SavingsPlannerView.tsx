@@ -1,355 +1,120 @@
 import { useMemo, useState } from 'react';
-import {
-  simulateWhatIfScenario,
-  type DisplayCurrency,
-  type ScopeType,
-  type WhatIfBaseline,
-} from '@agy/shared';
-import { bulkApplyBudget, type BulkApplyCapResponse } from '../../api/client';
+import { simulateWhatIfScenario, type FinOpsEfficiencyResponse } from '@agy/shared';
+import { LineChart, ListChecks, RotateCcw, SlidersHorizontal, Users } from 'lucide-react';
 import { Link } from '../../router';
 import { useSession } from '../../session';
-import { formatPercent, formatUsdSubtitle, pluralize } from '../../utils/format';
-import { WhatIfImpactChart } from '../charts/FinOpsCharts';
-import { formatSummaryMoney } from '../finops/finopsFormat';
-import { useToast } from '../ToastProvider';
-import { Dialog } from '../ui/Dialog';
-import { EmptyNote, Section, Stat } from '../ui/Page';
+import { formatShortDate } from '../../utils/format';
+import { getTodayDateKeyInTz } from '../finops/finopsFormat';
+import { Figure } from '../finops/parts';
+import { Legend, SplitBar } from '../ui/Bars';
+import { Card, Grid } from '../ui/Card';
+import { EmptyArt } from '../ui/EmptyArt';
+import { Segmented } from '../ui/KpiTabs';
+import { StepsChart, TrendChart, formatMoney } from '../viz';
+import { ApplyPolicyDialog } from './ApplyPolicyDialog';
+import { Lever } from './Lever';
+import { firstPlan, matchingPreset, monthShape, presetPlan, type Plan } from './plan';
 
-export function SavingsPlannerView({
-  baseline,
-  scopeName,
-  scopeType,
-  scopeId,
-  displayCurrency,
-  exchangeRateToUsd,
-  onPolicyApplied,
-}: {
-  baseline: WhatIfBaseline;
-  scopeName: string;
-  scopeType: ScopeType;
-  scopeId: string;
-  displayCurrency?: DisplayCurrency;
-  exchangeRateToUsd?: number;
-  onPolicyApplied: () => void;
-}) {
-  const { tree, role, buId, teamId, can, reloadTree } = useSession();
-  const { pushToast } = useToast();
+const COLORS = { shift: 'var(--viz-1)', cache: 'var(--viz-2)', reasoning: 'var(--viz-3)', cap: 'var(--viz-4)' };
 
-  const fmtMoney = (usd: number) => formatSummaryMoney(usd, displayCurrency, exchangeRateToUsd);
-
-  const defaultTarget =
-    baseline.targetEconomyModels.find((m) => m.modelId === 'gemini-4-hydrogen')?.modelId ??
-    baseline.targetEconomyModels[0]?.modelId ??
-    'gemini-4-hydrogen';
-
-  const [frontierShiftPct, setFrontierShiftPct] = useState(30);
-  const [targetEconomyModelId, setTargetEconomyModelId] = useState(defaultTarget);
-  const [targetCacheHitPct, setTargetCacheHitPct] = useState(
-    Math.min(85, Math.max(Math.round(baseline.currentCacheHitRatePct), 70)),
-  );
-  const [thinkingReductionPct, setThinkingReductionPct] = useState(20);
-  const [enableUserCap, setEnableUserCap] = useState(false);
-  const [simulatedUserMonthlyCapUsd, setSimulatedUserMonthlyCapUsd] = useState(150);
-
-  // Apply policy dialog state
-  const [applyOpen, setApplyOpen] = useState(false);
-  const [applyTargetKind, setApplyTargetKind] = useState<'bu' | 'team' | 'user'>('bu');
-  const [applyTargetId, setApplyTargetId] = useState('');
-  const [applyMonthlyCapUsd, setApplyMonthlyCapUsd] = useState('150');
-  const [applyDowngradePct, setApplyDowngradePct] = useState('90');
-  const [applyPreview, setApplyPreview] = useState<BulkApplyCapResponse | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [applySubmitting, setApplySubmitting] = useState(false);
-  const [applyError, setApplyError] = useState<string | null>(null);
-
-  const canApplyPolicy = can.canEditMemberCaps;
-
-  // Scope options filtered cleanly by role so no user can ever pick a forbidden target.
-  const buOptions = useMemo(() => {
-    if (role === 'team_manager') return [];
-    const org = tree?.organizations?.[0];
-    const active = (org?.businessUnits ?? []).filter((b) => b.active);
-    if (role === 'bu_admin' && buId) {
-      return active.filter((b) => b.buId === buId);
-    }
-    return active;
-  }, [tree, role, buId]);
-
-  const teamOptions = useMemo(() => {
-    const org = tree?.organizations?.[0];
-    const allTeams = (org?.businessUnits ?? [])
-      .filter((b) => b.active)
-      .flatMap((bu) =>
-        bu.teams
-          .filter((t) => t.active)
-          .map((t) => ({ teamId: t.teamId, name: t.name, buId: bu.buId, buName: bu.name })),
-      );
-    if (role === 'team_manager' && teamId) {
-      return allTeams.filter((t) => t.teamId === teamId);
-    }
-    if (role === 'bu_admin' && buId) {
-      return allTeams.filter((t) => t.buId === buId);
-    }
-    return allTeams;
-  }, [tree, role, buId, teamId]);
+/** Sliders on the left. Two lines on the right show the next 30 days with and without the change. */
+export function SavingsPlannerView({ efficiency, onPolicyApplied }: { efficiency: FinOpsEfficiencyResponse; onPolicyApplied: () => void }) {
+  const { can } = useSession();
+  const baseline = efficiency.whatIfBaseline;
+  const [plan, setPlan] = useState<Plan>(() => firstPlan(baseline));
+  const [applying, setApplying] = useState(false);
+  const set = (change: Partial<Plan>) => setPlan((p) => ({ ...p, ...change }));
 
   const result = useMemo(
     () =>
       simulateWhatIfScenario(baseline, {
-        frontierShiftPct,
-        targetEconomyModelId,
-        targetCacheHitPct,
-        thinkingReductionPct,
-        simulatedUserMonthlyCapUsd: enableUserCap ? simulatedUserMonthlyCapUsd : null,
+        frontierShiftPct: plan.shiftPct,
+        targetEconomyModelId: plan.targetModelId,
+        // At or below today's level nothing changes. Without this, models under the average would still count as savings.
+        targetCacheHitPct: plan.cachePct > Math.round(baseline.currentCacheHitRatePct) ? plan.cachePct : 0,
+        thinkingReductionPct: plan.reasoningPct,
+        simulatedUserMonthlyCapUsd: plan.capOn ? plan.capUsd : null,
       }),
-    [
-      baseline,
-      frontierShiftPct,
-      targetEconomyModelId,
-      targetCacheHitPct,
-      thinkingReductionPct,
-      enableUserCap,
-      simulatedUserMonthlyCapUsd,
-    ],
+    [baseline, plan],
+  );
+  const shape = useMemo(
+    () => monthShape(efficiency.unitEconomicsDaily, getTodayDateKeyInTz(efficiency.timezone)),
+    [efficiency.unitEconomicsDaily, efficiency.timezone],
   );
 
-  const targetEconomyModelName =
-    baseline.targetEconomyModels.find((m) => m.modelId === targetEconomyModelId)?.displayName ??
-    targetEconomyModelId;
-
-  function applyPreset(preset: 'balanced' | 'stronger' | 'cache' | 'reset') {
-    if (preset === 'reset') {
-      setFrontierShiftPct(0);
-      setTargetCacheHitPct(Math.round(baseline.currentCacheHitRatePct));
-      setThinkingReductionPct(0);
-      setEnableUserCap(false);
-      return;
-    }
-    if (preset === 'balanced') {
-      setFrontierShiftPct(35);
-      setTargetCacheHitPct(Math.max(70, Math.round(baseline.currentCacheHitRatePct)));
-      setThinkingReductionPct(25);
-      setEnableUserCap(false);
-    } else if (preset === 'stronger') {
-      setFrontierShiftPct(60);
-      setTargetCacheHitPct(80);
-      setThinkingReductionPct(40);
-      setEnableUserCap(true);
-      setSimulatedUserMonthlyCapUsd(125);
-    } else {
-      setFrontierShiftPct(0);
-      setTargetCacheHitPct(80);
-      setThinkingReductionPct(15);
-      setEnableUserCap(false);
-    }
-  }
-
-  function buildBulkPayload(
-    dryRun: boolean,
-    overrides?: {
-      kind?: 'bu' | 'team' | 'user';
-      targetId?: string;
-      monthlyCap?: string;
-      downgradePct?: string;
-    },
-  ) {
-    const kind = overrides?.kind ?? applyTargetKind;
-    const id = (overrides?.targetId ?? applyTargetId).trim();
-    const monthlyUsdLimit = Number(overrides?.monthlyCap ?? applyMonthlyCapUsd);
-    const downgradePct = Math.max(
-      50,
-      Math.min(100, Math.round(Number(overrides?.downgradePct ?? applyDowngradePct) || 90)),
-    );
-    if (!Number.isFinite(monthlyUsdLimit) || monthlyUsdLimit < 0) {
-      throw new Error('Monthly limit per person must be zero or a positive number.');
-    }
-    if (!id) {
-      throw new Error('Choose a unit or team to apply this policy to.');
-    }
-    return {
-      ...(kind === 'bu'
-        ? { buId: id }
-        : kind === 'team'
-          ? { teamId: id }
-          : { userIds: [id] }),
-      monthlyUsdLimit,
-      dailyCapMode: 'keep' as const,
-      downgradePct,
-      hardStopPct: 100,
-      dryRun,
-    };
-  }
-
-  async function runPreview(overrides?: {
-    kind?: 'bu' | 'team' | 'user';
-    targetId?: string;
-    monthlyCap?: string;
-    downgradePct?: string;
-  }) {
-    setApplyError(null);
-    setPreviewLoading(true);
-    try {
-      const payload = buildBulkPayload(true, overrides);
-      const preview = await bulkApplyBudget(payload);
-      setApplyPreview(preview);
-    } catch (err) {
-      setApplyError(err instanceof Error ? err.message : 'Could not preview who would be affected.');
-      setApplyPreview(null);
-    } finally {
-      setPreviewLoading(false);
-    }
-  }
-
-  function openApplyDialog() {
-    setApplyError(null);
-    setApplyPreview(null);
-    const suggestedCap = enableUserCap
-      ? simulatedUserMonthlyCapUsd
-      : Math.max(
-          25,
-          Math.round(
-            (baseline.activeUsersCount > 0
-              ? result.simulatedMonthlyUsd / baseline.activeUsersCount
-              : simulatedUserMonthlyCapUsd) / 5,
-          ) * 5 || 150,
-        );
-    const nextCapStr = String(suggestedCap);
-    const nextDgStr = frontierShiftPct >= 40 ? '80' : '90';
-    setApplyMonthlyCapUsd(nextCapStr);
-    setApplyDowngradePct(nextDgStr);
-
-    let nextKind: 'bu' | 'team' | 'user' = 'bu';
-    let nextId = '';
-    if (scopeType === 'user' && scopeId) {
-      nextKind = 'user';
-      nextId = scopeId;
-    } else if (scopeType === 'team' && scopeId && teamOptions.some((t) => t.teamId === scopeId)) {
-      nextKind = 'team';
-      nextId = scopeId;
-    } else if (scopeType === 'bu' && scopeId && buOptions.some((b) => b.buId === scopeId)) {
-      nextKind = 'bu';
-      nextId = scopeId;
-    } else if (buOptions.length > 0) {
-      nextKind = 'bu';
-      nextId = buOptions[0].buId;
-    } else if (teamOptions.length > 0) {
-      nextKind = 'team';
-      nextId = teamOptions[0].teamId;
-    }
-
-    setApplyTargetKind(nextKind);
-    setApplyTargetId(nextId);
-    setApplyOpen(true);
-
-    if (nextId) {
-      void runPreview({
-        kind: nextKind,
-        targetId: nextId,
-        monthlyCap: nextCapStr,
-        downgradePct: nextDgStr,
-      });
-    }
-  }
-
-  async function handleConfirmApply() {
-    setApplyError(null);
-    setApplySubmitting(true);
-    try {
-      const payload = buildBulkPayload(false);
-      const res = await bulkApplyBudget(payload);
-      const count = res.updatedCount ?? res.affectedCount ?? res.affectedUserCount ?? 0;
-      pushToast({
-        variant: 'success',
-        title: `Policy applied to ${pluralize(count, 'person', 'people')}`,
-        description: `Monthly limit set to ${fmtMoney(payload.monthlyUsdLimit)}, moving to a cheaper model at ${payload.downgradePct}%.`,
-      });
-      setApplyOpen(false);
-      setApplyPreview(null);
-      await reloadTree();
-      onPolicyApplied();
-    } catch (err) {
-      setApplyError(err instanceof Error ? err.message : 'Policy could not be applied.');
-    } finally {
-      setApplySubmitting(false);
-    }
-  }
-
-  const hasBaseline = baseline.currentMonthlyRunRateUsd > 0 || baseline.models.length > 0;
-
-  if (!hasBaseline) {
+  if (baseline.currentMonthlyRunRateUsd <= 0 && baseline.models.length === 0) {
     return (
-      <EmptyNote
-        title="No usage baseline yet"
-        body="Once people send requests, you can model lighter model routing, higher cache hit rates, and monthly limits here before applying any changes."
-      />
+      <Grid>
+        <Card label="Try a change">
+          <EmptyArt title="No use to plan with yet" detail="Once people send requests, you can see here what a change is worth before you make it." />
+        </Card>
+      </Grid>
     );
   }
 
-  const affectedPreviewCount =
-    applyPreview?.affectedCount ?? applyPreview?.affectedUserCount ?? 0;
+  const { savingsByLever: worth, capImpact } = result;
+  const people = capImpact.activeUsersCount;
+  const stopped = capImpact.usersHittingHardStopCount;
+  const cheaper = Math.max(0, capImpact.usersHittingDowngradeCount - stopped);
+  const same = Math.max(0, people - stopped - cheaper);
+  const targetName = baseline.targetEconomyModels.find((m) => m.modelId === plan.targetModelId)?.displayName ?? plan.targetModelId;
+  const days = shape.days.map(formatShortDate);
+  const asNow = shape.share.map((s) => s * result.baselineMonthlyUsd);
+  const changed = shape.share.map((s) => s * result.simulatedMonthlyUsd);
+  // The four changes together can be worth more than the bill. The columns then shrink by the same factor.
+  const levers = worth.modelRoutingUsd + worth.promptCacheUsd + worth.thinkingDisciplineUsd + worth.userCapUsd;
+  const fit = levers > result.monthlySavingsUsd && levers > 0 ? result.monthlySavingsUsd / levers : 1;
+  const suggestedCap = plan.capUsd;
+
+  const count = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'person' : 'people'}`;
 
   return (
-    <div className="space-y-8" data-testid="savings-planner-view">
-      {/* Intro & presets */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
-        <p className="max-w-[68ch] text-body text-mid">
-          Based on the last {baseline.periodDays} days of real usage in{' '}
-          <strong className="font-semibold text-ink">{scopeName}</strong>, projected to a 30-day
-          month. Nothing changes until you apply a policy.
-        </p>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="button" onClick={() => applyPreset('balanced')} className="ledger-btn-secondary">
-            Balanced
-          </button>
-          <button type="button" onClick={() => applyPreset('stronger')} className="ledger-btn-secondary">
-            Stronger controls
-          </button>
-          <button type="button" onClick={() => applyPreset('cache')} className="ledger-btn-secondary">
-            Cache focus
-          </button>
-          <button type="button" onClick={() => applyPreset('reset')} className="ledger-btn-secondary">
-            Reset
-          </button>
-        </div>
-      </div>
-
-      {/* Main 2-column planner — hairline separated, zero boxes inside boxes */}
-      <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
-        {/* Left: 4 levers */}
-        <Section
-          title="Adjust assumptions"
-          hint="Move the sliders to see how changes combine without double-counting."
-          className="lg:col-span-5"
+    <div data-testid="savings-planner-view">
+      <Grid>
+        <Card
+          span={5}
+          wide
+          icon={SlidersHorizontal}
+          title="What would you change?"
+          info={`Based on the last ${baseline.periodDays} days of real use in ${efficiency.scope.scopeName}. Changes are combined without counting anything twice. Nothing happens until you apply a policy.`}
+          action={
+            <button type="button" onClick={() => set(presetPlan('reset', baseline))} className="ledger-btn-secondary ledger-btn-sm">
+              <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Reset
+            </button>
+          }
         >
-          <div className="divide-y divide-line border-t border-line">
-            {/* Lever 1 */}
-            <div className="space-y-2.5 py-4">
-              <div className="flex items-baseline justify-between gap-2 text-body">
-                <label htmlFor="plan-frontier-shift" className="font-medium text-ink">
-                  Shift heavy model traffic
-                </label>
-                <span className="font-mono-tabular font-semibold text-plot">
-                  {frontierShiftPct}%
-                </span>
-              </div>
-              <input
-                id="plan-frontier-shift"
-                type="range"
-                min={0}
-                max={80}
-                step={5}
-                value={frontierShiftPct}
-                onChange={(e) => setFrontierShiftPct(Number(e.target.value))}
-                className="w-full accent-[var(--plot)]"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2 text-small text-muted">
-                <label htmlFor="plan-target-model">Move traffic to</label>
+          <Segmented
+            label="Presets"
+            className="mb-5 self-start"
+            value={matchingPreset(plan, baseline)}
+            onChange={(id) => id && set(presetPlan(id, baseline))}
+            options={[
+              { id: 'balanced', label: 'Balanced' },
+              { id: 'stronger', label: 'Stronger controls' },
+              { id: 'cache', label: 'Cache focus' },
+            ]}
+          />
+          <div className="divide-y divide-line">
+            <Lever
+              id="plan-frontier-shift"
+              label="Move heavy model use"
+              color={COLORS.shift}
+              value={plan.shiftPct}
+              display={`${plan.shiftPct}%`}
+              min={0}
+              max={80}
+              step={5}
+              savesUsd={worth.modelRoutingUsd}
+              onChange={(shiftPct) => set({ shiftPct })}
+            >
+              <span className="flex items-center gap-2">
+                <label htmlFor="plan-target-model">to</label>
                 <select
                   id="plan-target-model"
-                  value={targetEconomyModelId}
-                  onChange={(e) => setTargetEconomyModelId(e.target.value)}
-                  className="h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none"
+                  value={plan.targetModelId}
+                  onChange={(e) => set({ targetModelId: e.target.value })}
+                  className="ledger-input !w-auto max-w-[210px] !py-1"
                 >
                   {baseline.targetEconomyModels.map((m) => (
                     <option key={m.modelId} value={m.modelId}>
@@ -357,412 +122,206 @@ export function SavingsPlannerView({
                     </option>
                   ))}
                 </select>
-              </div>
-            </div>
-
-            {/* Lever 2 */}
-            <div className="space-y-2.5 py-4">
-              <div className="flex items-baseline justify-between gap-2 text-body">
-                <label htmlFor="plan-cache-target" className="font-medium text-ink">
-                  Prompt cache hit target
-                </label>
-                <span className="font-mono-tabular font-semibold text-plot">
-                  {targetCacheHitPct}%
-                </span>
-              </div>
-              <input
-                id="plan-cache-target"
-                type="range"
-                min={0}
-                max={90}
-                step={5}
-                value={targetCacheHitPct}
-                onChange={(e) => setTargetCacheHitPct(Number(e.target.value))}
-                className="w-full accent-[var(--plot)]"
-              />
-              <p className="text-small text-muted tabular-nums">
-                Current cache hit rate is {formatPercent(baseline.currentCacheHitRatePct)}. Savings
-                count only above this level.
-              </p>
-            </div>
-
-            {/* Lever 3 */}
-            <div className="space-y-2.5 py-4">
-              <div className="flex items-baseline justify-between gap-2 text-body">
-                <label htmlFor="plan-thinking-cut" className="font-medium text-ink">
-                  Trim extra reasoning tokens
-                </label>
-                <span className="font-mono-tabular font-semibold text-plot">
-                  -{thinkingReductionPct}%
-                </span>
-              </div>
-              <input
-                id="plan-thinking-cut"
-                type="range"
-                min={0}
-                max={60}
-                step={5}
-                value={thinkingReductionPct}
-                onChange={(e) => setThinkingReductionPct(Number(e.target.value))}
-                className="w-full accent-[var(--plot)]"
-              />
-              <p className="text-small text-muted tabular-nums">
-                Current reasoning spend pace is {fmtMoney(baseline.currentThinkingCostUsd)} a month.
-              </p>
-            </div>
-
-            {/* Lever 4 */}
-            <div className="space-y-2.5 py-4">
-              <div className="flex items-center justify-between gap-2 text-body">
-                <label className="flex cursor-pointer items-center gap-2 font-medium text-ink">
+              </span>
+            </Lever>
+            <Lever
+              id="plan-cache-target"
+              label="Reuse more prompts"
+              color={COLORS.cache}
+              value={plan.cachePct}
+              display={`${plan.cachePct}%`}
+              min={0}
+              max={90}
+              step={5}
+              today={{ value: baseline.currentCacheHitRatePct, label: `${Math.round(baseline.currentCacheHitRatePct)}% today` }}
+              savesUsd={worth.promptCacheUsd}
+              onChange={(cachePct) => set({ cachePct })}
+            />
+            <Lever
+              id="plan-thinking-cut"
+              label="Use less reasoning"
+              color={COLORS.reasoning}
+              value={plan.reasoningPct}
+              display={plan.reasoningPct === 0 ? '0%' : `−${plan.reasoningPct}%`}
+              min={0}
+              max={60}
+              step={5}
+              savesUsd={worth.thinkingDisciplineUsd}
+              onChange={(reasoningPct) => set({ reasoningPct })}
+            >
+              {formatMoney(baseline.currentThinkingCostUsd)} a month today
+            </Lever>
+            <Lever
+              id="plan-user-cap"
+              label={
+                <label className="flex min-h-10 cursor-pointer items-center gap-2 font-medium text-ink sm:min-h-0">
                   <input
                     type="checkbox"
-                    checked={enableUserCap}
-                    onChange={(e) => setEnableUserCap(e.target.checked)}
-                    className="size-4 rounded accent-[var(--plot)]"
+                    checked={plan.capOn}
+                    onChange={(e) => set({ capOn: e.target.checked })}
+                    className="size-4 rounded accent-[var(--plot-fill)]"
                   />
-                  <span>Test a monthly limit per person</span>
+                  Monthly limit per person
                 </label>
-                <span
-                  title={
-                    enableUserCap
-                      ? (formatUsdSubtitle(simulatedUserMonthlyCapUsd, 0) ?? undefined)
-                      : undefined
-                  }
-                  className="font-mono-tabular font-semibold text-plot"
-                >
-                  {enableUserCap ? fmtMoney(simulatedUserMonthlyCapUsd) : 'Off'}
-                </span>
-              </div>
-              {enableUserCap ? (
-                <>
-                  <input
-                    id="plan-user-cap"
-                    aria-label="Monthly limit per person"
-                    type="range"
-                    min={25}
-                    max={500}
-                    step={25}
-                    value={simulatedUserMonthlyCapUsd}
-                    onChange={(e) => setSimulatedUserMonthlyCapUsd(Number(e.target.value))}
-                    className="w-full accent-[var(--plot)]"
-                  />
-                  <p className="text-small text-muted tabular-nums">
-                    Checked against {baseline.activeUsersCount.toLocaleString('en-US')} active{' '}
-                    {baseline.activeUsersCount === 1 ? 'person' : 'people'} in this scope.
-                  </p>
-                </>
-              ) : (
-                <p className="text-small text-muted">
-                  Turn on to see how many people would move to a cheaper model or stop at a tighter
-                  monthly limit.
-                </p>
-              )}
-            </div>
-          </div>
-        </Section>
-
-        {/* Right: Projected savings & impact */}
-        <div className="space-y-6 lg:col-span-7">
-          <div className="grid grid-cols-1 gap-6 border-y border-line py-5 sm:grid-cols-3">
-            <Stat
-              label="Monthly savings"
-              value={
-                <span data-testid="sim-monthly-savings" className="text-positive">
-                  {fmtMoney(result.monthlySavingsUsd)}
-                </span>
               }
-              note={`-${result.savingsPct.toFixed(1)}% from current pace`}
+              color={COLORS.cap}
+              value={plan.capUsd}
+              display={plan.capOn ? formatMoney(plan.capUsd) : 'Off'}
+              min={25}
+              max={500}
+              step={25}
+              savesUsd={worth.userCapUsd}
+              off={!plan.capOn}
+              onChange={(capUsd) => set({ capUsd })}
+            >
+              {plan.capOn ? `Checked against ${count(baseline.activeUsersCount)}` : 'Off'}
+            </Lever>
+          </div>
+        </Card>
+
+        <Card
+          span={7}
+          wide
+          icon={LineChart}
+          tone="good"
+          title="Next 30 days"
+          finding={
+            result.monthlySavingsUsd > 0
+              ? `**${formatMoney(result.simulatedMonthlyUsd)}** vs ${formatMoney(result.baselineMonthlyUsd)} now.`
+              : `**${formatMoney(result.baselineMonthlyUsd)}**, unchanged.`
+          }
+          info="Both lines add up day by day at the pace of the selected period. Weekends count as much as they did so far."
+        >
+          <div className="mb-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <Figure
+              label="Saved each month"
+              testId="sim-monthly-savings"
+              value={formatMoney(result.monthlySavingsUsd)}
+              note={`${result.savingsPct.toFixed(1)}% less`}
               tone={result.monthlySavingsUsd > 0 ? 'good' : 'plain'}
             />
-            <Stat
-              label="12-month impact"
-              value={fmtMoney(result.annualizedSavingsUsd)}
-              note="At this monthly pace"
-            />
-            <Stat
-              label="People affected by cap"
-              value={
-                enableUserCap
-                  ? `${result.capImpact.usersHittingDowngradeCount} of ${result.capImpact.activeUsersCount}`
-                  : 'None'
-              }
-              note={
-                enableUserCap
-                  ? `${result.capImpact.usersHittingHardStopCount} stopped at the cap · ${result.capImpact.impactedUserPct.toFixed(0)}% affected`
-                  : 'Routing and cache changes only'
-              }
-              tone={
-                enableUserCap && result.capImpact.usersHittingHardStopCount > 0 ? 'watch' : 'plain'
-              }
+            <Figure label="Saved in 12 months" value={formatMoney(result.annualizedSavingsUsd)} note="at this pace" />
+            <Figure
+              label="People affected"
+              value={plan.capOn ? `${(stopped + cheaper).toLocaleString('en-US')} of ${people.toLocaleString('en-US')}` : 'Nobody'}
+              note={plan.capOn ? `${stopped.toLocaleString('en-US')} stopped at the limit` : 'without a limit'}
+              tone={plan.capOn && stopped > 0 ? 'warn' : 'plain'}
             />
           </div>
-
-          <WhatIfImpactChart
-            result={result}
-            displayCurrency={displayCurrency}
-            exchangeRateToUsd={exchangeRateToUsd}
+          <TrendChart
+            label="Spend added up over the next 30 days, as now and with the change"
+            height={250}
+            x={days}
+            series={[
+              { id: 'now', label: 'As now', values: asNow, color: 'var(--subtle)', dashed: true },
+              { id: 'plan', label: 'With the change', values: changed, color: 'var(--viz-1)' },
+            ]}
+            max={result.baselineMonthlyUsd}
+            header={
+              <Legend
+                items={[
+                  { label: 'As now', color: 'var(--subtle)', display: formatMoney(result.baselineMonthlyUsd) },
+                  { label: 'With the change', color: 'var(--viz-1)', display: formatMoney(result.simulatedMonthlyUsd) },
+                ]}
+              />
+            }
+            table={{ columns: ['Day', 'As now', 'With the change'], rows: days.map((d, i) => [d, formatMoney(asNow[i]), formatMoney(changed[i])]) }}
           />
-
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-5">
-            <p className="text-small text-muted">
-              {canApplyPolicy
-                ? 'Review exact impact in a confirmation dialog before updating monthly limits.'
-                : 'You can model changes here. Ask an administrator to apply policy updates.'}
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <Link to={{ page: 'budgets' }} className="ledger-btn-secondary">
-                Open Budgets
-              </Link>
-              {canApplyPolicy ? (
-                <button
-                  type="button"
-                  data-testid="btn-whatif-apply-policy"
-                  onClick={openApplyDialog}
-                  className="ledger-btn-primary"
-                >
-                  Apply policy
-                </button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Apply policy confirmation dialog */}
-      {applyOpen ? (
-        <Dialog
-          title="Apply monthly cap policy"
-          testId="whatif-apply-modal"
-          busy={applySubmitting || previewLoading}
-          onClose={() => setApplyOpen(false)}
-          footer={
-            <>
+          <div className="mt-auto flex flex-wrap items-center justify-end gap-2 pt-4">
+            {!can.canEditMemberCaps ? (
+              <p className="mr-auto text-small text-muted">An administrator can apply monthly caps.</p>
+            ) : !plan.capOn ? (
+              <p className="mr-auto text-small text-muted">Enable per-person cap to apply.</p>
+            ) : null}
+            <Link to={{ page: 'budgets' }} className="ledger-btn-secondary">
+              Open Budgets
+            </Link>
+            {can.canEditMemberCaps ? (
               <button
                 type="button"
-                disabled={applySubmitting || previewLoading}
-                onClick={() => setApplyOpen(false)}
-                className="ledger-btn-secondary"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                data-testid="btn-whatif-dryrun-preview"
-                disabled={previewLoading || applySubmitting || !applyTargetId}
-                onClick={() => void runPreview()}
-                className="ledger-btn-secondary"
-              >
-                {previewLoading ? 'Checking…' : 'Preview impact'}
-              </button>
-              <button
-                type="button"
-                data-testid="btn-whatif-confirm-apply"
-                disabled={!applyPreview || applySubmitting || previewLoading || !applyTargetId}
-                onClick={() => void handleConfirmApply()}
+                data-testid="btn-whatif-apply-policy"
+                disabled={!plan.capOn}
+                title={plan.capOn ? undefined : 'Turn on Monthly limit per person first'}
+                onClick={() => setApplying(true)}
                 className="ledger-btn-primary"
               >
-                {applySubmitting
-                  ? 'Applying…'
-                  : `Apply to ${pluralize(affectedPreviewCount, 'person', 'people')}`}
+                Apply monthly caps
               </button>
-            </>
-          }
-        >
-          <div className="space-y-4 text-body">
-            <p className="text-small text-mid">
-              Choose who this monthly limit applies to. Daily limits stay unchanged, and you can
-              review the exact list of affected people before confirming.
-            </p>
-
-            {applyError ? (
-              <div
-                role="alert"
-                className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3 py-2 text-small text-status-blocked"
-              >
-                {applyError}
-              </div>
-            ) : null}
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="whatif-target-kind" className="ledger-label">
-                  Scope level
-                </label>
-                <select
-                  id="whatif-target-kind"
-                  value={applyTargetKind}
-                  onChange={(e) => {
-                    const nextKind = e.target.value as 'bu' | 'team' | 'user';
-                    setApplyTargetKind(nextKind);
-                    setApplyPreview(null);
-                    if (nextKind === 'bu') setApplyTargetId(buOptions[0]?.buId ?? '');
-                    else if (nextKind === 'team') setApplyTargetId(teamOptions[0]?.teamId ?? '');
-                    else setApplyTargetId(scopeType === 'user' ? scopeId : '');
-                  }}
-                  className="ledger-input"
-                >
-                  {buOptions.length > 0 ? <option value="bu">Business unit</option> : null}
-                  {teamOptions.length > 0 ? <option value="team">Team</option> : null}
-                  {scopeType === 'user' && scopeId ? (
-                    <option value="user">Selected person ({scopeName})</option>
-                  ) : null}
-                </select>
-              </div>
-
-              <div>
-                <label htmlFor="whatif-target-id" className="ledger-label">
-                  {applyTargetKind === 'bu'
-                    ? 'Business unit'
-                    : applyTargetKind === 'team'
-                      ? 'Team'
-                      : 'Person'}
-                </label>
-                {applyTargetKind === 'bu' ? (
-                  <select
-                    id="whatif-target-id"
-                    data-testid="whatif-target-id"
-                    value={applyTargetId}
-                    onChange={(e) => {
-                      setApplyTargetId(e.target.value);
-                      setApplyPreview(null);
-                    }}
-                    className="ledger-input"
-                  >
-                    <option value="">Choose a unit…</option>
-                    {buOptions.map((b) => (
-                      <option key={b.buId} value={b.buId}>
-                        {b.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : applyTargetKind === 'team' ? (
-                  <select
-                    id="whatif-target-id"
-                    data-testid="whatif-target-id"
-                    value={applyTargetId}
-                    onChange={(e) => {
-                      setApplyTargetId(e.target.value);
-                      setApplyPreview(null);
-                    }}
-                    className="ledger-input"
-                  >
-                    <option value="">Choose a team…</option>
-                    {teamOptions.map((t) => (
-                      <option key={t.teamId} value={t.teamId}>
-                        {t.buName} / {t.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    id="whatif-target-id"
-                    type="text"
-                    readOnly
-                    value={scopeName}
-                    className="ledger-input bg-well text-mid"
-                  />
-                )}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="whatif-apply-monthly-cap" className="ledger-label">
-                  Monthly limit per person (USD)
-                </label>
-                <input
-                  id="whatif-apply-monthly-cap"
-                  data-testid="whatif-apply-monthly-cap"
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={applyMonthlyCapUsd}
-                  onChange={(e) => {
-                    setApplyMonthlyCapUsd(e.target.value);
-                    setApplyPreview(null);
-                  }}
-                  className="ledger-input font-mono-tabular"
-                />
-              </div>
-              <div>
-                <label htmlFor="whatif-apply-downgrade-pct" className="ledger-label">
-                  Move to cheaper model at (%)
-                </label>
-                <input
-                  id="whatif-apply-downgrade-pct"
-                  data-testid="whatif-apply-downgrade-pct"
-                  type="number"
-                  min="50"
-                  max="100"
-                  step="5"
-                  value={applyDowngradePct}
-                  onChange={(e) => {
-                    setApplyDowngradePct(e.target.value);
-                    setApplyPreview(null);
-                  }}
-                  className="ledger-input font-mono-tabular"
-                />
-              </div>
-            </div>
-
-            <p className="text-small text-muted">
-              Simulated monthly savings:{' '}
-              <strong className="font-mono-tabular text-positive">
-                {fmtMoney(result.monthlySavingsUsd)} / month
-              </strong>{' '}
-              using {targetEconomyModelName}.
-            </p>
-
-            {applyPreview ? (
-              <div
-                data-testid="whatif-dryrun-preview"
-                className="space-y-2.5 border-t border-line pt-3 text-small"
-              >
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-semibold text-ink">Impact preview</span>
-                  <span
-                    data-testid="whatif-affected-count"
-                    className="font-mono-tabular font-semibold text-plot"
-                  >
-                    {pluralize(affectedPreviewCount, 'person', 'people')} affected
-                  </span>
-                </div>
-
-                {(applyPreview.customCapsOverriddenCount ?? 0) > 0 ? (
-                  <p className="text-small text-status-alert">
-                    {pluralize(applyPreview.customCapsOverriddenCount ?? 0, 'person', 'people')}{' '}
-                    currently have custom caps that will be replaced.
-                  </p>
-                ) : null}
-
-                {applyPreview.sampleUsers && applyPreview.sampleUsers.length > 0 ? (
-                  <ul className="divide-y divide-line border-t border-line">
-                    {applyPreview.sampleUsers.slice(0, 5).map((u) => (
-                      <li
-                        key={u.userId}
-                        className="flex items-baseline justify-between gap-3 py-1.5"
-                      >
-                        <span className="font-medium text-ink">{u.displayName}</span>
-                        <span className="shrink-0 font-mono-tabular text-mid">
-                          {u.currentMonthlyUncapped
-                            ? 'No cap'
-                            : fmtMoney(u.currentMonthlyUsdLimit)}{' '}
-                          →{' '}
-                          <strong className="text-ink">{fmtMoney(u.nextMonthlyUsdLimit)}</strong>
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-small text-muted">
-                    No active people found in the selected scope.
-                  </p>
-                )}
-              </div>
             ) : null}
           </div>
-        </Dialog>
+        </Card>
+
+        <Card span={7} wide icon={ListChecks} title="Savings by change">
+          <StepsChart
+            label="From the bill as now to the bill with every change"
+            height={230}
+            steps={[
+              { id: 'now', label: 'As now', value: result.baselineMonthlyUsd, kind: 'total', color: 'var(--viz-0)' },
+              { id: 'shift', label: 'Cheaper models', value: -worth.modelRoutingUsd * fit, kind: 'change', color: COLORS.shift },
+              { id: 'cache', label: 'Reused prompts', value: -worth.promptCacheUsd * fit, kind: 'change', color: COLORS.cache },
+              { id: 'reasoning', label: 'Less reasoning', value: -worth.thinkingDisciplineUsd * fit, kind: 'change', color: COLORS.reasoning },
+              { id: 'cap', label: 'Limit per person', value: -worth.userCapUsd * fit, kind: 'change', color: COLORS.cap },
+              { id: 'then', label: 'With the change', value: result.simulatedMonthlyUsd, kind: 'total', color: 'var(--viz-1)' },
+            ]}
+          />
+        </Card>
+
+        <Card
+          span={5}
+          wide
+          icon={Users}
+          title="Who notices"
+          finding={
+            plan.capOn
+              ? stopped + cheaper > 0
+                ? `**${count(stopped + cheaper)}** would hit ${formatMoney(plan.capUsd)}.`
+                : 'Nobody would hit this limit.'
+              : 'No per-person limit set.'
+          }
+        >
+          <div className="flex flex-1 flex-col justify-center gap-4">
+            <SplitBar
+              height={34}
+              label="People"
+              parts={[
+                { id: 'same', label: 'No difference', value: plan.capOn ? same : people, color: 'var(--heat-1)', display: count(plan.capOn ? same : people) },
+                { id: 'cheaper', label: 'Moved to a cheaper model', value: plan.capOn ? cheaper : 0, color: 'var(--hot-fill)', display: count(cheaper) },
+                { id: 'stopped', label: 'Stopped at the limit', value: plan.capOn ? stopped : 0, color: 'var(--bad-fill)', display: count(stopped) },
+              ]}
+            />
+            <Legend
+              className="flex-col"
+              items={[
+                { label: 'No difference', color: 'var(--heat-1)', display: count(plan.capOn ? same : people) },
+                ...(plan.capOn
+                  ? [
+                      { label: 'Moved to a cheaper model', color: 'var(--hot-fill)', display: count(cheaper) },
+                      { label: 'Stopped at the limit', color: 'var(--bad-fill)', display: count(stopped) },
+                    ]
+                  : []),
+              ]}
+            />
+            {plan.capOn ? null : (
+              <button type="button" onClick={() => set({ capOn: true })} className="ledger-btn-secondary self-start">
+                Test a limit
+              </button>
+            )}
+          </div>
+        </Card>
+      </Grid>
+
+      {applying ? (
+        <ApplyPolicyDialog
+          scopeType={efficiency.scope.scopeType}
+          scopeId={efficiency.scope.scopeId}
+          scopeName={efficiency.scope.scopeName}
+          suggestedCapUsd={suggestedCap}
+          suggestedCheaperPct={plan.shiftPct >= 40 ? 80 : 90}
+          capSavingsUsd={worth.userCapUsd}
+          targetEconomyModelName={targetName}
+          onClose={() => setApplying(false)}
+          onApplied={onPolicyApplied}
+        />
       ) : null}
     </div>
   );

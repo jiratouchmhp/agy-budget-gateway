@@ -6,7 +6,6 @@ import {
   addDaysToDateKey,
   computeBudgetStatus,
   computeEffectiveLimitUsd,
-  computeMissedCacheOpportunityUsd,
   computeSpendConcentration,
   computeUsageCost,
   computeUtilizationPct,
@@ -15,29 +14,27 @@ import {
   getBillingMonthBounds,
   getDefaultModelPricing,
   resolveModelAlias,
-  simulateWhatIfScenario,
   type BudgetEnforcementMode,
   type BudgetStatus,
-  type FinOpsRecommendation,
-  type ModelCatalogEntry,
-  type ModelEfficiencyRow,
-  type ModelProvider,
+  type HomeChangeDriver,
+  type HomeSummaryResponse,
   type ScopeType,
   type WhatIfBaseline,
-  type WhatIfModelBaseline,
 } from '@agy/shared';
-import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
   getLocalMidnightIsoInTz,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
-import { resolveUsageWindow } from '../services/telemetryAggregator.js';
+import { fetchUnifiedTelemetry, longContextUse, resolveUsageWindow } from '../services/telemetryAggregator.js';
+import { buildTopNonOverlappingSavings, describeModelUse, type ModelUse } from '../services/homeSavings.js';
+import { isInternalPreFlightProbe } from './analytics.js';
 import {
   getAuthenticatedUser,
   makeFallbackPolicy,
   parseOrReply,
+  resolveReportScope,
   type AppServices,
 } from './context.js';
 
@@ -50,192 +47,6 @@ const HomeQuerySchema = z.object({
     .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Must be YYYY-MM')
     .optional(),
 });
-
-function isInternalProbe(
-  b: Pick<UsageAnalyticsBucketRow, 'servedModel' | 'requestedModel' | 'clientSurface'>,
-): boolean {
-  const served = (b.servedModel || '').trim().toLowerCase();
-  const requested = (b.requestedModel || '').trim().toLowerCase();
-  const surface = (b.clientSurface || '').trim().toLowerCase();
-  return (
-    served.startsWith('__agy_probe_') ||
-    requested.startsWith('__agy_probe_') ||
-    surface === 'ops-model-preflight'
-  );
-}
-
-function inferProvider(
-  modelId: string,
-  catalogById: Map<string, ModelCatalogEntry>,
-): ModelProvider {
-  const resolved = resolveModelAlias(modelId);
-  const entry = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
-  if (entry) return entry.provider;
-  const lower = resolved.toLowerCase();
-  if (lower.includes('claude')) return 'anthropic';
-  if (lower.includes('azure')) return 'azure_openai';
-  if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
-  if (lower.includes('grok')) return 'xai';
-  return 'google';
-}
-
-export interface HomeSavingsOpportunity {
-  id: string;
-  label: string;
-  monthlyUsd: number;
-}
-
-export interface HomeChangeDriver {
-  id: string;
-  label: string;
-  currentUsd: number;
-  previousUsd: number;
-  deltaUsd: number;
-}
-
-export interface HomeSummaryResponse {
-  generatedAt: string;
-  timezone: string;
-  billingMonth: string;
-  billingCycleStartDay: number;
-  isPastMonth: boolean;
-  scope: {
-    scopeType: ScopeType;
-    scopeId: string;
-    scopeName: string;
-    effectiveLimitUsd: number | null;
-    monthlyUncapped: boolean;
-    enforcementMode: BudgetEnforcementMode;
-    budgetStatus: BudgetStatus;
-    downgradePct: number;
-    hardStopPct: number;
-  };
-  spend: {
-    totalUsd: number;
-    requestCount: number;
-  };
-  forecast: {
-    daysElapsed: number;
-    daysInMonth: number;
-    historyDaysWithSpend: number;
-    projectedEndUsd: number;
-    likelyLowUsd: number;
-    likelyHighUsd: number;
-    projectedCapDate: string | null;
-    projectedDowngradeDate: string | null;
-  };
-  dailySeries: Array<{ date: string; totalUsd: number }>;
-  changes: {
-    totalDeltaUsd: number;
-    previousPeriodUsd: number;
-    topDrivers: HomeChangeDriver[];
-  };
-  savings: {
-    totalMonthlyUsd: number;
-    items: HomeSavingsOpportunity[];
-  };
-  adoption: {
-    provisionedUsersCount: number;
-    activeUsers7dCount: number;
-    activeUsersMonthCount: number;
-    avgSpendPerActiveUserUsd: number;
-    top10PctSpendShare: number;
-  };
-}
-
-function buildTopNonOverlappingSavings(params: {
-  recommendations: readonly FinOpsRecommendation[];
-  modelEfficiency: readonly ModelEfficiencyRow[];
-  whatIfBaseline: WhatIfBaseline;
-  cacheHitRatePct: number;
-  cacheTargetPct: number;
-}): { totalMonthlyUsd: number; items: HomeSavingsOpportunity[] } {
-  const candidates = params.recommendations.filter(
-    (r): r is FinOpsRecommendation & { estimatedMonthlySavingsUsd: number } =>
-      typeof r.estimatedMonthlySavingsUsd === 'number' && r.estimatedMonthlySavingsUsd >= 1,
-  );
-  if (candidates.length === 0) {
-    return { totalMonthlyUsd: 0, items: [] };
-  }
-
-  const seen = new Set<string>();
-  const picked: Array<FinOpsRecommendation & { estimatedMonthlySavingsUsd: number }> = [];
-  for (const rec of [...candidates].sort(
-    (a, b) => b.estimatedMonthlySavingsUsd - a.estimatedMonthlySavingsUsd,
-  )) {
-    if (seen.has(rec.category)) continue;
-    seen.add(rec.category);
-    picked.push(rec);
-    if (picked.length === 2) break;
-  }
-
-  const labelFor = (rec: FinOpsRecommendation): string => {
-    switch (rec.category) {
-      case 'prompt_cache':
-        return `Raise cache hits from ${Math.round(params.cacheHitRatePct)}% to ${params.cacheTargetPct}%`;
-      case 'long_context':
-        return 'Trim prompts past the long-context price step';
-      case 'thinking_tax':
-        return 'Use medium reasoning for routine edits';
-      case 'model_routing': {
-        const heavy = params.modelEfficiency.find(
-          (m) => m.tier === 'frontier' || m.tier === 'pro',
-        );
-        return heavy
-          ? `Shift routine work off ${heavy.displayName}`
-          : 'Shift routine work to a faster model';
-      }
-      default:
-        return rec.title;
-    }
-  };
-
-  const hasRouting = picked.some((r) => r.category === 'model_routing');
-  const hasCache = picked.some((r) => r.category === 'prompt_cache');
-  const hasThinking = picked.some((r) => r.category === 'thinking_tax');
-  const simLeverCount = Number(hasRouting) + Number(hasCache) + Number(hasThinking);
-
-  if (simLeverCount >= 2 && params.whatIfBaseline.models.length > 0) {
-    const economy = params.whatIfBaseline.targetEconomyModels[0];
-    const sim = simulateWhatIfScenario(params.whatIfBaseline, {
-      frontierShiftPct: hasRouting ? 40 : 0,
-      targetEconomyModelId: economy?.modelId ?? 'gemini-4-hydrogen',
-      targetCacheHitPct: hasCache ? params.cacheTargetPct : 0,
-      thinkingReductionPct: hasThinking ? 35 : 0,
-      simulatedUserMonthlyCapUsd: null,
-    });
-    const items: HomeSavingsOpportunity[] = picked
-      .map((rec) => {
-        const usd =
-          rec.category === 'model_routing'
-            ? sim.savingsByLever.modelRoutingUsd
-            : rec.category === 'prompt_cache'
-              ? sim.savingsByLever.promptCacheUsd
-              : rec.category === 'thinking_tax'
-                ? sim.savingsByLever.thinkingDisciplineUsd
-                : rec.estimatedMonthlySavingsUsd;
-        return { id: rec.id, label: labelFor(rec), monthlyUsd: Number(usd.toFixed(2)) };
-      })
-      .filter((it) => it.monthlyUsd >= 1)
-      .sort((a, b) => b.monthlyUsd - a.monthlyUsd);
-    return {
-      totalMonthlyUsd: Number(items.reduce((s, i) => s + i.monthlyUsd, 0).toFixed(2)),
-      items,
-    };
-  }
-
-  const items: HomeSavingsOpportunity[] = picked.map((rec) => {
-    const usd =
-      rec.category === 'long_context' && hasRouting
-        ? Number((rec.estimatedMonthlySavingsUsd * 0.6).toFixed(2))
-        : Number(rec.estimatedMonthlySavingsUsd.toFixed(2));
-    return { id: rec.id, label: labelFor(rec), monthlyUsd: usd };
-  });
-  return {
-    totalMonthlyUsd: Number(items.reduce((s, i) => s + i.monthlyUsd, 0).toFixed(2)),
-    items,
-  };
-}
 
 /**
  * Lightweight single-pass summary endpoint powering `/home` so 1,200+ user orgs settle well under
@@ -272,10 +83,11 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       todayKey,
       dayKeys,
       previousKeys,
+      previousSinceIso,
       rangeStartDate,
       rangeEndDate,
       sinceIso,
-      previousSinceIso,
+      untilIso,
     } = resolveUsageWindow({ range: 'mtd', month: query.month }, now, timeZone, billingCycleStartDay);
 
     const isPastMonth = Boolean(query.month && query.month !== currentBillingMonth);
@@ -289,7 +101,10 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       addDaysToDateKey(todayKey, -FORECAST_HISTORY_DAYS),
       timeZone,
     );
-    const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso, forecastSinceIso].sort()[0];
+    const fetchSinceIso = isPastMonth
+      ? [sinceIso, previousSinceIso].sort()[0]
+      : [sinceIso, previousSinceIso, monthStartIso, forecastSinceIso].sort()[0];
+    const fetchUntilIso = isPastMonth ? untilIso : undefined;
     const sevenDaysAgoDate = addDaysToDateKey(todayKey, -6);
 
     const [orgs, bus, teams, allUsers, catalog] = await Promise.all([
@@ -308,54 +123,37 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
     const userById = new Map(allUsers.map((u) => [u.userId, u]));
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
 
-    // Enforce strict RBAC scoping identical to /api/v1/analytics/usage
-    let scopeType: ScopeType = query.scopeType ?? 'org';
-    let scopeId: string = query.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
-
-    if (authUser?.role === 'team_manager') {
-      if (!query.scopeType || scopeType === 'org' || scopeType === 'bu') {
-        scopeType = 'team';
-        scopeId = authUser.teamId;
-      } else if (scopeType === 'team' && scopeId !== authUser.teamId) {
-        return reply.code(403).send({
-          error: 'Team managers can only view their own team',
-          code: 'FORBIDDEN_TEAM_SCOPE',
-        });
-      } else if (scopeType === 'user') {
-        const target = userById.get(scopeId);
-        if (!target || target.teamId !== authUser.teamId) {
-          return reply.code(403).send({
-            error: 'Team managers can only view members of their own team',
-            code: 'FORBIDDEN_TEAM_SCOPE',
-          });
-        }
-      }
-    } else if (authUser?.role === 'bu_admin') {
-      if (!query.scopeType || scopeType === 'org') {
-        scopeType = 'bu';
-        scopeId = authUser.buId;
-      } else if (scopeType === 'bu' && scopeId !== authUser.buId) {
-        return reply.code(403).send({
-          error: 'BU admins can only view their own unit',
-          code: 'FORBIDDEN_BU_SCOPE',
-        });
-      } else if (scopeType === 'team' && teamById.get(scopeId)?.buId !== authUser.buId) {
-        return reply.code(403).send({
-          error: 'BU admins can only view teams in their own unit',
-          code: 'FORBIDDEN_BU_SCOPE',
-        });
-      } else if (scopeType === 'user' && userById.get(scopeId)?.buId !== authUser.buId) {
-        return reply.code(403).send({
-          error: 'BU admins can only view people in their own unit',
-          code: 'FORBIDDEN_BU_SCOPE',
-        });
-      }
-    } else if (!query.scopeId) {
-      if (scopeType === 'org') scopeId = primaryOrg?.orgId ?? 'org-enterprise';
-      else if (scopeType === 'bu') scopeId = bus[0]?.buId ?? '';
-      else if (scopeType === 'team') scopeId = teams[0]?.teamId ?? '';
-      else scopeId = activeUsers[0]?.userId ?? '';
+    const scope = resolveReportScope(
+      query,
+      authUser,
+      {
+        teamBuId: (teamId) => teamById.get(teamId)?.buId,
+        person: (userId) => userById.get(userId),
+        defaultScopeId: (type) =>
+          type === 'org'
+            ? (primaryOrg?.orgId ?? 'org-enterprise')
+            : type === 'bu'
+              ? (bus[0]?.buId ?? '')
+              : type === 'team'
+                ? (teams[0]?.teamId ?? '')
+                : (activeUsers[0]?.userId ?? ''),
+      },
+      {
+        widerThanTeam: 'narrow',
+        messages: {
+          otherTeam: 'Team managers can only view their own team',
+          personOutsideTeam: 'Team managers can only view members of their own team',
+          otherUnit: 'BU admins can only view their own unit',
+          teamOutsideUnit: 'BU admins can only view teams in their own unit',
+          personOutsideUnit: 'BU admins can only view people in their own unit',
+        },
+      },
+    );
+    if (!scope.allowed) {
+      return reply.code(403).send({ error: scope.error, code: scope.code });
     }
+    const { scopeType } = scope;
+    let { scopeId } = scope;
 
     let scopeName = scopeId;
     if (scopeType === 'org') {
@@ -378,6 +176,15 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       scopeName = node.displayName;
     }
 
+    const scopedAllUsers = allUsers.filter((u) => {
+      if (scopeType === 'user') return u.userId === scopeId;
+      if (scopeType === 'team') return u.teamId === scopeId;
+      if (scopeType === 'bu') return u.buId === scopeId;
+      return true;
+    });
+    const scopedActiveUsers = scopedAllUsers.filter((u) => u.status === 'active');
+    const scopedActiveIds = new Set(scopedActiveUsers.map((u) => u.userId));
+
     const bucketFilter = {
       orgId: scopeType === 'org' ? scopeId : undefined,
       buId: scopeType === 'bu' ? scopeId : undefined,
@@ -385,28 +192,119 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       userId: scopeType === 'user' ? scopeId : undefined,
     };
     const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
+    const allowOrgWideLitellm =
+      scopeType === 'org' && (!authUser || authUser.role !== 'team_manager');
+    const childScopeType: ScopeType =
+      scopeType === 'org' ? 'bu' : scopeType === 'bu' ? 'team' : 'user';
+    const vertexDirectTable = (
+      opsSettings.bqAgyVertexDirectTable ||
+      services.config.bqAgyVertexDirectTable ||
+      ''
+    ).trim();
+    const vertexAuditTable = (
+      opsSettings.bqAgyVertexAuditTable ||
+      services.config.bqAgyVertexAuditTable ||
+      ''
+    ).trim();
+    const sevenDaysSinceIso = getLocalMidnightIsoInTz(sevenDaysAgoDate, timeZone);
+    const userSinceIso = isPastMonth ? sinceIso : [sinceIso, sevenDaysSinceIso].sort()[0];
+    const previousStartDate = previousKeys[0] ?? rangeStartDate;
+    const previousEndDate = previousKeys[previousKeys.length - 1] ?? rangeEndDate;
 
-    const [policy, buckets, signalRows] = await Promise.all([
+    const [policy, bqHome, bqDirect, unified, signalRows] = await Promise.all([
       services.repo.getBudgetPolicy(scopeType, scopeId),
       useBigQuery
-        ? services.bqTelemetry
-            .getUsageAnalyticsBuckets({ ...bucketFilter, sinceIso: fetchSinceIso }, timeZone)
-            .catch(() =>
-              services.repo.getUsageAnalyticsBuckets(
-                { ...bucketFilter, sinceIso: fetchSinceIso },
-                timeZone,
-              ),
-            )
-        : services.repo.getUsageAnalyticsBuckets(
-            { ...bucketFilter, sinceIso: fetchSinceIso },
+        ? services.bqTelemetry.getHomeSummaryAggregates({
+            filter: { ...bucketFilter, sinceIso: fetchSinceIso, untilIso: fetchUntilIso },
             timeZone,
-          ),
+            childScopeType: scopeType === 'user' ? null : childScopeType,
+            rangeStartDate,
+            rangeEndDate,
+            previousStartDate,
+            previousEndDate,
+            userSinceIso,
+            sevenDaysAgoDate,
+            isPastMonth,
+          })
+        : Promise.resolve(null),
+      useBigQuery && (vertexDirectTable || vertexAuditTable)
+        ? services.bqTelemetry
+            .getDirectVertexPaygBuckets({
+              sinceIso: fetchSinceIso,
+              untilIso: fetchUntilIso,
+              includeHourly: false,
+              timeZone,
+              vertexDirectTable,
+              vertexAuditTable,
+              users: scopedAllUsers,
+              primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+              catalogById,
+              filter: bucketFilter,
+            })
+            .catch(() => ({ buckets: [] }))
+        : Promise.resolve({ buckets: [] }),
+      !useBigQuery
+        ? fetchUnifiedTelemetry({
+            services,
+            opsSettings,
+            users: scopedAllUsers,
+            catalog,
+            primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+            source: 'all',
+            windowKeys: dayKeys,
+            fetchSinceIso,
+            fetchUntilIso,
+            includeHeatmap: false,
+            includeHourly: false,
+            hourlySinceIso: sinceIso,
+            filter: bucketFilter,
+            providerFilter: 'all',
+            allowOrgWideLitellm,
+            now,
+          })
+        : Promise.resolve(null),
       useBigQuery
         ? services.bqTelemetry
-            .getEfficiencyAndFrictionSignals({ ...bucketFilter, sinceIso })
+            .getEfficiencyAndFrictionSignals({ ...bucketFilter, sinceIso, untilIso })
             .catch(() => [])
-        : services.repo.getEfficiencyAndFrictionSignals({ ...bucketFilter, sinceIso }),
+        : services.repo.getEfficiencyAndFrictionSignals({ ...bucketFilter, sinceIso, untilIso }),
     ]);
+
+    let buckets = unified
+      ? unified.activeBuckets
+      : [
+          ...(bqHome?.dailyModelBuckets ?? []).map((b) => ({
+            ...b,
+            orgId: '',
+            buId: '',
+            teamId: '',
+            userId: '',
+          })),
+          ...bqDirect.buckets,
+        ];
+    if (
+      useBigQuery &&
+      (bqHome?.dailyModelBuckets.length ?? 0) === 0 &&
+      allowOrgWideLitellm &&
+      services.litellmClient.isRemote
+    ) {
+      const litellmFallback = await services.litellmClient
+        .getNativeDailyActivityBuckets({
+          startDate: dayKeys[0] ?? todayKey,
+          endDate: todayKey,
+          primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+        })
+        .catch(() => ({ buckets: [] }));
+      if (litellmFallback.buckets.length > 0) {
+        buckets = [
+          ...litellmFallback.buckets.map((b) => ({
+            ...b,
+            hasSettledCost: b.hasSettledCost ?? b.estimatedUsd > 0,
+          })),
+          ...bqDirect.buckets,
+        ];
+      }
+    }
 
     const resolvedPolicy = policy ?? makeFallbackPolicy(scopeType, scopeId);
     const monthlyUncapped = Boolean(resolvedPolicy.monthlyUncapped);
@@ -415,17 +313,14 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       : computeEffectiveLimitUsd(resolvedPolicy, now);
     const enforcementMode: BudgetEnforcementMode = resolvedPolicy.enforcementMode ?? 'enforce';
 
-    const scopedActiveUsers = activeUsers.filter((u) => {
-      if (scopeType === 'user') return u.userId === scopeId;
-      if (scopeType === 'team') return u.teamId === scopeId;
-      if (scopeType === 'bu') return u.buId === scopeId;
-      return true;
-    });
-    const scopedActiveIds = new Set(scopedActiveUsers.map((u) => u.userId));
-
     const prevKeySet = new Set(previousKeys);
     const dailySpendMap = new Map<string, number>();
     for (const dk of dayKeys) dailySpendMap.set(dk, 0);
+    const previousByDay = new Map(previousKeys.map((dk) => [dk, 0]));
+    const dayDetails = new Map(
+      dayKeys.map((dk) => [dk, { savedUsd: 0, requestCount: 0, people: new Set<string>() }]),
+    );
+    let totalSavedUsd = 0;
 
     const spendByDayForForecast = new Map<string, number>();
     let totalUsd = 0;
@@ -440,31 +335,46 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
     const active7dUserIds = new Set<string>();
     const userSpendMap = new Map<string, number>();
 
-    const childScopeType: ScopeType =
-      scopeType === 'org' ? 'bu' : scopeType === 'bu' ? 'team' : 'user';
     const curChildMap = new Map<string, { label: string; usd: number }>();
     const prevChildMap = new Map<string, number>();
     const curModelDriverMap = new Map<string, { label: string; usd: number }>();
     const prevModelDriverMap = new Map<string, number>();
 
-    const modelAgg = new Map<
-      string,
-      {
-        requestCount: number;
-        uncachedInputTokens: number;
-        cachedInputTokens: number;
-        outputTokens: number;
-        thinkingTokens: number;
-        inputCostUsd: number;
-        cachedInputCostUsd: number;
-        outputCostUsd: number;
-        thinkingCostUsd: number;
-        totalUsd: number;
+    if (bqHome) {
+      for (const row of bqHome.childSpend) {
+        if (row.period === 'previous') {
+          prevChildMap.set(row.childId, (prevChildMap.get(row.childId) ?? 0) + row.usd);
+        } else {
+          const existing = curChildMap.get(row.childId);
+          if (existing) {
+            existing.usd += row.usd;
+          } else {
+            const label =
+              childScopeType === 'bu'
+                ? (buById.get(row.childId)?.name ?? row.childId)
+                : childScopeType === 'team'
+                  ? (teamById.get(row.childId)?.name ?? row.childId)
+                  : (userById.get(row.childId)?.displayName ?? row.childId);
+            curChildMap.set(row.childId, { label, usd: row.usd });
+          }
+        }
       }
-    >();
+      for (const row of bqHome.userSummary) {
+        if (!scopedActiveIds.has(row.userId)) continue;
+        if (row.hadMonthEvent) {
+          activeMonthUserIds.add(row.userId);
+          userSpendMap.set(row.userId, (userSpendMap.get(row.userId) ?? 0) + row.monthSpendUsd);
+        }
+        if (row.had7dEvent) {
+          active7dUserIds.add(row.userId);
+        }
+      }
+    }
+
+    const modelAgg = new Map<string, ModelUse>();
 
     for (const b of buckets) {
-      if (isInternalProbe(b)) continue;
+      if (isInternalPreFlightProbe(b)) continue;
       const calc = computeUsageCost(b, catalogById);
 
       spendByDayForForecast.set(
@@ -483,6 +393,7 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
 
       if (prevKeySet.has(b.usageDate)) {
         prevTotalUsd += calc.totalUsd;
+        previousByDay.set(b.usageDate, (previousByDay.get(b.usageDate) ?? 0) + calc.totalUsd);
         if (childKey) {
           prevChildMap.set(childKey, (prevChildMap.get(childKey) ?? 0) + calc.totalUsd);
         }
@@ -501,6 +412,15 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       totalOutputCostUsd += calc.outputCostUsd;
       totalThinkingCostUsd += calc.thinkingCostUsd;
       dailySpendMap.set(b.usageDate, (dailySpendMap.get(b.usageDate) ?? 0) + calc.totalUsd);
+
+      const savedUsd = calc.cacheSavingsUsd + calc.downgradeSavingsUsd;
+      totalSavedUsd += savedUsd;
+      const day = dayDetails.get(b.usageDate);
+      if (day) {
+        day.savedUsd += savedUsd;
+        day.requestCount += b.requestCount;
+        if (b.userId && scopedActiveIds.has(b.userId)) day.people.add(b.userId);
+      }
 
       if (b.userId && scopedActiveIds.has(b.userId)) {
         activeMonthUserIds.add(b.userId);
@@ -600,105 +520,25 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       if (served.startsWith('__agy_probe_')) continue;
       const resolved = resolveModelAlias(sig.servedModel);
       const pricing = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
-      if (pricing && pricing.longContextMultiplier > 1.0 && pricing.longContextThreshold > 0) {
-        const cReqs =
-          pricing.longContextThreshold <= 100_000
-            ? sig.over100kRequests
-            : pricing.longContextThreshold <= 200_000
-              ? sig.over200kRequests
-              : sig.over272kRequests;
-        const cUsd =
-          pricing.longContextThreshold <= 100_000
-            ? sig.over100kUsd
-            : pricing.longContextThreshold <= 200_000
-              ? sig.over200kUsd
-              : sig.over272kUsd;
-        if (cReqs > 0) {
-          longContextCliffRequests += cReqs;
-          longContextCliffUsd += cUsd;
-          const prev = cliffByModel.get(resolved) ?? { reqs: 0, usd: 0 };
-          prev.reqs += cReqs;
-          prev.usd += cUsd;
-          cliffByModel.set(resolved, prev);
-        }
+      const { requests, costUsd } = longContextUse(sig, pricing);
+      if (requests > 0) {
+        longContextCliffRequests += requests;
+        longContextCliffUsd += costUsd;
+        const prev = cliffByModel.get(resolved) ?? { reqs: 0, usd: 0 };
+        prev.reqs += requests;
+        prev.usd += costUsd;
+        cliffByModel.set(resolved, prev);
       }
     }
 
-    let totalMissedCacheUsd = 0;
-    const modelEfficiency: ModelEfficiencyRow[] = [];
-    const whatIfModels: WhatIfModelBaseline[] = [];
-    for (const [modelId, m] of modelAgg.entries()) {
-      const entry = catalogById.get(modelId) ?? getDefaultModelPricing(modelId);
-      const provider = inferProvider(modelId, catalogById);
-      const totalModelInput = m.uncachedInputTokens + m.cachedInputTokens;
-      const totalModelTokens = totalModelInput + m.outputTokens + m.thinkingTokens;
-      const missedCache = computeMissedCacheOpportunityUsd({
-        modelId,
-        uncachedInputTokens: m.uncachedInputTokens,
-        cachedInputTokens: m.cachedInputTokens,
-        cacheTargetPct,
-        pricingEntry: entry,
-      });
-      totalMissedCacheUsd += missedCache;
-      const requestSharePct =
-        totalRequests > 0 ? Number(((m.requestCount / totalRequests) * 100).toFixed(1)) : 0;
-      const spendSharePct =
-        totalUsd > 0 ? Number(((m.totalUsd / totalUsd) * 100).toFixed(1)) : 0;
-      const outPlusThink = m.outputCostUsd + m.thinkingCostUsd;
-      const cliff = cliffByModel.get(modelId);
-
-      modelEfficiency.push({
-        modelId,
-        displayName: entry?.displayName ?? modelId,
-        provider,
-        tier: entry?.tier ?? 'pro',
-        requestCount: m.requestCount,
-        requestSharePct,
-        totalUsd: Number(m.totalUsd.toFixed(4)),
-        spendSharePct,
-        spendToVolumeRatio:
-          requestSharePct > 0 ? Number((spendSharePct / requestSharePct).toFixed(2)) : 0,
-        totalTokens: Math.round(totalModelTokens),
-        effectiveUsdPer1mTokens:
-          totalModelTokens > 0 ? Number(((m.totalUsd / totalModelTokens) * 1_000_000).toFixed(2)) : 0,
-        cacheHitRatePct:
-          totalModelInput > 0 ? Number(((m.cachedInputTokens / totalModelInput) * 100).toFixed(1)) : 0,
-        missedCacheSavingsUsd: Number(missedCache.toFixed(4)),
-        thinkingTokens: Math.round(m.thinkingTokens),
-        thinkingCostUsd: Number(m.thinkingCostUsd.toFixed(4)),
-        thinkingCostSharePct:
-          outPlusThink > 0 ? Number(((m.thinkingCostUsd / outPlusThink) * 100).toFixed(1)) : 0,
-        thinkingToOutputRatio:
-          m.outputTokens > 0 ? Number((m.thinkingTokens / m.outputTokens).toFixed(2)) : 0,
-        avgInputTokens: m.requestCount > 0 ? Math.round(totalModelInput / m.requestCount) : 0,
-        longContextRequests: cliff?.reqs ?? 0,
-        longContextCostUsd: Number((cliff?.usd ?? 0).toFixed(4)),
-      });
-
-      whatIfModels.push({
-        modelId,
-        displayName: entry?.displayName ?? modelId,
-        tier: entry?.tier ?? 'pro',
-        requestCount: m.requestCount,
-        uncachedInputTokens: Math.round(m.uncachedInputTokens),
-        cachedInputTokens: Math.round(m.cachedInputTokens),
-        outputTokens: Math.round(m.outputTokens),
-        thinkingTokens: Math.round(m.thinkingTokens),
-        inputCostUsd: Number(m.inputCostUsd.toFixed(6)),
-        cachedInputCostUsd: Number(m.cachedInputCostUsd.toFixed(6)),
-        outputCostUsd: Number(m.outputCostUsd.toFixed(6)),
-        thinkingCostUsd: Number(m.thinkingCostUsd.toFixed(6)),
-        totalUsd: Number(m.totalUsd.toFixed(6)),
-        inputUsdPer1m: entry?.inputUsdPer1m ?? 2.0,
-        cachedInputUsdPer1m: entry?.cachedInputUsdPer1m ?? 0.2,
-        outputUsdPer1m: entry?.outputUsdPer1m ?? 10.0,
-        thinkingOutputUsdPer1m:
-          entry && entry.thinkingOutputUsdPer1m > 0
-            ? entry.thinkingOutputUsdPer1m
-            : (entry?.outputUsdPer1m ?? 10.0),
-      });
-    }
-    modelEfficiency.sort((a, b) => b.totalUsd - a.totalUsd || b.requestCount - a.requestCount);
+    const { modelEfficiency, whatIfModels, missedCacheUsd: totalMissedCacheUsd } = describeModelUse({
+      modelAgg,
+      cliffByModel,
+      catalogById,
+      cacheTargetPct,
+      totalRequests,
+      totalUsd,
+    });
 
     const periodDays = Math.max(1, dayKeys.length);
     const monthlyMultiplier = isPastMonth ? 1 : Number((30 / periodDays).toFixed(3));
@@ -765,7 +605,7 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
             .reduce((s, m) => s + m.totalUsd, 0) * monthlyMultiplier
         ).toFixed(2),
       ),
-      activeUsersCount: activeUserSpends.length,
+      activeUsersCount: activeMonthUserIds.size,
       activeUserMonthlySpendsUsd: activeUserSpends
         .map((v) => Number((v * monthlyMultiplier).toFixed(2)))
         .sort((a, b) => b - a),
@@ -777,7 +617,6 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       recommendations,
       modelEfficiency,
       whatIfBaseline,
-      cacheHitRatePct,
       cacheTargetPct,
     });
 
@@ -855,7 +694,21 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       dailySeries: dayKeys.map((date) => ({
         date,
         totalUsd: Number((dailySpendMap.get(date) ?? 0).toFixed(6)),
+        savedUsd: Number((dayDetails.get(date)?.savedUsd ?? 0).toFixed(6)),
+        requestCount: dayDetails.get(date)?.requestCount ?? 0,
+        activeUsers: bqHome
+          ? Math.max(bqHome.dailyActiveUsers.get(date) ?? 0, dayDetails.get(date)?.people.size ?? 0)
+          : (dayDetails.get(date)?.people.size ?? 0),
       })),
+      previousDays: Array.from(previousByDay, ([date, usd]) => ({ date, totalUsd: Number(usd.toFixed(6)) })),
+      saved: {
+        totalUsd: Number(totalSavedUsd.toFixed(6)),
+        listUsd: Number((totalUsd + totalSavedUsd).toFixed(6)),
+      },
+      models: modelEfficiency
+        .filter((m) => m.totalUsd > 0)
+        .map(({ modelId, displayName, provider, totalUsd: usd }) => ({ modelId, displayName, provider, totalUsd: usd })),
+      cache: { hitRatePct: cacheHitRatePct, targetPct: cacheTargetPct },
       changes: {
         totalDeltaUsd: Number((totalUsd - prevTotalUsd).toFixed(4)),
         previousPeriodUsd: Number(prevTotalUsd.toFixed(4)),

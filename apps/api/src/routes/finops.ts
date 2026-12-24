@@ -52,7 +52,11 @@ import {
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
-import { fetchUnifiedTelemetry, resolveUsageWindow } from '../services/telemetryAggregator.js';
+import {
+  fetchUnifiedTelemetry,
+  longContextUse,
+  resolveUsageWindow,
+} from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
   getAuthenticatedUser,
@@ -594,6 +598,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     const {
       sinceIso,
+      untilIso,
       dayKeys,
       previousSinceIso,
       previousKeys,
@@ -608,15 +613,16 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const fetchSinceIso = [sinceIso, previousSinceIso].sort()[0];
     const thirtyDaysAgoIso = new Date(now.getTime() - 30 * 86_400_000).toISOString();
 
-    const [tree, catalog, allActiveOrgUsers, activeTopups, expiredTopups, activePhase1Keys] =
+    const [tree, catalog, allOrgUsers, activeTopups, expiredTopups, activePhase1Keys] =
       await Promise.all([
         buildHierarchyTree(services, { includeUsers: false, authUser }),
         services.repo.listModels(),
-        services.repo.listUsers({ status: 'active' }),
+        services.repo.listUsers(),
         services.repo.listTopUpRequests({ status: 'approved' }),
         services.repo.listTopUpRequests({ status: 'expired' }),
         services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
       ]);
+    const allActiveOrgUsers = allOrgUsers.filter((u) => u.status === 'active');
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
@@ -703,12 +709,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       scopeName = `${node.displayName} (${node.email})`;
     }
 
-    const scopedActiveUsers = allActiveOrgUsers.filter((u) => {
+    const scopedAllUsers = allOrgUsers.filter((u) => {
       if (scopeType === 'user') return u.userId === scopeId;
       if (scopeType === 'team') return u.teamId === scopeId;
       if (scopeType === 'bu') return u.buId === scopeId;
       return true;
     });
+    const scopedActiveUsers = scopedAllUsers.filter((u) => u.status === 'active');
 
     const bucketFilter = {
       orgId: scopeType === 'org' ? scopeId : undefined,
@@ -720,22 +727,27 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     };
 
     const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
-    const signalFilter = { ...bucketFilter, sinceIso };
-    const burstSinceIso = [sinceIso, new Date(now.getTime() - 14 * 86_400_000).toISOString()]
+    const signalFilter = { ...bucketFilter, sinceIso, untilIso };
+    // The last 14 days of the period, which for a finished month end with that month.
+    const burstEndMs = Math.min(now.getTime(), Date.parse(untilIso));
+    const burstSinceIso = [sinceIso, new Date(burstEndMs - 14 * 86_400_000).toISOString()]
       .sort()
       .reverse()[0];
-    const burstFilter = { ...bucketFilter, sinceIso: burstSinceIso };
+    const burstFilter = { ...bucketFilter, sinceIso: burstSinceIso, untilIso };
 
     const [unified, signalRows, rawBursts] = await Promise.all([
       fetchUnifiedTelemetry({
         services,
         opsSettings,
-        users: scopedActiveUsers,
+        users: scopedAllUsers,
         catalog,
         primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
         source: query.source,
         windowKeys: dayKeys,
         fetchSinceIso,
+        fetchUntilIso: untilIso,
+        includeHeatmap: false,
+        includeHourly: false,
         hourlySinceIso: sinceIso,
         filter: bucketFilter,
         providerFilter: query.provider,
@@ -968,27 +980,14 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       frictionBreakdown.upstream5xx += sig.status5xxCount;
 
       const pricing = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
-      if (pricing && pricing.longContextMultiplier > 1.0 && pricing.longContextThreshold > 0) {
-        let cReqs = 0;
-        let cUsd = 0;
-        if (pricing.longContextThreshold <= 100_000) {
-          cReqs = sig.over100kRequests;
-          cUsd = sig.over100kUsd;
-        } else if (pricing.longContextThreshold <= 200_000) {
-          cReqs = sig.over200kRequests;
-          cUsd = sig.over200kUsd;
-        } else {
-          cReqs = sig.over272kRequests;
-          cUsd = sig.over272kUsd;
-        }
-        if (cReqs > 0) {
-          longContextCliffRequests += cReqs;
-          longContextCliffUsd += cUsd;
-          const prev = cliffByModel.get(resolved) ?? { reqs: 0, usd: 0 };
-          prev.reqs += cReqs;
-          prev.usd += cUsd;
-          cliffByModel.set(resolved, prev);
-        }
+      const { requests, costUsd } = longContextUse(sig, pricing);
+      if (requests > 0) {
+        longContextCliffRequests += requests;
+        longContextCliffUsd += costUsd;
+        const prev = cliffByModel.get(resolved) ?? { reqs: 0, usd: 0 };
+        prev.reqs += requests;
+        prev.usd += costUsd;
+        cliffByModel.set(resolved, prev);
       }
     }
 
@@ -1132,9 +1131,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     // Pareto Concentration & Top Outlier Users
     const activeUserSpends: number[] = [];
+    let activeUsersWithEventsCount = 0;
     for (const [uid, uAgg] of userSpendMap.entries()) {
-      if (scopedActiveIds.has(uid) && uAgg.usd > 0) {
-        activeUserSpends.push(uAgg.usd);
+      if (scopedActiveIds.has(uid)) {
+        activeUsersWithEventsCount += 1;
+        if (uAgg.usd > 0) {
+          activeUserSpends.push(uAgg.usd);
+        }
       }
     }
     const concentration = computeSpendConcentration(activeUserSpends);
@@ -1348,7 +1351,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
             .reduce((s, m) => s + m.totalUsd, 0) * monthlyMultiplier
         ).toFixed(2),
       ),
-      activeUsersCount: activeUserSpends.length,
+      activeUsersCount: activeUsersWithEventsCount,
       activeUserMonthlySpendsUsd: activeUserSpends
         .map((v) => Number((v * monthlyMultiplier).toFixed(2)))
         .sort((a, b) => b - a),
@@ -1414,6 +1417,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
     const {
       sinceIso,
+      untilIso,
       dayKeys,
       rangeStartDate,
       rangeEndDate,
@@ -1421,13 +1425,14 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       billingPeriodEnd,
     } = resolveBillingWindow(query, now, timeZone, billingCycleStartDay);
 
-    const [tree, catalog, allActiveOrgUsers, pricingHistory, commitmentPools] = await Promise.all([
+    const [tree, catalog, allOrgUsers, pricingHistory, commitmentPools] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser }),
       services.repo.listModels(),
-      services.repo.listUsers({ status: 'active' }),
+      services.repo.listUsers(),
       services.repo.listModelPricingHistory(),
       services.repo.listCommitmentPools({ status: 'active' }),
     ]);
+    const allActiveOrgUsers = allOrgUsers.filter((u) => u.status === 'active');
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
@@ -1463,23 +1468,27 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
             ) ?? [])
           : (primaryOrg?.businessUnits ?? []);
 
-    const scopedUsers = allActiveOrgUsers.filter((u) =>
+    const scopedAllUsers = allOrgUsers.filter((u) =>
       scopeType === 'team'
         ? u.teamId === scopeId
         : scopeType === 'bu'
           ? u.buId === scopeId
           : true,
     );
+    const scopedUsers = scopedAllUsers.filter((u) => u.status === 'active');
 
     const unified = await fetchUnifiedTelemetry({
       services,
       opsSettings,
-      users: scopedUsers,
+      users: scopedAllUsers,
       catalog,
       primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
       source: query.source,
       windowKeys: dayKeys,
       fetchSinceIso: sinceIso,
+      fetchUntilIso: untilIso,
+      includeHeatmap: false,
+      includeHourly: false,
       hourlySinceIso: sinceIso,
       filter: {
         orgId: scopeType === 'org' ? scopeId : undefined,
@@ -1714,7 +1723,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
           allocatedBudgetUsd: Number(g.allocatedBudgetUsd.toFixed(2)),
           topUpsGrantedUsd: Number(g.topUpsGrantedUsd.toFixed(2)),
           effectiveBudgetUsd: Number(g.effectiveBudgetUsd.toFixed(2)),
-          actualSpendUsd: Number(g.actualSpendUsd.toFixed(2)),
+          actualSpendUsd: Number(g.actualSpendUsd.toFixed(4)),
           varianceUsd,
           variancePct,
           utilizationPct,
@@ -1771,12 +1780,12 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         totalAllocatedBudgetUsd: Number(totalAllocated.toFixed(2)),
         totalTopUpsGrantedUsd: Number(totalTopups.toFixed(2)),
         totalEffectiveBudgetUsd: Number(totalEffective.toFixed(2)),
-        totalActualSpendUsd: Number(totalActual.toFixed(2)),
+        totalActualSpendUsd: Number(totalActual.toFixed(4)),
         netVarianceUsd: Number((totalActual - totalEffective).toFixed(2)),
         strandedBudgetUsd: Number(strandedBudgetUsd.toFixed(2)),
         underUtilizedCount,
         constrainedCount,
-        unallocatedDirectVertexUsd: Number(unallocatedDirectVertexUsd.toFixed(2)),
+        unallocatedDirectVertexUsd: Number(unallocatedDirectVertexUsd.toFixed(4)),
         totalFocusRows: allFocusRows.length,
       },
       costCenterRows,
@@ -1800,6 +1809,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
     const {
       sinceIso,
+      untilIso,
       dayKeys,
       rangeStartDate,
       rangeEndDate,
@@ -1862,6 +1872,9 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       source: query.source,
       windowKeys: dayKeys,
       fetchSinceIso: sinceIso,
+      fetchUntilIso: untilIso,
+      includeHeatmap: false,
+      includeHourly: false,
       hourlySinceIso: sinceIso,
       filter: {
         orgId: scopeType === 'org' ? scopeId : undefined,
@@ -1942,6 +1955,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const {
       todayKey: todayDate,
       sinceIso,
+      untilIso,
       dayKeys,
       previousSinceIso,
       previousKeys,
@@ -1954,12 +1968,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     );
     const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso, forecastSinceIso].sort()[0];
 
-    const [tree, catalog, allActiveUsers, pendingTopups] = await Promise.all([
+    const [tree, catalog, allUsers, pendingTopups] = await Promise.all([
       buildHierarchyTree(services, { includeUsers: false, authUser: params.authUser }),
       services.repo.listModels(),
-      services.repo.listUsers({ status: 'active' }),
+      services.repo.listUsers(),
       services.repo.listTopUpRequests({ status: 'pending' }),
     ]);
+    const allActiveUsers = allUsers.filter((u) => u.status === 'active');
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
@@ -1997,13 +2012,14 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const effectiveBudgetUsd =
       scopeNode && !scopeNode.policy.monthlyUncapped ? scopeNode.effectiveLimitUsd : null;
 
-    const scopedUsers = allActiveUsers.filter((u) =>
+    const scopedAllUsers = allUsers.filter((u) =>
       scopeType === 'team'
         ? u.teamId === scopeId
         : scopeType === 'bu'
           ? u.buId === scopeId
           : true,
     );
+    const scopedUsers = scopedAllUsers.filter((u) => u.status === 'active');
     const scopedUserIds = new Set(scopedUsers.map((u) => u.userId));
 
     const scopedPendingTopupsCount = pendingTopups.filter((t) => {
@@ -2028,12 +2044,15 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       fetchUnifiedTelemetry({
         services,
         opsSettings,
-        users: scopedUsers,
+        users: scopedAllUsers,
         catalog,
         primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
         source: 'all',
         windowKeys: dayKeys,
         fetchSinceIso,
+        fetchUntilIso: untilIso,
+        includeHeatmap: false,
+        includeHourly: false,
         hourlySinceIso: sinceIso,
         filter,
         providerFilter: 'all',
@@ -2043,7 +2062,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       services.bqTelemetry.isFinOpsEnabled
         ? services.bqTelemetry
             .getRunawayBurstOutliers(
-              { ...filter, sinceIso },
+              { ...filter, sinceIso, untilIso },
               {
                 minHourlyUsd: opsSettings.runawayHourlyUsdThreshold ?? 15,
                 minHourlyRequests: opsSettings.runawayHourlyReqThreshold ?? 30,
@@ -2052,7 +2071,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
             )
             .catch(() => [])
         : services.repo.getRunawayBurstOutliers(
-            { ...filter, sinceIso },
+            { ...filter, sinceIso, untilIso },
             {
               minHourlyUsd: opsSettings.runawayHourlyUsdThreshold ?? 15,
               minHourlyRequests: opsSettings.runawayHourlyReqThreshold ?? 30,
@@ -2125,18 +2144,23 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     }
 
-    const { projectedEomUsd, projectedEomPct } = forecastMonthEnd({
-      dailySpend: Array.from(recentDays, ([date, spendUsd]) => ({ date, spendUsd })),
-      todayKey: todayDate,
-      monthStartDate,
-      nextMonthStartDate,
-      monthToDateUsd: mtdSpendUsd,
-      monthlyCapUsd: effectiveBudgetUsd,
-    });
+    // A finished month has no forecast: its spend is final.
+    const finishedMonth = Boolean(params.month) && params.month !== billingMonth;
+    const monthSpendUsd = finishedMonth ? windowSpendUsd : mtdSpendUsd;
     const utilizationPct =
       effectiveBudgetUsd && effectiveBudgetUsd > 0
-        ? computeUtilizationPct(mtdSpendUsd, effectiveBudgetUsd)
+        ? computeUtilizationPct(monthSpendUsd, effectiveBudgetUsd)
         : null;
+    const { projectedEomUsd, projectedEomPct } = finishedMonth
+      ? { projectedEomUsd: Number(monthSpendUsd.toFixed(2)), projectedEomPct: utilizationPct }
+      : forecastMonthEnd({
+          dailySpend: Array.from(recentDays, ([date, spendUsd]) => ({ date, spendUsd })),
+          todayKey: todayDate,
+          monthStartDate,
+          nextMonthStartDate,
+          monthToDateUsd: mtdSpendUsd,
+          monthlyCapUsd: effectiveBudgetUsd,
+        });
 
     const todaySpend = recentDays.get(todayDate) ?? 0;
     let prevSum = 0;
@@ -2211,7 +2235,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       generatedAt: now.toISOString(),
       periodLabel: params.month ? `Billing ${params.month}` : `Last ${dayKeys.length}d (${rangeStartDate} – ${rangeEndDate})`,
       scopeName,
-      mtdSpendUsd: Number(mtdSpendUsd.toFixed(2)),
+      mtdSpendUsd: Number(monthSpendUsd.toFixed(2)),
       effectiveBudgetUsd,
       utilizationPct,
       projectedEomUsd,

@@ -1,474 +1,248 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type {
-  AccessReviewCampaign,
-  AccessReviewCampaignStatus,
-  AccessReviewScopeType,
-} from '@agy/shared';
-import { RefreshCw, Search, X } from 'lucide-react';
-import {
-  createAccessReviewCampaign,
-  decideAccessReviewItem,
-  getAccessReviewCampaign,
-  listAccessReviews,
-  type EnrichedAccessReviewItem,
-  type EnrichedAccessReviewWithItems,
-} from '../../api/client';
+import { describeReviewsLeft, type AccessReviewCampaign, type AccessReviewCampaignStatus } from '@agy/shared';
+import { CalendarClock, ListChecks } from 'lucide-react';
+import { cn } from '../../utils/cn';
+import { listAccessReviews, type EnrichedAccessReviewWithItems } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
-import {
-  formatDateTime,
-  formatDisplayCurrency,
-  formatRoleLabel,
-  pluralize,
-} from '../../utils/format';
-import { PaginationBar } from '../PaginationBar';
-import { SlideOverDrawer } from '../SlideOverDrawer';
-import { StatusTag } from '../StatusTag';
-import { useToast } from '../ToastProvider';
-import { Dialog } from '../ui/Dialog';
-import { MenuButton } from '../ui/Menu';
-import { EmptyNote, LoadError, Skeleton } from '../ui/Page';
+import { Legend, SplitBar } from '../ui/Bars';
+import { Card, Grid } from '../ui/Card';
+import { Chip } from '../ui/Chip';
+import { EmptyArt } from '../ui/EmptyArt';
+import { LoadError, Skeleton } from '../ui/Page';
+import { Table, Th } from '../ui/Table';
+import type { Tone } from '../ui/tones';
+import { DonutChart, formatCount } from '../viz';
+import { REVIEW_PARTS, ReviewDrawer } from './ReviewDrawer';
+import { ReviewStartDrawer } from './ReviewStartDrawer';
+import { FilterSelect, RefreshButton, Toolbar } from './controls';
+import { useWhen } from './useWhen';
 
-type ReviewStatusFilter = 'all' | AccessReviewCampaignStatus;
+type Status = 'all' | AccessReviewCampaignStatus;
+const STATUSES = [
+  { value: 'all', label: 'All reviews' },
+  { value: 'open', label: 'Open' },
+  { value: 'in_progress', label: 'In progress' },
+  { value: 'completed', label: 'Completed' },
+] as const;
+const STATUS_CHIP: Record<AccessReviewCampaignStatus, { label: string; tone: Tone }> = {
+  completed: { label: 'Completed', tone: 'good' },
+  in_progress: { label: 'In progress', tone: 'blue' },
+  open: { label: 'Open', tone: 'warn' },
+  canceled: { label: 'Canceled', tone: 'plain' },
+};
+/** Rings above the list. Older reviews are only in the list. */
+const MAX_RINGS = 3;
 
-function parseStatus(raw: string | undefined): ReviewStatusFilter {
-  if (raw === 'open' || raw === 'in_progress' || raw === 'completed' || raw === 'canceled') {
-    return raw;
-  }
-  return 'all';
+const toStatus = (raw: string | undefined): Status =>
+  raw === 'open' || raw === 'in_progress' || raw === 'completed' || raw === 'canceled' ? raw : 'all';
+
+function progressOf(c: AccessReviewCampaign) {
+  const total = c.totalItems ?? 0;
+  const count = {
+    certify: c.certifiedItems ?? 0,
+    downgrade: c.downgradedItems ?? 0,
+    revoke: c.revokedItems ?? 0,
+    pending: c.pendingItems ?? 0,
+  };
+  // Rounded down, so 100% means that nobody is waiting.
+  const pct = total > 0 ? Math.floor((100 * (total - count.pending)) / total) : 100;
+  const parts = REVIEW_PARTS.map((p) => ({ ...p, value: count[p.id], display: `${formatCount(count[p.id])} of ${formatCount(total)}` }));
+  return { total, waiting: count.pending, decided: Math.max(0, total - count.pending), pct, parts };
 }
 
-function getDefaultQuarterLabel(): string {
-  const now = new Date();
-  const q = Math.floor(now.getUTCMonth() / 3) + 1;
-  return `${now.getUTCFullYear()}-Q${q}`;
+/** "Due 12 January", red once it has passed while people are still waiting. */
+function DueChip({ review, day }: { review: AccessReviewCampaign; day: (iso: string) => string }) {
+  if (!review.dueDate) return null;
+  const date = review.dueDate.slice(0, 10);
+  const open = review.status === 'open' || review.status === 'in_progress';
+  const late = open && date < new Date().toISOString().slice(0, 10);
+  return (
+    <Chip icon={CalendarClock} tone={late ? 'bad' : 'plain'}>
+      {late ? 'Was due' : 'Due'} {day(date)}
+    </Chip>
+  );
 }
 
-function reviewCampaignBadge(status: AccessReviewCampaignStatus): {
-  label: string;
-  tone: 'healthy' | 'alert' | 'cobalt' | 'neutral';
-} {
-  switch (status) {
-    case 'completed':
-      return { label: 'Completed', tone: 'healthy' };
-    case 'in_progress':
-      return { label: 'In progress', tone: 'cobalt' };
-    case 'open':
-      return { label: 'Open', tone: 'alert' };
-    case 'canceled':
-      return { label: 'Canceled', tone: 'neutral' };
-  }
-}
-
-function reviewItemBadge(item: EnrichedAccessReviewItem): {
-  label: string;
-  tone: 'healthy' | 'alert' | 'blocked' | 'neutral';
-} {
-  switch (item.decision) {
-    case 'certify':
-      return { label: 'Certified', tone: 'healthy' };
-    case 'downgrade':
-      return {
-        label: item.newRole ? `Demoted to ${formatRoleLabel(item.newRole)}` : 'Demoted',
-        tone: 'alert',
-      };
-    case 'revoke':
-      return { label: 'Revoked', tone: 'blocked' };
-    default:
-      return { label: 'Waiting', tone: 'neutral' };
-  }
-}
-
-export interface AccessReviewsViewProps {
-  launchOpen: boolean;
-  onOpenLaunch: () => void;
-  onCloseLaunch: () => void;
-}
-
-const ITEMS_PER_PAGE = 25;
-
-export function AccessReviewsView({
-  launchOpen,
-  onOpenLaunch,
-  onCloseLaunch,
-}: AccessReviewsViewProps) {
+export function AccessReviewsView({ open, onOpen, onClose }: { open: boolean; onOpen: () => void; onClose: () => void }) {
   const { route, setParams } = useRoute();
   const { role, tree, refreshInbox } = useSession();
-  const { pushToast } = useToast();
+  const when = useWhen();
+  const canWrite = !role || role === 'org_admin' || role === 'bu_admin';
+  const status = toStatus(route.params.status);
 
-  const isBuAdmin = role === 'bu_admin';
-  const canWrite = !role || role === 'org_admin' || isBuAdmin;
-  const statusFilter = parseStatus(route.params.status);
-  const selectedReviewId = route.params.item ?? null;
-
-  const [campaigns, setCampaigns] = useState<AccessReviewCampaign[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [reviews, setReviews] = useState<AccessReviewCampaign[] | null>(null);
+  const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [reloadTick, setReloadTick] = useState(0);
+  const [tick, setTick] = useState(0);
+  const [started, setStarted] = useState<EnrichedAccessReviewWithItems | null>(null);
+  const reload = useCallback(() => setTick((t) => t + 1), []);
 
-  // Launch form state
-  const [campaignName, setCampaignName] = useState('');
-  const [quarterLabel, setQuarterLabel] = useState(getDefaultQuarterLabel);
-  const [scopeType, setScopeType] = useState<AccessReviewScopeType>(isBuAdmin ? 'bu' : 'org');
-  const [scopeId, setScopeId] = useState('');
-  const [dueDate, setDueDate] = useState('');
-  const [launching, setLaunching] = useState(false);
-  const [launchError, setLaunchError] = useState<string | null>(null);
-
-  // Campaign detail drawer state
-  const [activeReview, setActiveReview] = useState<EnrichedAccessReviewWithItems | null>(null);
-  const [loadingReview, setLoadingReview] = useState(false);
-  const [reviewLoadError, setReviewLoadError] = useState<string | null>(null);
-  const [itemSearch, setItemSearch] = useState('');
-  const [itemFilter, setItemFilter] = useState<'all' | 'pending' | 'certify' | 'downgrade' | 'revoke'>('all');
-  const [itemPage, setItemPage] = useState(1);
-  const [decidingItemId, setDecidingItemId] = useState<string | null>(null);
-  const [pendingConfirm, setPendingConfirm] = useState<{
-    item: EnrichedAccessReviewItem;
-    decision: 'downgrade' | 'revoke';
-  } | null>(null);
-
-  const buOptions = useMemo(
-    () => (tree?.organizations?.[0]?.businessUnits ?? []).filter((b) => b.active),
-    [tree],
-  );
-  const teamOptions = useMemo(
-    () =>
-      buOptions.flatMap((b) =>
-        b.teams
-          .filter((t) => t.active)
-          .map((t) => ({ teamId: t.teamId, name: t.name, buName: b.name })),
-      ),
-    [buOptions],
-  );
-
-  const scopeNameLookup = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const org of tree?.organizations ?? []) {
-      map.set(`org:${org.orgId}`, org.name);
-      for (const b of org.businessUnits) {
-        map.set(`bu:${b.buId}`, b.name);
-        for (const t of b.teams) {
-          map.set(`team:${t.teamId}`, `${b.name} / ${t.name}`);
-        }
-      }
-    }
-    return map;
-  }, [tree]);
-
-  // Reset launch form when opened
   useEffect(() => {
-    if (!launchOpen) return;
-    const q = getDefaultQuarterLabel();
-    setQuarterLabel(q);
-    setCampaignName(`${q} access review`);
-    setScopeType(isBuAdmin ? 'bu' : 'org');
-    setScopeId(isBuAdmin ? (buOptions[0]?.buId ?? '') : '');
-    setDueDate('');
-    setLaunchError(null);
-  }, [launchOpen, isBuAdmin, buOptions]);
-
-  // Load campaigns list
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
+    let current = true;
+    setBusy(true);
     setError(null);
-    listAccessReviews({ status: statusFilter })
-      .then((list) => {
-        if (active) setCampaigns(list);
-      })
-      .catch((err) => {
-        if (active) {
-          setError(err instanceof Error ? err.message : 'Unable to load access reviews.');
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    listAccessReviews({ status })
+      .then((list) => current && setReviews(list))
+      .catch((err) => current && setError(err instanceof Error ? err.message : 'Unable to load access reviews.'))
+      .finally(() => current && setBusy(false));
     return () => {
-      active = false;
+      current = false;
     };
-  }, [statusFilter, reloadTick]);
+  }, [status, tick]);
 
-  // Load selected campaign when `?item=` is set in the URL
-  useEffect(() => {
-    if (!selectedReviewId) {
-      setActiveReview(null);
-      setReviewLoadError(null);
-      setLoadingReview(false);
-      return;
-    }
-    let active = true;
-    setLoadingReview(true);
-    setReviewLoadError(null);
-    setItemSearch('');
-    setItemFilter('all');
-    setItemPage(1);
-    getAccessReviewCampaign(selectedReviewId)
-      .then((full) => {
-        if (active) setActiveReview(full);
-      })
-      .catch((err) => {
-        if (active) {
-          setActiveReview(null);
-          setReviewLoadError(
-            err instanceof Error ? err.message : 'Unable to load access review details.',
-          );
-        }
-      })
-      .finally(() => {
-        if (active) setLoadingReview(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [selectedReviewId]);
-
-  const openCampaign = useCallback(
-    (reviewId: string) => {
-      setParams({ item: reviewId }, { replace: false });
-    },
-    [setParams],
-  );
-
-  const closeCampaign = useCallback(() => {
-    setParams({ item: undefined }, { replace: true });
-  }, [setParams]);
-
-  async function handleLaunchSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setLaunchError(null);
-    if (campaignName.trim().length < 2) {
-      setLaunchError('Enter a name for this review.');
-      return;
-    }
-    if ((scopeType === 'bu' || scopeType === 'team') && !scopeId) {
-      setLaunchError(`Select a ${scopeType === 'bu' ? 'business unit' : 'team'}.`);
-      return;
-    }
-    setLaunching(true);
-    try {
-      const created = await createAccessReviewCampaign({
-        name: campaignName.trim(),
-        quarterLabel: quarterLabel.trim() || getDefaultQuarterLabel(),
-        scopeType,
-        ...(scopeId ? { scopeId } : {}),
-        dueDate: dueDate.trim() || null,
-      });
-      onCloseLaunch();
-      setActiveReview(created);
-      setParams({ item: created.reviewId }, { replace: false });
-      pushToast({
-        variant: 'success',
-        title: `Started "${created.name}"`,
-        description: `Snapshotted ${pluralize(created.items.length, 'active person', 'active people')} for review.`,
-      });
-      setReloadTick((t) => t + 1);
-      refreshInbox();
-    } catch (err) {
-      setLaunchError(err instanceof Error ? err.message : 'Unable to start access review.');
-    } finally {
-      setLaunching(false);
-    }
-  }
-
-  async function handleDecideItem(
-    item: EnrichedAccessReviewItem,
-    decision: 'certify' | 'downgrade' | 'revoke',
-  ) {
-    if (!activeReview || !canWrite) return;
-    setDecidingItemId(item.itemId);
-    try {
-      const res = await decideAccessReviewItem(activeReview.reviewId, item.itemId, {
-        decision,
-        ...(decision === 'downgrade' ? { newRole: 'developer' } : {}),
-      });
-      setPendingConfirm(null);
-      if (res.review) {
-        setActiveReview(res.review);
-      } else {
-        const refreshed = await getAccessReviewCampaign(activeReview.reviewId);
-        setActiveReview(refreshed);
+  const scopeNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const org of tree?.organizations ?? []) {
+      names.set(`org:${org.orgId}`, org.name);
+      for (const unit of org.businessUnits) {
+        names.set(`bu:${unit.buId}`, unit.name);
+        for (const team of unit.teams) names.set(`team:${team.teamId}`, `${unit.name} / ${team.name}`);
       }
-      pushToast({
-        variant: decision === 'revoke' ? 'warning' : 'success',
-        title:
-          decision === 'certify'
-            ? `Certified ${item.displayName}`
-            : decision === 'downgrade'
-              ? `Demoted ${item.displayName} to Developer`
-              : `Revoked access for ${item.displayName}`,
-        description:
-          decision === 'revoke'
-            ? `Suspended account and revoked ${pluralize(res.revokedKeysCount ?? 0, 'key')} and ${pluralize(res.revokedDevicesCount ?? 0, 'device')}.`
-            : 'Decision recorded in the audit log.',
-      });
-      setReloadTick((t) => t + 1);
-      refreshInbox();
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Could not save decision',
-        description: err instanceof Error ? err.message : 'Try again in a moment.',
-      });
-    } finally {
-      setDecidingItemId(null);
     }
-  }
+    return names;
+  }, [tree]);
+  const scopeText = (c: AccessReviewCampaign) =>
+    scopeNames.get(`${c.scopeType}:${c.scopeId}`) ?? (c.scopeType === 'org' ? 'Whole organization' : c.scopeId);
 
-  const filteredItems = useMemo(() => {
-    if (!activeReview) return [];
-    const q = itemSearch.trim().toLowerCase();
-    return activeReview.items.filter((it) => {
-      if (itemFilter !== 'all' && it.decision !== itemFilter) return false;
-      if (!q) return true;
-      return `${it.displayName} ${it.userEmail} ${it.currentRole}`.toLowerCase().includes(q);
-    });
-  }, [activeReview, itemSearch, itemFilter]);
-
-  const totalItemPages = Math.max(1, Math.ceil(filteredItems.length / ITEMS_PER_PAGE));
-  const pagedItems = useMemo(
-    () => filteredItems.slice((itemPage - 1) * ITEMS_PER_PAGE, itemPage * ITEMS_PER_PAGE),
-    [filteredItems, itemPage],
-  );
+  const openReview = (id: string) => setParams({ item: id }, { replace: false });
+  const rings = (reviews ?? []).filter((c) => c.status !== 'canceled').slice(0, MAX_RINGS);
 
   return (
-    <div className="space-y-5" data-testid="access-reviews-panel">
-      <p className="max-w-[72ch] text-body text-mid">
-        Periodic reviews of who has access, what role they hold, and how many devices or keys they
-        use.
-      </p>
-
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <select
-          id="access-reviews-status-filter"
-          aria-label="Filter access reviews by status"
-          value={statusFilter}
-          onChange={(e) =>
-            setParams(
-              { status: e.target.value === 'all' ? undefined : e.target.value },
-              { replace: true },
-            )
-          }
-          className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-        >
-          <option value="all">All reviews</option>
-          <option value="open">Open</option>
-          <option value="in_progress">In progress</option>
-          <option value="completed">Completed</option>
-        </select>
-
-        <button
-          type="button"
-          onClick={() => setReloadTick((t) => t + 1)}
-          disabled={loading}
-          className="ledger-btn-secondary h-10 sm:h-9"
-        >
-          <RefreshCw
-            className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
-            strokeWidth={1.75}
-            aria-hidden="true"
-          />
-          Refresh
-        </button>
-      </div>
-
-      {/* Campaigns list */}
-      {error ? (
-        <LoadError
-          what="Access reviews"
-          detail={error}
-          onRetry={() => setReloadTick((t) => t + 1)}
-        />
-      ) : loading && campaigns.length === 0 ? (
-        <div className="space-y-3" aria-busy="true">
-          <Skeleton className="h-10 w-full" />
-          <Skeleton className="h-44 w-full" />
-        </div>
-      ) : campaigns.length === 0 ? (
-        <EmptyNote
-          title="No access reviews yet"
-          body="Start a quarterly access review to snapshot everyone's current role, devices, and keys, then certify, demote, or revoke access."
-          action={
-            canWrite ? (
-              <button type="button" onClick={onOpenLaunch} className="ledger-btn-secondary">
-                Start access review
+    <div data-testid="access-reviews-panel">
+      <Grid>
+        {rings.map((c, i) => {
+          const p = progressOf(c);
+          return (
+            <Card key={c.reviewId} wide={i === 2} span={rings.length === 1 ? 12 : rings.length === 2 ? 6 : 4} title={c.name} finding={scopeText(c)}>
+              <button
+                type="button"
+                onClick={() => openReview(c.reviewId)}
+                aria-label={`Open ${c.name}`}
+                className={cn(
+                  '-m-2 flex flex-1 flex-col rounded-xl p-2 text-left transition-colors hover:bg-row-hover',
+                  rings.length < 3 && 'sm:flex-row sm:items-center sm:gap-7',
+                )}
+              >
+                <span className={cn('w-full', rings.length < 3 && 'sm:w-44 sm:shrink-0')}>
+                  <DonutChart
+                    label={`Decisions in ${c.name}`}
+                    height={164}
+                    thickness={16}
+                    format={formatCount}
+                    parts={p.parts}
+                    centre={
+                      <>
+                        <b className="block text-title font-semibold text-secondary-ink">{p.pct}%</b>
+                        <span className="text-caption text-muted">decided</span>
+                      </>
+                    }
+                  />
+                </span>
+                <span className="flex-1">
+                  <Legend className="mt-3.5" items={p.parts.filter((x) => x.value > 0).map((x) => ({ label: x.label, color: x.color, display: formatCount(x.value) }))} />
+                  <span className="mt-3 flex flex-wrap items-center gap-1.5">
+                    <Chip tone={STATUS_CHIP[c.status].tone}>{STATUS_CHIP[c.status].label}</Chip>
+                    <DueChip review={c} day={when.day} />
+                  </span>
+                </span>
               </button>
-            ) : undefined
-          }
-        />
-      ) : (
-        <div className="overflow-hidden rounded-xl border border-line bg-card">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px] border-collapse text-left text-body">
+            </Card>
+          );
+        })}
+
+        <Card
+          span={12}
+          flush
+          icon={ListChecks}
+          title="Reviews"
+          finding={reviews ? describeReviewsLeft(reviews.filter((c) => c.status !== 'canceled').map((c) => ({ waiting: c.pendingItems ?? 0 }))) : null}
+          info="Check from time to time who has access, which role they hold and which laptops and keys they use."
+        >
+          <div className="-mt-3.5">
+            <Toolbar end={<RefreshButton label="Refresh access reviews" busy={busy} onClick={reload} />}>
+              <FilterSelect
+                id="access-reviews-status-filter"
+                label="Filter access reviews by status"
+                value={status}
+                onChange={(next) => setParams({ status: next === 'all' ? undefined : next }, { replace: true })}
+                options={STATUSES}
+              />
+            </Toolbar>
+          </div>
+
+          {error ? (
+            <div className="px-[18px] pb-[18px]">
+              <LoadError what="Access reviews" detail={error} onRetry={reload} />
+            </div>
+          ) : !reviews ? (
+            <div className="px-[18px] pb-[18px]" aria-busy="true">
+              <Skeleton className="h-60 w-full" />
+            </div>
+          ) : reviews.length === 0 ? (
+            <EmptyArt
+              className="border-t border-line"
+              scene={status === 'all' ? 'done' : 'search'}
+              title={status === 'all' ? 'No access reviews yet' : 'No reviews with this status'}
+              detail={status === 'all' ? 'Go through everyone with an account and keep, reduce or remove their access.' : undefined}
+              action={
+                status !== 'all' ? (
+                  <button type="button" onClick={() => setParams({ status: undefined }, { replace: true })} className="ledger-btn-secondary">
+                    Show all reviews
+                  </button>
+                ) : canWrite ? (
+                  <button type="button" onClick={onOpen} className="ledger-btn-secondary">
+                    Start access review
+                  </button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <Table bare label="Access reviews" minWidth={860}>
               <thead>
                 <tr>
-                  <th scope="col" className="ledger-th">Review</th>
-                  <th scope="col" className="ledger-th">Scope</th>
-                  <th scope="col" className="ledger-th">Progress</th>
-                  <th scope="col" className="ledger-th">Due</th>
-                  <th scope="col" className="ledger-th">Status</th>
-                  <th scope="col" className="ledger-th text-right">Action</th>
+                  <Th>Review</Th>
+                  <Th>Who</Th>
+                  <Th className="w-60">Progress</Th>
+                  <Th>Due</Th>
+                  <Th>Status</Th>
+                  <Th align="right">Action</Th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line">
-                {campaigns.map((c) => {
-                  const badge = reviewCampaignBadge(c.status);
-                  const total = c.totalItems ?? 0;
-                  const pending = c.pendingItems ?? 0;
-                  const decided = Math.max(0, total - pending);
-                  const pct = total > 0 ? Math.round((decided / total) * 100) : 100;
-                  const friendlyScope =
-                    scopeNameLookup.get(`${c.scopeType}:${c.scopeId}`) ??
-                    (c.scopeType === 'org' ? 'Whole organization' : c.scopeId);
-
+              <tbody>
+                {reviews.map((c) => {
+                  const p = progressOf(c);
                   return (
-                    <tr
-                      key={c.reviewId}
-                      data-testid={`access-review-row-${c.reviewId}`}
-                      className="transition-colors hover:bg-surface-hover"
-                    >
-                      <td className="px-3.5 py-3">
+                    <tr key={c.reviewId} data-testid={`access-review-row-${c.reviewId}`}>
+                      <td>
                         <p className="font-medium text-ink">{c.name}</p>
-                        <p className="font-mono-tabular text-small text-muted">
-                          {c.quarterLabel} · started by {c.createdBy}
+                        <p className="text-caption text-muted">
+                          {c.quarterLabel}, started by {c.createdBy}
                         </p>
                       </td>
-                      <td className="px-3.5 py-3 text-small text-mid whitespace-nowrap">
-                        {friendlyScope}
-                      </td>
-                      <td className="w-56 px-3.5 py-3">
-                        <div className="flex items-center justify-between font-mono-tabular text-small">
-                          <span className="font-medium text-ink">
-                            {decided} of {total}
+                      <td className="text-mid">{scopeText(c)}</td>
+                      <td>
+                        <p className="mb-1.5 flex justify-between gap-2 font-mono-tabular text-ink">
+                          <span>
+                            {formatCount(p.decided)} of {formatCount(p.total)}
                           </span>
-                          <span className="text-muted">{pct}%</span>
-                        </div>
-                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-well">
-                          <div
-                            className="h-full rounded-full bg-plot"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                        <p className="mt-1 font-mono-tabular text-caption text-muted">
-                          {c.certifiedItems ?? 0} certified · {c.downgradedItems ?? 0} demoted ·{' '}
-                          {c.revokedItems ?? 0} revoked
+                          <span className="text-muted">{p.pct}%</span>
                         </p>
+                        <SplitBar height={8} label={`Decisions in ${c.name}`} parts={p.parts} />
                       </td>
-                      <td className="px-3.5 py-3 font-mono-tabular text-small whitespace-nowrap">
-                        <p className="text-ink">{c.dueDate ? c.dueDate.slice(0, 10) : 'No due date'}</p>
-                        <p className="text-caption text-muted">{formatDateTime(c.createdAt)}</p>
+                      <td className="whitespace-nowrap">
+                        <p className="text-ink">{c.dueDate ? when.day(c.dueDate.slice(0, 10)) : 'No due date'}</p>
+                        <p className="text-caption text-muted">Started {when.day(c.createdAt)}</p>
                       </td>
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        <StatusTag label={badge.label} tone={badge.tone} />
+                      <td className="whitespace-nowrap">
+                        <Chip tone={STATUS_CHIP[c.status].tone}>{STATUS_CHIP[c.status].label}</Chip>
                       </td>
-                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                      <td className="text-right whitespace-nowrap">
                         <button
                           type="button"
                           data-testid={`open-access-review-${c.reviewId}`}
-                          onClick={() => openCampaign(c.reviewId)}
-                          className="ledger-btn-secondary h-9 sm:h-8 px-3 text-small"
+                          onClick={() => openReview(c.reviewId)}
+                          className="ledger-btn-secondary ledger-btn-sm"
                         >
                           {canWrite ? 'Review' : 'View'}
                         </button>
@@ -477,453 +251,32 @@ export function AccessReviewsView({
                   );
                 })}
               </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+            </Table>
+          )}
+        </Card>
+      </Grid>
 
-      {/* Start access review drawer */}
-      <SlideOverDrawer
-        open={launchOpen}
-        onClose={() => !launching && onCloseLaunch()}
-        title="Start access review"
-        subtitle="Snapshots active people, roles, caps, keys, and enrolled devices in scope."
-        testId="launch-access-review-drawer"
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={onCloseLaunch}
-              disabled={launching}
-              className="ledger-btn-secondary"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="launch-access-review-form"
-              data-testid="btn-submit-access-review"
-              disabled={launching}
-              className="ledger-btn-primary"
-            >
-              {launching ? 'Starting…' : 'Start review'}
-            </button>
-          </>
-        }
-      >
-        <form id="launch-access-review-form" onSubmit={handleLaunchSubmit} className="space-y-4">
-          {launchError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
-            >
-              {launchError}
-            </div>
-          ) : null}
-
-          <div>
-            <label htmlFor="ar-name" className="ledger-label">
-              Review name
-            </label>
-            <input
-              id="ar-name"
-              data-testid="ar-name"
-              type="text"
-              required
-              minLength={2}
-              maxLength={160}
-              value={campaignName}
-              onChange={(e) => setCampaignName(e.target.value)}
-              className="ledger-input"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="ar-quarter" className="ledger-label">
-                Quarter label
-              </label>
-              <input
-                id="ar-quarter"
-                data-testid="ar-quarter"
-                type="text"
-                placeholder="2026-Q4"
-                value={quarterLabel}
-                onChange={(e) => setQuarterLabel(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="ar-due-date" className="ledger-label">
-                Due date (optional)
-              </label>
-              <input
-                id="ar-due-date"
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="ar-scope-type" className="ledger-label">
-                Scope
-              </label>
-              <select
-                id="ar-scope-type"
-                value={scopeType}
-                onChange={(e) => {
-                  const next = e.target.value as AccessReviewScopeType;
-                  setScopeType(next);
-                  if (next === 'bu') setScopeId(buOptions[0]?.buId ?? '');
-                  else if (next === 'team') setScopeId(teamOptions[0]?.teamId ?? '');
-                  else setScopeId('');
-                }}
-                className="ledger-input"
-              >
-                {!isBuAdmin ? <option value="org">Whole organization</option> : null}
-                <option value="bu">Business unit</option>
-                <option value="team">Team</option>
-              </select>
-            </div>
-
-            {scopeType === 'bu' ? (
-              <div>
-                <label htmlFor="ar-scope-bu" className="ledger-label">
-                  Business unit
-                </label>
-                <select
-                  id="ar-scope-bu"
-                  required
-                  value={scopeId}
-                  onChange={(e) => setScopeId(e.target.value)}
-                  className="ledger-input"
-                >
-                  <option value="">Select unit…</option>
-                  {buOptions.map((b) => (
-                    <option key={b.buId} value={b.buId}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : scopeType === 'team' ? (
-              <div>
-                <label htmlFor="ar-scope-team" className="ledger-label">
-                  Team
-                </label>
-                <select
-                  id="ar-scope-team"
-                  required
-                  value={scopeId}
-                  onChange={(e) => setScopeId(e.target.value)}
-                  className="ledger-input"
-                >
-                  <option value="">Select team…</option>
-                  {teamOptions.map((t) => (
-                    <option key={t.teamId} value={t.teamId}>
-                      {t.buName} / {t.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : null}
-          </div>
-        </form>
-      </SlideOverDrawer>
-
-      {/* Campaign Review Items Drawer */}
-      <SlideOverDrawer
-        open={selectedReviewId !== null}
-        onClose={closeCampaign}
-        title={activeReview ? activeReview.name : 'Access review'}
-        subtitle={
-          activeReview
-            ? `${activeReview.quarterLabel} · ${pluralize(activeReview.items.length, 'person', 'people')} in review`
-            : undefined
-        }
-        widthClass="max-w-3xl"
-        testId="access-review-detail-drawer"
-      >
-        {loadingReview && !activeReview ? (
-          <div className="space-y-3" aria-busy="true">
-            <Skeleton className="h-16 w-full" />
-            <Skeleton className="h-64 w-full" />
-          </div>
-        ) : reviewLoadError && !activeReview ? (
-          <LoadError
-            what="Access review"
-            detail={reviewLoadError}
-            onRetry={() => {
-              if (selectedReviewId) {
-                setLoadingReview(true);
-                setReviewLoadError(null);
-                getAccessReviewCampaign(selectedReviewId)
-                  .then((full) => setActiveReview(full))
-                  .catch((err) =>
-                    setReviewLoadError(
-                      err instanceof Error ? err.message : 'Unable to load access review.',
-                    ),
-                  )
-                  .finally(() => setLoadingReview(false));
-              }
-            }}
-          />
-        ) : activeReview ? (
-          <div className="space-y-4">
-            {/* Summary counters */}
-            <div className="grid grid-cols-2 gap-4 border-y border-line py-3.5 sm:grid-cols-4">
-              <div>
-                <p className="text-small text-muted">Waiting</p>
-                <p className="mt-0.5 font-mono-tabular text-title font-semibold text-ink">
-                  {activeReview.items.filter((i) => i.decision === 'pending').length}
-                </p>
-              </div>
-              <div>
-                <p className="text-small text-muted">Certified</p>
-                <p className="mt-0.5 font-mono-tabular text-title font-semibold text-positive">
-                  {activeReview.items.filter((i) => i.decision === 'certify').length}
-                </p>
-              </div>
-              <div>
-                <p className="text-small text-muted">Demoted</p>
-                <p className="mt-0.5 font-mono-tabular text-title font-semibold text-status-alert">
-                  {activeReview.items.filter((i) => i.decision === 'downgrade').length}
-                </p>
-              </div>
-              <div>
-                <p className="text-small text-muted">Revoked</p>
-                <p className="mt-0.5 font-mono-tabular text-title font-semibold text-status-blocked">
-                  {activeReview.items.filter((i) => i.decision === 'revoke').length}
-                </p>
-              </div>
-            </div>
-
-            {/* Search and decision filter */}
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[200px] flex-1">
-                <Search
-                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  aria-label="Search people in this review"
-                  placeholder="Search name, email, or role…"
-                  value={itemSearch}
-                  onChange={(e) => {
-                    setItemSearch(e.target.value);
-                    setItemPage(1);
-                  }}
-                  className="preline-search-soft h-10 sm:h-9 pr-8 pl-8 text-small"
-                />
-                {itemSearch ? (
-                  <button
-                    type="button"
-                    aria-label="Clear review search"
-                    onClick={() => {
-                      setItemSearch('');
-                      setItemPage(1);
-                    }}
-                    className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-muted hover:text-ink"
-                  >
-                    <X className="size-3.5" aria-hidden="true" />
-                  </button>
-                ) : null}
-              </div>
-
-              <select
-                aria-label="Filter items by decision"
-                value={itemFilter}
-                onChange={(e) => {
-                  setItemFilter(e.target.value as typeof itemFilter);
-                  setItemPage(1);
-                }}
-                className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-              >
-                <option value="all">All ({activeReview.items.length})</option>
-                <option value="pending">Waiting</option>
-                <option value="certify">Certified</option>
-                <option value="downgrade">Demoted</option>
-                <option value="revoke">Revoked</option>
-              </select>
-            </div>
-
-            {/* Items list */}
-            {pagedItems.length === 0 ? (
-              <EmptyNote
-                title="No people match this filter"
-                body="Clear the search or decision filter to see everyone in this review."
-              />
-            ) : (
-              <div className="overflow-hidden rounded-xl border border-line bg-card">
-                <div className="divide-y divide-line">
-                  {pagedItems.map((it) => {
-                    const badge = reviewItemBadge(it);
-                    const busy = decidingItemId === it.itemId;
-                    const canDemote = it.currentRole !== 'developer';
-                    return (
-                      <div
-                        key={it.itemId}
-                        data-testid={`access-review-item-${it.itemId}`}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-surface-hover"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-medium text-ink">{it.displayName}</span>
-                            <span className="text-small text-mid">
-                              {formatRoleLabel(it.currentRole)}
-                            </span>
-                            <StatusTag label={badge.label} tone={badge.tone} />
-                          </div>
-                          <p
-                            className="mt-0.5 truncate font-mono-tabular text-caption text-muted"
-                            title={it.userEmail}
-                          >
-                            {it.userEmail} · {pluralize(it.activeDeviceCount, 'device')} ·{' '}
-                            {pluralize(it.activeKeyCount, 'key')}
-                            {it.monthlyUncapped
-                              ? ' · No cap'
-                              : it.monthlyUsdLimit !== null && it.monthlyUsdLimit !== undefined
-                                ? ` · ${formatDisplayCurrency(it.monthlyUsdLimit)}/mo`
-                                : ''}
-                          </p>
-                        </div>
-
-                        {canWrite ? (
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <button
-                              type="button"
-                              data-testid={`btn-certify-${it.itemId}`}
-                              disabled={busy}
-                              onClick={() => void handleDecideItem(it, 'certify')}
-                              className="ledger-btn-secondary h-9 sm:h-8 px-2.5 text-small"
-                            >
-                              Certify
-                            </button>
-                            <MenuButton
-                              label={`More actions for ${it.displayName}`}
-                              icon
-                              items={[
-                                ...(canDemote
-                                  ? [
-                                      {
-                                        id: 'demote',
-                                        label: 'Demote to developer',
-                                        hint: 'Removes admin or manager access',
-                                        disabled: busy,
-                                        onSelect: () =>
-                                          setPendingConfirm({ item: it, decision: 'downgrade' }),
-                                      },
-                                    ]
-                                  : []),
-                                {
-                                  id: 'revoke',
-                                  label: 'Revoke access',
-                                  hint: 'Suspends account and revokes keys and devices',
-                                  danger: true,
-                                  disabled: busy,
-                                  onSelect: () =>
-                                    setPendingConfirm({ item: it, decision: 'revoke' }),
-                                },
-                              ]}
-                            />
-                          </div>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {filteredItems.length > ITEMS_PER_PAGE ? (
-                  <PaginationBar
-                    page={itemPage}
-                    pageSize={ITEMS_PER_PAGE}
-                    total={filteredItems.length}
-                    totalPages={totalItemPages}
-                    itemLabel="people"
-                    onPageChange={setItemPage}
-                  />
-                ) : null}
-              </div>
-            )}
-          </div>
-        ) : null}
-      </SlideOverDrawer>
-
-      {/* Demote / Revoke confirmation dialog */}
-      {pendingConfirm ? (
-        <Dialog
-          title={
-            pendingConfirm.decision === 'revoke'
-              ? `Revoke access for ${pendingConfirm.item.displayName}?`
-              : `Demote ${pendingConfirm.item.displayName} to Developer?`
-          }
-          busy={decidingItemId === pendingConfirm.item.itemId}
-          onClose={() => setPendingConfirm(null)}
-          testId="access-review-confirm-dialog"
-          footer={
-            <>
-              <button
-                type="button"
-                disabled={decidingItemId === pendingConfirm.item.itemId}
-                onClick={() => setPendingConfirm(null)}
-                className="ledger-btn-secondary"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                data-testid={
-                  pendingConfirm.decision === 'revoke'
-                    ? `btn-confirm-revoke-${pendingConfirm.item.itemId}`
-                    : `btn-confirm-demote-${pendingConfirm.item.itemId}`
-                }
-                disabled={decidingItemId === pendingConfirm.item.itemId}
-                onClick={() =>
-                  void handleDecideItem(pendingConfirm.item, pendingConfirm.decision)
-                }
-                className={
-                  pendingConfirm.decision === 'revoke' ? 'ledger-btn-danger' : 'ledger-btn-primary'
-                }
-              >
-                {decidingItemId === pendingConfirm.item.itemId
-                  ? 'Saving…'
-                  : pendingConfirm.decision === 'revoke'
-                    ? 'Revoke access'
-                    : 'Demote to developer'}
-              </button>
-            </>
-          }
-        >
-          <p className="text-body text-mid">
-            {pendingConfirm.decision === 'revoke' ? (
-              <>
-                This suspends{' '}
-                <strong className="font-semibold text-ink">
-                  {pendingConfirm.item.displayName}
-                </strong>{' '}
-                ({pendingConfirm.item.userEmail}) and immediately revokes their active keys and
-                enrolled devices.
-              </>
-            ) : (
-              <>
-                This changes{' '}
-                <strong className="font-semibold text-ink">
-                  {pendingConfirm.item.displayName}
-                </strong>{' '}
-                from {formatRoleLabel(pendingConfirm.item.currentRole)} to Developer and records
-                the decision in the audit log.
-              </>
-            )}
-          </p>
-        </Dialog>
-      ) : null}
+      <ReviewStartDrawer
+        open={open}
+        onClose={onClose}
+        onStarted={(review) => {
+          setStarted(review);
+          openReview(review.reviewId);
+          reload();
+          refreshInbox();
+        }}
+      />
+      <ReviewDrawer
+        reviewId={route.params.item ?? null}
+        started={started}
+        canWrite={canWrite}
+        onClose={() => setParams({ item: undefined }, { replace: true })}
+        onDecided={() => {
+          setStarted(null);
+          reload();
+          refreshInbox();
+        }}
+      />
     </div>
   );
 }

@@ -6,7 +6,7 @@ import { describeMonth, type MonthSummaryInput } from '@agy/shared';
 import { SEED_BU_IDS, SEED_ORG_ID, SEED_TEAM_IDS, SEED_USER_IDS } from '../db/seed.js';
 import { SESSION_COOKIE_NAME, createSessionToken } from '../services/sessionAuth.js';
 import { buildApp, type BuiltApp } from '../server.js';
-import type { HomeSummaryResponse } from '../routes/home.js';
+import type { HomeSummaryResponse } from '@agy/shared';
 
 function baseInput(overrides: Partial<MonthSummaryInput> = {}): MonthSummaryInput {
   return {
@@ -504,6 +504,20 @@ describe('GET /api/v1/home', () => {
     expect(home.adoption.provisionedUsersCount).toBeGreaterThan(0);
     expect(home.savings.items.length).toBeLessThanOrEqual(2);
 
+    // The figures behind the other charts come from the same pass and add up to the same total.
+    const sum = (values: number[]) => values.reduce((n, v) => n + v, 0);
+    expect(sum(home.dailySeries.map((d) => d.totalUsd))).toBeCloseTo(home.spend.totalUsd, 3);
+    expect(sum(home.dailySeries.map((d) => d.savedUsd))).toBeCloseTo(home.saved.totalUsd, 3);
+    expect(sum(home.dailySeries.map((d) => d.requestCount))).toBe(home.spend.requestCount);
+    expect(sum(home.models.map((m) => m.totalUsd))).toBeCloseTo(home.spend.totalUsd, 1);
+    expect(sum(home.previousDays.map((d) => d.totalUsd))).toBeCloseTo(home.changes.previousPeriodUsd, 3);
+    // The month before is compared on the same days: from its first day, never more days than this month has so far.
+    expect(home.previousDays[0].date.slice(8)).toBe('01');
+    expect(home.previousDays.length).toBeLessThanOrEqual(home.dailySeries.length);
+    expect(home.previousDays[0].date < home.dailySeries[0].date).toBe(true);
+    expect(home.saved.listUsd).toBeCloseTo(home.spend.totalUsd + home.saved.totalUsd, 5);
+    expect(Math.max(...home.dailySeries.map((d) => d.activeUsers))).toBeLessThanOrEqual(home.adoption.activeUsersMonthCount);
+
     // Developer cannot access /api/v1/home
     const devRes = await built.app.inject({
       method: 'GET',
@@ -536,7 +550,7 @@ describe('GET /api/v1/home', () => {
 
     // Verify falls (negative deltas) are returned when a unit spent heavily in the prior window
     const now = new Date();
-    const prevDate = new Date(now.getTime() - 25 * 86_400_000).toISOString();
+    const prevDate = `${home.previousDays[0].date}T12:00:00.000Z`;
     await built.services.repo.insertFinOpsEvent({
       eventId: 'evt-fall-test-1',
       requestId: 'req-fall-test-1',

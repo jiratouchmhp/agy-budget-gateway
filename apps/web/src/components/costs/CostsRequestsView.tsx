@@ -1,20 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FinOpsEvent, ModelCatalogEntry } from '@agy/shared';
-import { Search, X } from 'lucide-react';
 import { getFinOpsLogsPage } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
-import {
-  formatAuthMethodLabel,
-  formatDateTime,
-  formatLatency,
-  formatTokens,
-} from '../../utils/format';
+import { cn } from '../../utils/cn';
+import { formatAuthMethodLabel, formatDateTime, formatLatency } from '../../utils/format';
+import { inferVendorFromModel } from '../icons/BrandIcons';
 import { PaginationBar } from '../PaginationBar';
-import { StatusTag } from '../StatusTag';
 import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
-import { EmptyNote, LoadError, Skeleton } from '../ui/Page';
+import { Card, Grid } from '../ui/Card';
+import { EmptyArt } from '../ui/EmptyArt';
+import { Face, VendorMark } from '../ui/Face';
+import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
+import { Table, Th } from '../ui/Table';
+import { formatCount } from '../viz';
+import { RequestCharts } from './RequestCharts';
 import {
   REQUEST_RESULT_OPTIONS,
   buildModelNameLookup,
@@ -23,10 +24,13 @@ import {
   describeRequestResult,
   formatClientSurfaceLabel,
   formatMoneyRequest,
+  formatTokenCount,
   getTodayUtcYmd,
   resolveModelDisplayName,
   resolveRequestResultFilter,
 } from './costsUtils';
+import { useAddressSearch } from './hooks';
+import { FilterSelect, ResultChip, SearchBox } from './parts';
 
 interface CostsRequestsViewProps {
   scope: SelectedScope;
@@ -36,17 +40,15 @@ interface CostsRequestsViewProps {
 
 export function CostsRequestsView({ scope, period, models }: CostsRequestsViewProps) {
   const { route, setParams } = useRoute();
-  const { tree } = useSession();
+  const { tree, capabilities } = useSession();
 
   const urlQ = route.params.q ?? '';
   const modelFilter = route.params.kind ?? '';
   const resultFilter = resolveRequestResultFilter(route.params.status);
   const selectedTraceId = route.params.item ?? null;
 
-  const [searchInput, setSearchInput] = useState(urlQ);
-  const [page, setPage] = useState(1);
+  const [search, onSearch] = useAddressSearch();
   const [pageSize, setPageSize] = useState(25);
-  const debounceRef = useRef<number | null>(null);
 
   const [events, setEvents] = useState<FinOpsEvent[]>([]);
   const [total, setTotal] = useState(0);
@@ -54,10 +56,12 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
-  const todayUtcYmd = useMemo(() => getTodayUtcYmd(), []);
+  const billingCycleStartDay = capabilities.billingCycleStartDay ?? 1;
+  const orgTimeZone = capabilities.orgTimeZone ?? 'UTC';
+  const todayYmd = useMemo(() => getTodayUtcYmd(orgTimeZone), [orgTimeZone]);
   const { from: fromIso, to: toIso } = useMemo(
-    () => computePeriodIsoBounds(period, todayUtcYmd),
-    [period, todayUtcYmd],
+    () => computePeriodIsoBounds(period, todayYmd, { billingCycleStartDay, timeZone: orgTimeZone }),
+    [period, todayYmd, billingCycleStartDay, orgTimeZone],
   );
 
   const { buNames, teamNames } = useMemo(() => buildTreeNameLookups(tree), [tree]);
@@ -67,25 +71,17 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     [models],
   );
 
-  useEffect(() => {
-    setSearchInput(urlQ);
-  }, [urlQ]);
-
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-    };
-  }, []);
-
   const buId = scope.scopeType === 'bu' ? scope.scopeId : undefined;
   const teamId = scope.scopeType === 'team' ? scope.scopeId : undefined;
   const userId = scope.scopeType === 'user' ? scope.scopeId : undefined;
   const budgetAction = resultFilter.budgetAction;
   const httpStatusClass = resultFilter.httpStatusClass;
 
-  useEffect(() => {
-    setPage(1);
-  }, [buId, teamId, userId, fromIso, toIso, modelFilter, budgetAction, httpStatusClass, urlQ]);
+  // A new selection starts again at the first page, without asking for a page that is not wanted.
+  const selection = [buId, teamId, userId, fromIso, toIso, modelFilter, budgetAction, httpStatusClass, urlQ].join('|');
+  const [paging, setPaging] = useState({ selection, page: 1 });
+  const page = paging.selection === selection ? paging.page : 1;
+  const setPage = (next: number) => setPaging({ selection, page: next });
 
   useEffect(() => {
     let active = true;
@@ -136,17 +132,6 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     reloadTick,
   ]);
 
-  const handleSearchChange = useCallback(
-    (next: string) => {
-      setSearchInput(next);
-      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
-      debounceRef.current = window.setTimeout(() => {
-        setParams({ q: next.trim() || undefined }, { replace: true });
-      }, 220);
-    },
-    [setParams],
-  );
-
   const openTrace = useCallback(
     (traceId: string) => {
       setParams({ item: traceId }, { replace: false });
@@ -160,234 +145,169 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
 
   const hasFilters = Boolean(urlQ || modelFilter || resultFilter.value);
 
-  const clearAllFilters = useCallback(() => {
-    setSearchInput('');
-    setParams({ q: undefined, kind: undefined, status: undefined }, { replace: true });
-  }, [setParams]);
-
-  if (loading && events.length === 0) {
-    return (
-      <div className="space-y-4" aria-busy="true">
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-96 w-full" />
-      </div>
-    );
-  }
-
-  if (error && events.length === 0) {
-    return (
-      <LoadError
-        what="Requests"
-        detail={error}
-        onRetry={() => setReloadTick((n) => n + 1)}
-      />
-    );
-  }
+  // One empty picture says enough, so the charts stay away until there is something to draw.
+  const nothingYet = !loading && !error && !hasFilters && total === 0;
+  const clearAllFilters = () => setParams({ q: undefined, kind: undefined, status: undefined }, { replace: true });
+  const retry = () => setReloadTick((n) => n + 1);
 
   return (
-    <div className="space-y-4" data-testid="costs-requests">
-      {error ? (
-        <LoadError
-          what="Latest requests"
-          detail={error}
-          onRetry={() => setReloadTick((n) => n + 1)}
-        />
-      ) : null}
+    <div className="space-y-[18px]" data-testid="costs-requests">
+      <Grid>
+        {nothingYet ? null : <RequestCharts scope={scope} period={period} wait={loading && events.length === 0 && !error} />}
 
-      {/* Filter bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-64">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted"
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              data-testid="costs-requests-search"
-              aria-label="Search requests by email, model, or request ID"
-              value={searchInput}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              placeholder="Search email, model, or ID…"
-              className="preline-search-soft h-10 sm:h-9 w-full py-1 pr-8 pl-8 text-small"
-            />
-            {searchInput ? (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => handleSearchChange('')}
-                className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-muted hover:text-ink"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </button>
-            ) : null}
+        <Card span={12} flush label="Requests" className={cn('transition-opacity duration-200', loading && events.length > 0 && 'opacity-70')}>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
+            <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto">
+              <SearchBox
+                testId="costs-requests-search"
+                label="Search requests by email, model, or request ID"
+                placeholder="Search email, model, or ID…"
+                value={search}
+                onChange={onSearch}
+              />
+              <FilterSelect
+                testId="costs-requests-model-filter"
+                label="Filter by model"
+                value={modelFilter}
+                options={[{ value: '', label: 'All models' }, ...sortedModels.map((m) => ({ value: m.modelId, label: m.displayName }))]}
+                onChange={(v) => setParams({ kind: v || undefined }, { replace: true })}
+              />
+              <FilterSelect
+                testId="costs-requests-result-filter"
+                label="Filter by result"
+                value={resultFilter.value}
+                options={REQUEST_RESULT_OPTIONS}
+                onChange={(v) => setParams({ status: v || undefined }, { replace: true })}
+              />
+              {hasFilters ? (
+                <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
+                  Clear filters
+                </button>
+              ) : null}
+            </div>
+            {loading && events.length === 0 ? null : (
+              <p className="font-mono-tabular text-small text-mid">
+                <b className="font-semibold text-ink">{formatCount(total)}</b> {total === 1 ? 'request' : 'requests'}
+              </p>
+            )}
           </div>
 
-          <select
-            aria-label="Filter by model"
-            data-testid="costs-requests-model-filter"
-            value={modelFilter}
-            onChange={(e) =>
-              setParams({ kind: e.target.value || undefined }, { replace: true })
-            }
-            className="h-10 sm:h-9 max-w-[220px] rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            <option value="">All models</option>
-            {sortedModels.map((m) => (
-              <option key={m.modelId} value={m.modelId}>
-                {m.displayName}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by result"
-            data-testid="costs-requests-result-filter"
-            value={resultFilter.value}
-            onChange={(e) =>
-              setParams({ status: e.target.value || undefined }, { replace: true })
-            }
-            className="h-10 sm:h-9 rounded-lg border border-line bg-card px-2.5 text-small text-ink focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-          >
-            {REQUEST_RESULT_OPTIONS.map((opt) => (
-              <option key={opt.value || 'all'} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          {hasFilters ? (
-            <button
-              type="button"
-              onClick={clearAllFilters}
-              className="ledger-btn-secondary h-10 sm:h-9 px-3 py-1"
-            >
-              Clear filters
-            </button>
+          {error ? (
+            <div className="px-[18px] pb-4">
+              <LoadError what="Requests" detail={error} onRetry={retry} />
+            </div>
           ) : null}
-        </div>
-
-        <p className="font-mono-tabular text-small text-muted">
-          {total.toLocaleString('en-US')} {total === 1 ? 'request' : 'requests'}
-        </p>
-      </div>
-
-      {/* Requests table */}
-      {events.length === 0 ? (
-        <EmptyNote
-          title={hasFilters ? 'No requests match these filters' : 'No requests yet'}
-          body={
-            hasFilters
-              ? 'Try clearing a filter or selecting a longer period.'
-              : 'Requests appear here as people use AI coding tools through the gateway. Prompt contents are never shown on this page.'
-          }
-          action={
-            hasFilters ? (
-              <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
-                Clear filters
-              </button>
-            ) : undefined
-          }
-        />
-      ) : (
-        <div className="overflow-hidden rounded-xl border border-line bg-card">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[860px] border-collapse text-left text-body">
+          {loading && events.length === 0 ? (
+            <div className="px-[18px] pb-[18px]" aria-busy="true">
+              <Skeleton className="h-96 w-full" />
+            </div>
+          ) : events.length === 0 ? (
+            error ? null : (
+              <EmptyArt
+                scene={hasFilters ? 'search' : 'list'}
+                title={hasFilters ? 'No requests match these filters' : 'No requests yet'}
+                detail={hasFilters ? undefined : 'They appear here as people use AI coding tools. Prompts are never shown on this page.'}
+                action={
+                  hasFilters ? (
+                    <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
+                      Clear filters
+                    </button>
+                  ) : undefined
+                }
+              />
+            )
+          ) : (
+            <Table
+              bare
+              label="Requests"
+              minWidth={900}
+              className="[&_td]:px-2.5! [&_th]:px-2.5!"
+              footer={
+                total > pageSize || page > 1 ? (
+                  <PaginationBar
+                    page={page}
+                    pageSize={pageSize}
+                    total={total}
+                    totalPages={Math.max(1, Math.ceil(total / pageSize))}
+                    itemLabel="requests"
+                    onPageChange={setPage}
+                    onPageSizeChange={(next) => {
+                      setPageSize(next);
+                      setPage(1);
+                    }}
+                  />
+                ) : undefined
+              }
+            >
               <thead>
                 <tr>
-                  <th scope="col" className="ledger-th">Time</th>
-                  <th scope="col" className="ledger-th">Person</th>
-                  <th scope="col" className="ledger-th">Model</th>
-                  <th scope="col" className="ledger-th">Result</th>
-                  <th scope="col" className="ledger-th text-right">Tokens</th>
-                  <th scope="col" className="ledger-th text-right">Cost</th>
-                  <th scope="col" className="ledger-th text-right">Details</th>
+                  <Th>Time</Th>
+                  <Th>Person</Th>
+                  <Th>Model</Th>
+                  <Th>Result</Th>
+                  <Th align="right">Tokens</Th>
+                  <Th align="right">Cost</Th>
+                  <Th align="right">Time taken</Th>
+                  <Th align="right">Details</Th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-line">
+              <tbody>
                 {events.map((ev) => {
-                  const res = describeRequestResult(ev);
-                  const teamLabel = teamNames.get(ev.teamId) ?? buNames.get(ev.buId);
-                  const surfaceLabel = formatClientSurfaceLabel(ev.clientSurface);
-                  const authLabel = ev.authMethod ? formatAuthMethodLabel(ev.authMethod) : null;
-                  const metaLine = [teamLabel, surfaceLabel, authLabel]
+                  const result = describeRequestResult(ev);
+                  const meta = [teamNames.get(ev.teamId) ?? buNames.get(ev.buId), formatClientSurfaceLabel(ev.clientSurface), ev.authMethod ? formatAuthMethodLabel(ev.authMethod) : null]
                     .filter(Boolean)
                     .join(' · ');
-                  const servedName = resolveModelDisplayName(ev.servedModel, modelNames);
-                  const requestedName = resolveModelDisplayName(ev.requestedModel, modelNames);
-                  const totalTokens = ev.inputTokens + ev.outputTokens + ev.thinkingTokens;
-
+                  const served = resolveModelDisplayName(ev.servedModel, modelNames);
+                  const requested = resolveModelDisplayName(ev.requestedModel, modelNames);
+                  const open = () => openTrace(ev.traceId || ev.requestId);
                   return (
-                    <tr
-                      key={ev.eventId}
-                      data-testid={`costs-request-row-${ev.eventId}`}
-                      onClick={() => openTrace(ev.traceId || ev.requestId)}
-                      className="cursor-pointer transition-colors hover:bg-surface-hover"
-                    >
-                      <td className="px-3.5 py-3 font-mono-tabular text-small text-muted whitespace-nowrap">
-                        {formatDateTime(ev.eventTs)}
-                      </td>
-                      <td className="px-3.5 py-3">
-                        <p
-                          title={ev.userEmail}
-                          className="max-w-[230px] truncate text-body font-medium text-ink"
-                        >
-                          {ev.userEmail}
-                        </p>
-                        <p className="mt-0.5 text-caption text-muted">
-                          {metaLine}
-                        </p>
-                      </td>
-                      <td className="px-3.5 py-3">
-                        {ev.wasDowngraded && requestedName !== servedName ? (
-                          <div>
-                            <span className="block text-caption text-muted line-through">
-                              {requestedName}
-                            </span>
-                            <span className="font-medium text-ink">{servedName}</span>
+                    <tr key={ev.eventId} data-testid={`costs-request-row-${ev.eventId}`} onClick={open} className="cursor-pointer">
+                      <td className="font-mono-tabular whitespace-nowrap text-muted">{formatDateTime(ev.eventTs)}</td>
+                      <td>
+                        <div className="flex items-center gap-2">
+                          <Face name={ev.userName || ev.userEmail} />
+                          <div className="min-w-0">
+                            <p title={ev.userEmail} className="max-w-[160px] truncate font-medium text-ink">
+                              {ev.userName || ev.userEmail}
+                            </p>
+                            <p title={meta} className="max-w-[160px] truncate text-caption text-muted">
+                              {meta}
+                            </p>
                           </div>
-                        ) : (
-                          <span className="font-medium text-ink">{servedName}</span>
-                        )}
-                        {ev.toolCallCount && ev.toolCallCount > 0 ? (
-                          <span className="mt-0.5 block text-caption text-muted">
-                            {ev.toolCallCount} {ev.toolCallCount === 1 ? 'tool call' : 'tool calls'}
-                          </span>
-                        ) : null}
+                        </div>
                       </td>
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        {res.isAbnormal ? (
-                          <StatusTag label={res.label} tone={res.tone} />
-                        ) : (
-                          <span className="text-small text-mid">{res.label}</span>
-                        )}
+                      <td>
+                        <div className="flex items-center gap-2">
+                          <VendorMark provider={inferVendorFromModel(ev.servedModel, ev.provider)} />
+                          <div>
+                            {ev.wasDowngraded && requested !== served ? <span className="block text-caption text-muted line-through">{requested}</span> : null}
+                            <span className="font-medium whitespace-nowrap text-ink">{served}</span>
+                            {ev.toolCallCount && ev.toolCallCount > 0 ? (
+                              <span className="block text-caption text-muted">
+                                {ev.toolCallCount} {ev.toolCallCount === 1 ? 'tool call' : 'tool calls'}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
                       </td>
-                      <td className="px-3.5 py-3 text-right font-mono-tabular whitespace-nowrap">
-                        <span className="text-ink">{formatTokens(totalTokens)}</span>
-                        {ev.cachedInputTokens > 0 ? (
-                          <span className="mt-0.5 block text-caption text-positive">
-                            {formatTokens(ev.cachedInputTokens)} cached
-                          </span>
-                        ) : null}
+                      <td>
+                        <ResultChip label={result.label} tone={result.tone} />
                       </td>
-                      <td className="px-3.5 py-3 text-right font-mono-tabular whitespace-nowrap">
-                        <span className="font-semibold text-ink">
-                          {formatMoneyRequest(ev.estimatedUsd)}
-                        </span>
-                        <span className="mt-0.5 block text-caption text-muted">
-                          {formatLatency(ev.latencyMs)}
-                        </span>
+                      <td className="text-right font-mono-tabular whitespace-nowrap">
+                        {formatTokenCount(ev.inputTokens + ev.outputTokens + ev.thinkingTokens)}
+                        {ev.cachedInputTokens > 0 ? <span className="block text-caption text-muted">{formatTokenCount(ev.cachedInputTokens)} from cache</span> : null}
                       </td>
-                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                      <td className="text-right font-mono-tabular font-semibold whitespace-nowrap text-secondary-ink">{formatMoneyRequest(ev.estimatedUsd)}</td>
+                      <td className="text-right font-mono-tabular whitespace-nowrap text-mid">{formatLatency(ev.latencyMs)}</td>
+                      <td className="text-right">
                         <button
                           type="button"
                           data-testid={`view-trace-${ev.eventId}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            openTrace(ev.traceId || ev.requestId);
+                            open();
                           }}
-                          className="ledger-btn-secondary h-9 sm:h-8 px-2.5 py-1 text-small"
+                          className="ledger-btn-secondary ledger-btn-sm"
                         >
                           Timeline
                         </button>
@@ -396,25 +316,10 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                   );
                 })}
               </tbody>
-            </table>
-          </div>
-
-          {total > pageSize || page > 1 ? (
-            <PaginationBar
-              page={page}
-              pageSize={pageSize}
-              total={total}
-              totalPages={Math.max(1, Math.ceil(total / pageSize))}
-              itemLabel="requests"
-              onPageChange={setPage}
-              onPageSizeChange={(next) => {
-                setPageSize(next);
-                setPage(1);
-              }}
-            />
-          ) : null}
-        </div>
-      )}
+            </Table>
+          )}
+        </Card>
+      </Grid>
 
       <TraceWaterfallDrawer traceId={selectedTraceId} onClose={closeTrace} />
     </div>

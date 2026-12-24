@@ -10,6 +10,9 @@
  *   3. Words: no internal jargon in visible UI text/labels (`Plane A/B/C`,
  *      `agy:alerts`, `Redis`, `Phase 1/2`, `DPoP`, `MTD`, `EOM`, `P10/P50/P90`, `OTLP`).
  *
+ *   4. Colours: no raw hex colours in `components/viz`, `components/ui` and `pages`. Colours are variables in
+ *      `index.css`, so light, dark and every chart stay in step. Vendor logos keep their own colours.
+ *
  * Usage:
  *   node scripts/check-web-text.mjs                   # All files; strict typography/uppercase + strict jargon on redesigned/shell files
  *   node scripts/check-web-text.mjs --strict-jargon   # Strict jargon on every file (enable after legacy pages are removed)
@@ -39,6 +42,14 @@ const TAILWIND_CLASS_HINT_RE =
 
 const JARGON_RE =
   /\b(Plane\s+[ABC]|agy:(?:alerts|model|budget|quota|spend|policy|user|team|bu|org|rate|cap|key|device|dpop)[\w:-]*|Redis|Phase\s+[12]|DPoP|MTD|EOM|P10|P50|P90|OTLP|BigQuery\s+ag_\w+)\b/g;
+
+/** Folders where every colour must be a variable from `index.css`. */
+const COLOR_CHECKED_DIRS = ['apps/web/src/components/viz/', 'apps/web/src/components/ui/', 'apps/web/src/pages/'];
+
+/** Files in those folders that may keep raw colours, by path. */
+export const RAW_COLOR_ALLOWED = new Set([]);
+
+const RAW_HEX_COLOR_RE = /(?<![\w&/])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![\w-])/gi;
 
 const VISIBLE_JSX_ATTRS = new Set([
   'title',
@@ -332,6 +343,17 @@ export function analyzeSource(filePath, sourceText) {
     }
   }
 
+  const checksColors = COLOR_CHECKED_DIRS.some((dir) => filePath.startsWith(dir)) && !RAW_COLOR_ALLOWED.has(filePath);
+
+  function checkTextForColors(text, pos) {
+    if (!checksColors || isIgnoredUrlOrPath(text)) return;
+    for (const match of text.matchAll(RAW_HEX_COLOR_RE)) {
+      // A bare "#123" in a sentence is a number, not a colour.
+      if (/^#\d+$/.test(match[0]) && text.trim() !== match[0]) continue;
+      addFinding(pos + match.index, 'color', match[0], `Use a colour variable from index.css instead of "${match[0]}"`);
+    }
+  }
+
   function visit(node) {
     if (isInsideTypeNode(node)) return;
 
@@ -375,6 +397,7 @@ export function analyzeSource(filePath, sourceText) {
       const visible = !inClassCtx && isVisibleStringContext(node);
       for (const chunk of chunks) {
         checkTextForClassRules(chunk.text, chunk.pos, inClassCtx);
+        checkTextForColors(chunk.text, chunk.pos);
         if (visible) {
           checkTextForJargon(chunk.text, chunk.pos);
         }

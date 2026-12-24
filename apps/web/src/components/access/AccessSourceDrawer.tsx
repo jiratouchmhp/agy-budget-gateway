@@ -1,28 +1,20 @@
 import { useEffect, useState } from 'react';
 import type { IdpProvider, IdpRoleManagementMode, IdpSourceConfig } from '@agy/shared';
-import { Check, Copy } from 'lucide-react';
+import { Split, UserCog } from 'lucide-react';
 import { createIdpSource, updateIdpConfig, updateIdpSource } from '../../api/client';
-import { cn } from '../../utils/cn';
-import { formatIdpProviderLabel } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
+import { IconTile } from '../ui/Chip';
+import { CopyChip, Notice, useCopy } from './controls';
+import { CheckField, ChoiceTile, Field, SelectField } from './fields';
+import { isLocalProvider, sourceTypeLabel } from './signInData';
 
 export const SCIM_UNREACHABLE_TEXT =
   'Outside identity providers cannot reach this site yet, because Google sign-in sits in front of it. An administrator can enable SCIM access in deployment settings.';
 
-function isStandaloneProvider(provider: IdpProvider): boolean {
-  return provider === 'standalone_local' || provider === 'self_serve';
-}
-
-function formatSourceProviderLabel(provider: IdpProvider): string {
-  if (provider === 'saml_sso') return 'SAML 2.0 sign-in';
-  return formatIdpProviderLabel(provider);
-}
-
 export interface AccessSourceDrawerProps {
   open: boolean;
   editingSource: IdpSourceConfig | null;
-  initialProvider?: IdpProvider;
   sources: IdpSourceConfig[];
   defaultRoleMode: IdpRoleManagementMode;
   scimBaseUrl: string | null;
@@ -31,10 +23,101 @@ export interface AccessSourceDrawerProps {
   onSaved: () => Promise<void>;
 }
 
+const EMPTY = {
+  name: '',
+  provider: 'entra_id' as IdpProvider,
+  roleMode: 'platform_managed' as IdpRoleManagementMode,
+  isPrimary: true,
+  priority: '10',
+  allowedDomains: '',
+  entraTenantId: '',
+  entraClientId: '',
+  entraIssuerUrl: '',
+  gcpDomain: '',
+  gcpCustomerId: '',
+  gcpClientId: '',
+  oidcIssuerUrl: '',
+  oidcClientId: '',
+  oidcGroupsClaim: 'groups',
+  samlEntityId: '',
+  samlSsoUrl: '',
+  samlCertificatePem: '',
+  clientSecretRef: '',
+  scimEnabled: false,
+  syncInterval: '15',
+  autoOffboard: true,
+};
+type SourceForm = typeof EMPTY;
+
+function formOf(source: IdpSourceConfig, defaultRoleMode: IdpRoleManagementMode): SourceForm {
+  return {
+    name: source.name,
+    provider: isLocalProvider(source.provider) ? 'standalone_local' : source.provider,
+    roleMode: source.roleManagementMode ?? defaultRoleMode,
+    isPrimary: source.isPrimary,
+    priority: String(source.priority),
+    allowedDomains: (source.allowedDomains ?? []).join(', '),
+    entraTenantId: source.entraTenantId ?? '',
+    entraClientId: source.entraClientId ?? '',
+    entraIssuerUrl: source.entraIssuerUrl ?? '',
+    gcpDomain: source.gcpDomain ?? '',
+    gcpCustomerId: source.gcpCustomerId ?? '',
+    gcpClientId: source.gcpClientId ?? '',
+    oidcIssuerUrl: source.oidcIssuerUrl ?? '',
+    oidcClientId: source.oidcClientId ?? '',
+    oidcGroupsClaim: source.oidcGroupsClaim || 'groups',
+    samlEntityId: source.samlEntityId ?? '',
+    samlSsoUrl: source.samlSsoUrl ?? '',
+    samlCertificatePem: source.samlCertificatePem ?? '',
+    clientSecretRef: source.clientSecretRef ?? '',
+    scimEnabled: Boolean(source.scimEnabled),
+    syncInterval: String(source.syncIntervalMinutes ?? 15),
+    autoOffboard: Boolean(source.autoOffboardEnabled),
+  };
+}
+
+/** The first outside source becomes the primary one. Later ones come after the ones that exist. */
+function newForm(sources: readonly IdpSourceConfig[]): SourceForm {
+  const first = sources.every((s) => isLocalProvider(s.provider));
+  const last = sources.reduce((max, s) => Math.max(max, s.priority), 10);
+  return { ...EMPTY, name: sourceTypeLabel(EMPTY.provider), isPrimary: first, priority: first ? '10' : String(Math.min(1000, last + 10)) };
+}
+
+const entraIssuer = (tenantId: string) =>
+  tenantId.trim() ? `https://login.microsoftonline.com/${encodeURIComponent(tenantId.trim())}/v2.0` : '';
+
+/** Only the fields that belong to this kind of source. */
+function connectionOf(f: SourceForm) {
+  switch (f.provider) {
+    case 'entra_id':
+      return {
+        entraTenantId: f.entraTenantId.trim(),
+        entraClientId: f.entraClientId.trim(),
+        entraIssuerUrl: f.entraIssuerUrl.trim() || entraIssuer(f.entraTenantId),
+      };
+    case 'gcp_cloud_identity':
+      return { gcpDomain: f.gcpDomain.trim(), gcpCustomerId: f.gcpCustomerId.trim(), gcpClientId: f.gcpClientId.trim() };
+    case 'generic_oidc':
+      return {
+        oidcIssuerUrl: f.oidcIssuerUrl.trim(),
+        oidcClientId: f.oidcClientId.trim(),
+        oidcGroupsClaim: f.oidcGroupsClaim.trim() || 'groups',
+      };
+    case 'saml_sso':
+      return {
+        samlEntityId: f.samlEntityId.trim() || null,
+        samlSsoUrl: f.samlSsoUrl.trim() || null,
+        samlCertificatePem: f.samlCertificatePem.trim() || null,
+      };
+    default:
+      return {};
+  }
+}
+
+/** All settings of one sign-in source on one form. */
 export function AccessSourceDrawer({
   open,
   editingSource,
-  initialProvider,
   sources,
   defaultRoleMode,
   scimBaseUrl,
@@ -43,230 +126,61 @@ export function AccessSourceDrawer({
   onSaved,
 }: AccessSourceDrawerProps) {
   const { pushToast } = useToast();
-
-  const [srcName, setSrcName] = useState('');
-  const [srcProvider, setSrcProvider] = useState<IdpProvider>('entra_id');
-  const [srcRoleMode, setSrcRoleMode] = useState<IdpRoleManagementMode>('platform_managed');
-  const [srcIsPrimary, setSrcIsPrimary] = useState(true);
-  const [srcPriority, setSrcPriority] = useState('10');
-  const [srcAllowedDomains, setSrcAllowedDomains] = useState('');
-  const [srcEntraTenantId, setSrcEntraTenantId] = useState('');
-  const [srcEntraClientId, setSrcEntraClientId] = useState('');
-  const [srcEntraIssuerUrl, setSrcEntraIssuerUrl] = useState('');
-  const [srcGcpDomain, setSrcGcpDomain] = useState('');
-  const [srcGcpCustomerId, setSrcGcpCustomerId] = useState('');
-  const [srcGcpClientId, setSrcGcpClientId] = useState('');
-  const [srcOidcIssuerUrl, setSrcOidcIssuerUrl] = useState('');
-  const [srcOidcClientId, setSrcOidcClientId] = useState('');
-  const [srcOidcGroupsClaim, setSrcOidcGroupsClaim] = useState('groups');
-  const [srcSamlEntityId, setSrcSamlEntityId] = useState('');
-  const [srcSamlSsoUrl, setSrcSamlSsoUrl] = useState('');
-  const [srcSamlCertificatePem, setSrcSamlCertificatePem] = useState('');
-  const [srcClientSecretRef, setSrcClientSecretRef] = useState('');
-  const [srcScimEnabled, setSrcScimEnabled] = useState(false);
-  const [srcSyncInterval, setSrcSyncInterval] = useState('15');
-  const [srcAutoOffboard, setSrcAutoOffboard] = useState(true);
+  const { copied, copy } = useCopy();
+  const [form, setForm] = useState<SourceForm>(EMPTY);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const set = (patch: Partial<SourceForm>) => setForm((f) => ({ ...f, ...patch }));
+  const outside = !isLocalProvider(form.provider);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
-    if (editingSource) {
-      setSrcName(editingSource.name);
-      setSrcProvider(
-        isStandaloneProvider(editingSource.provider) ? 'standalone_local' : editingSource.provider,
-      );
-      setSrcRoleMode(editingSource.roleManagementMode ?? defaultRoleMode);
-      setSrcIsPrimary(editingSource.isPrimary);
-      setSrcPriority(String(editingSource.priority));
-      setSrcAllowedDomains((editingSource.allowedDomains ?? []).join(', '));
-      setSrcEntraTenantId(editingSource.entraTenantId ?? '');
-      setSrcEntraClientId(editingSource.entraClientId ?? '');
-      setSrcEntraIssuerUrl(editingSource.entraIssuerUrl ?? '');
-      setSrcGcpDomain(editingSource.gcpDomain ?? '');
-      setSrcGcpCustomerId(editingSource.gcpCustomerId ?? '');
-      setSrcGcpClientId(editingSource.gcpClientId ?? '');
-      setSrcOidcIssuerUrl(editingSource.oidcIssuerUrl ?? '');
-      setSrcOidcClientId(editingSource.oidcClientId ?? '');
-      setSrcOidcGroupsClaim(editingSource.oidcGroupsClaim || 'groups');
-      setSrcSamlEntityId(editingSource.samlEntityId ?? '');
-      setSrcSamlSsoUrl(editingSource.samlSsoUrl ?? '');
-      setSrcSamlCertificatePem(editingSource.samlCertificatePem ?? '');
-      setSrcClientSecretRef(editingSource.clientSecretRef ?? '');
-      setSrcScimEnabled(Boolean(editingSource.scimEnabled));
-      setSrcSyncInterval(String(editingSource.syncIntervalMinutes ?? 15));
-      setSrcAutoOffboard(Boolean(editingSource.autoOffboardEnabled));
-    } else {
-      const onlyLocalExists =
-        sources.length === 0 || sources.every((s) => isStandaloneProvider(s.provider));
-      const nextProvider = initialProvider ?? 'entra_id';
-      setSrcProvider(nextProvider);
-      setSrcName(formatSourceProviderLabel(nextProvider));
-      setSrcRoleMode('platform_managed');
-      setSrcIsPrimary(onlyLocalExists);
-      const maxPrio = sources.reduce((acc, s) => Math.max(acc, s.priority), 10);
-      setSrcPriority(onlyLocalExists ? '10' : String(Math.min(1000, maxPrio + 10)));
-      setSrcAllowedDomains('');
-      setSrcEntraTenantId('');
-      setSrcEntraClientId('');
-      setSrcEntraIssuerUrl('');
-      setSrcGcpDomain('');
-      setSrcGcpCustomerId('');
-      setSrcGcpClientId('');
-      setSrcOidcIssuerUrl('');
-      setSrcOidcClientId('');
-      setSrcOidcGroupsClaim('groups');
-      setSrcSamlEntityId('');
-      setSrcSamlSsoUrl('');
-      setSrcSamlCertificatePem('');
-      setSrcClientSecretRef('');
-      setSrcScimEnabled(false);
-      setSrcSyncInterval('15');
-      setSrcAutoOffboard(true);
-    }
-  }, [open, editingSource, initialProvider, sources, defaultRoleMode]);
+    setForm(editingSource ? formOf(editingSource, defaultRoleMode) : newForm(sources));
+  }, [open, editingSource, sources, defaultRoleMode]);
 
-  function copyValue(key: string, value: string) {
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(value);
-    }
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1800);
-  }
-
-  async function handleSubmit(e: React.FormEvent) {
+  async function save(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    const trimmedName = srcName.trim();
-    if (trimmedName.length < 2) {
+    const name = form.name.trim();
+    if (name.length < 2) {
       setError('Enter a name with at least 2 characters.');
       return;
     }
-    const domains = srcAllowedDomains
-      .split(/[,\s]+/)
-      .map((d) => d.trim().toLowerCase().replace(/^@+/, ''))
-      .filter(Boolean);
-    const numericPriority = Math.max(1, Math.min(1000, Math.round(Number(srcPriority) || 10)));
-    const numericInterval = Math.max(5, Math.min(1440, Math.round(Number(srcSyncInterval) || 15)));
-    const entraIssuer =
-      srcEntraIssuerUrl.trim() ||
-      (srcEntraTenantId.trim()
-        ? `https://login.microsoftonline.com/${encodeURIComponent(srcEntraTenantId.trim())}/v2.0`
-        : '');
-
-    const sharedFields = {
-      name: trimmedName,
-      provider: srcProvider,
-      isPrimary: srcIsPrimary,
-      priority: numericPriority,
-      allowedDomains: domains,
-      roleManagementMode: srcRoleMode,
-      syncIntervalMinutes: numericInterval,
-      autoOffboardEnabled: srcAutoOffboard,
-      ...(!isStandaloneProvider(srcProvider)
-        ? {
-            clientSecretRef: srcClientSecretRef.trim() || null,
-            scimEnabled: srcScimEnabled,
-          }
-        : {}),
-      ...(srcProvider === 'entra_id'
-        ? {
-            entraTenantId: srcEntraTenantId.trim(),
-            entraClientId: srcEntraClientId.trim(),
-            entraIssuerUrl: entraIssuer,
-          }
-        : {}),
-      ...(srcProvider === 'gcp_cloud_identity'
-        ? {
-            gcpDomain: srcGcpDomain.trim(),
-            gcpCustomerId: srcGcpCustomerId.trim(),
-            gcpClientId: srcGcpClientId.trim(),
-          }
-        : {}),
-      ...(srcProvider === 'generic_oidc'
-        ? {
-            oidcIssuerUrl: srcOidcIssuerUrl.trim(),
-            oidcClientId: srcOidcClientId.trim(),
-            oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
-          }
-        : {}),
-      ...(srcProvider === 'saml_sso'
-        ? {
-            samlEntityId: srcSamlEntityId.trim() || null,
-            samlSsoUrl: srcSamlSsoUrl.trim() || null,
-            samlCertificatePem: srcSamlCertificatePem.trim() || null,
-          }
-        : {}),
+    const rules = {
+      roleManagementMode: form.roleMode,
+      syncIntervalMinutes: Math.max(5, Math.min(1440, Math.round(Number(form.syncInterval) || 15))),
+      autoOffboardEnabled: form.autoOffboard,
     };
-
-    const primaryConfigPatch = {
-      activeProvider: srcProvider,
-      roleManagementMode: srcRoleMode,
-      syncIntervalMinutes: numericInterval,
-      autoOffboardEnabled: srcAutoOffboard,
-      ...(srcProvider === 'entra_id'
-        ? {
-            entraTenantId: srcEntraTenantId.trim(),
-            entraClientId: srcEntraClientId.trim(),
-            entraIssuerUrl: entraIssuer,
-          }
-        : {}),
-      ...(srcProvider === 'gcp_cloud_identity'
-        ? {
-            gcpDomain: srcGcpDomain.trim(),
-            gcpCustomerId: srcGcpCustomerId.trim(),
-            gcpClientId: srcGcpClientId.trim(),
-          }
-        : {}),
-      ...(srcProvider === 'generic_oidc'
-        ? {
-            oidcIssuerUrl: srcOidcIssuerUrl.trim(),
-            oidcClientId: srcOidcClientId.trim(),
-            oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
-          }
-        : {}),
-      ...(srcProvider === 'saml_sso'
-        ? {
-            samlEntityId: srcSamlEntityId.trim() || null,
-            samlSsoUrl: srcSamlSsoUrl.trim() || null,
-            samlCertificatePem: srcSamlCertificatePem.trim() || null,
-          }
-        : {}),
+    const fields = {
+      name,
+      provider: form.provider,
+      isPrimary: form.isPrimary,
+      priority: Math.max(1, Math.min(1000, Math.round(Number(form.priority) || 10))),
+      allowedDomains: form.allowedDomains
+        .split(/[,\s]+/)
+        .map((d) => d.trim().toLowerCase().replace(/^@+/, ''))
+        .filter(Boolean),
+      ...rules,
+      ...(outside ? { clientSecretRef: form.clientSecretRef.trim() || null, scimEnabled: form.scimEnabled } : {}),
+      ...connectionOf(form),
     };
-
     setSaving(true);
     try {
-      if (editingSource) {
-        await updateIdpSource(editingSource.sourceId, sharedFields);
-        if (srcIsPrimary) await updateIdpConfig(primaryConfigPatch);
-        pushToast({
-          variant: 'success',
-          title: `Updated "${trimmedName}"`,
-          description: 'Sign-in source settings saved.',
-        });
-      } else {
-        await createIdpSource({ ...sharedFields, enabled: true });
-        if (srcIsPrimary) await updateIdpConfig(primaryConfigPatch);
-        pushToast({
-          variant: 'success',
-          title: `Connected "${trimmedName}"`,
-          description: 'Sign-in source added without redeploying.',
-        });
-      }
+      if (editingSource) await updateIdpSource(editingSource.sourceId, fields);
+      else await createIdpSource({ ...fields, enabled: true });
+      if (form.isPrimary) await updateIdpConfig({ activeProvider: form.provider, ...rules, ...connectionOf(form) });
+      pushToast({ variant: 'success', title: editingSource ? `Updated "${name}"` : `Connected "${name}"` });
       onClose();
       await onSaved();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save sign-in source.');
+      setError(err instanceof Error ? err.message : 'Unable to save the sign-in source.');
     } finally {
       setSaving(false);
     }
   }
 
-  const spMetadataUrl = editingSource
-    ? `${window.location.origin}/api/v1/auth/saml/metadata/${encodeURIComponent(editingSource.sourceId)}`
-    : `${window.location.origin}/api/v1/auth/saml/metadata/<source-id>`;
+  const metadataUrl = `${window.location.origin}/api/v1/auth/saml/metadata/${editingSource ? encodeURIComponent(editingSource.sourceId) : '<source-id>'}`;
   const acsUrl = `${window.location.origin}/api/v1/auth/saml/acs`;
 
   return (
@@ -274,17 +188,12 @@ export function AccessSourceDrawer({
       open={open}
       onClose={() => !saving && onClose()}
       title={editingSource ? `Edit ${editingSource.name}` : 'Add sign-in source'}
-      subtitle="Update provider credentials, role mode, and SCIM provisioning."
+      subtitle="Changes work at once."
       testId="identity-source-config-drawer"
       widthClass="max-w-xl"
       footer={
         <>
-          <button
-            type="button"
-            onClick={onClose}
-            className="ledger-btn-secondary"
-            disabled={saving}
-          >
+          <button type="button" onClick={onClose} className="ledger-btn-secondary" disabled={saving}>
             Cancel
           </button>
           <button
@@ -299,451 +208,271 @@ export function AccessSourceDrawer({
         </>
       }
     >
-      <form id="identity-source-config-form" onSubmit={handleSubmit} className="space-y-4">
+      <form id="identity-source-config-form" onSubmit={(e) => void save(e)} className="space-y-4">
         {error ? (
-          <div
-            role="alert"
-            className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked"
-          >
+          <Notice tone="bad" role="alert">
             {error}
-          </div>
+          </Notice>
         ) : null}
 
-        <div>
-          <label htmlFor="src-provider" className="ledger-label">
-            Provider
-          </label>
-          <select
-            id="src-provider"
-            data-testid="src-provider"
-            value={srcProvider}
-            onChange={(e) => {
-              const next = e.target.value as IdpProvider;
-              setSrcProvider(next);
-              if (!editingSource) setSrcName(formatSourceProviderLabel(next));
-            }}
-            className="ledger-input"
-          >
-            <option value="entra_id">Microsoft Entra ID</option>
-            <option value="gcp_cloud_identity">Google Cloud Identity</option>
-            <option value="generic_oidc">Company sign-in (OIDC — Okta, Ping, ThaID)</option>
-            {canAddSaml || editingSource?.provider === 'saml_sso' ? (
-              <option value="saml_sso">SAML 2.0 (Okta, Entra ID, ADFS)</option>
-            ) : null}
-            <option value="standalone_local">Local accounts</option>
-          </select>
-          <p className="ledger-hint" data-testid="src-provider-hint">
-            {canAddSaml
-              ? 'Changes take effect immediately without redeploying.'
+        <SelectField
+          id="src-provider"
+          testId="src-provider"
+          label="Kind"
+          value={form.provider}
+          onChange={(next) => {
+            const provider = next as IdpProvider;
+            set({ provider, ...(editingSource ? {} : { name: sourceTypeLabel(provider) }) });
+          }}
+          options={[
+            { value: 'entra_id', label: 'Microsoft Entra ID' },
+            { value: 'gcp_cloud_identity', label: 'Google Cloud Identity' },
+            { value: 'generic_oidc', label: 'Company sign-in (OIDC: Okta, Ping, ThaID)' },
+            ...(canAddSaml || editingSource?.provider === 'saml_sso' ? [{ value: 'saml_sso', label: 'SAML 2.0 (Okta, Entra ID, ADFS)' }] : []),
+            { value: 'standalone_local', label: 'Local accounts' },
+          ]}
+          hintTestId="src-provider-hint"
+          hint={
+            canAddSaml
+              ? undefined
               : editingSource?.provider === 'saml_sso'
                 ? 'Google sign-in protects this site, so people must pass it before SAML sign-in can start.'
-                : 'SAML is hidden because Google sign-in already protects this site.'}
-          </p>
+                : 'SAML is hidden because Google sign-in already protects this site.'
+          }
+        />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field
+            id="src-name"
+            testId="src-name"
+            label="Name to show"
+            required
+            placeholder="e.g. Corporate Entra ID"
+            value={form.name}
+            onChange={(name) => set({ name })}
+          />
+          <Field
+            id="src-priority"
+            label="Priority (lower wins)"
+            type="number"
+            look="figures"
+            min={1}
+            max={1000}
+            value={form.priority}
+            onChange={(priority) => set({ priority })}
+          />
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label htmlFor="src-name" className="ledger-label">
-              Display name
-            </label>
-            <input
-              id="src-name"
-              data-testid="src-name"
-              type="text"
+        <div role="group" aria-label="Where roles come from">
+          <p className="ledger-label">Where roles come from</p>
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            <ChoiceTile
+              testId="src-role-mode-platform-managed"
+              selected={form.roleMode === 'platform_managed'}
+              onClick={() => set({ roleMode: 'platform_managed' })}
+              icon={<IconTile icon={UserCog} size="sm" />}
+              title="This console"
+              text="Admins set them on the People page."
+            />
+            <ChoiceTile
+              testId="src-role-mode-idp-group-mapped"
+              selected={form.roleMode === 'idp_group_mapped'}
+              onClick={() => set({ roleMode: 'idp_group_mapped' })}
+              icon={<IconTile icon={Split} size="sm" />}
+              title="Sign-in groups"
+              text="Groups decide team and role."
+            />
+          </div>
+        </div>
+
+        {form.provider === 'entra_id' ? (
+          <div className="space-y-4 border-t border-line pt-4">
+            <Field
+              id="src-entra-tenant"
+              testId="src-entra-tenant"
+              label="Tenant ID"
+              look="code"
+              placeholder="00000000-0000-0000-0000-000000000000"
+              value={form.entraTenantId}
+              onChange={(entraTenantId) => {
+                // Follows the tenant until someone writes their own address.
+                const follows = !form.entraIssuerUrl.trim() || form.entraIssuerUrl === entraIssuer(form.entraTenantId);
+                set({ entraTenantId, ...(follows ? { entraIssuerUrl: entraIssuer(entraTenantId) } : {}) });
+              }}
+            />
+            <Field
+              id="src-entra-client"
+              testId="src-entra-client"
+              label="Application (client) ID"
+              look="code"
+              placeholder="11111111-1111-1111-1111-111111111111"
+              value={form.entraClientId}
+              onChange={(entraClientId) => set({ entraClientId })}
+            />
+            <Field
+              id="src-entra-issuer"
+              label="Issuer address"
+              type="url"
+              look="code"
+              placeholder="https://login.microsoftonline.com/<tenant-id>/v2.0"
+              value={form.entraIssuerUrl}
+              onChange={(entraIssuerUrl) => set({ entraIssuerUrl })}
+            />
+          </div>
+        ) : form.provider === 'gcp_cloud_identity' ? (
+          <div className="space-y-4 border-t border-line pt-4">
+            <Field
+              id="src-gcp-domain"
+              testId="src-gcp-domain"
+              label="Google Workspace domain"
+              look="code"
+              placeholder="company.example.com"
+              value={form.gcpDomain}
+              onChange={(gcpDomain) => set({ gcpDomain })}
+            />
+            <Field
+              id="src-gcp-customer"
+              label="Directory customer ID"
+              look="code"
+              placeholder="C01234567"
+              value={form.gcpCustomerId}
+              onChange={(gcpCustomerId) => set({ gcpCustomerId })}
+            />
+            <Field
+              id="src-gcp-client"
+              label="OAuth client ID (optional behind Google sign-in)"
+              look="code"
+              placeholder="123456789012-abc.apps.googleusercontent.com"
+              value={form.gcpClientId}
+              onChange={(gcpClientId) => set({ gcpClientId })}
+            />
+          </div>
+        ) : form.provider === 'generic_oidc' ? (
+          <div className="grid gap-4 border-t border-line pt-4 sm:grid-cols-2">
+            <Field
+              id="src-oidc-issuer"
+              testId="src-oidc-issuer"
+              className="sm:col-span-2"
+              label="Issuer address"
+              type="url"
+              look="code"
+              placeholder="https://idp.company.example.com/oauth2/default"
+              value={form.oidcIssuerUrl}
+              onChange={(oidcIssuerUrl) => set({ oidcIssuerUrl })}
+            />
+            <Field id="src-oidc-client" label="Client ID" look="code" value={form.oidcClientId} onChange={(oidcClientId) => set({ oidcClientId })} />
+            <Field
+              id="src-oidc-groups"
+              label="Claim with the groups"
+              look="code"
+              value={form.oidcGroupsClaim}
+              onChange={(oidcGroupsClaim) => set({ oidcGroupsClaim })}
+            />
+          </div>
+        ) : form.provider === 'saml_sso' ? (
+          <div data-testid="src-saml-fields" className="space-y-4 border-t border-line pt-4">
+            <dl className="space-y-2.5 rounded-xl bg-paper p-3.5 text-small">
+              {[
+                { id: 'saml-meta', label: 'Metadata address (entity ID)', value: metadataUrl, valueTestId: 'saml-sp-metadata-url', testId: 'btn-copy-saml-metadata-url' },
+                { id: 'saml-acs', label: 'Reply address (ACS)', value: acsUrl, valueTestId: undefined, testId: 'btn-copy-saml-acs-url' },
+              ].map((row) => (
+                <div key={row.id} className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <dt className="text-caption text-muted">{row.label}</dt>
+                    <dd data-testid={row.valueTestId} title={row.value} className="truncate font-code text-caption text-ink">
+                      {row.value}
+                    </dd>
+                  </div>
+                  <CopyChip testId={row.testId} name="Copy" value={row.value} copied={copied === row.id} onCopy={() => copy(row.id, row.value)} />
+                </div>
+              ))}
+            </dl>
+            <Field
+              id="src-saml-entity-id"
+              testId="src-saml-entity-id"
+              label="Entity ID of the provider"
+              look="code"
               required
-              value={srcName}
-              onChange={(e) => setSrcName(e.target.value)}
-              placeholder="e.g. Corporate Entra ID"
-              className="ledger-input"
+              placeholder="https://sts.windows.net/<tenant-id>/"
+              value={form.samlEntityId}
+              onChange={(samlEntityId) => set({ samlEntityId })}
             />
-          </div>
-          <div>
-            <label htmlFor="src-priority" className="ledger-label">
-              Priority (lower wins)
-            </label>
-            <input
-              id="src-priority"
-              type="number"
-              min={1}
-              max={1000}
-              value={srcPriority}
-              onChange={(e) => setSrcPriority(e.target.value)}
-              className="ledger-input font-mono-tabular"
+            <Field
+              id="src-saml-sso-url"
+              testId="src-saml-sso-url"
+              label="Sign-in address"
+              type="url"
+              look="code"
+              required
+              placeholder="https://idp.company.example.com/app/saml/sso"
+              value={form.samlSsoUrl}
+              onChange={(samlSsoUrl) => set({ samlSsoUrl })}
             />
-          </div>
-        </div>
-
-        {/* Role assignment mode */}
-        <div className="space-y-2">
-          <span className="ledger-label">Role assignment</span>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <button
-              type="button"
-              data-testid="src-role-mode-platform-managed"
-              onClick={() => setSrcRoleMode('platform_managed')}
-              className={cn(
-                'rounded-lg border p-3 text-left text-small transition-colors',
-                srcRoleMode === 'platform_managed'
-                  ? 'border-plot bg-accent-subtle/60'
-                  : 'border-line bg-card hover:bg-surface-hover',
-              )}
-            >
-              <span className="font-semibold text-ink">Manage roles here</span>
-              <p className="mt-1 text-caption text-mid">
-                Sync people and offboarding from your provider, while admins set roles in this
-                console.
-              </p>
-            </button>
-
-            <button
-              type="button"
-              data-testid="src-role-mode-idp-group-mapped"
-              onClick={() => setSrcRoleMode('idp_group_mapped')}
-              className={cn(
-                'rounded-lg border p-3 text-left text-small transition-colors',
-                srcRoleMode === 'idp_group_mapped'
-                  ? 'border-plot bg-accent-subtle/60'
-                  : 'border-line bg-card hover:bg-surface-hover',
-              )}
-            >
-              <span className="font-semibold text-ink">Map roles from groups</span>
-              <p className="mt-1 text-caption text-mid">
-                Security groups assign teams and roles on every sign-in and directory sync.
-              </p>
-            </button>
-          </div>
-        </div>
-
-        {srcProvider === 'entra_id' ? (
-          <div className="space-y-3 border-t border-line pt-4">
-            <div>
-              <label htmlFor="src-entra-tenant" className="ledger-label">
-                Entra tenant ID
-              </label>
-              <input
-                id="src-entra-tenant"
-                data-testid="src-entra-tenant"
-                type="text"
-                placeholder="00000000-0000-0000-0000-000000000000"
-                value={srcEntraTenantId}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setSrcEntraTenantId(next);
-                  if (!srcEntraIssuerUrl.trim() && next.trim()) {
-                    setSrcEntraIssuerUrl(
-                      `https://login.microsoftonline.com/${encodeURIComponent(next.trim())}/v2.0`,
-                    );
-                  }
-                }}
-                className="ledger-input font-code"
-              />
-            </div>
-            <div>
-              <label htmlFor="src-entra-client" className="ledger-label">
-                Application client ID
-              </label>
-              <input
-                id="src-entra-client"
-                data-testid="src-entra-client"
-                type="text"
-                placeholder="11111111-1111-1111-1111-111111111111"
-                value={srcEntraClientId}
-                onChange={(e) => setSrcEntraClientId(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-            <div>
-              <label htmlFor="src-entra-issuer" className="ledger-label">
-                OIDC issuer URL
-              </label>
-              <input
-                id="src-entra-issuer"
-                type="url"
-                placeholder="https://login.microsoftonline.com/<tenant-id>/v2.0"
-                value={srcEntraIssuerUrl}
-                onChange={(e) => setSrcEntraIssuerUrl(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-          </div>
-        ) : srcProvider === 'gcp_cloud_identity' ? (
-          <div className="space-y-3 border-t border-line pt-4">
-            <div>
-              <label htmlFor="src-gcp-domain" className="ledger-label">
-                Google Workspace domain
-              </label>
-              <input
-                id="src-gcp-domain"
-                data-testid="src-gcp-domain"
-                type="text"
-                placeholder="company.example.com"
-                value={srcGcpDomain}
-                onChange={(e) => setSrcGcpDomain(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-            <div>
-              <label htmlFor="src-gcp-customer" className="ledger-label">
-                Directory customer ID
-              </label>
-              <input
-                id="src-gcp-customer"
-                type="text"
-                placeholder="C01234567"
-                value={srcGcpCustomerId}
-                onChange={(e) => setSrcGcpCustomerId(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-            <div>
-              <label htmlFor="src-gcp-client" className="ledger-label">
-                OAuth client ID (optional behind Google sign-in)
-              </label>
-              <input
-                id="src-gcp-client"
-                type="text"
-                placeholder="123456789012-abc.apps.googleusercontent.com"
-                value={srcGcpClientId}
-                onChange={(e) => setSrcGcpClientId(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-          </div>
-        ) : srcProvider === 'generic_oidc' ? (
-          <div className="space-y-3 border-t border-line pt-4">
-            <div>
-              <label htmlFor="src-oidc-issuer" className="ledger-label">
-                OIDC issuer URL
-              </label>
-              <input
-                id="src-oidc-issuer"
-                data-testid="src-oidc-issuer"
-                type="url"
-                placeholder="https://idp.company.example.com/oauth2/default"
-                value={srcOidcIssuerUrl}
-                onChange={(e) => setSrcOidcIssuerUrl(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="src-oidc-client" className="ledger-label">
-                  Client ID
-                </label>
-                <input
-                  id="src-oidc-client"
-                  type="text"
-                  value={srcOidcClientId}
-                  onChange={(e) => setSrcOidcClientId(e.target.value)}
-                  className="ledger-input font-code"
-                />
-              </div>
-              <div>
-                <label htmlFor="src-oidc-groups" className="ledger-label">
-                  Groups claim name
-                </label>
-                <input
-                  id="src-oidc-groups"
-                  type="text"
-                  value={srcOidcGroupsClaim}
-                  onChange={(e) => setSrcOidcGroupsClaim(e.target.value)}
-                  className="ledger-input font-code"
-                />
-              </div>
-            </div>
-          </div>
-        ) : srcProvider === 'saml_sso' ? (
-          <div data-testid="src-saml-fields" className="space-y-3 border-t border-line pt-4">
-            <div className="space-y-2 rounded-lg border border-line bg-paper p-3 text-small">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <p className="text-caption text-muted">SP Metadata URL (Entity ID)</p>
-                  <code
-                    data-testid="saml-sp-metadata-url"
-                    className="block truncate text-caption text-ink"
-                    title={spMetadataUrl}
-                  >
-                    {spMetadataUrl}
-                  </code>
-                </div>
-                <button
-                  type="button"
-                  data-testid="btn-copy-saml-metadata-url"
-                  onClick={() => copyValue('saml-meta', spMetadataUrl)}
-                  className="ledger-btn-secondary h-8 shrink-0 px-2.5 text-caption"
-                >
-                  {copiedKey === 'saml-meta' ? (
-                    <Check className="size-3.5 text-positive" aria-hidden="true" />
-                  ) : (
-                    <Copy className="size-3.5" aria-hidden="true" />
-                  )}
-                  {copiedKey === 'saml-meta' ? 'Copied' : 'Copy'}
-                </button>
-              </div>
-              <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
-                <div className="min-w-0 flex-1">
-                  <p className="text-caption text-muted">Assertion Consumer Service (ACS) URL</p>
-                  <code className="block truncate text-caption text-ink" title={acsUrl}>
-                    {acsUrl}
-                  </code>
-                </div>
-                <button
-                  type="button"
-                  data-testid="btn-copy-saml-acs-url"
-                  onClick={() => copyValue('saml-acs', acsUrl)}
-                  className="ledger-btn-secondary h-8 shrink-0 px-2.5 text-caption"
-                >
-                  {copiedKey === 'saml-acs' ? (
-                    <Check className="size-3.5 text-positive" aria-hidden="true" />
-                  ) : (
-                    <Copy className="size-3.5" aria-hidden="true" />
-                  )}
-                  {copiedKey === 'saml-acs' ? 'Copied' : 'Copy'}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label htmlFor="src-saml-entity-id" className="ledger-label">
-                Provider entity ID (Issuer)
-              </label>
-              <input
-                id="src-saml-entity-id"
-                data-testid="src-saml-entity-id"
-                type="text"
-                required
-                placeholder="https://sts.windows.net/<tenant-id>/"
-                value={srcSamlEntityId}
-                onChange={(e) => setSrcSamlEntityId(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="src-saml-sso-url" className="ledger-label">
-                Single sign-on URL
-              </label>
-              <input
-                id="src-saml-sso-url"
-                data-testid="src-saml-sso-url"
-                type="url"
-                required
-                placeholder="https://idp.company.example.com/app/saml/sso"
-                value={srcSamlSsoUrl}
-                onChange={(e) => setSrcSamlSsoUrl(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="src-saml-certificate-pem" className="ledger-label">
-                Signing certificate (PEM)
-              </label>
-              <textarea
-                id="src-saml-certificate-pem"
-                data-testid="src-saml-certificate-pem"
-                rows={4}
-                required
-                placeholder={'-----BEGIN CERTIFICATE-----\nMIID...\n-----END CERTIFICATE-----'}
-                value={srcSamlCertificatePem}
-                onChange={(e) => setSrcSamlCertificatePem(e.target.value)}
-                className="ledger-input font-code text-caption"
-              />
-            </div>
+            <Field
+              id="src-saml-certificate-pem"
+              testId="src-saml-certificate-pem"
+              label="Signing certificate (PEM)"
+              look="code"
+              rows={4}
+              required
+              placeholder={'-----BEGIN CERTIFICATE-----\nMIID...\n-----END CERTIFICATE-----'}
+              value={form.samlCertificatePem}
+              onChange={(samlCertificatePem) => set({ samlCertificatePem })}
+            />
           </div>
         ) : null}
 
-        {!isStandaloneProvider(srcProvider) && srcProvider !== 'saml_sso' ? (
-          <div>
-            <label htmlFor="src-client-secret-ref" className="ledger-label">
-              Client secret reference (optional)
-            </label>
-            <input
-              id="src-client-secret-ref"
-              data-testid="src-client-secret-ref"
-              type="text"
-              placeholder="projects/<project>/secrets/<secret>/versions/latest"
-              value={srcClientSecretRef}
-              onChange={(e) => setSrcClientSecretRef(e.target.value)}
-              className="ledger-input font-code"
-            />
-            <p className="ledger-hint">
-              Secret Manager path for this source. Leave blank to use the default deployment secret.
-            </p>
-          </div>
+        {outside && form.provider !== 'saml_sso' ? (
+          <Field
+            id="src-client-secret-ref"
+            testId="src-client-secret-ref"
+            label="Client secret in Secret Manager (optional)"
+            hint="Leave empty to use the secret from the deployment."
+            look="code"
+            placeholder="projects/<project>/secrets/<secret>/versions/latest"
+            value={form.clientSecretRef}
+            onChange={(clientSecretRef) => set({ clientSecretRef })}
+          />
         ) : null}
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label htmlFor="src-allowed-domains" className="ledger-label">
-              Allowed email domains (optional)
-            </label>
-            <input
-              id="src-allowed-domains"
-              type="text"
-              placeholder="company.com, corp.example.com"
-              value={srcAllowedDomains}
-              onChange={(e) => setSrcAllowedDomains(e.target.value)}
-              className="ledger-input font-code"
-            />
-          </div>
-          <div>
-            <label htmlFor="src-sync-interval" className="ledger-label">
-              Sync interval (minutes)
-            </label>
-            <input
-              id="src-sync-interval"
-              type="number"
-              min={5}
-              max={1440}
-              value={srcSyncInterval}
-              onChange={(e) => setSrcSyncInterval(e.target.value)}
-              className="ledger-input font-mono-tabular"
-            />
-          </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field
+            id="src-allowed-domains"
+            label="Allowed email domains (optional)"
+            look="code"
+            placeholder="company.example.com"
+            value={form.allowedDomains}
+            onChange={(allowedDomains) => set({ allowedDomains })}
+          />
+          <Field
+            id="src-sync-interval"
+            label="Minutes between syncs"
+            type="number"
+            look="figures"
+            min={5}
+            max={1440}
+            value={form.syncInterval}
+            onChange={(syncInterval) => set({ syncInterval })}
+          />
         </div>
 
-        <div className="space-y-2.5 border-t border-line pt-3 text-body">
-          <label className="flex items-center gap-2.5 text-ink">
-            <input
-              type="checkbox"
-              checked={srcIsPrimary}
-              onChange={(e) => setSrcIsPrimary(e.target.checked)}
-              className="size-4 accent-plot"
-            />
-            Set as primary sign-in source
-          </label>
-
-          {!isStandaloneProvider(srcProvider) ? (
+        <div className="space-y-3 border-t border-line pt-4">
+          <CheckField checked={form.isPrimary} onChange={(isPrimary) => set({ isPrimary })}>
+            Primary sign-in source
+          </CheckField>
+          {outside ? (
             <>
-              <label className="flex items-center gap-2.5 text-ink">
-                <input
-                  type="checkbox"
-                  checked={srcAutoOffboard}
-                  onChange={(e) => setSrcAutoOffboard(e.target.checked)}
-                  className="size-4 accent-plot"
-                />
-                Automatically offboard people and revoke keys when removed in the provider
-              </label>
-
-              <label className="flex items-start gap-2.5 text-ink">
-                <input
-                  type="checkbox"
-                  data-testid="src-scim-enabled"
-                  checked={srcScimEnabled}
-                  onChange={(e) => setSrcScimEnabled(e.target.checked)}
-                  className="mt-0.5 size-4 shrink-0 accent-plot"
-                />
-                <span>
-                  Allow this provider to add and remove people through SCIM
-                  <span
-                    data-testid="src-scim-address"
-                    className="mt-0.5 block text-small text-muted"
-                  >
-                    {scimBaseUrl ? `SCIM address: ${scimBaseUrl}` : SCIM_UNREACHABLE_TEXT}
-                  </span>
-                </span>
-              </label>
+              <CheckField checked={form.autoOffboard} onChange={(autoOffboard) => set({ autoOffboard })}>
+                Offboard people and revoke their keys when they leave the directory
+              </CheckField>
+              <CheckField
+                testId="src-scim-enabled"
+                checked={form.scimEnabled}
+                onChange={(scimEnabled) => set({ scimEnabled })}
+                hintTestId="src-scim-address"
+                hint={scimBaseUrl ? `SCIM address: ${scimBaseUrl}` : SCIM_UNREACHABLE_TEXT}
+              >
+                Let this source add and remove people by itself (SCIM)
+              </CheckField>
             </>
           ) : null}
         </div>

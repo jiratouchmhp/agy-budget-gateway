@@ -1,429 +1,288 @@
-import { useEffect, useState } from 'react';
-import type { EmailTransport, OpsSettings, TestEmailResponse } from '@agy/shared';
-import {
-  ApiError,
-  sendTestEmail,
-  testAlertWebhook,
-  updateOpsSettings,
-} from '../../api/client';
+import { useState } from 'react';
+import { DEFAULT_BUDGET_THRESHOLDS, describeAlertRecipients, type OpsSettings, type TestEmailResponse } from '@agy/shared';
+import { BellRing, Inbox, Mail, MessagesSquare, Slack, TriangleAlert, Zap, type LucideIcon } from 'lucide-react';
+import { sendTestEmail, testAlertWebhook } from '../../api/client';
 import { useSession } from '../../session';
-import { cn } from '../../utils/cn';
-import { StatusTag } from '../StatusTag';
-import { useToast } from '../ToastProvider';
-import {
-  ReadOnlySettingRows,
-  SettingsSection,
-  useUnsavedChangesGuard,
-} from './SettingsShared';
+import { Card, Grid } from '../ui/Card';
+import { Chip, IconTile } from '../ui/Chip';
+import { linkClass } from '../ui/Page';
+import { Link } from '../../router';
+import { Field, OnOff, SettingsCard, TestResult } from './SettingsCard';
+import { Invalid, httpsAddress, useSettings, useSettingsCard } from './settingsStore';
 
-function describeEmailTransport(
-  transport: EmailTransport | undefined,
-): { label: string; tone: 'healthy' | 'alert'; hint: string } | null {
-  switch (transport) {
-    case 'smtp':
-      return {
-        label: 'Mail server configured',
-        tone: 'healthy',
-        hint: 'Budget alerts are emailed through your mail server.',
-      };
-    case 'webhook':
-      return {
-        label: 'Email service configured',
-        tone: 'healthy',
-        hint: 'Budget alerts are delivered through your email webhook service.',
-      };
-    case 'none':
-      return {
-        label: 'Email not configured',
-        tone: 'alert',
-        hint: 'No mail server is configured in deployment settings, so alert emails cannot be sent yet.',
-      };
-    default:
-      return null;
-  }
-}
+const CHAT = {
+  slack: { name: 'Slack', icon: Slack, field: 'slackWebhookUrl', input: 'ops-slack', example: 'https://hooks.slack.com/services/…' },
+  teams: {
+    name: 'Microsoft Teams',
+    icon: MessagesSquare,
+    field: 'teamsWebhookUrl',
+    input: 'ops-teams',
+    example: 'https://outlook.office.com/webhook/…',
+  },
+} as const satisfies Record<string, { name: string; icon: LucideIcon; field: keyof OpsSettings; input: string; example: string }>;
 
-export function SettingsNotificationsView({
-  settings,
-  canEdit,
-  onSaved,
-  onReload,
-}: {
-  settings: OpsSettings;
-  canEdit: boolean;
-  onSaved: (updated: OpsSettings) => Promise<void>;
-  onReload: () => Promise<void>;
-}) {
-  const { capabilities } = useSession();
-  const { pushToast } = useToast();
+function ChatCard({ channel }: { channel: keyof typeof CHAT }) {
+  const { settings } = useSettings();
+  const { name, icon, field, input, example } = CHAT[channel];
+  const saved = settings[field] ?? '';
+  const card = useSettingsCard(channel, { url: saved });
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const url = card.value.url.trim();
 
-  const [slackUrl, setSlackUrl] = useState(settings.slackWebhookUrl ?? '');
-  const [teamsUrl, setTeamsUrl] = useState(settings.teamsWebhookUrl ?? '');
-  const [emailsRaw, setEmailsRaw] = useState(settings.alertEmailRecipients.join(', '));
-
-  const [savingWebhooks, setSavingWebhooks] = useState(false);
-  const [savingEmail, setSavingEmail] = useState(false);
-
-  const [testingChannel, setTestingChannel] = useState<'slack' | 'teams' | null>(null);
-  const [webhookResults, setWebhookResults] = useState<
-    Partial<Record<'slack' | 'teams', { ok: boolean; message: string }>>
-  >({});
-
-  const [sendingEmail, setSendingEmail] = useState(false);
-  const [testEmailResult, setTestEmailResult] = useState<Pick<
-    TestEmailResponse,
-    'ok' | 'message' | 'recipients'
-  > | null>(null);
-
-  useEffect(() => {
-    setSlackUrl(settings.slackWebhookUrl ?? '');
-    setTeamsUrl(settings.teamsWebhookUrl ?? '');
-    setEmailsRaw(settings.alertEmailRecipients.join(', '));
-  }, [settings]);
-
-  const webhooksDirty =
-    slackUrl.trim() !== (settings.slackWebhookUrl ?? '') ||
-    teamsUrl.trim() !== (settings.teamsWebhookUrl ?? '');
-  const emailDirty = emailsRaw.trim() !== settings.alertEmailRecipients.join(', ');
-  const transportStatus = describeEmailTransport(capabilities.emailTransport);
-
-  useUnsavedChangesGuard(canEdit && (webhooksDirty || emailDirty));
-
-  async function savePatch(
-    patch: Parameters<typeof updateOpsSettings>[0],
-    successTitle: string,
-    setBusy: (b: boolean) => void,
-  ) {
-    if (!canEdit) return;
-    setBusy(true);
+  async function test() {
+    setTesting(true);
     try {
-      const updated = await updateOpsSettings({
-        ...patch,
-        expectedUpdatedAt: settings.updatedAt,
-      });
-      await onSaved(updated);
-      pushToast({ variant: 'success', title: successTitle });
+      const { ok, message } = await testAlertWebhook({ channel, webhookUrl: url });
+      setResult({ ok, message });
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
-        pushToast({
-          variant: 'warning',
-          title: 'Settings changed elsewhere',
-          description: 'Reloaded the latest saved values. Review and save again.',
-        });
-        await onReload();
-      } else {
-        pushToast({
-          variant: 'error',
-          title: 'Could not save notification settings',
-          description: err instanceof Error ? err.message : 'Save failed.',
-        });
-      }
+      setResult({ ok: false, message: err instanceof Error ? err.message : 'The test message could not be sent.' });
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleTestWebhook(channel: 'slack' | 'teams') {
-    if (!canEdit) return;
-    const url = (channel === 'slack' ? slackUrl : teamsUrl).trim();
-    if (!url) {
-      pushToast({
-        variant: 'warning',
-        title: `Enter a ${channel === 'slack' ? 'Slack' : 'Microsoft Teams'} webhook address first`,
-      });
-      return;
-    }
-    setTestingChannel(channel);
-    try {
-      const res = await testAlertWebhook({ channel, webhookUrl: url });
-      setWebhookResults((prev) => ({ ...prev, [channel]: { ok: res.ok, message: res.message } }));
-      pushToast({
-        variant: res.ok ? 'success' : 'warning',
-        title: res.ok ? 'Test message delivered' : 'Webhook test failed',
-        description: res.message,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Webhook test failed.';
-      setWebhookResults((prev) => ({ ...prev, [channel]: { ok: false, message: msg } }));
-      pushToast({ variant: 'error', title: 'Webhook test failed', description: msg });
-    } finally {
-      setTestingChannel(null);
-    }
-  }
-
-  async function handleSendTestEmail() {
-    if (!canEdit) return;
-    setSendingEmail(true);
-    setTestEmailResult(null);
-    try {
-      const res = await sendTestEmail();
-      setTestEmailResult({
-        ok: res.ok,
-        message: res.message,
-        recipients: res.recipients ?? [],
-      });
-    } catch (err) {
-      setTestEmailResult({
-        ok: false,
-        message: err instanceof Error ? err.message : 'Could not send test email.',
-        recipients: [],
-      });
-    } finally {
-      setSendingEmail(false);
+      setTesting(false);
     }
   }
 
   return (
-    <div className="space-y-8">
-      {/* Chat webhooks: Slack & Microsoft Teams */}
-      <SettingsSection
-        title="Slack and Microsoft Teams"
-        hint="Posts budget threshold warnings directly into a team channel when spending crosses 70%, 85%, 90%, or 100% of a cap."
-        canEdit={canEdit}
-        dirty={webhooksDirty}
-        saving={savingWebhooks}
-        saveLabel="Save webhooks"
-        onSave={() =>
-          void savePatch(
-            {
-              slackWebhookUrl: slackUrl.trim() || null,
-              teamsWebhookUrl: teamsUrl.trim() || null,
-            },
-            'Chat webhooks saved',
-            setSavingWebhooks,
-          )
-        }
-        onReset={() => {
-          setSlackUrl(settings.slackWebhookUrl ?? '');
-          setTeamsUrl(settings.teamsWebhookUrl ?? '');
-        }}
-      >
-        {!canEdit ? (
-          <ReadOnlySettingRows
-            rows={[
-              {
-                label: 'Slack webhook',
-                hint: 'Incoming webhook for Slack alerts.',
-                value: settings.slackWebhookUrl ? 'Configured' : 'Not set up',
-              },
-              {
-                label: 'Microsoft Teams webhook',
-                hint: 'Incoming webhook for Teams alerts.',
-                value: settings.teamsWebhookUrl ? 'Configured' : 'Not set up',
-              },
-            ]}
+    <SettingsCard
+      state={card}
+      icon={icon}
+      tone={saved ? 'blue' : 'plain'}
+      title={name}
+      finding={saved ? 'Connected' : 'Off'}
+      info={`Create an incoming webhook in ${name} and paste its address here. Budget warnings then appear in that channel.`}
+      facts={[{ label: 'Channel', value: <OnOff on={Boolean(saved)} off="Not set up" /> }]}
+      onSave={() => void card.submit(() => ({ [field]: httpsAddress(url) }), `${name} saved`)}
+      form={
+        <Field label="Webhook address" htmlFor={input} hint="Starts with https://. Leave empty to turn it off.">
+          <input
+            id={input}
+            type="url"
+            placeholder={example}
+            value={card.value.url}
+            onChange={(e) => {
+              card.set({ url: e.target.value });
+              setResult(null);
+            }}
+            className="ledger-input font-code"
           />
-        ) : (
-          <div className="space-y-5 max-w-2xl">
-            <div>
-              <label htmlFor="ops-slack" className="ledger-label whitespace-normal">
-                Slack incoming webhook
-              </label>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="ops-slack"
-                  type="url"
-                  placeholder="https://hooks.slack.com/services/…"
-                  value={slackUrl}
-                  onChange={(e) => setSlackUrl(e.target.value)}
-                  className="ledger-input font-code"
-                />
-                <button
-                  type="button"
-                  id="btn-test-slack-webhook"
-                  disabled={testingChannel !== null || !slackUrl.trim()}
-                  onClick={() => void handleTestWebhook('slack')}
-                  className="ledger-btn-secondary shrink-0"
-                >
-                  {testingChannel === 'slack' ? 'Sending…' : 'Send test'}
-                </button>
-              </div>
-              {webhookResults.slack ? (
-                <p
-                  role="status"
-                  className={cn(
-                    'mt-1.5 text-small',
-                    webhookResults.slack.ok ? 'text-positive' : 'text-status-blocked',
-                  )}
-                >
-                  {webhookResults.slack.message}
-                </p>
-              ) : (
-                <p className="ledger-hint">Must be an https:// address.</p>
-              )}
-            </div>
+        </Field>
+      }
+    >
+      {card.canEdit && (saved || card.editing) ? (
+        <div className="order-1 space-y-3">
+          <button
+            type="button"
+            id={`btn-test-${channel}-webhook`}
+            disabled={testing || !url}
+            aria-busy={testing || undefined}
+            onClick={() => void test()}
+            className="ledger-btn-secondary ledger-btn-sm"
+          >
+            Send test
+          </button>
+          {result ? <TestResult ok={result.ok}>{result.message}</TestResult> : null}
+        </div>
+      ) : null}
+    </SettingsCard>
+  );
+}
 
-            <div>
-              <label htmlFor="ops-teams" className="ledger-label whitespace-normal">
-                Microsoft Teams webhook
-              </label>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="ops-teams"
-                  type="url"
-                  placeholder="https://outlook.office.com/webhook/…"
-                  value={teamsUrl}
-                  onChange={(e) => setTeamsUrl(e.target.value)}
-                  className="ledger-input font-code"
-                />
-                <button
-                  type="button"
-                  id="btn-test-teams-webhook"
-                  disabled={testingChannel !== null || !teamsUrl.trim()}
-                  onClick={() => void handleTestWebhook('teams')}
-                  className="ledger-btn-secondary shrink-0"
-                >
-                  {testingChannel === 'teams' ? 'Sending…' : 'Send test'}
-                </button>
-              </div>
-              {webhookResults.teams ? (
-                <p
-                  role="status"
-                  className={cn(
-                    'mt-1.5 text-small',
-                    webhookResults.teams.ok ? 'text-positive' : 'text-status-blocked',
-                  )}
-                >
-                  {webhookResults.teams.message}
-                </p>
-              ) : (
-                <p className="ledger-hint">Must be an https:// address.</p>
-              )}
-            </div>
-          </div>
-        )}
-      </SettingsSection>
+const TRANSPORT = {
+  smtp: { label: 'Mail server', ok: true },
+  webhook: { label: 'Email service', ok: true },
+  none: { label: 'Not set up', ok: false },
+} as const;
 
-      {/* Email delivery */}
-      <SettingsSection
-        title="Email delivery"
-        hint="Sends budget alerts and delivery notifications to the saved addresses below."
-        canEdit={canEdit}
-        dirty={emailDirty}
-        saving={savingEmail}
-        saveLabel="Save recipients"
-        extraAction={
-          transportStatus ? (
+function EmailCard() {
+  const { settings } = useSettings();
+  const { capabilities } = useSession();
+  const transport = capabilities.emailTransport ? TRANSPORT[capabilities.emailTransport] : null;
+  const recipients = settings.alertEmailRecipients;
+  const card = useSettingsCard('email', { emails: recipients.join(', ') });
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState<Pick<TestEmailResponse, 'ok' | 'message' | 'recipients'> | null>(null);
+
+  async function sendTest() {
+    setSending(true);
+    setResult(null);
+    try {
+      const { ok, message, recipients: sentTo } = await sendTestEmail();
+      setResult({ ok, message, recipients: sentTo ?? [] });
+    } catch (err) {
+      setResult({ ok: false, message: err instanceof Error ? err.message : 'The test email could not be sent.', recipients: [] });
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <SettingsCard
+      state={card}
+      icon={Mail}
+      tone={transport?.ok && recipients.length > 0 ? 'blue' : 'plain'}
+      testId="ops-email-settings"
+      title="Email"
+      finding={describeAlertRecipients(recipients.length, transport ? transport.ok : null)}
+      info="Budget alerts go to these addresses. The mail server itself is part of the deployment settings, not of this page."
+      facts={[
+        {
+          label: 'Sent with',
+          value: (
             <span data-testid="ops-email-status">
-              <StatusTag label={transportStatus.label} tone={transportStatus.tone} />
+              {transport ? <Chip tone={transport.ok ? 'good' : 'warn'}>{transport.label}</Chip> : 'Unknown'}
             </span>
-          ) : null
-        }
-        onSave={() => {
-          const recipients = emailsRaw
-            .split(/[,\n]+/)
-            .map((s) => s.trim())
-            .filter(Boolean);
-          void savePatch(
-            { alertEmailRecipients: recipients },
-            'Alert email recipients saved',
-            setSavingEmail,
-          );
-        }}
-        onReset={() => setEmailsRaw(settings.alertEmailRecipients.join(', '))}
-        testId="ops-email-settings"
-      >
-        {!canEdit ? (
-          <ReadOnlySettingRows
-            rows={[
-              {
-                label: 'Mail delivery status',
-                hint: transportStatus?.hint,
-                value: transportStatus?.label ?? 'Unknown',
-              },
-              {
-                label: 'Recipients',
-                value:
-                  settings.alertEmailRecipients.length > 0
-                    ? settings.alertEmailRecipients.join(', ')
-                    : 'No recipients saved',
-              },
-            ]}
+          ),
+        },
+        {
+          label: 'Sent to',
+          value:
+            recipients.length > 0 ? (
+              <span className="flex flex-col items-end gap-0.5 text-small break-all">
+                {recipients.map((addr) => (
+                  <span key={addr}>{addr}</span>
+                ))}
+              </span>
+            ) : (
+              'Nobody'
+            ),
+        },
+      ]}
+      onSave={() =>
+        void card.submit(
+          () => {
+            const alertEmailRecipients = card.value.emails
+              .split(/[,\n]+/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const wrong = alertEmailRecipients.find((s) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s));
+            if (wrong) throw new Invalid(`"${wrong}" is not an email address.`);
+            return { alertEmailRecipients };
+          },
+          'Email addresses saved',
+        )
+      }
+      form={
+        <Field label="Email addresses" htmlFor="ops-emails" hint={card.dirty ? 'Save first, then send a test.' : 'Separate addresses with commas.'}>
+          <input
+            id="ops-emails"
+            type="text"
+            placeholder="finops@example.com, platform@example.com"
+            value={card.value.emails}
+            onChange={(e) => {
+              card.set({ emails: e.target.value });
+              setResult(null);
+            }}
+            className="ledger-input"
           />
-        ) : (
-          <div className="max-w-2xl space-y-3">
-            <div>
-              <label htmlFor="ops-emails" className="ledger-label whitespace-normal">
-                Alert email recipients
-              </label>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="ops-emails"
-                  type="text"
-                  placeholder="finops@example.com, platform-ops@example.com"
-                  value={emailsRaw}
-                  onChange={(e) => {
-                    setEmailsRaw(e.target.value);
-                    setTestEmailResult(null);
-                  }}
-                  className="ledger-input font-code"
-                />
-                <button
-                  type="button"
-                  id="btn-send-test-email"
-                  data-testid="btn-send-test-email"
-                  disabled={sendingEmail || emailDirty}
-                  onClick={() => void handleSendTestEmail()}
-                  className="ledger-btn-secondary shrink-0"
-                >
-                  {sendingEmail ? 'Sending…' : 'Send test email'}
-                </button>
-              </div>
-              <p className="ledger-hint">
-                {emailDirty
-                  ? 'Save recipients first so the test email goes to the saved addresses.'
-                  : (transportStatus?.hint ?? 'Separate multiple addresses with commas.')}
-              </p>
-            </div>
+        </Field>
+      }
+    >
+      {card.canEdit ? (
+        <div className="order-1 space-y-3">
+          <button
+            type="button"
+            id="btn-send-test-email"
+            data-testid="btn-send-test-email"
+            disabled={sending || card.dirty}
+            aria-busy={sending || undefined}
+            onClick={() => void sendTest()}
+            className="ledger-btn-secondary ledger-btn-sm"
+          >
+            Send test email
+          </button>
+          {result ? (
+            <TestResult ok={result.ok} testId="ops-test-email-result">
+              <p>{result.message}</p>
+              {result.ok && result.recipients.length > 0 ? <p>Sent to {result.recipients.join(', ')}.</p> : null}
+            </TestResult>
+          ) : null}
+        </div>
+      ) : null}
+    </SettingsCard>
+  );
+}
 
-            {testEmailResult ? (
-              <div
-                role="status"
-                data-testid="ops-test-email-result"
-                className={cn(
-                  'border-l-2 pl-3 text-body',
-                  testEmailResult.ok
-                    ? 'border-positive-fill text-positive'
-                    : 'border-status-blocked text-status-blocked',
-                )}
-              >
-                <p>{testEmailResult.message}</p>
-                {testEmailResult.ok && testEmailResult.recipients.length > 0 ? (
-                  <p className="mt-0.5 text-small text-mid">
-                    Sent to {testEmailResult.recipients.join(', ')}.
-                  </p>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        )}
-      </SettingsSection>
+const EVENTS: ReadonlyArray<{ icon: LucideIcon; title: string }> = [
+  { icon: TriangleAlert, title: 'Cap warning' },
+  { icon: BellRing, title: 'Cap reached' },
+  { icon: Zap, title: 'Unusual spend' },
+  { icon: Inbox, title: 'Budget request' },
+];
 
-      {/* Which events notify */}
-      <SettingsSection
-        title="Which events send notifications"
-        hint="Notifications go to your saved channels and also appear in Inbox."
-        canEdit={false}
-      >
-        <ul className="divide-y divide-line border-y border-line text-body">
-          <li className="flex flex-wrap items-baseline justify-between gap-2 py-3">
-            <span className="font-medium text-ink">Budget threshold warnings</span>
-            <span className="text-small text-mid">70%, 85%, and 90% of any cap</span>
+/** What makes the console send a message: the marks on a budget, then the other events. */
+function EventsCard() {
+  const { tree } = useSession();
+  const policy = tree?.organizations[0]?.policy;
+  const alert1 = policy?.alertPct1 ?? DEFAULT_BUDGET_THRESHOLDS.alertPct1;
+  const alert2 = policy?.alertPct2 ?? DEFAULT_BUDGET_THRESHOLDS.alertPct2;
+  const downgrade = policy?.downgradePct ?? DEFAULT_BUDGET_THRESHOLDS.downgradePct;
+  const stop = policy?.hardStopPct ?? DEFAULT_BUDGET_THRESHOLDS.hardStopPct;
+  const marks = [
+    { at: alert1, label: 'First warning', color: 'var(--warn-fill)' },
+    { at: alert2, label: 'Second warning', color: 'var(--warn-fill)' },
+    { at: downgrade, label: 'Cheaper models', color: 'var(--hot-fill)' },
+    { at: stop, label: 'Stop', color: 'var(--bad-fill)' },
+  ];
+  return (
+    <Card
+      span={12}
+      icon={BellRing}
+      title="Alert triggers"
+      finding={`First alert at **${alert1}%**`}
+      info="These are the organization marks. A unit, team, or personal budget can have its own, and then alerts follow those. Every alert also appears in the Inbox."
+      action={
+        <Link to={{ page: 'guardrails' }} className={linkClass}>
+          Guardrails
+        </Link>
+      }
+    >
+      <div className="pt-2 pb-5">
+        <div className="relative h-2.5 rounded-full bg-well">
+          <span
+            className="anim-grow-x absolute inset-0 rounded-full"
+            style={{
+              background: `linear-gradient(90deg, var(--viz-1) 0 ${marks[0].at}%, var(--warn-fill) ${marks[0].at}% ${marks[2].at}%, var(--hot-fill) ${marks[2].at}%)`,
+            }}
+          />
+          {marks.map((m) => (
+            <span
+              key={m.label}
+              aria-hidden="true"
+              style={{ left: `${m.at}%`, background: m.color }}
+              className="absolute top-1/2 size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-card shadow-ledger"
+            />
+          ))}
+        </div>
+        <ol className="mt-4 grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-4">
+          {marks.map((m) => (
+            <li key={m.label} className="flex items-center gap-2 text-small text-mid">
+              <span aria-hidden="true" style={{ background: m.color }} className="size-2.5 shrink-0 rounded-full" />
+              <span>
+                <b className="font-mono-tabular font-semibold text-ink">{m.at}%</b> {m.label}
+              </span>
+            </li>
+          ))}
+        </ol>
+      </div>
+      <ul className="grid gap-3 border-t border-line pt-4 sm:grid-cols-2 xl:grid-cols-4">
+        {EVENTS.map((e) => (
+          <li key={e.title} className="flex items-center gap-3">
+            <IconTile icon={e.icon} tone="plain" size="sm" />
+            <span className="min-w-0 text-small font-semibold text-ink">{e.title}</span>
           </li>
-          <li className="flex flex-wrap items-baseline justify-between gap-2 py-3">
-            <span className="font-medium text-ink">Cap reached</span>
-            <span className="text-small text-mid">100% of a personal, team, unit, or org cap</span>
-          </li>
-          <li className="flex flex-wrap items-baseline justify-between gap-2 py-3">
-            <span className="font-medium text-ink">Unusual hourly spend or request spikes</span>
-            <span className="text-small text-mid">Thresholds configured in Guardrails</span>
-          </li>
-          <li className="flex flex-wrap items-baseline justify-between gap-2 py-3">
-            <span className="font-medium text-ink">Extra budget requests</span>
-            <span className="text-small text-mid">Appears in Inbox for team, unit, or org admins</span>
-          </li>
-        </ul>
-      </SettingsSection>
-    </div>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+export function SettingsNotificationsView() {
+  return (
+    <Grid>
+      <EmailCard />
+      <ChatCard channel="slack" />
+      <ChatCard channel="teams" />
+      <EventsCard />
+    </Grid>
   );
 }

@@ -109,6 +109,10 @@ describe('parseRoute and routeHref round-trips', () => {
       q: 'jordan',
       action: 'topup',
       scope: 'user_monthly',
+      chart: 'tokens',
+      app: 'vscode',
+      spend: '0.5-1.25',
+      day: '2026-12-22',
     };
     const route = normalizeRoute({ page: 'costs', view: 'requests', params });
     const href = routeHref(route);
@@ -466,5 +470,14 @@ describe('plain-language formatters', () => {
     expect(formatRoleLabel('security_auditor')).toBe('Security auditor');
 
     expect(formatAuthModeLabel('gcp_identity')).toBe('Google sign-in');
+  });
+});
+
+describe('chart choice in the address', () => {
+  it('keeps the chosen chart when a link is shared, and does not carry it to another page', () => {
+    const route = normalizeRoute({ page: 'home', params: { month: '2026-11', chart: 'saved' } });
+    expect(routeHref(route)).toBe('/home?month=2026-11&chart=saved');
+    expect(parseRoute('/home', '?month=2026-11&chart=saved')).toEqual(route);
+    expect(withStickyScope(route, { page: 'costs' }).params).toEqual({ month: '2026-11' });
   });
 });

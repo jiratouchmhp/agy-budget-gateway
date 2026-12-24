@@ -5,6 +5,7 @@
  */
 
 import { z } from 'zod';
+import { ADMIN_CHANGE_KINDS } from './adminChanges.js';
 import { DEFAULT_BUDGET_THRESHOLDS } from './pricing.js';
 
 // ---------------------------------------------------------------------------
@@ -1063,6 +1064,12 @@ const normalizeOptionalAllFilter = (val: unknown): unknown => {
   return trimmed;
 };
 
+/** An amount in US dollars from an address. An empty value counts as no limit. */
+const OptionalSpendBoundSchema = z.preprocess(
+  (v) => (v === '' ? undefined : v),
+  z.coerce.number().finite().min(0).optional(),
+);
+
 export const PaginatedUsersQuerySchema = z.object({
   q: z.string().trim().max(120).optional(),
   buId: z.string().trim().max(128).optional(),
@@ -1081,6 +1088,9 @@ export const PaginatedUsersQuerySchema = z.object({
     .transform((v) => (v === '' ? undefined : v))
     .optional(),
   hasConflict: OptionalQueryBooleanSchema,
+  /** Spend this month from this amount up to, but not including, `maxSpendUsd`. */
+  minSpendUsd: OptionalSpendBoundSchema,
+  maxSpendUsd: OptionalSpendBoundSchema,
   sortBy: z
     .enum(['spend_desc', 'utilization_desc', 'requests_desc', 'name_asc'])
     .default('spend_desc'),
@@ -1793,11 +1803,17 @@ export const CreateTopUpInputSchema = z.object({
   justification: z.string().trim().min(5).max(500),
 });
 
-export const DecideTopUpInputSchema = z.object({
-  decision: z.enum(['approved', 'rejected']),
-  approverEmail: z.string().trim().email().optional(),
-  decisionNote: z.string().trim().max(500).optional(),
-});
+export const DecideTopUpInputSchema = z
+  .object({
+    decision: z.enum(['approved', 'rejected']),
+    approvedUsd: z.number().min(0.01).max(500_000).optional(),
+    approverEmail: z.string().trim().email().optional(),
+    decisionNote: z.string().trim().max(500).optional(),
+  })
+  .refine((v) => v.approvedUsd === undefined || v.decision === 'approved', {
+    message: 'An amount can only be given when approving',
+    path: ['approvedUsd'],
+  });
 
 export const EmergencyTopUpInputSchema = z.object({
   scopeType: ScopeTypeSchema,
@@ -2904,6 +2920,8 @@ export const AdminKeysQuerySchema = z.object({
 export const SocLogsQuerySchema = z.object({
   buId: z.string().trim().optional(),
   verdict: ModelArmorVerdictSchema.optional(),
+  /** Records nobody has looked at yet count as `open`. */
+  triageStatus: z.enum(['open', 'investigating', 'resolved', 'false_positive']).optional(),
   search: z.string().trim().optional(),
   from: OptionalQueryIsoDatetimeSchema,
   to: OptionalQueryIsoDatetimeSchema,
@@ -2918,6 +2936,7 @@ export const SocLogsQuerySchema = z.object({
 
 export const AdminAuditLogsQuerySchema = z.object({
   action: z.string().trim().max(64).optional(),
+  kind: z.enum(ADMIN_CHANGE_KINDS).optional(),
   actorEmail: z.string().trim().max(120).optional(),
   buId: z.string().trim().max(128).optional(),
   search: z.string().trim().max(120).optional(),
@@ -3065,6 +3084,8 @@ export const OpsCapabilitiesSchema = z.object({
   allowManagedVaultApiKeys: z.boolean().optional(),
   mtlsEnabled: z.boolean().optional(),
   activePhase1KeyCount: z.number().int().min(0).optional(),
+  activeEnrolledDeviceCount: z.number().int().min(0).optional(),
+  orgTimeZone: z.string().optional(),
   deploymentProfile: DeploymentProfileSchema.optional(),
   zeroExposureBrokerEnabled: z.boolean().optional(),
   brokerPublicUrl: z.string().optional(),

@@ -1,0 +1,205 @@
+import { useState } from 'react';
+import type { ChargebackReportResponse, FinOpsDigestPayload } from '@agy/shared';
+import { ChevronDown, MessageSquareText, Send, Sheet } from 'lucide-react';
+import { sendFinOpsDigest } from '../../api/client';
+import { Link } from '../../router';
+import { canOpenPage } from '../../routes';
+import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
+import { formatUsdSubtitle } from '../../utils/format';
+import { formatHumanDate, sanitizePlainText } from '../finops/finopsFormat';
+import { Loaded } from '../finops/parts';
+import type { Request } from '../finops/useRequest';
+import { AntigravityLogo } from '../icons/BrandIcons';
+import { useToast } from '../ToastProvider';
+import { CapMeter } from '../ui/Bars';
+import { Card } from '../ui/Card';
+import { EmptyArt } from '../ui/EmptyArt';
+import { Table, Th } from '../ui/Table';
+import { formatMoney } from '../viz';
+
+type Channel = 'all' | 'slack' | 'teams';
+
+/** The message that goes to the finance channel, as people will read it there. */
+export function SummaryMessageCard({
+  request,
+  report,
+  maySend,
+  target,
+  month,
+  finished,
+}: {
+  request: Request<FinOpsDigestPayload>;
+  report: ChargebackReportResponse;
+  maySend: boolean;
+  target: { scopeType: 'org' | 'bu' | 'team'; scopeId: string };
+  month: string | null;
+  /** The month is over, so its spend is final. */
+  finished: boolean;
+}) {
+  const { access } = useSession();
+  const { pushToast } = useToast();
+  const [channel, setChannel] = useState<Channel>('all');
+  const [sending, setSending] = useState(false);
+  const [open, setOpen] = useState(false);
+  const digest = request.data;
+  const ready = Boolean(digest?.slackConfigured || digest?.teamsConfigured);
+  const kept = digest ? digest.cacheSavingsUsd + digest.downgradeSavingsUsd : 0;
+
+  async function send() {
+    setSending(true);
+    try {
+      const res = await sendFinOpsDigest({ target: channel, ...target, range: 'mtd', month: month ?? undefined });
+      pushToast({
+        variant: res.ok ? 'success' : 'warning',
+        title: res.ok ? 'Monthly summary sent' : 'Summary partially delivered',
+        description: res.deliveries.map((d) => `${d.channel}: ${d.message}`).join(' · '),
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Summary could not be sent',
+        description: err instanceof Error ? err.message : 'Check webhook settings and try again.',
+      });
+    } finally {
+      setSending(false);
+    }
+  }
+
+  const last = new Date(Date.parse(report.billingPeriodEnd) - 1).toISOString();
+  return (
+    <Card
+      flush
+      icon={MessageSquareText}
+      title="Summary message"
+      finding={digest ? `Spend **${formatMoney(digest.mtdSpendUsd)}**, saved **${formatMoney(kept)}**.` : null}
+      info="A short note about spend and savings for the finance or engineering channel in Slack or Teams."
+      action={
+        <span className="flex flex-wrap items-center gap-2">
+          {!digest ? null : !ready ? (
+            canOpenPage('settings', access) ? (
+              <Link to={{ page: 'settings', view: 'notifications' }} className="ledger-btn-secondary ledger-btn-sm">
+                Connect chat
+              </Link>
+            ) : null
+          ) : maySend ? (
+            <>
+              <select aria-label="Send to" value={channel} onChange={(e) => setChannel(e.target.value as Channel)} className="ledger-input !w-auto">
+                <option value="all">All channels</option>
+                {digest.slackConfigured ? <option value="slack">Only Slack</option> : null}
+                {digest.teamsConfigured ? <option value="teams">Only Teams</option> : null}
+              </select>
+              <button type="button" data-testid="btn-send-finops-digest" disabled={sending} aria-busy={sending} onClick={() => void send()} className="ledger-btn-secondary">
+                {sending ? null : <Send className="size-3.5" strokeWidth={1.75} aria-hidden="true" />}
+                {sending ? 'Sending…' : 'Send summary'}
+              </button>
+            </>
+          ) : null}
+          <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="ledger-btn-secondary ledger-btn-sm">
+            {open ? 'Hide preview' : 'Preview'}
+            <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </span>
+      }
+      testId="finops-digest-section"
+    >
+      {!open ? null : (
+        <div className="px-[18px] pb-[18px]">
+          <Loaded request={request} what="Summary" height={170}>
+            {(d) => {
+              const savedTotal = d.cacheSavingsUsd + d.downgradeSavingsUsd;
+              return (
+                <div className="flex gap-3 rounded-xl border border-line bg-paper p-4">
+                  <span className="grid size-9 shrink-0 place-items-center rounded-[10px] border border-line bg-card">
+                    <AntigravityLogo size={20} />
+                  </span>
+                  <div className="min-w-0 flex-1 text-small text-mid [&_strong]:font-mono-tabular [&_strong]:font-semibold [&_strong]:text-ink">
+                    <p className="text-body font-semibold text-secondary-ink">
+                      {d.scopeName}, {formatHumanDate(report.billingPeriodStart, report.timezone)} to {formatHumanDate(last, report.timezone)}
+                    </p>
+                    <div className="mt-2 grid gap-x-8 gap-y-2 md:grid-cols-2">
+                      <p>
+                        Spend <strong>{formatMoney(d.mtdSpendUsd)}</strong>
+                        {d.effectiveBudgetUsd ? ` of ${formatMoney(d.effectiveBudgetUsd)}` : ''}
+                        {!finished && d.projectedEomUsd > 0 ? (
+                          <>
+                            , likely <strong>{formatMoney(d.projectedEomUsd)}</strong> at month end
+                          </>
+                        ) : null}
+                      </p>
+                      <p>
+                        Saved <strong>{formatMoney(savedTotal)}</strong>
+                        {savedTotal > 0 ? `: ${formatMoney(d.cacheSavingsUsd)} from reused prompts, ${formatMoney(d.downgradeSavingsUsd)} from cheaper models` : ''}
+                      </p>
+                      <p>
+                        <strong>{d.activeUsersCount.toLocaleString('en-US')}</strong> of {d.provisionedUsersCount.toLocaleString('en-US')} people active
+                        {d.pendingTopupsCount > 0 ? `, ${d.pendingTopupsCount} budget ${d.pendingTopupsCount === 1 ? 'request' : 'requests'} waiting` : ''}
+                      </p>
+                      {d.topRecommendation ? <p>Best next step: {sanitizePlainText(d.topRecommendation.title)}</p> : null}
+                    </div>
+                    {d.utilizationPct !== null ? <CapMeter className="mt-3 max-w-[460px]" label={d.scopeName} usedPct={d.utilizationPct} projectedPct={finished ? null : d.projectedEomPct} /> : null}
+                  </div>
+                </div>
+              );
+            }}
+          </Loaded>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** The first lines of the FOCUS export, for people who want to check the format before they download it. */
+export function FocusCard({ report }: { report: ChargebackReportResponse }) {
+  const [open, setOpen] = useState(false);
+  const rows = report.focusPreview ?? [];
+  return (
+    <Card
+      flush
+      icon={Sheet}
+      tone="plain"
+      title="FOCUS 1.2 lines"
+      finding={`**${report.summary.totalFocusRows.toLocaleString('en-US')}** rows this month.`}
+      action={
+        <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="ledger-btn-secondary ledger-btn-sm">
+          {open ? 'Hide preview' : 'Preview'}
+          <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      }
+      testId="focus-preview-section"
+    >
+      {!open ? null : rows.length === 0 ? (
+        <EmptyArt size="sm" scene="list" title="No lines yet" detail="Lines appear with the first request of the month." />
+      ) : (
+        <Table bare label="FOCUS 1.2 lines" minWidth={780}>
+          <thead>
+            <tr>
+              <Th>Date</Th>
+              <Th>Unit</Th>
+              <Th>SKU</Th>
+              <Th align="right">Million tokens</Th>
+              <Th align="right">List cost</Th>
+              <Th align="right">Effective cost</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.slice(0, 10).map((r, i) => (
+              <tr key={`${r.ChargePeriodStart}-${r.SkuPriceId}-${i}`}>
+                <td className="whitespace-nowrap text-mid">{formatHumanDate(r.ChargePeriodStart.slice(0, 10))}</td>
+                <td className="text-ink">{r.SubAccountName}</td>
+                <td className="font-code text-caption text-mid">{r.SkuPriceId}</td>
+                <td className="text-right font-mono-tabular text-mid">{r.PricingQuantity.toFixed(4)}</td>
+                <td title={formatUsdSubtitle(r.ListCost, 4) ?? undefined} className="text-right font-mono-tabular text-muted">
+                  {formatMoney(r.ListCost)}
+                </td>
+                <td title={formatUsdSubtitle(r.EffectiveCost, 4) ?? undefined} className="text-right font-mono-tabular font-semibold text-ink">
+                  {formatMoney(r.EffectiveCost)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      )}
+    </Card>
+  );
+}

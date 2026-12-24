@@ -134,6 +134,10 @@ export const ROUTE_PARAMS = [
   'q',
   'action',
   'scope',
+  'chart',
+  'app',
+  'spend',
+  'day',
 ] as const;
 
 export type RouteParamName = (typeof ROUTE_PARAMS)[number];
