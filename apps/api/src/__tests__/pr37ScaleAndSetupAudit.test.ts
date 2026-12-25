@@ -216,6 +216,8 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
     const built = await createTestApp();
     const nowIso = new Date().toISOString();
     const sinceIso = new Date(Date.now() - 86_400_000).toISOString();
+    const dailySeriesBefore = await built.services.repo.getDailySpendSeries(sinceIso);
+    const totalMicroBefore = dailySeriesBefore.reduce((sum, r) => sum + r.costMicroUsd, 0);
 
     await built.services.repo.insertFinOpsEvent({
       eventId: 'ev-probe-burst-1',
@@ -256,7 +258,7 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
 
     const dailySeries = await built.services.repo.getDailySpendSeries(sinceIso);
     const totalMicro = dailySeries.reduce((sum, r) => sum + r.costMicroUsd, 0);
-    expect(totalMicro).toBeLessThan(999_000_000);
+    expect(totalMicro).toBe(totalMicroBefore);
   });
 
   // -------------------------------------------------------------------------

@@ -1058,6 +1058,89 @@ class OtelIngestHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set_calls), 1)
         self.assertEqual([m["model_name"] for m in set_calls[0]], ["gemini-4-hydrogen", "db-model-1"])
 
+    async def test_router_reload_prefers_proxy_config_add_deployment_and_decrypts_db_params(self) -> None:
+        # 1. Canonical LiteLLM path: proxy_config.add_deployment(prisma_client=..., proxy_logging_obj=...)
+        reconcile_calls: List[Any] = []
+
+        async def _add_deployment(*, prisma_client: Any, proxy_logging_obj: Any) -> None:
+            reconcile_calls.append((prisma_client, proxy_logging_obj))
+
+        sentinel_prisma = SimpleNamespace(tag="prisma")
+        sentinel_logging = SimpleNamespace(tag="logging")
+        fake_proxy_native = SimpleNamespace(
+            prisma_client=sentinel_prisma,
+            proxy_logging_obj=sentinel_logging,
+            proxy_config=SimpleNamespace(add_deployment=_add_deployment),
+        )
+        with mock.patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_native}):
+            res = await otel_ingest.invalidate_local_caches(reload_router=True)
+        self.assertTrue(res["routerReloaded"])
+        self.assertEqual(reconcile_calls, [(sentinel_prisma, sentinel_logging)])
+
+        # 2. Fallback path with proxy_config.decrypt_model_list_from_db (never passes raw ciphertext!)
+        ciphertext = "LZA4hKqaQGGadzzIfBF826xVf-1hwNK3oROn8usbo3Y3CGz0ESZz0cLUhhkZfl3wmAlC17aAp44kOnXul4tK1gckew=="
+        set_calls: List[Any] = []
+        fake_router = SimpleNamespace(
+            model_list=[{"model_name": "gemini-4-hydrogen", "litellm_params": {"model": "vertex_ai/gemini-4-hydrogen"}, "model_info": {}}],
+            set_model_list=lambda ml: set_calls.append(ml),
+        )
+
+        async def _find_many_encrypted() -> List[Dict[str, Any]]:
+            return [{
+                "model_id": "db-id-1",
+                "model_name": "claude-sonnet-5-5",
+                "litellm_params": {"model": ciphertext},
+                "model_info": {"id": "db-id-1"},
+            }]
+
+        def _decrypt_list(rows: List[Any]) -> List[Dict[str, Any]]:
+            return [
+                {
+                    "model_name": r["model_name"],
+                    "litellm_params": {"model": "vertex_ai/claude-sonnet-5-5"},
+                    "model_info": {"id": r["model_id"], "db_model": True},
+                }
+                for r in rows
+            ]
+
+        fake_proxy_decrypt_list = SimpleNamespace(
+            llm_router=fake_router,
+            prisma_client=SimpleNamespace(db=SimpleNamespace(litellm_proxymodeltable=SimpleNamespace(find_many=_find_many_encrypted))),
+            proxy_config=SimpleNamespace(decrypt_model_list_from_db=_decrypt_list),
+        )
+        with mock.patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_decrypt_list}):
+            reloaded = await otel_ingest._refresh_llm_router_model_list_from_db(fake_proxy_decrypt_list)
+        self.assertTrue(reloaded)
+        self.assertEqual(len(set_calls), 1)
+        self.assertEqual(set_calls[0][1]["litellm_params"]["model"], "vertex_ai/claude-sonnet-5-5")
+
+        # 3. Fallback path with litellm encrypt_decrypt_utils.decrypt_value_helper
+        set_calls_2: List[Any] = []
+        fake_router_2 = SimpleNamespace(
+            model_list=[],
+            set_model_list=lambda ml: set_calls_2.append(ml),
+        )
+        fake_proxy_plain = SimpleNamespace(
+            llm_router=fake_router_2,
+            prisma_client=SimpleNamespace(db=SimpleNamespace(litellm_proxymodeltable=SimpleNamespace(find_many=_find_many_encrypted))),
+        )
+        fake_enc_mod = SimpleNamespace(
+            decrypt_value_helper=lambda *, value, key, return_original_value=True: (
+                "vertex_ai/claude-sonnet-5-5" if value == ciphertext and key == "model" else value
+            )
+        )
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "litellm.proxy.proxy_server": fake_proxy_plain,
+                "litellm.proxy.common_utils.encrypt_decrypt_utils": fake_enc_mod,
+            },
+        ):
+            reloaded2 = await otel_ingest._refresh_llm_router_model_list_from_db(fake_proxy_plain)
+        self.assertTrue(reloaded2)
+        self.assertEqual(len(set_calls_2), 1)
+        self.assertEqual(set_calls_2[0][0]["litellm_params"]["model"], "vertex_ai/claude-sonnet-5-5")
+
     async def test_model_list_alias_lockdown_pipeline_cache_and_cold_start_fallback(self) -> None:
         r = _SimpleAsyncRedis(
             hashes={

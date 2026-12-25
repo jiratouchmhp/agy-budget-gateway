@@ -3551,6 +3551,64 @@ def _extract_stream_chunk_text(chunk: Any) -> str:
     return ""
 
 
+def _decrypt_db_litellm_params(
+    params: Mapping[str, Any],
+    proxy_config: Any = None,
+) -> Dict[str, Any]:
+    """Decrypt string values stored in `LiteLLM_ProxyModelTable.litellm_params`.
+
+    LiteLLM Proxy encrypts `litellm_params` values (including `model`, `api_key`, and
+    provider credentials) at rest using `LITELLM_SALT_KEY` / `LITELLM_MASTER_KEY`.
+    Passing raw ciphertext straight into `llm_router.set_model_list()` causes
+    `BadRequestError: LLM Provider NOT provided` on router reload.
+    """
+    raw = dict(params)
+    if not raw:
+        return raw
+
+    resolve_param = getattr(proxy_config, "_resolve_db_litellm_param", None) if proxy_config is not None else None
+    if callable(resolve_param):
+        resolved: Dict[str, Any] = {}
+        for k, v in raw.items():
+            try:
+                resolved[k] = resolve_param(key=k, value=v)
+            except Exception:
+                resolved[k] = v
+        return resolved
+
+    decrypt_vars = getattr(proxy_config, "decrypt_db_variables", None) if proxy_config is not None else None
+    if callable(decrypt_vars):
+        try:
+            out = decrypt_vars(raw)
+            if isinstance(out, Mapping):
+                return dict(out)
+        except Exception:
+            pass
+
+    try:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper  # type: ignore
+    except Exception:
+        decrypt_value_helper = None
+
+    if callable(decrypt_value_helper):
+        decrypted: Dict[str, Any] = {}
+        for k, v in raw.items():
+            if isinstance(v, str):
+                try:
+                    decrypted[k] = decrypt_value_helper(
+                        value=v,
+                        key=k,
+                        return_original_value=True,
+                    )
+                except Exception:
+                    decrypted[k] = v
+            else:
+                decrypted[k] = v
+        return decrypted
+
+    return raw
+
+
 async def _refresh_llm_router_model_list_from_db(proxy_server: Any) -> bool:
     """Refresh `llm_router.model_list` from Prisma DB (`LiteLLM_ProxyModelTable`) when available."""
     llm_router = getattr(proxy_server, "llm_router", None)
@@ -3579,39 +3637,64 @@ async def _refresh_llm_router_model_list_from_db(proxy_server: Any) -> bool:
         if not is_db:
             static_models.append(dict(entry))
 
+    proxy_config = getattr(proxy_server, "proxy_config", None)
+    decrypt_list_fn = getattr(proxy_config, "decrypt_model_list_from_db", None) if proxy_config is not None else None
     db_models: List[Dict[str, Any]] = []
-    for row in rows or []:
-        if isinstance(row, Mapping):
-            model_name = row.get("model_name")
-            litellm_params = row.get("litellm_params")
-            model_info = row.get("model_info")
-            model_id = row.get("model_id")
-        else:
-            model_name = getattr(row, "model_name", None)
-            litellm_params = getattr(row, "litellm_params", None)
-            model_info = getattr(row, "model_info", None)
-            model_id = getattr(row, "model_id", None)
-        if not model_name:
-            continue
-        if isinstance(litellm_params, str):
-            try:
-                litellm_params = json.loads(litellm_params)
-            except Exception:
-                litellm_params = {}
-        if isinstance(model_info, str):
-            try:
-                model_info = json.loads(model_info)
-            except Exception:
-                model_info = {}
-        info_dict = dict(model_info) if isinstance(model_info, Mapping) else {}
-        if model_id and "id" not in info_dict:
-            info_dict["id"] = str(model_id)
-        info_dict["db_model"] = True
-        db_models.append({
-            "model_name": str(model_name),
-            "litellm_params": dict(litellm_params) if isinstance(litellm_params, Mapping) else {},
-            "model_info": info_dict,
-        })
+    used_native_decrypt_list = False
+    if callable(decrypt_list_fn) and rows:
+        try:
+            native_models = decrypt_list_fn(list(rows))
+            if isinstance(native_models, list):
+                for item in native_models:
+                    if isinstance(item, Mapping):
+                        entry_copy = dict(item)
+                        m_info = dict(entry_copy.get("model_info") or {}) if isinstance(entry_copy.get("model_info"), Mapping) else {}
+                        m_info["db_model"] = True
+                        entry_copy["model_info"] = m_info
+                        db_models.append(entry_copy)
+                used_native_decrypt_list = True
+        except Exception as exc:
+            logger.debug("proxy_config.decrypt_model_list_from_db failed, falling back: %s", exc)
+            db_models = []
+
+    if not used_native_decrypt_list:
+        for row in rows or []:
+            if isinstance(row, Mapping):
+                model_name = row.get("model_name")
+                litellm_params = row.get("litellm_params")
+                model_info = row.get("model_info")
+                model_id = row.get("model_id")
+            else:
+                model_name = getattr(row, "model_name", None)
+                litellm_params = getattr(row, "litellm_params", None)
+                model_info = getattr(row, "model_info", None)
+                model_id = getattr(row, "model_id", None)
+            if not model_name:
+                continue
+            if isinstance(litellm_params, str):
+                try:
+                    litellm_params = json.loads(litellm_params)
+                except Exception:
+                    litellm_params = {}
+            if isinstance(model_info, str):
+                try:
+                    model_info = json.loads(model_info)
+                except Exception:
+                    model_info = {}
+            decrypted_params = (
+                _decrypt_db_litellm_params(litellm_params, proxy_config=proxy_config)
+                if isinstance(litellm_params, Mapping)
+                else {}
+            )
+            info_dict = dict(model_info) if isinstance(model_info, Mapping) else {}
+            if model_id and "id" not in info_dict:
+                info_dict["id"] = str(model_id)
+            info_dict["db_model"] = True
+            db_models.append({
+                "model_name": str(model_name),
+                "litellm_params": decrypted_params,
+                "model_info": info_dict,
+            })
 
     combined = static_models + db_models
     set_model_list = getattr(llm_router, "set_model_list", None)
@@ -3643,6 +3726,25 @@ async def _trigger_litellm_router_reload(
     if proxy_server is None:
         return False
 
+    # Prefer LiteLLM Proxy's canonical DB_RECONCILE_LOCK-protected `proxy_config.add_deployment`
+    # when `prisma_client` and `proxy_logging_obj` are wired, since it handles encrypted
+    # `LiteLLM_ProxyModelTable.litellm_params`, additions, and deletions atomically.
+    proxy_config = getattr(proxy_server, "proxy_config", None)
+    prisma_client = getattr(proxy_server, "prisma_client", None)
+    proxy_logging_obj = getattr(proxy_server, "proxy_logging_obj", None)
+    add_deployment = getattr(proxy_config, "add_deployment", None) if proxy_config is not None else None
+    if callable(add_deployment) and prisma_client is not None and proxy_logging_obj is not None:
+        try:
+            res = add_deployment(
+                prisma_client=prisma_client,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+            if inspect.isawaitable(res):
+                await res
+            return True
+        except Exception as exc:
+            logger.debug("proxy_config.add_deployment reload failed, trying fallback hooks: %s", exc)
+
     candidates: List[Any] = []
     for attr in (
         "update_model_list_from_db",
@@ -3654,7 +3756,6 @@ async def _trigger_litellm_router_reload(
         if callable(c):
             candidates.append(c)
 
-    proxy_config = getattr(proxy_server, "proxy_config", None)
     if proxy_config is not None:
         for attr in ("sync_models_from_db", "load_models_from_db", "reload_models_from_db"):
             c = getattr(proxy_config, attr, None)
