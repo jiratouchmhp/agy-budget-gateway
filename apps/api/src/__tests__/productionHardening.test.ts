@@ -71,6 +71,7 @@ const MANAGED_ENV_KEYS = [
   'OIDC_GCP_DOMAIN',
   'GCP_DIRECTORY_CUSTOMER_ID',
   'SEED_MODE',
+  'ALLOW_DEMO_SEED_IN_PROD',
   'BOOTSTRAP_CONFIG_PATH',
   'BOOTSTRAP_CONFIG_JSON',
   'BOOTSTRAP_ADMIN_EMAIL',
@@ -225,6 +226,66 @@ describe('Production Hardening', () => {
 
       process.env.SYNC_PUBLIC_HOSTS_FROM_ENV = 'false';
       expect(loadConfig().syncPublicHostsFromEnv).toBe(false);
+    });
+
+    it('blocks SEED_MODE=demo in production PostgreSQL deployments unless ALLOW_DEMO_SEED_IN_PROD=true', () => {
+      const expectedError =
+        'SEED_MODE=demo is blocked in production PostgreSQL deployments so customer Day-0 environments never boot with synthetic demo data. Use SEED_MODE=bootstrap (default), or set ALLOW_DEMO_SEED_IN_PROD=true only for isolated evaluation stacks.';
+
+      // (a) Throws on production + PG (postgresql:// and postgres:// and PGHOST) + SEED_MODE=demo
+      process.env.DATABASE_URL = 'postgresql://agy:secret@10.42.0.10:5432/agy_control_plane?sslmode=require';
+      process.env.SEED_MODE = 'demo';
+      expect(() => loadConfig({ nodeEnv: 'production' })).toThrow(expectedError);
+
+      process.env.DATABASE_URL = 'postgres://agy:secret@10.42.0.10:5432/agy_control_plane';
+      expect(() => loadConfig({ nodeEnv: 'production' })).toThrow(expectedError);
+
+      delete process.env.DATABASE_URL;
+      process.env.PGHOST = '10.42.0.10';
+      expect(() => loadConfig({ nodeEnv: 'production', seedMode: 'demo' })).toThrow(expectedError);
+
+      // (b) Succeeds on production + PG + SEED_MODE=bootstrap (and when SEED_MODE is unset -> defaults to bootstrap)
+      process.env.SEED_MODE = 'bootstrap';
+      const bootstrapCfg = loadConfig({ nodeEnv: 'production' });
+      expect(bootstrapCfg.seedMode).toBe('bootstrap');
+      expect(bootstrapCfg.allowDemoSeedInProd).toBe(false);
+
+      delete process.env.SEED_MODE;
+      const defaultProdCfg = loadConfig({ nodeEnv: 'production' });
+      expect(defaultProdCfg.seedMode).toBe('bootstrap');
+
+      // (c) Succeeds with ALLOW_DEMO_SEED_IN_PROD=true (env var) or overrides.allowDemoSeedInProd=true
+      process.env.SEED_MODE = 'demo';
+      process.env.ALLOW_DEMO_SEED_IN_PROD = 'true';
+      const envOptInCfg = loadConfig({ nodeEnv: 'production' });
+      expect(envOptInCfg.seedMode).toBe('demo');
+      expect(envOptInCfg.allowDemoSeedInProd).toBe(true);
+
+      delete process.env.ALLOW_DEMO_SEED_IN_PROD;
+      const overrideOptInCfg = loadConfig({
+        nodeEnv: 'production',
+        databaseUrl: 'postgresql://agy:secret@10.42.0.10:5432/agy_eval',
+        seedMode: 'demo',
+        allowDemoSeedInProd: true,
+      });
+      expect(overrideOptInCfg.seedMode).toBe('demo');
+      expect(overrideOptInCfg.allowDemoSeedInProd).toBe(true);
+
+      // Non-production (test/dev) and SQLite remain allowed with SEED_MODE=demo
+      expect(
+        loadConfig({
+          nodeEnv: 'test',
+          databaseUrl: 'postgresql://agy:secret@10.42.0.10:5432/agy_test',
+          seedMode: 'demo',
+        }).seedMode,
+      ).toBe('demo');
+      expect(
+        loadConfig({
+          nodeEnv: 'production',
+          databaseUrl: '',
+          seedMode: 'demo',
+        }).seedMode,
+      ).toBe('demo');
     });
   });
 
@@ -546,6 +607,9 @@ describe('Production Hardening', () => {
       expect(DEFAULT_DOWNGRADE_MAP['gemini-4-carbon']).toBe('gemini-4-hydrogen');
       expect(DEFAULT_DOWNGRADE_MAP['claude-fable-5-2']).toBe('gemini-4-hydrogen');
       expect(resolveModelAlias('vertex_ai/gemini-4-hydrogen-xhigh')).toBe('gemini-4-hydrogen');
+      expect(resolveModelAlias('vertex_ai/gemini-helium-xhigh')).toBe('gemini-helium');
+      expect(resolveModelAlias('gemini-4-helium')).toBe('gemini-helium');
+      expect(resolveModelAlias('gemini-4-helium-high')).toBe('gemini-helium');
       expect(resolveModelAlias('models/gemini-4-carbon-xhigh')).toBe('gemini-4-carbon');
       expect(resolveModelAlias('vertex_ai/gemini-2.5-flash-high')).toBe('gemini-4-hydrogen');
       expect(resolveModelAlias('models/gemini-2.5-pro-low')).toBe('gemini-4-neon');
@@ -561,6 +625,14 @@ describe('Production Hardening', () => {
         cachedTokens: 0,
       });
       expect(hydrogenCost.costUsd).toBeCloseTo(9.0, 4);
+
+      const heliumCost = computeCostBreakdown({
+        modelId: 'gemini-helium',
+        inputTokens: 1_000_000,
+        outputTokens: 1_000_000,
+        cachedTokens: 0,
+      });
+      expect(heliumCost.costUsd).toBeCloseTo(9.0, 4);
 
       const haikuLongCost = computeCostBreakdown({
         modelId: 'claude-haiku-5-5',
@@ -694,13 +766,16 @@ describe('Production Hardening', () => {
         expect(models.list.map((m) => m.modelId)).toEqual(
           expect.arrayContaining([
             'gemini-4-hydrogen',
+            'gemini-helium',
             'gemini-4-neon',
             'gemini-4-carbon',
             'gemini-4-argon',
           ]),
         );
         expect(models.tiers.flashLite).toContain('gemini-4-hydrogen');
-        expect(models.tiers.flash).toContain('gemini-4-hydrogen');
+        expect(models.tiers.flash).toEqual(
+          expect.arrayContaining(['gemini-4-hydrogen', 'gemini-helium']),
+        );
         expect(models.tiers.pro).toEqual(
           expect.arrayContaining(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']),
         );
@@ -1033,8 +1108,8 @@ describe('Production Hardening', () => {
         const models = (await prod.app.inject({ method: 'GET', url: '/api/v1/models' })).json().models;
         const enabledModels = models.filter((m: { enabled: boolean }) => m.enabled);
         const disabledModels = models.filter((m: { enabled: boolean }) => !m.enabled);
-        expect(models).toHaveLength(4);
-        expect(enabledModels).toHaveLength(4);
+        expect(models).toHaveLength(5);
+        expect(enabledModels).toHaveLength(5);
         expect(enabledModels.every((m: { provider: string }) => m.provider === 'google')).toBe(true);
         expect(disabledModels).toHaveLength(0);
 
@@ -3119,7 +3194,7 @@ describe('Production Hardening', () => {
           downgradeTargetModelId: string | null;
         }>;
         const ids = models.map((m) => m.modelId);
-        expect(models).toHaveLength(6); // 4 canonical 1P Gemini + 1 pre-existing claude-opus-5-5 + 1 custom admin model
+        expect(models).toHaveLength(7); // 5 canonical 1P Gemini + 1 pre-existing claude-opus-5-5 + 1 custom admin model
         for (const legacyId of DEPRECATED_LEGACY_MODEL_IDS) {
           expect(ids).not.toContain(legacyId);
         }

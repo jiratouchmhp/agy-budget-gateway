@@ -60,11 +60,20 @@ export const DEPRECATED_LEGACY_MODEL_IDS = [
 
 /** Antigravity thinking-tier, shorthand & legacy backwards-compatibility aliases (matches `gateway/config.yaml`). */
 export const MODEL_ALIAS_MAP: Record<string, string> = {
-  // Gemini 4 effort suffixes (-low / -medium / -high / -xhigh)
+  // Gemini 4 & Gemini Helium effort suffixes (-low / -medium / -high / -xhigh)
   'gemini-4-hydrogen-low': 'gemini-4-hydrogen',
   'gemini-4-hydrogen-medium': 'gemini-4-hydrogen',
   'gemini-4-hydrogen-high': 'gemini-4-hydrogen',
   'gemini-4-hydrogen-xhigh': 'gemini-4-hydrogen',
+  'gemini-helium-low': 'gemini-helium',
+  'gemini-helium-medium': 'gemini-helium',
+  'gemini-helium-high': 'gemini-helium',
+  'gemini-helium-xhigh': 'gemini-helium',
+  'gemini-4-helium': 'gemini-helium',
+  'gemini-4-helium-low': 'gemini-helium',
+  'gemini-4-helium-medium': 'gemini-helium',
+  'gemini-4-helium-high': 'gemini-helium',
+  'gemini-4-helium-xhigh': 'gemini-helium',
   'gemini-4-neon-low': 'gemini-4-neon',
   'gemini-4-neon-medium': 'gemini-4-neon',
   'gemini-4-neon-high': 'gemini-4-neon',
@@ -146,13 +155,27 @@ export const MODEL_ALIAS_MAP: Record<string, string> = {
 };
 
 /**
- * Canonical 11-model Model Garden catalog & pricing table (verified December 2026 global USD per 1M tokens).
+ * Canonical 12-model Model Garden catalog & pricing table (verified December 2026 global USD per 1M tokens).
  * Ops teams can edit rates, add models, or toggle availability live via Control Plane CRUD.
  */
 export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
   {
     modelId: 'gemini-4-hydrogen',
     displayName: 'Gemini 4 Hydrogen',
+    provider: 'google',
+    tier: 'flash',
+    enabled: true,
+    inputUsdPer1m: 1.50,
+    outputUsdPer1m: 7.50,
+    cachedInputUsdPer1m: 0.075,
+    thinkingOutputUsdPer1m: 7.50,
+    longContextThreshold: 1_000_000,
+    longContextMultiplier: 1.0,
+    downgradeTargetModelId: null,
+  },
+  {
+    modelId: 'gemini-helium',
+    displayName: 'Gemini Helium',
     provider: 'google',
     tier: 'flash',
     enabled: true,

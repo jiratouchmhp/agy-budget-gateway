@@ -660,6 +660,7 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
       listDetailedModels: async () => [
         // Active 1P models except gemini-4-argon (missing -> forward drift!)
         { modelName: 'gemini-4-hydrogen', litellmModelId: 'lt-h', upstreamModel: 'vertex_ai/gemini-4-hydrogen', apiBase: null, isDbModel: false },
+        { modelName: 'gemini-helium', litellmModelId: 'lt-he', upstreamModel: 'vertex_ai/gemini-helium', apiBase: null, isDbModel: false },
         { modelName: 'gemini-4-neon', litellmModelId: 'lt-n', upstreamModel: 'vertex_ai/gemini-4-neon', apiBase: null, isDbModel: false },
         { modelName: 'gemini-4-carbon', litellmModelId: 'lt-c', upstreamModel: 'vertex_ai/gemini-4-carbon', apiBase: null, isDbModel: false },
         // Reverse drift: disabled draft route + completely deleted catalog route

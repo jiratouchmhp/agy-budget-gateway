@@ -47,9 +47,9 @@ If you pass `--create-project` to `infra/scripts/deploy.sh`, you also need `role
 
 ### Vertex AI Model Garden enablement
 
-Confirm that billing is linked to your target project and that the four default Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) are callable in Vertex AI Global.
+Confirm that billing is linked to your target project and that the five default 1P Google models (`gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) are callable in Vertex AI Global.
 
-To serve partner models from Anthropic, OpenAI, or xAI, enable them in Vertex AI Model Garden first. You can then onboard them post-deploy from **Models → + Add model** without redeploying, or uncomment them in `gateway/config.yaml` before deploying. See [Day-2 Operations](operations.md) for ongoing model management.
+To add partner models from Anthropic, DeepSeek, Mistral, Meta, or other publishers, discover them live in **Models** (via Dynamic Model Garden MaaS) and use 1-click **Enable in Vertex AI** and **Test & Activate** without redeploying. See [Day-2 Operations](operations.md) for ongoing model management.
 
 ## Choose Your Starting Path
 
@@ -186,7 +186,7 @@ Never commit `environments/<env>/*`, `infra/terraform/terraform.tfvars`, `*.tfst
 
 ## Starting Configuration Reference
 
-Production deployments run with `SEED_MODE=bootstrap`. On first startup (when the `organizations` table is empty), the Control Plane reads `BOOTSTRAP_CONFIG_JSON` (loaded from `bootstrap.json`) and initializes your hierarchy with zero synthetic users, spend, or events. Set `BOOTSTRAP_SKIP_WIZARD=true` to mark starter onboarding complete immediately so admins land directly in the Admin Console.
+Production PostgreSQL deployments enforce `SEED_MODE=bootstrap`. On first startup (when the `organizations` table is empty), the Control Plane reads `BOOTSTRAP_CONFIG_JSON` (loaded from `bootstrap.json`), seeds only the five active 1P Google models (`gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`), and initializes your hierarchy with zero synthetic users, spend, or events. If `SEED_MODE=demo` is accidentally passed to a `NODE_ENV=production` PostgreSQL service, startup fails immediately with a clear error unless `ALLOW_DEMO_SEED_IN_PROD=true` is explicitly set for an isolated evaluation stack. Set `BOOTSTRAP_SKIP_WIZARD=true` to mark starter onboarding complete immediately so admins land directly in the Admin Console.
 
 `BootstrapConfigSchema` in `packages/shared/src/schemas.ts` validates every bootstrap file:
 
@@ -315,12 +315,12 @@ bash scripts/verify.sh --config environments/prod/deploy.env --prod-safe --pat "
 | Gate | `--prod-safe` | What It Verifies |
 | :---: | :---: | :--- |
 | 1 | Yes | Unauthenticated requests are blocked on the Control Plane (IAP redirect/401/403 or HTTP `401` on protected APIs) and Gateway (HTTP `401`). LiteLLM `/ui` returns HTTP `404` (`DISABLE_ADMIN_UI=true`). |
-| 2 | Yes | Control Plane reports healthy PostgreSQL, Redis, and LiteLLM, emits browser security headers (`CSP`, `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`), and reports `seedMode=bootstrap`, `telemetrySource=bigquery`, zero mock rows, and the 4 active 1P Gemini 4 models (plus any admin-activated MaaS models). |
+| 2 | Yes | Control Plane reports healthy PostgreSQL, Redis, and LiteLLM, emits browser security headers (`CSP`, `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`), and reports `seedMode=bootstrap`, `telemetrySource=bigquery`, zero mock rows, and all 5 active 1P Google models (`gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) plus any admin-activated MaaS models. |
 | 3 | Yes | Live Vertex AI probe via `POST /api/v1/models/gemini-4-hydrogen/test` returns HTTP `200` in `live_gateway` mode. |
 | 4 | Skipped | Ephemeral virtual key minting, direct HTTPS Gateway inference, and `agy` CLI (when installed) return `GATEWAY_VERIFY_OK`. |
 | 5 | Skipped | A 90% cap triggers `X-AGY-Budget-Action: downgraded` (`gemini-4-neon` to `gemini-4-hydrogen`). A 100% cap returns HTTP `429` with a `/?mode=portal&action=topup` link; approving a top-up clears the block. |
 | 6 | Skipped | Model Armor inline SDP masks synthetic SSN `123-45-6780` in a streaming SSE turn with zero raw leak. |
-| 7 | Yes | BigQuery FinOps and SOC telemetry freshness, `/api/v1/analytics/tools`, `/api/v1/logs/tools`, and `GET /api/v1/logs/traces/:traceId` return live rows with valid Cloud Trace and Cloud Logging Explorer URLs. |
+| 7 | Yes | BigQuery FinOps and SOC telemetry freshness, dual-layer tool diagnostics (gateway wire + client OTLP events) via `/api/v1/analytics/tools` and `/api/v1/logs/tools`, push-down deep-dive analytics endpoints, and `GET /api/v1/logs/traces/:traceId` return live rows with valid Cloud Trace and Cloud Logging Explorer URLs. |
 | 8 | Read-only | Full mode runs Cloud Run Job `agy-idp-directory-sync-job-<env>` (or `POST /api/v1/onboarding/sync-idp-users` if no job exists) and cleans up temporary test users and keys. `--prod-safe` runs `POST /api/v1/identity/sync?dryRun=true` and expects HTTP `200` with zero mutations. |
 
 Pass `--skip-scheduler` to `scripts/verify.sh` to skip the IdP sync job during quick pilot smoke tests. Before deploying local code or policy changes, run `make test-all` to execute the Vitest, Python `unittest`, VS Code extension `node --test`, and Go `agy-connect` `go test -race` suites.

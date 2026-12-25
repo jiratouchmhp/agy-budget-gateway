@@ -26,6 +26,7 @@ import {
   clearModelGardenDiscoveryCache,
   computeCandidateSpecFingerprint,
   enableModelGardenModel,
+  inferTierFromModelSlug,
 } from '../services/modelOnboardingService.js';
 
 const TEMP_ENV_KEYS = [
@@ -211,15 +212,38 @@ describe('Dynamic Vertex AI Model Garden MaaS Discovery, 1-Click Enablement & Qu
     }
   });
 
-  it('collapses CURATED_MODEL_GARDEN_PRESETS to 4 core 1P Gemini 4 models and seeds ONLY 1P Gemini on Day-0 bootstrap', async () => {
-    expect(CURATED_MODEL_GARDEN_PRESETS).toHaveLength(4);
+  it('includes 5 core 1P Google Gemini models in CURATED_MODEL_GARDEN_PRESETS, infers gemini-helium as flash, and seeds ONLY 1P Gemini on Day-0 bootstrap', async () => {
+    expect(CURATED_MODEL_GARDEN_PRESETS).toHaveLength(5);
     expect(CURATED_MODEL_GARDEN_PRESETS.map((p) => p.modelId)).toEqual([
       'gemini-4-hydrogen',
+      'gemini-helium',
       'gemini-4-neon',
       'gemini-4-carbon',
       'gemini-4-argon',
     ]);
     expect(CURATED_MODEL_GARDEN_PRESETS.every((p) => p.provider === 'google' && p.publisher === 'google')).toBe(true);
+    const heliumPreset = CURATED_MODEL_GARDEN_PRESETS.find((p) => p.modelId === 'gemini-helium');
+    expect(heliumPreset).toMatchObject({
+      displayName: 'Gemini Helium',
+      provider: 'google',
+      publisher: 'google',
+      tier: 'flash',
+      upstreamModelId: 'vertex_ai/gemini-helium',
+      inputUsdPer1m: 1.5,
+      outputUsdPer1m: 7.5,
+      cachedInputUsdPer1m: 0.075,
+      thinkingOutputUsdPer1m: 7.5,
+    });
+
+    // Token-bounded tier inference: `gemini` must not falsely match `mini` -> `flash_lite`
+    expect(inferTierFromModelSlug('gemini-helium')).toBe('flash');
+    expect(inferTierFromModelSlug('gemini-4-helium')).toBe('flash');
+    expect(inferTierFromModelSlug('gemini-4-hydrogen')).toBe('flash');
+    expect(inferTierFromModelSlug('gemini-4-neon')).toBe('pro');
+    expect(inferTierFromModelSlug('gemini-4-carbon')).toBe('frontier');
+    expect(inferTierFromModelSlug('gemini-4-argon')).toBe('frontier');
+    expect(inferTierFromModelSlug('gemini-2.5-flash-lite')).toBe('flash_lite');
+    expect(inferTierFromModelSlug('gpt-4o-mini')).toBe('flash_lite');
 
     const dbPath = makeTempDb('agy-bootstrap-1p-only-');
     const { app, services } = await buildApp({
@@ -234,12 +258,13 @@ describe('Dynamic Vertex AI Model Garden MaaS Discovery, 1-Click Enablement & Qu
     });
     try {
       const models = await services.repo.listModels();
-      expect(models).toHaveLength(4);
+      expect(models).toHaveLength(5);
       expect(models.map((m) => m.modelId).sort()).toEqual([
         'gemini-4-argon',
         'gemini-4-carbon',
         'gemini-4-hydrogen',
         'gemini-4-neon',
+        'gemini-helium',
       ]);
       expect(models.every((m) => m.enabled && m.lifecycleStatus === 'active' && m.publisherId === 'google')).toBe(
         true,

@@ -1405,7 +1405,7 @@ class OtelIngestHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("claude-fable-5-2", cfg_text)
         self.assertNotIn("gpt-6.3-astra", cfg_text)
         parsed = yaml.safe_load(cfg_text)
-        self.assertEqual(len(parsed["model_list"]), 4)
+        self.assertEqual(len(parsed["model_list"]), 5)
         for entry in parsed["model_list"]:
             self.assertEqual(
                 entry["litellm_params"]["vertex_location"],

@@ -1144,12 +1144,13 @@ describe('Dynamic Model Garden MaaS contracts, publishers, enablement & 1P seed 
   });
 
   it('exports clean 1P-only Gemini bootstrap catalog without breaking canonical DEFAULT_MODEL_CATALOG', () => {
-    assert.equal(DEFAULT_MODEL_CATALOG.length, 11);
-    assert.equal(DEFAULT_1P_MODEL_CATALOG.length, 4);
+    assert.equal(DEFAULT_MODEL_CATALOG.length, 12);
+    assert.equal(DEFAULT_1P_MODEL_CATALOG.length, 5);
     assert.deepEqual(DEFAULT_1P_GEMINI_MODELS, DEFAULT_1P_MODEL_CATALOG);
     assert.ok(DEFAULT_1P_MODEL_CATALOG.every((m) => m.provider === 'google'));
     assert.deepEqual(CORE_1P_GEMINI_MODEL_IDS, [
       'gemini-4-hydrogen',
+      'gemini-helium',
       'gemini-4-neon',
       'gemini-4-carbon',
       'gemini-4-argon',

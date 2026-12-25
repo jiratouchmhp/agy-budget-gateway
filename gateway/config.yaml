@@ -3,10 +3,20 @@
 # Upstream Auth: Cloud Run Service Account ADC (roles/aiplatform.user) — zero static GCP keys
 
 model_list:
-  # --- 1P Google Gemini 4 Models enabled via Vertex AI Model Garden ---
+  # --- 1P Google Gemini Models enabled via Vertex AI Model Garden ---
   - model_name: gemini-4-hydrogen
     litellm_params:
       model: vertex_ai/gemini-4-hydrogen
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: os.environ/VERTEX_DEFAULT_LOCATION
+    model_info:
+      input_cost_per_token: 0.0000015
+      output_cost_per_token: 0.0000075
+      cache_read_input_token_cost: 0.000000075
+
+  - model_name: gemini-helium
+    litellm_params:
+      model: vertex_ai/gemini-helium
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: os.environ/VERTEX_DEFAULT_LOCATION
     model_info:
@@ -52,11 +62,20 @@ router_settings:
   cooldown_time: 30
   # Map Gemini 4 effort suffixes (-low/-medium/-high/-xhigh) & silent backwards-compatible legacy aliases
   model_group_alias:
-    # Thinking-tier / effort suffixes for active Gemini 4 1P models
+    # Thinking-tier / effort suffixes for active 1P Google Gemini models
     gemini-4-hydrogen-low: gemini-4-hydrogen
     gemini-4-hydrogen-medium: gemini-4-hydrogen
     gemini-4-hydrogen-high: gemini-4-hydrogen
     gemini-4-hydrogen-xhigh: gemini-4-hydrogen
+    gemini-helium-low: gemini-helium
+    gemini-helium-medium: gemini-helium
+    gemini-helium-high: gemini-helium
+    gemini-helium-xhigh: gemini-helium
+    gemini-4-helium: gemini-helium
+    gemini-4-helium-low: gemini-helium
+    gemini-4-helium-medium: gemini-helium
+    gemini-4-helium-high: gemini-helium
+    gemini-4-helium-xhigh: gemini-helium
     gemini-4-neon-low: gemini-4-neon
     gemini-4-neon-medium: gemini-4-neon
     gemini-4-neon-high: gemini-4-neon
@@ -154,7 +173,7 @@ general_settings:
   redis_port: os.environ/REDIS_PORT
   redis_password: os.environ/REDIS_PASSWORD
   # Dynamic DB-backed model routing (Phase 2A): enables Control Plane live model registration
-  # while keeping the 4 baseline 1P Gemini 4 models in `model_list` available at cold start.
+  # while keeping the 5 baseline 1P Google Gemini models in `model_list` available at cold start.
   # CRITICAL WARNING: NEVER rotate `LITELLM_SALT_KEY` once DB-backed models exist!
   # LiteLLM encrypts DB-stored provider credentials using `LITELLM_SALT_KEY`; rotating it
   # permanently breaks decryption of all existing DB-backed model credentials.

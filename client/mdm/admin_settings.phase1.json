@@ -13,6 +13,12 @@
     "defaultModelId": "gemini-4-hydrogen",
     "list": [
       {
+        "modelId": "gemini-helium",
+        "displayName": "Gemini Helium (Fast Thinking)",
+        "provider": "google",
+        "supportsThinking": true
+      },
+      {
         "modelId": "gemini-4-hydrogen",
         "displayName": "Gemini 4 Hydrogen (Workhorse)",
         "provider": "google",
@@ -39,7 +45,7 @@
     ],
     "tiers": {
       "flashLite": ["gemini-4-hydrogen"],
-      "flash": ["gemini-4-hydrogen"],
+      "flash": ["gemini-4-hydrogen", "gemini-helium"],
       "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
     }
   },

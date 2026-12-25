@@ -209,7 +209,7 @@ export async function bootstrapProductionData(
         }
       }
 
-      // 1b. Seed ONLY the 4 active 1P Google Gemini 4 models on Day-0 bootstrap (Option A:
+      // 1b. Seed ONLY the 5 active 1P Google Gemini models on Day-0 bootstrap (Option A:
       //     zero pre-seeded disabled 3P draft rows; 3P MaaS models are discovered dynamically at runtime
       //     from Vertex AI Model Garden and activated on demand).
       //     For any pre-existing canonical rows already present from earlier deployments, refresh

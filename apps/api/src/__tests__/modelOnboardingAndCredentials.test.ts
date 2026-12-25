@@ -2735,7 +2735,7 @@ describe('Phase 4B: Model Onboarding, Pre-Flight Gate & Provider Credential Vaul
           const bootModels = await bootBuilt.services.repo.listModels();
           const googleModels = bootModels.filter((m) => m.provider === 'google');
           const thirdPartyModels = bootModels.filter((m) => m.provider !== 'google');
-          expect(googleModels.length).toBe(4);
+          expect(googleModels.length).toBe(5);
           expect(googleModels.every((m) => m.enabled && m.lifecycleStatus === 'active')).toBe(true);
           expect(thirdPartyModels.length).toBe(0);
         } finally {

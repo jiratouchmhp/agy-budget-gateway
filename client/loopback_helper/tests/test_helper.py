@@ -1155,6 +1155,7 @@ class TestMetadataIdentityTokenManager(unittest.IsolatedAsyncioTestCase):
 
 class TestMdmAdminSettings(unittest.TestCase):
     CALLABLE_MODELS = {
+        "gemini-helium",
         "gemini-4-hydrogen",
         "gemini-4-neon",
         "gemini-4-carbon",
@@ -1162,7 +1163,7 @@ class TestMdmAdminSettings(unittest.TestCase):
     }
     EXPECTED_TIERS = {
         "flashLite": ["gemini-4-hydrogen"],
-        "flash": ["gemini-4-hydrogen"],
+        "flash": ["gemini-4-hydrogen", "gemini-helium"],
         "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
     }
 

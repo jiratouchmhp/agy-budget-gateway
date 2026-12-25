@@ -80,6 +80,8 @@ export interface AppConfig {
   seedIfEmpty: boolean;
   /** Seed mode: 'bootstrap' (clean starter config, zero mock data), 'demo' (local sample data), or 'none' */
   seedMode: SeedMode;
+  /** Explicitly allows `SEED_MODE=demo` in production PostgreSQL deployments (only for isolated evaluation stacks; default false). */
+  allowDemoSeedInProd: boolean;
   /** Path to declarative starter bootstrap JSON file */
   bootstrapConfigPath: string;
   /** Optional inline JSON override for starter bootstrap config (e.g. from Terraform env var) */
@@ -483,6 +485,22 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const seedMode: SeedMode =
     explicitSeedMode ??
     (!seedIfEmpty ? 'none' : nodeEnv === 'production' ? 'bootstrap' : 'demo');
+  const effectiveDatabaseUrl =
+    overrides.databaseUrl !== undefined ? overrides.databaseUrl : databaseUrl;
+  const allowDemoSeedInProd =
+    overrides.allowDemoSeedInProd ??
+    (env.ALLOW_DEMO_SEED_IN_PROD?.trim().toLowerCase() === 'true');
+
+  if (
+    nodeEnv === 'production' &&
+    isPostgresUrl(effectiveDatabaseUrl) &&
+    seedMode === 'demo' &&
+    !allowDemoSeedInProd
+  ) {
+    throw new Error(
+      'SEED_MODE=demo is blocked in production PostgreSQL deployments so customer Day-0 environments never boot with synthetic demo data. Use SEED_MODE=bootstrap (default), or set ALLOW_DEMO_SEED_IN_PROD=true only for isolated evaluation stacks.',
+    );
+  }
 
   const sessionSecret = sanitizeSecretValue(overrides.sessionSecret ?? env.SESSION_SECRET);
   const mfaEncryptionKey = sanitizeSecretValue(
@@ -615,6 +633,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     luaScriptPath: env.REDIS_LUA_PATH?.trim() || path.join(repoRoot, 'gateway', 'redis_budget.lua'),
     seedIfEmpty,
     seedMode,
+    allowDemoSeedInProd,
     bootstrapConfigPath:
       env.BOOTSTRAP_CONFIG_PATH?.trim() ||
       path.join(repoRoot, 'config', 'starter-bootstrap.json'),
@@ -663,6 +682,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     ...base,
     ...overrides,
     authMode,
+    allowDemoSeedInProd,
     oidcClientSecret,
     sessionSecret,
     mfaEncryptionKey,

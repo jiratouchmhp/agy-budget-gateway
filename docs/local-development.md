@@ -48,7 +48,7 @@ When `NODE_ENV=development` runs without `DATABASE_URL` or `REDIS_HOST`, the API
 - Built-in Node SQLite at `.data/control-plane.db`.
 - An in-memory atomic budget engine matching `gateway/redis_budget.lua`.
 - `AUTH_MODE=dev_open`, removing the login wall so you can switch roles in the UI.
-- `SEED_MODE=demo`, seeding the **Acme Global Financial** org, BUs, teams, users, spend history, alerts, and traces.
+- `SEED_MODE=demo`, seeding the **Acme Global Financial** org, BUs, teams, users, spend history, alerts, and traces. (In production PostgreSQL deployments, `SEED_MODE=demo` is blocked at startup so customer Day-0 environments always boot clean with `SEED_MODE=bootstrap`; pass `ALLOW_DEMO_SEED_IN_PROD=true` only for isolated evaluation stacks.)
 - `ENABLE_GATEWAY_SIMULATOR=true`, letting **Models → Test a model** and **Savings → Try a change** run offline without Vertex AI.
 
 Clear build outputs and reset `.data/` SQLite state anytime:
@@ -72,7 +72,7 @@ make docker-up
 | `postgres` | `5432` | `postgres:16-alpine`; initializes `agy_control_plane` from `db/schema.sql` |
 | `redis` | `6379` | `redis:7-alpine` with AOF persistence and password auth |
 | `gateway` | `4000` | LiteLLM proxy (`./gateway/Dockerfile`); `MODEL_ARMOR_ENABLED=false` by default |
-| `control-plane` | `8080` | Unified API + compiled React UI (`apps/api/Dockerfile`); runs with `AUTH_MODE=local_pilot`, `IDP_PROVIDER=standalone_local`, and `SEED_MODE=bootstrap` |
+| `control-plane` | `8080` | Unified API + compiled React UI (`apps/api/Dockerfile`); runs with `AUTH_MODE=local_pilot`, `IDP_PROVIDER=standalone_local`, and `SEED_MODE=bootstrap` (seeds the 5 default 1P Google models: `gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, plus live Dynamic Model Garden MaaS discovery) |
 
 Open `http://localhost:8080` and sign in with the local bootstrap credentials from `docker-compose.yml`:
 
@@ -113,7 +113,7 @@ Individual build and test targets:
 | :--- | :--- |
 | `setup.sh` | Day-0 prerequisite check (`--doctor`) and interactive or non-interactive environment wizard |
 | `packages/shared/src/` | Shared types (`types.ts`, `series.ts`, `home.ts`), Zod schemas (`schemas.ts`), pricing and micro-USD math (`pricing.ts`), FinOps engine (`finopsEngine.ts`), tool analytics (`toolAnalyticsEngine.ts`), plain-language labels (`labels.ts`), and finding rules (`findings/`) |
-| `apps/api/src/routes/` | Fastify HTTP routes: `alerts.ts`, `analytics.ts`, `auth.ts`, `broker.ts`, `budgetLimits.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `home.ts`, `identity.ts`, `inbox.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `series.ts`, `setup.ts`, `tools.ts`, `topups.ts` |
+| `apps/api/src/routes/` | Fastify HTTP routes: `alerts.ts`, `analytics.ts` (push-down deep-dive analytics across Adoption, People, Models, Health, Guardrails, and Audit), `auth.ts`, `broker.ts`, `budgetLimits.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `home.ts`, `identity.ts`, `inbox.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `series.ts`, `setup.ts`, `tools.ts` (dual-layer gateway wire + client OTLP tool diagnostics), `topups.ts` |
 | `apps/api/src/services/` | Core services: `alertDispatcher.ts`, `bigqueryTelemetry.ts`, `brokerCrypto.ts`, `budgetEngine.ts`, `cloudTraceClient.ts`, `idpAdapter.ts`, `idpDirectorySync.ts`, `idpLiveTest.ts`, `inbox/`, `litellmClient.ts`, `modelArmorSim.ts`, `modelOnboardingService.ts`, `multiIdpUserResolver.ts`, `personalUsageService.ts`, `rateLimiter.ts`, `sessionAuth.ts`, `telemetryAggregator.ts` |
 | `apps/api/src/db/` | SQLite (`repository.ts`), PostgreSQL (`pgRepository.ts`), shared chart-series queries (`seriesQueries.ts`), `bootstrap.ts` (`SEED_MODE=bootstrap`), and `seed.ts` (`SEED_MODE=demo`) |
 | `apps/api/src/idpSyncJob.ts` | Cloud Run v2 Job entrypoint for scheduled 15-minute IdP directory sync |

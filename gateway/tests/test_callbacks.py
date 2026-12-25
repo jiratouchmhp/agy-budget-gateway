@@ -1903,6 +1903,7 @@ class TestGatewayConfigAndLua(unittest.TestCase):
         model_names = set(model_map.keys())
         callable_models = {
             "gemini-4-hydrogen",
+            "gemini-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
             "gemini-4-argon",
@@ -2125,7 +2126,41 @@ class TestFinOpsTelemetryAndPricingAlignment(unittest.IsolatedAsyncioTestCase):
         cfg_path = GATEWAY_DIR / "config.yaml"
         cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         model_list = cfg.get("model_list", [])
-        self.assertGreaterEqual(len(model_list), 4)
+        self.assertGreaterEqual(len(model_list), 5)
+        model_names = {entry["model_name"] for entry in model_list}
+        self.assertTrue(
+            {"gemini-4-hydrogen", "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"}.issubset(
+                model_names
+            )
+        )
+        aliases = cfg.get("router_settings", {}).get("model_group_alias", {})
+        for alias in (
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "gemini-4-helium",
+            "gemini-4-helium-low",
+            "gemini-4-helium-medium",
+            "gemini-4-helium-high",
+            "gemini-4-helium-xhigh",
+        ):
+            self.assertEqual(aliases.get(alias), "gemini-helium")
+            self.assertEqual(callbacks._normalize_model_id(alias), "gemini-helium")
+            self.assertEqual(callbacks._normalize_model_id(f"vertex_ai/{alias}"), "gemini-helium")
+        self.assertEqual(callbacks.FALLBACK_PRICING_PER_1M["gemini-helium"], (1.50, 7.50, 0.075))
+        self.assertEqual(callbacks.FALLBACK_LONG_CONTEXT_RULES["gemini-helium"], (1_000_000, 1.0))
+        cb = callbacks.HierarchicalBudgetCallback()
+        self.assertEqual(
+            cb._compute_cost_micro_usd(
+                "gemini-helium",
+                input_tokens=100_000,
+                output_tokens=20_000,
+                cached_tokens=40_000,
+                thinking_tokens=0,
+            ),
+            243_000,
+        )
         for entry in model_list:
             model_name = entry["model_name"]
             self.assertIn(model_name, callbacks.FALLBACK_PRICING_PER_1M)
@@ -3771,6 +3806,7 @@ class TestPhase2ADynamicRoutingAndSecretResolver(unittest.IsolatedAsyncioTestCas
             model_names,
             {
                 "gemini-4-hydrogen",
+                "gemini-helium",
                 "gemini-4-neon",
                 "gemini-4-carbon",
                 "gemini-4-argon",

@@ -47,7 +47,7 @@ PROD_SAFE="${PROD_SAFE:-false}"
 VERIFY_START_EPOCH="$(date +%s)"
 
 FLASH_MODEL="gemini-4-hydrogen"; PRO_MODEL="gemini-4-neon"
-AGY_MODELS_CSV="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+AGY_MODELS_CSV="gemini-4-hydrogen,gemini-helium,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
 UA="antigravity/1.5.30 (aidev_client; auth_method=gateway)"
 TEST_SYNTHETIC_SSN="123-45-6780"
 
@@ -468,7 +468,7 @@ gate1_edge_security() {
 }
 
 gate2_control_plane_and_catalog() {
-  echo "==> [Gate 2/8] Verifying Control Plane health, security headers, capabilities, zero-mock hierarchy & active 1P Gemini 4 catalog..."
+  echo "==> [Gate 2/8] Verifying Control Plane health, security headers, capabilities, zero-mock hierarchy & active 1P Google Gemini catalog..."
   resolve_cp_auth
   info "Authenticated via: ${RESOLVED_CP_AUTH_METHOD}"
   local hf="${TMP_DIR}/health.json" hh="${TMP_DIR}/health_headers.txt" cf="${TMP_DIR}/caps.json" mf="${TMP_DIR}/models.json" hrf="${TMP_DIR}/hier.json"
@@ -519,10 +519,10 @@ assert norm(c.get("authMode")) == norm(exp_auth), f"authMode mismatch: {c.get('a
 assert c.get("seedMode") == "bootstrap" and c.get("enableGatewaySimulator") is False and c.get("telemetrySource") == "bigquery", f"bad caps: {c}"
 mdata = json.load(open(mf, encoding="utf-8"))
 models = mdata.get("models") if isinstance(mdata, dict) else mdata
-exp_1p = {"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"}
+exp_1p = {"gemini-4-hydrogen", "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"}
 by_id = {str(m.get("modelId") or ""): m for m in models}
 missing_1p = sorted(exp_1p - set(by_id.keys()))
-assert not missing_1p, f"catalog missing required 1P Gemini 4 models {missing_1p}: {sorted(by_id.keys())}"
+assert not missing_1p, f"catalog missing required 1P Google Gemini models {missing_1p}: {sorted(by_id.keys())}"
 for mid in sorted(exp_1p):
     assert by_id[mid].get("enabled") is True, f"{mid} disabled"
 extra_models = sorted(set(by_id.keys()) - exp_1p)
@@ -542,7 +542,7 @@ print("true" if c.get("socViewerEnabled") else "false", "true" if c.get("billing
 PYEOF
 )"
   if [[ "${FALLBACK_USER_ID}" == "-" ]]; then FALLBACK_USER_ID=""; fi
-  pass "Gate 2: Control Plane healthy (postgres+redis+remote, security headers verified, zero mock rows, 4 active 1P Gemini 4 models verified)"
+  pass "Gate 2: Control Plane healthy (postgres+redis+remote, security headers verified, zero mock rows, 5 active 1P Google Gemini models verified)"
 }
 
 gate3_live_model_probe() {

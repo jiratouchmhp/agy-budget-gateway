@@ -168,6 +168,33 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
       'High-throughput 1P Gemini 4 Flash workhorse and default 90% auto-downgrade safety target on Vertex AI PAYG.',
   },
   {
+    modelId: 'gemini-helium',
+    displayName: 'Gemini Helium',
+    provider: 'google',
+    publisher: 'google',
+    tier: 'flash',
+    deploymentBackend: 'vertex_model_garden_maas',
+    wireProtocol: 'genai',
+    upstreamModelId: 'vertex_ai/gemini-helium',
+    defaultLocation: 'global',
+    supportedLocations: ['global', 'us-central1'],
+    launchStage: 'GA',
+    pricingSource: 'catalog_override',
+    gcpEnablementStatus: 'ready_1p',
+    partnerServiceName: null,
+    consoleEnableUrl:
+      'https://console.cloud.google.com/vertex-ai/publishers/google/model-garden/gemini-helium',
+    requiresDataSharingProvider: null,
+    inputUsdPer1m: 1.5,
+    outputUsdPer1m: 7.5,
+    cachedInputUsdPer1m: 0.075,
+    thinkingOutputUsdPer1m: 7.5,
+    longContextThreshold: 1_000_000,
+    longContextMultiplier: 1.0,
+    description:
+      'Fast 1P Gemini Helium Flash model for interactive coding, tool use, and high-throughput agentic workloads on Vertex AI PAYG.',
+  },
+  {
     modelId: 'gemini-4-neon',
     displayName: 'Gemini 4 Neon',
     provider: 'google',
@@ -1766,36 +1793,28 @@ export function mapPublisherToModelProvider(publisher: string): ModelProvider {
   return 'vertex_partner';
 }
 
+const SLUG_TOKEN_SPLIT_RE = /[^a-z0-9]+/;
+
 export function inferTierFromModelSlug(slug: string): ModelTier {
   const lower = slug.toLowerCase();
+  const tokens = new Set(lower.split(SLUG_TOKEN_SPLIT_RE).filter(Boolean));
+  const hasToken = (...candidates: string[]): boolean =>
+    candidates.some((c) => tokens.has(c));
+
   if (
-    lower.includes('lite') ||
-    lower.includes('haiku') ||
-    lower.includes('mini') ||
-    lower.includes('nano') ||
-    lower.includes('scout')
+    hasToken('lite', 'haiku', 'mini', 'nano', 'scout') ||
+    lower.includes('flash-lite') ||
+    lower.includes('flash_lite')
   ) {
     return 'flash_lite';
   }
   if (
-    lower.includes('flash') ||
-    lower.includes('hydrogen') ||
-    lower.includes('maverick') ||
-    lower.includes('fast') ||
-    lower.includes('small')
+    hasToken('flash', 'hydrogen', 'helium', 'maverick', 'fast', 'small')
   ) {
     return 'flash';
   }
   if (
-    lower.includes('opus') ||
-    lower.includes('fable') ||
-    lower.includes('carbon') ||
-    lower.includes('argon') ||
-    lower.includes('astra') ||
-    lower.includes('ultra') ||
-    lower.includes('max') ||
-    lower.includes('r1') ||
-    lower.includes('thinking')
+    hasToken('opus', 'fable', 'carbon', 'argon', 'astra', 'ultra', 'max', 'r1', 'thinking')
   ) {
     return 'frontier';
   }

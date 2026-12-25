@@ -210,10 +210,11 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     const listRes = await app.inject({ method: 'GET', url: '/api/v1/models' });
     expect(listRes.statusCode).toBe(200);
     const { models } = listRes.json() as { models: ModelCatalogEntry[] };
-    expect(models).toHaveLength(11);
+    expect(models).toHaveLength(12);
     expect(models.map((m) => m.modelId)).toEqual(
       expect.arrayContaining([
         'gemini-4-hydrogen',
+        'gemini-helium',
         'gemini-4-neon',
         'gemini-4-carbon',
         'gemini-4-argon',
@@ -231,6 +232,14 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(
       computeCostBreakdown({
         modelId: 'gemini-4-hydrogen',
+        inputTokens: 100_000,
+        cachedTokens: 40_000,
+        outputTokens: 20_000,
+      }).costMicroUsd,
+    ).toBe(243_000);
+    expect(
+      computeCostBreakdown({
+        modelId: 'gemini-helium',
         inputTokens: 100_000,
         cachedTokens: 40_000,
         outputTokens: 20_000,

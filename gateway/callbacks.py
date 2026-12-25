@@ -261,6 +261,16 @@ DEFAULT_DOWNGRADE_MAP: Dict[str, str] = {
 }
 
 MODEL_ALIASES: Dict[str, str] = {
+    # Gemini Helium effort & shorthand aliases
+    "gemini-helium-low": "gemini-helium",
+    "gemini-helium-medium": "gemini-helium",
+    "gemini-helium-high": "gemini-helium",
+    "gemini-helium-xhigh": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
+    "gemini-4-helium-low": "gemini-helium",
+    "gemini-4-helium-medium": "gemini-helium",
+    "gemini-4-helium-high": "gemini-helium",
+    "gemini-4-helium-xhigh": "gemini-helium",
     # Backwards-compatible legacy Gemini 2.5 / 3.x aliases -> Gemini 4
     "gemini-3.8-flash": "gemini-4-hydrogen",
     "gemini-3.1-flash-lite": "gemini-4-hydrogen",
@@ -334,6 +344,7 @@ THINKING_LEVEL_TO_BUDGET: Dict[str, int] = {
 FALLBACK_PRICING_PER_1M: Dict[str, Tuple[float, float, float]] = {
     # model_id: (input_usd, output_usd, cached_input_usd)
     "gemini-4-hydrogen": (1.50, 7.50, 0.075),
+    "gemini-helium": (1.50, 7.50, 0.075),
     "gemini-4-neon": (3.00, 15.00, 0.15),
     "gemini-4-carbon": (4.00, 20.00, 0.20),
     "gemini-4-argon": (4.00, 20.00, 0.20),
@@ -349,6 +360,7 @@ FALLBACK_PRICING_PER_1M: Dict[str, Tuple[float, float, float]] = {
 # Fallback long-context rules: (threshold_input_tokens, multiplier)
 FALLBACK_LONG_CONTEXT_RULES: Dict[str, Tuple[int, float]] = {
     "gemini-4-hydrogen": (1_000_000, 1.0),
+    "gemini-helium": (1_000_000, 1.0),
     "gemini-4-neon": (1_000_000, 1.0),
     "gemini-4-carbon": (1_000_000, 1.0),
     "gemini-4-argon": (1_000_000, 1.0),

@@ -24,6 +24,7 @@ import {
   computeUtilizationPct,
   generateFinOpsRecommendations,
   pickCheapestEconomyModel,
+  resolveModelAlias,
   simulateWhatIfScenario,
   type AdminApiToken,
   type ChargebackReportResponse,
@@ -263,9 +264,35 @@ describe('OpsSettings clean defaults, defaultDowngradeModelId & guardrail thresh
 
 describe('Pricing catalog compatibility, utilization math & hasFallbackPricing contracts', () => {
   it('preserves canonical catalog exports and accurate computeUtilizationPct for uncapped vs frozen policies', () => {
-    assert.equal(DEFAULT_MODEL_CATALOG.length, 11);
-    assert.equal(DEFAULT_1P_MODEL_CATALOG.length, 4);
-    assert.equal(Object.keys(DEFAULT_MODEL_PRICING_MAP).length, 11);
+    assert.equal(DEFAULT_MODEL_CATALOG.length, 12);
+    assert.equal(DEFAULT_1P_MODEL_CATALOG.length, 5);
+    assert.equal(Object.keys(DEFAULT_MODEL_PRICING_MAP).length, 12);
+
+    const helium = DEFAULT_MODEL_PRICING_MAP['gemini-helium'];
+    assert.ok(helium);
+    assert.equal(helium.displayName, 'Gemini Helium');
+    assert.equal(helium.provider, 'google');
+    assert.equal(helium.tier, 'flash');
+    assert.equal(helium.inputUsdPer1m, 1.5);
+    assert.equal(helium.outputUsdPer1m, 7.5);
+    assert.equal(helium.cachedInputUsdPer1m, 0.075);
+    assert.equal(helium.thinkingOutputUsdPer1m, 7.5);
+    for (const alias of [
+      'gemini-helium',
+      'gemini-helium-low',
+      'gemini-helium-medium',
+      'gemini-helium-high',
+      'gemini-helium-xhigh',
+      'gemini-4-helium',
+      'gemini-4-helium-low',
+      'gemini-4-helium-medium',
+      'gemini-4-helium-high',
+      'gemini-4-helium-xhigh',
+      'vertex_ai/gemini-helium',
+      'vertex_ai/gemini-4-helium-xhigh',
+    ]) {
+      assert.equal(resolveModelAlias(alias), 'gemini-helium', `alias ${alias} must resolve to gemini-helium`);
+    }
 
     // Uncapped ($0 sentinel with monthlyUncapped=true) MUST return 0
     assert.equal(computeUtilizationPct(0, 0, true), 0);
