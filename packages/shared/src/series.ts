@@ -22,6 +22,9 @@ export const SERIES_KINDS = [
   'people_spread',
   'prompt_lengths',
   'access_summary',
+  'spend_by_model_day',
+  'alerts_by_day',
+  'topups_by_day',
 ] as const;
 export type SeriesKind = (typeof SERIES_KINDS)[number];
 
@@ -128,6 +131,12 @@ export interface ActivitySeries {
 export interface WeekHours {
   timezone: string;
   grid: number[][];
+  /** Optional 7x24 settled spend (USD) matrix aligned with `grid`. */
+  costGrid?: number[][];
+  /** Optional 7x24 total token volume matrix aligned with `grid`. */
+  tokensGrid?: number[][];
+  /** Optional 7x24 p95 latency (ms) matrix aligned with `grid`. */
+  p95LatencyGrid?: number[][];
 }
 
 /** How spend is spread over people, on a scale where each step is a fixed ratio. */
@@ -141,10 +150,72 @@ export interface PeopleSpread {
   totalUsd: number;
 }
 
+export type PromptLengthBucketId =
+  | 'under_100k'
+  | 'over_100k'
+  | 'le_100k'
+  | '100k_200k'
+  | '200k_272k'
+  | 'gt_272k';
+
+export interface PromptLengthBucket {
+  id: PromptLengthBucketId;
+  label: string;
+  requests: number;
+  costUsd: number;
+  surchargeUsd?: number;
+}
+
+export interface PromptLengthGranularBucket {
+  id: 'le_100k' | '100k_200k' | '200k_272k' | 'gt_272k';
+  label: string;
+  requests: number;
+  costUsd: number;
+  surchargeUsd: number;
+}
+
 export interface PromptLengths {
-  buckets: Array<{ id: 'under_100k' | 'over_100k'; label: string; requests: number; costUsd: number }>;
+  buckets: PromptLengthBucket[];
   /** Requests past the point where a model charges more per token. A part of the buckets above. */
   pastPriceStep: { requests: number; costUsd: number };
+  /** Fine-grained 4-tier prompt-length buckets with long-context surcharges. */
+  granularBuckets?: PromptLengthGranularBucket[];
+}
+
+export interface SpendByModelDayModelRow {
+  modelId: string;
+  displayName: string;
+  provider: string;
+  totalUsd: number;
+  dailyUsd: number[];
+}
+
+export interface SpendByModelDaySeries {
+  days: string[];
+  models: SpendByModelDayModelRow[];
+}
+
+export interface AlertsByDaySeries {
+  days: string[];
+  budgetAlerts: number[];
+  anomalies: number[];
+  totalAlerts: number;
+  totalAnomalies: number;
+  unacknowledgedAlerts: number;
+  openAnomalies: number;
+  byThreshold: Array<{ pct: number; count: number }>;
+}
+
+export interface TopupsByDaySeries {
+  days: string[];
+  approvedCount: number[];
+  deniedCount: number[];
+  pendingCount: number[];
+  requestedUsd: number[];
+  approvedUsd: number[];
+  totalCount: number;
+  statusCounts: Record<string, number>;
+  decisionLatencyBuckets: Array<{ label: string; count: number }>;
 }
 
 export interface AccessSummary {
@@ -173,12 +244,15 @@ export interface SeriesResponse {
   spendByPerson?: PersonSpendRow[];
   vendorsByChild?: ChildVendorRow[];
   spendByModel?: KindSpendRow[];
+  spendByModelDay?: SpendByModelDaySeries;
   spendByApp?: KindSpendRow[];
   outcomesByDay?: OutcomeSeries;
   /** Always the last 24 hours, whatever the period. */
   outcomesByHour?: OutcomeSeries;
   findingsByDay?: FindingSeries;
   activityByDay?: ActivitySeries;
+  alertsByDay?: AlertsByDaySeries;
+  topupsByDay?: TopupsByDaySeries;
   weekHours?: WeekHours;
   peopleSpread?: PeopleSpread;
   promptLengths?: PromptLengths;

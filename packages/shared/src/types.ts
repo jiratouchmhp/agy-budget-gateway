@@ -3818,6 +3818,8 @@ export interface CostCenterBvaRow {
   downgradeSavingsUsd: number;
 }
 
+export type Focus12PricingCategory = 'Standard' | 'Committed' | 'Negotiated';
+
 export interface Focus12Record {
   BillingPeriodStart: string;
   BillingPeriodEnd: string;
@@ -3835,11 +3837,12 @@ export interface Focus12Record {
   ServiceName: 'Vertex AI / Antigravity PAYG';
   SkuId: string;
   SkuPriceId: string;
-  PricingCategory: 'Standard';
+  PricingCategory: Focus12PricingCategory;
   PricingUnit: '1M Tokens';
   PricingQuantity: number;
   ListUnitPrice: number;
   ListCost: number;
+  ContractedCost?: number;
   EffectiveCost: number;
   BilledCost: number;
   BillingCurrency: 'USD';
@@ -4011,6 +4014,9 @@ export interface ToolUsageEvent {
   generatorInvocations: number | null;
   programmingLanguage: string | null;
   terminationReason: string | null;
+  repoSlug?: string | null;
+  projectTag?: string | null;
+  workflowType?: string | null;
 }
 
 export interface ToolLeaderboardRow {
@@ -4473,6 +4479,7 @@ export interface BrokerPersonalUsageResponse {
   topTools: BrokerTopToolItem[];
   recentRequests: BrokerRecentRequestItem[];
   devices: BrokerUsageDeviceItem[];
+  telemetryHealth?: PortalTelemetryHealth;
   links: {
     portalUrl: string;
     topUpUrl: string;
@@ -4529,6 +4536,41 @@ export interface PortalScopeSummary {
   status: UserNode['status'];
 }
 
+export interface PortalRunningTotalSeries {
+  days: string[];
+  cumulativeUsd: number[];
+  dailyUsd: number[];
+  projectedEomUsd: number;
+  monthlyCapUsd: number;
+  downgradeUsd: number | null;
+}
+
+export interface PortalCacheHitPoint {
+  day: string;
+  cacheHitPct: number;
+  requests: number;
+}
+
+export interface PortalRepoSpendRow {
+  repoSlug: string;
+  costUsd: number;
+  requests: number;
+}
+
+export interface PortalWorkflowSpendRow {
+  workflowType: string;
+  costUsd: number;
+  requests: number;
+}
+
+export interface PortalTelemetryHealth {
+  otlpActive: boolean;
+  lastOtlpAt: string | null;
+  lastClientVersion: string | null;
+  lastClientSurface: string | null;
+  lastRepoSlug: string | null;
+}
+
 export interface PortalMeResponse {
   user: UserNode;
   team: PortalScopeSummary & {
@@ -4538,6 +4580,12 @@ export interface PortalMeResponse {
   };
   bu: PortalScopeSummary & { buId: string };
   org: PortalScopeSummary & { orgId: string };
+  periodRange?: string;
+  runningTotal?: PortalRunningTotalSeries;
+  cacheHitSeries?: PortalCacheHitPoint[];
+  byRepo?: PortalRepoSpendRow[];
+  byWorkflow?: PortalWorkflowSpendRow[];
+  telemetryHealth?: PortalTelemetryHealth;
   gatewayPublicHost?: string;
   controlPlaneHost?: string;
   brokerPublicUrl?: string;
@@ -4976,4 +5024,661 @@ export interface PaginatedAdminApiTokensResponse {
   page: number;
   pageSize: number;
   totalPages: number;
+}
+
+// ---------------------------------------------------------------------------
+// (o) Push-Down Deep-Dive Analytics Contracts (10k-User SQL/BigQuery Rollups)
+// ---------------------------------------------------------------------------
+
+/** Canonical push-down query filter shared across all deep-dive analytics queries. */
+export interface DeepDiveFilter {
+  sinceIso: string;
+  untilIso?: string;
+  orgId?: string;
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  provider?: string;
+  modelId?: string;
+  clientSurface?: string;
+  repoSlug?: string;
+  projectTag?: string;
+  workflowType?: string;
+  search?: string;
+  sortBy?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface DeepDiveScopeSummary {
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  clamped?: boolean;
+}
+
+// 1. Sessions Deep-Dive (GET /api/v1/analytics/deep-dive/sessions)
+export interface DeepDiveSessionRow {
+  conversationId: string;
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  orgId: string;
+  buId: string;
+  buName: string;
+  teamId: string;
+  teamName: string;
+  startedAt: string;
+  lastEventAt: string;
+  durationSec: number;
+  turnsCount: number;
+  toolCallCount: number;
+  totalUsd: number;
+  cacheSavingsUsd: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  cacheHitRatePct: number;
+  avgLatencyMs: number | null;
+  p95LatencyMs: number | null;
+  downgradedCount: number;
+  blockedCount: number;
+  errorCount: number;
+  primaryModel: string;
+  modelsUsed: string[];
+  clientSurface: string;
+  repoSlug: string | null;
+  projectTag: string | null;
+  workflowType: FinOpsWorkflowType | string | null;
+  terminationReason?: string | null;
+  sampleTraceId?: string | null;
+}
+
+export interface DeepDiveSessionsResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  sinceIso: string;
+  untilIso?: string | null;
+  scope: DeepDiveScopeSummary;
+  summary: {
+    totalSessions: number;
+    totalTurns: number;
+    totalSpendUsd: number;
+    totalTokens: number;
+    avgCostPerSessionUsd: number;
+    avgTurnsPerSession: number;
+    medianCostPerSessionUsd?: number | null;
+    p95CostPerSessionUsd?: number | null;
+    unattributedRequestsCount?: number;
+  };
+  items: DeepDiveSessionRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+// 2. Attribution Deep-Dive (GET /api/v1/analytics/deep-dive/attribution)
+export type AttributionDimension = 'repo' | 'project' | 'workflow';
+
+export interface DeepDiveAttributionRow {
+  dimension: AttributionDimension;
+  key: string;
+  label: string;
+  isUnattributed: boolean;
+  totalUsd: number;
+  sharePct: number;
+  requestCount: number;
+  sessionCount: number;
+  activeUsersCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  cacheHitRatePct: number;
+  cacheSavingsUsd: number;
+  downgradedCount: number;
+  blockedCount: number;
+  avgCostPerRequestUsd: number;
+  topModel: string | null;
+  topTeamName?: string | null;
+}
+
+export interface DeepDiveWorkflowTrendPoint {
+  date: string;
+  totalUsd: number;
+  interactiveIdeUsd: number;
+  ciAgentUsd: number;
+  backgroundSubagentUsd: number;
+  apiUsd: number;
+  unattributedUsd: number;
+  totalRequests: number;
+  byWorkflow?: Record<string, number>;
+}
+
+export interface DeepDiveAttributionResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  sinceIso: string;
+  untilIso?: string | null;
+  scope: DeepDiveScopeSummary;
+  dimension: AttributionDimension;
+  coverage: {
+    totalRequests: number;
+    totalSpendUsd: number;
+    repoTaggedRequests: number;
+    repoTaggedSpendUsd: number;
+    repoCoveragePct: number;
+    projectTaggedRequests: number;
+    projectTaggedSpendUsd: number;
+    projectCoveragePct: number;
+    workflowTaggedRequests: number;
+    workflowTaggedSpendUsd: number;
+    workflowCoveragePct: number;
+  };
+  byRepo: DeepDiveAttributionRow[];
+  byProject: DeepDiveAttributionRow[];
+  byWorkflow: DeepDiveAttributionRow[];
+  workflowTrend: DeepDiveWorkflowTrendPoint[];
+  items: DeepDiveAttributionRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+// 3. Governance Deep-Dive (GET /api/v1/analytics/deep-dive/governance)
+export interface DowngradeTransitionRow {
+  requestedModel: string;
+  requestedDisplayName?: string;
+  servedModel: string;
+  servedDisplayName?: string;
+  requestCount: number;
+  sharePct: number;
+  uniqueUsers: number;
+  actualUsd: number;
+  estimatedSavingsUsd: number;
+  triggeredScope: EnforcementScope | string | null;
+}
+
+export interface ScopeActionRow {
+  triggeredScope: string;
+  budgetAction: BudgetDecision;
+  requestCount: number;
+  sharePct: number;
+  uniqueUsers: number;
+  totalUsd: number;
+}
+
+export interface ErrorCodeParetoRow {
+  errorCode: string;
+  httpStatus: number | null;
+  count: number;
+  sharePct: number;
+  cumulativePct: number;
+  uniqueUsers: number;
+  topModel: string | null;
+  topSurface?: string | null;
+}
+
+export interface LongContextOffenderRow {
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  buId: string;
+  buName: string;
+  teamId: string;
+  teamName: string;
+  longContextRequests: number;
+  over200kRequests: number;
+  over272kRequests: number;
+  maxInputTokens: number;
+  avgInputTokens: number;
+  totalUsd: number;
+  estimatedSurchargeUsd: number;
+  topModel: string;
+  sampleTraceId?: string | null;
+}
+
+export interface ThresholdBacktestResult {
+  simulatedDailyCapUsd: number | null;
+  simulatedMonthlyCapUsd: number | null;
+  simulatedMaxInputTokens: number | null;
+  simulatedMaxCostPerRequestUsd: number | null;
+  totalRequestsEvaluated: number;
+  totalUsersEvaluated: number;
+  impactedRequestsCount: number;
+  impactedRequestsPct: number;
+  impactedUsersCount: number;
+  impactedUsersPct: number;
+  impactedSpendUsd: number;
+  estimatedSavingsUsd: number;
+  wouldDowngradeUsersCount?: number;
+  wouldBlockUsersCount?: number;
+}
+
+export interface DeepDiveGovernanceResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  sinceIso: string;
+  untilIso?: string | null;
+  scope: DeepDiveScopeSummary;
+  summary: {
+    totalRequests: number;
+    allowCount: number;
+    downgradeCount: number;
+    blockCount: number;
+    errorCount: number;
+    downgradeRatePct: number;
+    blockRatePct: number;
+    estimatedDowngradeSavingsUsd: number;
+    longContextRequests: number;
+    longContextSurchargeUsd: number;
+  };
+  downgradeTransitions: DowngradeTransitionRow[];
+  scopeActions: ScopeActionRow[];
+  errorCodePareto: ErrorCodeParetoRow[];
+  longContextOffenders: LongContextOffenderRow[];
+  thresholdBacktest?: ThresholdBacktestResult | null;
+}
+
+// 4. Reliability & SLO Deep-Dive (GET /api/v1/analytics/deep-dive/reliability)
+export interface SloDailyPoint {
+  date: string;
+  totalRequests: number;
+  successCount: number;
+  clientErrorCount: number;
+  serverErrorCount: number;
+  availabilityPct: number;
+  errorRatePct: number;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  p99LatencyMs: number | null;
+  p50TtftMs: number | null;
+  p95TtftMs: number | null;
+  avgBudgetCheckMs: number | null;
+  avgModelArmorMs: number | null;
+}
+
+export interface ModelReliabilityRow {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider | string;
+  requestCount: number;
+  successCount: number;
+  error4xxCount: number;
+  error5xxCount: number;
+  availabilityPct: number;
+  errorRatePct: number;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  p99LatencyMs: number | null;
+  p50TtftMs: number | null;
+  p95TtftMs: number | null;
+  avgTokensPerSec?: number | null;
+  totalUsd: number;
+}
+
+export interface SurfaceReliabilityRow {
+  clientSurface: string;
+  requestCount: number;
+  uniqueUsers: number;
+  availabilityPct: number;
+  errorRatePct: number;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  p99LatencyMs: number | null;
+  p50TtftMs: number | null;
+  p95TtftMs: number | null;
+  totalUsd: number;
+}
+
+export interface DeepDiveReliabilityResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  sinceIso: string;
+  untilIso?: string | null;
+  scope: DeepDiveScopeSummary;
+  sloTargetPct: number;
+  summary: {
+    totalRequests: number;
+    successCount: number;
+    error4xxCount: number;
+    error5xxCount: number;
+    availabilityPct: number;
+    errorRatePct: number;
+    errorBudgetRemainingPct: number;
+    p50LatencyMs: number | null;
+    p95LatencyMs: number | null;
+    p99LatencyMs: number | null;
+    p50TtftMs: number | null;
+    p95TtftMs: number | null;
+    avgBudgetCheckMs: number | null;
+    p95BudgetCheckMs: number | null;
+    avgModelArmorMs: number | null;
+    p95ModelArmorMs: number | null;
+  };
+  sloDaily: SloDailyPoint[];
+  byModel: ModelReliabilityRow[];
+  bySurface: SurfaceReliabilityRow[];
+  errorCodes?: ErrorCodeParetoRow[];
+}
+
+// 5. Cohort Retention & Seat Breakeven (GET /api/v1/analytics/deep-dive/cohorts)
+export interface CohortRow {
+  cohortKey: string;
+  cohortLabel: string;
+  cohortSize: number;
+  activeCounts: number[];
+  retentionPct: number[];
+  avgSpendUsd: number;
+  totalSpendUsd: number;
+}
+
+export interface StickinessPoint {
+  date: string;
+  dau: number;
+  wau: number;
+  mau: number;
+  dauMauRatioPct: number;
+  dauWauRatioPct: number;
+}
+
+export interface SeatBreakevenBin {
+  id: string;
+  label: string;
+  minUsd: number;
+  maxUsd: number | null;
+  userCount: number;
+  userSharePct: number;
+  totalSpendUsd: number;
+  isBelowSeatPrice: boolean;
+}
+
+export interface CohortRetentionResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  sinceIso: string;
+  untilIso?: string | null;
+  scope: DeepDiveScopeSummary;
+  granularity: 'week' | 'month';
+  seatBenchmarkUsd: number;
+  summary: {
+    provisionedUsers: number;
+    activeUsers: number;
+    avgDau: number;
+    avgWau: number;
+    mau: number;
+    stickinessPct: number;
+    usersBelowSeatBreakeven: number;
+    usersAboveSeatBreakeven: number;
+    paygVsSeatSavingsUsd: number;
+    medianRetentionPeriod1Pct: number | null;
+  };
+  cohorts: CohortRow[];
+  stickiness: StickinessPoint[];
+  seatBreakevenBins: SeatBreakevenBin[];
+}
+
+// 6. Budget Runway Deep-Dive (GET /api/v1/analytics/deep-dive/runway)
+export type BudgetRunwayRisk = 'exhausted' | 'critical' | 'warning' | 'healthy' | 'uncapped';
+
+export interface BudgetRunwayRow {
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  parentId: string | null;
+  parentName?: string | null;
+  costCenter?: string | null;
+  mtdSpendUsd: number;
+  baseLimitUsd: number;
+  activeTopupUsd: number;
+  effectiveLimitUsd: number;
+  monthlyUncapped: boolean;
+  utilizationPct: number;
+  downgradePct: number;
+  hardStopPct: number;
+  enforcementMode: BudgetEnforcementMode;
+  status: BudgetStatus;
+  risk: BudgetRunwayRisk;
+  dailyBurnRateUsd: number;
+  trailing7dBurnRateUsd: number;
+  remainingUsd: number | null;
+  projectedEomUsd: number;
+  projectedOverrunUsd: number;
+  daysToDowngrade: number | null;
+  daysToHardStop: number | null;
+  projectedDowngradeDate: string | null;
+  projectedHardStopDate: string | null;
+  activeUsersCount: number;
+  requestCount: number;
+}
+
+export interface BudgetRunwayResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  billingMonth: string;
+  daysElapsed: number;
+  daysRemaining: number;
+  daysInMonth: number;
+  scope: DeepDiveScopeSummary;
+  targetScopeType: ScopeType;
+  summary: {
+    totalScopes: number;
+    exhaustedCount: number;
+    criticalCount: number;
+    warningCount: number;
+    healthyCount: number;
+    uncappedCount: number;
+    totalMtdSpendUsd: number;
+    totalEffectiveLimitUsd: number;
+    totalProjectedEomUsd: number;
+    totalProjectedOverrunUsd: number;
+  };
+  items: BudgetRunwayRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+// 7. Side-by-Side Scope Comparison (GET /api/v1/analytics/deep-dive/compare)
+export interface CompareScopeScorecard {
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  costCenter: string | null;
+  totalUsd: number;
+  effectiveLimitUsd: number | null;
+  monthlyUncapped?: boolean;
+  utilizationPct: number | null;
+  requestCount: number;
+  activeUsersCount: number;
+  provisionedUsersCount: number;
+  adoptionRatePct: number;
+  avgCostPerActiveUserUsd: number;
+  avgCostPerRequestUsd: number;
+  totalTokens: number;
+  blendedUsdPer1mTokens: number;
+  cacheHitRatePct: number;
+  cacheSavingsUsd: number;
+  thinkingCostSharePct: number;
+  frontierSharePct: number;
+  downgradedCount: number;
+  blockedCount: number;
+  errorRatePct: number;
+  p95LatencyMs: number | null;
+  topModel: string | null;
+}
+
+export interface CompareScopeSeries {
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  dailyUsd: number[];
+  dailyRequests: number[];
+  dailyActiveUsers: number[];
+  dailyCacheHitPct: number[];
+}
+
+export interface CompareScopesResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  sinceIso: string;
+  untilIso?: string | null;
+  days: string[];
+  scorecards: CompareScopeScorecard[];
+  series: CompareScopeSeries[];
+}
+
+// 8. Tool & Agent Deep-Dive Diagnostics (GET /api/v1/analytics/tools/deep-dive)
+export interface McpQuadrantPoint {
+  mcpServer: string;
+  invocations: number;
+  uniqueUsers: number;
+  distinctTools: number;
+  errorCount: number;
+  errorRatePct: number;
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  avgResultEstTokens: number;
+  totalResultEstTokens: number;
+  attributedUsd: number;
+  quadrant: 'high_value' | 'noisy_bottleneck' | 'niche_reliable' | 'watch_list';
+}
+
+export interface ToolErrorCodeRow {
+  errorCode: string;
+  toolName: string;
+  toolCategory: ToolCategory;
+  mcpServer: string | null;
+  status: ToolExecutionStatus;
+  count: number;
+  sharePct: number;
+  uniqueUsers: number;
+  lastSeenAt: string | null;
+}
+
+export interface ToolRetryLoopRow {
+  conversationId: string;
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  teamId: string;
+  teamName: string;
+  toolName: string;
+  mcpServer: string | null;
+  attempts: number;
+  errorCount: number;
+  errorRatePct: number;
+  firstTs: string;
+  lastTs: string;
+  attributedUsd: number;
+  resultEstTokens: number;
+}
+
+export interface ToolSchemaBloatRow {
+  groupKey: string;
+  label: string;
+  groupType: 'surface' | 'model' | 'team' | 'user' | 'mcp_server';
+  requestCount: number;
+  avgDeclaredTools: number;
+  maxDeclaredTools: number;
+  avgSchemaEstTokens: number;
+  p95SchemaEstTokens: number | null;
+  totalSchemaEstTokens: number;
+  estimatedSchemaTaxUsd: number;
+}
+
+export interface LanguageUsageRow {
+  language: string;
+  invocations: number;
+  sharePct: number;
+  uniqueUsers: number;
+  errorCount: number;
+  errorRatePct: number;
+  attributedUsd: number;
+  avgDurationMs: number | null;
+}
+
+export interface TerminationReasonRow {
+  terminationReason: string;
+  turnCount: number;
+  sharePct: number;
+  uniqueUsers: number;
+  avgGeneratorInvocations: number | null;
+  avgDurationMs: number | null;
+  attributedUsd: number;
+}
+
+export interface ModelToolMatrixCell {
+  modelId: string;
+  displayName?: string;
+  toolCategory: ToolCategory;
+  toolName?: string | null;
+  invocations: number;
+  errorCount: number;
+  errorRatePct: number;
+  avgDurationMs: number | null;
+  attributedUsd: number;
+}
+
+export interface ClientTelemetryCoverage {
+  totalActiveToolUsers: number;
+  gatewayWireUsers: number;
+  clientOtlpUsers: number;
+  otlpUserCoveragePct: number;
+  gatewayWireEvents: number;
+  clientOtlpEvents: number;
+  deduplicatedEvents: number;
+  coalesceOverlapPct: number;
+  bySurface: Array<{
+    clientSurface: string;
+    clientVersion: string;
+    gatewayWireEvents: number;
+    clientOtlpEvents: number;
+    uniqueUsers: number;
+    otlpCoveragePct: number;
+  }>;
+}
+
+export interface ToolDeepDiveDiagnosticsResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  sinceIso: string;
+  untilIso?: string | null;
+  scope: DeepDiveScopeSummary;
+  coverage: ClientTelemetryCoverage;
+  mcpQuadrant: McpQuadrantPoint[];
+  toolErrorCodes: ToolErrorCodeRow[];
+  retryLoops: ToolRetryLoopRow[];
+  schemaBloat: ToolSchemaBloatRow[];
+  languageUsage: LanguageUsageRow[];
+  terminationReasons: TerminationReasonRow[];
+  modelToolMatrix: ModelToolMatrixCell[];
 }

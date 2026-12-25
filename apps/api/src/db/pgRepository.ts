@@ -107,6 +107,12 @@ import {
   type UpdateOrgInput,
   type UpdatePartnerFederationInput,
   type UpdateServiceAccountInput,
+  type AlertsByDaySeries,
+  type AttributionDimension,
+  type DeepDiveFilter,
+  type PromptLengths,
+  type SpendByModelDaySeries,
+  type TopupsByDaySeries,
   type UpdateTeamInput,
   type UpdateUserInput,
   type UnmappedUserPolicy,
@@ -121,6 +127,7 @@ import {
   type UserStatus,
   type UserStatusSource,
   clientSurfaceSpellings,
+  resolveModelAlias,
   type AdminChangeKind,
 } from '@agy/shared';
 import {
@@ -186,21 +193,37 @@ import {
 import {
   adminChangeKindClause,
   adminChangesQuery,
+  alertsByDayQuery,
+  anomaliesByDayQuery,
+  buildAlertsByDaySeries,
+  buildPromptLengthsFromGroups,
+  buildSpendByModelDaySeries,
+  buildTopupsByDaySeries,
   mapAdminChangeGroup,
   findingsQuery,
   outcomesQuery,
+  promptLengthsQuery,
   recordStampsQuery,
+  spendByModelDayQuery,
   spendGroupsQuery,
+  toAlertDayThresholdRows,
+  toAnomalyDayRows,
   toFindingGroups,
   toOutcomeGroups,
+  toPromptLengthGroups,
   toSpendGroups,
+  toTopupDayStatusRows,
+  toTopupDecisionLatencyRows,
   toWeekHours,
+  topupDecisionLatencyQuery,
+  topupsByDayQuery,
   weekHoursQuery,
   type FindingFilter,
   type FindingGroupRow,
   type OutcomeGroupRow,
   type OutcomeGrouping,
   type ActiveDeviceGroup,
+  type PromptLengthGroupRow,
   type RecordStamp,
   type RecordStampSource,
   type SeriesDialect,
@@ -212,6 +235,33 @@ import {
   APP_KEY_SQL,
   type AdminChangeGroupRow,
 } from './seriesQueries.js';
+import {
+  POSTGRES_DEEP_DIVE_DIALECT,
+  runDeepDiveAttribution,
+  runDeepDiveCohorts,
+  runDeepDiveCompare,
+  runDeepDiveGovernance,
+  runDeepDiveReliability,
+  runDeepDiveRunway,
+  runDeepDiveSessions,
+  runGatewaySloSummary,
+  runPersonalDeepDive,
+  runToolDeepDiveDiagnostics,
+  type DeepDiveAttributionData,
+  type DeepDiveCohortsData,
+  type DeepDiveCompareData,
+  type DeepDiveDbAdapter,
+  type DeepDiveGovernanceData,
+  type DeepDiveReliabilityData,
+  type DeepDiveRunwayData,
+  type DeepDiveRunwayOptions,
+  type DeepDiveSessionsData,
+  type ExtendedGatewaySloSummary,
+  type GatewaySloScopeOptions,
+  type GovernanceBacktestOptions,
+  type PersonalDeepDiveResult,
+  type ToolDeepDiveDiagnosticsData,
+} from './deepDiveQueries.js';
 
 type PgRow = Record<string, unknown>;
 
@@ -670,6 +720,13 @@ const POSTGRES_SERIES: SeriesDialect = {
   protectedRequest: PROTECTED_REQUEST_SQL,
   percentile: (column, pct) => `PERCENTILE_DISC(${pct / 100}) WITHIN GROUP (ORDER BY ${column})`,
   contains: (col, needle) => `POSITION(${needle} IN ${col}) > 0`,
+  providerClause: (provider, addParam) =>
+    `LOWER(COALESCE(provider, '')) = ${addParam(provider.trim().toLowerCase())}`,
+  localDayForColumn: (columnSql, timeZone, sinceIso) =>
+    POSTGRES_DEEP_DIVE_DIALECT.localDay(columnSql, timeZone, sinceIso),
+  boolFalse: (col) => `COALESCE(${col}, FALSE) = FALSE`,
+  hoursBetween: (startCol, endCol) =>
+    `EXTRACT(EPOCH FROM (${endCol} - ${startCol}))::double precision / 3600.0`,
 };
 
 function mapOpsRow(r: PgRow): OpsSettings {
@@ -1093,6 +1150,17 @@ function mapFinOpsRow(r: PgRow): FinOpsEvent {
     cacheSavingsUsd: toNum(r.cache_savings_usd),
     latencyMs: toNum(r.latency_ms),
     httpStatus: toNum(r.http_status),
+    authMethod: toNullStr(r.auth_method),
+    errorCode: toNullStr(r.error_code),
+    ttftMs: r.ttft_ms !== undefined && r.ttft_ms !== null ? toNum(r.ttft_ms) : null,
+    budgetCheckMs:
+      r.budget_check_ms !== undefined && r.budget_check_ms !== null
+        ? toNum(r.budget_check_ms)
+        : null,
+    modelArmorMs:
+      r.model_armor_ms !== undefined && r.model_armor_ms !== null
+        ? toNum(r.model_armor_ms)
+        : null,
     toolCallCount: r.tool_call_count !== undefined && r.tool_call_count !== null ? toNum(r.tool_call_count) : null,
     toolNames: r.tool_names_json ? parseJson<string[]>(r.tool_names_json, []) : undefined,
     declaredToolCount:
@@ -1160,6 +1228,9 @@ function mapToolUsageRow(r: PgRow): ToolUsageEvent {
         : null,
     programmingLanguage: toNullStr(r.programming_language),
     terminationReason: toNullStr(r.termination_reason),
+    repoSlug: toNullStr(r.repo_slug),
+    projectTag: toNullStr(r.project_tag),
+    workflowType: toNullStr(r.workflow_type),
   };
 }
 
@@ -2478,6 +2549,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         cache_savings_usd    NUMERIC(14, 6) NOT NULL DEFAULT 0,
         latency_ms           INT NOT NULL DEFAULT 0,
         http_status          INT NOT NULL DEFAULT 200,
+        auth_method          TEXT,
+        error_code           TEXT,
+        ttft_ms              INTEGER,
+        budget_check_ms      INTEGER,
+        model_armor_ms       INTEGER,
         tool_call_count      INT NOT NULL DEFAULT 0,
         tool_names_json      TEXT,
         declared_tool_count  INT,
@@ -2487,6 +2563,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         workflow_type        TEXT,
         conversation_id      TEXT
       );
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS auth_method TEXT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS error_code TEXT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS ttft_ms INTEGER;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS budget_check_ms INTEGER;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS model_armor_ms INTEGER;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_call_count INT NOT NULL DEFAULT 0;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_names_json TEXT;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS declared_tool_count INT;
@@ -2531,8 +2612,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         attributed_usd          NUMERIC(14, 6),
         generator_invocations   INT,
         programming_language    TEXT,
-        termination_reason      TEXT
+        termination_reason      TEXT,
+        repo_slug               TEXT,
+        project_tag             TEXT,
+        workflow_type           TEXT
       );
+      ALTER TABLE tool_usage_events ADD COLUMN IF NOT EXISTS repo_slug TEXT;
+      ALTER TABLE tool_usage_events ADD COLUMN IF NOT EXISTS project_tag TEXT;
+      ALTER TABLE tool_usage_events ADD COLUMN IF NOT EXISTS workflow_type TEXT;
 
       CREATE TABLE IF NOT EXISTS soc_audit_events (
         audit_id                TEXT PRIMARY KEY,
@@ -2812,6 +2899,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_soc_bu_ts ON soc_audit_events (bu_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_soc_trace_id ON soc_audit_events (trace_id);
       CREATE INDEX IF NOT EXISTS idx_pg_soc_request_id ON soc_audit_events (request_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_model_ts ON finops_events (served_model, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_provider_ts ON finops_events (provider, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_downgrade_ts ON finops_events (was_downgraded, event_ts DESC) WHERE was_downgraded = TRUE;
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_action_scope_ts ON finops_events (budget_action, triggered_scope, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_status_ts ON finops_events (http_status, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_workflow_ts ON finops_events (workflow_type, event_ts DESC) WHERE workflow_type IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_surface_ts ON finops_events (client_surface, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_long_context_ts ON finops_events (input_tokens DESC, event_ts DESC) WHERE input_tokens >= 100000;
+      CREATE INDEX IF NOT EXISTS idx_pg_tools_user_ts ON tool_usage_events (user_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_tools_kind_status_ts ON tool_usage_events (event_kind, status, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_tools_mcp_ts ON tool_usage_events (mcp_server, event_ts DESC) WHERE mcp_server IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_tools_name_ts ON tool_usage_events (tool_name, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_tools_conv_ts ON tool_usage_events (conversation_id, event_ts DESC) WHERE conversation_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_tools_lang_ts ON tool_usage_events (programming_language, event_ts DESC) WHERE programming_language IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_soc_team_ts ON soc_audit_events (team_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_soc_verdict_ts ON soc_audit_events (model_armor_verdict, event_ts DESC);
     `;
       const lockClient = this.bootstrapLockClient.getStore();
       if (lockClient) {
@@ -6814,12 +6917,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          provider, budget_action, triggered_scope, was_downgraded,
          input_tokens, cached_input_tokens, output_tokens, thinking_tokens,
          cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status,
+         auth_method, error_code, ttft_ms, budget_check_ms, model_armor_ms,
          tool_call_count, tool_names_json, declared_tool_count, tool_schema_est_tokens,
          repo_slug, project_tag, workflow_type, conversation_id
        ) VALUES (
          $1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10, $11, $12,
          $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25,
-         $26, $27, $28, $29, $30, $31, $32, $33
+         $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38
        )`,
       [
         event.eventId,
@@ -6847,6 +6951,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         event.cacheSavingsUsd,
         event.latencyMs,
         event.httpStatus,
+        toTrimmedNull(event.authMethod),
+        toTrimmedNull(event.errorCode),
+        event.ttftMs ?? null,
+        event.budgetCheckMs ?? null,
+        event.modelArmorMs ?? null,
         event.toolCallCount ?? 0,
         event.toolNames ? JSON.stringify(event.toolNames) : null,
         event.declaredToolCount ?? null,
@@ -6859,10 +6968,24 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     );
   }
 
+  public async getEventByTraceId(traceId: string): Promise<FinOpsEvent | null> {
+    const trimmed = traceId.trim();
+    if (!trimmed) return null;
+    const res = await this.query(
+      `SELECT * FROM finops_events
+       WHERE trace_id = $1 OR request_id = $1
+       ORDER BY event_ts DESC
+       LIMIT 1`,
+      [trimmed],
+    );
+    return res.rows[0] ? mapFinOpsRow(res.rows[0]) : null;
+  }
+
   public async listFinOpsEvents(filter?: {
     buId?: string;
     teamId?: string;
     userId?: string;
+    provider?: string;
     modelId?: string;
     budgetAction?: BudgetDecision;
     httpStatusClass?: FinOpsStatusClass;
@@ -6891,6 +7014,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.userId) {
       params.push(filter.userId);
       clauses.push(`user_id = $${params.length}`);
+    }
+    if (filter?.provider && filter.provider.trim() && filter.provider.trim().toLowerCase() !== 'all') {
+      params.push(filter.provider.trim().toLowerCase());
+      clauses.push(`LOWER(COALESCE(provider, '')) = $${params.length}`);
     }
     if (filter?.modelId) {
       params.push(filter.modelId);
@@ -7186,6 +7313,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
     if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
     if (filter.userId) clauses.push(`user_id = ${addParam(filter.userId)}`);
+    if (filter.provider && filter.provider.trim() && filter.provider.trim().toLowerCase() !== 'all') {
+      clauses.push(`LOWER(COALESCE(provider, '')) = ${addParam(filter.provider.trim().toLowerCase())}`);
+    }
     if (filter.modelId) {
       const p = addParam(filter.modelId);
       clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
@@ -7193,6 +7323,30 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter.clientSurface) {
       clauses.push(
         `${APP_KEY_SQL} IN (${clientSurfaceSpellings(filter.clientSurface).map((s) => addParam(s)).join(', ')})`,
+      );
+    }
+    if (filter.repoSlug && filter.repoSlug.trim() && filter.repoSlug.trim().toLowerCase() !== 'all') {
+      const repo = filter.repoSlug.trim();
+      clauses.push(
+        repo === 'unattributed'
+          ? "(repo_slug IS NULL OR TRIM(repo_slug) = '')"
+          : `repo_slug = ${addParam(repo)}`,
+      );
+    }
+    if (filter.projectTag && filter.projectTag.trim() && filter.projectTag.trim().toLowerCase() !== 'all') {
+      const proj = filter.projectTag.trim();
+      clauses.push(
+        proj === 'unattributed'
+          ? "(project_tag IS NULL OR TRIM(project_tag) = '')"
+          : `project_tag = ${addParam(proj)}`,
+      );
+    }
+    if (filter.workflowType && filter.workflowType.trim() && filter.workflowType.trim().toLowerCase() !== 'all') {
+      const wf = filter.workflowType.trim();
+      clauses.push(
+        wf === 'unattributed'
+          ? "(workflow_type IS NULL OR TRIM(workflow_type) = '')"
+          : `workflow_type = ${addParam(wf)}`,
       );
     }
 
@@ -7498,6 +7652,74 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async getWeekHours(filter: SeriesFilter, timeZone?: string): Promise<WeekHourRow[]> {
     return toWeekHours(
       await this.runSeries(weekHoursQuery(POSTGRES_SERIES, 'finops_events', filter, timeZone)),
+    );
+  }
+
+  public async getPromptLengthGroups(filter: SeriesFilter): Promise<PromptLengthGroupRow[]> {
+    return toPromptLengthGroups(
+      await this.runSeries(promptLengthsQuery(POSTGRES_SERIES, 'finops_events', filter)),
+    );
+  }
+
+  public async getPromptLengths(filter: SeriesFilter): Promise<PromptLengths> {
+    const [groups, models] = await Promise.all([
+      this.getPromptLengthGroups(filter),
+      this.listModels(),
+    ]);
+    const catalogById = new Map<string, ModelCatalogEntry>();
+    for (const m of models) {
+      catalogById.set(m.modelId, m);
+      catalogById.set(resolveModelAlias(m.modelId), m);
+    }
+    return buildPromptLengthsFromGroups(groups, catalogById);
+  }
+
+  public async getSpendByModelDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<SpendByModelDaySeries> {
+    const [rawRows, models] = await Promise.all([
+      this.runSeries(spendByModelDayQuery(POSTGRES_SERIES, 'finops_events', filter, timeZone)),
+      this.listModels(),
+    ]);
+    const catalogById = new Map<string, ModelCatalogEntry>();
+    for (const m of models) {
+      catalogById.set(m.modelId, m);
+      catalogById.set(resolveModelAlias(m.modelId), m);
+    }
+    return buildSpendByModelDaySeries(toSpendGroups(rawRows), days, catalogById);
+  }
+
+  public async getAlertsByDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<AlertsByDaySeries> {
+    const [rawAlerts, rawAnomalies] = await Promise.all([
+      this.runSeries(alertsByDayQuery(POSTGRES_SERIES, filter, timeZone)),
+      this.runSeries(anomaliesByDayQuery(POSTGRES_SERIES, filter, timeZone)),
+    ]);
+    return buildAlertsByDaySeries(
+      toAlertDayThresholdRows(rawAlerts),
+      toAnomalyDayRows(rawAnomalies),
+      days,
+    );
+  }
+
+  public async getTopupsByDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<TopupsByDaySeries> {
+    const [rawDays, rawLatency] = await Promise.all([
+      this.runSeries(topupsByDayQuery(POSTGRES_SERIES, filter, timeZone)),
+      this.runSeries(topupDecisionLatencyQuery(POSTGRES_SERIES, filter)),
+    ]);
+    return buildTopupsByDaySeries(
+      toTopupDayStatusRows(rawDays),
+      toTopupDecisionLatencyRows(rawLatency),
+      days,
     );
   }
 
@@ -8512,7 +8734,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          tool_name, tool_category, mcp_server, step_type, status, error_code,
          duration_ms, arg_bytes, result_bytes, result_est_tokens,
          declared_tool_count, tool_schema_est_tokens, attributed_usd,
-         generator_invocations, programming_language, termination_reason
+         generator_invocations, programming_language, termination_reason,
+         repo_slug, project_tag, workflow_type
        ) VALUES (
          $1, $2::timestamptz, $3, $4,
          $5, $6, $7, $8, $9, $10,
@@ -8521,7 +8744,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          $20, $21, $22, $23, $24, $25,
          $26, $27, $28, $29,
          $30, $31, $32,
-         $33, $34, $35
+         $33, $34, $35,
+         $36, $37, $38
        ) ON CONFLICT (event_id) DO NOTHING`,
       [
         event.eventId,
@@ -8559,6 +8783,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         event.generatorInvocations,
         event.programmingLanguage,
         event.terminationReason,
+        toTrimmedNull(event.repoSlug),
+        toTrimmedNull(event.projectTag),
+        toTrimmedNull(event.workflowType),
       ],
     );
   }
@@ -8603,11 +8830,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.status) add('status =', filter.status);
     if (filter?.telemetrySource) add('telemetry_source =', filter.telemetrySource);
     if (filter?.eventKind) add('event_kind =', filter.eventKind);
+    if (filter?.repoSlug) add('repo_slug =', filter.repoSlug);
+    if (filter?.projectTag) add('project_tag =', filter.projectTag);
+    if (filter?.workflowType) add('workflow_type =', filter.workflowType);
     if (filter?.search) {
       params.push(`%${filter.search.toLowerCase()}%`);
       const p = `$${params.length}`;
       clauses.push(
-        `(LOWER(tool_name) LIKE ${p} OR LOWER(COALESCE(mcp_server, '')) LIKE ${p} OR LOWER(user_email) LIKE ${p} OR LOWER(COALESCE(trace_id, '')) LIKE ${p} OR LOWER(COALESCE(error_code, '')) LIKE ${p})`,
+        `(LOWER(tool_name) LIKE ${p} OR LOWER(COALESCE(mcp_server, '')) LIKE ${p} OR LOWER(user_email) LIKE ${p} OR LOWER(COALESCE(trace_id, '')) LIKE ${p} OR LOWER(COALESCE(error_code, '')) LIKE ${p} OR LOWER(COALESCE(repo_slug, '')) LIKE ${p})`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -8627,12 +8857,121 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     };
   }
 
+  public async listToolUsageEventsForRange(
+    filter: ToolUsageQueryFilter,
+  ): Promise<ToolUsageEvent[]> {
+    const res = await this.listToolUsageEvents({
+      ...filter,
+      limit: Math.min(25_000, filter.limit ?? 20_000),
+      offset: filter.offset ?? 0,
+    });
+    return res.events;
+  }
+
   public async getToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]> {
     const res = await this.query(
       'SELECT * FROM tool_usage_events WHERE trace_id = $1 ORDER BY event_ts ASC LIMIT 200',
       [traceId],
     );
     return res.rows.map(mapToolUsageRow);
+  }
+
+  public async listToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]> {
+    return this.getToolUsageEventsByTraceId(traceId);
+  }
+
+  // Push-Down Deep-Dive Analytics & Gateway SLO Fallback
+  private deepDiveAdapter(): DeepDiveDbAdapter {
+    return {
+      dialect: POSTGRES_DEEP_DIVE_DIALECT,
+      query: async (sql, params) => {
+        const res = await this.query(sql, [...params]);
+        return res.rows;
+      },
+      listModels: () => this.listModels(),
+      listOrganizations: () => this.listOrganizations(),
+      listBusinessUnits: () => this.listBusinessUnits(),
+      listTeams: () => this.listTeams(),
+      listBudgetPolicies: () => this.listBudgetPolicies(),
+    };
+  }
+
+  public async getGatewaySloSummary(
+    sinceIso: string,
+    scopeOrWindowHours?: number | GatewaySloScopeOptions,
+  ): Promise<ExtendedGatewaySloSummary> {
+    return runGatewaySloSummary(this.deepDiveAdapter(), sinceIso, scopeOrWindowHours);
+  }
+
+  public async getDeepDiveSessions(
+    filter: DeepDiveFilter,
+    _timeZone?: string,
+  ): Promise<DeepDiveSessionsData> {
+    return runDeepDiveSessions(this.deepDiveAdapter(), filter);
+  }
+
+  public async getDeepDiveAttribution(
+    filter: DeepDiveFilter & { dimension?: AttributionDimension },
+    timeZone?: string,
+  ): Promise<DeepDiveAttributionData> {
+    return runDeepDiveAttribution(this.deepDiveAdapter(), filter, timeZone);
+  }
+
+  public async getDeepDiveGovernance(
+    filter: DeepDiveFilter,
+    backtestThresholds?: GovernanceBacktestOptions | null,
+    timeZone?: string,
+  ): Promise<DeepDiveGovernanceData> {
+    return runDeepDiveGovernance(this.deepDiveAdapter(), filter, backtestThresholds, timeZone);
+  }
+
+  public async getDeepDiveReliability(
+    filter: DeepDiveFilter,
+    timeZone?: string,
+    sloTargetPct?: number,
+  ): Promise<DeepDiveReliabilityData> {
+    return runDeepDiveReliability(this.deepDiveAdapter(), filter, timeZone, sloTargetPct);
+  }
+
+  public async getDeepDiveCohorts(
+    filter: DeepDiveFilter,
+    seatPriceUsd?: number,
+    options?: { granularity?: 'week' | 'month'; timeZone?: string },
+  ): Promise<DeepDiveCohortsData> {
+    return runDeepDiveCohorts(this.deepDiveAdapter(), filter, seatPriceUsd, options);
+  }
+
+  public async getDeepDiveRunway(
+    filter: DeepDiveFilter & DeepDiveRunwayOptions,
+    _timeZone?: string,
+  ): Promise<DeepDiveRunwayData> {
+    return runDeepDiveRunway(this.deepDiveAdapter(), filter);
+  }
+
+  public async getDeepDiveCompare(
+    filter: DeepDiveFilter,
+    scopeType: ScopeType,
+    scopeIds: readonly string[],
+    months?: number,
+    timeZone?: string,
+  ): Promise<DeepDiveCompareData> {
+    return runDeepDiveCompare(this.deepDiveAdapter(), filter, scopeType, scopeIds, months, timeZone);
+  }
+
+  public async getToolDeepDiveDiagnostics(
+    filter: DeepDiveFilter,
+    _timeZone?: string,
+  ): Promise<ToolDeepDiveDiagnosticsData> {
+    return runToolDeepDiveDiagnostics(this.deepDiveAdapter(), filter);
+  }
+
+  public async getPersonalDeepDive(
+    userId: string,
+    sinceIso: string,
+    untilIso?: string,
+    timeZone?: string,
+  ): Promise<PersonalDeepDiveResult> {
+    return runPersonalDeepDive(this.deepDiveAdapter(), userId, sinceIso, untilIso, timeZone);
   }
 
   public async getInferenceToolTokenSummary(filter: {

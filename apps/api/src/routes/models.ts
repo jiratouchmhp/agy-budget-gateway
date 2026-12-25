@@ -4572,68 +4572,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     }
   };
 
-  const computeLocalSqlSlo24h = async (since24hIso: string): Promise<ExtendedGatewaySloSummary> => {
-    const sqlRes = await services.repo.listFinOpsEvents({ limit: 5_000, fromIso: since24hIso });
-    const recent = sqlRes.events.filter((e) => e.eventTs >= since24hIso);
-    const latencies = recent.map((e) => e.latencyMs).filter((ms) => ms > 0);
-    const ttfts = recent
-      .map((e) => e.ttftMs)
-      .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
-    const budgetChecks = recent
-      .map((e) => e.budgetCheckMs)
-      .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
-    const armorChecks = recent
-      .map((e) => e.modelArmorMs)
-      .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
-    const successCount = recent.filter((e) => e.httpStatus >= 200 && e.httpStatus < 300).length;
-    const error5xxCount = recent.filter((e) => e.httpStatus >= 500).length;
-    // The gateway marks every refusal as BLOCK, also those with status 403, 400 and 503.
-    const budgetBlock429Count = recent.filter(
-      (e) => e.httpStatus === 429 || (e.budgetAction === 'BLOCK' && e.httpStatus < 400),
-    ).length;
-    const policyBlock403Count = recent.filter((e) => e.httpStatus === 403).length;
-    const modelArmorBlock400Count = recent.filter((e) => e.httpStatus === 400).length;
-    const availabilityPct =
-      recent.length > 0
-        ? Number((((recent.length - error5xxCount) / recent.length) * 100).toFixed(2))
-        : 100;
-    const success2xxSharePct =
-      recent.length > 0 ? Number(((successCount / recent.length) * 100).toFixed(2)) : 100;
-    const governanceBlocksCount =
-      budgetBlock429Count + policyBlock403Count + modelArmorBlock400Count;
-    const authMethodCounts: Record<string, number> = {};
-    for (const ev of recent) {
-      const k = ev.authMethod || 'virtual_key';
-      authMethodCounts[k] = (authMethodCounts[k] ?? 0) + 1;
-    }
-    return {
-      windowHours: 24,
-      totalRequests: recent.length,
-      successCount,
-      successRatePct: availabilityPct,
-      availabilityPct,
-      success2xxSharePct,
-      governanceBlocksCount,
-      error5xxCount,
-      budgetBlock429Count,
-      policyBlock403Count,
-      modelArmorBlock400Count,
-      downgradeCount: recent.filter((e) => e.budgetAction === 'DOWNGRADE').length,
-      p50LatencyMs: computePercentile(latencies, 50),
-      p95LatencyMs: computePercentile(latencies, 95),
-      p50TtftMs: computePercentile(ttfts, 50),
-      p95TtftMs: computePercentile(ttfts, 95),
-      avgBudgetCheckMs:
-        budgetChecks.length > 0
-          ? Number((budgetChecks.reduce((a, b) => a + b, 0) / budgetChecks.length).toFixed(1))
-          : null,
-      avgModelArmorMs:
-        armorChecks.length > 0
-          ? Number((armorChecks.reduce((a, b) => a + b, 0) / armorChecks.length).toFixed(1))
-          : null,
-      authMethodCounts,
-    };
-  };
+  const computeLocalSqlSlo24h = async (since24hIso: string): Promise<ExtendedGatewaySloSummary> =>
+    services.repo.getGatewaySloSummary(since24hIso, 24);
 
   app.get<{ Querystring: { force?: string | boolean } }>(
     '/api/v1/ops/health-summary',

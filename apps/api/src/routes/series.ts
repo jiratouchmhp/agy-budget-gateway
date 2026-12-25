@@ -5,11 +5,11 @@ import {
   SERIES_KINDS,
   UsageAnalyticsQuerySchema,
   addDaysToDateKey,
+  clientSurfaceSpellings,
   computeEffectiveLimitUsd,
   describeSecurityFinding,
   forecastMonthEnd,
   getBillingMonthBounds,
-  getDefaultModelPricing,
   getRoleCapabilities,
   normalizeClientSurface,
   pickPrimarySecurityFindingCode,
@@ -20,6 +20,7 @@ import {
   adminChangeKindOf,
   type ActivitySeries,
   type AdminChangeKind,
+  type AlertsByDaySeries,
   type ChildSpendRow,
   type ChildVendorRow,
   type FindingSeries,
@@ -33,17 +34,22 @@ import {
   type ScopeType,
   type SeriesKind,
   type SeriesResponse,
+  type SpendByModelDaySeries,
+  type TelemetrySourceId,
+  type TopupsByDaySeries,
   type User,
   type UserRole,
   type WeekHours,
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
-import type {
-  OutcomeGroupRow,
-  RequestOutcome,
-  SeriesFilter,
-  SpendGroupKey,
-  SpendGroupRow,
+import {
+  buildPromptLengthsFromGroups,
+  buildSpendByModelDaySeries,
+  type OutcomeGroupRow,
+  type RequestOutcome,
+  type SeriesFilter,
+  type SpendGroupKey,
+  type SpendGroupRow,
 } from '../db/seriesQueries.js';
 import {
   getDateKeyInTz,
@@ -52,7 +58,7 @@ import {
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
-import { longContextUse, resolveUsageWindow } from '../services/telemetryAggregator.js';
+import { resolveUsageWindow } from '../services/telemetryAggregator.js';
 import { inferProvider, isInternalPreFlightProbe } from './analytics.js';
 import {
   getAuthenticatedUser,
@@ -77,6 +83,13 @@ const listParam = z.preprocess((raw) => {
   return [...new Set(items)];
 }, z.array(z.string().max(128)));
 
+const OptionalFilterParam = z
+  .string()
+  .trim()
+  .max(128)
+  .transform((v) => (v === '' || v.toLowerCase() === 'all' ? undefined : v))
+  .optional();
+
 const SeriesQuerySchema = UsageAnalyticsQuerySchema.pick({
   scopeType: true,
   scopeId: true,
@@ -84,12 +97,29 @@ const SeriesQuerySchema = UsageAnalyticsQuerySchema.pick({
   month: true,
   from: true,
   to: true,
+  source: true,
 })
   .extend({
     month: z
       .string()
       .trim()
       .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Must be YYYY-MM')
+      .optional(),
+    provider: UsageAnalyticsQuerySchema.shape.provider.optional(),
+    modelId: OptionalFilterParam,
+    clientSurface: z
+      .string()
+      .trim()
+      .max(64)
+      .transform((v) => (v === '' || v.toLowerCase() === 'all' ? undefined : v))
+      .optional(),
+    repoSlug: OptionalFilterParam,
+    projectTag: OptionalFilterParam,
+    workflowType: z
+      .string()
+      .trim()
+      .max(64)
+      .transform((v) => (v === '' || v.toLowerCase() === 'all' ? undefined : v))
       .optional(),
     include: listParam.pipe(z.array(z.enum(SERIES_KINDS)).min(1, 'Name at least one breakdown')),
     userIds: listParam.pipe(z.array(z.string()).max(MAX_PEOPLE, `At most ${MAX_PEOPLE} people`)),
@@ -104,6 +134,7 @@ const SeriesQuerySchema = UsageAnalyticsQuerySchema.pick({
 const READERS: Partial<Record<SeriesKind, (role: UserRole) => boolean>> = {
   findings_by_day: (role) => getRoleCapabilities(role).canViewSocPromptAudit,
   access_summary: (role) => getRoleCapabilities(role).canViewRolesMatrix,
+  topups_by_day: (role) => role !== 'security_auditor',
 };
 
 const roundUsd = (usd: number): number => Number(usd.toFixed(6));
@@ -135,7 +166,12 @@ interface SeriesContext {
   usageSinceIso: string;
   /** Whether any requested breakdown needs hourly granularity (only `week_hours`). */
   includeHourly: boolean;
+  source: TelemetrySourceId;
   scopeFilter: Pick<SeriesFilter, 'orgId' | 'buId' | 'teamId' | 'userId'>;
+  extraFilter: Pick<
+    SeriesFilter,
+    'provider' | 'modelId' | 'clientSurface' | 'repoSlug' | 'projectTag' | 'workflowType'
+  >;
   catalogById: () => Promise<Map<string, ModelCatalogEntry>>;
   directUsage: (sinceIso: string) => ReturnType<typeof readDirectUsage>;
 }
@@ -201,22 +237,26 @@ async function readSpend(
   const records = gatewayRecords(services);
   // People are looked up by name, wherever they worked when they made the request.
   const filter: SeriesFilter = options.people
-    ? { userIds: options.people, sinceIso, untilIso: ctx.untilIso }
-    : { ...ctx.scopeFilter, sinceIso, untilIso: ctx.untilIso };
+    ? { userIds: options.people, ...ctx.extraFilter, sinceIso, untilIso: ctx.untilIso }
+    : { ...ctx.scopeFilter, ...ctx.extraFilter, sinceIso, untilIso: ctx.untilIso };
+  const includeGateway = ctx.source !== 'antigravity_direct';
+  const includeDirect = ctx.source !== 'custom_logs' && ctx.source !== 'litellm';
   const [rows, direct] = await Promise.all([
-    records.getSpendGroups(filter, groupBy, timeZone),
-    ctx.directUsage(sinceIso),
+    includeGateway ? records.getSpendGroups(filter, groupBy, timeZone) : Promise.resolve([]),
+    includeDirect ? ctx.directUsage(sinceIso) : Promise.resolve({ buckets: [], dayHours: [] }),
   ]);
 
   let others: UsageAnalyticsBucketRow[] = direct.buckets;
   if (
+    includeGateway &&
+    ctx.source !== 'custom_logs' &&
     rows.length === 0 &&
     !options.people &&
     ctx.scopeType === 'org' &&
     services.litellmClient.isRemote
   ) {
     const [any] = await records.getSpendGroups(
-      { ...ctx.scopeFilter, sinceIso: ctx.usageSinceIso },
+      { ...ctx.scopeFilter, ...ctx.extraFilter, sinceIso: ctx.usageSinceIso },
       [],
       timeZone,
     );
@@ -241,16 +281,37 @@ async function readSpend(
   const from = getDateKeyInTz(new Date(sinceIso), timeZone);
   const to = getDateKeyInTz(new Date(Date.parse(ctx.untilIso) - 1), timeZone);
   const people = options.people ? new Set(options.people) : null;
+  const surfaceSpellings = ctx.extraFilter.clientSurface
+    ? new Set(clientSurfaceSpellings(ctx.extraFilter.clientSurface))
+    : null;
+  const hasAttributionFilter = Boolean(
+    (ctx.extraFilter.repoSlug && ctx.extraFilter.repoSlug !== 'unattributed') ||
+      (ctx.extraFilter.projectTag && ctx.extraFilter.projectTag !== 'unattributed') ||
+      (ctx.extraFilter.workflowType && ctx.extraFilter.workflowType !== 'unattributed'),
+  );
   return [
     ...rows,
     ...others
-      .filter(
-        (b) =>
-          b.usageDate >= from &&
-          b.usageDate <= to &&
-          !isInternalPreFlightProbe(b) &&
-          (!people || people.has(b.userId)),
-      )
+      .filter((b) => {
+        if (b.usageDate < from || b.usageDate > to || isInternalPreFlightProbe(b)) return false;
+        if (people && !people.has(b.userId)) return false;
+        if (hasAttributionFilter) return false;
+        if (ctx.extraFilter.provider && inferProvider(b.servedModel, catalogById) !== ctx.extraFilter.provider) {
+          return false;
+        }
+        if (
+          ctx.extraFilter.modelId &&
+          b.servedModel !== ctx.extraFilter.modelId &&
+          b.requestedModel !== ctx.extraFilter.modelId
+        ) {
+          return false;
+        }
+        if (surfaceSpellings) {
+          const norm = (b.clientSurface || 'antigravity').trim().toLowerCase().replace(/_/g, '-');
+          if (!surfaceSpellings.has(norm)) return false;
+        }
+        return true;
+      })
       .map((b) => ({
         usageDate: b.usageDate,
         buId: b.buId,
@@ -540,44 +601,59 @@ async function readPeopleSpread(ctx: SeriesContext): Promise<PeopleSpread> {
 }
 
 async function readPromptLengths(ctx: SeriesContext): Promise<PromptLengths> {
-  const [signals, catalogById] = await Promise.all([
-    gatewayRecords(ctx.services).getEfficiencyAndFrictionSignals({
+  const [groups, catalogById] = await Promise.all([
+    gatewayRecords(ctx.services).getPromptLengthGroups({
       ...ctx.scopeFilter,
+      ...ctx.extraFilter,
       sinceIso: ctx.sinceIso,
       untilIso: ctx.untilIso,
     }),
     ctx.catalogById(),
   ]);
-  const total = { requests: 0, costUsd: 0 };
-  const long = { requests: 0, costUsd: 0 };
-  const past = { requests: 0, costUsd: 0 };
-  for (const s of signals) {
-    total.requests += s.requestCount;
-    total.costUsd += s.totalUsd;
-    long.requests += s.over100kRequests;
-    long.costUsd += s.over100kUsd;
-    const model = resolveModelAlias(s.servedModel);
-    const use = longContextUse(s, catalogById.get(model) ?? getDefaultModelPricing(model));
-    past.requests += use.requests;
-    past.costUsd += use.costUsd;
-  }
-  return {
-    buckets: [
-      {
-        id: 'under_100k',
-        label: 'Up to 100,000 tokens',
-        requests: total.requests - long.requests,
-        costUsd: roundUsd(Math.max(0, total.costUsd - long.costUsd)),
-      },
-      {
-        id: 'over_100k',
-        label: 'Over 100,000 tokens',
-        requests: long.requests,
-        costUsd: roundUsd(long.costUsd),
-      },
-    ],
-    pastPriceStep: { requests: past.requests, costUsd: roundUsd(past.costUsd) },
+  return buildPromptLengthsFromGroups(groups, catalogById);
+}
+
+async function readSpendByModelDay(ctx: SeriesContext): Promise<SpendByModelDaySeries> {
+  const filter: SeriesFilter = {
+    ...ctx.scopeFilter,
+    ...ctx.extraFilter,
+    sinceIso: ctx.sinceIso,
+    untilIso: ctx.untilIso,
   };
+  const catalogById = await ctx.catalogById();
+  if (ctx.source === 'antigravity_direct') {
+    const rows = await readSpend(ctx, ['day', 'model']);
+    return buildSpendByModelDaySeries(rows, ctx.days, catalogById);
+  }
+  const directPromise =
+    ctx.source === 'custom_logs' || ctx.source === 'litellm'
+      ? Promise.resolve({ buckets: [], dayHours: [] })
+      : ctx.directUsage(ctx.sinceIso);
+  const [series, direct] = await Promise.all([
+    ctx.services.bqTelemetry.isFinOpsEnabled
+      ? ctx.services.bqTelemetry.getSpendByModelDay(filter, ctx.days, ctx.timeZone, { catalogById })
+      : ctx.services.repo.getSpendByModelDay(filter, ctx.days, ctx.timeZone),
+    directPromise,
+  ]);
+  if (direct.buckets.length === 0) return series;
+  const rows = await readSpend(ctx, ['day', 'model']);
+  return buildSpendByModelDaySeries(rows, ctx.days, catalogById);
+}
+
+async function readAlertsByDay(ctx: SeriesContext): Promise<AlertsByDaySeries> {
+  return ctx.services.repo.getAlertsByDay(
+    { ...ctx.scopeFilter, sinceIso: ctx.sinceIso, untilIso: ctx.untilIso },
+    ctx.days,
+    ctx.timeZone,
+  );
+}
+
+async function readTopupsByDay(ctx: SeriesContext): Promise<TopupsByDaySeries> {
+  return ctx.services.repo.getTopupsByDay(
+    { ...ctx.scopeFilter, sinceIso: ctx.sinceIso, untilIso: ctx.untilIso },
+    ctx.days,
+    ctx.timeZone,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +681,7 @@ function toOutcomeSeries(
 
 async function readOutcomesByDay(ctx: SeriesContext): Promise<OutcomeSeries> {
   const rows = await gatewayRecords(ctx.services).getOutcomeGroups(
-    { ...ctx.scopeFilter, sinceIso: ctx.sinceIso, untilIso: ctx.untilIso },
+    { ...ctx.scopeFilter, ...ctx.extraFilter, sinceIso: ctx.sinceIso, untilIso: ctx.untilIso },
     { by: 'day' },
     ctx.timeZone,
   );
@@ -629,7 +705,7 @@ async function readOutcomesByHour(ctx: SeriesContext): Promise<OutcomeSeries> {
   const keys: string[] = [];
   for (let ms = firstHourMs; ms <= nowMs; ms += HOUR_MS) keys.push(new Date(ms).toISOString());
   const rows = await gatewayRecords(ctx.services).getOutcomeGroups(
-    { ...ctx.scopeFilter, sinceIso: new Date(sinceMs).toISOString() },
+    { ...ctx.scopeFilter, ...ctx.extraFilter, sinceIso: new Date(sinceMs).toISOString() },
     { by: 'hour', firstHourMs },
   );
   const byHour = new Map(rows.map((r) => [Number(r.key), r]));
@@ -637,24 +713,39 @@ async function readOutcomesByHour(ctx: SeriesContext): Promise<OutcomeSeries> {
 }
 
 async function readWeekHours(ctx: SeriesContext): Promise<WeekHours> {
+  const includeDirect = ctx.source !== 'custom_logs' && ctx.source !== 'litellm';
   const [rows, direct] = await Promise.all([
-    gatewayRecords(ctx.services).getWeekHours(
-      { ...ctx.scopeFilter, sinceIso: ctx.sinceIso, untilIso: ctx.untilIso },
-      ctx.timeZone,
-    ),
-    ctx.directUsage(ctx.sinceIso),
+    ctx.source === 'antigravity_direct'
+      ? Promise.resolve([])
+      : gatewayRecords(ctx.services).getWeekHours(
+          { ...ctx.scopeFilter, ...ctx.extraFilter, sinceIso: ctx.sinceIso, untilIso: ctx.untilIso },
+          ctx.timeZone,
+        ),
+    includeDirect ? ctx.directUsage(ctx.sinceIso) : Promise.resolve({ buckets: [], dayHours: [] }),
   ]);
   const grid = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
-  const add = (weekday: number, hour: number, count: number) => {
-    if (grid[weekday]?.[hour] !== undefined) grid[weekday][hour] += count;
-  };
-  for (const r of rows) add(r.weekday, r.hour, r.requestCount);
+  const costGrid = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
+  const tokensGrid = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
+  const p95LatencyGrid = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
+  for (const r of rows) {
+    if (grid[r.weekday]?.[r.hour] === undefined) continue;
+    grid[r.weekday][r.hour] += r.requestCount;
+    costGrid[r.weekday][r.hour] = roundUsd(costGrid[r.weekday][r.hour] + (r.costUsd ?? 0));
+    tokensGrid[r.weekday][r.hour] += Math.round(r.totalTokens ?? 0);
+    if (r.p95LatencyMs !== null && r.p95LatencyMs !== undefined) {
+      p95LatencyGrid[r.weekday][r.hour] = Math.max(
+        p95LatencyGrid[r.weekday][r.hour],
+        Math.round(r.p95LatencyMs),
+      );
+    }
+  }
   const inPeriod = new Set(ctx.days);
   for (const d of direct.dayHours) {
     if (!inPeriod.has(d.date)) continue;
-    add((new Date(`${d.date}T00:00:00Z`).getUTCDay() + 6) % 7, d.hour, d.requestCount);
+    const wd = (new Date(`${d.date}T00:00:00Z`).getUTCDay() + 6) % 7;
+    if (grid[wd]?.[d.hour] !== undefined) grid[wd][d.hour] += d.requestCount;
   }
-  return { timezone: ctx.timeZone, grid };
+  return { timezone: ctx.timeZone, grid, costGrid, tokensGrid, p95LatencyGrid };
 }
 
 // ---------------------------------------------------------------------------
@@ -936,11 +1027,14 @@ const READ: Record<SeriesKind, (ctx: SeriesContext) => Promise<Breakdowns>> = {
   spend_by_person: async (ctx) => ({ spendByPerson: await readSpendByPerson(ctx) }),
   vendors_by_child: async (ctx) => ({ vendorsByChild: await readVendorsByChild(ctx) }),
   spend_by_model: async (ctx) => ({ spendByModel: await readSpendByKind(ctx, 'model') }),
+  spend_by_model_day: async (ctx) => ({ spendByModelDay: await readSpendByModelDay(ctx) }),
   spend_by_app: async (ctx) => ({ spendByApp: await readSpendByKind(ctx, 'app') }),
   outcomes_by_day: async (ctx) => ({ outcomesByDay: await readOutcomesByDay(ctx) }),
   outcomes_by_hour: async (ctx) => ({ outcomesByHour: await readOutcomesByHour(ctx) }),
   findings_by_day: async (ctx) => ({ findingsByDay: await readFindingsByDay(ctx) }),
   activity_by_day: async (ctx) => ({ activityByDay: await readActivityByDay(ctx) }),
+  alerts_by_day: async (ctx) => ({ alertsByDay: await readAlertsByDay(ctx) }),
+  topups_by_day: async (ctx) => ({ topupsByDay: await readTopupsByDay(ctx) }),
   week_hours: async (ctx) => ({ weekHours: await readWeekHours(ctx) }),
   people_spread: async (ctx) => ({ peopleSpread: await readPeopleSpread(ctx) }),
   prompt_lengths: async (ctx) => ({ promptLengths: await readPromptLengths(ctx) }),
@@ -1074,11 +1168,20 @@ export function registerSeriesRoutes(app: FastifyInstance, services: AppServices
         getLocalMidnightIsoInTz(addDaysToDateKey(window.todayKey, -FORECAST_HISTORY_DAYS), timeZone),
       ].sort()[0],
       includeHourly: query.include.includes('week_hours'),
+      source: query.source ?? 'all',
       scopeFilter: {
         orgId: scopeType === 'org' ? scopeId : undefined,
         buId: scopeType === 'bu' ? scopeId : undefined,
         teamId: scopeType === 'team' ? scopeId : undefined,
         userId: scopeType === 'user' ? scopeId : undefined,
+      },
+      extraFilter: {
+        provider: query.provider && query.provider !== 'all' ? query.provider : undefined,
+        modelId: query.modelId,
+        clientSurface: query.clientSurface,
+        repoSlug: query.repoSlug,
+        projectTag: query.projectTag,
+        workflowType: query.workflowType,
       },
       catalogById: () =>
         (catalog ??= repo

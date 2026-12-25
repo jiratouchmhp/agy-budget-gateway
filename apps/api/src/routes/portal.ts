@@ -10,6 +10,7 @@ import {
   buildDeveloperCoachingSummary,
   computeBudgetStatus,
   computeUtilizationPct,
+  forecastMonthEnd,
   getBillingMonthBounds,
   getDefaultModelPricing,
   isModelVisibleToUser,
@@ -18,7 +19,9 @@ import {
   type DeveloperCoachingSummary,
   type IssueKeyResponse,
   type ModelRouteSyncStatus,
+  type PortalCacheHitPoint,
   type PortalMeResponse,
+  type PortalRunningTotalSeries,
   type PortalWhoAmIResponse,
   type ResolvedUserHierarchy,
   type SelfEnrollResponse,
@@ -43,6 +46,7 @@ import {
   getBurnDayKeys,
   isSyntheticProbeRecord,
 } from '../services/personalUsageService.js';
+import { resolveUsageWindow } from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
   getAuthenticatedSource,
@@ -324,9 +328,20 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
   });
 
   // Developer Self-Serve Portal Context
-  app.get<{ Querystring: { userId?: string; email?: string } }>(
+  app.get<{ Querystring: { userId?: string; email?: string; range?: string } }>(
     '/api/v1/portal/me',
     async (req, reply) => {
+      const rawRange = typeof req.query.range === 'string' ? req.query.range.trim() : '';
+      const validFixedRanges = new Set(['mtd', '7d', '14d', '30d']);
+      const isMonthRange = /^\d{4}-(0[1-9]|1[0-2])$/.test(rawRange);
+      if (rawRange && !validFixedRanges.has(rawRange) && !isMonthRange) {
+        return reply.code(400).send({
+          error: "Invalid range parameter. Expected 'mtd', '7d', '14d', '30d', or 'YYYY-MM'.",
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      const periodRange = rawRange || 'mtd';
+
       const authUser = getAuthenticatedUser(req);
       let requestedUserId = req.query.userId;
       let requestedEmail = req.query.email;
@@ -491,10 +506,17 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         tz,
         billingCycleStartDay,
       );
-      const { startDate: monthStartDate, days: daysInMonth } = getBillingMonthBounds(
-        monthKey,
+      const { startDate: monthStartDate, nextStartDate: nextMonthStartDate, days: daysInMonth } =
+        getBillingMonthBounds(monthKey, billingCycleStartDay);
+      const personalWin = resolveUsageWindow(
+        isMonthRange
+          ? { range: 'mtd', month: periodRange }
+          : { range: periodRange as 'mtd' | '7d' | '14d' | '30d' },
+        now,
+        tz,
         billingCycleStartDay,
       );
+      const personalDays = personalWin.dayKeys.filter((d) => d <= personalWin.todayKey);
       const burnDayKeys = getBurnDayKeys(todayKey);
       const coachingSinceIso = [monthStartIso, getLocalMidnightIsoInTz(burnDayKeys[0], tz)].sort()[0];
       const historySinceIso = [
@@ -502,52 +524,74 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         getLocalMidnightIsoInTz(addDaysToDateKey(todayKey, -FORECAST_HISTORY_DAYS), tz),
       ].sort()[0];
       const useBq = services.bqTelemetry.isFinOpsEnabled;
+      const daysElapsed =
+        Math.round((Date.parse(todayKey) - Date.parse(monthStartDate)) / 86_400_000) + 1;
 
-      const [userBuckets, teamBuckets, userSignals, userRawTools, recentRequests] = await Promise.all([
-        (useBq
-          ? services.bqTelemetry
-              .getUsageAnalyticsBuckets({ userId: targetUser.userId, sinceIso: historySinceIso }, tz)
-              .catch(() => [])
-          : services.repo.getUsageAnalyticsBuckets(
-              { userId: targetUser.userId, sinceIso: historySinceIso },
-              tz,
-            )),
-        (useBq
-          ? services.bqTelemetry
-              .getUsageAnalyticsBuckets({ teamId: targetUser.teamId, sinceIso: monthStartIso }, tz)
-              .catch(() => [])
-          : services.repo.getUsageAnalyticsBuckets(
-              { teamId: targetUser.teamId, sinceIso: monthStartIso },
-              tz,
-            )),
-        (useBq
-          ? services.bqTelemetry
-              .getEfficiencyAndFrictionSignals({ userId: targetUser.userId, sinceIso: monthStartIso })
-              .catch(() => [])
-          : services.repo.getEfficiencyAndFrictionSignals({
-              userId: targetUser.userId,
-              sinceIso: monthStartIso,
-            })),
-        (services.bqTelemetry.isToolUsageEnabled
-          ? services.bqTelemetry
-              .listToolUsageEventsForRange({
+      const [userBuckets, teamBuckets, userSignals, userRawTools, recentRequests, personalDeepDive] =
+        await Promise.all([
+          useBq
+            ? services.bqTelemetry
+                .getUsageAnalyticsBuckets({ userId: targetUser.userId, sinceIso: historySinceIso }, tz)
+                .catch(() => [])
+            : services.repo.getUsageAnalyticsBuckets(
+                { userId: targetUser.userId, sinceIso: historySinceIso },
+                tz,
+              ),
+          useBq
+            ? services.bqTelemetry
+                .getUsageAnalyticsBuckets({ teamId: targetUser.teamId, sinceIso: monthStartIso }, tz)
+                .catch(() => [])
+            : services.repo.getUsageAnalyticsBuckets(
+                { teamId: targetUser.teamId, sinceIso: monthStartIso },
+                tz,
+              ),
+          useBq
+            ? services.bqTelemetry
+                .getEfficiencyAndFrictionSignals({ userId: targetUser.userId, sinceIso: monthStartIso })
+                .catch(() => [])
+            : services.repo.getEfficiencyAndFrictionSignals({
                 userId: targetUser.userId,
-                sinceIso: coachingSinceIso,
-                eventKind: 'tool_execution',
-                limit: 2000,
-              })
-              .catch(() => [])
-          : services.repo
-              .listToolUsageEvents({
-                userId: targetUser.userId,
-                sinceIso: coachingSinceIso,
-                eventKind: 'tool_execution',
-                limit: 2000,
-              })
-              .then((r) => r.events)
-              .catch(() => [])),
-        fetchPersonalRecentRequests(services, targetUser.userId).catch(() => []),
-      ]);
+                sinceIso: monthStartIso,
+              }),
+          services.bqTelemetry.isToolUsageEnabled
+            ? services.bqTelemetry
+                .listToolUsageEventsForRange({
+                  userId: targetUser.userId,
+                  sinceIso: coachingSinceIso,
+                  eventKind: 'tool_execution',
+                  limit: 2000,
+                })
+                .catch(() => [])
+            : services.repo
+                .listToolUsageEvents({
+                  userId: targetUser.userId,
+                  sinceIso: coachingSinceIso,
+                  eventKind: 'tool_execution',
+                  limit: 2000,
+                })
+                .then((r) => r.events)
+                .catch(() => []),
+          fetchPersonalRecentRequests(services, targetUser.userId).catch(() => []),
+          (useBq
+            ? services.bqTelemetry.getPersonalDeepDive(
+                targetUser.userId,
+                personalWin.sinceIso,
+                personalWin.untilIso,
+                {
+                  timeZone: tz,
+                  daysInMonth,
+                  daysElapsed,
+                  days: personalDays,
+                },
+              )
+            : services.repo.getPersonalDeepDive(
+                targetUser.userId,
+                personalWin.sinceIso,
+                personalWin.untilIso,
+                tz,
+              )
+          ).catch(() => null),
+        ]);
 
       const topTools = computePersonalToolStats(userRawTools)
         .slice(0, 6)
@@ -781,6 +825,61 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         ...(m.provider === 'anthropic' ? { supportsThoughtCirculation: true } : {}),
       }));
 
+      const personalByDay = new Map(
+        (personalDeepDive?.dailySeries ?? []).map((pt) => [pt.day, pt]),
+      );
+      const alignedDays =
+        personalDays.length > 0 ? personalDays : (personalDeepDive?.runningTotal.days ?? []);
+      const alignedDailyUsd: number[] = [];
+      const alignedCumulativeUsd: number[] = [];
+      const alignedCacheHitSeries: PortalCacheHitPoint[] = [];
+      let runningUsd = 0;
+      for (const day of alignedDays) {
+        const pt = personalByDay.get(day);
+        const dailyUsd = Number((pt?.dailyUsd ?? 0).toFixed(6));
+        runningUsd = Number((runningUsd + dailyUsd).toFixed(6));
+        alignedDailyUsd.push(dailyUsd);
+        alignedCumulativeUsd.push(runningUsd);
+        alignedCacheHitSeries.push({
+          day,
+          cacheHitPct: pt?.cacheHitPct ?? 0,
+          requests: pt?.requests ?? 0,
+        });
+      }
+      const personalMonthlyCapUsd = effectivePol.monthlyUncapped ? 0 : effectiveLimitUsd;
+      const personalDowngradeUsd =
+        !effectivePol.monthlyUncapped && effectiveLimitUsd > 0
+          ? Number((effectiveLimitUsd * (effectivePol.downgradePct / 100)).toFixed(4))
+          : null;
+      const personalForecast = forecastMonthEnd({
+        dailySpend: alignedDays.map((date, idx) => ({ date, spendUsd: alignedDailyUsd[idx] })),
+        todayKey,
+        monthStartDate,
+        nextMonthStartDate,
+        monthlyCapUsd: effectivePol.monthlyUncapped ? null : effectiveLimitUsd,
+        downgradePct: effectivePol.downgradePct,
+        hardStopPct: effectivePol.hardStopPct,
+      });
+      const runningTotal: PortalRunningTotalSeries = {
+        days: alignedDays,
+        cumulativeUsd: alignedCumulativeUsd,
+        dailyUsd: alignedDailyUsd,
+        projectedEomUsd: Number(
+          (personalForecast.projectedEomUsd ?? runningUsd).toFixed(4),
+        ),
+        monthlyCapUsd: personalMonthlyCapUsd,
+        downgradeUsd: personalDowngradeUsd,
+      };
+      const byRepo = personalDeepDive?.byRepo ?? [];
+      const byWorkflow = personalDeepDive?.byWorkflow ?? [];
+      const telemetryHealth = personalDeepDive?.telemetryHealth ?? {
+        otlpActive: false,
+        lastOtlpAt: null,
+        lastClientVersion: null,
+        lastClientSurface: null,
+        lastRepoSlug: null,
+      };
+
       const redactOrgBuDollars = authUser?.role === 'developer';
       const response: PortalMeResponse = {
         user: userNode,
@@ -816,6 +915,12 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           downgradePct: orgNode.policy.downgradePct,
           status: orgNode.status,
         },
+        periodRange,
+        runningTotal,
+        cacheHitSeries: alignedCacheHitSeries,
+        byRepo,
+        byWorkflow,
+        telemetryHealth,
         gatewayPublicHost: gwHost,
         controlPlaneHost: cpHost,
         brokerPublicUrl: publicEndpoints.brokerPublicUrl,

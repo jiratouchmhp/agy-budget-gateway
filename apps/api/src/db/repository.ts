@@ -112,6 +112,12 @@ import {
   type UpdatePartnerFederationInput,
   type UpdateServiceAccountInput,
   type UpdateTeamInput,
+  type AlertsByDaySeries,
+  type AttributionDimension,
+  type DeepDiveFilter,
+  type PromptLengths,
+  type SpendByModelDaySeries,
+  type TopupsByDaySeries,
   type UpdateUserInput,
   type UnlinkedLocalUserSample,
   type UnmappedUserPolicy,
@@ -126,25 +132,42 @@ import {
   type UserStatus,
   type UserStatusSource,
   clientSurfaceSpellings,
+  resolveModelAlias,
 } from '@agy/shared';
 import {
   adminChangeKindClause,
   adminChangesQuery,
+  alertsByDayQuery,
+  anomaliesByDayQuery,
+  buildAlertsByDaySeries,
+  buildPromptLengthsFromGroups,
+  buildSpendByModelDaySeries,
+  buildTopupsByDaySeries,
   mapAdminChangeGroup,
   findingsQuery,
   outcomesQuery,
+  promptLengthsQuery,
   recordStampsQuery,
+  spendByModelDayQuery,
   spendGroupsQuery,
+  toAlertDayThresholdRows,
+  toAnomalyDayRows,
   toFindingGroups,
   toOutcomeGroups,
+  toPromptLengthGroups,
   toSpendGroups,
+  toTopupDayStatusRows,
+  toTopupDecisionLatencyRows,
   toWeekHours,
+  topupDecisionLatencyQuery,
+  topupsByDayQuery,
   weekHoursQuery,
   type FindingFilter,
   type FindingGroupRow,
   type OutcomeGroupRow,
   type OutcomeGrouping,
   type ActiveDeviceGroup,
+  type PromptLengthGroupRow,
   type RecordStamp,
   type RecordStampSource,
   type SeriesDialect,
@@ -156,6 +179,50 @@ import {
   APP_KEY_SQL,
   type AdminChangeGroupRow,
 } from './seriesQueries.js';
+import {
+  SQLITE_DEEP_DIVE_DIALECT,
+  runDeepDiveAttribution,
+  runDeepDiveCohorts,
+  runDeepDiveCompare,
+  runDeepDiveGovernance,
+  runDeepDiveReliability,
+  runDeepDiveRunway,
+  runDeepDiveSessions,
+  runGatewaySloSummary,
+  runPersonalDeepDive,
+  runToolDeepDiveDiagnostics,
+  type DeepDiveAttributionData,
+  type DeepDiveCohortsData,
+  type DeepDiveCompareData,
+  type DeepDiveDbAdapter,
+  type DeepDiveGovernanceData,
+  type DeepDiveReliabilityData,
+  type DeepDiveRunwayData,
+  type DeepDiveRunwayOptions,
+  type DeepDiveSessionsData,
+  type ExtendedGatewaySloSummary,
+  type GatewaySloScopeOptions,
+  type GovernanceBacktestOptions,
+  type PersonalDeepDiveResult,
+  type ToolDeepDiveDiagnosticsData,
+} from './deepDiveQueries.js';
+
+export type {
+  DeepDiveAttributionData,
+  DeepDiveCohortsData,
+  DeepDiveCompareData,
+  DeepDiveGovernanceData,
+  DeepDiveReliabilityData,
+  DeepDiveRunwayData,
+  DeepDiveRunwayOptions,
+  DeepDiveSessionsData,
+  ExtendedGatewaySloSummary,
+  GatewaySloScopeOptions,
+  GovernanceBacktestOptions,
+  PersonalDeepDiveResult,
+  PromptLengthGroupRow,
+  ToolDeepDiveDiagnosticsData,
+};
 
 export interface ScopeAggregate {
   spendMicroUsd: number;
@@ -228,8 +295,12 @@ export interface UsageAnalyticsFilter {
   sinceIso: string;
   /** End of the window, not included. Without it the window runs up to now. */
   untilIso?: string;
+  provider?: string;
   modelId?: string;
   clientSurface?: string;
+  repoSlug?: string;
+  projectTag?: string;
+  workflowType?: string;
 }
 
 export interface UsageAnalyticsBucketRow {
@@ -546,6 +617,9 @@ export interface ToolUsageQueryFilter {
   status?: ToolExecutionStatus;
   telemetrySource?: ToolTelemetrySource;
   eventKind?: ToolEventKind;
+  repoSlug?: string;
+  projectTag?: string;
+  workflowType?: string;
   search?: string;
   limit?: number;
   offset?: number;
@@ -1116,10 +1190,12 @@ export interface ControlPlaneRepository {
 
   // Plane A FinOps Events & Spend Aggregations
   insertFinOpsEvent(event: FinOpsEvent): Promise<void>;
+  getEventByTraceId(traceId: string): Promise<FinOpsEvent | null>;
   listFinOpsEvents(filter?: {
     buId?: string;
     teamId?: string;
     userId?: string;
+    provider?: string;
     modelId?: string;
     budgetAction?: BudgetDecision;
     httpStatusClass?: FinOpsStatusClass;
@@ -1177,6 +1253,23 @@ export interface ControlPlaneRepository {
     timeZone?: string,
   ): Promise<OutcomeGroupRow[]>;
   getWeekHours(filter: SeriesFilter, timeZone?: string): Promise<WeekHourRow[]>;
+  getPromptLengthGroups(filter: SeriesFilter): Promise<PromptLengthGroupRow[]>;
+  getPromptLengths(filter: SeriesFilter): Promise<PromptLengths>;
+  getSpendByModelDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<SpendByModelDaySeries>;
+  getAlertsByDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<AlertsByDaySeries>;
+  getTopupsByDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<TopupsByDaySeries>;
   getFindingGroups(filter: FindingFilter, timeZone?: string): Promise<FindingGroupRow[]>;
   /** Admin changes per local day, action and person. */
   getAdminChangeGroups(
@@ -1202,7 +1295,9 @@ export interface ControlPlaneRepository {
   listToolUsageEvents(
     filter?: ToolUsageQueryFilter,
   ): Promise<{ events: ToolUsageEvent[]; total: number }>;
+  listToolUsageEventsForRange(filter: ToolUsageQueryFilter): Promise<ToolUsageEvent[]>;
   getToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]>;
+  listToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]>;
   getInferenceToolTokenSummary(filter: {
     orgId?: string;
     buId?: string;
@@ -1211,6 +1306,53 @@ export interface ControlPlaneRepository {
     sinceIso: string;
     untilIso?: string;
   }): Promise<InferenceToolTokenSummary>;
+
+  // Push-Down Deep-Dive Analytics & Non-BQ Gateway SLO Fallback
+  getGatewaySloSummary(
+    sinceIso: string,
+    scopeOrWindowHours?: number | GatewaySloScopeOptions,
+  ): Promise<ExtendedGatewaySloSummary>;
+  getDeepDiveSessions(filter: DeepDiveFilter, timeZone?: string): Promise<DeepDiveSessionsData>;
+  getDeepDiveAttribution(
+    filter: DeepDiveFilter & { dimension?: AttributionDimension },
+    timeZone?: string,
+  ): Promise<DeepDiveAttributionData>;
+  getDeepDiveGovernance(
+    filter: DeepDiveFilter,
+    backtestThresholds?: GovernanceBacktestOptions | null,
+    timeZone?: string,
+  ): Promise<DeepDiveGovernanceData>;
+  getDeepDiveReliability(
+    filter: DeepDiveFilter,
+    timeZone?: string,
+    sloTargetPct?: number,
+  ): Promise<DeepDiveReliabilityData>;
+  getDeepDiveCohorts(
+    filter: DeepDiveFilter,
+    seatPriceUsd?: number,
+    options?: { granularity?: 'week' | 'month'; timeZone?: string },
+  ): Promise<DeepDiveCohortsData>;
+  getDeepDiveRunway(
+    filter: DeepDiveFilter & DeepDiveRunwayOptions,
+    timeZone?: string,
+  ): Promise<DeepDiveRunwayData>;
+  getDeepDiveCompare(
+    filter: DeepDiveFilter,
+    scopeType: ScopeType,
+    scopeIds: readonly string[],
+    months?: number,
+    timeZone?: string,
+  ): Promise<DeepDiveCompareData>;
+  getToolDeepDiveDiagnostics(
+    filter: DeepDiveFilter,
+    timeZone?: string,
+  ): Promise<ToolDeepDiveDiagnosticsData>;
+  getPersonalDeepDive(
+    userId: string,
+    sinceIso: string,
+    untilIso?: string,
+    timeZone?: string,
+  ): Promise<PersonalDeepDiveResult>;
 
   // Plane B SOC Audit Events
   insertSocAuditEvent(event: SocAuditEvent): Promise<void>;
@@ -2056,6 +2198,13 @@ const SQLITE_SERIES: SeriesDialect = {
   protectedRequest: PROTECTED_REQUEST_SQL,
   percentile: null,
   contains: (col, needle) => `INSTR(${col}, ${needle}) > 0`,
+  providerClause: (provider, addParam) =>
+    `LOWER(COALESCE(provider, '')) = ${addParam(provider.trim().toLowerCase())}`,
+  localDayForColumn: (columnSql, timeZone, sinceIso) =>
+    SQLITE_DEEP_DIVE_DIALECT.localDay(columnSql, timeZone, sinceIso),
+  boolFalse: (col) => `COALESCE(${col}, 0) = 0`,
+  hoursBetween: (startCol, endCol) =>
+    `(CAST(strftime('%s', ${endCol}) AS REAL) - CAST(strftime('%s', ${startCol}) AS REAL)) / 3600.0`,
 };
 
 function mapOpsRow(r: SqlRow): OpsSettings {
@@ -2467,6 +2616,17 @@ function mapFinOpsRow(r: SqlRow): FinOpsEvent {
     cacheSavingsUsd: toNum(r.cache_savings_usd),
     latencyMs: toNum(r.latency_ms),
     httpStatus: toNum(r.http_status),
+    authMethod: toNullStr(r.auth_method),
+    errorCode: toNullStr(r.error_code),
+    ttftMs: r.ttft_ms !== undefined && r.ttft_ms !== null ? toNum(r.ttft_ms) : null,
+    budgetCheckMs:
+      r.budget_check_ms !== undefined && r.budget_check_ms !== null
+        ? toNum(r.budget_check_ms)
+        : null,
+    modelArmorMs:
+      r.model_armor_ms !== undefined && r.model_armor_ms !== null
+        ? toNum(r.model_armor_ms)
+        : null,
     toolCallCount: r.tool_call_count !== undefined && r.tool_call_count !== null ? toNum(r.tool_call_count) : null,
     toolNames: r.tool_names_json ? parseJson<string[]>(r.tool_names_json, []) : undefined,
     declaredToolCount:
@@ -2534,6 +2694,9 @@ function mapToolUsageRow(r: SqlRow): ToolUsageEvent {
         : null,
     programmingLanguage: toNullStr(r.programming_language),
     terminationReason: toNullStr(r.termination_reason),
+    repoSlug: toNullStr(r.repo_slug),
+    projectTag: toNullStr(r.project_tag),
+    workflowType: toNullStr(r.workflow_type),
   };
 }
 
@@ -3438,6 +3601,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         cache_savings_usd    REAL NOT NULL DEFAULT 0,
         latency_ms           INTEGER NOT NULL DEFAULT 0,
         http_status          INTEGER NOT NULL DEFAULT 200,
+        auth_method          TEXT,
+        error_code           TEXT,
+        ttft_ms              INTEGER,
+        budget_check_ms      INTEGER,
+        model_armor_ms       INTEGER,
         tool_call_count      INTEGER NOT NULL DEFAULT 0,
         tool_names_json      TEXT,
         declared_tool_count  INTEGER,
@@ -3597,7 +3765,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         attributed_usd          REAL,
         generator_invocations   INTEGER,
         programming_language    TEXT,
-        termination_reason      TEXT
+        termination_reason      TEXT,
+        repo_slug               TEXT,
+        project_tag             TEXT,
+        workflow_type           TEXT
       );
 
       CREATE TABLE IF NOT EXISTS model_pricing_history (
@@ -4129,6 +4300,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const finopsCols = this.db.prepare('PRAGMA table_info(finops_events)').all() as SqlRow[];
     const finopsColNames = new Set(finopsCols.map((c) => toStr(c.name)));
     const finopsMigrations: Array<[string, string]> = [
+      ['auth_method', 'ALTER TABLE finops_events ADD COLUMN auth_method TEXT;'],
+      ['error_code', 'ALTER TABLE finops_events ADD COLUMN error_code TEXT;'],
+      ['ttft_ms', 'ALTER TABLE finops_events ADD COLUMN ttft_ms INTEGER;'],
+      ['budget_check_ms', 'ALTER TABLE finops_events ADD COLUMN budget_check_ms INTEGER;'],
+      ['model_armor_ms', 'ALTER TABLE finops_events ADD COLUMN model_armor_ms INTEGER;'],
       ['tool_call_count', 'ALTER TABLE finops_events ADD COLUMN tool_call_count INTEGER NOT NULL DEFAULT 0;'],
       ['tool_names_json', 'ALTER TABLE finops_events ADD COLUMN tool_names_json TEXT;'],
       ['declared_tool_count', 'ALTER TABLE finops_events ADD COLUMN declared_tool_count INTEGER;'],
@@ -4143,15 +4319,39 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         this.db.exec(alterSql);
       }
     }
-    this.db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_finops_repo_ts ON finops_events (repo_slug, event_ts DESC);',
-    );
-    this.db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_finops_project_ts ON finops_events (project_tag, event_ts DESC);',
-    );
-    this.db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_finops_conv_ts ON finops_events (conversation_id, event_ts DESC);',
-    );
+    const toolCols = this.db.prepare('PRAGMA table_info(tool_usage_events)').all() as SqlRow[];
+    const toolColNames = new Set(toolCols.map((c) => toStr(c.name)));
+    const toolMigrations: Array<[string, string]> = [
+      ['repo_slug', 'ALTER TABLE tool_usage_events ADD COLUMN repo_slug TEXT;'],
+      ['project_tag', 'ALTER TABLE tool_usage_events ADD COLUMN project_tag TEXT;'],
+      ['workflow_type', 'ALTER TABLE tool_usage_events ADD COLUMN workflow_type TEXT;'],
+    ];
+    for (const [colName, alterSql] of toolMigrations) {
+      if (!toolColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_finops_repo_ts ON finops_events (repo_slug, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_project_ts ON finops_events (project_tag, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_conv_ts ON finops_events (conversation_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_model_ts ON finops_events (served_model, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_provider_ts ON finops_events (provider, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_downgrade_ts ON finops_events (was_downgraded, event_ts DESC) WHERE was_downgraded = 1;
+      CREATE INDEX IF NOT EXISTS idx_finops_action_scope_ts ON finops_events (budget_action, triggered_scope, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_status_ts ON finops_events (http_status, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_workflow_ts ON finops_events (workflow_type, event_ts DESC) WHERE workflow_type IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_finops_surface_ts ON finops_events (client_surface, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_long_context_ts ON finops_events (input_tokens DESC, event_ts DESC) WHERE input_tokens >= 100000;
+      CREATE INDEX IF NOT EXISTS idx_tools_user_ts ON tool_usage_events (user_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_tools_kind_status_ts ON tool_usage_events (event_kind, status, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_tools_mcp_ts ON tool_usage_events (mcp_server, event_ts DESC) WHERE mcp_server IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tools_name_ts ON tool_usage_events (tool_name, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_tools_conv_ts ON tool_usage_events (conversation_id, event_ts DESC) WHERE conversation_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tools_lang_ts ON tool_usage_events (programming_language, event_ts DESC) WHERE programming_language IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_soc_team_ts ON soc_audit_events (team_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_soc_verdict_ts ON soc_audit_events (model_armor_verdict, event_ts DESC);
+    `);
     const devCols = this.db.prepare('PRAGMA table_info(enrolled_devices)').all() as SqlRow[];
     if (!devCols.some((c) => toStr(c.name) === 'prev_refresh_rotated_at')) {
       this.db.exec('ALTER TABLE enrolled_devices ADD COLUMN prev_refresh_rotated_at TEXT;');
@@ -8504,9 +8704,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            provider, budget_action, triggered_scope, was_downgraded,
            input_tokens, cached_input_tokens, output_tokens, thinking_tokens,
            cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status,
+           auth_method, error_code, ttft_ms, budget_check_ms, model_armor_ms,
            tool_call_count, tool_names_json, declared_tool_count, tool_schema_est_tokens,
            repo_slug, project_tag, workflow_type, conversation_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         event.eventId,
@@ -8534,6 +8735,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         event.cacheSavingsUsd,
         event.latencyMs,
         event.httpStatus,
+        toTrimmedNull(event.authMethod),
+        toTrimmedNull(event.errorCode),
+        event.ttftMs ?? null,
+        event.budgetCheckMs ?? null,
+        event.modelArmorMs ?? null,
         event.toolCallCount ?? 0,
         event.toolNames ? JSON.stringify(event.toolNames) : null,
         event.declaredToolCount ?? null,
@@ -8545,10 +8751,25 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       );
   }
 
+  public async getEventByTraceId(traceId: string): Promise<FinOpsEvent | null> {
+    const trimmed = traceId.trim();
+    if (!trimmed) return null;
+    const row = this.conn()
+      .prepare(
+        `SELECT * FROM finops_events
+         WHERE trace_id = ? OR request_id = ?
+         ORDER BY event_ts DESC
+         LIMIT 1`,
+      )
+      .get(trimmed, trimmed) as SqlRow | undefined;
+    return row ? mapFinOpsRow(row) : null;
+  }
+
   public async listFinOpsEvents(filter?: {
     buId?: string;
     teamId?: string;
     userId?: string;
+    provider?: string;
     modelId?: string;
     budgetAction?: BudgetDecision;
     httpStatusClass?: FinOpsStatusClass;
@@ -8577,6 +8798,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.userId) {
       clauses.push('user_id = ?');
       params.push(filter.userId);
+    }
+    if (filter?.provider && filter.provider.trim() && filter.provider.trim().toLowerCase() !== 'all') {
+      clauses.push("LOWER(COALESCE(provider, '')) = LOWER(?)");
+      params.push(filter.provider.trim());
     }
     if (filter?.modelId) {
       clauses.push('(served_model = ? OR requested_model = ?)');
@@ -8897,6 +9122,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('user_id = ?');
       args.push(filter.userId);
     }
+    if (filter.provider && filter.provider.trim() && filter.provider.trim().toLowerCase() !== 'all') {
+      clauses.push("LOWER(COALESCE(provider, '')) = LOWER(?)");
+      args.push(filter.provider.trim());
+    }
     if (filter.modelId) {
       clauses.push('(served_model = ? OR requested_model = ?)');
       args.push(filter.modelId, filter.modelId);
@@ -8905,6 +9134,33 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const spellings = clientSurfaceSpellings(filter.clientSurface);
       clauses.push(`${APP_KEY_SQL} IN (${spellings.map(() => '?').join(', ')})`);
       args.push(...spellings);
+    }
+    if (filter.repoSlug && filter.repoSlug.trim() && filter.repoSlug.trim().toLowerCase() !== 'all') {
+      const repo = filter.repoSlug.trim();
+      if (repo === 'unattributed') {
+        clauses.push("(repo_slug IS NULL OR TRIM(repo_slug) = '')");
+      } else {
+        clauses.push('repo_slug = ?');
+        args.push(repo);
+      }
+    }
+    if (filter.projectTag && filter.projectTag.trim() && filter.projectTag.trim().toLowerCase() !== 'all') {
+      const proj = filter.projectTag.trim();
+      if (proj === 'unattributed') {
+        clauses.push("(project_tag IS NULL OR TRIM(project_tag) = '')");
+      } else {
+        clauses.push('project_tag = ?');
+        args.push(proj);
+      }
+    }
+    if (filter.workflowType && filter.workflowType.trim() && filter.workflowType.trim().toLowerCase() !== 'all') {
+      const wf = filter.workflowType.trim();
+      if (wf === 'unattributed') {
+        clauses.push("(workflow_type IS NULL OR TRIM(workflow_type) = '')");
+      } else {
+        clauses.push('workflow_type = ?');
+        args.push(wf);
+      }
     }
 
     const rows = this.conn()
@@ -9240,6 +9496,74 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return toWeekHours(
       this.runSeries(weekHoursQuery(SQLITE_SERIES, 'finops_events', filter, timeZone)),
     );
+  }
+
+  public async getPromptLengthGroups(filter: SeriesFilter): Promise<PromptLengthGroupRow[]> {
+    return toPromptLengthGroups(
+      this.runSeries(promptLengthsQuery(SQLITE_SERIES, 'finops_events', filter)),
+    );
+  }
+
+  public async getPromptLengths(filter: SeriesFilter): Promise<PromptLengths> {
+    const [groups, models] = await Promise.all([
+      this.getPromptLengthGroups(filter),
+      this.listModels(),
+    ]);
+    const catalogById = new Map<string, ModelCatalogEntry>();
+    for (const m of models) {
+      catalogById.set(m.modelId, m);
+      catalogById.set(resolveModelAlias(m.modelId), m);
+    }
+    return buildPromptLengthsFromGroups(groups, catalogById);
+  }
+
+  public async getSpendByModelDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<SpendByModelDaySeries> {
+    const [rows, models] = await Promise.all([
+      Promise.resolve(
+        toSpendGroups(
+          this.runSeries(spendByModelDayQuery(SQLITE_SERIES, 'finops_events', filter, timeZone)),
+        ),
+      ),
+      this.listModels(),
+    ]);
+    const catalogById = new Map<string, ModelCatalogEntry>();
+    for (const m of models) {
+      catalogById.set(m.modelId, m);
+      catalogById.set(resolveModelAlias(m.modelId), m);
+    }
+    return buildSpendByModelDaySeries(rows, days, catalogById);
+  }
+
+  public async getAlertsByDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<AlertsByDaySeries> {
+    const alertRows = toAlertDayThresholdRows(
+      this.runSeries(alertsByDayQuery(SQLITE_SERIES, filter, timeZone)),
+    );
+    const anomalyRows = toAnomalyDayRows(
+      this.runSeries(anomaliesByDayQuery(SQLITE_SERIES, filter, timeZone)),
+    );
+    return buildAlertsByDaySeries(alertRows, anomalyRows, days);
+  }
+
+  public async getTopupsByDay(
+    filter: SeriesFilter,
+    days: string[],
+    timeZone?: string,
+  ): Promise<TopupsByDaySeries> {
+    const dayRows = toTopupDayStatusRows(
+      this.runSeries(topupsByDayQuery(SQLITE_SERIES, filter, timeZone)),
+    );
+    const latencyRows = toTopupDecisionLatencyRows(
+      this.runSeries(topupDecisionLatencyQuery(SQLITE_SERIES, filter)),
+    );
+    return buildTopupsByDaySeries(dayRows, latencyRows, days);
   }
 
   public async getFindingGroups(
@@ -10308,8 +10632,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            tool_name, tool_category, mcp_server, step_type, status, error_code,
            duration_ms, arg_bytes, result_bytes, result_est_tokens,
            declared_tool_count, tool_schema_est_tokens, attributed_usd,
-           generator_invocations, programming_language, termination_reason
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           generator_invocations, programming_language, termination_reason,
+           repo_slug, project_tag, workflow_type
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         event.eventId,
@@ -10347,6 +10672,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         event.generatorInvocations,
         event.programmingLanguage,
         event.terminationReason,
+        toTrimmedNull(event.repoSlug),
+        toTrimmedNull(event.projectTag),
+        toTrimmedNull(event.workflowType),
       );
   }
 
@@ -10408,12 +10736,24 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('event_kind = ?');
       params.push(filter.eventKind);
     }
+    if (filter?.repoSlug) {
+      clauses.push('repo_slug = ?');
+      params.push(filter.repoSlug);
+    }
+    if (filter?.projectTag) {
+      clauses.push('project_tag = ?');
+      params.push(filter.projectTag);
+    }
+    if (filter?.workflowType) {
+      clauses.push('workflow_type = ?');
+      params.push(filter.workflowType);
+    }
     if (filter?.search) {
       clauses.push(
-        `(LOWER(tool_name) LIKE ? OR LOWER(COALESCE(mcp_server, '')) LIKE ? OR LOWER(user_email) LIKE ? OR LOWER(COALESCE(trace_id, '')) LIKE ? OR LOWER(COALESCE(error_code, '')) LIKE ?)`,
+        `(LOWER(tool_name) LIKE ? OR LOWER(COALESCE(mcp_server, '')) LIKE ? OR LOWER(user_email) LIKE ? OR LOWER(COALESCE(trace_id, '')) LIKE ? OR LOWER(COALESCE(error_code, '')) LIKE ? OR LOWER(COALESCE(repo_slug, '')) LIKE ?)`,
       );
       const like = `%${filter.search.toLowerCase()}%`;
-      params.push(like, like, like, like, like);
+      params.push(like, like, like, like, like, like);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const countRow = this.conn()
@@ -10430,11 +10770,123 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     };
   }
 
+  public async listToolUsageEventsForRange(
+    filter: ToolUsageQueryFilter,
+  ): Promise<ToolUsageEvent[]> {
+    const res = await this.listToolUsageEvents({
+      ...filter,
+      limit: Math.min(25_000, filter.limit ?? 20_000),
+      offset: filter.offset ?? 0,
+    });
+    return res.events;
+  }
+
   public async getToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]> {
     const rows = this.conn()
       .prepare('SELECT * FROM tool_usage_events WHERE trace_id = ? ORDER BY event_ts ASC LIMIT 200')
       .all(traceId) as SqlRow[];
     return rows.map(mapToolUsageRow);
+  }
+
+  public async listToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]> {
+    return this.getToolUsageEventsByTraceId(traceId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Push-Down Deep-Dive Analytics & Gateway SLO Fallback
+  // -------------------------------------------------------------------------
+
+  private deepDiveAdapter(): DeepDiveDbAdapter {
+    return {
+      dialect: SQLITE_DEEP_DIVE_DIALECT,
+      query: async (sql, params) =>
+        this.conn()
+          .prepare(sql)
+          .all(...params) as SqlRow[],
+      listModels: () => this.listModels(),
+      listOrganizations: () => this.listOrganizations(),
+      listBusinessUnits: () => this.listBusinessUnits(),
+      listTeams: () => this.listTeams(),
+      listBudgetPolicies: () => this.listBudgetPolicies(),
+    };
+  }
+
+  public async getGatewaySloSummary(
+    sinceIso: string,
+    scopeOrWindowHours?: number | GatewaySloScopeOptions,
+  ): Promise<ExtendedGatewaySloSummary> {
+    return runGatewaySloSummary(this.deepDiveAdapter(), sinceIso, scopeOrWindowHours);
+  }
+
+  public async getDeepDiveSessions(
+    filter: DeepDiveFilter,
+    _timeZone?: string,
+  ): Promise<DeepDiveSessionsData> {
+    return runDeepDiveSessions(this.deepDiveAdapter(), filter);
+  }
+
+  public async getDeepDiveAttribution(
+    filter: DeepDiveFilter & { dimension?: AttributionDimension },
+    timeZone?: string,
+  ): Promise<DeepDiveAttributionData> {
+    return runDeepDiveAttribution(this.deepDiveAdapter(), filter, timeZone);
+  }
+
+  public async getDeepDiveGovernance(
+    filter: DeepDiveFilter,
+    backtestThresholds?: GovernanceBacktestOptions | null,
+    timeZone?: string,
+  ): Promise<DeepDiveGovernanceData> {
+    return runDeepDiveGovernance(this.deepDiveAdapter(), filter, backtestThresholds, timeZone);
+  }
+
+  public async getDeepDiveReliability(
+    filter: DeepDiveFilter,
+    timeZone?: string,
+    sloTargetPct?: number,
+  ): Promise<DeepDiveReliabilityData> {
+    return runDeepDiveReliability(this.deepDiveAdapter(), filter, timeZone, sloTargetPct);
+  }
+
+  public async getDeepDiveCohorts(
+    filter: DeepDiveFilter,
+    seatPriceUsd?: number,
+    options?: { granularity?: 'week' | 'month'; timeZone?: string },
+  ): Promise<DeepDiveCohortsData> {
+    return runDeepDiveCohorts(this.deepDiveAdapter(), filter, seatPriceUsd, options);
+  }
+
+  public async getDeepDiveRunway(
+    filter: DeepDiveFilter & DeepDiveRunwayOptions,
+    _timeZone?: string,
+  ): Promise<DeepDiveRunwayData> {
+    return runDeepDiveRunway(this.deepDiveAdapter(), filter);
+  }
+
+  public async getDeepDiveCompare(
+    filter: DeepDiveFilter,
+    scopeType: ScopeType,
+    scopeIds: readonly string[],
+    months?: number,
+    timeZone?: string,
+  ): Promise<DeepDiveCompareData> {
+    return runDeepDiveCompare(this.deepDiveAdapter(), filter, scopeType, scopeIds, months, timeZone);
+  }
+
+  public async getToolDeepDiveDiagnostics(
+    filter: DeepDiveFilter,
+    _timeZone?: string,
+  ): Promise<ToolDeepDiveDiagnosticsData> {
+    return runToolDeepDiveDiagnostics(this.deepDiveAdapter(), filter);
+  }
+
+  public async getPersonalDeepDive(
+    userId: string,
+    sinceIso: string,
+    untilIso?: string,
+    timeZone?: string,
+  ): Promise<PersonalDeepDiveResult> {
+    return runPersonalDeepDive(this.deepDiveAdapter(), userId, sinceIso, untilIso, timeZone);
   }
 
   public async getInferenceToolTokenSummary(filter: {

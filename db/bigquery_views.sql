@@ -234,7 +234,7 @@ GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9;
 -- ==============================================================================
 CREATE OR REPLACE VIEW `<PROJECT_ID>.ag_finops.v_tool_usage_unified` AS
 SELECT
-  SPLIT(COALESCE(NULLIF(tool_call_id, ''), event_id), '__thought__')[SAFE_OFFSET(0)] AS dedup_key,
+  CONCAT(org_id, ':', user_id, ':', SPLIT(COALESCE(NULLIF(tool_call_id, ''), event_id), '__thought__')[SAFE_OFFSET(0)]) AS dedup_key,
   MIN(event_ts) AS event_ts,
   ANY_VALUE(org_id) AS org_id,
   ANY_VALUE(bu_id) AS bu_id,
@@ -265,15 +265,55 @@ SELECT
   MAX(arg_bytes) AS arg_bytes,
   MAX(result_bytes) AS result_bytes,
   MAX(result_est_tokens) AS result_est_tokens,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(declared_tool_count, 0), NULL)),
+    MAX(declared_tool_count)
+  ) AS declared_tool_count,
   MAX(tool_schema_est_tokens) AS tool_schema_est_tokens,
   MAX(attributed_usd) AS attributed_usd,
   COALESCE(MAX(served_model), ANY_VALUE(served_model)) AS served_model,
   COALESCE(MAX(client_surface), 'antigravity') AS client_surface,
   MAX(client_version) AS client_version,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(auth_method, ''), NULL)),
+    MAX(NULLIF(auth_method, ''))
+  ) AS auth_method,
   MAX(trace_id) AS trace_id,
   MAX(conversation_id) AS conversation_id,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(trajectory_id, ''), NULL)),
+    MAX(NULLIF(trajectory_id, ''))
+  ) AS trajectory_id,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(execution_id, ''), NULL)),
+    MAX(NULLIF(execution_id, ''))
+  ) AS execution_id,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(step_type, ''), NULL)),
+    MAX(NULLIF(step_type, ''))
+  ) AS step_type,
   MAX(generator_invocations) AS generator_invocations,
-  MAX(error_code) AS error_code
+  MAX(error_code) AS error_code,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(programming_language, ''), NULL)),
+    MAX(NULLIF(programming_language, ''))
+  ) AS programming_language,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(termination_reason, ''), NULL)),
+    MAX(NULLIF(termination_reason, ''))
+  ) AS termination_reason,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(repo_slug, ''), NULL)),
+    MAX(NULLIF(repo_slug, ''))
+  ) AS repo_slug,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(project_tag, ''), NULL)),
+    MAX(NULLIF(project_tag, ''))
+  ) AS project_tag,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', NULLIF(workflow_type, ''), NULL)),
+    MAX(NULLIF(workflow_type, ''))
+  ) AS workflow_type
 FROM `<PROJECT_ID>.ag_finops.tool_usage_events`
 GROUP BY 1;
 

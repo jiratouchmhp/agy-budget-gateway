@@ -68,6 +68,7 @@ import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerBudgetLimitRoutes } from './routes/budgetLimits.js';
 import { registerBrokerRoutes } from './routes/broker.js';
+import { registerDeepDiveRoutes } from './routes/deepDive.js';
 import { registerFinOpsRoutes } from './routes/finops.js';
 import { registerFinOpsAdvancedRoutes } from './routes/finopsAdvanced.js';
 import { registerHierarchyRoutes } from './routes/hierarchy.js';
@@ -707,11 +708,13 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       pathname === '/api/v1/roles/matrix' ||
       pathname === '/api/v1/analytics/usage/export.csv' ||
       pathname === '/api/v1/analytics/series' ||
+      pathname.startsWith('/api/v1/analytics/deep-dive/') ||
       pathname === '/api/v1/analytics/efficiency' ||
       pathname === '/api/v1/analytics/chargeback' ||
       pathname === '/api/v1/analytics/focus/export.csv' ||
       pathname === '/api/v1/analytics/digest/preview' ||
       pathname === '/api/v1/analytics/tools' ||
+      pathname === '/api/v1/analytics/tools/deep-dive' ||
       pathname === '/api/v1/analytics/tools/export.csv' ||
       pathname === '/api/v1/analytics/top-spenders' ||
       pathname === '/api/v1/analytics/top-spenders/export.csv' ||
@@ -2145,6 +2148,7 @@ export async function buildApp(
   registerHomeRoutes(app, services);
   registerAnalyticsRoutes(app, services);
   registerSeriesRoutes(app, services);
+  registerDeepDiveRoutes(app, services);
   registerFinOpsRoutes(app, services);
   registerFinOpsAdvancedRoutes(app, services);
   registerToolRoutes(app, services);

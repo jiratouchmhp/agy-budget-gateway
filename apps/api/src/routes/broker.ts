@@ -1931,12 +1931,31 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     });
     if (!authCtx) return;
 
-    const usage = await buildBrokerPersonalUsage(services, authCtx.user, authCtx.device.deviceId, {
-      isRelay: isRelayRequest(req),
-    });
+    const since30dIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const tz = normalizeTimeZone(authCtx.opsSettings.defaultResetTimezone);
+    const [usage, personalDeepDive] = await Promise.all([
+      buildBrokerPersonalUsage(services, authCtx.user, authCtx.device.deviceId, {
+        isRelay: isRelayRequest(req),
+      }),
+      (services.bqTelemetry.isFinOpsEnabled || services.bqTelemetry.isToolUsageEnabled
+        ? services.bqTelemetry.getPersonalDeepDive(authCtx.user.userId, since30dIso, undefined, tz)
+        : services.repo.getPersonalDeepDive(authCtx.user.userId, since30dIso, undefined, tz)
+      ).catch(() => null),
+    ]);
+
+    const telemetryHealth = personalDeepDive?.telemetryHealth ?? {
+      otlpActive: false,
+      lastOtlpAt: null,
+      lastClientVersion: null,
+      lastClientSurface: null,
+      lastRepoSlug: null,
+    };
 
     reply.header('Cache-Control', 'no-store');
-    return usage;
+    return {
+      ...usage,
+      telemetryHealth,
+    };
   });
 
   // 8c. Native Broker Top-Up Request (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)

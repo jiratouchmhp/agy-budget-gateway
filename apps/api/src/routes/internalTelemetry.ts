@@ -405,6 +405,9 @@ function normalizeToolUsageEvent(
     generatorInvocations: pickOptInt(raw, 'generatorInvocations', 'generator_invocations'),
     programmingLanguage: pickOptStr(raw, 'programmingLanguage', 'programming_language', 64),
     terminationReason: pickOptStr(raw, 'terminationReason', 'termination_reason', 96),
+    repoSlug: pickOptStr(raw, 'repoSlug', 'repo_slug', 128),
+    projectTag: pickOptStr(raw, 'projectTag', 'project_tag', 64),
+    workflowType: normalizeWorkflowType(pickStr(raw, 'workflowType', 'workflow_type')),
   };
 
   return { ok: true, event };

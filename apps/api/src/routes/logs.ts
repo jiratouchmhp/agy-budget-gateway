@@ -496,8 +496,10 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       services.bqTelemetry.isFinOpsEnabled && !query.from && !query.to && !query.search
         ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
         : undefined;
+    const provider = query.provider && query.provider !== 'all' ? query.provider : undefined;
     const effectiveFilter = {
       ...query,
+      provider,
       fromIso: query.from ?? defaultFromIso,
       toIso: query.to,
       offset,
@@ -533,8 +535,10 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       services.bqTelemetry.isFinOpsEnabled && !query.from && !query.to && !query.search
         ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
         : undefined;
+    const provider = query.provider && query.provider !== 'all' ? query.provider : undefined;
     const effectiveFilter = {
       ...query,
+      provider,
       fromIso: query.from ?? defaultFromIso,
       toIso: query.to,
       limit: 25_000,
@@ -625,6 +629,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         teamId: effectiveFilter.teamId ?? null,
         from: effectiveFilter.fromIso ?? null,
         to: effectiveFilter.toIso ?? null,
+        provider: provider ?? null,
         httpStatusClass: query.httpStatusClass ?? null,
         budgetAction: query.budgetAction ?? null,
       },

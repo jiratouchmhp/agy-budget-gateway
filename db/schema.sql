@@ -495,6 +495,11 @@ CREATE TABLE IF NOT EXISTS finops_events (
     cache_savings_usd       NUMERIC(14, 6) NOT NULL DEFAULT 0,
     latency_ms              INT NOT NULL DEFAULT 0,
     http_status             INT NOT NULL DEFAULT 200,
+    auth_method             TEXT,
+    error_code              TEXT,
+    ttft_ms                 INTEGER,
+    budget_check_ms         INTEGER,
+    model_armor_ms          INTEGER,
     tool_call_count         INT NOT NULL DEFAULT 0,
     tool_names_json         TEXT,
     declared_tool_count     INT,
@@ -541,7 +546,10 @@ CREATE TABLE IF NOT EXISTS tool_usage_events (
     attributed_usd          NUMERIC(14, 6),
     generator_invocations   INT,
     programming_language    TEXT,
-    termination_reason      TEXT
+    termination_reason      TEXT,
+    repo_slug               TEXT,
+    project_tag             TEXT,
+    workflow_type           TEXT
 );
 
 -- 9. Plane B: SOC Redacted Prompt & Response Audit Events (Model Armor SDP)
@@ -809,3 +817,19 @@ CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_hash ON admin_api_tokens (tok
 CREATE INDEX IF NOT EXISTS idx_pg_admin_api_tokens_status ON admin_api_tokens (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_access_reviews_status ON access_reviews (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_access_review_items_review ON access_review_items (review_id, decision);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_model_ts ON finops_events (served_model, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_provider_ts ON finops_events (provider, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_downgrade_ts ON finops_events (was_downgraded, event_ts DESC) WHERE was_downgraded = TRUE;
+CREATE INDEX IF NOT EXISTS idx_pg_finops_action_scope_ts ON finops_events (budget_action, triggered_scope, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_status_ts ON finops_events (http_status, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_workflow_ts ON finops_events (workflow_type, event_ts DESC) WHERE workflow_type IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_finops_surface_ts ON finops_events (client_surface, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_long_context_ts ON finops_events (input_tokens DESC, event_ts DESC) WHERE input_tokens >= 100000;
+CREATE INDEX IF NOT EXISTS idx_pg_tools_user_ts ON tool_usage_events (user_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_tools_kind_status_ts ON tool_usage_events (event_kind, status, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_tools_mcp_ts ON tool_usage_events (mcp_server, event_ts DESC) WHERE mcp_server IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_tools_name_ts ON tool_usage_events (tool_name, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_tools_conv_ts ON tool_usage_events (conversation_id, event_ts DESC) WHERE conversation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_tools_lang_ts ON tool_usage_events (programming_language, event_ts DESC) WHERE programming_language IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_soc_team_ts ON soc_audit_events (team_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_soc_verdict_ts ON soc_audit_events (model_armor_verdict, event_ts DESC);
