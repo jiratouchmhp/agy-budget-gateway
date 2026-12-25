@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, useMemo, useState, type ReactNode } from 'react';
 import { willGoOver, type BusinessUnitNode, type CapForecast, type OrgNode, type TeamNode } from '@agy/shared';
 import { ArrowDownRight, Ban, Check, ChevronRight, Clock } from 'lucide-react';
 import { Link } from '../../router';
@@ -18,6 +18,9 @@ import { formatCapMoney, formatLeftMoney, usedPercent } from './budgetsUtils';
 const CAPTION = 'text-caption text-muted min-[1400px]:whitespace-nowrap';
 const MARKS = { stop: Ban, clock: Clock, cheaper: ArrowDownRight, check: Check, none: undefined } as const;
 
+export type BudgetSortKey = 'name' | 'spent' | 'utilization' | 'cap' | 'projected' | 'days_left';
+export type SortDirection = 'asc' | 'desc';
+
 export interface UnitRow {
   bu: BusinessUnitNode;
   teams: TeamNode[];
@@ -28,6 +31,138 @@ interface RowContext {
   forecasts: BudgetForecasts | null;
   /** The forecasts could not be loaded, so nothing more will come. */
   failed: boolean;
+}
+
+const DEFAULT_SORT_DIR: Record<BudgetSortKey, SortDirection> = {
+  name: 'asc',
+  spent: 'desc',
+  utilization: 'desc',
+  cap: 'desc',
+  projected: 'desc',
+  days_left: 'asc',
+};
+
+/** Computes projected calendar days until a scope hits 100% hard-stop cap (0 if already exhausted, null if uncapped/unknown). */
+export function computeDaysLeft(
+  kind: BudgetKind,
+  node: BudgetNode,
+  forecasts: BudgetForecasts | null,
+): number | null {
+  if (!node.active) return null;
+  const cap = toCap(kind, node, forecasts);
+  if (cap.capUsd === null) return null;
+  if (cap.capUsd <= 0 || cap.status === 'blocked' || cap.usedUsd >= cap.capUsd) return 0;
+
+  const todayKey =
+    forecasts && forecasts.days.length > 0
+      ? forecasts.days[forecasts.days.length - 1]
+      : new Date().toISOString().slice(0, 10);
+
+  if (cap.stopsOn) {
+    const diffMs = Date.parse(`${cap.stopsOn.slice(0, 10)}T00:00:00Z`) - Date.parse(`${todayKey.slice(0, 10)}T00:00:00Z`);
+    if (Number.isFinite(diffMs)) {
+      return Math.max(0, Math.ceil(diffMs / 86_400_000));
+    }
+  }
+
+  // When not stopping within the current month, estimate runway days from daily spend pace so sorting remains informative.
+  const elapsedDays = forecasts?.days.length ?? 0;
+  if (elapsedDays > 0 && cap.usedUsd > 0) {
+    const dailyPace = cap.usedUsd / elapsedDays;
+    if (dailyPace > 0) {
+      return Math.max(1, Math.ceil((cap.capUsd - cap.usedUsd) / dailyPace));
+    }
+  }
+  return null;
+}
+
+function compareNullableNumbers(a: number | null, b: number | null, dir: SortDirection): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return dir === 'asc' ? a - b : b - a;
+}
+
+function compareNodes(
+  kind: BudgetKind,
+  a: BudgetNode,
+  b: BudgetNode,
+  key: BudgetSortKey,
+  dir: SortDirection,
+  forecasts: BudgetForecasts | null,
+): number {
+  let cmp = 0;
+  if (key === 'name') {
+    cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    if (dir === 'desc') cmp = -cmp;
+  } else if (key === 'spent') {
+    cmp = dir === 'asc' ? a.monthlySpendUsd - b.monthlySpendUsd : b.monthlySpendUsd - a.monthlySpendUsd;
+  } else if (key === 'cap') {
+    const ca = a.policy.monthlyUncapped ? null : a.effectiveLimitUsd;
+    const cb = b.policy.monthlyUncapped ? null : b.effectiveLimitUsd;
+    cmp = compareNullableNumbers(ca, cb, dir);
+  } else if (key === 'utilization') {
+    const ua = a.policy.monthlyUncapped ? null : usedPercent(a);
+    const ub = b.policy.monthlyUncapped ? null : usedPercent(b);
+    cmp = compareNullableNumbers(ua, ub, dir);
+  } else if (key === 'projected') {
+    const pa = toCap(kind, a, forecasts).projectedEndUsd;
+    const pb = toCap(kind, b, forecasts).projectedEndUsd;
+    cmp = compareNullableNumbers(pa, pb, dir);
+  } else if (key === 'days_left') {
+    const da = computeDaysLeft(kind, a, forecasts);
+    const db = computeDaysLeft(kind, b, forecasts);
+    cmp = compareNullableNumbers(da, db, dir);
+  }
+  return cmp !== 0 ? cmp : a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+}
+
+/** Sorts business unit rows and each unit's nested teams by the selected column and direction. */
+export function sortBudgetUnitRows(
+  rows: readonly UnitRow[],
+  sort: { key: BudgetSortKey; dir: SortDirection } | null,
+  forecasts: BudgetForecasts | null,
+): UnitRow[] {
+  if (!sort) return [...rows];
+  return [...rows]
+    .sort((a, b) => compareNodes('unit', a.bu, b.bu, sort.key, sort.dir, forecasts))
+    .map((row) => ({
+      ...row,
+      teams: [...row.teams].sort((a, b) => compareNodes('team', a, b, sort.key, sort.dir, forecasts)),
+    }));
+}
+
+/** Compact inline pills displayed when a daily cap or shadow (log-only) mode is active on a scope. */
+function PolicyPills({ node }: { node: BudgetNode }) {
+  const dailyCap =
+    typeof node.policy.dailyUsdLimit === 'number' && Number.isFinite(node.policy.dailyUsdLimit) && node.policy.dailyUsdLimit > 0
+      ? node.policy.dailyUsdLimit
+      : null;
+  const isShadow = node.policy.enforcementMode === 'shadow';
+  if (dailyCap === null && !isShadow) return null;
+
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      {dailyCap !== null ? (
+        <span
+          data-testid="budget-pill-daily-cap"
+          title={`Daily cap: ${formatCapMoney(dailyCap)} per day`}
+          className="inline-flex h-[18px] items-center rounded-full border border-line bg-well px-1.5 font-mono-tabular text-caption font-medium text-mid"
+        >
+          {formatCapMoney(dailyCap)}/d
+        </span>
+      ) : null}
+      {isShadow ? (
+        <span
+          data-testid="budget-pill-shadow"
+          title="Shadow mode: violations are logged without downgrading or blocking"
+          className="inline-flex h-[18px] items-center rounded-full border border-status-alert-border bg-warn-soft px-1.5 text-caption font-semibold text-warn"
+        >
+          Shadow
+        </span>
+      ) : null}
+    </span>
+  );
 }
 
 function Trend({ kind, node, cap, context }: { kind: BudgetKind; node: BudgetNode; cap: CapForecast; context: RowContext }) {
@@ -66,16 +201,18 @@ function Figures({ kind, node, context, isRoot }: { kind: BudgetKind; node: Budg
       <td className="max-sm:hidden">
         <Trend kind={kind} node={node} cap={cap} context={context} />
       </td>
+      <td className="text-right whitespace-nowrap">
+        <span
+          data-total-usd={isRoot ? node.monthlySpendUsd : undefined}
+          title={formatUsdSubtitle(node.monthlySpendUsd, 2) ?? undefined}
+          className="font-mono-tabular font-semibold text-ink"
+        >
+          {formatMoney(node.monthlySpendUsd)}
+        </span>
+      </td>
       <td>
-        <p className="mb-1.5 text-caption whitespace-nowrap text-muted">
-          <span
-            data-total-usd={isRoot ? node.monthlySpendUsd : undefined}
-            title={formatUsdSubtitle(node.monthlySpendUsd, 2) ?? undefined}
-            className="font-mono-tabular font-semibold text-ink"
-          >
-            {formatMoney(node.monthlySpendUsd)}
-          </span>
-          {usedPct === null ? null : ` · ${formatPercentWhole(usedPct)}`}
+        <p className="mb-1.5 font-mono-tabular text-caption whitespace-nowrap text-muted">
+          {usedPct === null ? 'No cap' : formatPercentWhole(usedPct)}
         </p>
         <CapMeter
           usedPct={usedPct}
@@ -111,16 +248,29 @@ function Figures({ kind, node, context, isRoot }: { kind: BudgetKind; node: Budg
         )}
       </td>
       <td className="whitespace-nowrap max-sm:hidden">
-        <Status kind={kind} node={node} context={context} />
+        <DaysLeftStatus kind={kind} node={node} context={context} />
       </td>
     </>
   );
 }
 
-function Status({ kind, node, context }: { kind: BudgetKind; node: BudgetNode; context: RowContext }) {
+function DaysLeftStatus({ kind, node, context }: { kind: BudgetKind; node: BudgetNode; context: RowContext }) {
   const cap = toCap(kind, node, context.forecasts);
   if (context.forecasts === null && !context.failed && node.active && cap.capUsd) return <Skeleton className="h-[22px] w-24 rounded-full" />;
   const status = capStatus(cap, node, cap.projectedEndUsd !== null);
+  const daysLeft = computeDaysLeft(kind, node, context.forecasts);
+
+  if (node.active && cap.stopsOn && daysLeft !== null && daysLeft > 0 && node.policy.enforcementMode !== 'shadow') {
+    return (
+      <div>
+        <Chip tone={daysLeft <= 3 ? 'bad' : 'hot'} icon={Clock} title={status.title}>
+          {daysLeft}d left
+        </Chip>
+        <span className="mt-0.5 block text-caption text-muted">Full {shortDay(cap.stopsOn)}</span>
+      </div>
+    );
+  }
+
   return (
     <Chip tone={status.tone} icon={MARKS[status.mark]} title={status.title}>
       {status.label}
@@ -129,9 +279,9 @@ function Status({ kind, node, context }: { kind: BudgetKind; node: BudgetNode; c
 }
 
 /** On a phone the status sits under the name, because the other columns need scrolling. */
-const PhoneStatus = (props: Parameters<typeof Status>[0]) => (
+const PhoneStatus = (props: Parameters<typeof DaysLeftStatus>[0]) => (
   <div className="mt-1.5 sm:hidden">
-    <Status {...props} />
+    <DaysLeftStatus {...props} />
   </div>
 );
 
@@ -190,19 +340,56 @@ export function BudgetTable({
   empty?: ReactNode;
 }) {
   useColorVersion();
+  const [sort, setSort] = useState<{ key: BudgetSortKey; dir: SortDirection } | null>(null);
+
+  const toggleSort = (key: BudgetSortKey) => {
+    setSort((prev) =>
+      prev && prev.key === key
+        ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+        : { key, dir: DEFAULT_SORT_DIR[key] },
+    );
+  };
+  const sortedDir = (key: BudgetSortKey): SortDirection | null => (sort?.key === key ? sort.dir : null);
+
+  const displayRows = useMemo(
+    () => sortBudgetUnitRows(rows, sort, context.forecasts),
+    [rows, sort, context.forecasts],
+  );
+
   const unitRow = 'bg-head/60';
   const hideUnitRows = rootKind === 'team';
   return (
     <>
-      <Table label="Budgets of units and teams" minWidth={760} bare className={cn('max-[1399px]:[&_td]:px-2! max-[1399px]:[&_th]:px-2! max-[1399px]:[&_tr>:first-child]:pl-3.5!', Boolean(empty) && 'rounded-b-none')}>
+      <Table
+        label="Budgets of units and teams"
+        minWidth={860}
+        bare
+        className={cn(
+          'max-[1399px]:[&_td]:px-2! max-[1399px]:[&_th]:px-2! max-[1399px]:[&_tr>:first-child]:pl-3.5!',
+          Boolean(empty) && 'rounded-b-none',
+        )}
+      >
         <thead>
           <tr>
-            <Th>Name</Th>
+            <Th sorted={sortedDir('name')} onSort={() => toggleSort('name')}>
+              Name
+            </Th>
             <Th className="max-sm:hidden">Trend</Th>
-            <Th className="w-[19%] min-w-[128px]">Used</Th>
-            <Th align="right">Cap</Th>
-            <Th align="right">Likely month end</Th>
-            <Th className="max-sm:hidden">Status</Th>
+            <Th align="right" sorted={sortedDir('spent')} onSort={() => toggleSort('spent')}>
+              Spent
+            </Th>
+            <Th className="w-[16%] min-w-[120px]" sorted={sortedDir('utilization')} onSort={() => toggleSort('utilization')}>
+              Utilization %
+            </Th>
+            <Th align="right" sorted={sortedDir('cap')} onSort={() => toggleSort('cap')}>
+              Cap
+            </Th>
+            <Th align="right" sorted={sortedDir('projected')} onSort={() => toggleSort('projected')}>
+              Likely month-end
+            </Th>
+            <Th className="max-sm:hidden" sorted={sortedDir('days_left')} onSort={() => toggleSort('days_left')}>
+              Days left
+            </Th>
             <Th>
               <span className="sr-only">Actions</span>
             </Th>
@@ -212,7 +399,10 @@ export function BudgetTable({
           {rootKind === 'org' && showOrgRow ? (
             <tr data-testid={`budget-row-org-${org.orgId}`}>
               <td>
-                <p className="font-semibold text-ink">{org.name}</p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <p className="font-semibold text-ink">{org.name}</p>
+                  <PolicyPills node={org} />
+                </div>
                 <p className={CAPTION}>
                   {org.costCenter ? `${org.costCenter} · ` : ''}
                   {pluralize(org.buCount, 'unit')}, {pluralize(org.teamCount, 'team')}, <PeopleLink count={org.userCount} />
@@ -224,7 +414,7 @@ export function BudgetTable({
             </tr>
           ) : null}
 
-          {rows.map(({ bu, teams, open }) => {
+          {displayRows.map(({ bu, teams, open }) => {
             const actions = unitActions(bu);
             const teamCount = showArchived ? bu.teams.length : bu.teams.filter((t) => t.active).length;
             return (
@@ -249,7 +439,10 @@ export function BudgetTable({
                         )}
                         <Dot color={colorFor('unit', bu.buId)} />
                         <div className="min-w-0">
-                          <p className="font-semibold whitespace-nowrap text-ink">{bu.name}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-semibold whitespace-nowrap text-ink">{bu.name}</p>
+                            <PolicyPills node={bu} />
+                          </div>
                           <p className={CAPTION}>
                             {bu.costCenter ? `${bu.costCenter} · ` : ''}
                             {pluralize(teamCount, 'team')}, <PeopleLink count={bu.userCount} params={{ scopeType: 'bu', scopeId: bu.buId }} />
@@ -271,7 +464,10 @@ export function BudgetTable({
                         <tr key={tm.teamId} data-testid={`budget-row-team-${tm.teamId}`} className="anim-fade">
                           <td>
                             <div className={hideUnitRows ? undefined : 'pl-[38px]'}>
-                              <p className={cn('whitespace-nowrap text-ink', hideUnitRows && 'font-semibold')}>{tm.name}</p>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className={cn('whitespace-nowrap text-ink', hideUnitRows && 'font-semibold')}>{tm.name}</p>
+                                <PolicyPills node={tm} />
+                              </div>
                               <p className="text-caption text-muted">
                                 {hideUnitRows ? `${bu.name} · ` : null}
                                 <PeopleLink count={tm.userCount} params={{ scopeType: 'team', scopeId: tm.teamId }} />

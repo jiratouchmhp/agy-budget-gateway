@@ -15,8 +15,9 @@ import {
 import { getSeries } from '../api/series';
 import { AddRateCardDialog } from '../components/chargeback/AddRateCardDialog';
 import { BudgetCard, ShareCard, VendorCard } from '../components/chargeback/BillCards';
+import { ChargebackHistoryCard } from '../components/chargeback/ChargebackHistoryCard';
 import { AddCommitmentDialog, DeleteCommitmentDialog } from '../components/chargeback/CommitmentDialogs';
-import { CommitmentsCard, RateCardsCard } from '../components/chargeback/ContractCards';
+import { CommitmentsCard, DiscountCoverageCard, RateCardsCard } from '../components/chargeback/ContractCards';
 import { FocusCard, SummaryMessageCard } from '../components/chargeback/FinanceCards';
 import { MonthEndSteps } from '../components/chargeback/MonthEndSteps';
 import { PeriodCloseDialog } from '../components/chargeback/PeriodCloseDialog';
@@ -78,7 +79,7 @@ export function ChargebackPage() {
   const series = useRequest(key, (signal) => getSeries(['spend_by_child', 'vendors_by_child'], query, signal));
   const digest = useRequest(key, (signal) => getFinOpsDigestPreview(query, { signal }));
   const locks = useRequest(orgKey, () => listPeriodLocks());
-  const commitments = useRequest(orgKey, () => listCommitments());
+  const commitments = useRequest(orgKey, (signal) => listCommitments(undefined, { signal }));
   const rateCards = useRequest(orgKey, () => listRateCards());
 
   const [dialog, setDialog] = useState<OpenDialog>(null);
@@ -216,6 +217,7 @@ export function ChargebackPage() {
             ) : null}
             <BudgetCard rows={rows} report={data} finished={step !== 'collecting'} loading={series.loading && !series.data} />
             <ShareCard rows={rows} report={data} series={series} scopeType={target.scopeType} monthName={monthName} />
+            <ChargebackHistoryCard target={target} tree={tree} rows={rows} currentMonth={today.slice(0, 7)} />
             <VendorCard series={series} scopeType={target.scopeType} />
             <StatementCard
               rows={rows}
@@ -224,6 +226,17 @@ export function ChargebackPage() {
               mayAdjust={can.canManageOrgAndBus}
               onRebalance={mayRebalance ? () => setDialog('rebalance') : undefined}
               downloadHref={billingCsv}
+              series={series.data}
+              tree={tree}
+              target={target}
+              month={period.month}
+            />
+            <DiscountCoverageCard
+              report={data}
+              commitments={commitments}
+              scopeType={target.scopeType}
+              mayEditCommitments={isOrgAdmin}
+              onAddCommitment={isOrgAdmin ? () => setDialog('commitment') : undefined}
             />
             {mayReadContracts ? (
               <>

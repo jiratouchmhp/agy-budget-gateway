@@ -8,7 +8,7 @@ import { Segmented } from '../ui/KpiTabs';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
 import { formatWorkflowLabel } from './costsUtils';
 import { AppsTable, AttributionTable, ChildrenTable, ModelsTable, trendsById, type ChildSort, type Trends } from './BreakdownTables';
-import { useSeries, type SeriesState } from './hooks';
+import { useSeries, type SeriesFilterOptions, type SeriesState } from './hooks';
 import { FilterSelect, SearchBox } from './parts';
 import { isThisMonth } from './periods';
 
@@ -37,8 +37,9 @@ interface CostsBreakdownTableProps {
   data: ExtendedTokenUsageAnalyticsResponse;
   scope: SelectedScope;
   period: SelectedPeriod;
-  /** Trends and outlooks cover all usage, so they are left out while a filter is on. */
+  /** Trends and outlooks cover all usage when caps are shown; filters pass through to series. */
   filtered: boolean;
+  filters?: SeriesFilterOptions;
   /** Spend per day of units and teams. */
   outlook: SeriesState;
   tab: BreakdownTab;
@@ -60,6 +61,7 @@ export function CostsBreakdownTable({
   scope,
   period,
   filtered,
+  filters,
   outlook,
   tab: wanted,
   onTab,
@@ -90,20 +92,20 @@ export function CostsBreakdownTable({
   const oneDay = (data.dailySeries ?? []).length < 2;
   // Trend lines are asked for when their tab opens, and for people only for those in view.
   const people = data.childScopeType === 'user' ? byChildScope.map((r) => r.scopeId) : [];
-  const personTrends = useSeries(!filtered && !oneDay && tab === 'children' && people.length > 0 ? ['spend_by_person'] : [], scope, period, people);
-  const kindTrends = useSeries(filtered || oneDay ? [] : tab === 'model' ? ['spend_by_model'] : tab === 'surface' ? ['spend_by_app'] : [], scope, period);
+  const personTrends = useSeries(!oneDay && tab === 'children' && people.length > 0 ? ['spend_by_person'] : [], scope, period, people, filters);
+  const kindTrends = useSeries(oneDay ? [] : tab === 'model' ? ['spend_by_model'] : tab === 'surface' ? ['spend_by_app'] : [], scope, period, undefined, filters);
   const childTrends = useMemo<Trends>(() => {
-    if (filtered || oneDay) return null;
+    if (oneDay) return null;
     if (data.childScopeType === 'user') {
       if (personTrends.error) return null;
       return personTrends.data ? new Map((personTrends.data.spendByPerson ?? []).map((p) => [p.userId, p.values])) : undefined;
     }
     if (outlook.error) return null;
     return outlook.data ? new Map((outlook.data.spendByChild ?? []).map((c) => [c.scopeId, c.values])) : undefined;
-  }, [filtered, oneDay, data.childScopeType, personTrends.data, personTrends.error, outlook.data, outlook.error]);
+  }, [oneDay, data.childScopeType, personTrends.data, personTrends.error, outlook.data, outlook.error]);
   const outlooks = useMemo(() => new Map<string, ChildSpendRow>((outlook.data?.spendByChild ?? []).map((c) => [c.scopeId, c])), [outlook.data]);
   const trendOf = (rows: 'spendByModel' | 'spendByApp'): Trends =>
-    filtered || oneDay || kindTrends.error ? null : kindTrends.data ? trendsById(kindTrends.data[rows]) : undefined;
+    oneDay || kindTrends.error ? null : kindTrends.data ? trendsById(kindTrends.data[rows]) : undefined;
 
   const tabs = [
     ...(level ? [{ id: 'children' as const, label: level.many, count: childPagination?.total ?? byChildScope.length }] : []),

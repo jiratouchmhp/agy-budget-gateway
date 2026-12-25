@@ -60,7 +60,21 @@ function Compare({ observed, usual }: { observed: number; usual: number }) {
 }
 
 /** Days and hours with much more spend than usual, and what was decided about them. */
-export function UnusualSpendCard({ efficiency, span = 12 }: { efficiency: FinOpsEfficiencyResponse; span?: 6 | 12 }) {
+export function UnusualSpendCard({
+  efficiency,
+  span = 12,
+  highlightedAnomalyId = null,
+  highlightedAnomalyStatus = null,
+  highlightSignal = 0,
+  onAnomaliesChanged,
+}: {
+  efficiency: FinOpsEfficiencyResponse;
+  span?: 6 | 12;
+  highlightedAnomalyId?: string | null;
+  highlightedAnomalyStatus?: FinOpsAnomalyStatus | null;
+  highlightSignal?: number;
+  onAnomaliesChanged?: () => void;
+}) {
   const { role, refreshInbox } = useSession();
   const { pushToast } = useToast();
   const { scopeType, scopeId } = efficiency.scope;
@@ -99,7 +113,10 @@ export function UnusualSpendCard({ efficiency, span = 12 }: { efficiency: FinOps
             title: 'Spend check finished',
             description: fresh > 0 ? `Found ${fresh} new unusual spend ${fresh === 1 ? 'event' : 'events'}.` : 'No new unusual spend was found.',
           });
-          if (fresh > 0) refreshInbox();
+          if (fresh > 0) {
+            refreshInbox();
+            onAnomaliesChanged?.();
+          }
         }
       } catch (err) {
         if (signal?.aborted) return;
@@ -113,7 +130,7 @@ export function UnusualSpendCard({ efficiency, span = 12 }: { efficiency: FinOps
         }
       }
     },
-    [scopeType, scopeId, filter, listKey, page, pushToast, refreshInbox],
+    [scopeType, scopeId, filter, listKey, page, pushToast, refreshInbox, onAnomaliesChanged],
   );
 
   useEffect(() => {
@@ -122,12 +139,31 @@ export function UnusualSpendCard({ efficiency, span = 12 }: { efficiency: FinOps
     return () => controller.abort();
   }, [load]);
 
+  useEffect(() => {
+    if (!highlightedAnomalyId) return;
+    if (highlightedAnomalyStatus && highlightedAnomalyStatus !== 'open' && filter === 'open') {
+      setFilter('all');
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(highlightedAnomalyId)
+          : highlightedAnomalyId.replace(/["\\]/g, '\\$&');
+      const target =
+        document.querySelector(`[data-testid="anomaly-row-${escapedId}"]`) ??
+        document.querySelector('[data-testid="savings-anomalies-section"]');
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [highlightedAnomalyId, highlightedAnomalyStatus, highlightSignal, filter, items.length]);
+
   async function decide(anomaly: FinOpsAnomaly, next: FinOpsAnomalyStatus) {
     setBusyId(anomaly.anomalyId);
     try {
       await updateFinOpsAnomalyStatus(anomaly.anomalyId, next);
       await load(false);
       refreshInbox();
+      onAnomaliesChanged?.();
       pushToast({ variant: 'success', title: `Marked as ${STATUS[next].toLowerCase()}`, description: anomaly.scopeName });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Status update failed', description: err instanceof Error ? err.message : 'Could not update this item.' });
@@ -190,8 +226,18 @@ export function UnusualSpendCard({ efficiency, span = 12 }: { efficiency: FinOps
         <EmptyArt size="sm" scene="done" title={filter === 'open' ? 'No open events' : 'No events so far'} detail="Spend is close to what is usual." />
       ) : (
         <ul className={cn('divide-y divide-line', total > PER_PAGE ? 'border-t border-line px-[18px]' : '-my-3')}>
-          {items.map((a) => (
-            <li key={a.anomalyId} data-testid={`anomaly-row-${a.anomalyId}`} className="flex flex-wrap items-center gap-x-6 gap-y-2.5 py-3">
+          {items.map((a) => {
+            const isHighlighted = highlightedAnomalyId === a.anomalyId;
+            return (
+            <li
+              key={a.anomalyId}
+              data-testid={`anomaly-row-${a.anomalyId}`}
+              data-highlighted={isHighlighted ? 'true' : undefined}
+              className={cn(
+                'flex flex-wrap items-center gap-x-6 gap-y-2.5 py-3 transition-colors',
+                isHighlighted && '-mx-2.5 rounded-xl bg-accent-subtle px-2.5 ring-1 ring-inset ring-accent-border',
+              )}
+            >
               <div className="min-w-0 flex-[1_1_220px]">
                 <p className="flex flex-wrap items-center gap-2 text-small font-semibold text-ink">
                   {a.scopeName}
@@ -225,7 +271,8 @@ export function UnusualSpendCard({ efficiency, span = 12 }: { efficiency: FinOps
                 </div>
               ) : null}
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
       {!error && total > PER_PAGE ? (

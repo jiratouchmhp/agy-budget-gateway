@@ -1,13 +1,17 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { FinOpsEfficiencyResponse } from '@agy/shared';
 import { Brain, DollarSign, RefreshCcw, User } from 'lucide-react';
 import { formatDisplayCurrency, formatShortDate } from '../../utils/format';
 import { getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Card } from '../ui/Card';
-import { KpiTabs, type KpiItem } from '../ui/KpiTabs';
-import { TrendChart, formatMoney, formatPercentWhole } from '../viz';
+import { Chip } from '../ui/Chip';
+import { KpiTabs, Segmented, type KpiItem } from '../ui/KpiTabs';
+import { DualAxisChart, TrendChart, formatMoney, formatPercentWhole } from '../viz';
+import { computePearsonCorrelation } from './plan';
 
 type Metric = 'usd_per_1m' | 'cache_hit' | 'thinking_share' | 'usd_per_dev';
+type TrendMode = 'single' | 'correlate';
+type CorrelationPair = 'cache_vs_rate' | 'reasoning_vs_rate';
 
 const ABOUT: Record<Metric, string> = {
   usd_per_1m: 'Price per 1M tokens',
@@ -16,9 +20,11 @@ const ABOUT: Record<Metric, string> = {
   usd_per_dev: 'Cost per active person',
 };
 
-/** The four figures that decide how much the same work costs, each with its own line. */
+/** The four figures that decide how much the same work costs, with single-metric and dual-axis correlation views. */
 export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
   const [metric, setMetric] = useState<Metric>('usd_per_1m');
+  const [mode, setMode] = useState<TrendMode>('single');
+  const [pair, setPair] = useState<CorrelationPair>('cache_vs_rate');
   const { kpis, thresholds, unitEconomicsDaily: daily, timezone } = efficiency;
 
   const read = (id: Metric) =>
@@ -33,10 +39,24 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
               ? d.thinkingCostSharePct
               : d.usdPerActiveDev,
     );
+
+  const rateValues = useMemo(() => read('usd_per_1m'), [daily]);
+  const cacheValues = useMemo(() => read('cache_hit'), [daily]);
+  const reasoningValues = useMemo(() => read('thinking_share'), [daily]);
+  const devValues = useMemo(() => read('usd_per_dev'), [daily]);
+
+  const seriesByMetric: Record<Metric, ReadonlyArray<number | null>> = {
+    usd_per_1m: rateValues,
+    cache_hit: cacheValues,
+    thinking_share: reasoningValues,
+    usd_per_dev: devValues,
+  };
+
   const spark = (id: Metric) => {
-    const known = read(id).filter((v): v is number => v !== null);
+    const known = seriesByMetric[id].filter((v): v is number => v !== null);
     return known.length > 1 ? known : undefined;
   };
+
   const before = kpis.previousBlendedUsdPer1mTokens;
   const change = before && before > 0 ? Math.round((100 * (kpis.blendedUsdPer1mTokens - before)) / before) : null;
   const personDays = daily.reduce((n, d) => n + d.activeUsers, 0);
@@ -55,7 +75,10 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
       chip:
         change === null
           ? null
-          : { text: change === 0 ? 'Unchanged' : `${change > 0 ? '+' : '−'}${Math.abs(change)}%`, tone: change <= -2 ? 'good' : change >= 5 ? 'warn' : 'plain' },
+          : {
+              text: change === 0 ? 'Unchanged' : `${change > 0 ? '+' : '−'}${Math.abs(change)}%`,
+              tone: change <= -2 ? 'good' : change >= 5 ? 'warn' : 'plain',
+            },
       spark: spark('usd_per_1m'),
     },
     {
@@ -64,7 +87,10 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
       label: 'Prompts reused',
       value: kpis.cacheHitRatePct,
       format: formatPercentWhole,
-      chip: { text: `Goal ${thresholds.cacheTargetPct}%`, tone: kpis.cacheHitRatePct >= thresholds.cacheTargetPct ? 'good' : 'warn' },
+      chip: {
+        text: `Goal ${thresholds.cacheTargetPct}%`,
+        tone: kpis.cacheHitRatePct >= thresholds.cacheTargetPct ? 'good' : 'warn',
+      },
       spark: spark('cache_hit'),
     },
     {
@@ -93,46 +119,214 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
     },
   ];
 
-  const values = read(metric);
+  const handleKpiTabChange = (id: string) => {
+    const next = id as Metric;
+    setMetric(next);
+    if (mode === 'correlate') {
+      if (next === 'cache_hit') {
+        setPair('cache_vs_rate');
+      } else if (next === 'thinking_share') {
+        setPair('reasoning_vs_rate');
+      } else {
+        setMode('single');
+      }
+    }
+  };
+
+  const handleModeChange = (nextMode: TrendMode) => {
+    setMode(nextMode);
+    if (nextMode === 'correlate') {
+      if (metric === 'thinking_share') setPair('reasoning_vs_rate');
+      else setPair('cache_vs_rate');
+    }
+  };
+
+  const handlePairChange = (nextPair: CorrelationPair) => {
+    setPair(nextPair);
+    setMetric(nextPair === 'cache_vs_rate' ? 'cache_hit' : 'thinking_share');
+  };
+
+  const xLabels = useMemo(() => daily.map((d) => formatShortDate(d.date)), [daily]);
+  const xTitles = useMemo(
+    () =>
+      daily.map((d) =>
+        d.requests > 0
+          ? `${formatShortDate(d.date)} · ${d.requests.toLocaleString('en-US')} ${d.requests === 1 ? 'request' : 'requests'}`
+          : `${formatShortDate(d.date)} · No traffic`,
+      ),
+    [daily],
+  );
+
+  const isCacheCorr = pair === 'cache_vs_rate';
+  const leftCorrValues = isCacheCorr ? cacheValues : reasoningValues;
+  const corrStat = useMemo(
+    () => computePearsonCorrelation(leftCorrValues, rateValues),
+    [leftCorrValues, rateValues],
+  );
+
+  const corrChip = useMemo(() => {
+    if (!corrStat) return null;
+    const { r } = corrStat;
+    const rText = `r = ${r < 0 ? '−' : r > 0 ? '+' : ''}${Math.abs(r).toFixed(2)}`;
+    if (isCacheCorr) {
+      if (r <= -0.3) return { text: `${rText} · higher cache lowers $/1M`, tone: 'good' as const };
+      if (r >= 0.3) return { text: `${rText} · model mix offsets cache`, tone: 'warn' as const };
+      return { text: `${rText} · mixed daily link`, tone: 'plain' as const };
+    }
+    if (r >= 0.3) return { text: `${rText} · reasoning raises $/1M`, tone: 'warn' as const };
+    if (r <= -0.3) return { text: `${rText} · inverse daily link`, tone: 'good' as const };
+    return { text: `${rText} · mixed daily link`, tone: 'plain' as const };
+  }, [corrStat, isCacheCorr]);
+
+  const values = seriesByMetric[metric];
   const isPct = metric === 'cache_hit' || metric === 'thinking_share';
   const show = isPct ? formatPercentWhole : metric === 'usd_per_1m' ? formatRate : undefined;
   const last = daily[daily.length - 1];
+
+  const activeKpiTab =
+    mode === 'correlate' ? (isCacheCorr ? 'cache_hit' : 'thinking_share') : metric;
+
   return (
     <Card flush label="How efficient the spend is" testId="unit-economics-trend">
-      <KpiTabs label="Efficiency figures" items={items} active={metric} onChange={(id) => setMetric(id as Metric)} />
+      <KpiTabs
+        label="Efficiency figures"
+        items={items}
+        active={activeKpiTab}
+        onChange={handleKpiTabChange}
+      />
       <div className="px-[18px] pt-3.5 pb-[18px]">
-        <TrendChart
-          key={metric}
-          label={`${ABOUT[metric]}, by day`}
-          height={220}
-          x={daily.map((d) => formatShortDate(d.date))}
-          series={[{ id: metric, label: ABOUT[metric], values, color: 'var(--viz-1)' }]}
-          format={show}
-          max={isPct ? 80 : undefined}
-          target={metric === 'cache_hit' ? { value: thresholds.cacheTargetPct, label: `Goal ${thresholds.cacheTargetPct}%` } : undefined}
-          todayIsPartial={metric === 'usd_per_dev' && last?.date === getTodayDateKeyInTz(timezone)}
-          header={
-            metric === 'usd_per_1m' ? undefined : (
-              <p className="text-small text-mid">
-                {ABOUT[metric]}
-                {metric === 'thinking_share' ? ` · ${kpis.thinkingToOutputRatio.toFixed(1)}× reasoning to answer` : ''}
-              </p>
-            )
-          }
-          table={{
-            columns: ['Day', 'Per 1M tokens', 'Reused', 'Reasoning (% out)', 'Per person', 'People'],
-            rows: daily
-              .filter((d) => d.requests > 0)
-              .map((d) => [
-                formatShortDate(d.date),
-                formatRate(d.usdPer1mTokens),
-                formatPercentWhole(d.cacheHitRatePct),
-                formatPercentWhole(d.thinkingCostSharePct),
-                formatMoney(d.usdPerActiveDev),
-                d.activeUsers,
-              ]),
-          }}
-        />
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Segmented
+              label="Efficiency chart mode"
+              testId="efficiency-mode-toggle"
+              value={mode}
+              onChange={handleModeChange}
+              options={[
+                { id: 'single', label: 'Single metric', testId: 'efficiency-mode-single' },
+                { id: 'correlate', label: 'Correlate', testId: 'efficiency-mode-correlate' },
+              ]}
+            />
+            {mode === 'correlate' ? (
+              <Segmented
+                label="Correlation pair"
+                testId="efficiency-correlation-pair"
+                value={pair}
+                onChange={handlePairChange}
+                options={[
+                  { id: 'cache_vs_rate', label: 'Cache hit % vs $/1M', testId: 'efficiency-corr-cache' },
+                  { id: 'reasoning_vs_rate', label: 'Reasoning % vs $/1M', testId: 'efficiency-corr-reasoning' },
+                ]}
+              />
+            ) : null}
+          </div>
+          {mode === 'correlate' && corrChip ? (
+            <Chip tone={corrChip.tone} className="font-mono-tabular">
+              {corrChip.text}
+            </Chip>
+          ) : null}
+        </div>
+
+        {mode === 'correlate' ? (
+          <DualAxisChart
+            key={pair}
+            testId="efficiency-correlation-chart"
+            label={
+              isCacheCorr
+                ? 'Cache hit percentage compared with effective price per 1M tokens, by day'
+                : 'Reasoning token cost share compared with effective price per 1M tokens, by day'
+            }
+            height={236}
+            x={xLabels}
+            titles={xTitles}
+            left={{
+              id: isCacheCorr ? 'cache_hit' : 'thinking_share',
+              label: isCacheCorr ? 'Cache hit %' : 'Reasoning share %',
+              values: leftCorrValues,
+              color: isCacheCorr ? 'var(--viz-2)' : 'var(--viz-3)',
+              format: formatPercentWhole,
+              tickFormat: formatPercentWhole,
+              kind: 'columns',
+              min: 0,
+              max: 100,
+            }}
+            right={{
+              id: 'usd_per_1m',
+              label: 'Effective $/1M tokens',
+              values: rateValues,
+              color: 'var(--viz-1)',
+              format: formatRate,
+              tickFormat: formatRate,
+            }}
+            target={
+              isCacheCorr
+                ? {
+                    value: thresholds.cacheTargetPct,
+                    label: `Goal ${thresholds.cacheTargetPct}%`,
+                    axis: 'left',
+                    color: 'var(--good)',
+                  }
+                : undefined
+            }
+            table={{
+              columns: [
+                { label: 'Day', align: 'left' },
+                { label: isCacheCorr ? 'Cache hit %' : 'Reasoning share %', align: 'right' },
+                { label: 'Effective $/1M', align: 'right' },
+                { label: 'Daily spend', align: 'right' },
+                { label: 'Requests', align: 'right' },
+              ],
+              rows: daily
+                .filter((d) => d.requests > 0)
+                .map((d) => [
+                  formatShortDate(d.date),
+                  formatPercentWhole(isCacheCorr ? d.cacheHitRatePct : d.thinkingCostSharePct),
+                  formatRate(d.usdPer1mTokens),
+                  formatMoney(d.totalUsd),
+                  d.requests.toLocaleString('en-US'),
+                ]),
+            }}
+          />
+        ) : (
+          <TrendChart
+            key={metric}
+            label={`${ABOUT[metric]}, by day`}
+            height={220}
+            x={xLabels}
+            series={[{ id: metric, label: ABOUT[metric], values, color: 'var(--viz-1)' }]}
+            format={show}
+            max={isPct ? 80 : undefined}
+            target={
+              metric === 'cache_hit'
+                ? { value: thresholds.cacheTargetPct, label: `Goal ${thresholds.cacheTargetPct}%` }
+                : undefined
+            }
+            todayIsPartial={metric === 'usd_per_dev' && last?.date === getTodayDateKeyInTz(timezone)}
+            header={
+              metric === 'usd_per_1m' ? undefined : (
+                <p className="text-small text-mid">
+                  {ABOUT[metric]}
+                  {metric === 'thinking_share'
+                    ? ` · ${kpis.thinkingToOutputRatio.toFixed(1)}× reasoning to answer`
+                    : ''}
+                </p>
+              )
+            }
+            table={{
+              columns: ['Day', 'Per 1M tokens', 'Reused', 'Reasoning (% out)', 'Per person', 'People'],
+              rows: daily
+                .filter((d) => d.requests > 0)
+                .map((d) => [
+                  formatShortDate(d.date),
+                  formatRate(d.usdPer1mTokens),
+                  formatPercentWhole(d.cacheHitRatePct),
+                  formatPercentWhole(d.thinkingCostSharePct),
+                  formatMoney(d.usdPerActiveDev),
+                  d.activeUsers,
+                ]),
+            }}
+          />
+        )}
       </div>
     </Card>
   );

@@ -1,5 +1,5 @@
-import { useMemo, type ReactNode } from 'react';
-import { DollarSign, Layers, ListFilter, Receipt, TrendingDown, TrendingUp, Users, Zap } from 'lucide-react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { DollarSign, Layers, Receipt, TrendingDown, TrendingUp, Users, Zap } from 'lucide-react';
 import type { DailyUsagePoint, OutcomeSeries, SeriesResponse } from '@agy/shared';
 import { outcomeTotals } from '@agy/shared';
 import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
@@ -7,21 +7,34 @@ import { formatDisplayCurrency, formatShortDate } from '../../utils/format';
 import { CapMeter, Legend } from '../ui/Bars';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
-import { colorFor } from '../ui/colors';
+import { NEUTRAL_COLOR, SERIES_COLORS, colorFor } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { KpiTabs, Segmented, type KpiItem } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod } from '../ui/ScopeBar';
 import type { Tone } from '../ui/tones';
-import { ColumnChart, PeopleDots, RunningTotal, TrendChart, formatCount, formatMoney, formatMoneyShort, type VizTable } from '../viz';
+import {
+  ColumnChart,
+  PeopleDots,
+  RunningTotal,
+  StackedAreaChart,
+  TrendChart,
+  formatCount,
+  formatMoney,
+  formatMoneyShort,
+  type PeopleBin,
+  type StackedAreaSeries,
+  type VizTable,
+} from '../viz';
 import { formatShare, formatTokenCount } from './costsUtils';
 import type { SeriesState } from './hooks';
 import { endsToday, groupDays, isThisMonth, nameDays, shortNameDays, type DayGroups, type Limits } from './periods';
 
-export type CostChart = 'cost' | 'total' | 'tokens' | 'savings' | 'requests' | 'people';
+export type CostChart = 'cost' | 'by_model' | 'total' | 'tokens' | 'savings' | 'requests' | 'people';
 
 const CHARTS: ReadonlyArray<{ id: CostChart; label: string }> = [
   { id: 'cost', label: 'Cost' },
+  { id: 'by_model', label: 'By model' },
   { id: 'total', label: 'Running total' },
   { id: 'tokens', label: 'Token mix' },
   { id: 'savings', label: 'Savings' },
@@ -34,8 +47,24 @@ export function parseCostChart(raw?: string): CostChart {
 }
 
 /** Which figure belongs to which chart, both ways. */
-const FIGURE_OF: Record<CostChart, string> = { cost: 'spend', total: 'spend', savings: 'spend', people: 'person', requests: 'requests', tokens: 'price' };
+const FIGURE_OF: Record<CostChart, string> = {
+  cost: 'spend',
+  by_model: 'spend',
+  total: 'spend',
+  savings: 'spend',
+  people: 'person',
+  requests: 'requests',
+  tokens: 'price',
+};
 const CHART_OF: Record<string, CostChart> = { spend: 'cost', person: 'people', requests: 'requests', price: 'tokens' };
+
+const MODEL_STACK_COLORS = [
+  SERIES_COLORS[0],
+  SERIES_COLORS[1],
+  SERIES_COLORS[2],
+  SERIES_COLORS[3],
+  'var(--heat-3)',
+] as const;
 
 export const TOKEN_KINDS = [
   { id: 'input', label: 'New input', tokens: 'uncachedInputTokens', usd: 'inputCostUsd' },
@@ -104,8 +133,8 @@ export function CostChartCard(props: CostChartCardProps) {
     const price = perMillion(summary.totalUsd, summary.totalTokens);
     const priceBefore = perMillion(total(before.map((d) => d.totalUsd)), total(before.map((d) => d.totalTokens)));
     const priceChange = priceBefore > 0 && price > 0 ? Math.round((100 * (price - priceBefore)) / priceBefore) : null;
-    // The same figure as on the People tab. With a filter on, the report has its own.
-    const median = filtered ? data.adoption?.medianSpendPerActiveUserUsd : spread?.medianUsd;
+    // Prefer filtered series median when available; fall back to usage report median.
+    const median = spread?.medianUsd ?? data.adoption?.medianSpendPerActiveUserUsd;
     const answered = outcomes ? outcomeTotals(outcomes) : null;
     const answeredPct = answered && answered.all > 0 ? (100 * answered.answered) / answered.all : null;
     const notAsAsked = [
@@ -183,7 +212,7 @@ export function CostChartCard(props: CostChartCardProps) {
           onChange={onChart}
           label="Chart"
           testId="costs-chart-switch"
-          className={span === 12 ? 'mb-3 min-[1400px]:absolute min-[1400px]:top-4 min-[1400px]:left-[18px] min-[1400px]:z-10' : 'mb-3'}
+          className="mb-3"
         />
         <ChartBody key={chart} {...props} days={days} groups={groups} than={than} beside={span === 12} />
       </div>
@@ -226,13 +255,11 @@ function ChartBody({
   than,
   beside,
 }: CostChartCardProps & { days: DailyUsagePoint[]; groups: DayGroups; than: string; beside: boolean }) {
+  const [modelScale, setModelScale] = useState<'usd' | 'pct'>('usd');
   const HEIGHT = beside ? 276 : 236;
   const outcomes = extra.data?.outcomesByDay;
   const place = `${data.scope.scopeName}, ${period.label.toLowerCase()}`;
-  const legend = (items: Array<{ label: string; color: string }>) => (
-    // Leaves room for the chart switch, which sits on the same row on a wide page.
-    <Legend items={items} className={beside ? 'min-[1400px]:justify-end min-[1400px]:pl-[570px]' : undefined} />
-  );
+  const legend = (items: Array<{ label: string; color: string }>) => <Legend items={items} />;
   const table = (columns: string[], cells: Array<(i: number) => string>): VizTable => ({
     columns: [groups.weekly ? 'Week' : 'Day', ...columns],
     rows: groups.titles.map((title, i) => [title, ...cells.map((c) => c(i))]),
@@ -250,6 +277,85 @@ function ChartBody({
               Clear filters
             </button>
           ) : undefined
+        }
+      />
+    );
+  }
+
+  if (chart === 'by_model') {
+    const modelDay = extra.data?.spendByModelDay;
+    if (extra.error || (extra.data && !modelDay)) {
+      return <LoadError what="Daily spend by model" detail={extra.error} onRetry={extra.retry} />;
+    }
+    if (!modelDay) {
+      return (
+        <div style={{ height: HEIGHT + 40 }}>
+          <Skeleton className="h-full w-full" />
+        </div>
+      );
+    }
+    const sortedModels = [...modelDay.models]
+      .filter((m) => m.totalUsd > 0 || m.dailyUsd.some((v) => v > 0))
+      .sort((a, b) => b.totalUsd - a.totalUsd);
+    if (modelDay.days.length === 0 || sortedModels.length === 0) {
+      return (
+        <EmptyArt
+          title={filtered ? 'No model spend matches these filters' : 'No model spend in this period'}
+          detail="Daily spend broken down by model appears here once requests are recorded."
+          action={
+            filtered ? (
+              <button type="button" className="ledger-btn-secondary" onClick={onClearFilters}>
+                Clear filters
+              </button>
+            ) : undefined
+          }
+        />
+      );
+    }
+    const modelGroups = groupDays(modelDay.days);
+    const topModels = sortedModels.slice(0, sortedModels.length > 6 ? 5 : 6);
+    const restModels = sortedModels.slice(topModels.length);
+    const stackedSeries: StackedAreaSeries[] = topModels.map((m, idx) => ({
+      id: m.modelId,
+      label: m.displayName || m.modelId,
+      values: modelGroups.add(m.dailyUsd),
+      color: MODEL_STACK_COLORS[idx] ?? SERIES_COLORS[idx % SERIES_COLORS.length],
+    }));
+    if (restModels.length > 0) {
+      const restDaily = modelDay.days.map((_, dayIdx) =>
+        restModels.reduce((sum, m) => sum + (m.dailyUsd[dayIdx] ?? 0), 0),
+      );
+      if (restDaily.some((v) => v > 0)) {
+        stackedSeries.push({
+          id: '__other_models__',
+          label: `${restModels.length} other models`,
+          values: modelGroups.add(restDaily),
+          color: NEUTRAL_COLOR,
+        });
+      }
+    }
+    return (
+      <StackedAreaChart
+        label={`Daily spend by model for ${place}`}
+        testId="costs-by-model-chart"
+        height={HEIGHT}
+        x={modelGroups.labels}
+        titles={modelGroups.titles}
+        series={stackedSeries}
+        normalized={modelScale === 'pct'}
+        formatValue={formatMoney}
+        todayIsPartial={endsToday(period) && !modelGroups.weekly}
+        header={
+          <Segmented
+            label="Model chart scale"
+            testId="costs-by-model-scale"
+            value={modelScale}
+            onChange={setModelScale}
+            options={[
+              { id: 'usd', label: '$' },
+              { id: 'pct', label: '% share' },
+            ]}
+          />
         }
       />
     );
@@ -359,19 +465,6 @@ function ChartBody({
         />
       );
     }
-    if (filtered) {
-      return (
-        <EmptyArt
-          title="Spend per person covers all usage"
-          detail="Clear the filters to see how it is spread."
-          action={
-            <button type="button" className="ledger-btn-secondary" onClick={onClearFilters}>
-              <ListFilter className="size-3.5" aria-hidden="true" /> Clear filters
-            </button>
-          }
-        />
-      );
-    }
     return <PeopleSpreadChart state={extra} height={HEIGHT} place={place} header={<span />} />;
   }
 
@@ -428,7 +521,21 @@ function ChartBody({
 }
 
 /** One dot for each person, by what they spent. */
-export function PeopleSpreadChart({ state, height, place, header }: { state: SeriesState; height: number; place: string; header?: ReactNode }) {
+export function PeopleSpreadChart({
+  state,
+  height,
+  place,
+  header,
+  onSelect,
+  selected,
+}: {
+  state: SeriesState;
+  height: number;
+  place: string;
+  header?: ReactNode;
+  onSelect?: (bin: PeopleBin, index: number) => void;
+  selected?: number | readonly [first: number, last: number] | null;
+}) {
   const spread = (state.data as SeriesResponse | null)?.peopleSpread;
   if (state.error || (state.data && !spread)) return <LoadError what="Spend per person" detail={state.error} onRetry={state.retry} />;
   if (!spread) return <div style={{ height: height + 40 }}><Skeleton className="h-full w-full" /></div>;
@@ -439,6 +546,8 @@ export function PeopleSpreadChart({ state, height, place, header }: { state: Ser
       height={height}
       bins={spread.bins}
       top={spread.top}
+      onSelect={onSelect}
+      selected={selected}
       header={header}
       table={{
         columns: ['Spend', 'People'],

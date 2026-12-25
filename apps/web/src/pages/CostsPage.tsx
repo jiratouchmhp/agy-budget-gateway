@@ -8,6 +8,7 @@ import {
   buildUsageExportCsvUrl,
   getModels,
 } from '../api/client';
+import { CostsDeepDiveView } from '../components/costs/CostsDeepDiveView';
 import { CostsOverviewView, OverviewSkeleton } from '../components/costs/CostsOverviewView';
 import { CostsPeopleView } from '../components/costs/CostsPeopleView';
 import { CostsRequestsView } from '../components/costs/CostsRequestsView';
@@ -58,7 +59,7 @@ export function CostsPage() {
 
   // Fetch model catalog once so provider filters and model display names stay dynamic.
   useEffect(() => {
-    if (view !== 'overview' && view !== 'requests' && view !== 'tools') return;
+    if (view !== 'overview' && view !== 'requests' && view !== 'tools' && view !== 'deep-dive') return;
     if (modelsFetchedRef.current) return;
     modelsFetchedRef.current = true;
     let active = true;
@@ -76,12 +77,13 @@ export function CostsPage() {
 
   const providerOptions = useMemo(() => buildProviderFilterOptions(models), [models]);
 
-  const provider = view === 'overview' ? parseProviderFilter(route.params.kind) : 'all';
+  const provider =
+    view === 'overview' || view === 'deep-dive' ? parseProviderFilter(route.params.kind) : 'all';
   const telemetrySource =
     view === 'overview' || view === 'people'
       ? parseTelemetrySource(route.params.source)
       : 'all';
-  const app = view === 'overview' ? (route.params.app ?? null) : null;
+  const app = view === 'overview' || view === 'deep-dive' ? (route.params.app ?? null) : null;
 
   const billingCycleStartDay = capabilities.billingCycleStartDay ?? 1;
   const orgTimeZone = capabilities.orgTimeZone ?? 'UTC';
@@ -94,8 +96,10 @@ export function CostsPage() {
   const exportItems = useMemo<MenuItem[]>(() => {
     const scopeType = scope?.scopeType;
     const scopeId = scope?.scopeId;
-    const range = period.month ? undefined : period.range;
+    const range = period.month ? undefined : period.isCustomRange ? ('custom' as const) : period.range;
     const month = period.month ?? undefined;
+    const from = period.isCustomRange ? (period.from ?? undefined) : undefined;
+    const to = period.isCustomRange ? (period.to ?? undefined) : undefined;
     const reqFilter = resolveRequestResultFilter(route.params.status);
 
     const items: MenuItem[] = [
@@ -108,6 +112,8 @@ export function CostsPage() {
           scopeId,
           range,
           month,
+          from,
+          to,
           source: telemetrySource === 'all' ? undefined : telemetrySource,
           provider: provider === 'all' ? undefined : provider,
           clientSurface: app ?? undefined,
@@ -122,6 +128,8 @@ export function CostsPage() {
           scopeId,
           range,
           month,
+          from,
+          to,
           source: telemetrySource === 'all' ? undefined : telemetrySource,
           search: view === 'people' ? route.params.q || undefined : undefined,
         }),
@@ -163,6 +171,8 @@ export function CostsPage() {
           scopeId,
           range,
           month,
+          from,
+          to,
           format: 'html',
         }),
       });
@@ -175,6 +185,9 @@ export function CostsPage() {
     scope?.scopeId,
     period.range,
     period.month,
+    period.isCustomRange,
+    period.from,
+    period.to,
     telemetrySource,
     provider,
     app,
@@ -189,7 +202,7 @@ export function CostsPage() {
 
   const filterMenuItems = useMemo<MenuItem[]>(() => {
     const items: MenuItem[] = [];
-    if (view === 'overview') {
+    if (view === 'overview' || view === 'deep-dive') {
       for (const opt of providerOptions) {
         const active = provider === opt.id;
         items.push({
@@ -216,7 +229,7 @@ export function CostsPage() {
     return items;
   }, [view, provider, providerOptions, telemetrySource, setParams]);
 
-  const hasMenu = view === 'overview' || view === 'people';
+  const hasMenu = view === 'overview' || view === 'people' || view === 'deep-dive';
   const pills = [
     provider !== 'all' ? (
       <FilterPill
@@ -269,7 +282,16 @@ export function CostsPage() {
         }
       />
 
-      <ViewTabs page="costs" views={views} active={view} params={{ range: route.params.range }} />
+      <ViewTabs
+        page="costs"
+        views={views}
+        active={view}
+        params={{
+          range: route.params.range,
+          from: route.params.from,
+          to: route.params.to,
+        }}
+      />
 
       {pills.length > 0 ? <div className="flex flex-wrap items-center gap-2">{pills}</div> : null}
 
@@ -294,6 +316,15 @@ export function CostsPage() {
         <CostsRequestsView scope={scope} period={period} models={models} />
       ) : view === 'tools' ? (
         <CostsToolsView scope={scope} period={period} models={models} />
+      ) : view === 'deep-dive' ? (
+        <CostsDeepDiveView
+          scope={scope}
+          period={period}
+          provider={provider}
+          app={app}
+          models={models}
+          onResolvedScopeName={handleResolvedScopeName}
+        />
       ) : (
         <CostsOverviewView
           scope={scope}

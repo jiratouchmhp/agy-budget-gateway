@@ -1,10 +1,11 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { describeFirstCap, type ModelCatalogEntry, type ScopeType } from '@agy/shared';
+import { describeFirstCap, type BudgetRunwayRow, type ModelCatalogEntry, type ScopeType } from '@agy/shared';
 import { Archive, CircleCheck, OctagonX, Plus, TriangleAlert, Users, Wallet, type LucideIcon } from 'lucide-react';
-import { getModels, getOpsSettings } from '../api/client';
+import { getModels, getOpsSettings, getPaginatedUsers } from '../api/client';
 import { AssignMembersDrawer, type AssignMembersTarget } from '../components/AssignMembersDrawer';
 import { scopeKey, toCap, useBudgetForecasts, type BudgetNode } from '../components/budgets/budgetForecast';
 import { BudgetMapCard, type BudgetRoot } from '../components/budgets/BudgetMapCard';
+import { BudgetRunwayCard } from '../components/budgets/BudgetRunwayCard';
 import { BudgetTable } from '../components/budgets/BudgetTable';
 import { buildAncestorAllowedModels, formatCapMoney } from '../components/budgets/budgetsUtils';
 import { BulkApplyCapDrawer } from '../components/budgets/BulkApplyCapDrawer';
@@ -75,6 +76,8 @@ export function BudgetsPage() {
   const [assignTarget, setAssignTarget] = useState<AssignMembersTarget | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
+  const [loadingRunwayScopeId, setLoadingRunwayScopeId] = useState<string | null>(null);
+  const runwayLookupSeq = useRef(0);
 
   // Model catalog refreshes whenever the cap drawer opens so newly verified or disabled models stay in sync.
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
@@ -166,6 +169,156 @@ export function BudgetsPage() {
   const unitCaps = activeUnits.reduce((sum, u) => sum + (u.policy.monthlyUncapped ? 0 : u.effectiveLimitUsd), 0);
   const overBy = root?.kind === 'org' && orgCap !== null && orgCap > 0 ? Math.max(0, unitCaps - orgCap) : 0;
 
+  const canInteractWithRunway = isOrgAdmin || isBuAdmin || isTeamManager;
+  const runwayRootScope = useMemo<{ scopeType: 'org' | 'bu' | 'team'; scopeId: string } | null>(() => {
+    if (!root) return null;
+    if (root.kind === 'org') return { scopeType: 'org', scopeId: root.node.orgId };
+    if (root.kind === 'unit') return { scopeType: 'bu', scopeId: root.node.buId };
+    return { scopeType: 'team', scopeId: root.node.teamId };
+  }, [root]);
+
+  const handleSelectRunwayRow = useCallback(
+    async (row: BudgetRunwayRow) => {
+      if (!canInteractWithRunway) return;
+
+      if (row.scopeType === 'bu') {
+        const bu = units.find((u) => u.buId === row.scopeId);
+        if (!bu) return;
+        if (canManageOrgAndBus) {
+          editCap('bu', bu.buId, bu, orgCap);
+          return;
+        }
+        if (isBuAdmin && (!buId || bu.buId === buId)) {
+          setTopUpTarget({
+            mode: 'request',
+            scopeType: 'bu',
+            scopeId: bu.buId,
+            scopeName: bu.name,
+            requesterUserId: userId ?? undefined,
+            monthlySpendUsd: bu.monthlySpendUsd,
+            effectiveLimitUsd: bu.effectiveLimitUsd,
+            monthlyUncapped: bu.policy.monthlyUncapped,
+            activeTopupUsd: bu.activeTopupUsd,
+            status: bu.status,
+          });
+        }
+        return;
+      }
+
+      if (row.scopeType === 'team') {
+        const bu = units.find((u) => u.teams.some((t) => t.teamId === row.scopeId));
+        const tm = bu?.teams.find((t) => t.teamId === row.scopeId);
+        if (!bu || !tm) return;
+        if (canManageTeamInBu(tm.buId)) {
+          editCap('team', tm.teamId, tm, bu.policy.monthlyUncapped ? null : bu.effectiveLimitUsd, bu.buId);
+          return;
+        }
+        if (isTeamManager && tm.teamId === teamId) {
+          setTopUpTarget({
+            mode: 'request',
+            scopeType: 'team',
+            scopeId: tm.teamId,
+            scopeName: tm.name,
+            requesterUserId: userId ?? undefined,
+            monthlySpendUsd: tm.monthlySpendUsd,
+            effectiveLimitUsd: tm.effectiveLimitUsd,
+            monthlyUncapped: tm.policy.monthlyUncapped,
+            activeTopupUsd: tm.activeTopupUsd,
+            status: tm.status,
+          });
+        }
+        return;
+      }
+
+      if (row.scopeType === 'user') {
+        const seq = ++runwayLookupSeq.current;
+        const openUserPolicy = (person: {
+          userId: string;
+          displayName: string;
+          buId: string;
+          teamId: string;
+          policy: BudgetNode['policy'];
+          monthlySpendUsd: number;
+          activeTopupUsd: number;
+        }) => {
+          loadPolicyDetails();
+          const parentTeam = teams.find((t) => t.teamId === person.teamId);
+          setPolicyTarget({
+            scopeType: 'user',
+            scopeId: person.userId,
+            scopeName: person.displayName,
+            policy: person.policy,
+            monthlySpendUsd: person.monthlySpendUsd,
+            activeTopupUsd: person.activeTopupUsd,
+            parentLimitUsd: parentTeam?.policy.monthlyUncapped ? null : (parentTeam?.effectiveLimitUsd ?? null),
+            ancestorAllowedModels: buildAncestorAllowedModels(org, units, teams, 'user', person.buId, person.teamId),
+          });
+        };
+
+        const isSelfNonOrgAdmin = Boolean(userId && row.scopeId === userId && !isOrgAdmin);
+
+        const openUserTopUp = () => {
+          setTopUpTarget({
+            mode: can.canIssueEmergencyTopUp && !isSelfNonOrgAdmin ? 'emergency' : 'request',
+            scopeType: 'user',
+            scopeId: row.scopeId,
+            scopeName: row.scopeName,
+            requesterUserId: userId ?? undefined,
+            monthlySpendUsd: row.mtdSpendUsd,
+            effectiveLimitUsd: row.effectiveLimitUsd,
+            monthlyUncapped: row.monthlyUncapped,
+            activeTopupUsd: row.activeTopupUsd,
+            status: row.status,
+          });
+        };
+
+        if (!can.canEditMemberCaps || isSelfNonOrgAdmin) {
+          openUserTopUp();
+          return;
+        }
+
+        // Fast path: check in-memory tree users first before querying the paginated user directory.
+        const treeUser = units.flatMap((u) => u.teams).flatMap((t) => t.users).find((u) => u.userId === row.scopeId);
+        if (treeUser) {
+          openUserPolicy(treeUser);
+          return;
+        }
+
+        setLoadingRunwayScopeId(row.scopeId);
+        try {
+          const res = await getPaginatedUsers({
+            q: row.scopeName,
+            teamId: row.parentId ?? undefined,
+            page: 1,
+            pageSize: 25,
+          });
+          if (runwayLookupSeq.current !== seq) return;
+          let matched = res.items.find((u) => u.userId === row.scopeId);
+          if (!matched && row.parentId) {
+            const teamRes = await getPaginatedUsers({ teamId: row.parentId, page: 1, pageSize: 50 });
+            if (runwayLookupSeq.current !== seq) return;
+            matched = teamRes.items.find((u) => u.userId === row.scopeId);
+          }
+          if (matched) {
+            openUserPolicy(matched);
+          } else {
+            openUserTopUp();
+          }
+        } catch {
+          if (runwayLookupSeq.current === seq) {
+            openUserTopUp();
+          }
+        } finally {
+          if (runwayLookupSeq.current === seq) {
+            setLoadingRunwayScopeId(null);
+          }
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [canInteractWithRunway, units, teams, org, orgCap, canManageOrgAndBus, canManageTeamInBu, isBuAdmin, isTeamManager, buId, teamId, userId, can.canEditMemberCaps, can.canIssueEmergencyTopUp, loadPolicyDetails, forecasts],
+  );
+
   const clearFilters = () => setParams({ q: undefined, status: undefined }, { replace: true });
   const setFilter = (next: BudgetStatusFilter) => setParams({ status: next === 'all' ? undefined : next }, { replace: true });
   const waitingForFilter = filter === 'over' && !forecasts && !forecastError;
@@ -214,6 +367,17 @@ export function BudgetsPage() {
 
           <Grid>
             <BudgetMapCard root={root} onMove={canMove ? () => setMoveOpen(true) : undefined} />
+
+            {runwayRootScope ? (
+              <BudgetRunwayCard
+                rootScope={runwayRootScope}
+                allowUnits={root.kind !== 'team' && !isTeamManager}
+                defaultLevel={root.kind === 'org' && !isTeamManager && !isBuAdmin ? 'bu' : 'team'}
+                version={version}
+                selectedScopeId={loadingRunwayScopeId ?? policyTarget?.scopeId ?? topUpTarget?.scopeId ?? null}
+                onSelectRow={canInteractWithRunway ? (row) => void handleSelectRunwayRow(row) : undefined}
+              />
+            ) : null}
 
             <Card flush label="Units and teams" testId="budgets-table-card">
               <div className="flex flex-wrap items-center gap-2.5 px-4 py-3.5">

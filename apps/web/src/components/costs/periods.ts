@@ -75,10 +75,12 @@ export function groupDays(days: readonly string[]): DayGroups {
 }
 
 /** The billing month that is running now. Only then do caps and month-end outlooks belong to the figures shown. */
-export const isThisMonth = (period: SelectedPeriod): boolean => period.month === null && period.range === 'mtd';
+export const isThisMonth = (period: SelectedPeriod): boolean =>
+  period.month === null && !period.isCustomRange && period.range === 'mtd';
 
 /** A chart of a period that runs until today ends in a day that is not over. */
-export const endsToday = (period: SelectedPeriod): boolean => period.month === null;
+export const endsToday = (period: SelectedPeriod): boolean =>
+  period.month === null && !period.isCustomRange;
 
 export interface Limits {
   warn: number;

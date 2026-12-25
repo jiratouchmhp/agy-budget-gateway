@@ -12,7 +12,20 @@ import {
   type ToolCategory,
   type ToolExecutionStatus,
   type ToolTelemetrySource,
+  type UsageTimeRange,
 } from '@agy/shared';
+import {
+  getFinOpsLogsPage,
+  getTopSpenders,
+  getUsageAnalytics,
+  requestJson,
+  toQueryString,
+  type ExtendedTokenUsageAnalyticsResponse,
+  type FinOpsLogsFilterParams,
+  type TopSpendersLeaderboardResponse,
+  type TopSpendersParams,
+  type UsageAnalyticsParams,
+} from '../../api/client';
 import type { SelectedPeriod } from '../ui/ScopeBar';
 import type { Tone } from '../ui/tones';
 import {
@@ -214,6 +227,8 @@ export function computePeriodIsoBounds(
     billingMonth,
     billingCycleStartDay: startDay,
     month: period.month,
+    from: period.isCustomRange ? period.from : undefined,
+    to: period.isCustomRange ? period.to : undefined,
   });
   if (dayKeys.length === 0) return {};
   const firstKey = dayKeys[0];
@@ -446,4 +461,122 @@ export function resolveModelDisplayName(
     .replace(/^vertex_ai\//i, '')
     .replace(/[-_]+/g, ' ')
     .replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
+/** Extracts query parameters for `getSeries` and `/api/v1/analytics/deep-dive/*` from a `SelectedPeriod`. */
+export function periodQueryParams(period: SelectedPeriod): {
+  range?: UsageTimeRange;
+  month?: string;
+  from?: string;
+  to?: string;
+} {
+  if (period.month) {
+    return { month: period.month };
+  }
+  if (period.isCustomRange && period.from && period.to) {
+    return { range: 'custom', from: period.from, to: period.to };
+  }
+  return { range: period.range };
+}
+
+/** Fetches `/api/v1/analytics/usage` with optional custom `from`/`to` dates. */
+export async function fetchUsageAnalyticsWithPeriod(
+  params: UsageAnalyticsParams & { from?: string; to?: string },
+  options?: { signal?: AbortSignal },
+): Promise<ExtendedTokenUsageAnalyticsResponse> {
+  if (!params.from && !params.to) {
+    return getUsageAnalytics(params, options);
+  }
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range,
+    month: params.month,
+    from: params.from,
+    to: params.to,
+    source: params.source,
+    provider: params.provider,
+    modelId: params.modelId,
+    clientSurface: params.clientSurface,
+    childSearch: params.childSearch,
+    childSort: params.childSort,
+    childPage: params.childPage,
+    childPageSize: params.childPageSize,
+  });
+  return requestJson<ExtendedTokenUsageAnalyticsResponse>(`/api/v1/analytics/usage${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+/** Fetches `/api/v1/analytics/top-spenders` with optional custom `from`/`to` dates. */
+export async function fetchTopSpendersWithPeriod(
+  params: TopSpendersParams & { from?: string; to?: string },
+  options?: { signal?: AbortSignal },
+): Promise<TopSpendersLeaderboardResponse> {
+  if (!params.from && !params.to) {
+    return getTopSpenders(params, options);
+  }
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range,
+    month: params.month,
+    from: params.from,
+    to: params.to,
+    source: params.source,
+    search: params.search,
+    sortBy: params.sortBy,
+    page: params.page,
+    pageSize: params.pageSize,
+  });
+  return requestJson<TopSpendersLeaderboardResponse>(`/api/v1/analytics/top-spenders${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+/** Fetches `/api/v1/logs/finops` with optional server-side `provider` filter. */
+export async function fetchFinOpsLogsFiltered(
+  params: FinOpsLogsFilterParams & { provider?: string },
+  options?: { signal?: AbortSignal },
+): Promise<{ events: FinOpsEvent[]; total: number; page: number; limit: number }> {
+  if (!params.provider && !options?.signal) {
+    return getFinOpsLogsPage(params);
+  }
+  const limit = params.limit ?? 50;
+  const page = params.page ?? 1;
+  const qs = toQueryString({
+    buId: params.buId,
+    teamId: params.teamId,
+    userId: params.userId,
+    provider: params.provider && params.provider !== 'all' ? params.provider : undefined,
+    modelId: params.modelId,
+    budgetAction: params.budgetAction,
+    httpStatusClass: params.httpStatusClass,
+    search: params.search,
+    from: params.from,
+    to: params.to,
+    limit,
+    page,
+  });
+  const data = await requestJson<{
+    events?: FinOpsEvent[];
+    logs?: FinOpsEvent[];
+    items?: FinOpsEvent[];
+    total?: number;
+    page?: number;
+    limit?: number;
+  }>(`/api/v1/logs/finops${qs}`, { signal: options?.signal });
+  const events = Array.isArray(data.events)
+    ? data.events
+    : Array.isArray(data.logs)
+      ? data.logs
+      : Array.isArray(data.items)
+        ? data.items
+        : [];
+  return {
+    events,
+    total: typeof data.total === 'number' ? data.total : events.length,
+    page: typeof data.page === 'number' ? data.page : page,
+    limit: typeof data.limit === 'number' ? data.limit : limit,
+  };
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { SeriesKind, SeriesResponse } from '@agy/shared';
+import type { ModelProvider, SeriesKind, SeriesResponse, TelemetrySourceId } from '@agy/shared';
 import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
@@ -36,12 +36,23 @@ export interface SeriesState {
   retry: () => void;
 }
 
+export interface SeriesFilterOptions {
+  source?: TelemetrySourceId;
+  provider?: 'all' | ModelProvider | string;
+  modelId?: string;
+  clientSurface?: string | null;
+  repoSlug?: string | null;
+  projectTag?: string | null;
+  workflowType?: string | null;
+}
+
 /** Breakdowns for the charts of one view. Pass an empty list to wait. */
 export function useSeries(
   include: readonly SeriesKind[],
   scope: SelectedScope,
   period: SelectedPeriod,
   userIds?: readonly string[],
+  filters?: SeriesFilterOptions,
 ): SeriesState {
   const [state, setState] = useState<{ key: string; data: SeriesResponse | null; error: string | null }>({
     key: '',
@@ -52,15 +63,43 @@ export function useSeries(
   const kinds = include.join(',');
   const people = userIds?.join(',') ?? '';
   const { scopeType, scopeId } = scope;
-  const { range, month } = period;
-  const key = [kinds, scopeType, scopeId, month ?? range, people].join('|');
+  const { range, month, from, to, isCustomRange } = period;
+  const source = filters?.source && filters.source !== 'all' ? filters.source : undefined;
+  const provider =
+    filters?.provider && filters.provider !== 'all' ? filters.provider : undefined;
+  const modelId = filters?.modelId || undefined;
+  const clientSurface = filters?.clientSurface || undefined;
+  const repoSlug = filters?.repoSlug || undefined;
+  const projectTag = filters?.projectTag || undefined;
+  const workflowType = filters?.workflowType || undefined;
+
+  const periodKey = month ?? (isCustomRange && from && to ? `${from}..${to}` : range);
+  const filterKey = [source, provider, modelId, clientSurface, repoSlug, projectTag, workflowType]
+    .map((v) => v ?? '')
+    .join('~');
+  const key = [kinds, scopeType, scopeId, periodKey, people, filterKey].join('|');
 
   useEffect(() => {
     if (!kinds) return;
     const controller = new AbortController();
     getSeries(
       kinds.split(',') as SeriesKind[],
-      { scopeType, scopeId, range: month ? undefined : range, month, userIds: people ? people.split(',') : undefined },
+      {
+        scopeType,
+        scopeId,
+        range: month ? undefined : isCustomRange ? 'custom' : range,
+        month,
+        from: isCustomRange ? from : undefined,
+        to: isCustomRange ? to : undefined,
+        source,
+        provider,
+        modelId,
+        clientSurface,
+        repoSlug,
+        projectTag,
+        workflowType,
+        userIds: people ? people.split(',') : undefined,
+      },
       controller.signal,
     )
       .then((data) => {
@@ -71,7 +110,26 @@ export function useSeries(
         setState({ key, data: null, error: err instanceof Error ? err.message : 'Please try again.' });
       });
     return () => controller.abort();
-  }, [key, kinds, scopeType, scopeId, range, month, people, attempt]);
+  }, [
+    key,
+    kinds,
+    scopeType,
+    scopeId,
+    range,
+    month,
+    from,
+    to,
+    isCustomRange,
+    source,
+    provider,
+    modelId,
+    clientSurface,
+    repoSlug,
+    projectTag,
+    workflowType,
+    people,
+    attempt,
+  ]);
 
   const current = kinds !== '' && state.key === key;
   return {

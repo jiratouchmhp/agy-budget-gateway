@@ -37,7 +37,38 @@
 /* Keeps a label readable where it crosses a line. */
 .viz-halo { paint-order: stroke; stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
 
+/* Subtle interactive polish for clickable chart controls and legend pills. */
+.viz-interactive-pill {
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    opacity 160ms ease,
+    color 140ms ease;
+}
+
+.viz-cell-transition {
+  transition: opacity 160ms ease, fill 180ms ease;
+}
+
+[data-viz] button[data-viz-control] {
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  transition: background-color 140ms ease;
+}
+
+[data-viz] button[data-viz-control]:hover {
+  background-color: color-mix(in srgb, var(--plot) 6%, transparent);
+}
+
+[data-viz] button[data-viz-control]:focus-visible {
+  outline: 2px solid var(--plot);
+  outline-offset: 1px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .viz-reveal, .viz-grow-x, .viz-grow-y, .viz-sweep, .viz-fade, .viz-pop, .viz-card, .viz-pulse { animation: none; }
+  .viz-interactive-pill, .viz-cell-transition, [data-viz] button[data-viz-control] { transition: none; }
   .viz-travel { display: none; }
 }

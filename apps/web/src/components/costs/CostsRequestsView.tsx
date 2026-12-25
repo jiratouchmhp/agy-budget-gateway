@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FinOpsEvent, ModelCatalogEntry } from '@agy/shared';
-import { getFinOpsLogsPage } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
@@ -11,6 +10,7 @@ import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
 import { Card, Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Face, VendorMark } from '../ui/Face';
+import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
 import { Table, Th } from '../ui/Table';
@@ -19,9 +19,11 @@ import { RequestCharts } from './RequestCharts';
 import {
   REQUEST_RESULT_OPTIONS,
   buildModelNameLookup,
+  buildProviderFilterOptions,
   buildTreeNameLookups,
   computePeriodIsoBounds,
   describeRequestResult,
+  fetchFinOpsLogsFiltered,
   formatClientSurfaceLabel,
   formatMoneyRequest,
   formatTokenCount,
@@ -31,6 +33,33 @@ import {
 } from './costsUtils';
 import { useAddressSearch } from './hooks';
 import { FilterSelect, ResultChip, SearchBox } from './parts';
+
+type RequestQuickFilter = 'all' | 'over_1usd' | 'over_100k';
+
+const QUICK_FILTER_OPTIONS: ReadonlyArray<{ id: RequestQuickFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'over_1usd', label: '>$1' },
+  { id: 'over_100k', label: '>100k tokens' },
+];
+
+const AUTH_METHOD_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: 'All sign-in methods' },
+  { value: 'phase1_portal', label: 'Key' },
+  { value: 'phase2_broker', label: 'Secure connection' },
+  { value: 'phase2_loopback', label: 'Local sign-in' },
+  { value: 'mtls_cert', label: 'Device certificate' },
+  { value: 'direct_paygo', label: 'Direct Vertex AI' },
+];
+
+const CLIENT_FILTER_FETCH_LIMIT = 200;
+
+function matchesAuthMethodFilter(ev: FinOpsEvent, filter: string): boolean {
+  if (!filter) return true;
+  const raw = (ev.authMethod ?? '').trim().toLowerCase();
+  if (filter === 'phase1_portal') return raw === 'phase1_portal' || raw === 'virtual_key';
+  if (filter === 'phase2_broker') return raw === 'phase2_broker' || raw === 'citizen_dpop';
+  return raw === filter;
+}
 
 interface CostsRequestsViewProps {
   scope: SelectedScope;
@@ -46,6 +75,10 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
   const modelFilter = route.params.kind ?? '';
   const resultFilter = resolveRequestResultFilter(route.params.status);
   const selectedTraceId = route.params.item ?? null;
+
+  const [providerFilter, setProviderFilter] = useState<string>('all');
+  const [authMethodFilter, setAuthMethodFilter] = useState<string>('');
+  const [quickFilter, setQuickFilter] = useState<RequestQuickFilter>('all');
 
   const [search, onSearch] = useAddressSearch();
   const [pageSize, setPageSize] = useState(25);
@@ -66,6 +99,15 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
 
   const { buNames, teamNames } = useMemo(() => buildTreeNameLookups(tree), [tree]);
   const modelNames = useMemo(() => buildModelNameLookup(models), [models]);
+  const providerOptions = useMemo(
+    () =>
+      buildProviderFilterOptions(models).map((o) => ({
+        value: o.id,
+        label: o.id === 'all' ? 'All providers' : o.label,
+      })),
+    [models],
+  );
+
   const eventModelIds = useMemo(() => {
     const ids = new Set<string>();
     for (const ev of events) {
@@ -77,14 +119,18 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
   const sortedModels = useMemo(
     () =>
       models
-        .filter(
-          (m) =>
+        .filter((m) => {
+          if (providerFilter !== 'all' && m.provider !== providerFilter && m.modelId !== modelFilter) {
+            return false;
+          }
+          return (
             (m.lifecycleStatus ?? 'active') !== 'draft' ||
             m.modelId === modelFilter ||
-            eventModelIds.has(m.modelId),
-        )
+            eventModelIds.has(m.modelId)
+          );
+        })
         .sort((a, b) => a.displayName.localeCompare(b.displayName)),
-    [models, modelFilter, eventModelIds],
+    [models, providerFilter, modelFilter, eventModelIds],
   );
 
   const buId = scope.scopeType === 'bu' ? scope.scopeId : undefined;
@@ -92,46 +138,67 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
   const userId = scope.scopeType === 'user' ? scope.scopeId : undefined;
   const budgetAction = resultFilter.budgetAction;
   const httpStatusClass = resultFilter.httpStatusClass;
+  const hasClientFilter = quickFilter !== 'all' || authMethodFilter !== '';
 
   // A new selection starts again at the first page, without asking for a page that is not wanted.
-  const selection = [buId, teamId, userId, fromIso, toIso, modelFilter, budgetAction, httpStatusClass, urlQ].join('|');
+  const selection = [
+    buId,
+    teamId,
+    userId,
+    fromIso,
+    toIso,
+    providerFilter,
+    modelFilter,
+    budgetAction,
+    httpStatusClass,
+    authMethodFilter,
+    quickFilter,
+    urlQ,
+  ].join('|');
   const [paging, setPaging] = useState({ selection, page: 1 });
   const page = paging.selection === selection ? paging.page : 1;
   const setPage = (next: number) => setPaging({ selection, page: next });
 
+  const requestPage = hasClientFilter ? 1 : page;
+  const requestLimit = hasClientFilter ? CLIENT_FILTER_FETCH_LIMIT : pageSize;
+
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
-    getFinOpsLogsPage({
-      buId,
-      teamId,
-      userId,
-      from: fromIso,
-      to: toIso,
-      modelId: modelFilter || undefined,
-      budgetAction,
-      httpStatusClass,
-      search: urlQ || undefined,
-      page,
-      limit: pageSize,
-    })
+    fetchFinOpsLogsFiltered(
+      {
+        buId,
+        teamId,
+        userId,
+        from: fromIso,
+        to: toIso,
+        provider: providerFilter !== 'all' ? providerFilter : undefined,
+        modelId: modelFilter || undefined,
+        budgetAction,
+        httpStatusClass,
+        search: urlQ || undefined,
+        page: requestPage,
+        limit: requestLimit,
+      },
+      { signal: controller.signal },
+    )
       .then((res) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setEvents(res.events);
         setTotal(res.total);
       })
       .catch((err) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : 'Unable to load requests');
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [
     buId,
@@ -139,14 +206,38 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     userId,
     fromIso,
     toIso,
+    providerFilter,
     modelFilter,
     budgetAction,
     httpStatusClass,
     urlQ,
-    page,
-    pageSize,
+    requestPage,
+    requestLimit,
     reloadTick,
   ]);
+
+  const filteredEvents = useMemo(() => {
+    if (!hasClientFilter) return events;
+    return events.filter((ev) => {
+      if (!matchesAuthMethodFilter(ev, authMethodFilter)) return false;
+      if (quickFilter === 'over_1usd' && ev.estimatedUsd < 1) return false;
+      if (quickFilter === 'over_100k') {
+        const totalTokens = ev.inputTokens + ev.outputTokens + ev.thinkingTokens;
+        if (totalTokens <= 100_000) return false;
+      }
+      return true;
+    });
+  }, [events, hasClientFilter, authMethodFilter, quickFilter]);
+
+  const visibleEvents = useMemo(() => {
+    if (!hasClientFilter) return filteredEvents;
+    const start = (page - 1) * pageSize;
+    return filteredEvents.slice(start, start + pageSize);
+  }, [filteredEvents, hasClientFilter, page, pageSize]);
+
+  const effectiveTotal = hasClientFilter ? filteredEvents.length : total;
+  const effectiveTotalPages = Math.max(1, Math.ceil(effectiveTotal / pageSize));
+  const effectivePage = Math.min(page, effectiveTotalPages);
 
   const openTrace = useCallback(
     (traceId: string) => {
@@ -159,17 +250,37 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
     setParams({ item: undefined }, { replace: true });
   }, [setParams]);
 
-  const hasFilters = Boolean(urlQ || modelFilter || resultFilter.value);
+  const hasFilters = Boolean(
+    urlQ ||
+      modelFilter ||
+      resultFilter.value ||
+      providerFilter !== 'all' ||
+      authMethodFilter ||
+      quickFilter !== 'all',
+  );
 
   // One empty picture says enough, so the charts stay away until there is something to draw.
   const nothingYet = !loading && !error && !hasFilters && total === 0;
-  const clearAllFilters = () => setParams({ q: undefined, kind: undefined, status: undefined }, { replace: true });
+  const clearAllFilters = () => {
+    setProviderFilter('all');
+    setAuthMethodFilter('');
+    setQuickFilter('all');
+    setParams({ q: undefined, kind: undefined, status: undefined }, { replace: true });
+  };
   const retry = () => setReloadTick((n) => n + 1);
 
   return (
     <div className="space-y-[18px]" data-testid="costs-requests">
       <Grid>
-        {nothingYet ? null : <RequestCharts scope={scope} period={period} wait={loading && events.length === 0 && !error} />}
+        {nothingYet ? null : (
+          <RequestCharts
+            scope={scope}
+            period={period}
+            wait={loading && events.length === 0 && !error}
+            provider={providerFilter}
+            modelId={modelFilter}
+          />
+        )}
 
         <Card span={12} flush label="Requests" className={cn('transition-opacity duration-200', loading && events.length > 0 && 'opacity-70')}>
           <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
@@ -180,6 +291,20 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                 placeholder="Search email, model, or ID…"
                 value={search}
                 onChange={onSearch}
+              />
+              <Segmented
+                label="Quick request filters"
+                testId="costs-requests-quick-filter"
+                value={quickFilter}
+                onChange={setQuickFilter}
+                options={QUICK_FILTER_OPTIONS}
+              />
+              <FilterSelect
+                testId="costs-requests-provider-filter"
+                label="Filter by provider"
+                value={providerFilter}
+                options={providerOptions}
+                onChange={setProviderFilter}
               />
               <FilterSelect
                 testId="costs-requests-model-filter"
@@ -195,6 +320,13 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                 options={REQUEST_RESULT_OPTIONS}
                 onChange={(v) => setParams({ status: v || undefined }, { replace: true })}
               />
+              <FilterSelect
+                testId="costs-requests-auth-filter"
+                label="Filter by sign-in method"
+                value={authMethodFilter}
+                options={AUTH_METHOD_OPTIONS}
+                onChange={setAuthMethodFilter}
+              />
               {hasFilters ? (
                 <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
                   Clear filters
@@ -203,7 +335,11 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
             </div>
             {loading && events.length === 0 ? null : (
               <p className="font-mono-tabular text-small text-mid">
-                <b className="font-semibold text-ink">{formatCount(total)}</b> {total === 1 ? 'request' : 'requests'}
+                <b className="font-semibold text-ink">{formatCount(effectiveTotal)}</b>{' '}
+                {effectiveTotal === 1 ? 'request' : 'requests'}
+                {hasClientFilter && total > CLIENT_FILTER_FETCH_LIMIT ? (
+                  <span className="text-caption text-muted"> (in latest {CLIENT_FILTER_FETCH_LIMIT})</span>
+                ) : null}
               </p>
             )}
           </div>
@@ -217,7 +353,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
             <div className="px-[18px] pb-[18px]" aria-busy="true">
               <Skeleton className="h-96 w-full" />
             </div>
-          ) : events.length === 0 ? (
+          ) : visibleEvents.length === 0 ? (
             error ? null : (
               <EmptyArt
                 scene={hasFilters ? 'search' : 'list'}
@@ -239,12 +375,12 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
               minWidth={900}
               className="[&_td]:px-2.5! [&_th]:px-2.5!"
               footer={
-                total > pageSize || page > 1 ? (
+                effectiveTotal > pageSize || effectivePage > 1 ? (
                   <PaginationBar
-                    page={page}
+                    page={effectivePage}
                     pageSize={pageSize}
-                    total={total}
-                    totalPages={Math.max(1, Math.ceil(total / pageSize))}
+                    total={effectiveTotal}
+                    totalPages={effectiveTotalPages}
                     itemLabel="requests"
                     onPageChange={setPage}
                     onPageSizeChange={(next) => {
@@ -268,7 +404,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                 </tr>
               </thead>
               <tbody>
-                {events.map((ev) => {
+                {visibleEvents.map((ev) => {
                   const result = describeRequestResult(ev);
                   const meta = [teamNames.get(ev.teamId) ?? buNames.get(ev.buId), formatClientSurfaceLabel(ev.clientSurface), ev.authMethod ? formatAuthMethodLabel(ev.authMethod) : null]
                     .filter(Boolean)

@@ -35,8 +35,10 @@ export function AdoptionPage() {
   const period = usePeriod();
   const scopeType = scope?.scopeType;
   const scopeId = scope?.scopeId;
-  const { range } = period;
+  const range = period.month ? undefined : period.isCustomRange ? ('custom' as const) : period.range;
   const month = period.month ?? undefined;
+  const from = period.isCustomRange ? (period.from ?? undefined) : undefined;
+  const to = period.isCustomRange ? (period.to ?? undefined) : undefined;
   const views = useMemo(() => allowedViews('adoption', access), [access]);
   const tools = resolveActiveView(route, views, 'people') === 'tools';
 
@@ -47,7 +49,7 @@ export function AdoptionPage() {
   const [childSort, setChildSort] = useState<ChildSort>('spend_desc');
   const [toolSort, setToolSort] = useState<ToolSort>('invocations_desc');
   const [pageSize, setPageSize] = useState(25);
-  const listKey = JSON.stringify([tools, scopeType, scopeId, range, month, search, category, source, childSort, toolSort, pageSize]);
+  const listKey = JSON.stringify([tools, scopeType, scopeId, range, month, from, to, search, category, source, childSort, toolSort, pageSize]);
   const [paging, setPaging] = useState({ listKey, page: 1 });
   const page = paging.listKey === listKey ? paging.page : 1;
   const setPage = (next: number) => setPaging({ listKey, page: next });
@@ -57,7 +59,7 @@ export function AdoptionPage() {
     if (!tools && (route.params.kind || route.params.source)) setParams({ kind: undefined, source: undefined });
   }, [tools, route.params.kind, route.params.source, setParams]);
 
-  const base = { scopeType, scopeId, range, month };
+  const base = { scopeType, scopeId, range, month, from, to };
   const people = !tools && scopeId ? scopeId : null;
   const group = scopeType === 'user' ? null : people;
 
@@ -115,7 +117,7 @@ export function AdoptionPage() {
           id: 'usage-csv',
           label: 'Download adoption CSV',
           hint: 'Spend, active people, and adoption by unit or team',
-          href: buildUsageExportCsvUrl({ scopeType, scopeId, range, month }),
+          href: buildUsageExportCsvUrl({ scopeType, scopeId, range, month, from, to }),
         },
       ];
     }
@@ -145,7 +147,7 @@ export function AdoptionPage() {
       });
     }
     return items;
-  }, [tools, scopeType, scopeId, range, month, category, source, search, toolSort, can.canViewFinopsAndToolAudit, navigate]);
+  }, [tools, scopeType, scopeId, range, month, from, to, category, source, search, toolSort, can.canViewFinopsAndToolAudit, navigate]);
 
   const shown = tools ? toolUse : usage;
   const scopeLabel = scopeType === 'user' ? (usage.data?.scope.scopeName ?? toolUse.data?.scope.scopeName ?? scope?.label) : scope?.label;

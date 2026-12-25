@@ -7,6 +7,7 @@ import { getInbox } from '../api/inbox';
 import { getSeries } from '../api/series';
 import { AttentionCard, ATTENTION_ROWS } from '../components/home/AttentionCard';
 import { ChangeCard } from '../components/home/ChangeCard';
+import { ExecutiveCompareCard } from '../components/home/ExecutiveCompareCard';
 import { SetupCard, isNewInstallation, setupSteps } from '../components/home/SetupCard';
 import { ActivityCard, ModelsCard, OutcomesCard, SavingsCard } from '../components/home/SmallCards';
 import { SpendCard } from '../components/home/SpendCard';
@@ -230,6 +231,7 @@ export function HomePage() {
           <>
             {isPerson ? <ModelsCard home={home} span={7} wide /> : <TeamsCard home={home} series={series} people={currentTeam ? people : null} />}
             {hasChange ? <ChangeCard home={home} /> : <OutcomesCard series={series} span={5} wide />}
+            <ExecutiveCompareCard home={home} />
             {small.map((card, i) => card(smallSpan, small.length === 3 && i === 2))}
           </>
         ) : null}

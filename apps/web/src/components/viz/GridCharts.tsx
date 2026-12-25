@@ -1,4 +1,4 @@
-import { VizFrame, type VizValueProps } from './VizFrame';
+import { VizFrame, type VizDrawing, type VizValueProps } from './VizFrame';
 import { delay } from './parts';
 import { heatLevel, maxOf, safe } from './scale';
 import { count, placeLabels, textWidth } from './text';
@@ -137,87 +137,125 @@ export interface HourGridProps extends VizValueProps {
   /** The time zone the hours are in, for example "Asia/Bangkok". */
   timezone: string;
   valueLabel?: string;
+  /** Optional custom formatter for cell values (e.g. spend, tokens, or p95 latency). */
+  metricFormat?: (v: number) => string;
+  /** Optional metric label shown in the hover card (overrides `valueLabel`). */
+  unitLabel?: string;
 }
 
 const hour = (h: number) => `${String(h).padStart(2, '0')}:00`;
 
-/** When things happen: weekdays down, hours across. */
-export function HourGrid({ grid, timezone, valueLabel = 'Requests', format = count, tickFormat: _, ...frame }: HourGridProps) {
+/** Pure geometry builder for HourGrid (exported for unit tests). */
+export function buildHourGridDrawing(
+  width: number,
+  height: number,
+  {
+    grid,
+    timezone,
+    valueLabel = 'Requests',
+    metricFormat,
+    unitLabel,
+    format = count,
+  }: Pick<HourGridProps, 'grid' | 'timezone' | 'valueLabel' | 'metricFormat' | 'unitLabel' | 'format'>,
+): VizDrawing {
+  const show = metricFormat ?? format;
+  const rowLabel = unitLabel ?? valueLabel;
   const max = maxOf(grid.flat());
   const zone = timezone.replace(/_/g, ' ');
+  const left = 34;
+  const bottom = height - 40;
+  const w = (width - left) / 24;
+  const h = bottom / 7;
+  const gapX = Math.min(3, w * 0.16);
+  const value = (i: number) => safe(grid[Math.floor(i / 24)]?.[i % 24]);
+  // A handful of stray requests should not look like a working hour.
+  const shade = (v: number) => (v < max * 0.02 ? 'var(--well)' : heat(v, max));
+  const cell = (i: number) => ({ x: left + (i % 24) * w, y: Math.floor(i / 24) * h });
+  let busiest = 0;
+  for (let i = 1; i < 168; i++) if (value(i) > value(busiest)) busiest = i;
+  return {
+    count: 168,
+    start: busiest,
+    hit: (px, py) => {
+      const c = Math.floor((px - left) / w);
+      const r = Math.floor(py / h);
+      return c < 0 || c > 23 || r < 0 || r > 6 ? null : r * 24 + c;
+    },
+    move: (i, key) => {
+      const next = i + (key === 'ArrowDown' ? 24 : key === 'ArrowUp' ? -24 : key === 'ArrowRight' ? 1 : -1);
+      return next < 0 || next > 167 ? i : next;
+    },
+    point: (i) => ({
+      x: cell(i).x + w / 2,
+      y: cell(i).y,
+      title: `${LONG_DAYS[Math.floor(i / 24)]}, ${hour(i % 24)} to ${hour((i % 24) + 1)}`,
+      rows: [{ label: rowLabel, value: show(value(i)) }],
+      note: zone,
+    }),
+    mark: (i) => (
+      <rect x={cell(i).x} y={cell(i).y} width={w} height={h} rx={5} fill="none" className="stroke-secondary-ink" strokeWidth={1.5} />
+    ),
+    svg: (
+      <>
+        {DAYS.map((d, r) => (
+          <text key={d} x={0} y={r * h + h / 2 + 4} className="fill-muted text-caption">
+            {d}
+          </text>
+        ))}
+        {Array.from({ length: 168 }, (_, i) => (
+          <rect
+            key={i}
+            className="viz-fade"
+            style={delay((i % 24) * 12)}
+            x={cell(i).x + gapX / 2}
+            y={cell(i).y + 1.5}
+            width={w - gapX}
+            height={Math.max(1, h - 3)}
+            rx={Math.min(4, w / 4)}
+            fill={shade(value(i))}
+          />
+        ))}
+        {placeLabels([0, 6, 12, 18, 23].map((x) => ({ key: x, x: left + (x + 0.5) * w, text: hour(x).slice(0, 2) })), left, width).map((l) => (
+          <text key={l.key} x={l.x} y={bottom + 15} textAnchor="middle" className="fill-muted text-caption">
+            {l.text}
+          </text>
+        ))}
+        <text x={left} y={height - 4} className="fill-muted text-caption">
+          {`Hours in ${zone}`}
+        </text>
+        {width >= 330 && <HeatKey y={height - 4} right={width} />}
+      </>
+    ),
+  };
+}
+
+/** When things happen: weekdays down, hours across. */
+export function HourGrid({
+  grid,
+  timezone,
+  valueLabel = 'Requests',
+  metricFormat,
+  unitLabel,
+  format = count,
+  tickFormat: _,
+  ...frame
+}: HourGridProps) {
   return (
     <VizFrame
       name="HourGrid"
       height={214}
       {...frame}
       empty={grid.length === 0}
-      draw={(width, height) => {
-        const left = 34;
-        const bottom = height - 40;
-        const w = (width - left) / 24;
-        const h = bottom / 7;
-        const gapX = Math.min(3, w * 0.16);
-        const value = (i: number) => safe(grid[Math.floor(i / 24)]?.[i % 24]);
-        // A handful of stray requests should not look like a working hour.
-        const shade = (v: number) => (v < max * 0.02 ? 'var(--well)' : heat(v, max));
-        const cell = (i: number) => ({ x: left + (i % 24) * w, y: Math.floor(i / 24) * h });
-        let busiest = 0;
-        for (let i = 1; i < 168; i++) if (value(i) > value(busiest)) busiest = i;
-        return {
-          count: 168,
-          start: busiest,
-          hit: (px, py) => {
-            const c = Math.floor((px - left) / w);
-            const r = Math.floor(py / h);
-            return c < 0 || c > 23 || r < 0 || r > 6 ? null : r * 24 + c;
-          },
-          move: (i, key) => {
-            const next = i + (key === 'ArrowDown' ? 24 : key === 'ArrowUp' ? -24 : key === 'ArrowRight' ? 1 : -1);
-            return next < 0 || next > 167 ? i : next;
-          },
-          point: (i) => ({
-            x: cell(i).x + w / 2,
-            y: cell(i).y,
-            title: `${LONG_DAYS[Math.floor(i / 24)]}, ${hour(i % 24)} to ${hour((i % 24) + 1)}`,
-            rows: [{ label: valueLabel, value: format(value(i)) }],
-            note: zone,
-          }),
-          mark: (i) => (
-            <rect x={cell(i).x} y={cell(i).y} width={w} height={h} rx={5} fill="none" className="stroke-secondary-ink" strokeWidth={1.5} />
-          ),
-          svg: (
-            <>
-              {DAYS.map((d, r) => (
-                <text key={d} x={0} y={r * h + h / 2 + 4} className="fill-muted text-caption">
-                  {d}
-                </text>
-              ))}
-              {Array.from({ length: 168 }, (_, i) => (
-                <rect
-                  key={i}
-                  className="viz-fade"
-                  style={delay((i % 24) * 12)}
-                  x={cell(i).x + gapX / 2}
-                  y={cell(i).y + 1.5}
-                  width={w - gapX}
-                  height={Math.max(1, h - 3)}
-                  rx={Math.min(4, w / 4)}
-                  fill={shade(value(i))}
-                />
-              ))}
-              {placeLabels([0, 6, 12, 18, 23].map((x) => ({ key: x, x: left + (x + 0.5) * w, text: hour(x).slice(0, 2) })), left, width).map((l) => (
-                <text key={l.key} x={l.x} y={bottom + 15} textAnchor="middle" className="fill-muted text-caption">
-                  {l.text}
-                </text>
-              ))}
-              <text x={left} y={height - 4} className="fill-muted text-caption">
-                {`Hours in ${zone}`}
-              </text>
-              {width >= 330 && <HeatKey y={height - 4} right={width} />}
-            </>
-          ),
-        };
-      }}
+      draw={(width, height) =>
+        buildHourGridDrawing(width, height, {
+          grid,
+          timezone,
+          valueLabel,
+          metricFormat,
+          unitLabel,
+          format,
+        })
+      }
     />
   );
 }

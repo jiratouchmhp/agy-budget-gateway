@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { CalendarDays, Check, ChevronDown } from 'lucide-react';
 import type { UsageTimeRange } from '@agy/shared';
 import { cn } from '../../utils/cn';
@@ -12,7 +12,37 @@ export interface PeriodOption {
 const optionClass =
   'flex min-h-10 items-center justify-between gap-2 rounded-lg px-2.5 text-left text-small transition-colors focus:outline-none focus-visible:bg-well focus-visible:outline-none sm:min-h-8';
 
-/** Chooses a rolling range or a past month. Arrow keys move in all four directions. */
+const YMD_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const DAY_MS = 86_400_000;
+
+function todayIsoYmd(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function offsetIsoYmd(daysAgo: number): string {
+  const dt = new Date(Date.now() - daysAgo * DAY_MS);
+  return dt.toISOString().slice(0, 10);
+}
+
+export function validateCustomDateRange(from: string, to: string): string | null {
+  if (!YMD_RE.test(from) || !YMD_RE.test(to)) {
+    return 'Select both a start and end date.';
+  }
+  const fromMs = Date.parse(`${from}T00:00:00Z`);
+  const toMs = Date.parse(`${to}T00:00:00Z`);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) {
+    return 'Enter valid calendar dates.';
+  }
+  if (fromMs > toMs) {
+    return 'Start date must be on or before end date.';
+  }
+  if ((toMs - fromMs) / DAY_MS > 365) {
+    return 'Custom ranges can span up to 365 days.';
+  }
+  return null;
+}
+
+/** Chooses a rolling range, a past month, or an optional custom date range. Arrow keys move in all four directions. */
 export function PeriodPicker({
   value,
   label,
@@ -20,8 +50,12 @@ export function PeriodPicker({
   months,
   onChange,
   align = 'left',
+  allowCustomRange = false,
+  customFrom = null,
+  customTo = null,
+  onCustomRangeApply,
 }: {
-  /** A range id, or `YYYY-MM`. */
+  /** A range id, `'custom'`, or `YYYY-MM`. */
   value: string;
   /** What the button says. */
   label: string;
@@ -30,19 +64,36 @@ export function PeriodPicker({
   months: readonly string[];
   onChange: (id: string) => void;
   align?: 'left' | 'right';
+  /** Show the custom date-range picker inside the popover (`scope="all"` pages). */
+  allowCustomRange?: boolean;
+  /** Active custom start date (`YYYY-MM-DD`). */
+  customFrom?: string | null;
+  /** Active custom end date (`YYYY-MM-DD`). */
+  customTo?: string | null;
+  /** Called when the user applies a validated custom date range. */
+  onCustomRangeApply?: (from: string, to: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [draftFrom, setDraftFrom] = useState(() => customFrom ?? offsetIsoYmd(13));
+  const [draftTo, setDraftTo] = useState(() => customTo ?? todayIsoYmd());
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const fromId = useId();
+  const toId = useId();
 
   useEffect(() => {
     if (!open) return;
+    setDraftFrom(customFrom ?? offsetIsoYmd(13));
+    setDraftTo(customTo ?? todayIsoYmd());
     const frame = requestAnimationFrame(() => {
       const panel = panelRef.current;
-      (panel?.querySelector<HTMLElement>('[aria-selected="true"]') ?? panel?.querySelector<HTMLElement>('[role="option"]'))?.focus();
+      (
+        panel?.querySelector<HTMLElement>('[aria-selected="true"]') ??
+        panel?.querySelector<HTMLElement>('[role="option"]')
+      )?.focus();
     });
     return () => cancelAnimationFrame(frame);
-  }, [open]);
+  }, [open, customFrom, customTo]);
 
   function close(returnFocus: boolean) {
     setOpen(false);
@@ -50,6 +101,8 @@ export function PeriodPicker({
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    const target = e.target as HTMLElement | null;
+    if (target?.tagName === 'INPUT' || target?.closest('[data-custom-range]')) return;
     const options = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
     const from = options.indexOf(document.activeElement as HTMLElement);
     let next: HTMLElement | undefined;
@@ -82,6 +135,17 @@ export function PeriodPicker({
     if (id !== value) onChange(id);
   };
 
+  const showCustom = Boolean(allowCustomRange && onCustomRangeApply);
+  const customError = showCustom ? validateCustomDateRange(draftFrom, draftTo) : null;
+  const maxDate = todayIsoYmd();
+
+  function handleApplyCustom(e: FormEvent) {
+    e.preventDefault();
+    if (!onCustomRangeApply || customError) return;
+    close(true);
+    onCustomRangeApply(draftFrom, draftTo);
+  }
+
   return (
     <>
       <button
@@ -104,7 +168,13 @@ export function PeriodPicker({
         />
       </button>
       {open ? (
-        <Popover anchor={buttonRef} panelRef={panelRef} align={align} onClose={close} className="w-[272px] p-2">
+        <Popover
+          anchor={buttonRef}
+          panelRef={panelRef}
+          align={align}
+          onClose={close}
+          className={cn('p-2', showCustom ? 'w-[288px]' : 'w-[272px]')}
+        >
           <div role="listbox" aria-label="Period" onKeyDown={onKeyDown}>
             <div role="group" aria-label="Ranges" className={cn('grid gap-0.5', ranges.length > 1 && 'grid-cols-2')}>
               {ranges.map((r) => {
@@ -160,6 +230,68 @@ export function PeriodPicker({
               </div>
             ))}
           </div>
+
+          {showCustom ? (
+            <form
+              data-custom-range=""
+              onSubmit={handleApplyCustom}
+              className="mt-2 border-t border-line px-1.5 pt-2.5 pb-1"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-caption font-semibold text-mid">Custom range</span>
+                {value === 'custom' ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-accent-subtle px-2 py-0.5 text-caption font-medium text-plot">
+                    <Check className="size-3" strokeWidth={2} aria-hidden="true" />
+                    Active
+                  </span>
+                ) : null}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="min-w-0">
+                  <label htmlFor={fromId} className="ledger-label">
+                    From
+                  </label>
+                  <input
+                    id={fromId}
+                    type="date"
+                    data-testid="period-custom-from"
+                    value={draftFrom}
+                    max={draftTo || maxDate}
+                    onChange={(e) => setDraftFrom(e.target.value)}
+                    className="ledger-input font-mono-tabular px-2 text-caption"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label htmlFor={toId} className="ledger-label">
+                    To
+                  </label>
+                  <input
+                    id={toId}
+                    type="date"
+                    data-testid="period-custom-to"
+                    value={draftTo}
+                    min={draftFrom || undefined}
+                    max={maxDate}
+                    onChange={(e) => setDraftTo(e.target.value)}
+                    className="ledger-input font-mono-tabular px-2 text-caption"
+                  />
+                </div>
+              </div>
+              {customError ? (
+                <p role="alert" className="mt-1.5 text-caption text-bad">
+                  {customError}
+                </p>
+              ) : null}
+              <button
+                type="submit"
+                data-testid="period-custom-apply"
+                disabled={Boolean(customError)}
+                className="ledger-btn-primary ledger-btn-sm mt-2.5 w-full"
+              >
+                Apply custom range
+              </button>
+            </form>
+          ) : null}
         </Popover>
       ) : null}
     </>

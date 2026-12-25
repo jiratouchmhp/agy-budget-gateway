@@ -1,46 +1,107 @@
 import { useMemo, useState } from 'react';
-import { simulateWhatIfScenario, type FinOpsEfficiencyResponse } from '@agy/shared';
-import { LineChart, ListChecks, RotateCcw, SlidersHorizontal, Users } from 'lucide-react';
+import type { FinOpsEfficiencyResponse } from '@agy/shared';
+import { BookmarkPlus, LineChart, ListChecks, RotateCcw, SlidersHorizontal, Users } from 'lucide-react';
+import type { ListCommitmentsResponse } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatShortDate } from '../../utils/format';
 import { getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Figure } from '../finops/parts';
+import type { Request } from '../finops/useRequest';
 import { Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Segmented } from '../ui/KpiTabs';
 import { StepsChart, TrendChart, formatMoney } from '../viz';
 import { ApplyPolicyDialog } from './ApplyPolicyDialog';
+import { CommitmentBreakevenPanel } from './CommitmentBreakevenPanel';
 import { Lever } from './Lever';
-import { firstPlan, matchingPreset, monthShape, presetPlan, type Plan } from './plan';
+import { ScenarioCompareCard } from './ScenarioCompareCard';
+import { SensitivityMatrixCard } from './SensitivityMatrixCard';
+import {
+  SCENARIO_SLOTS,
+  buildPresetScenarios,
+  defaultScenarioName,
+  evaluatePlan,
+  firstPlan,
+  matchingPreset,
+  monthShape,
+  presetPlan,
+  type Plan,
+  type SavedScenario,
+  type ScenarioSlotId,
+} from './plan';
 
 const COLORS = { shift: 'var(--viz-1)', cache: 'var(--viz-2)', reasoning: 'var(--viz-3)', cap: 'var(--viz-4)' };
 
 /** Sliders on the left. Two lines on the right show the next 30 days with and without the change. */
-export function SavingsPlannerView({ efficiency, onPolicyApplied }: { efficiency: FinOpsEfficiencyResponse; onPolicyApplied: () => void }) {
-  const { can } = useSession();
+export function SavingsPlannerView({
+  efficiency,
+  commitments,
+  onPolicyApplied,
+}: {
+  efficiency: FinOpsEfficiencyResponse;
+  commitments?: Request<ListCommitmentsResponse>;
+  onPolicyApplied: () => void;
+}) {
+  const { role, can } = useSession();
+  const canReadCommitments =
+    role === null || role === 'org_admin' || role === 'bu_admin' || role === 'finops_viewer';
   const baseline = efficiency.whatIfBaseline;
   const [plan, setPlan] = useState<Plan>(() => firstPlan(baseline));
+  const [scenarios, setScenarios] = useState<SavedScenario[]>([]);
   const [applying, setApplying] = useState(false);
   const set = (change: Partial<Plan>) => setPlan((p) => ({ ...p, ...change }));
 
-  const result = useMemo(
-    () =>
-      simulateWhatIfScenario(baseline, {
-        frontierShiftPct: plan.shiftPct,
-        targetEconomyModelId: plan.targetModelId,
-        // At or below today's level nothing changes. Without this, models under the average would still count as savings.
-        targetCacheHitPct: plan.cachePct > Math.round(baseline.currentCacheHitRatePct) ? plan.cachePct : 0,
-        thinkingReductionPct: plan.reasoningPct,
-        simulatedUserMonthlyCapUsd: plan.capOn ? plan.capUsd : null,
-      }),
-    [baseline, plan],
-  );
+  const result = useMemo(() => evaluatePlan(baseline, plan), [baseline, plan]);
   const shape = useMemo(
     () => monthShape(efficiency.unitEconomicsDaily, getTodayDateKeyInTz(efficiency.timezone)),
     [efficiency.unitEconomicsDaily, efficiency.timezone],
   );
+
+  const activeCommitments = useMemo(
+    () =>
+      (commitments?.data?.commitments ?? []).filter(
+        (c) => c.status === 'active' && c.monthlyCommitmentUsd > 0,
+      ),
+    [commitments?.data],
+  );
+  const showCommitmentPanel =
+    canReadCommitments && activeCommitments.length > 0 && !commitments?.error;
+
+  function saveScenarioSlot(slot: ScenarioSlotId) {
+    const slotMeta = SCENARIO_SLOTS.find((s) => s.slot === slot) ?? SCENARIO_SLOTS[0];
+    setScenarios((prev) => {
+      const existing = prev.find((s) => s.slot === slot);
+      const next: SavedScenario = {
+        slot,
+        name: existing?.name || defaultScenarioName(slot, plan, baseline),
+        plan: { ...plan },
+        color: slotMeta.color,
+      };
+      const others = prev.filter((s) => s.slot !== slot);
+      const order: Record<ScenarioSlotId, number> = { A: 0, B: 1, C: 2 };
+      return [...others, next].sort((a, b) => order[a.slot] - order[b.slot]);
+    });
+  }
+
+  function saveNextScenarioSlot() {
+    const taken = new Set(scenarios.map((s) => s.slot));
+    const nextSlot = SCENARIO_SLOTS.find((s) => !taken.has(s.slot))?.slot ?? 'C';
+    saveScenarioSlot(nextSlot);
+  }
+
+  function renameScenarioSlot(slot: ScenarioSlotId, name: string) {
+    setScenarios((prev) => prev.map((s) => (s.slot === slot ? { ...s, name } : s)));
+  }
+
+  function removeScenarioSlot(slot: ScenarioSlotId) {
+    setScenarios((prev) => prev.filter((s) => s.slot !== slot));
+  }
+
+  function comparePresets() {
+    setScenarios(buildPresetScenarios(baseline, plan.targetModelId, plan.capUsd));
+  }
 
   if (baseline.currentMonthlyRunRateUsd <= 0 && baseline.models.length === 0) {
     return (
@@ -67,6 +128,7 @@ export function SavingsPlannerView({ efficiency, onPolicyApplied }: { efficiency
   const suggestedCap = plan.capUsd;
 
   const count = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'person' : 'people'}`;
+  const nextFreeSlot = SCENARIO_SLOTS.find((s) => !scenarios.some((saved) => saved.slot === s.slot))?.slot ?? 'C';
 
   return (
     <div data-testid="savings-planner-view">
@@ -78,10 +140,21 @@ export function SavingsPlannerView({ efficiency, onPolicyApplied }: { efficiency
           title="What would you change?"
           info={`Based on the last ${baseline.periodDays} days of real use in ${efficiency.scope.scopeName}. Changes are combined without counting anything twice. Nothing happens until you apply a policy.`}
           action={
-            <button type="button" onClick={() => set(presetPlan('reset', baseline))} className="ledger-btn-secondary ledger-btn-sm">
-              <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Reset
-            </button>
+            <span className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="btn-quick-save-scenario"
+                onClick={saveNextScenarioSlot}
+                className="ledger-btn-secondary ledger-btn-sm"
+              >
+                <BookmarkPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Save {nextFreeSlot}
+              </button>
+              <button type="button" onClick={() => set(presetPlan('reset', baseline))} className="ledger-btn-secondary ledger-btn-sm">
+                <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Reset
+              </button>
+            </span>
           }
         >
           <Segmented
@@ -308,6 +381,37 @@ export function SavingsPlannerView({ efficiency, onPolicyApplied }: { efficiency
             )}
           </div>
         </Card>
+
+        {/* Save & Compare up to 3 scenarios side-by-side */}
+        <ScenarioCompareCard
+          baseline={baseline}
+          currentPlan={plan}
+          days={days}
+          share={shape.share}
+          scenarios={scenarios}
+          onSaveSlot={saveScenarioSlot}
+          onRenameSlot={renameScenarioSlot}
+          onLoadScenario={(savedPlan) => setPlan({ ...savedPlan })}
+          onRemoveSlot={removeScenarioSlot}
+          onComparePresets={comparePresets}
+        />
+
+        {/* 2D Sensitivity Matrix (Shift % x Cache Hit %) + Commitment Breakeven Mini-Panel */}
+        <SensitivityMatrixCard
+          baseline={baseline}
+          plan={plan}
+          span={showCommitmentPanel ? 7 : 12}
+          onPickCombo={(shiftPct, cachePct) => set({ shiftPct, cachePct })}
+        />
+
+        {showCommitmentPanel ? (
+          <CommitmentBreakevenPanel
+            commitments={activeCommitments}
+            baselineMonthlyUsd={result.baselineMonthlyUsd}
+            simulatedMonthlyUsd={result.simulatedMonthlyUsd}
+            scopeType={efficiency.scope.scopeType}
+          />
+        ) : null}
       </Grid>
 
       {applying ? (

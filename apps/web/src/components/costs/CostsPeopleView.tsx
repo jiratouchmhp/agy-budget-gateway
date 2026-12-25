@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
-import { describeTopSpenders, type TelemetrySourceId } from '@agy/shared';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { describeTopSpenders, type BudgetStatus, type TelemetrySourceId } from '@agy/shared';
 import { ChevronRight, Trophy, Users } from 'lucide-react';
-import {
-  getTopSpenders,
-  type TopSpenderLeaderboardRow,
-  type TopSpendersLeaderboardResponse,
-  type TopSpendersParams,
+import type {
+  TopSpenderLeaderboardRow,
+  TopSpendersLeaderboardResponse,
+  TopSpendersParams,
 } from '../../api/client';
 import { Link, useRoute } from '../../router';
 import type { RouteInput } from '../../routes';
@@ -18,18 +17,25 @@ import { Chip } from '../ui/Chip';
 import { colorFor, useColorVersion } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Face, VendorMark } from '../ui/Face';
+import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
 import { Table, Th } from '../ui/Table';
-import { formatCount, formatMoney } from '../viz';
+import { formatCount, formatMoney, type PeopleBin } from '../viz';
 import { TrendCell, type Trends } from './BreakdownTables';
 import { PeopleSpreadChart } from './CostChartCard';
-import { formatShare, formatTokenCount } from './costsUtils';
+import {
+  fetchTopSpendersWithPeriod,
+  formatShare,
+  formatTokenCount,
+  periodQueryParams,
+} from './costsUtils';
 import { useAddressSearch, useSeries } from './hooks';
-import { CapCell, FilterSelect, SearchBox } from './parts';
+import { CapCell, FilterPill, FilterSelect, SearchBox } from './parts';
 import type { Limits } from './periods';
 
 type PeopleSort = NonNullable<TopSpendersParams['sortBy']>;
+type CapStatusFilter = 'all' | Exclude<BudgetStatus, 'healthy'>;
 
 const SORTS: ReadonlyArray<{ value: PeopleSort; label: string }> = [
   { value: 'spend_desc', label: 'Highest spend' },
@@ -38,8 +44,77 @@ const SORTS: ReadonlyArray<{ value: PeopleSort; label: string }> = [
   { value: 'requests_desc', label: 'Most requests' },
   { value: 'name_asc', label: 'Name A–Z' },
 ];
+
+const CAP_STATUS_OPTIONS: ReadonlyArray<{ id: CapStatusFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'alert', label: 'Alert' },
+  { id: 'downgraded', label: 'Downgraded' },
+  { id: 'blocked', label: 'Stopped' },
+];
+
 const LIMITS: Limits = { warn: 70, cheaper: 90, stop: 100 };
 const TOP = 5;
+const FILTER_FETCH_PAGE_SIZE = 200;
+
+interface SpendBinRange {
+  fromUsd: number;
+  toUsd: number;
+}
+
+function parseSpendParam(raw?: string): SpendBinRange | null {
+  if (!raw) return null;
+  const parts = raw.split('-');
+  if (parts.length !== 2) return null;
+  const fromUsd = Number(parts[0]);
+  const toUsd = Number(parts[1]);
+  if (!Number.isFinite(fromUsd) || !Number.isFinite(toUsd) || fromUsd < 0 || toUsd < fromUsd) {
+    return null;
+  }
+  return { fromUsd, toUsd };
+}
+
+function encodeSpendParam(bin: PeopleBin): string {
+  const fmt = (n: number) => Number(n.toFixed(4)).toString();
+  return `${fmt(bin.fromUsd)}-${fmt(bin.toUsd)}`;
+}
+
+function parseCapStatus(raw?: string): CapStatusFilter {
+  if (raw === 'alert' || raw === 'downgraded' || raw === 'blocked') return raw;
+  return 'all';
+}
+
+function capStatusLabel(status: CapStatusFilter): string {
+  switch (status) {
+    case 'alert':
+      return 'Alert';
+    case 'downgraded':
+      return 'Downgraded';
+    case 'blocked':
+      return 'Stopped';
+    default:
+      return 'All';
+  }
+}
+
+function sortPeopleRows(rows: readonly TopSpenderLeaderboardRow[], sortBy: PeopleSort): TopSpenderLeaderboardRow[] {
+  const copy = [...rows];
+  copy.sort((a, b) => {
+    switch (sortBy) {
+      case 'utilization_desc':
+        return b.utilizationPct - a.utilizationPct || b.spendUsd - a.spendUsd;
+      case 'tokens_desc':
+        return b.totalTokens - a.totalTokens || b.spendUsd - a.spendUsd;
+      case 'requests_desc':
+        return b.requestCount - a.requestCount || b.spendUsd - a.spendUsd;
+      case 'name_asc':
+        return a.displayName.localeCompare(b.displayName);
+      case 'spend_desc':
+      default:
+        return b.spendUsd - a.spendUsd || a.rank - b.rank;
+    }
+  });
+  return copy;
+}
 
 function BudgetChip({ row }: { row: TopSpenderLeaderboardRow }) {
   if (row.status === 'blocked') return <Chip tone="bad">Stopped</Chip>;
@@ -59,12 +134,17 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
   const { route, navigate, setParams } = useRoute();
   useColorVersion();
   const query = route.params.q ?? '';
-  const sortBy = SORTS.find((s) => s.value === route.params.action)?.value ?? 'spend_desc';
+  const explicitSort = SORTS.find((s) => s.value === route.params.action)?.value;
+  const sortBy: PeopleSort = explicitSort ?? 'spend_desc';
+  const capStatus = parseCapStatus(route.params.status);
+  const spendRange = useMemo(() => parseSpendParam(route.params.spend), [route.params.spend]);
   const [search, onSearch] = useAddressSearch();
 
   const { scopeType, scopeId } = scope;
-  const { range, month } = period;
-  const selection = [scopeType, scopeId, range, month, source, query, sortBy].join('|');
+  const { range, month, from, to, isCustomRange } = period;
+  const hasClientFilter = spendRange !== null || capStatus !== 'all';
+
+  const selection = [scopeType, scopeId, range, month, from, to, source, query, sortBy, capStatus, route.params.spend ?? ''].join('|');
   const [paging, setPaging] = useState({ selection, page: 1 });
   const page = paging.selection === selection ? paging.page : 1;
   const [pageSize, setPageSize] = useState(25);
@@ -75,21 +155,27 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
   const [attempt, setAttempt] = useState(0);
   const retry = () => setAttempt((n) => n + 1);
 
+  // When filtering by cap status without an explicit sort, ask the server for highest cap usage first
+  // so stopped/downgraded/alerted users surface cleanly even in large 1,000+ user organizations.
+  const requestSortBy: PeopleSort =
+    capStatus !== 'all' && !explicitSort ? 'utilization_desc' : sortBy;
+  const requestPage = hasClientFilter ? 1 : page;
+  const requestPageSize = hasClientFilter ? FILTER_FETCH_PAGE_SIZE : pageSize;
+
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    getTopSpenders(
+    fetchTopSpendersWithPeriod(
       {
         scopeType,
         scopeId,
-        range: month ? undefined : range,
-        month: month ?? undefined,
+        ...periodQueryParams(period),
         source: source === 'all' ? undefined : source,
         search: query || undefined,
-        sortBy,
-        page,
-        pageSize,
+        sortBy: requestSortBy,
+        page: requestPage,
+        pageSize: requestPageSize,
       },
       { signal: controller.signal },
     )
@@ -105,21 +191,102 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [scopeType, scopeId, range, month, source, query, sortBy, page, pageSize, attempt, onResolvedScopeName]);
+  }, [
+    scopeType,
+    scopeId,
+    range,
+    month,
+    from,
+    to,
+    isCustomRange,
+    source,
+    query,
+    requestSortBy,
+    requestPage,
+    requestPageSize,
+    attempt,
+    onResolvedScopeName,
+  ]);
 
-  // The spread covers all usage, so with a source filter only the list is shown.
-  const allSources = source === 'all';
-  const oneDay = !month && range === '1d';
-  const spread = useSeries(data && allSources ? ['people_spread'] : [], scope, period);
-  const ids = useMemo(() => (data?.items ?? []).map((r) => r.userId), [data]);
-  const daily = useSeries(allSources && !oneDay && ids.length > 0 ? ['spend_by_person'] : [], scope, period, ids);
-  const trends: Trends = !allSources || oneDay || daily.error ? null : daily.data ? new Map((daily.data.spendByPerson ?? []).map((p) => [p.userId, p.values])) : undefined;
+  const oneDay = !month && !isCustomRange && range === '1d';
+  const seriesFilters = useMemo(() => ({ source }), [source]);
+  const spread = useSeries(data ? ['people_spread'] : [], scope, period, undefined, seriesFilters);
+  const spreadData = spread.data?.peopleSpread;
 
-  const rolling = !month && range !== 'mtd';
+  const selectedBinIndex = useMemo(() => {
+    if (!spendRange || !spreadData) return null;
+    const idx = spreadData.bins.findIndex(
+      (b) =>
+        Math.abs(b.fromUsd - spendRange.fromUsd) <= Math.max(0.001, b.fromUsd * 0.01) &&
+        Math.abs(b.toUsd - spendRange.toUsd) <= Math.max(0.001, b.toUsd * 0.01),
+    );
+    return idx >= 0 ? idx : null;
+  }, [spendRange, spreadData]);
+
+  const handleSelectBin = useCallback(
+    (bin: PeopleBin, index: number) => {
+      const next = index === selectedBinIndex ? undefined : encodeSpendParam(bin);
+      setParams({ spend: next }, { replace: true });
+    },
+    [selectedBinIndex, setParams],
+  );
+
+  const filteredItems = useMemo(() => {
+    const raw = data?.items ?? [];
+    if (!hasClientFilter) return raw;
+    const lastBinIdx = spreadData ? spreadData.bins.length - 1 : -1;
+    const isTopBin = selectedBinIndex !== null && selectedBinIndex === lastBinIdx;
+    const matched = raw.filter((row) => {
+      if (capStatus !== 'all' && row.status !== capStatus) return false;
+      if (spendRange) {
+        if (row.spendUsd < spendRange.fromUsd) return false;
+        if (!isTopBin && row.spendUsd > spendRange.toUsd) return false;
+      }
+      return true;
+    });
+    return requestSortBy !== sortBy ? sortPeopleRows(matched, sortBy) : matched;
+  }, [data?.items, hasClientFilter, capStatus, spendRange, spreadData, selectedBinIndex, requestSortBy, sortBy]);
+
+  const visibleItems = useMemo(() => {
+    if (!hasClientFilter) return filteredItems;
+    const start = (page - 1) * pageSize;
+    return filteredItems.slice(start, start + pageSize);
+  }, [filteredItems, hasClientFilter, page, pageSize]);
+
+  const effectiveTotal = hasClientFilter ? filteredItems.length : (data?.total ?? 0);
+  const effectiveTotalPages = hasClientFilter
+    ? Math.max(1, Math.ceil(filteredItems.length / pageSize))
+    : (data?.totalPages ?? 1);
+  const effectivePage = Math.min(page, effectiveTotalPages);
+
+  const ids = useMemo(() => visibleItems.map((r) => r.userId), [visibleItems]);
+  const daily = useSeries(
+    !oneDay && ids.length > 0 ? ['spend_by_person'] : [],
+    scope,
+    period,
+    ids,
+    seriesFilters,
+  );
+  const trends: Trends =
+    oneDay || daily.error
+      ? null
+      : daily.data
+        ? new Map((daily.data.spendByPerson ?? []).map((p) => [p.userId, p.values]))
+        : undefined;
+
+  const rolling = !month && (isCustomRange || range !== 'mtd');
   const openPerson = (userId: string): RouteInput => ({
     page: 'costs',
     view: 'overview',
-    params: { scopeType: 'user', scopeId: userId, month: route.params.month, range: route.params.range, source: route.params.source },
+    params: {
+      scopeType: 'user',
+      scopeId: userId,
+      month: route.params.month,
+      range: route.params.range,
+      from: route.params.from,
+      to: route.params.to,
+      source: route.params.source,
+    },
   });
 
   if (!data) {
@@ -132,18 +299,19 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
     );
   }
 
-  const spreadData = spread.data?.peopleSpread;
-  const items = data.items ?? [];
   const topItems = (spreadData?.top ?? []).slice(0, TOP);
   const place = `${scope.label}, ${period.label.toLowerCase()}`;
   const sparsePeople = data.total <= 1 || (spreadData !== undefined && spreadData.activeCount <= 1);
+  const hasAnyFilter = Boolean(query || spendRange || capStatus !== 'all');
+  const clearAllFilters = () =>
+    setParams({ q: undefined, spend: undefined, status: undefined }, { replace: true });
 
   return (
     <div className="space-y-[18px]" data-testid="costs-people">
       {error ? <LoadError what="Latest list of people" detail={error} onRetry={retry} /> : null}
 
       <Grid>
-        {allSources && !sparsePeople ? (
+        {!sparsePeople ? (
           <>
             <Card
               span={8}
@@ -151,10 +319,26 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
               icon={Users}
               title="Spend per person"
               finding={spreadData ? describeTopSpenders(spreadData) : null}
-              info="Each dot is one person, or a few when there are many. The further right, the more they spent. Every step on the scale is ten times the one before."
+              info="Each dot is one person, or a few when there are many. The further right, the more they spent. Click any spend group to filter the table below."
               testId="costs-people-spread"
             >
-              <PeopleSpreadChart state={spread} height={196} place={place} header={spreadData && spreadData.activeCount > 2 ? <span className="text-small text-mid">Middle person: <b className="font-semibold text-ink">{formatMoney(spreadData.medianUsd)}</b></span> : <span />} />
+              <PeopleSpreadChart
+                state={spread}
+                height={196}
+                place={place}
+                onSelect={handleSelectBin}
+                selected={selectedBinIndex}
+                header={
+                  spreadData && spreadData.activeCount > 2 ? (
+                    <span className="text-small text-mid">
+                      Middle person: <b className="font-semibold text-ink">{formatMoney(spreadData.medianUsd)}</b>
+                      <span className="ml-2 text-caption text-muted">Click a spend bin to filter</span>
+                    </span>
+                  ) : (
+                    <span />
+                  )
+                }
+              />
             </Card>
             <Card span={4} wide icon={Trophy} title="Highest spenders" testId="costs-people-top">
               {spread.error ? (
@@ -179,16 +363,6 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
               )}
             </Card>
           </>
-        ) : !sparsePeople && sortBy === 'spend_desc' && page === 1 && !query && items.some((r) => r.spendUsd > 0) ? (
-          <Card span={12} icon={Trophy} title="Highest spenders" testId="costs-people-top">
-            <BarList
-              label="Highest spenders"
-              items={items
-                .filter((r) => r.spendUsd > 0)
-                .slice(0, TOP)
-                .map((r) => ({ id: r.userId, label: r.displayName, value: r.spendUsd, display: formatMoney(r.spendUsd), icon: <Face name={r.displayName} size={22} />, to: openPerson(r.userId) }))}
-            />
-          </Card>
         ) : null}
 
         <Card span={12} flush label="People" className={cn('transition-opacity duration-200', loading && 'opacity-70')}>
@@ -208,29 +382,69 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                 options={SORTS}
                 onChange={(v) => setParams({ action: v === 'spend_desc' ? undefined : v }, { replace: true })}
               />
+              <Segmented
+                label="Cap status filter"
+                testId="costs-people-cap-status"
+                value={capStatus}
+                onChange={(next) => setParams({ status: next === 'all' ? undefined : next }, { replace: true })}
+                options={CAP_STATUS_OPTIONS}
+              />
             </div>
             <p className="font-mono-tabular text-small text-mid">
-              <b className="font-semibold text-ink">
-                {formatCount(data.summary?.usersWithSpendCount ?? data.summary?.activeUsersCount ?? 0)}
-              </b>{' '}
-              with spend of {formatCount(data.total)}
-              {(data.summary?.inactiveUsersCount ?? 0) > 0
-                ? ` (${formatCount(data.summary!.inactiveUsersCount!)} inactive)`
-                : data.total === 1
-                  ? ' person'
-                  : ' people'}
+              {hasClientFilter ? (
+                <>
+                  <b className="font-semibold text-ink">{formatCount(effectiveTotal)}</b>{' '}
+                  {effectiveTotal === 1 ? 'person' : 'people'} matching
+                  {data.total > FILTER_FETCH_PAGE_SIZE ? (
+                    <span className="text-caption text-muted"> (within top {FILTER_FETCH_PAGE_SIZE})</span>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <b className="font-semibold text-ink">
+                    {formatCount(data.summary?.usersWithSpendCount ?? data.summary?.activeUsersCount ?? 0)}
+                  </b>{' '}
+                  with spend of {formatCount(data.total)}
+                  {(data.summary?.inactiveUsersCount ?? 0) > 0
+                    ? ` (${formatCount(data.summary!.inactiveUsersCount!)} inactive)`
+                    : data.total === 1
+                      ? ' person'
+                      : ' people'}
+                </>
+              )}
             </p>
           </div>
 
-          {items.length === 0 ? (
+          {spendRange || capStatus !== 'all' ? (
+            <div className="flex flex-wrap items-center gap-2 px-[18px] pb-3">
+              {spendRange ? (
+                <FilterPill
+                  name="Spend"
+                  value={`${formatMoney(spendRange.fromUsd)} to ${formatMoney(spendRange.toUsd)}`}
+                  onRemove={() => setParams({ spend: undefined }, { replace: true })}
+                  testId="costs-people-spend-pill"
+                />
+              ) : null}
+              {capStatus !== 'all' ? (
+                <FilterPill
+                  name="Cap status"
+                  value={capStatusLabel(capStatus)}
+                  onRemove={() => setParams({ status: undefined }, { replace: true })}
+                  testId="costs-people-status-pill"
+                />
+              ) : null}
+            </div>
+          ) : null}
+
+          {visibleItems.length === 0 ? (
             <EmptyArt
               size="sm"
-              scene={query ? 'search' : 'list'}
-              title={query ? 'Nobody matches your search' : 'No people here yet'}
+              scene={hasAnyFilter ? 'search' : 'list'}
+              title={hasAnyFilter ? 'Nobody matches these filters' : 'No people here yet'}
               action={
-                query ? (
-                  <button type="button" onClick={() => onSearch('')} className="ledger-btn-secondary">
-                    Clear search
+                hasAnyFilter ? (
+                  <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
+                    Clear filters
                   </button>
                 ) : undefined
               }
@@ -241,12 +455,12 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
               label="People by spend"
               minWidth={960}
               footer={
-                data.total > pageSize || page > 1 ? (
+                effectiveTotal > pageSize || effectivePage > 1 ? (
                   <PaginationBar
-                    page={data.page}
-                    pageSize={data.pageSize}
-                    total={data.total}
-                    totalPages={data.totalPages}
+                    page={hasClientFilter ? effectivePage : data.page}
+                    pageSize={hasClientFilter ? pageSize : data.pageSize}
+                    total={effectiveTotal}
+                    totalPages={effectiveTotalPages}
                     itemLabel="people"
                     onPageChange={(next) => setPaging({ selection, page: next })}
                     onPageSizeChange={(next) => {
@@ -272,7 +486,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                 </tr>
               </thead>
               <tbody>
-                {items.map((row) => (
+                {visibleItems.map((row) => (
                   <tr key={row.userId} data-testid={`costs-person-row-${row.userId}`} onClick={() => navigate(openPerson(row.userId))} className="cursor-pointer">
                     <td className="text-right font-mono-tabular text-muted">{row.rank}</td>
                     <td>

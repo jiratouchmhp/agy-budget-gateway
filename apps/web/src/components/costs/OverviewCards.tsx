@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Building2, Clock, Cpu, Laptop, Layers } from 'lucide-react';
 import {
   describeApps,
@@ -12,12 +12,13 @@ import {
   type TokenCostBreakdown,
 } from '@agy/shared';
 import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
-import { formatProviderLabel } from '../../utils/format';
+import { formatLatency, formatProviderLabel } from '../../utils/format';
 import { BarList, SplitBar } from '../ui/Bars';
 import { Card } from '../ui/Card';
 import { NEUTRAL_COLOR, SERIES_COLORS, colorFor, useColorVersion } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Face, VendorMark } from '../ui/Face';
+import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import { ColumnChart, DonutChart, GaugeChart, HourGrid, formatCount, formatMoney } from '../viz';
 import { TOKEN_KINDS } from './CostChartCard';
@@ -189,53 +190,140 @@ function readerPlace(timezone: string): { offsetHours: number; place: string } |
   }
 }
 
-/** Requests by weekday and hour. With a filter on only the hours are known, so those become columns. */
-export function HoursCard({ state, filtered, hourly, timezone }: { state: SeriesState; filtered: boolean; hourly: readonly HourlyDemandPoint[]; timezone: string }) {
+type HoursMetric = 'requests' | 'spend' | 'tokens' | 'p95';
+
+const HOURS_METRIC_OPTIONS: ReadonlyArray<{ id: HoursMetric; label: string }> = [
+  { id: 'requests', label: 'Requests' },
+  { id: 'spend', label: 'Spend' },
+  { id: 'tokens', label: 'Tokens' },
+  { id: 'p95', label: 'P95 ms' },
+];
+
+const WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
+
+/** Requests, spend, tokens, or p95 latency by weekday and hour. */
+export function HoursCard({
+  state,
+  filtered,
+  hourly,
+  timezone,
+}: {
+  state: SeriesState;
+  filtered: boolean;
+  hourly: readonly HourlyDemandPoint[];
+  timezone: string;
+}) {
+  const [metric, setMetric] = useState<HoursMetric>('requests');
   const week = state.data?.weekHours;
-  const grid = week?.grid;
+  const reqGrid = week?.grid;
   const zone = week?.timezone ?? timezone;
   const weekends = (state.data?.days ?? []).some((d) => [0, 6].includes(new Date(`${d}T00:00:00Z`).getUTCDay()));
-  const finding = grid ? describeWorkHours(grid, zone, readerPlace(zone), weekends) : null;
+  const finding = reqGrid ? describeWorkHours(reqGrid, zone, readerPlace(zone), weekends) : null;
   const byHour = Array.from({ length: 24 }, (_, h) => hourly.find((p) => p.hour === h)?.requests ?? 0);
+
+  const unavailableWeek = Boolean(state.data?.unavailable?.includes('week_hours'));
+  const activeSpec = (() => {
+    switch (metric) {
+      case 'spend':
+        return {
+          grid: week?.costGrid,
+          unitLabel: 'Spend',
+          chartLabel: 'Spend by weekday and hour',
+          format: formatMoney,
+          aggregate: 'sum' as const,
+          emptyTitle: 'No hourly spend in this period',
+        };
+      case 'tokens':
+        return {
+          grid: week?.tokensGrid,
+          unitLabel: 'Tokens',
+          chartLabel: 'Tokens by weekday and hour',
+          format: formatTokenCount,
+          aggregate: 'sum' as const,
+          emptyTitle: 'No hourly token data in this period',
+        };
+      case 'p95':
+        return {
+          grid: week?.p95LatencyGrid,
+          unitLabel: 'P95 latency',
+          chartLabel: 'P95 response latency by weekday and hour',
+          format: formatLatency,
+          aggregate: 'max' as const,
+          emptyTitle: 'No latency data in this period',
+        };
+      case 'requests':
+      default:
+        return {
+          grid: week?.grid,
+          unitLabel: 'Requests',
+          chartLabel: 'Requests by weekday and hour',
+          format: formatCount,
+          aggregate: 'sum' as const,
+          emptyTitle: filtered ? 'No requests with these filters' : 'No requests in this period',
+        };
+    }
+  })();
+
+  const activeGrid = activeSpec.grid;
+  const hasGridValues = Boolean(activeGrid && total(activeGrid.flat()) > 0);
+  const summarizeSlice = (slice: readonly number[]) =>
+    activeSpec.aggregate === 'max' ? Math.max(0, ...slice) : slice.reduce((a, b) => a + b, 0);
+
   return (
-    <Card span={7} icon={Clock} title="Work hours" finding={finding} testId="costs-hours">
-      {filtered ? (
-        total(byHour) === 0 ? (
-          <EmptyArt size="sm" title="No requests with these filters" />
-        ) : (
-          <ColumnChart
-            label="Requests by hour"
-            height={206}
-            format={formatCount}
-            x={byHour.map((_, h) => `${String(h).padStart(2, '0')}:00`)}
-            series={[{ id: 'requests', label: 'Requests', color: 'var(--viz-1)', values: byHour }]}
-            mutedIndexes={byHour.flatMap((_, h) => (h < 9 || h >= 17 ? [h] : []))}
+    <Card
+      span={7}
+      icon={Clock}
+      title="Work hours"
+      finding={finding}
+      action={
+        reqGrid ? (
+          <Segmented
+            label="Work hours metric"
+            testId="costs-hours-metric"
+            value={metric}
+            onChange={setMetric}
+            options={HOURS_METRIC_OPTIONS}
           />
-        )
-      ) : state.error || (state.data && !grid) ? (
+        ) : undefined
+      }
+      testId="costs-hours"
+    >
+      {unavailableWeek && total(byHour) > 0 ? (
+        <ColumnChart
+          label="Requests by hour"
+          height={206}
+          format={formatCount}
+          x={byHour.map((_, h) => `${String(h).padStart(2, '0')}:00`)}
+          series={[{ id: 'requests', label: 'Requests', color: 'var(--viz-1)', values: byHour }]}
+          mutedIndexes={byHour.flatMap((_, h) => (h < 9 || h >= 17 ? [h] : []))}
+        />
+      ) : state.error || (state.data && !reqGrid) ? (
         <LoadError what="Requests by hour" detail={state.error} onRetry={state.retry} />
-      ) : !grid ? (
+      ) : !reqGrid ? (
         <Skeleton className="h-[214px] w-full" />
-      ) : total(grid.flat()) === 0 ? (
-        <EmptyArt size="sm" title="No requests in this period" />
+      ) : !hasGridValues || !activeGrid ? (
+        <EmptyArt size="sm" title={activeSpec.emptyTitle} />
       ) : (
         <HourGrid
-          label="Requests by weekday and hour"
+          label={activeSpec.chartLabel}
           height={214}
-          grid={grid}
+          grid={activeGrid}
           timezone={zone}
+          unitLabel={activeSpec.unitLabel}
+          metricFormat={activeSpec.format}
           table={{
             columns: [
               { label: 'Day' },
-              { label: '9:00 to 17:00', align: 'right' },
-              { label: 'Other hours', align: 'right' },
-              { label: 'Total', align: 'right' },
+              { label: activeSpec.aggregate === 'max' ? '9:00–17:00 peak' : '9:00 to 17:00', align: 'right' },
+              { label: activeSpec.aggregate === 'max' ? 'Other hours peak' : 'Other hours', align: 'right' },
+              { label: activeSpec.aggregate === 'max' ? 'Peak' : 'Total', align: 'right' },
             ],
-            rows: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((day, d) => {
-              const row = grid[d] ?? [];
-              const office = row.slice(9, 17).reduce((a, b) => a + b, 0);
-              const all = row.reduce((a, b) => a + b, 0);
-              return [day, formatCount(office), formatCount(all - office), formatCount(all)];
+            rows: WEEKDAY_NAMES.map((day, d) => {
+              const row = activeGrid[d] ?? [];
+              const office = summarizeSlice(row.slice(9, 17));
+              const other = summarizeSlice([...row.slice(0, 9), ...row.slice(17)]);
+              const all = summarizeSlice(row);
+              return [day, activeSpec.format(office), activeSpec.format(other), activeSpec.format(all)];
             }),
           }}
         />

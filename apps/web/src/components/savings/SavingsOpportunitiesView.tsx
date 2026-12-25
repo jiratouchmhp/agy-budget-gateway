@@ -3,12 +3,14 @@ import {
   describeListPrice,
   describeModelShare,
   describePriceSpread,
+  type FinOpsAnomaly,
   type FinOpsEfficiencyResponse,
   type FinOpsRecommendation,
+  type RunawayBurstEvent,
   type SeriesResponse,
 } from '@agy/shared';
 import { DollarSign, Sparkles, Target, TrendingDown } from 'lucide-react';
-import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
+import type { ExtendedTokenUsageAnalyticsResponse, ListFinOpsAnomaliesResponse } from '../../api/client';
 import { Link } from '../../router';
 import { formatPercent, formatUsdSubtitle } from '../../utils/format';
 import { computeCombinedMonthlySavings } from '../finops/finopsFormat';
@@ -22,6 +24,7 @@ import { CountUp } from '../ui/CountUp';
 import { EmptyArt } from '../ui/EmptyArt';
 import { linkClass } from '../ui/Page';
 import { BubbleChart, DonutChart, StepsChart, formatMoney } from '../viz';
+import { AnomalySpendTimelineCard } from './AnomalySpendTimelineCard';
 import { BurstsCard } from './BurstsCard';
 import { EfficiencyTrendCard } from './EfficiencyTrendCard';
 import { RecommendationCards } from './RecommendationCards';
@@ -244,11 +247,22 @@ export function SavingsOpportunitiesView({
   efficiency,
   usage,
   lengths,
+  anomalies,
 }: {
   efficiency: FinOpsEfficiencyResponse;
   usage: Request<ExtendedTokenUsageAnalyticsResponse>;
   lengths: Request<SeriesResponse>;
+  anomalies?: Request<ListFinOpsAnomaliesResponse>;
 }) {
+  const [highlightedAnomaly, setHighlightedAnomaly] = useState<{
+    anomaly: FinOpsAnomaly;
+    signal: number;
+  } | null>(null);
+  const [highlightedBurst, setHighlightedBurst] = useState<{
+    key: string;
+    signal: number;
+  } | null>(null);
+
   const combined = useMemo(
     () => computeCombinedMonthlySavings(efficiency, efficiency.recommendations),
     [efficiency],
@@ -319,8 +333,32 @@ export function SavingsOpportunitiesView({
       <Grid>
         <ModelCards efficiency={efficiency} />
         <EfficiencyTrendCard efficiency={efficiency} />
-        <BurstsCard efficiency={efficiency} />
-        <UnusualSpendCard efficiency={efficiency} span={efficiency.runawayBursts.length === 0 ? 6 : 12} />
+        <AnomalySpendTimelineCard
+          efficiency={efficiency}
+          anomalies={anomalies?.data?.anomalies ?? []}
+          onSelectAnomaly={(anomaly) =>
+            setHighlightedAnomaly((prev) => ({ anomaly, signal: (prev?.signal ?? 0) + 1 }))
+          }
+          onSelectBurst={(burst: RunawayBurstEvent) =>
+            setHighlightedBurst((prev) => ({
+              key: `${burst.userId}-${burst.hourIso}`,
+              signal: (prev?.signal ?? 0) + 1,
+            }))
+          }
+        />
+        <BurstsCard
+          efficiency={efficiency}
+          highlightedBurstKey={highlightedBurst?.key ?? null}
+          highlightSignal={highlightedBurst?.signal ?? 0}
+        />
+        <UnusualSpendCard
+          efficiency={efficiency}
+          span={efficiency.runawayBursts.length === 0 ? 6 : 12}
+          highlightedAnomalyId={highlightedAnomaly?.anomaly.anomalyId ?? null}
+          highlightedAnomalyStatus={highlightedAnomaly?.anomaly.status ?? null}
+          highlightSignal={highlightedAnomaly?.signal ?? 0}
+          onAnomaliesChanged={anomalies?.reload}
+        />
       </Grid>
     </div>
   );

@@ -45,6 +45,7 @@ export const PAGES: Record<PageId, PageSpec> = {
       { id: 'people', label: 'People' },
       { id: 'requests', label: 'Requests' },
       { id: 'tools', label: 'Tool calls' },
+      { id: 'deep-dive', label: 'Deep dive' },
     ],
   },
   savings: {
@@ -125,6 +126,8 @@ export const MENU: readonly MenuGroup[] = [
 export const ROUTE_PARAMS = [
   'month',
   'range',
+  'from',
+  'to',
   'source',
   'scopeType',
   'scopeId',
@@ -206,6 +209,10 @@ export function normalizeRoute(input: RouteInput): Route {
   if (Boolean(params.scopeType) !== Boolean(params.scopeId)) {
     delete params.scopeType;
     delete params.scopeId;
+  }
+  if (Boolean(params.from) !== Boolean(params.to)) {
+    delete params.from;
+    delete params.to;
   }
   return { page: input.page, view, params };
 }

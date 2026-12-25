@@ -99,6 +99,8 @@ describe('parseRoute and routeHref round-trips', () => {
     const params = {
       month: '2026-12',
       range: '30d',
+      from: '2026-11-01',
+      to: '2026-11-15',
       source: 'litellm',
       scopeType: 'team',
       scopeId: 'team-platform',
@@ -150,7 +152,7 @@ describe('parseRoute and routeHref round-trips', () => {
     expect(parseRoute('/costs/requests/extra', '')).toBeNull();
   });
 
-  it('drops incomplete scope pairs (scopeType without scopeId or vice versa)', () => {
+  it('drops incomplete scope or custom date pairs', () => {
     expect(parseRoute('/costs', '?scopeType=team')).toEqual({
       page: 'costs',
       view: null,
@@ -160,6 +162,16 @@ describe('parseRoute and routeHref round-trips', () => {
       page: 'costs',
       view: null,
       params: {},
+    });
+    expect(parseRoute('/costs', '?range=custom&from=2026-11-01')).toEqual({
+      page: 'costs',
+      view: null,
+      params: { range: 'custom' },
+    });
+    expect(parseRoute('/costs', '?range=custom&from=2026-11-01&to=2026-11-15')).toEqual({
+      page: 'costs',
+      view: null,
+      params: { range: 'custom', from: '2026-11-01', to: '2026-11-15' },
     });
   });
 });

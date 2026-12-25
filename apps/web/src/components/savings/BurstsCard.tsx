@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FinOpsEfficiencyResponse } from '@agy/shared';
 import { Flame } from 'lucide-react';
 import { Link } from '../../router';
@@ -22,11 +22,37 @@ const REASONS: Record<string, string> = {
 };
 
 /** Hours in which one person spent or sent unusually much. */
-export function BurstsCard({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
+export function BurstsCard({
+  efficiency,
+  highlightedBurstKey = null,
+  highlightSignal = 0,
+}: {
+  efficiency: FinOpsEfficiencyResponse;
+  highlightedBurstKey?: string | null;
+  highlightSignal?: number;
+}) {
   const { can } = useSession();
   const [all, setAll] = useState(false);
   const [traceId, setTraceId] = useState<string | null>(null);
   const { runawayBursts: bursts, thresholds, timezone } = efficiency;
+
+  useEffect(() => {
+    if (!highlightedBurstKey) return;
+    const idx = bursts.findIndex((b) => `${b.userId}-${b.hourIso}` === highlightedBurstKey);
+    if (idx >= 4) setAll(true);
+    const frame = window.requestAnimationFrame(() => {
+      const escapedKey =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(highlightedBurstKey)
+          : highlightedBurstKey.replace(/["\\]/g, '\\$&');
+      const target =
+        document.querySelector(`[data-burst-key="${escapedKey}"]`) ??
+        document.querySelector('[data-testid="savings-burst-watch-section"]');
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [highlightedBurstKey, highlightSignal, bursts]);
+
   const shown = bursts.slice(0, all ? 12 : 4);
   const most = Math.max(0, ...bursts.map((b) => b.spendUsd));
 
@@ -68,8 +94,11 @@ export function BurstsCard({ efficiency }: { efficiency: FinOpsEfficiencyRespons
               </tr>
             </thead>
             <tbody>
-              {shown.map((b) => (
-                <tr key={`${b.userId}-${b.hourIso}`}>
+              {shown.map((b) => {
+                const rowKey = `${b.userId}-${b.hourIso}`;
+                const isHighlighted = highlightedBurstKey === rowKey;
+                return (
+                <tr key={rowKey} data-burst-key={rowKey} data-selected={isHighlighted ? 'true' : undefined}>
                   <td>
                     <span className="flex items-center gap-2.5">
                       <Face name={b.displayName} />
@@ -118,7 +147,8 @@ export function BurstsCard({ efficiency }: { efficiency: FinOpsEfficiencyRespons
                     </span>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </Table>
           {bursts.length > 4 ? (

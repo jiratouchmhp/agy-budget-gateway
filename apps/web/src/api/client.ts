@@ -404,6 +404,8 @@ export interface UsageAnalyticsParams {
   scopeId?: string;
   range?: UsageTimeRange;
   month?: string;
+  from?: string;
+  to?: string;
   source?: TelemetrySourceId;
   provider?: 'all' | ModelProvider | string;
   modelId?: string;
@@ -455,6 +457,8 @@ export async function getUsageAnalytics(
     scopeId: params?.scopeId,
     range: params?.range,
     month: params?.month,
+    from: params?.from,
+    to: params?.to,
     source: params?.source,
     provider: params?.provider,
     modelId: params?.modelId,
@@ -475,6 +479,8 @@ export function buildUsageExportCsvUrl(params?: UsageAnalyticsParams): string {
     scopeId: params?.scopeId,
     range: params?.range,
     month: params?.month,
+    from: params?.from,
+    to: params?.to,
     source: params?.source,
     provider: params?.provider,
     modelId: params?.modelId,
@@ -488,6 +494,8 @@ export interface TopSpendersParams {
   scopeId?: string;
   range?: UsageTimeRange;
   month?: string;
+  from?: string;
+  to?: string;
   source?: TelemetrySourceId;
   search?: string;
   sortBy?: 'spend_desc' | 'utilization_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc';
@@ -514,6 +522,8 @@ export async function getTopSpenders(
     scopeId: params?.scopeId,
     range: params?.range,
     month: params?.month,
+    from: params?.from,
+    to: params?.to,
     source: params?.source,
     search: params?.search,
     sortBy: params?.sortBy,
@@ -531,6 +541,8 @@ export function buildTopSpendersCsvUrl(params?: TopSpendersParams): string {
     scopeId: params?.scopeId,
     range: params?.range,
     month: params?.month,
+    from: params?.from,
+    to: params?.to,
     source: params?.source,
     search: params?.search,
     sortBy: params?.sortBy,
@@ -2912,6 +2924,8 @@ export interface FinOpsEfficiencyParams {
   scopeId?: string;
   range?: UsageTimeRange;
   month?: string;
+  from?: string;
+  to?: string;
   source?: TelemetrySourceId;
   provider?: string;
   modelId?: string;
@@ -2927,6 +2941,8 @@ export async function getFinOpsEfficiency(
     scopeId: params.scopeId,
     range: params.range,
     month: params.month,
+    from: params.from,
+    to: params.to,
     source: params.source,
     provider: params.provider,
     modelId: params.modelId,
@@ -3688,6 +3704,8 @@ export interface ExecutiveReportParams {
   scopeId?: string;
   range?: UsageTimeRange;
   month?: string;
+  from?: string;
+  to?: string;
   format?: 'html' | 'json';
 }
 
@@ -3698,6 +3716,8 @@ export function buildExecutiveReportUrl(params?: ExecutiveReportParams): string 
     scopeId: params?.scopeId,
     range: params?.range,
     month: params?.month,
+    from: params?.from,
+    to: params?.to,
   });
   return `/api/v1/finops/executive-report${qs}`;
 }
@@ -3754,16 +3774,20 @@ export interface ListCommitmentsResponse {
   total: number;
 }
 
-export async function listCommitments(params?: {
-  status?: CommitmentPoolStatus;
-  provider?: string;
-}): Promise<ListCommitmentsResponse> {
+export async function listCommitments(
+  params?: {
+    status?: CommitmentPoolStatus;
+    provider?: string;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<ListCommitmentsResponse> {
   const qs = toQueryString({
     status: params?.status,
     provider: params?.provider?.trim() || undefined,
   });
   const data = await requestJson<Partial<ListCommitmentsResponse> & { items?: EnrichedCommitmentPool[] }>(
     `/api/v1/finops/commitments${qs}`,
+    { signal: options?.signal },
   );
   const commitments = unwrapArray<EnrichedCommitmentPool>(data, ['commitments', 'items', 'data']);
   return {

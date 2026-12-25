@@ -2,8 +2,33 @@
 export { BubbleChart, type BubbleChartProps, type BubblePoint } from './BubbleChart';
 export { BudgetMap, type BudgetBlock, type BudgetMapProps } from './BudgetMap';
 export { ColumnChart, type ColumnChartProps, type ColumnSeries } from './ColumnChart';
+export {
+  DualAxisChart,
+  type DualAxisChartProps,
+  type DualAxisSeries,
+  type DualAxisTarget,
+} from './DualAxisChart';
 export { CalendarChart, HourGrid, type CalendarChartProps, type HourGridProps } from './GridCharts';
+export {
+  MatrixHeatmap,
+  type MatrixAxisItem,
+  type MatrixCell,
+  type MatrixHeatmapProps,
+} from './MatrixHeatmap';
 export { PeopleDots, type PeopleBin, type PeopleDotsProps } from './PeopleDots';
+export {
+  PercentileBandChart,
+  type PercentileBandChartProps,
+  type PercentileHorizontalItem,
+  type PercentileSegment,
+  type PercentileTimeseriesPoint,
+} from './PercentileBandChart';
+export {
+  QuadrantScatterChart,
+  type QuadrantScatterChartProps,
+  type QuadrantScatterPoint,
+  type QuadrantTone,
+} from './QuadrantScatterChart';
 export { RequestPath, type PathStep, type RequestPathProps } from './RequestPath';
 export {
   DonutChart,
@@ -15,10 +40,26 @@ export {
   type RingsChartProps,
 } from './RoundCharts';
 export { RunningTotal, type RunningTotalProps } from './RunningTotal';
+export {
+  RunwayCountdownChart,
+  type RunwayCountdownChartProps,
+  type RunwayCountdownItem,
+  type RunwayRiskLevel,
+} from './RunwayCountdownChart';
 export { Sparkline, type SparklineProps } from './Sparkline';
-export { StepsChart, type ChartStep, type StepsChartProps } from './StepsChart';
+export {
+  StackedAreaChart,
+  type StackedAreaChartProps,
+  type StackedAreaSeries,
+} from './StackedAreaChart';
+export { StepsChart, type ChartStep, type StepItem, type StepsChartProps } from './StepsChart';
 export { TileMap, type Tile, type TileGroup, type TileMapProps } from './TileMap';
 export { TrendChart, type TrendChartProps, type TrendSeries } from './TrendChart';
 export type { VizTable } from './NumbersTable';
 export type { VizBaseProps, VizValueProps } from './VizFrame';
-export { count as formatCount, money as formatMoney, percent as formatPercentWhole, shortMoney as formatMoneyShort } from './text';
+export {
+  count as formatCount,
+  money as formatMoney,
+  percent as formatPercentWhole,
+  shortMoney as formatMoneyShort,
+} from './text';

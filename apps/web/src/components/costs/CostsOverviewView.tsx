@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ScopeType, SeriesKind, TelemetrySourceId } from '@agy/shared';
 import { ChevronRight } from 'lucide-react';
-import { getUsageAnalytics, type ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
+import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
 import { Link, useRoute } from '../../router';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
@@ -13,8 +13,8 @@ import type { ChildSort } from './BreakdownTables';
 import { CostChartCard, parseCostChart, type CostChart } from './CostChartCard';
 import { CostsBreakdownTable, type BreakdownTab } from './CostsBreakdownTable';
 import { AppsCard, HoursCard, TokenCostCard, VendorsCard, WhoUsedItCard } from './OverviewCards';
-import type { ProviderFilter } from './costsUtils';
-import { useAddressSearch, useSeries } from './hooks';
+import { fetchUsageAnalyticsWithPeriod, periodQueryParams, type ProviderFilter } from './costsUtils';
+import { useAddressSearch, useSeries, type SeriesFilterOptions } from './hooks';
 import { isThisMonth, limitsOf } from './periods';
 
 interface CostsOverviewViewProps {
@@ -54,9 +54,9 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
   const [search, onSearch] = useAddressSearch();
 
   const { scopeType, scopeId } = scope;
-  const { range, month } = period;
+  const { range, month, from, to, isCustomRange } = period;
   // A new selection starts again at the first page, without asking for a page that is not wanted.
-  const selection = [scopeType, scopeId, range, month, provider, source, app, query, sort].join('|');
+  const selection = [scopeType, scopeId, range, month, from, to, provider, source, app, query, sort].join('|');
   const [paging, setPaging] = useState({ selection, page: 1 });
   const page = paging.selection === selection ? paging.page : 1;
 
@@ -70,12 +70,11 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    getUsageAnalytics(
+    fetchUsageAnalyticsWithPeriod(
       {
         scopeType,
         scopeId,
-        range: month ? undefined : range,
-        month: month ?? undefined,
+        ...periodQueryParams(period),
         source: source === 'all' ? undefined : source,
         provider: provider === 'all' ? undefined : provider,
         clientSurface: app ?? undefined,
@@ -99,14 +98,20 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [scopeType, scopeId, range, month, provider, source, app, query, sort, page, attempt, onResolvedScopeName]);
+  }, [scopeType, scopeId, range, month, from, to, isCustomRange, provider, source, app, query, sort, page, attempt, onResolvedScopeName]);
 
   const filtered = provider !== 'all' || source !== 'all' || app !== null;
   const ready = data !== null && data.scope.scopeId === scopeId;
 
-  // These cover all usage, so they are left out while a filter is on.
-  const kinds: SeriesKind[] = scopeType === 'user' ? ['outcomes_by_day', 'week_hours'] : ['spend_by_child', 'outcomes_by_day', 'week_hours', 'people_spread'];
-  const extra = useSeries(ready && !filtered ? kinds : [], scope, period);
+  const kinds: SeriesKind[] =
+    scopeType === 'user'
+      ? ['outcomes_by_day', 'week_hours', 'spend_by_model_day']
+      : ['spend_by_child', 'outcomes_by_day', 'week_hours', 'people_spread', 'spend_by_model_day'];
+  const seriesFilters = useMemo<SeriesFilterOptions>(
+    () => ({ provider, clientSurface: app, source }),
+    [provider, app, source],
+  );
+  const extra = useSeries(ready ? kinds : [], scope, period, undefined, seriesFilters);
 
   const onChart = useCallback((next: CostChart) => setParams({ chart: next === 'cost' ? undefined : next }, { replace: true }), [setParams]);
   const onApp = (next: string) => setParams({ app: next === app ? undefined : next }, { replace: false });
@@ -153,6 +158,8 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
                       scopeId: c.scopeId,
                       month: route.params.month,
                       range: route.params.range,
+                      from: route.params.from,
+                      to: route.params.to,
                       source: route.params.source,
                       kind: route.params.kind,
                       app: route.params.app,
@@ -195,6 +202,7 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
           scope={scope}
           period={period}
           filtered={filtered}
+          filters={seriesFilters}
           outlook={extra}
           tab={tab}
           onTab={(next) => setParams({ scope: next === 'children' ? undefined : next }, { replace: true })}
