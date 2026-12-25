@@ -7,10 +7,12 @@ import { Grid } from '../ui/Card';
 import { Dialog } from '../ui/Dialog';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
+import { usePeriod, useScope } from '../ui/ScopeBar';
 import { ModelOnboardingWizard } from './ModelOnboardingWizard';
 import { PriceCard, SpendCard } from './catalog/CatalogCharts';
 import { CatalogNotices } from './catalog/CatalogNotices';
 import { CatalogTable } from './catalog/CatalogTable';
+import { ModelDeepDiveSection } from './catalog/ModelDeepDiveSection';
 import { ModelDrawer } from './catalog/ModelDrawer';
 import { STATUS_FILTERS, matchesStatus, type StatusFilter } from './catalog/modelText';
 import { useModelCatalog } from './catalog/useModelCatalog';
@@ -18,16 +20,19 @@ import { useModelCatalog } from './catalog/useModelCatalog';
 export interface ModelCatalogProps {
   wizardOpen?: boolean;
   onWizardOpenChange?: (open: boolean) => void;
+  onResolvedScopeName?: (name: string | null) => void;
 }
 
 const NO_MODELS: ModelCatalogEntry[] = [];
 
 /** Every model: what it costs, how much it is used, and who may use it. */
-export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCatalogProps) {
+export function ModelCatalog({ wizardOpen = false, onWizardOpenChange, onResolvedScopeName }: ModelCatalogProps) {
   const { route, setParams } = useRoute();
+  const scope = useScope();
+  const period = usePeriod();
   const open = useCallback((modelId: string) => setParams({ item: modelId }), [setParams]);
   const close = useCallback(() => setParams({ item: undefined }), [setParams]);
-  const catalog = useModelCatalog(open);
+  const catalog = useModelCatalog(open, scope, period, onResolvedScopeName);
   const [deleteTarget, setDeleteTarget] = useState<ModelCatalogEntry | null>(null);
 
   const search = route.params.q ?? '';
@@ -74,10 +79,28 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCa
     <div className="space-y-[18px]">
       <CatalogNotices catalog={catalog} />
       {models.length > 0 ? (
-        <Grid>
-          <PriceCard models={models} usage={usage} />
-          <SpendCard models={models} usage={usage} error={catalog.usageError} onRetry={() => void catalog.loadUsage()} canOpenTest={catalog.canOpenTest} />
-        </Grid>
+        <>
+          <Grid>
+            <PriceCard models={models} usage={usage} />
+            <SpendCard
+              models={models}
+              usage={usage}
+              error={catalog.usageError}
+              onRetry={() => void catalog.loadUsage()}
+              canOpenTest={catalog.canOpenTest}
+              periodLabel={period.label}
+              scopeLabel={scope?.label}
+            />
+          </Grid>
+          <ModelDeepDiveSection
+            models={models}
+            usage={usage}
+            modelNames={names}
+            scope={scope}
+            period={period}
+            onOpenModel={open}
+          />
+        </>
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2.5">

@@ -1,0 +1,559 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  DeepDiveGovernanceResponse,
+  FindingSeries,
+  ToolDeepDiveDiagnosticsResponse,
+} from '@agy/shared';
+import { ArrowRightLeft, OctagonX, ShieldCheck, Wrench } from 'lucide-react';
+import { getDeepDiveGovernance, getToolDeepDiveDiagnostics } from '../../api/deepDive';
+import { getSeries } from '../../api/series';
+import { useSession } from '../../session';
+import { formatDisplayCurrency, formatScopeLabel } from '../../utils/format';
+import { BarList, Legend, SplitBar } from '../ui/Bars';
+import { Card } from '../ui/Card';
+import { Chip } from '../ui/Chip';
+import { EmptyArt } from '../ui/EmptyArt';
+import { LoadError, Skeleton } from '../ui/Page';
+import { ColumnChart, formatCount } from '../viz';
+
+export interface ScopeActionMatrix {
+  scopes: string[];
+  labels: string[];
+  allowed: number[];
+  downgraded: number[];
+  blocked: number[];
+  totalEnforced: number;
+}
+
+export interface DeniedToolsSummary {
+  deniedToolCalls: number;
+  errorToolCalls: number;
+  deniedMcpCalls: number;
+  deniedMcpServers: number;
+  topDeniedItems: Array<{
+    id: string;
+    label: string;
+    count: number;
+    users: number;
+    isMcp: boolean;
+  }>;
+}
+
+export interface ModelArmorEfficacySummary {
+  maskedCount: number;
+  blockedCount: number;
+  passedCount: number;
+  totalChecked: number;
+  caughtPct: number;
+}
+
+const SCOPE_ORDER = ['user_daily', 'user_monthly', 'team_monthly', 'bu_monthly', 'org_monthly'];
+
+/** Normalizes `triggered_scope × budget_action` rows into aligned stacked column arrays. */
+export function buildScopeActionMatrix(
+  rows: DeepDiveGovernanceResponse['scopeActions'],
+): ScopeActionMatrix {
+  const byScope = new Map<string, { allow: number; downgrade: number; block: number }>();
+  for (const row of rows) {
+    const scope = (row.triggeredScope || 'none').trim() || 'none';
+    if (scope === 'none' && row.budgetAction === 'ALLOW') continue;
+    const entry = byScope.get(scope) ?? { allow: 0, downgrade: 0, block: 0 };
+    if (row.budgetAction === 'DOWNGRADE') entry.downgrade += row.requestCount;
+    else if (row.budgetAction === 'BLOCK') entry.block += row.requestCount;
+    else entry.allow += row.requestCount;
+    byScope.set(scope, entry);
+  }
+
+  const scopes = [...byScope.keys()].sort((a, b) => {
+    const ia = SCOPE_ORDER.indexOf(a);
+    const ib = SCOPE_ORDER.indexOf(b);
+    if (ia !== -1 || ib !== -1) {
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    }
+    const ta = byScope.get(a)!;
+    const tb = byScope.get(b)!;
+    return tb.allow + tb.downgrade + tb.block - (ta.allow + ta.downgrade + ta.block);
+  });
+
+  const labels = scopes.map((s) => (s === 'none' ? 'Unattributed' : formatScopeLabel(s)));
+  const allowed = scopes.map((s) => byScope.get(s)!.allow);
+  const downgraded = scopes.map((s) => byScope.get(s)!.downgrade);
+  const blocked = scopes.map((s) => byScope.get(s)!.block);
+  const totalEnforced = scopes.reduce((sum, _, i) => sum + allowed[i] + downgraded[i] + blocked[i], 0);
+
+  return { scopes, labels, allowed, downgraded, blocked, totalEnforced };
+}
+
+/** Extracts blocked/denied tool and MCP server metrics from tool deep-dive diagnostics. */
+export function summarizeDeniedTools(
+  tools: ToolDeepDiveDiagnosticsResponse | null,
+): DeniedToolsSummary {
+  if (!tools) {
+    return {
+      deniedToolCalls: 0,
+      errorToolCalls: 0,
+      deniedMcpCalls: 0,
+      deniedMcpServers: 0,
+      topDeniedItems: [],
+    };
+  }
+
+  let deniedToolCalls = 0;
+  let errorToolCalls = 0;
+  let deniedMcpCalls = 0;
+  const deniedServers = new Set<string>();
+  const itemCounts = new Map<string, { label: string; count: number; users: number; isMcp: boolean }>();
+
+  for (const row of tools.toolErrorCodes) {
+    const isPolicyDenied =
+      row.status === 'DENIED' ||
+      /DENIED|BLOCKED|POLICY|FORBIDDEN|DISALLOWED/i.test(row.errorCode);
+    if (isPolicyDenied) {
+      deniedToolCalls += row.count;
+      const mcp = row.mcpServer?.trim() || null;
+      if (mcp) {
+        deniedMcpCalls += row.count;
+        deniedServers.add(mcp);
+      }
+      const key = mcp ? `mcp:${mcp}:${row.toolName}` : `tool:${row.toolName}`;
+      const label = mcp ? `${mcp} · ${row.toolName}` : row.toolName;
+      const existing = itemCounts.get(key);
+      if (existing) {
+        existing.count += row.count;
+        existing.users = Math.max(existing.users, row.uniqueUsers);
+      } else {
+        itemCounts.set(key, { label, count: row.count, users: row.uniqueUsers, isMcp: Boolean(mcp) });
+      }
+    } else if (row.status === 'ERROR') {
+      errorToolCalls += row.count;
+    }
+  }
+
+  const topDeniedItems = [...itemCounts.entries()]
+    .map(([id, v]) => ({ id, ...v }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .slice(0, 5);
+
+  return {
+    deniedToolCalls,
+    errorToolCalls,
+    deniedMcpCalls,
+    deniedMcpServers: deniedServers.size,
+    topDeniedItems,
+  };
+}
+
+/** Summarizes Model Armor 30-day Mask vs Block vs Pass efficacy. */
+export function summarizeModelArmorEfficacy(
+  findings: FindingSeries | null,
+  totalRequests: number,
+): ModelArmorEfficacySummary {
+  const maskedCount = findings?.hiddenCount ?? 0;
+  const blockedCount = findings?.blockedCount ?? 0;
+  const totalChecked = Math.max(totalRequests, maskedCount + blockedCount);
+  const passedCount = Math.max(0, totalChecked - maskedCount - blockedCount);
+  const caughtPct = totalChecked > 0 ? Number((((maskedCount + blockedCount) / totalChecked) * 100).toFixed(2)) : 0;
+  return { maskedCount, blockedCount, passedCount, totalChecked, caughtPct };
+}
+
+/** Builds the headline finding sentence for the Guardrail Efficacy Card. */
+export function describeGuardrailEfficacy(
+  gov: DeepDiveGovernanceResponse,
+  deniedTools: DeniedToolsSummary,
+): string {
+  const { downgradeCount, blockCount, estimatedDowngradeSavingsUsd } = gov.summary;
+  const interventions = downgradeCount + blockCount;
+  if (interventions === 0 && deniedTools.deniedToolCalls === 0) {
+    return 'No budget stops, downgrades, or tool blocks were triggered in the last 30 days.';
+  }
+  const parts: string[] = [];
+  if (downgradeCount > 0) {
+    const share = interventions > 0 ? Math.round((downgradeCount / interventions) * 100) : 100;
+    const saved =
+      estimatedDowngradeSavingsUsd > 0
+        ? `, saving **${formatDisplayCurrency(estimatedDowngradeSavingsUsd)}**`
+        : '';
+    parts.push(
+      `**${downgradeCount.toLocaleString('en-US')}** downgrades (${share}% of cap interventions) kept people working without a hard stop${saved}`,
+    );
+  } else if (blockCount > 0) {
+    parts.push(`**${blockCount.toLocaleString('en-US')}** requests stopped at budget caps`);
+  }
+  if (deniedTools.deniedToolCalls > 0) {
+    parts.push(
+      `**${deniedTools.deniedToolCalls.toLocaleString('en-US')}** blocked tool ${deniedTools.deniedToolCalls === 1 ? 'call' : 'calls'}`,
+    );
+  }
+  return `${parts.join('; ')}.`;
+}
+
+export function GuardrailEfficacyCard({
+  protectionOff,
+  refreshKey = 0,
+}: {
+  protectionOff: boolean;
+  refreshKey?: number;
+}) {
+  const { can, capabilities, role } = useSession();
+  const canViewGovernance =
+    role !== 'developer' &&
+    (can.canViewOrgAndFinops || (!role && capabilities.authMode === 'dev_open'));
+  const canViewTools =
+    role !== 'developer' &&
+    (can.canViewFinopsAndToolAudit || (!role && capabilities.authMode === 'dev_open'));
+  const canViewFindings = can.canViewSocPromptAudit;
+
+  const [gov, setGov] = useState<DeepDiveGovernanceResponse | null>(null);
+  const [tools, setTools] = useState<ToolDeepDiveDiagnosticsResponse | null>(null);
+  const [findings, setFindings] = useState<FindingSeries | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!canViewGovernance) {
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const [govRes, toolsRes, findingsRes] = await Promise.all([
+          getDeepDiveGovernance({ range: '30d' }, { signal }),
+          canViewTools
+            ? getToolDeepDiveDiagnostics({ range: '30d' }, { signal }).catch(() => null)
+            : Promise.resolve(null),
+          canViewFindings
+            ? getSeries(['findings_by_day'], { range: '30d' }, signal)
+                .then((res) => res.findingsByDay ?? null)
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (signal?.aborted) return;
+        setGov(govRes);
+        setTools(toolsRes);
+        setFindings(findingsRes);
+      } catch (err) {
+        if (!signal?.aborted) {
+          setError(err instanceof Error ? err.message : 'Could not load guardrail efficacy.');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [canViewGovernance, canViewTools, canViewFindings],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void load(ctrl.signal);
+    return () => ctrl.abort();
+  }, [load, refreshKey]);
+
+  const matrix = useMemo(() => (gov ? buildScopeActionMatrix(gov.scopeActions) : null), [gov]);
+  const deniedTools = useMemo(() => summarizeDeniedTools(tools), [tools]);
+  const armor = useMemo(
+    () => (gov ? summarizeModelArmorEfficacy(findings, gov.summary.totalRequests) : null),
+    [gov, findings],
+  );
+
+  if (!canViewGovernance) return null;
+
+  const interventions = gov ? gov.summary.downgradeCount + gov.summary.blockCount : 0;
+  const preventPct =
+    gov && interventions > 0 ? Math.round((gov.summary.downgradeCount / interventions) * 100) : null;
+
+  const scopeSeries = matrix
+    ? [
+        ...(matrix.downgraded.some((v) => v > 0)
+          ? [{ id: 'DOWNGRADE', label: 'Cheaper model', values: matrix.downgraded, color: 'var(--hot-fill)' }]
+          : []),
+        ...(matrix.blocked.some((v) => v > 0)
+          ? [{ id: 'BLOCK', label: 'Hard stop', values: matrix.blocked, color: 'var(--bad-fill)' }]
+          : []),
+        ...(matrix.allowed.some((v) => v > 0)
+          ? [{ id: 'ALLOW', label: 'Allowed', values: matrix.allowed, color: 'var(--viz-1)' }]
+          : []),
+      ]
+    : [];
+
+  return (
+    <Card
+      span={12}
+      icon={ShieldCheck}
+      tone="blue"
+      title="Guardrail efficacy (30 days)"
+      finding={gov ? describeGuardrailEfficacy(gov, deniedTools) : null}
+      info="Measured across the last 30 days of live gateway traffic: automatic downgrades preventing hard stops, enforcement actions by budget tier, Model Armor prompt screening, and denied tool or MCP server calls."
+      testId="guardrail-efficacy-card"
+      action={<Chip tone="plain">Last 30 days</Chip>}
+    >
+      {error && !gov ? (
+        <LoadError what="Guardrail efficacy" detail={error} onRetry={() => void load()} />
+      ) : loading && !gov ? (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Skeleton className="h-[88px] rounded-xl" />
+            <Skeleton className="h-[88px] rounded-xl" />
+            <Skeleton className="h-[88px] rounded-xl" />
+            <Skeleton className="h-[88px] rounded-xl" />
+          </div>
+          <Skeleton className="h-[220px] rounded-xl" />
+        </div>
+      ) : gov && matrix && armor ? (
+        <div className="space-y-5">
+          {/* 4-KPI efficacy summary strip */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-downgrades">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
+                  <ArrowRightLeft className="size-3.5 text-hot" strokeWidth={1.75} aria-hidden="true" />
+                  Downgrades preventing stops
+                </span>
+                {preventPct !== null ? (
+                  <Chip tone={preventPct >= 60 ? 'good' : 'warn'}>{preventPct}% saved</Chip>
+                ) : null}
+              </div>
+              <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
+                {gov.summary.downgradeCount.toLocaleString('en-US')}
+              </p>
+              <p className="mt-0.5 text-caption text-muted">
+                {gov.summary.estimatedDowngradeSavingsUsd > 0
+                  ? `Est. ${formatDisplayCurrency(gov.summary.estimatedDowngradeSavingsUsd)} saved vs requested model`
+                  : `${gov.summary.downgradeRatePct.toFixed(1)}% of ${formatCount(gov.summary.totalRequests)} requests`}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-blocks">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
+                  <OctagonX className="size-3.5 text-bad" strokeWidth={1.75} aria-hidden="true" />
+                  Hard-stopped requests
+                </span>
+                <Chip tone={gov.summary.blockCount > 0 ? 'bad' : 'good'}>
+                  {gov.summary.blockRatePct.toFixed(1)}%
+                </Chip>
+              </div>
+              <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
+                {gov.summary.blockCount.toLocaleString('en-US')}
+              </p>
+              <p className="mt-0.5 text-caption text-muted">
+                {gov.summary.longContextRequests > 0
+                  ? `${formatCount(gov.summary.longContextRequests)} long-context calls (${formatDisplayCurrency(gov.summary.longContextSurchargeUsd)} surcharge)`
+                  : `of ${formatCount(gov.summary.totalRequests)} evaluated requests`}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-armor">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
+                  <ShieldCheck className="size-3.5 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                  Model Armor screening
+                </span>
+                {protectionOff ? (
+                  <Chip tone="bad">Off</Chip>
+                ) : !canViewFindings ? (
+                  <Chip tone="plain">Restricted</Chip>
+                ) : (
+                  <Chip tone={armor.blockedCount > 0 ? 'warn' : 'good'}>
+                    {armor.caughtPct.toFixed(1)}% flagged
+                  </Chip>
+                )}
+              </div>
+              <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
+                {canViewFindings
+                  ? (armor.maskedCount + armor.blockedCount).toLocaleString('en-US')
+                  : '—'}
+              </p>
+              <p className="mt-0.5 text-caption text-muted">
+                {!canViewFindings
+                  ? 'Visible to security auditors and admins'
+                  : protectionOff
+                    ? 'Prompt protection is turned off'
+                    : `${formatCount(armor.maskedCount)} masked · ${formatCount(armor.blockedCount)} blocked`}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-tools">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
+                  <Wrench className="size-3.5 text-mid" strokeWidth={1.75} aria-hidden="true" />
+                  Blocked tools &amp; MCP
+                </span>
+                <Chip tone={deniedTools.deniedToolCalls > 0 ? 'hot' : 'good'}>
+                  {deniedTools.deniedMcpServers > 0
+                    ? `${deniedTools.deniedMcpServers} MCP`
+                    : 'Within policy'}
+                </Chip>
+              </div>
+              <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
+                {canViewTools ? deniedTools.deniedToolCalls.toLocaleString('en-US') : '—'}
+              </p>
+              <p className="mt-0.5 text-caption text-muted">
+                {!canViewTools
+                  ? 'Tool diagnostics unavailable for this role'
+                  : `${formatCount(deniedTools.deniedMcpCalls)} MCP denied · ${formatCount(deniedTools.errorToolCalls)} tool errors`}
+              </p>
+            </div>
+          </div>
+
+          {/* Detailed breakdowns: Triggered Scope x Action + Model Armor + Blocked Tools */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <div className="min-w-0 lg:col-span-7" data-testid="efficacy-scope-actions-chart">
+              <div className="mb-2 flex items-baseline justify-between gap-2">
+                <h3 className="text-small font-semibold text-secondary-ink">
+                  Triggered scope by budget action
+                </h3>
+                <span className="text-caption text-muted">
+                  {formatCount(matrix.totalEnforced)} enforcement events
+                </span>
+              </div>
+              {matrix.scopes.length === 0 || scopeSeries.length === 0 ? (
+                <div className="rounded-xl border border-line bg-paper/40 py-6">
+                  <EmptyArt
+                    size="sm"
+                    scene="done"
+                    title="No budget limits triggered"
+                    detail="Every request over the last 30 days stayed under configured caps."
+                  />
+                </div>
+              ) : (
+                <ColumnChart
+                  stacked
+                  label="Triggered scope by budget action"
+                  height={208}
+                  x={matrix.labels}
+                  series={scopeSeries}
+                  format={formatCount}
+                  header={
+                    <Legend
+                      items={scopeSeries.map((s) => ({
+                        label: s.label,
+                        color: s.color,
+                        display: formatCount(s.values.reduce((a, b) => a + b, 0)),
+                      }))}
+                    />
+                  }
+                  table={{
+                    columns: ['Triggered scope', ...scopeSeries.map((s) => s.label), 'Total'],
+                    rows: matrix.labels.map((label, i) => [
+                      label,
+                      ...scopeSeries.map((s) => formatCount(s.values[i] ?? 0)),
+                      formatCount(scopeSeries.reduce((sum, s) => sum + (s.values[i] ?? 0), 0)),
+                    ]),
+                  }}
+                />
+              )}
+            </div>
+
+            <div className="flex min-w-0 flex-col gap-4 lg:col-span-5">
+              {/* Model Armor Mask vs Block vs Pass */}
+              <div
+                className="rounded-xl border border-line bg-paper/50 p-4"
+                data-testid="efficacy-model-armor-breakdown"
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="text-small font-semibold text-secondary-ink">
+                    Model Armor verdicts (30d)
+                  </h3>
+                  {canViewFindings && !protectionOff ? (
+                    <span className="font-mono-tabular text-caption text-muted">
+                      {formatCount(armor.totalChecked)} checked
+                    </span>
+                  ) : null}
+                </div>
+                {!canViewFindings ? (
+                  <p className="mt-2 text-small text-muted">
+                    Prompt inspection counts are visible to security auditors and admins.
+                  </p>
+                ) : protectionOff ? (
+                  <p className="mt-2 text-small text-muted">
+                    Prompt protection is disabled; prompts are not screened before reaching models.
+                  </p>
+                ) : armor.totalChecked === 0 ? (
+                  <p className="mt-2 text-small text-muted">
+                    No screened prompts recorded in the last 30 days.
+                  </p>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    <SplitBar
+                      label="Model Armor verdicts"
+                      parts={[
+                        {
+                          id: 'masked',
+                          label: 'Masked',
+                          value: armor.maskedCount,
+                          color: 'var(--viz-3)',
+                          display: formatCount(armor.maskedCount),
+                        },
+                        {
+                          id: 'blocked',
+                          label: 'Blocked',
+                          value: armor.blockedCount,
+                          color: 'var(--bad-fill)',
+                          display: formatCount(armor.blockedCount),
+                        },
+                        {
+                          id: 'passed',
+                          label: 'Passed',
+                          value: armor.passedCount,
+                          color: 'var(--good-fill)',
+                          display: formatCount(armor.passedCount),
+                        },
+                      ]}
+                    />
+                    <Legend
+                      items={[
+                        { label: 'Masked', color: 'var(--viz-3)', display: formatCount(armor.maskedCount) },
+                        { label: 'Blocked', color: 'var(--bad-fill)', display: formatCount(armor.blockedCount) },
+                        { label: 'Passed', color: 'var(--good-fill)', display: formatCount(armor.passedCount) },
+                      ]}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Blocked / denied tools & MCP servers */}
+              <div
+                className="flex-1 rounded-xl border border-line bg-paper/50 p-4"
+                data-testid="efficacy-denied-tools-breakdown"
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="text-small font-semibold text-secondary-ink">
+                    Blocked &amp; denied tools (30d)
+                  </h3>
+                  <span className="font-mono-tabular text-caption text-muted">
+                    {formatCount(deniedTools.deniedToolCalls)} denied
+                  </span>
+                </div>
+                {!canViewTools ? (
+                  <p className="mt-2 text-small text-muted">
+                    Tool diagnostics are hidden for this role.
+                  </p>
+                ) : deniedTools.topDeniedItems.length === 0 ? (
+                  <p className="mt-2 text-small text-muted">
+                    No tool or MCP server calls were blocked by policy in the last 30 days.
+                  </p>
+                ) : (
+                  <div className="mt-3">
+                    <BarList
+                      label="Blocked and denied tool calls"
+                      items={deniedTools.topDeniedItems.map((item) => ({
+                        id: item.id,
+                        label: item.label,
+                        value: item.count,
+                        display: formatCount(item.count),
+                        right: `${item.users} ${item.users === 1 ? 'user' : 'users'}`,
+                        color: item.isMcp ? 'var(--bad-fill)' : 'var(--hot-fill)',
+                      }))}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </Card>
+  );
+}

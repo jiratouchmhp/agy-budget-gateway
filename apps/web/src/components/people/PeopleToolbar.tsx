@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import type { PaginatedUsersResponse, UserRole } from '@agy/shared';
 import { X } from 'lucide-react';
 import type { RouteParams } from '../../routes';
+import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
 import { SearchBox } from '../ui/SearchBox';
 import { ROLE_OPTIONS, SORT_OPTIONS, STATUS_OPTIONS, describeSpendRange, type PeopleFilters } from './peopleFilters';
@@ -132,6 +133,21 @@ export function PeopleToolbar({
             'Loading people'
           )}
         </p>
+        <button
+          type="button"
+          data-testid="people-dormant-chip"
+          aria-pressed={filters.dormant}
+          onClick={() => set({ spend: filters.dormant ? undefined : 'dormant' })}
+          className={cn(
+            'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
+            filters.dormant
+              ? 'border-plot/30 bg-accent-subtle text-plot hover:brightness-95'
+              : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+          )}
+        >
+          <span>Dormant ($0)</span>
+          {filters.dormant ? <X className="size-3" strokeWidth={2.25} aria-hidden="true" /> : null}
+        </button>
         {filters.spend ? (
           <button
             type="button"

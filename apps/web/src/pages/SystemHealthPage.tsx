@@ -1,9 +1,12 @@
-import { useState } from 'react';
-import { describeHealth, isLocalSetup, type HealthTone } from '@agy/shared';
-import { Check, FlaskConical, OctagonAlert, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { describeHealth, isLocalSetup, type HealthTone, type UsageTimeRange } from '@agy/shared';
+import { Check, FlaskConical, OctagonAlert, RefreshCw, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { getOpsHealthSummary } from '../api/client';
+import { getDeepDiveReliability } from '../api/deepDive';
 import { getSeries } from '../api/series';
 import { ConnectionsCard, KeyWarningsCard } from '../components/health/ConnectionCards';
+import { ReliabilityBreakdownCard } from '../components/health/ReliabilityBreakdownCard';
+import { AvailabilityBudgetCard, GatewayLatencyStackCard } from '../components/health/ReliabilityDeepDiveCards';
 import { RequestPathCard } from '../components/health/RequestPathCard';
 import { ServicesCard } from '../components/health/ServicesCard';
 import { HoursCard, RequestTimeCard, ResultsCard, resultsFromSeries, resultsFromSummary, totalOf } from '../components/health/TrafficCards';
@@ -11,13 +14,30 @@ import { formatComponentDetail, serviceInfo } from '../components/health/healthT
 import { formatHumanDateTime } from '../components/finops/finopsFormat';
 import { Card, Grid, Outlook } from '../components/ui/Card';
 import { EmptyArt } from '../components/ui/EmptyArt';
+import { Segmented } from '../components/ui/KpiTabs';
 import { LoadError, Skeleton } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { useLoad } from '../components/ui/useLoad';
 import { useRoute } from '../router';
 import { useSession } from '../session';
+import { cn } from '../utils/cn';
 
 const OUTLOOK_ICON: Record<HealthTone, LucideIcon> = { good: Check, warn: TriangleAlert, bad: OctagonAlert, blue: FlaskConical };
+
+export type HealthWindowId = '1d' | '7d' | '30d';
+
+const HEALTH_WINDOWS: ReadonlyArray<{ id: HealthWindowId; label: string; phrase: string }> = [
+  { id: '1d', label: '24h', phrase: 'last 24 hours' },
+  { id: '7d', label: '7d', phrase: 'last 7 days' },
+  { id: '30d', label: '30d', phrase: 'last 30 days' },
+];
+
+const AUTO_REFRESH_MS = 30_000;
+
+export function parseHealthWindow(raw: string | undefined): HealthWindowId {
+  if (raw === '7d' || raw === '30d') return raw;
+  return '1d';
+}
 
 export function filterHealthComponentsForPosture<T extends { id: string }>(
   components: readonly T[],
@@ -29,16 +49,54 @@ export function filterHealthComponentsForPosture<T extends { id: string }>(
 }
 
 export function SystemHealthPage() {
-  const { can, capabilities, role, tree } = useSession();
+  const { can, capabilities, role, buId, tree } = useSession();
   const { route, setParams } = useRoute();
   const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
+  const windowId = parseHealthWindow(route.params.range);
+  const windowMeta = HEALTH_WINDOWS.find((w) => w.id === windowId) ?? HEALTH_WINDOWS[0];
+
   // "Run checks" asks the services again. Otherwise an answer from the last half minute is good enough.
   const [round, setRound] = useState(0);
-  const summaryLoad = useLoad(`checks:${round}`, () => getOpsHealthSummary(round > 0), 'The checks could not be completed.', true);
+  const [autoRefresh, setAutoRefresh] = useState(false);
+  const [autoTick, setAutoTick] = useState(0);
+
+  useEffect(() => {
+    if (!autoRefresh) return;
+    const timer = window.setInterval(() => {
+      setAutoTick((n) => n + 1);
+    }, AUTO_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh]);
+
+  const isUnit = role === 'bu_admin';
+  const canLoadReliability = can.canViewSystemHealth && role !== 'developer';
+
+  const summaryLoad = useLoad(
+    canLoadReliability ? `checks:${round}:${autoTick}` : null,
+    () => getOpsHealthSummary(round > 0),
+    'The checks could not be completed.',
+    true,
+  );
   const hoursLoad = useLoad(
-    `hours:${round}`,
+    canLoadReliability ? `hours:${round}:${autoTick}` : null,
     (signal) => getSeries(['outcomes_by_hour'], { range: '1d' }, signal),
     'The last 24 hours could not be read.',
+    true,
+  );
+  const reliabilityLoad = useLoad(
+    canLoadReliability
+      ? `reliability:${windowId}:${round}:${autoTick}:${role ?? 'anon'}:${isUnit ? (buId ?? '') : 'org'}`
+      : null,
+    (signal) =>
+      getDeepDiveReliability(
+        {
+          range: windowId as UsageTimeRange,
+          sloTargetPct: 99.9,
+          ...(isUnit && buId ? { scopeType: 'bu', scopeId: buId } : {}),
+        },
+        { signal },
+      ),
+    'Reliability metrics could not be read.',
     true,
   );
 
@@ -46,8 +104,7 @@ export function SystemHealthPage() {
   const timeZone = tree?.organizations[0]?.policy.resetTimezone || 'UTC';
   const checking = summaryLoad.loading;
 
-  // A unit admin sees the hours of their own unit, while the checks and times are for the whole organization.
-  const isUnit = role === 'bu_admin';
+  // A unit admin sees the hours and reliability metrics of their own unit, while checks are for the whole organization.
   const where = isUnit ? ', your unit' : '';
   const hours = hoursLoad.data?.outcomesByHour ?? null;
   const hoursError = hoursLoad.error ?? (hoursLoad.data && !hours ? 'The last 24 hours could not be read.' : null);
@@ -80,7 +137,43 @@ export function SystemHealthPage() {
 
   return (
     <div className="space-y-5" data-testid="system-health-page">
-      <PageBar title="System health" note={summary ? `Checked ${formatHumanDateTime(summary.generatedAt, timeZone)}` : undefined} />
+      <PageBar
+        title="System health"
+        note={summary ? `Checked ${formatHumanDateTime(summary.generatedAt, timeZone)}` : undefined}
+        actions={
+          <>
+            <Segmented
+              label="Availability time window"
+              testId="health-window-switcher"
+              value={windowId}
+              onChange={(next) => setParams({ range: next === '1d' ? undefined : next }, { replace: true })}
+              options={HEALTH_WINDOWS.map((w) => ({ id: w.id, label: w.label, testId: `health-window-${w.id}` }))}
+            />
+            <button
+              type="button"
+              aria-pressed={autoRefresh}
+              data-testid="health-auto-refresh-toggle"
+              onClick={() => setAutoRefresh((v) => !v)}
+              className={cn(
+                'inline-flex min-h-9 items-center gap-1.5 rounded-[10px] border px-3 text-small font-medium transition-colors',
+                autoRefresh
+                  ? 'border-plot bg-accent-subtle text-plot'
+                  : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'size-2 rounded-full',
+                  autoRefresh ? 'animate-pulse bg-[var(--good-fill)]' : 'bg-line-strong',
+                )}
+              />
+              <RefreshCw className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              Auto-refresh 30s
+            </button>
+          </>
+        }
+      />
 
       {summaryLoad.error ? (
         <LoadError what="System health" detail={summaryLoad.error} onRetry={summaryLoad.reload} />
@@ -114,6 +207,27 @@ export function SystemHealthPage() {
             <RequestPathCard summary={summary} requests={requests} isLocal={isLocal} checking={checking} onRunChecks={() => setRound((n) => n + 1)} />
             {!modelGardenMaasOnly ? <KeyWarningsCard summary={summary} timeZone={timeZone} /> : null}
 
+            {canLoadReliability ? (
+              <>
+                <AvailabilityBudgetCard
+                  reliability={reliabilityLoad.data}
+                  loading={reliabilityLoad.loading}
+                  error={reliabilityLoad.error}
+                  onRetry={reliabilityLoad.reload}
+                  windowLabel={windowMeta.phrase}
+                  where={where}
+                />
+                <GatewayLatencyStackCard
+                  reliability={reliabilityLoad.data}
+                  loading={reliabilityLoad.loading}
+                  error={reliabilityLoad.error}
+                  onRetry={reliabilityLoad.reload}
+                  windowLabel={windowMeta.phrase}
+                  where={where}
+                />
+              </>
+            ) : null}
+
             {requests > 0 ? (
               <>
                 <ResultsCard results={results} where={where} />
@@ -133,6 +247,17 @@ export function SystemHealthPage() {
               </Card>
             )}
             <ConnectionsCard summary={summary} />
+
+            {canLoadReliability ? (
+              <ReliabilityBreakdownCard
+                reliability={reliabilityLoad.data}
+                loading={reliabilityLoad.loading}
+                error={reliabilityLoad.error}
+                onRetry={reliabilityLoad.reload}
+                windowLabel={windowMeta.phrase}
+                where={where}
+              />
+            ) : null}
 
             <ServicesCard components={visibleComponents} isLocal={isLocal} timeZone={timeZone} openId={route.params.item ?? null} onOpen={openService} />
           </Grid>

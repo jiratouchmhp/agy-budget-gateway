@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { IdpSourceConfig, ModelCatalogEntry, PaginatedUsersResponse } from '@agy/shared';
 import { Download, Plus, Upload, Users } from 'lucide-react';
-import { buildUsersExportCsvUrl, getIdpSources, getModels, getOpsSettings, getPaginatedUsers } from '../api/client';
+import {
+  buildUsersExportCsvUrl,
+  getAdminKeys,
+  getBrokerDevices,
+  getIdpSources,
+  getModels,
+  getOpsSettings,
+  getPaginatedUsers,
+} from '../api/client';
 import { buildAncestorAllowedModels, type DirectoryPerson } from '../components/budgets/budgetsUtils';
 import { BulkApplyCapDrawer } from '../components/budgets/BulkApplyCapDrawer';
 import { useBudgetUnits } from '../components/budgets/useBudgetTree';
@@ -12,8 +20,9 @@ import { ConfirmPeopleDialog } from '../components/people/ConfirmPeopleDialog';
 import { PeopleBulkBar } from '../components/people/PeopleBulkBar';
 import { PeopleCsvImportDialog } from '../components/people/PeopleCsvImportDialog';
 import { parsePeopleFilters, toPeopleQuery, writeSpendRange } from '../components/people/peopleFilters';
+import { PeopleRiskQuadrantCard } from '../components/people/PeopleRiskQuadrantCard';
 import { PeopleSummary, type PeopleScope } from '../components/people/PeopleSummary';
-import { PeopleTable, type PeopleSelection } from '../components/people/PeopleTable';
+import { PeopleTable, type ClientPosture, type PeopleSelection } from '../components/people/PeopleTable';
 import { PeopleToolbar } from '../components/people/PeopleToolbar';
 import { usePeopleActions } from '../components/people/usePeopleActions';
 import { usePersonMenu } from '../components/people/usePersonMenu';
@@ -60,6 +69,7 @@ export function PeoplePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlyMap<string, DirectoryPerson>>(() => new Map());
+  const [postureByUserId, setPostureByUserId] = useState<ReadonlyMap<string, ClientPosture>>(() => new Map());
   const clearSelection = useCallback(() => setSelected(new Map()), []);
 
   const query = useMemo(() => toPeopleQuery(filters, { buId: scope.buId, teamId: scope.teamId }), [filters, scope]);
@@ -88,6 +98,43 @@ export function PeoplePage() {
       });
     return () => controller.abort();
   }, [query, page, pageSize, version]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const deviceReq = getBrokerDevices(
+      { status: 'active', buId: scope.buId, teamId: scope.teamId, page: 1, pageSize: 100 },
+      { signal: controller.signal },
+    ).catch(() => null);
+    const keyReq = can.canManageDevicesAndKeys
+      ? getAdminKeys({
+          status: 'active',
+          buId: scope.buId,
+          teamId: scope.teamId,
+          page: 1,
+          pageSize: 100,
+        }).catch(() => null)
+      : Promise.resolve(null);
+
+    Promise.all([deviceReq, keyReq]).then(([devicesRes, keysRes]) => {
+      if (controller.signal.aborted) return;
+      const next = new Map<string, ClientPosture>();
+      for (const dev of devicesRes?.items ?? []) {
+        if (dev.status === 'active') next.set(dev.userId, 'device');
+      }
+      for (const key of keysRes?.items ?? []) {
+        if (key.status !== 'active' && key.status !== 'expiring_soon') continue;
+        if (key.authPhase === 'mtls_cert') {
+          next.set(key.userId, 'mtls');
+        } else if (key.authPhase === 'citizen_dpop' || key.authPhase === 'phase2_broker') {
+          if (next.get(key.userId) !== 'mtls') next.set(key.userId, 'device');
+        } else if (!next.has(key.userId)) {
+          next.set(key.userId, 'key');
+        }
+      }
+      setPostureByUserId(next);
+    });
+    return () => controller.abort();
+  }, [scope.buId, scope.teamId, version, can.canManageDevicesAndKeys]);
 
   const refresh = useCallback(
     async (withInbox = true) => {
@@ -212,7 +259,7 @@ export function PeoplePage() {
     return usage;
   }, [org, units, teams]);
 
-  const filtered = Boolean(filters.q || filters.role || filters.spend) || filters.status !== 'all' || (!isTeamManager && Boolean(scopeId));
+  const filtered = Boolean(filters.q || filters.role || filters.spend || filters.dormant) || filters.status !== 'all' || (!isTeamManager && Boolean(scopeId));
   const clearFilters = () =>
     setParams({ q: undefined, role: undefined, status: undefined, scopeType: undefined, scopeId: undefined, spend: undefined }, { replace: true });
 
@@ -248,6 +295,17 @@ export function PeoplePage() {
           onSeeClosest={() => setParams({ status: 'active', action: 'utilization_desc' })}
           canConnect={can.canManageIdentityAndSync}
         />
+
+        {people.length > 0 ? (
+          <PeopleRiskQuadrantCard
+            people={people}
+            onSelectPerson={(p) =>
+              rightsOver(p).canEditCap
+                ? editCap(p)
+                : navigate({ page: 'costs', params: { scopeType: 'user', scopeId: p.userId } })
+            }
+          />
+        ) : null}
 
         <Card flush label="List of people">
           <PeopleToolbar
@@ -328,6 +386,7 @@ export function PeoplePage() {
                 people={people}
                 version={version}
                 capUsageByScopeId={capUsageByScopeId}
+                postureByUserId={postureByUserId}
                 selection={selection}
                 hideTeamColumn={isTeamManager}
                 sort={filters.sort}

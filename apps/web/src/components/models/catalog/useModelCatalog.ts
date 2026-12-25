@@ -1,24 +1,27 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelCatalogEntry, ModelOnboardingReadinessResponse, ModelUsageRow } from '@agy/shared';
 import {
   ApiError,
   deleteModel,
   getModelOnboardingReadiness,
   getModels,
-  getUsageAnalytics,
   promoteModelLifecycle,
   syncModelToGateway,
   updateModel,
 } from '../../../api/client';
 import { useSession } from '../../../session';
 import { pluralize } from '../../../utils/format';
+import { fetchUsageAnalyticsWithPeriod, periodQueryParams } from '../../costs/costsUtils';
 import { useToast } from '../../ToastProvider';
+import type { SelectedPeriod, SelectedScope } from '../../ui/ScopeBar';
 import type { ModelWizardTeamOption } from '../ModelOnboardingWizard';
 import { lifecycleOf, needsVerificationBeforeEnable } from './modelText';
 
 export interface ModelUsage {
   spendUsd: number;
   requests: number;
+  totalTokens: number;
+  effectiveUsdPer1mTokens: number | null;
   spendPct: number;
   requestPct: number;
   cachePct: number | null;
@@ -33,12 +36,18 @@ export interface DowngradeConflict {
   message: string;
 }
 
-/** The models, how much each was used this month, and everything that can be done with one. */
-export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
-  const { can, access, tree } = useSession();
+/** The models, how much each was used in the selected scope/period, and everything that can be done with one. */
+export function useModelCatalog(
+  onNeedsCheck: (modelId: string) => void,
+  scope?: SelectedScope | null,
+  period?: SelectedPeriod | null,
+  onResolvedScopeName?: (name: string | null) => void,
+) {
+  const { can, access, role, tree, treeError } = useSession();
   const { pushToast } = useToast();
   const canManage = can.canManageModelsAndVault;
   const canViewReadiness = canManage || access.role === 'bu_admin';
+  const canViewAnalytics = can.canViewOrgAndFinops && role !== 'developer';
 
   const [models, setModels] = useState<ModelCatalogEntry[] | null>(null);
   const [readiness, setReadiness] = useState<ModelOnboardingReadinessResponse | null>(null);
@@ -46,6 +55,7 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
   const [refreshing, setRefreshing] = useState(false);
   const [usageRows, setUsageRows] = useState<ModelUsageRow[] | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
+  const usageAbortRef = useRef<AbortController | null>(null);
 
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [syncingId, setSyncingId] = useState<string | null>(null);
@@ -72,19 +82,75 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
     }
   }, [canViewReadiness]);
 
+  const scopeType = scope?.scopeType;
+  const scopeId = scope?.scopeId;
+  const range = period?.range;
+  const month = period?.month ?? null;
+  const from = period?.from ?? null;
+  const to = period?.to ?? null;
+  const isCustomRange = period?.isCustomRange ?? false;
+  const periodLabel = period?.label ?? 'This month';
+
   const loadUsage = useCallback(async () => {
+    if (!canViewAnalytics) {
+      setUsageRows([]);
+      setUsageError(null);
+      return;
+    }
+    if (scope === null && !treeError) return;
+    if (scope === null && (role === 'bu_admin' || role === 'team_manager')) return;
+
+    usageAbortRef.current?.abort();
+    const controller = new AbortController();
+    usageAbortRef.current = controller;
     setUsageError(null);
+
     try {
-      setUsageRows((await getUsageAnalytics({ range: 'mtd' })).byModel ?? []);
+      const periodParams = range
+        ? periodQueryParams({ range, month, from, to, isCustomRange, label: periodLabel })
+        : { range: 'mtd' as const };
+      const res = await fetchUsageAnalyticsWithPeriod(
+        {
+          ...(scopeType && scopeId ? { scopeType, scopeId } : {}),
+          ...periodParams,
+        },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      setUsageRows(res.byModel ?? []);
+      if (scopeType === 'user' && res.scope?.scopeName) {
+        onResolvedScopeName?.(res.scope.scopeName);
+      }
     } catch (err) {
+      if (controller.signal.aborted) return;
       setUsageError(err instanceof Error ? err.message : 'Please try again.');
     }
-  }, []);
+  }, [
+    canViewAnalytics,
+    scope,
+    scopeType,
+    scopeId,
+    treeError,
+    role,
+    range,
+    month,
+    from,
+    to,
+    isCustomRange,
+    periodLabel,
+    onResolvedScopeName,
+  ]);
 
   useEffect(() => {
     void reload();
+  }, [reload]);
+
+  useEffect(() => {
     void loadUsage();
-  }, [reload, loadUsage]);
+    return () => {
+      usageAbortRef.current?.abort();
+    };
+  }, [loadUsage]);
 
   const teams = useMemo<ModelWizardTeamOption[]>(
     () =>
@@ -108,6 +174,8 @@ export function useModelCatalog(onNeedsCheck: (modelId: string) => void) {
         {
           spendUsd: r.totalUsd,
           requests: r.requestCount,
+          totalTokens: r.totalTokens,
+          effectiveUsdPer1mTokens: r.totalTokens > 0 ? (r.totalUsd / r.totalTokens) * 1_000_000 : null,
           spendPct: spend > 0 ? (100 * r.totalUsd) / spend : 0,
           requestPct: requests > 0 ? (100 * r.requestCount) / requests : 0,
           cachePct: r.totalInputTokens > 0 ? (100 * r.cachedInputTokens) / r.totalInputTokens : null,

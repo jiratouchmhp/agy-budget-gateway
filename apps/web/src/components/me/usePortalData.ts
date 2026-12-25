@@ -17,6 +17,7 @@ import {
   type PortalMeResponse,
 } from '../../api/client';
 import { useSession } from '../../session';
+import type { PortalPeriod } from './portalPeriod';
 
 export type PersonOption = PaginatedUsersResponse['items'][number];
 
@@ -32,13 +33,14 @@ const isServiceAccount = (userId?: string | null) => Boolean(userId?.startsWith(
  * Everything My usage shows. Admins can look at the page of someone else; when an admin has no profile, the page
  * opens with the person who spent the most.
  */
-export function usePortalData() {
+export function usePortalData(period: PortalPeriod) {
   const { whoAmI } = useSession();
   const me = whoAmI.user;
   const isAdmin = Boolean(whoAmI.authenticated && (me?.role === 'org_admin' || me?.role === 'bu_admin'));
   const isUnitAdmin = me?.role === 'bu_admin';
   /** Signed in through the company's proxy, but without an account in the console yet. */
   const needsEnrollment = Boolean(whoAmI.authenticated && whoAmI.authSource === 'iap' && !me && whoAmI.email);
+  const { portalRange, usageRange, usageMonth } = period;
 
   const [portalMe, setPortalMe] = useState<PortalMeResponse | null>(null);
   const [manifest, setManifest] = useState<SetupManifestResponse | null>(null);
@@ -49,8 +51,10 @@ export function usePortalData() {
   const [usageError, setUsageError] = useState<string | null>(null);
   const [usageTry, setUsageTry] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const shownUserId = useRef<string | null>(null);
+  const loadSeq = useRef(0);
 
   const show = useCallback((next: PortalMeResponse | null) => {
     setPortalMe(next);
@@ -60,58 +64,85 @@ export function usePortalData() {
 
   const load = useCallback(
     async (silent = false, userId?: string) => {
-      if (!silent) setLoading(true);
+      const seq = ++loadSeq.current;
+      const keepVisible = silent || Boolean(shownUserId.current);
+      if (keepVisible) setRefreshing(true);
+      else setLoading(true);
       setError(null);
       const loadPeople = async () => {
         const page = await getPaginatedUsers({ userStatus: 'active', page: 1, pageSize: 20, sortBy: 'spend_desc' }).catch(() => null);
         const items = (page?.items ?? []).filter((p) => !isUnitAdmin || p.role !== 'org_admin');
-        setPeople(items);
+        if (seq === loadSeq.current) setPeople(items);
         return items;
       };
       const showSomeone = async (items: PersonOption[]) => {
-        const chosen = (!isServiceAccount(userId) && items.find((p) => p.userId === userId)) || items[0];
-        show(chosen ? await getPortalMe(chosen.userId) : null);
+        const preferred = userId ?? shownUserId.current ?? undefined;
+        const chosen = (!isServiceAccount(preferred) && items.find((p) => p.userId === preferred)) || items[0];
+        const next = chosen ? await getPortalMe({ userId: chosen.userId, range: portalRange }) : null;
+        if (seq === loadSeq.current) show(next);
       };
       try {
         void getSetupManifest()
-          .then(setManifest)
+          .then((m) => {
+            if (seq === loadSeq.current) setManifest(m);
+          })
           .catch(() => null);
         if (needsEnrollment) {
-          setTeams(await getAuthTeams().catch(() => []));
-          show(null);
+          const nextTeams = await getAuthTeams().catch(() => []);
+          if (seq === loadSeq.current) {
+            setTeams(nextTeams);
+            show(null);
+          }
           return;
         }
-        const target = userId || me?.userId;
+        const preserved = isAdmin ? shownUserId.current : null;
+        const target = userId || preserved || me?.userId;
         const peopleSoon = isAdmin ? loadPeople() : null;
-        if (peopleSoon && (isServiceAccount(me?.userId) || isServiceAccount(target))) {
+        if (peopleSoon && (isServiceAccount(target) || (!userId && !shownUserId.current && isServiceAccount(me?.userId)))) {
           await showSomeone(await peopleSoon);
           return;
         }
         try {
-          show(await getPortalMe(isServiceAccount(target) ? undefined : target));
+          const next = await getPortalMe({
+            userId: isServiceAccount(target) ? undefined : target,
+            range: portalRange,
+          });
+          if (seq === loadSeq.current) show(next);
         } catch (err) {
           if (!peopleSoon || !isMissingProfile(err)) throw err;
           await showSomeone(await peopleSoon);
         }
       } catch (err) {
+        if (seq !== loadSeq.current) return;
         if (isMissingProfile(err)) show(null);
         else setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (seq === loadSeq.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [isAdmin, isUnitAdmin, needsEnrollment, me?.userId, show],
+    [isAdmin, isUnitAdmin, needsEnrollment, me?.userId, portalRange, show],
   );
 
   useEffect(() => {
-    void load();
+    void load(Boolean(shownUserId.current), shownUserId.current ?? undefined);
   }, [load]);
 
   const selectPerson = useCallback(
     async (userId: string) => {
-      if (userId && userId !== shownUserId.current) show(await getPortalMe(userId));
+      if (!userId || userId === shownUserId.current) return;
+      const seq = ++loadSeq.current;
+      setRefreshing(true);
+      try {
+        const next = await getPortalMe({ userId, range: portalRange });
+        if (seq === loadSeq.current) show(next);
+      } finally {
+        if (seq === loadSeq.current) setRefreshing(false);
+      }
     },
-    [show],
+    [portalRange, show],
   );
 
   const activeUserId = portalMe?.user.userId ?? '';
@@ -120,11 +151,14 @@ export function usePortalData() {
     setUsageError(null);
     if (!activeUserId) return;
     const controller = new AbortController();
-    getUsageAnalytics({ scopeType: 'user', scopeId: activeUserId, range: 'mtd' }, { signal: controller.signal })
+    getUsageAnalytics(
+      { scopeType: 'user', scopeId: activeUserId, range: usageRange, month: usageMonth },
+      { signal: controller.signal },
+    )
       .then((res) => !controller.signal.aborted && setUsage(res))
       .catch((err) => !controller.signal.aborted && setUsageError(err instanceof Error ? err.message : String(err)));
     return () => controller.abort();
-  }, [activeUserId, usageTry]);
+  }, [activeUserId, usageRange, usageMonth, usageTry]);
 
   const refreshKeys = useCallback(async () => {
     if (!activeUserId || isServiceAccount(activeUserId)) return;
@@ -145,6 +179,7 @@ export function usePortalData() {
     usageError,
     retryUsage: () => setUsageTry((n) => n + 1),
     loading,
+    refreshing,
     error,
     load,
     selectPerson,

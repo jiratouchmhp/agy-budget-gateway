@@ -9,9 +9,11 @@ import {
   type ToolAnalyticsParams,
   type UsageAnalyticsParams,
 } from '../api/client';
+import { getDeepDiveCohorts, getToolDeepDiveDiagnostics } from '../api/deepDive';
 import { getSeries } from '../api/series';
 import type { ActiveWindow } from '../components/adoption/activeWindow';
 import { PeopleView } from '../components/adoption/PeopleView';
+import { toServerChildSort, type ChildTableSort } from '../components/adoption/ScopeTableCard';
 import { ToolsView, type ToolSort } from '../components/adoption/ToolsView';
 import { getTodayDateKeyInTz } from '../components/finops/finopsFormat';
 import { useRequest } from '../components/finops/useRequest';
@@ -24,13 +26,13 @@ import { useRoute } from '../router';
 import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
-export type ChildSort = NonNullable<UsageAnalyticsParams['childSort']>;
+export type ChildSort = ChildTableSort;
 
 const SOURCES: readonly string[] = ['gateway_wire', 'client_otlp'] satisfies ToolTelemetrySource[];
 
 export function AdoptionPage() {
   const { route, navigate, setParams } = useRoute();
-  const { access, can } = useSession();
+  const { access, can, role } = useSession();
   const scope = useScope();
   const period = usePeriod();
   const scopeType = scope?.scopeType;
@@ -41,13 +43,16 @@ export function AdoptionPage() {
   const to = period.isCustomRange ? (period.to ?? undefined) : undefined;
   const views = useMemo(() => allowedViews('adoption', access), [access]);
   const tools = resolveActiveView(route, views, 'people') === 'tools';
+  const canDeepDive = can.canViewOrgAndFinops && role !== 'developer';
 
   // Search and filters live in the address. The order and the page of a table do not.
   const search = route.params.q ?? '';
   const category = route.params.kind && route.params.kind in TOOL_CATEGORY_LABELS ? (route.params.kind as ToolCategory) : 'all';
   const source = route.params.source && SOURCES.includes(route.params.source) ? (route.params.source as ToolTelemetrySource) : 'all';
-  const [childSort, setChildSort] = useState<ChildSort>('spend_desc');
+  const [childSort, setChildSort] = useState<ChildTableSort>('spend_desc');
   const [toolSort, setToolSort] = useState<ToolSort>('invocations_desc');
+  const [cohortGranularity, setCohortGranularity] = useState<'week' | 'month'>('week');
+  const [seatPriceUsd, setSeatPriceUsd] = useState<number | null>(null);
   const [pageSize, setPageSize] = useState(25);
   const listKey = JSON.stringify([tools, scopeType, scopeId, range, month, from, to, search, category, source, childSort, toolSort, pageSize]);
   const [paging, setPaging] = useState({ listKey, page: 1 });
@@ -63,9 +68,27 @@ export function AdoptionPage() {
   const people = !tools && scopeId ? scopeId : null;
   const group = scopeType === 'user' ? null : people;
 
-  const usageQuery: UsageAnalyticsParams = { ...base, childSearch: search || undefined, childSort, childPage: page, childPageSize: pageSize };
+  const usageQuery: UsageAnalyticsParams = {
+    ...base,
+    childSearch: search || undefined,
+    childSort: toServerChildSort(childSort),
+    childPage: page,
+    childPageSize: pageSize,
+  };
   const usage = useRequest(people && JSON.stringify(usageQuery), (signal) => getUsageAnalytics(usageQuery, { signal }));
   const efficiency = useRequest(people && JSON.stringify(base), (signal) => getFinOpsEfficiency(base, { signal }));
+  const cohorts = useRequest(
+    group && canDeepDive ? JSON.stringify([base, cohortGranularity, seatPriceUsd]) : null,
+    (signal) =>
+      getDeepDiveCohorts(
+        {
+          ...base,
+          granularity: cohortGranularity,
+          seatPriceUsd: seatPriceUsd ?? undefined,
+        },
+        { signal },
+      ),
+  );
 
   const lastDay = usage.data?.dailySeries?.[usage.data.dailySeries.length - 1]?.date;
   const isPastPeriod = Boolean(
@@ -108,6 +131,10 @@ export function AdoptionPage() {
   };
   const toolKey = tools && scopeId ? JSON.stringify([toolQuery, page, pageSize]) : null;
   const toolUse = useRequest(toolKey, (signal) => getToolUsageAnalytics({ ...toolQuery, page, pageSize }, { signal }));
+  const toolDiagnostics = useRequest(
+    tools && scopeId && canDeepDive ? JSON.stringify(base) : null,
+    (signal) => getToolDeepDiveDiagnostics(base, { signal }),
+  );
 
   const exportItems = useMemo<MenuItem[]>(() => {
     if (!scopeType || !scopeId) return [];
@@ -169,6 +196,7 @@ export function AdoptionPage() {
         <div aria-busy={toolUse.loading} className={toolUse.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
           <ToolsView
             data={toolUse.data}
+            diagnostics={toolDiagnostics}
             category={category}
             source={source}
             search={search}
@@ -189,6 +217,11 @@ export function AdoptionPage() {
             last7={last7}
             last28={last28}
             spread={spread}
+            cohorts={cohorts}
+            cohortGranularity={cohortGranularity}
+            onCohortGranularity={setCohortGranularity}
+            seatPriceUsd={seatPriceUsd}
+            onSeatPriceChange={setSeatPriceUsd}
             table={{
               search,
               onSearch: (q) => setParams({ q: q || undefined }),

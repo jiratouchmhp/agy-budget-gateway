@@ -8,11 +8,19 @@ import { readLaptopConnection } from '../components/me/connect/connection';
 import { EnrollCard } from '../components/me/EnrollCard';
 import { makeMyFormat } from '../components/me/format';
 import { MyDevicesCard } from '../components/me/MyDevicesCard';
+import { MyEfficiencyCard } from '../components/me/MyEfficiencyCard';
 import { MyGauges } from '../components/me/MyGauges';
 import { readMyLimits } from '../components/me/myLimits';
 import { MyOutlook } from '../components/me/MyOutlook';
+import { MyRunningTotalCard } from '../components/me/MyRunningTotalCard';
 import { MyDaysCard, MyModelsCard, MyTokensCard } from '../components/me/MySpendCards';
 import { MyTipsCard } from '../components/me/MyTipsCard';
+import {
+  getPortalRangeOptions,
+  portalPeriodToRouteParams,
+  recentPortalMonths,
+  resolvePortalPeriod,
+} from '../components/me/portalPeriod';
 import { RecentRequestsCard, modelNames } from '../components/me/RecentRequestsCard';
 import { limitingBudget, myTopUpTarget, topUpFromAddress } from '../components/me/topUpTargets';
 import { usePortalData } from '../components/me/usePortalData';
@@ -22,6 +30,7 @@ import { Grid } from '../components/ui/Card';
 import { EmptyArt } from '../components/ui/EmptyArt';
 import { LoadError, Skeleton } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
+import { PeriodPicker } from '../components/ui/PeriodPicker';
 import { UiWords } from '../components/ui/words';
 import { PortalLocaleToggle, fill, formatNextMonthlyResetDate, usePortalLocale } from '../i18n/portalCopy';
 import { useRoute } from '../router';
@@ -34,7 +43,15 @@ export function DeveloperPortalPage() {
   const { pushToast } = useToast();
   const { locale, setLocale, copy } = usePortalLocale();
   const tp = copy.portal;
-  const data = usePortalData();
+
+  const period = useMemo(
+    () => resolvePortalPeriod({ range: route.params.range, month: route.params.month }, locale),
+    [route.params.range, route.params.month, locale],
+  );
+  const rangeOptions = useMemo(() => getPortalRangeOptions(locale), [locale]);
+  const pastMonths = useMemo(() => recentPortalMonths(6), []);
+
+  const data = usePortalData(period);
   const { portalMe: me, usage, manifest, load } = data;
   const [topUp, setTopUp] = useState<TopUpDrawerTarget | null>(null);
 
@@ -111,17 +128,35 @@ export function DeveloperPortalPage() {
     ) : null;
     /** Someone who has not started yet needs the laptop first and the charts later. */
     const isNew = activeDevices === 0 && requests.length === 0;
+    const activePeriodRange = me.periodRange ?? period.portalRange;
+
     return (
       <div key={user.userId} className="space-y-[18px]">
         <MyOutlook {...shared} me={me} limits={limits} reset={reset} />
         <MyGauges {...shared} limits={limits} />
         <Grid>
           {isNew ? connect : null}
+          <MyRunningTotalCard
+            {...shared}
+            runningTotal={me.runningTotal}
+            periodRange={activePeriodRange}
+            periodLabel={period.label}
+            policy={user.policy}
+          />
           <MyDaysCard {...shared} days={coaching?.dailyBurn14d ?? []} />
           <MyModelsCard {...shared} models={coaching?.topModels ?? []} allowed={me.effectiveAllowedModels ?? []} />
+          <MyEfficiencyCard
+            {...shared}
+            cacheHitSeries={me.cacheHitSeries}
+            teamAvgCacheHitPct={coaching?.teamAvgCacheHitPct}
+            personalCacheHitRatePct={coaching?.personalCacheHitRatePct}
+            byRepo={me.byRepo}
+            byWorkflow={me.byWorkflow}
+            isCurrentPeriod={period.isCurrentMonth || period.portalRange === '7d' || period.portalRange === '14d' || period.portalRange === '30d'}
+          />
           <MyTokensCard {...shared} usage={usage} error={data.usageError} onRetry={data.retryUsage} coaching={coaching} policy={user.policy} />
           <MyTipsCard {...shared} coaching={coaching} />
-          <RecentRequestsCard {...shared} requests={requests} names={modelNames(me)} />
+          <RecentRequestsCard {...shared} requests={requests} names={modelNames(me)} role={role} />
           <BudgetRequestsCard {...shared} requests={me.recentTopups ?? []} />
           {canConnect ? (
             <MyDevicesCard
@@ -130,6 +165,7 @@ export function DeveloperPortalPage() {
               initial={devices}
               max={me.maxDevicesPerUser ?? capabilities.maxDevicesPerUser ?? 2}
               canDisconnect={role !== 'finops_viewer' && role !== 'security_auditor'}
+              telemetryHealth={me.telemetryHealth}
               onChanged={() => void load(true, user.userId)}
             />
           ) : null}
@@ -172,6 +208,18 @@ export function DeveloperPortalPage() {
                         pushToast({ variant: 'error', title: tp.toastSwitchFailed, description: err instanceof Error ? err.message : tp.toastTryAgain }),
                       )
                     }
+                  />
+                </div>
+              ) : null}
+              {me ? (
+                <div data-testid="portal-period-picker" className="shrink-0">
+                  <PeriodPicker
+                    value={period.portalRange}
+                    label={period.label}
+                    ranges={rangeOptions}
+                    months={pastMonths}
+                    align="right"
+                    onChange={(next) => setParams(portalPeriodToRouteParams(next), { replace: false })}
                   />
                 </div>
               ) : null}

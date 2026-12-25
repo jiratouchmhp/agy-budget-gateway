@@ -83,15 +83,18 @@ export interface PeopleFilters {
   status: PeopleStatusFilter;
   sort: PeopleSort;
   spend: SpendRange | null;
+  dormant: boolean;
 }
 
 export function parsePeopleFilters(params: RouteParams): PeopleFilters {
+  const isDormant = (params.spend ?? '').trim().toLowerCase() === 'dormant';
   return {
     q: params.q ?? '',
     role: ROLE_OPTIONS.find((o) => o.id === params.role)?.id ?? '',
     status: parseStatus(params.status),
     sort: SORT_OPTIONS.find((o) => o.id === params.action)?.id ?? 'spend_desc',
-    spend: parseSpendRange(params.spend),
+    spend: isDormant ? null : parseSpendRange(params.spend),
+    dormant: isDormant,
   };
 }
 
@@ -113,9 +116,10 @@ export function toPeopleQuery(filters: PeopleFilters, scope: { buId?: string; te
     ...scope,
     role: filters.role || undefined,
     ...STATUS_QUERY[filters.status],
+    // Dormant ($0) uses [0, 0.0000005) since server maxSpendUsd is exclusive (>=).
     // Someone without spend is on none of the dots, so an open start still means "some spend".
-    minSpendUsd: filters.spend ? (filters.spend.fromUsd ?? 0.0000001) : undefined,
-    maxSpendUsd: filters.spend?.toUsd ?? undefined,
+    minSpendUsd: filters.dormant ? 0 : filters.spend ? (filters.spend.fromUsd ?? 0.0000001) : undefined,
+    maxSpendUsd: filters.dormant ? 0.0000005 : (filters.spend?.toUsd ?? undefined),
     sortBy: filters.sort,
   };
 }

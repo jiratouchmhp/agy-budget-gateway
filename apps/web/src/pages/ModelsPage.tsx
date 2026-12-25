@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, Sparkles } from 'lucide-react';
 import { ModelCatalog } from '../components/models/ModelCatalog';
 import { ModelGardenBrowser } from '../components/models/ModelGardenBrowser';
@@ -6,6 +6,7 @@ import { ModelTest } from '../components/models/ModelTest';
 import { ProviderKeys } from '../components/models/ProviderKeys';
 import { ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
+import { useScope } from '../components/ui/ScopeBar';
 import { Link, useRoute } from '../router';
 import { activeView, allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
@@ -13,6 +14,7 @@ import { useSession } from '../session';
 export function ModelsPage() {
   const { route, navigate } = useRoute();
   const { access, can, capabilities } = useSession();
+  const scope = useScope();
   const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const rawView = activeView(route) ?? 'catalog';
   const views = useMemo(
@@ -21,6 +23,17 @@ export function ModelsPage() {
   );
   const effectiveView = resolveActiveView(route, views, 'catalog');
   const [adding, setAdding] = useState<'model' | 'key' | null>(null);
+  const [resolvedScopeName, setResolvedScopeName] = useState<string | null>(null);
+
+  const handleResolvedScopeName = useCallback((name: string | null) => {
+    setResolvedScopeName(name);
+  }, []);
+
+  useEffect(() => {
+    if (scope?.scopeType !== 'user') {
+      setResolvedScopeName(null);
+    }
+  }, [scope?.scopeType, scope?.scopeId]);
 
   useEffect(() => {
     if (rawView === 'credentials' && modelGardenMaasOnly) {
@@ -73,6 +86,8 @@ export function ModelsPage() {
     <div className="space-y-[18px]" data-testid="models-page">
       <PageBar
         title="Models"
+        scope={effectiveView === 'catalog' ? 'all' : 'none'}
+        scopeLabel={resolvedScopeName ?? undefined}
         actions={
           effectiveView === 'catalog'
             ? catalogActions
@@ -98,6 +113,7 @@ export function ModelsPage() {
         <ModelCatalog
           wizardOpen={adding === 'model'}
           onWizardOpenChange={(open) => setAdding(open ? 'model' : null)}
+          onResolvedScopeName={handleResolvedScopeName}
         />
       )}
     </div>

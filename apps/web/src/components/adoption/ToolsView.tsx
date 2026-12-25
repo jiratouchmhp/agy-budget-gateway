@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useCallback, useState, type ReactNode } from 'react';
 import {
   describeClients,
   describeMcpServers,
@@ -7,24 +7,39 @@ import {
   formatClientSurfaceLabel,
   formatToolCategoryLabel,
   type ToolCategory,
+  type ToolDeepDiveDiagnosticsResponse,
   type ToolLeaderboardRow,
+  type ToolRetryLoopRow,
   type ToolTelemetrySource,
 } from '@agy/shared';
 import { MonitorSmartphone, Plug, SquareTerminal, TriangleAlert, Wrench, Zap } from 'lucide-react';
-import type { ExtendedToolUsageAnalyticsResponse } from '../../api/client';
+import { getToolLogsPage, type ExtendedToolUsageAnalyticsResponse } from '../../api/client';
+import { getDeepDiveSessions } from '../../api/deepDive';
 import { Link } from '../../router';
 import { canOpenPage, type RouteParams } from '../../routes';
 import { useSession } from '../../session';
 import { formatLatency, formatShortDate, formatTokens } from '../../utils/format';
 import { getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Figure, KeyList } from '../finops/parts';
+import type { Request } from '../finops/useRequest';
+import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
 import { BarList, Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { EmptyArt } from '../ui/EmptyArt';
 import { KpiTabs, Segmented, type KpiItem } from '../ui/KpiTabs';
-import { linkClass } from '../ui/Page';
+import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { ColumnChart, DonutChart, TrendChart, formatCount, formatMoney, formatPercentWhole } from '../viz';
+import { TelemetryCoverageCard } from './TelemetryCoverageCard';
+import {
+  McpReliabilityQuadrantCard,
+  ModelToolMatrixCard,
+  ProgrammingLanguageCard,
+  SchemaBloatCard,
+  ToolErrorParetoCard,
+  ToolRetryLoopsCard,
+  TurnTerminationCard,
+} from './ToolDiagnosticsCards';
 import { ToolTableCard } from './ToolTableCard';
 import { TOOL_KINDS, toolColor } from './toolKinds';
 
@@ -387,6 +402,7 @@ function ClientsCard({ data, settingsLink }: { data: Data; settingsLink?: ReactN
 /** What agents do with tools, which ones fail, and where they run. */
 export function ToolsView(props: {
   data: Data;
+  diagnostics?: Request<ToolDeepDiveDiagnosticsResponse>;
   category: 'all' | ToolCategory;
   source: 'all' | ToolTelemetrySource;
   search: string;
@@ -398,8 +414,8 @@ export function ToolsView(props: {
   onPage: (page: number) => void;
   onPageSize: (size: number) => void;
 }) {
-  const { data, category, source, search, onFilter } = props;
-  const { access } = useSession();
+  const { data, diagnostics, category, source, search, onFilter } = props;
+  const { access, can } = useSession();
   const { coverage } = data;
   const maySet = canOpenPage('settings', access);
   const settings = (
@@ -408,11 +424,69 @@ export function ToolsView(props: {
     </Link>
   );
 
+  const [activeTraceId, setActiveTraceId] = useState<string | null>(null);
+  const [inspectingKey, setInspectingKey] = useState<string | null>(null);
+  const [inspectNotice, setInspectNotice] = useState<string | null>(null);
+
+  const handleInspectLoop = useCallback(
+    async (row: ToolRetryLoopRow) => {
+      const key = `${row.conversationId}:${row.toolName}`;
+      setInspectingKey(key);
+      setInspectNotice(null);
+      try {
+        if (can.canViewFinopsAndToolAudit) {
+          const logs = await getToolLogsPage({
+            userId: row.userId,
+            search: row.toolName,
+            from: row.firstTs,
+            to: row.lastTs,
+            page: 1,
+            pageSize: 10,
+          });
+          const withTrace = logs.items.find((ev) => Boolean(ev.traceId));
+          if (withTrace?.traceId) {
+            setActiveTraceId(withTrace.traceId);
+            return;
+          }
+        }
+        if (can.canViewOrgAndFinops && row.userId) {
+          const sessions = await getDeepDiveSessions({
+            scopeType: 'user',
+            scopeId: row.userId,
+            search: row.conversationId,
+            page: 1,
+            pageSize: 5,
+          });
+          const matched =
+            sessions.items.find((s) => s.conversationId === row.conversationId && s.sampleTraceId) ??
+            sessions.items.find((s) => Boolean(s.sampleTraceId));
+          if (matched?.sampleTraceId) {
+            setActiveTraceId(matched.sampleTraceId);
+            return;
+          }
+        }
+        setInspectNotice(
+          `No recorded trace timeline was found for ${row.toolName} in conversation ${row.conversationId}.`,
+        );
+      } catch {
+        setInspectNotice(
+          `Unable to load trace timeline for ${row.toolName} right now. Try again in a moment.`,
+        );
+      } finally {
+        setInspectingKey(null);
+      }
+    },
+    [can.canViewFinopsAndToolAudit, can.canViewOrgAndFinops],
+  );
+
   if (data.summary.totalInvocations <= 0) {
     const filtered = category !== 'all' || source !== 'all' || search !== '';
     return (
       <div data-testid="adoption-tools-empty">
         <Grid>
+          {diagnostics?.data ? (
+            <TelemetryCoverageCard coverage={diagnostics.data.coverage} loading={diagnostics.loading} />
+          ) : null}
           <Card label="Tools">
             <EmptyArt
               scene={filtered ? 'search' : 'chart'}
@@ -434,6 +508,8 @@ export function ToolsView(props: {
     );
   }
 
+  const diag = diagnostics?.data ?? null;
+
   return (
     <div data-testid="adoption-tools-view">
       {coverage.truncated ? (
@@ -442,13 +518,66 @@ export function ToolsView(props: {
         </p>
       ) : null}
       <Grid>
+        {diag ? (
+          <TelemetryCoverageCard coverage={diag.coverage} loading={diagnostics?.loading} />
+        ) : diagnostics?.loading ? (
+          <Card span={12} label="Client telemetry fleet coverage">
+            <Skeleton className="h-[118px] w-full" />
+          </Card>
+        ) : null}
+
         <DailyCard data={data} />
         <MixCard data={data} category={category} onFilter={onFilter} />
         <RankCard data={data} />
         <McpCard data={data} />
         <ClientsCard data={data} settingsLink={maySet ? settings : undefined} />
+
+        {diagnostics?.error && !diag ? (
+          <Card span={12} title="Deep-dive tool diagnostics">
+            <LoadError
+              what="Tool diagnostics"
+              detail={diagnostics.error}
+              onRetry={diagnostics.reload}
+            />
+          </Card>
+        ) : diag ? (
+          <>
+            <McpReliabilityQuadrantCard
+              points={diag.mcpQuadrant}
+              span={7}
+              onSelectServer={(server) => onFilter({ q: server })}
+            />
+            <ToolErrorParetoCard rows={diag.toolErrorCodes} span={5} />
+            <SchemaBloatCard
+              schemaBloat={diag.schemaBloat}
+              mcpQuadrant={diag.mcpQuadrant}
+              topTools={data.topTools}
+            />
+            <ToolRetryLoopsCard
+              rows={diag.retryLoops}
+              inspectingConversationId={inspectingKey}
+              inspectNotice={inspectNotice}
+              onInspectLoop={handleInspectLoop}
+            />
+            <ProgrammingLanguageCard rows={diag.languageUsage} span={6} />
+            <TurnTerminationCard rows={diag.terminationReasons} span={6} />
+            <ModelToolMatrixCard cells={diag.modelToolMatrix} span={12} />
+          </>
+        ) : diagnostics?.loading ? (
+          <>
+            <Card span={7} label="Loading MCP server quadrant">
+              <Skeleton className="h-[300px] w-full" />
+            </Card>
+            <Card span={5} label="Loading tool failure causes">
+              <Skeleton className="h-[300px] w-full" />
+            </Card>
+          </>
+        ) : null}
+
         <ToolTableCard {...props} />
       </Grid>
+
+      <TraceWaterfallDrawer traceId={activeTraceId} onClose={() => setActiveTraceId(null)} />
     </div>
   );
 }

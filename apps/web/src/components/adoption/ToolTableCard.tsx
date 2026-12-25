@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { formatToolCategoryLabel, type ToolCategory, type ToolTelemetrySource } from '@agy/shared';
 import { Table2 } from 'lucide-react';
 import type { ExtendedToolUsageAnalyticsResponse } from '../../api/client';
@@ -19,6 +19,22 @@ import { toolColor } from './toolKinds';
 
 type By = 'tools' | 'mcp' | 'scope';
 
+export type McpTableSort =
+  | 'invocations_desc'
+  | 'error_rate_desc'
+  | 'latency_desc'
+  | 'tokens_desc'
+  | 'spend_desc'
+  | 'name_asc';
+
+export type ScopeToolSort =
+  | 'invocations_desc'
+  | 'mcp_desc'
+  | 'error_rate_desc'
+  | 'spend_desc'
+  | 'users_desc'
+  | 'name_asc';
+
 const num = (n: number) => n.toLocaleString('en-US');
 const right = 'text-right whitespace-nowrap font-mono-tabular';
 
@@ -27,7 +43,7 @@ function Rate({ pct, calls }: { pct: number; calls: number }) {
   return <span className={cn(pct >= 15 ? 'font-medium text-bad' : pct >= 7.5 ? 'font-medium text-hot' : 'text-mid')}>{formatPercent(pct)}</span>;
 }
 
-/** Every tool, server and unit with its figures. Tools are paged by the server. */
+/** Every tool, server and unit with its figures. Tools are server-paged; MCP servers and scopes support sorting and pagination. */
 export function ToolTableCard({
   data,
   category,
@@ -55,6 +71,83 @@ export function ToolTableCard({
 }) {
   const { can } = useSession();
   const [by, setBy] = useState<By>('tools');
+  const [mcpSort, setMcpSort] = useState<McpTableSort>('invocations_desc');
+  const [scopeSort, setScopeSort] = useState<ScopeToolSort>('invocations_desc');
+  const [subPaging, setSubPaging] = useState({ key: '', page: 1, pageSize: 15 });
+
+  const qLower = search.trim().toLowerCase();
+
+  const sortedMcp = useMemo(() => {
+    const list = data.mcpServers.filter((m) => {
+      if (!qLower) return true;
+      return (
+        m.mcpServer.toLowerCase().includes(qLower) ||
+        m.topTools.some((t) => t.toLowerCase().includes(qLower))
+      );
+    });
+    return [...list].sort((a, b) => {
+      switch (mcpSort) {
+        case 'error_rate_desc':
+          return b.errorRatePct - a.errorRatePct || b.invocations - a.invocations;
+        case 'latency_desc':
+          return (b.p95DurationMs ?? -1) - (a.p95DurationMs ?? -1) || b.invocations - a.invocations;
+        case 'tokens_desc':
+          return b.resultEstTokens - a.resultEstTokens || b.invocations - a.invocations;
+        case 'spend_desc':
+          return b.attributedUsd - a.attributedUsd || b.invocations - a.invocations;
+        case 'name_asc':
+          return a.mcpServer.localeCompare(b.mcpServer);
+        case 'invocations_desc':
+        default:
+          return b.invocations - a.invocations || b.attributedUsd - a.attributedUsd;
+      }
+    });
+  }, [data.mcpServers, qLower, mcpSort]);
+
+  const sortedScope = useMemo(() => {
+    const list = data.byScope.filter((s) => {
+      if (!qLower) return true;
+      return (
+        s.scopeName.toLowerCase().includes(qLower) ||
+        (s.subtitle?.toLowerCase().includes(qLower) ?? false) ||
+        (s.topTool?.toLowerCase().includes(qLower) ?? false)
+      );
+    });
+    return [...list].sort((a, b) => {
+      switch (scopeSort) {
+        case 'mcp_desc':
+          return b.mcpInvocations - a.mcpInvocations || b.invocations - a.invocations;
+        case 'error_rate_desc':
+          return b.errorRatePct - a.errorRatePct || b.invocations - a.invocations;
+        case 'spend_desc':
+          return b.attributedUsd - a.attributedUsd || b.invocations - a.invocations;
+        case 'users_desc':
+          return b.uniqueUsers - a.uniqueUsers || b.invocations - a.invocations;
+        case 'name_asc':
+          return a.scopeName.localeCompare(b.scopeName);
+        case 'invocations_desc':
+        default:
+          return b.invocations - a.invocations || b.attributedUsd - a.attributedUsd;
+      }
+    });
+  }, [data.byScope, qLower, scopeSort]);
+
+  const subKey = `${by}|${qLower}|${by === 'mcp' ? mcpSort : scopeSort}|${subPaging.pageSize}`;
+  const subPage = subPaging.key === subKey ? subPaging.page : 1;
+  const subPageSize = subPaging.pageSize;
+  const setSubPage = (nextPage: number) =>
+    setSubPaging((prev) => ({ ...prev, key: subKey, page: nextPage }));
+  const setSubPageSize = (nextSize: number) =>
+    setSubPaging({ key: `${by}|${qLower}|${by === 'mcp' ? mcpSort : scopeSort}|${nextSize}`, page: 1, pageSize: nextSize });
+
+  const mcpTotalPages = Math.max(1, Math.ceil(sortedMcp.length / subPageSize));
+  const safeMcpPage = Math.min(subPage, mcpTotalPages);
+  const pagedMcp = sortedMcp.slice((safeMcpPage - 1) * subPageSize, safeMcpPage * subPageSize);
+
+  const scopeTotalPages = Math.max(1, Math.ceil(sortedScope.length / subPageSize));
+  const safeScopePage = Math.min(subPage, scopeTotalPages);
+  const pagedScope = sortedScope.slice((safeScopePage - 1) * subPageSize, safeScopePage * subPageSize);
+
   const { totalTools, totalPages } = data.tablePagination;
   const scopeTabLabel = data.scope.scopeType === 'team' ? 'People' : data.scope.scopeType === 'bu' ? 'Teams' : 'Units';
   const none = (text: string, columns: number) => (
@@ -78,16 +171,18 @@ export function ToolTableCard({
           </Link>
         ) : undefined
       }
+      testId="tools-all-figures-card"
     >
       <div className="flex flex-wrap items-center justify-between gap-2.5 px-[18px] pb-3.5">
         <Segmented
           label="Group by"
+          testId="tools-table-tab"
           value={by}
           onChange={setBy}
           options={[
             { id: 'tools', label: 'Tools', count: totalTools },
-            { id: 'mcp', label: 'MCP servers', count: data.mcpServers.length },
-            { id: 'scope', label: scopeTabLabel, count: data.byScope.length },
+            { id: 'mcp', label: 'MCP servers', count: sortedMcp.length },
+            { id: 'scope', label: scopeTabLabel, count: sortedScope.length },
           ]}
         />
         <div className="flex flex-wrap items-center gap-2">
@@ -103,14 +198,32 @@ export function ToolTableCard({
             <option value="client_otlp">Reported by editors</option>
           </select>
           {by === 'tools' ? (
-            <select aria-label="Sort tools" value={sort} onChange={(e) => onSort(e.target.value as ToolSort)} className="ledger-input !w-auto">
+            <select aria-label="Sort tools" data-testid="tools-table-sort" value={sort} onChange={(e) => onSort(e.target.value as ToolSort)} className="ledger-input !w-auto">
               <option value="invocations_desc">Most called</option>
               <option value="spend_desc">Highest spend</option>
               <option value="error_rate_desc">Highest failure rate</option>
               <option value="latency_desc">Slowest runs</option>
               <option value="name_asc">Name (A–Z)</option>
             </select>
-          ) : null}
+          ) : by === 'mcp' ? (
+            <select aria-label="Sort MCP servers" data-testid="tools-mcp-sort" value={mcpSort} onChange={(e) => setMcpSort(e.target.value as McpTableSort)} className="ledger-input !w-auto">
+              <option value="invocations_desc">Most called</option>
+              <option value="error_rate_desc">Highest failure rate</option>
+              <option value="latency_desc">Slowest runs</option>
+              <option value="tokens_desc">Most returned tokens</option>
+              <option value="spend_desc">Highest spend</option>
+              <option value="name_asc">Name (A–Z)</option>
+            </select>
+          ) : (
+            <select aria-label={`Sort ${scopeTabLabel.toLowerCase()}`} data-testid="tools-scope-sort" value={scopeSort} onChange={(e) => setScopeSort(e.target.value as ScopeToolSort)} className="ledger-input !w-auto">
+              <option value="invocations_desc">Most called</option>
+              <option value="mcp_desc">Most MCP calls</option>
+              <option value="error_rate_desc">Highest failure rate</option>
+              <option value="spend_desc">Highest spend</option>
+              <option value="users_desc">Most people</option>
+              <option value="name_asc">Name (A–Z)</option>
+            </select>
+          )}
         </div>
       </div>
 
@@ -122,6 +235,26 @@ export function ToolTableCard({
         footer={
           by === 'tools' && totalTools > pageSize ? (
             <PaginationBar page={page} pageSize={pageSize} total={totalTools} totalPages={totalPages} onPageChange={onPage} onPageSizeChange={onPageSize} itemLabel="tools" />
+          ) : by === 'mcp' && sortedMcp.length > subPageSize ? (
+            <PaginationBar
+              page={safeMcpPage}
+              pageSize={subPageSize}
+              total={sortedMcp.length}
+              totalPages={mcpTotalPages}
+              onPageChange={setSubPage}
+              onPageSizeChange={setSubPageSize}
+              itemLabel="MCP servers"
+            />
+          ) : by === 'scope' && sortedScope.length > subPageSize ? (
+            <PaginationBar
+              page={safeScopePage}
+              pageSize={subPageSize}
+              total={sortedScope.length}
+              totalPages={scopeTotalPages}
+              onPageChange={setSubPage}
+              onPageSizeChange={setSubPageSize}
+              itemLabel={scopeTabLabel.toLowerCase()}
+            />
           ) : undefined
         }
       >
@@ -174,15 +307,16 @@ export function ToolTableCard({
                 <Th>Most used tools</Th>
                 <Th align="right">Calls</Th>
                 <Th align="right">Failure rate</Th>
+                <Th align="right">Slowest 5%</Th>
                 <Th align="right">Returned tokens</Th>
                 <Th align="right">Spend</Th>
                 <Th align="right">People</Th>
               </tr>
             </thead>
             <tbody>
-              {data.mcpServers.length === 0
-                ? none('No MCP server was used in this period.', 7)
-                : data.mcpServers.map((m) => (
+              {pagedMcp.length === 0
+                ? none(qLower ? 'No MCP server matches.' : 'No MCP server was used in this period.', 8)
+                : pagedMcp.map((m) => (
                     <tr key={m.mcpServer}>
                       <td className="font-code font-semibold text-ink">{m.mcpServer}</td>
                       <td className="font-code text-caption text-mid">{m.topTools.join(', ')}</td>
@@ -192,6 +326,7 @@ export function ToolTableCard({
                       <td className={right}>
                         <Rate pct={m.errorRatePct} calls={m.invocations} />
                       </td>
+                      <td className={cn(right, 'text-mid')}>{m.p95DurationMs !== null && m.p95DurationMs > 0 ? formatLatency(m.p95DurationMs) : 'Not reported'}</td>
                       <td className={cn(right, 'text-mid')}>{formatTokens(m.resultEstTokens)}</td>
                       <td title={formatUsdSubtitle(m.attributedUsd, 4) ?? undefined} className={cn(right, 'text-ink')}>
                         {formatMoney(m.attributedUsd)}
@@ -215,9 +350,9 @@ export function ToolTableCard({
               </tr>
             </thead>
             <tbody>
-              {data.byScope.length === 0
-                ? none('Nothing to show for this period.', 7)
-                : data.byScope.map((s) => (
+              {pagedScope.length === 0
+                ? none(qLower ? `No ${scopeTabLabel.toLowerCase()} match.` : 'Nothing to show for this period.', 7)
+                : pagedScope.map((s) => (
                     <tr key={s.scopeId}>
                       <td>
                         <span className="font-medium text-ink">{s.scopeName}</span>

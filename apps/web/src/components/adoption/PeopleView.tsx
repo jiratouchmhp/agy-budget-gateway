@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   describeActiveDays,
   describeConcentration,
@@ -6,6 +6,7 @@ import {
   describeSpread,
   normalWeekday,
   weekendIndexes,
+  type CohortRetentionResponse,
   type FinOpsEfficiencyResponse,
   type SeriesResponse,
 } from '@agy/shared';
@@ -27,7 +28,8 @@ import { Skeleton } from '../ui/Page';
 import { usePeriod } from '../ui/ScopeBar';
 import { ColumnChart, DonutChart, RingsChart, formatCount, formatMoney, formatPercentWhole } from '../viz';
 import type { ActiveWindow } from './activeWindow';
-import { DepthCard } from './DepthCard';
+import { CohortRetentionCard } from './CohortRetentionCard';
+import { DepthCard, type DepthFilter } from './DepthCard';
 import { ScopeTableCard, type ScopeTableState } from './ScopeTableCard';
 import { SeatPriceCard } from './SeatPriceCard';
 
@@ -333,6 +335,11 @@ export function PeopleView({
   last7,
   last28,
   spread,
+  cohorts,
+  cohortGranularity = 'week',
+  onCohortGranularity,
+  seatPriceUsd,
+  onSeatPriceChange,
   table,
 }: {
   data: Usage;
@@ -341,9 +348,21 @@ export function PeopleView({
   last28: Request<ActiveWindow | null>;
   /** Only asked for when a few people are active, who are then shown by name. */
   spread: Request<SeriesResponse>;
+  cohorts?: Request<CohortRetentionResponse>;
+  cohortGranularity?: 'week' | 'month';
+  onCohortGranularity?: (next: 'week' | 'month') => void;
+  seatPriceUsd?: number | null;
+  onSeatPriceChange?: (next: number | null) => void;
   table: ScopeTableState;
 }) {
   const { tree } = useSession();
+  const [depthFilter, setDepthFilter] = useState<DepthFilter | null>(null);
+
+  // Clear depth filter when switching scope so stale spend-band filters never hide a new scope.
+  useEffect(() => {
+    setDepthFilter(null);
+  }, [data.scope.scopeType, data.scope.scopeId]);
+
   // A few units fit beside a chart. A longer list gets its own row at the end. Decided by the size of the
   // organization and not by the rows on screen, so the page stays still while someone searches.
   const units = (tree?.organizations ?? []).flatMap((o) => o.businessUnits);
@@ -366,21 +385,60 @@ export function PeopleView({
       <Grid className="[&>.card-grid]:[grid-auto-flow:dense]">
         <SpreadCard data={data} efficiency={efficiency} last7={last7} last28={last28} />
         <ActiveDaysCard efficiency={efficiency} />
+        {cohorts && onCohortGranularity ? (
+          <CohortRetentionCard
+            request={cohorts}
+            granularity={cohortGranularity}
+            onGranularity={onCohortGranularity}
+          />
+        ) : null}
         {long ? (
           <>
             <ConcentrationCard data={data} efficiency={efficiency} spread={spread} span={6} />
             <OutcomeCard data={data} span={6} wide />
-            <DepthCard data={data} span={12} />
-            <SeatPriceCard data={data} />
-            <ScopeTableCard data={data} table={table} span={12} />
+            <DepthCard
+              data={data}
+              span={12}
+              depthFilter={depthFilter}
+              onSelectFilter={setDepthFilter}
+            />
+            <SeatPriceCard
+              data={data}
+              cohorts={cohorts}
+              seatPriceUsd={seatPriceUsd}
+              onSeatPriceChange={onSeatPriceChange}
+            />
+            <ScopeTableCard
+              data={data}
+              table={table}
+              span={12}
+              depthFilter={depthFilter}
+              onClearDepthFilter={() => setDepthFilter(null)}
+            />
           </>
         ) : (
           <>
             <ConcentrationCard data={data} efficiency={efficiency} spread={spread} span={5} />
-            <ScopeTableCard data={data} table={table} span={7} />
-            <DepthCard data={data} span={6} />
+            <ScopeTableCard
+              data={data}
+              table={table}
+              span={7}
+              depthFilter={depthFilter}
+              onClearDepthFilter={() => setDepthFilter(null)}
+            />
+            <DepthCard
+              data={data}
+              span={6}
+              depthFilter={depthFilter}
+              onSelectFilter={setDepthFilter}
+            />
             <OutcomeCard data={data} span={6} />
-            <SeatPriceCard data={data} />
+            <SeatPriceCard
+              data={data}
+              cohorts={cohorts}
+              seatPriceUsd={seatPriceUsd}
+              onSeatPriceChange={onSeatPriceChange}
+            />
           </>
         )}
       </Grid>

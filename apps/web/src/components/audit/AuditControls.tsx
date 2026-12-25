@@ -68,6 +68,62 @@ export function UnitFilter({ filters }: { filters: AuditFilters }) {
   );
 }
 
+/** Custom From / To date inputs shared across all four Audit views. */
+export function DateRangeInputs({
+  fromDate,
+  toDate,
+  onFromChange,
+  onToChange,
+  onClear,
+  testIdPrefix,
+  itemName = 'records',
+}: {
+  fromDate: string;
+  toDate: string;
+  onFromChange: (next: string) => void;
+  onToChange: (next: string) => void;
+  onClear: () => void;
+  testIdPrefix: string;
+  itemName?: string;
+}) {
+  return (
+    <>
+      <label className="inline-flex items-center gap-1.5 text-caption text-mid">
+        <span>From</span>
+        <input
+          type="date"
+          aria-label={`Filter ${itemName} from date`}
+          data-testid={`${testIdPrefix}-from-date`}
+          value={fromDate}
+          onChange={(e) => onFromChange(e.target.value)}
+          className="ledger-input h-9 w-auto font-mono-tabular text-small"
+        />
+      </label>
+      <label className="inline-flex items-center gap-1.5 text-caption text-mid">
+        <span>To</span>
+        <input
+          type="date"
+          aria-label={`Filter ${itemName} to date`}
+          data-testid={`${testIdPrefix}-to-date`}
+          value={toDate}
+          onChange={(e) => onToChange(e.target.value)}
+          className="ledger-input h-9 w-auto font-mono-tabular text-small"
+        />
+      </label>
+      {fromDate || toDate ? (
+        <button
+          type="button"
+          data-testid={`${testIdPrefix}-clear-dates`}
+          onClick={onClear}
+          className="ledger-btn-secondary ledger-btn-sm"
+        >
+          Clear dates
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 /** Filters of a list, inside its card, or `bare` above several cards. Shows the chosen day and a way to clear everything. */
 export function FilterRow({ filters, bare, children }: { filters: AuditFilters; bare?: boolean; children: ReactNode }) {
   return (

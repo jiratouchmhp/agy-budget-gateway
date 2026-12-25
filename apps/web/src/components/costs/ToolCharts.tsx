@@ -1,8 +1,31 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bot, FileText, Globe, Hourglass, ListTodo, Plug, SearchCode, SquareTerminal, TriangleAlert, Webhook, Wrench, type LucideIcon } from 'lucide-react';
-import { describeSlowTools, describeToolFailureCount, describeToolMix, type ToolCategory } from '@agy/shared';
+import {
+  Bot,
+  FileText,
+  Globe,
+  Hourglass,
+  ListTodo,
+  Plug,
+  SearchCode,
+  SquareTerminal,
+  TriangleAlert,
+  Webhook,
+  Wrench,
+  type LucideIcon,
+} from 'lucide-react';
+import {
+  describeSlowTools,
+  describeToolFailureCount,
+  describeToolMix,
+  type ToolCategory,
+  type ToolDeepDiveDiagnosticsResponse,
+} from '@agy/shared';
 import { getToolUsageAnalytics, type ExtendedToolUsageAnalyticsResponse } from '../../api/client';
+import { getToolDeepDiveDiagnostics } from '../../api/deepDive';
+import { useSession } from '../../session';
 import { formatLatency } from '../../utils/format';
+import { TelemetryCoverageCard } from '../adoption/TelemetryCoverageCard';
+import { McpReliabilityQuadrantCard, ToolErrorParetoCard } from '../adoption/ToolDiagnosticsCards';
 import { toolColor } from '../adoption/toolKinds';
 import { BarList, SplitBar } from '../ui/Bars';
 import { Card } from '../ui/Card';
@@ -11,7 +34,7 @@ import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
 import { TrendChart, ColumnChart, formatCount, formatPercentWhole } from '../viz';
-import { formatShare } from './costsUtils';
+import { formatShare, periodQueryParams } from './costsUtils';
 import { ShareList } from './parts';
 import { endsToday, groupDays } from './periods';
 
@@ -29,25 +52,38 @@ export const toolIcon = (category: ToolCategory): LucideIcon => ICONS[category] 
 
 const SLOWEST = 5;
 
-/** Which tools agents use, how often they fail and which are slow. */
+/** Which tools agents use, how often they fail, which are slow, plus MCP reliability & telemetry coverage. */
 export function ToolCharts({
   scope,
   period,
   wait,
   category,
   onCategory,
+  onSearchServer,
 }: {
   scope: SelectedScope;
   period: SelectedPeriod;
   wait: boolean;
   category: string;
   onCategory: (category: string) => void;
+  onSearchServer?: (server: string) => void;
 }) {
+  const { can, role } = useSession();
+  const canDeepDive = can.canViewOrgAndFinops && role !== 'developer';
+
   const [data, setData] = useState<ExtendedToolUsageAnalyticsResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+
+  const [diagnostics, setDiagnostics] = useState<ToolDeepDiveDiagnosticsResponse | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+
   const { scopeType, scopeId } = scope;
-  const { range, month } = period;
+  const { range, month, from, to, isCustomRange } = period;
+  const periodParams = useMemo(
+    () => periodQueryParams({ range, month, from, to, isCustomRange, label: period.label }),
+    [range, month, from, to, isCustomRange, period.label],
+  );
 
   useEffect(() => {
     if (wait) return;
@@ -64,6 +100,29 @@ export function ToolCharts({
       });
     return () => controller.abort();
   }, [wait, scopeType, scopeId, range, month, attempt]);
+
+  useEffect(() => {
+    if (wait || !canDeepDive) {
+      setDiagnostics(null);
+      return;
+    }
+    const controller = new AbortController();
+    setDiagLoading(true);
+    getToolDeepDiveDiagnostics(
+      { scopeType, scopeId, ...periodParams },
+      { signal: controller.signal },
+    )
+      .then((res) => {
+        if (!controller.signal.aborted) setDiagnostics(res);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDiagnostics(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setDiagLoading(false);
+      });
+    return () => controller.abort();
+  }, [wait, canDeepDive, scopeType, scopeId, periodParams, attempt]);
 
   const mix = (data?.categoryMix ?? [])
     .filter((c) => c.invocations > 0)
@@ -84,7 +143,9 @@ export function ToolCharts({
   const rates = calls.map((n, i) => (n > 0 ? (100 * failures[i]) / n : null));
   const all = data?.summary.totalInvocations ?? 0;
   const failed = data?.summary.errorCount ?? 0;
-  const slow = (data?.topTools ?? []).filter((t) => (t.p95DurationMs ?? 0) > 0).map((t) => ({ name: t.toolName, server: t.mcpServer, ms: t.p95DurationMs!, typical: t.p50DurationMs, category: t.category }));
+  const slow = (data?.topTools ?? [])
+    .filter((t) => (t.p95DurationMs ?? 0) > 0)
+    .map((t) => ({ name: t.toolName, server: t.mcpServer, ms: t.p95DurationMs!, typical: t.p50DurationMs, category: t.category }));
   slow.sort((a, b) => b.ms - a.ms);
 
   const placeholder = (title: string) =>
@@ -103,6 +164,15 @@ export function ToolCharts({
 
   return (
     <>
+      {diagnostics ? (
+        <TelemetryCoverageCard
+          coverage={diagnostics.coverage}
+          loading={diagLoading}
+          compact
+          testId="costs-tools-telemetry-coverage"
+        />
+      ) : null}
+
       <Card span={4} icon={Wrench} title="Tool mix" finding={describeToolMix(mix)} testId="costs-tools-mix">
         {placeholder('Tool mix') ?? (
           <>
@@ -168,6 +238,17 @@ export function ToolCharts({
             </>
           ))}
       </Card>
+
+      {diagnostics && (diagnostics.mcpQuadrant.length > 0 || diagnostics.toolErrorCodes.length > 0) ? (
+        <>
+          <McpReliabilityQuadrantCard
+            points={diagnostics.mcpQuadrant}
+            span={7}
+            onSelectServer={onSearchServer}
+          />
+          <ToolErrorParetoCard rows={diagnostics.toolErrorCodes} span={5} />
+        </>
+      ) : null}
     </>
   );
 }

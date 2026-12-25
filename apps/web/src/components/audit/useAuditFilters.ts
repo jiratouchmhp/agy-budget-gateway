@@ -7,10 +7,18 @@ import { parseAuditTimeRange, type AuditTimeRange } from './auditUtils';
 /** The filters of an audit list. They live in the address, so a filtered list can be shared. */
 export function useAuditFilters(defaultRange: AuditTimeRange) {
   const { route, setParams } = useRoute();
-  const { tree, treeError } = useSession();
+  const { role, tree, treeError } = useSession();
   const { q = '', kind = '', status = '', day, scopeType, scopeId } = route.params;
   const range = parseAuditTimeRange(route.params.range, defaultRange);
-  const unitId = scopeType === 'bu' ? (scopeId ?? '') : '';
+  const mayChooseUnit =
+    !role || role === 'org_admin' || role === 'finops_viewer' || role === 'security_auditor';
+  const unitId = mayChooseUnit && scopeType === 'bu' ? (scopeId ?? '') : '';
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const clearDates = () => {
+    setFromDate('');
+    setToDate('');
+  };
   const set = (patch: RouteParams) => setParams(patch, { replace: true });
   return {
     q,
@@ -18,16 +26,26 @@ export function useAuditFilters(defaultRange: AuditTimeRange) {
     status,
     range,
     unitId,
+    fromDate,
+    toDate,
+    setFromDate,
+    setToDate,
+    clearDates,
     day: day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null,
     /** False until the time zone is known, so that nothing is asked for twice. */
     ready: tree !== null || treeError !== null,
     timeZone: tree?.organizations[0]?.policy.resetTimezone || 'UTC',
-    hasFilters: Boolean(q || kind || status || unitId || day),
+    hasFilters: Boolean(q || kind || status || unitId || day || fromDate || toDate),
     set,
-    setRange: (next: AuditTimeRange) => set({ range: next === defaultRange ? undefined : next, day: undefined }),
+    setRange: (next: AuditTimeRange) => {
+      clearDates();
+      set({ range: next === defaultRange ? undefined : next, day: undefined });
+    },
     setDay: (next: string | null) => set({ day: next ?? undefined }),
-    clear: (patch: RouteParams = {}) =>
-      set({ q: undefined, kind: undefined, status: undefined, scopeType: undefined, scopeId: undefined, day: undefined, ...patch }),
+    clear: (patch: RouteParams = {}) => {
+      clearDates();
+      set({ q: undefined, kind: undefined, status: undefined, scopeType: undefined, scopeId: undefined, day: undefined, ...patch });
+    },
   };
 }
 
@@ -44,7 +62,8 @@ export function useUnitOptions() {
   const { role, tree } = useSession();
   return useMemo(() => {
     const units = (tree?.organizations?.[0]?.businessUnits ?? []).filter((u) => u.active);
-    const mayChoose = !role || role === 'org_admin' || role === 'security_auditor';
+    const mayChoose =
+      !role || role === 'org_admin' || role === 'finops_viewer' || role === 'security_auditor';
     return mayChoose && units.length > 1 ? units.map((u) => ({ value: u.buId, label: u.name })) : [];
   }, [role, tree]);
 }

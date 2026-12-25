@@ -1889,9 +1889,16 @@ export async function deleteIdpMapping(mappingId: string): Promise<{ deleted: bo
   );
 }
 
-export async function getPortalMe(userId?: string): Promise<PortalMeResponse> {
+export async function getPortalMe(
+  userIdOrParams?: string | { userId?: string; range?: string },
+  range?: string,
+): Promise<PortalMeResponse> {
+  const params =
+    typeof userIdOrParams === 'object' && userIdOrParams !== null
+      ? userIdOrParams
+      : { userId: userIdOrParams, range };
   return requestJson<PortalMeResponse>(
-    `/api/v1/portal/me${toQueryString({ userId })}`,
+    `/api/v1/portal/me${toQueryString({ userId: params.userId, range: params.range })}`,
   );
 }
 

@@ -1,9 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
-  addDaysToDateKey,
   countOf,
-  describeLimitsPassed,
   describeRecordDays,
+  type AlertsByDaySeries,
   type BudgetAlertEvent,
   type FinOpsAnomaly,
   type FinOpsAnomalyStatus,
@@ -18,25 +17,86 @@ import {
   listFinOpsAnomalies,
   updateFinOpsAnomalyStatus,
 } from '../../api/client';
+import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { useToast } from '../ToastProvider';
 import { Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
-import { linkClass } from '../ui/Page';
+import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { SearchBox } from '../ui/SearchBox';
 import { useLoad } from '../ui/useLoad';
 import { ColumnChart } from '../viz';
 import { AlertList, AnomalyList, anomalyStatus } from './AlertLists';
-import { AuditTopRow, FilterRow, FilterSelect } from './AuditControls';
+import { AuditTopRow, DateRangeInputs, FilterRow, FilterSelect, UnitFilter } from './AuditControls';
 import { DayChartCard } from './DayChartCard';
-import { RANGE_DAYS, anomalyDay, auditWindow, buildModelNameMap, dayOf, lastDays } from './auditUtils';
+import {
+  anomalyDay,
+  belongsToSelectedUnit,
+  buildModelNameMap,
+  customAuditWindow,
+  seriesWindowParams,
+} from './auditUtils';
 import { useAuditFilters, usePage } from './useAuditFilters';
 
-const ALERT_LIMIT = 200;
 const ANOMALY_LIMIT = 100;
 const isOpenAnomaly = (a: FinOpsAnomaly) => a.status === 'open' || a.status === 'acked';
+
+export interface AlertsServerChartModel {
+  days: string[];
+  budgetAlerts: number[];
+  anomalies: number[];
+  thresholds: Array<{ pct: number; count: number }>;
+  totalAlerts: number;
+  totalAnomalies: number;
+  waitingAlerts: number;
+  handledAlerts: number;
+  limitsFinding: string | null;
+}
+
+/**
+ * Projects server-aggregated `alerts_by_day` totals into chart arrays without any client row cap.
+ */
+export function buildAlertsSummaryFromSeries(
+  series: AlertsByDaySeries,
+  localAckReduction = 0,
+  ackedAll = false,
+): AlertsServerChartModel {
+  const countByPct = new Map<number, number>();
+  for (const row of series.byThreshold) {
+    if (row.pct > 0) countByPct.set(row.pct, (countByPct.get(row.pct) ?? 0) + row.count);
+  }
+  const pctKeys = [...new Set([70, 85, 90, 100, ...countByPct.keys()])].sort((a, b) => a - b);
+  const thresholds = pctKeys.map((pct) => ({ pct, count: countByPct.get(pct) ?? 0 }));
+  const totalAlerts = series.totalAlerts;
+  const waitingAlerts = ackedAll
+    ? 0
+    : Math.max(0, series.unacknowledgedAlerts - Math.max(0, localAckReduction));
+  const handledAlerts = Math.max(0, totalAlerts - waitingAlerts);
+  const atCap = thresholds.filter((t) => t.pct >= 100).reduce((sum, t) => sum + t.count, 0);
+
+  let limitsFinding: string | null = null;
+  if (totalAlerts > 0) {
+    if (atCap === 0) limitsFinding = 'Nobody reached a cap.';
+    else if (atCap >= totalAlerts) limitsFinding = 'Every alert is about a **full cap**.';
+    else {
+      limitsFinding = `**${atCap.toLocaleString('en-US')} of ${totalAlerts.toLocaleString('en-US')}** are about a full cap.`;
+    }
+  }
+
+  return {
+    days: series.days,
+    budgetAlerts: series.budgetAlerts,
+    anomalies: series.anomalies,
+    thresholds,
+    totalAlerts,
+    totalAnomalies: series.totalAnomalies,
+    waitingAlerts,
+    handledAlerts,
+    limitsFinding,
+  };
+}
 
 function escapeCsvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
@@ -108,45 +168,50 @@ function downloadAlertsCsv(alerts: readonly BudgetAlertEvent[], anomalies: reado
 }
 
 export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry[] }) {
-  const { access, refreshInbox } = useSession();
+  const { access, tree, refreshInbox } = useSession();
   const { pushToast } = useToast();
   const filters = useAuditFilters('30d');
-  const { q, range, day, timeZone } = filters;
+  const { q, range, day, unitId, timeZone, fromDate, toDate, setFromDate, setToDate, clearDates } = filters;
   const kind = filters.kind === 'budget' || filters.kind === 'spend' ? filters.kind : null;
   const status = filters.status === 'open' || filters.status === 'closed' ? filters.status : null;
 
+  const canViewSeries = access.role !== 'developer';
   const canAckBudgetAlerts =
     !access.role || access.role === 'org_admin' || access.role === 'bu_admin' || access.role === 'team_manager';
   const canManageAnomalies =
     !access.role || access.role === 'org_admin' || access.role === 'bu_admin' || access.role === 'security_auditor';
   const canRunSweep = !access.role || access.role === 'org_admin';
 
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
   const [alertPageSize, setAlertPageSize] = useState(25);
-  const alertFilterKey = JSON.stringify([q, status, range, day, fromDate, toDate]);
+  const alertFilterKey = JSON.stringify([q, status, range, day, unitId, fromDate, toDate]);
   const [alertPage, setAlertPage] = usePage(alertFilterKey);
 
-  const effectiveBounds = useMemo(() => {
-    const base = auditWindow(range, day, timeZone);
-    return {
-      from: fromDate ? `${fromDate}T00:00:00.000Z` : base.from,
-      to: toDate ? `${toDate}T23:59:59.999Z` : base.to,
-    };
-  }, [range, day, timeZone, fromDate, toDate]);
-
-  const alertLoad = useLoad(
-    `alerts:${JSON.stringify([effectiveBounds.from, effectiveBounds.to])}`,
-    () =>
-      getBudgetAlerts({
-        limit: ALERT_LIMIT,
-        from: effectiveBounds.from,
-        to: effectiveBounds.to,
-      }),
-    'The budget alerts could not be read.',
+  const effectiveBounds = useMemo(
+    () => customAuditWindow(range, day, timeZone, fromDate, toDate),
+    [range, day, timeZone, fromDate, toDate],
   );
+  const seriesParams = useMemo(
+    () => ({
+      ...seriesWindowParams(range, fromDate, toDate),
+      ...(unitId ? { scopeType: 'bu' as const, scopeId: unitId } : {}),
+    }),
+    [range, fromDate, toDate, unitId],
+  );
+
+  // Server-aggregated daily & threshold counts across the entire period (zero 200-row client truncation).
+  const seriesLoad = useLoad(
+    canViewSeries && filters.ready
+      ? `alerts-series:${JSON.stringify([seriesParams, timeZone])}`
+      : null,
+    (signal) => getSeries(['alerts_by_day'], seriesParams, signal),
+    'The alerts summary could not be read.',
+    true,
+  );
+
   const pagedAlertLoad = useLoad(
-    `alerts-page:${JSON.stringify([status, q, effectiveBounds.from, effectiveBounds.to, alertPage, alertPageSize])}`,
+    filters.ready
+      ? `alerts-page:${JSON.stringify([status, q, effectiveBounds.from, effectiveBounds.to, alertPage, alertPageSize])}`
+      : null,
     () =>
       getBudgetAlerts({
         page: alertPage,
@@ -160,12 +225,14 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
     'The budget alerts could not be read.',
     true,
   );
+
   const anomalyLoad = useLoad(
     'anomalies',
     (signal) => listFinOpsAnomalies({ status: 'all', limit: ANOMALY_LIMIT }, { signal }),
     'The unusual spend could not be read.',
   );
-  // What was changed on this page since the lists were read.
+
+  // Optimistic updates applied on this page before the reloaded series settles.
   const [acked, setAcked] = useState<ReadonlySet<string> | 'all'>(new Set());
   const [checked, setChecked] = useState<FinOpsAnomaly[] | null>(null);
   const [changed, setChanged] = useState<Record<string, FinOpsAnomaly>>({});
@@ -176,10 +243,6 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
   const [updatingAnomalyId, setUpdatingAnomalyId] = useState<string | null>(null);
 
   const modelNames = useMemo(() => buildModelNameMap(models), [models]);
-  const alerts = useMemo(
-    () => (alertLoad.data?.alerts ?? []).map((a) => (acked === 'all' || acked.has(a.alertId) ? { ...a, acknowledged: true } : a)),
-    [alertLoad.data, acked],
-  );
   const anomalies = useMemo(
     () => (checked ?? anomalyLoad.data?.anomalies ?? []).map((a) => changed[a.anomalyId] ?? a),
     [anomalyLoad.data, checked, changed],
@@ -200,6 +263,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             ? `Found ${newlyFound} new unusual spend ${newlyFound === 1 ? 'event' : 'events'}.`
             : 'No new unusual spend detected.',
       });
+      seriesLoad.reload();
       refreshInbox();
     } catch (err) {
       pushToast({
@@ -221,6 +285,8 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
         variant: 'success',
         title: `Acknowledged ${alert.thresholdPct}% alert for ${alert.scopeName}`,
       });
+      seriesLoad.reload();
+      pagedAlertLoad.reload();
       refreshInbox();
     } catch (err) {
       pushToast({
@@ -242,6 +308,8 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
         variant: 'success',
         title: `Acknowledged ${res.acknowledgedCount} budget ${res.acknowledgedCount === 1 ? 'alert' : 'alerts'}`,
       });
+      seriesLoad.reload();
+      pagedAlertLoad.reload();
       refreshInbox();
     } catch (err) {
       pushToast({
@@ -263,6 +331,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
         variant: 'success',
         title: `Marked ${anomaly.scopeName} as ${anomalyStatus(nextStatus).label.toLowerCase()}`,
       });
+      seriesLoad.reload();
       refreshInbox();
     } catch (err) {
       pushToast({
@@ -275,37 +344,31 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
     }
   }
 
-  // The period first, for the charts. Then the other filters, for the lists.
-  const { periodAlerts, periodAnomalies } = useMemo(() => {
+  const periodAnomalies = useMemo(() => {
     const from = Date.parse(effectiveBounds.from ?? '');
     const to = Date.parse(effectiveBounds.to ?? '');
-    const isIn = (iso: string) => {
-      const ms = Date.parse(iso);
+    return anomalies.filter((a) => {
+      if (!belongsToSelectedUnit(a.scopeType, a.scopeId, unitId, tree)) return false;
+      const ms = Date.parse(a.detectedAt);
       if (Number.isFinite(from) && ms < from) return false;
       if (Number.isFinite(to) && ms > to) return false;
       return true;
-    };
-    return { periodAlerts: alerts.filter((a) => isIn(a.eventTs)), periodAnomalies: anomalies.filter((a) => isIn(a.detectedAt)) };
-  }, [alerts, anomalies, effectiveBounds.from, effectiveBounds.to]);
+    });
+  }, [anomalies, effectiveBounds.from, effectiveBounds.to, unitId, tree]);
 
   const search = q.trim().toLowerCase();
   const matches = (...texts: Array<string | null>) => !search || texts.join(' ').toLowerCase().includes(search);
-  const shownAlerts = periodAlerts.filter(
-    (a) =>
-      (!status || a.acknowledged === (status === 'closed')) &&
-      (!day || dayOf(a.eventTs, timeZone) === day) &&
-      matches(a.scopeName, a.scopeId, a.requestedModel, a.userEmail, a.actionTaken),
-  );
+
   const serverPagedAlerts = useMemo(() => {
     const raw = pagedAlertLoad.data?.alerts ?? [];
-    return raw.map((a) => (acked === 'all' || acked.has(a.alertId) ? { ...a, acknowledged: true } : a));
-  }, [pagedAlertLoad.data, acked]);
-  const useServerAlertPage = Boolean(pagedAlertLoad.data);
-  const displayedAlerts = useServerAlertPage
-    ? serverPagedAlerts
-    : shownAlerts.slice((alertPage - 1) * alertPageSize, alertPage * alertPageSize);
-  const displayedAlertTotal = useServerAlertPage ? (pagedAlertLoad.data?.total ?? 0) : shownAlerts.length;
+    return raw
+      .filter((a) => belongsToSelectedUnit(a.scopeType, a.scopeId, unitId, tree))
+      .map((a) => (acked === 'all' || acked.has(a.alertId) ? { ...a, acknowledged: true } : a));
+  }, [pagedAlertLoad.data, acked, unitId, tree]);
+
+  const displayedAlertTotal = pagedAlertLoad.data?.total ?? 0;
   const displayedAlertPages = Math.max(1, Math.ceil(displayedAlertTotal / alertPageSize));
+
   const serverAlertsExportHref = useMemo(
     () =>
       buildBudgetAlertsExportCsvUrl({
@@ -316,6 +379,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
       }),
     [q, status, effectiveBounds.from, effectiveBounds.to],
   );
+
   const shownAnomalies = periodAnomalies.filter(
     (a) =>
       (!status || isOpenAnomaly(a) === (status === 'open')) &&
@@ -323,26 +387,44 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
       matches(a.scopeName, a.scopeId, a.anomalyType, a.severity, a.status),
   );
 
-  // "All time" starts with the oldest record that was read, at most 90 days ago.
-  const days = useMemo(() => {
-    const all = lastDays(RANGE_DAYS[range], timeZone);
-    if (range !== 'all') return all;
-    const oldest = [...alerts.map((a) => dayOf(a.eventTs, timeZone)), ...anomalies.map((a) => anomalyDay(a, timeZone))].sort()[0];
-    const start = oldest && oldest > all[0] ? all.indexOf(addDaysToDateKey(oldest, -1)) : 0;
-    return all.slice(Math.min(Math.max(0, start), all.length - 7));
-  }, [range, timeZone, alerts, anomalies]);
-  const perDay = (dates: string[]) => days.map((d) => dates.filter((x) => x === d).length);
-  const alertsByDay = perDay(periodAlerts.map((a) => dayOf(a.eventTs, timeZone)));
-  const anomaliesByDay = perDay(periodAnomalies.map((a) => anomalyDay(a, timeZone)));
+  const alertsSeries = seriesLoad.data?.alertsByDay ?? null;
+  const chartModel = useMemo(
+    () =>
+      alertsSeries
+        ? buildAlertsSummaryFromSeries(
+            alertsSeries,
+            acked === 'all' ? 0 : acked.size,
+            acked === 'all',
+          )
+        : null,
+    [alertsSeries, acked],
+  );
 
-  const limits = [...new Set([70, 85, 90, 100, ...periodAlerts.map((a) => a.thresholdPct)])].sort((a, b) => a - b);
-  const limitWaiting = periodAlerts.filter((a) => !a.acknowledged).length;
-  const limitHandled = periodAlerts.length - limitWaiting;
-  const inPeriod = periodAlerts.length + periodAnomalies.length;
-  const isLoading = (alertLoad.loading && !alertLoad.data) || (anomalyLoad.loading && !anomalyLoad.data);
-  const isEmpty = !isLoading && !alertLoad.error && !anomalyLoad.error && inPeriod === 0;
-  const openBudgetAlertsCount = alerts.filter((a) => !a.acknowledged).length;
-  const more = (alertLoad.data?.total ?? 0) - (alertLoad.data?.alerts.length ?? 0);
+  const days = chartModel?.days ?? [];
+  const alertsByDay = chartModel?.budgetAlerts ?? [];
+  const anomaliesByDay = chartModel?.anomalies ?? [];
+  const thresholds = chartModel?.thresholds ?? [
+    { pct: 70, count: 0 },
+    { pct: 85, count: 0 },
+    { pct: 90, count: 0 },
+    { pct: 100, count: 0 },
+  ];
+  const limitWaiting = chartModel?.waitingAlerts ?? 0;
+  const limitHandled = chartModel?.handledAlerts ?? 0;
+  const inPeriod = chartModel ? chartModel.totalAlerts + chartModel.totalAnomalies : 0;
+
+  const isChartLoading = seriesLoad.loading && !alertsSeries;
+  const chartError =
+    seriesLoad.error ?? (seriesLoad.data && !alertsSeries ? 'The alerts summary could not be read.' : null);
+  const isEmpty =
+    !isChartLoading &&
+    !chartError &&
+    alertsSeries !== null &&
+    inPeriod === 0 &&
+    displayedAlertTotal === 0 &&
+    periodAnomalies.length === 0;
+  const openBudgetAlertsCount = limitWaiting;
+  const hasAnyFilter = filters.hasFilters || Boolean(fromDate || toDate);
 
   return (
     <div className="space-y-[18px]" data-testid="audit-alerts-view">
@@ -351,7 +433,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
           Waiting in Inbox
         </Link>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          {kind === 'budget' || shownAnomalies.length === 0 || displayedAlertTotal > shownAlerts.length ? (
+          {kind === 'budget' || shownAnomalies.length === 0 || displayedAlertTotal > serverPagedAlerts.length ? (
             <a
               href={serverAlertsExportHref}
               download
@@ -365,8 +447,8 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             <button
               type="button"
               data-testid="audit-alerts-export-csv"
-              disabled={shownAlerts.length === 0 && shownAnomalies.length === 0}
-              onClick={() => downloadAlertsCsv(shownAlerts, shownAnomalies)}
+              disabled={serverPagedAlerts.length === 0 && shownAnomalies.length === 0}
+              onClick={() => downloadAlertsCsv(serverPagedAlerts, shownAnomalies)}
               className="ledger-btn-secondary"
             >
               <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -394,7 +476,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
               onClick={() => void handleAckAll()}
               className="ledger-btn-secondary"
             >
-              {ackingAll ? 'Saving…' : `Acknowledge all (${openBudgetAlertsCount})`}
+              {ackingAll ? 'Saving…' : `Acknowledge all (${openBudgetAlertsCount.toLocaleString('en-US')})`}
             </button>
           ) : null}
         </div>
@@ -405,11 +487,19 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
           <Card label="Alerts">
             <EmptyArt
               scene="done"
-              title={range === 'all' ? 'No alerts yet' : 'No alerts in this period'}
+              title={range === 'all' && !fromDate && !toDate ? 'No alerts yet' : 'No alerts in this period'}
               detail="Budgets that get close to their cap and unusual spend appear here."
               action={
-                range === 'all' ? undefined : (
-                  <button type="button" onClick={() => filters.clear({ range: 'all' })} className="ledger-btn-secondary">
+                range === 'all' && !fromDate && !toDate ? undefined : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFromDate('');
+                      setToDate('');
+                      filters.clear({ range: 'all' });
+                    }}
+                    className="ledger-btn-secondary"
+                  >
                     Show all time
                   </button>
                 )
@@ -420,7 +510,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
           <>
             <DayChartCard
               title="Alerts by day"
-              days={isLoading ? [] : days}
+              days={isChartLoading ? [] : days}
               series={[
                 { id: 'budget', label: 'Budget limits', values: alertsByDay, color: 'var(--hot-fill)' },
                 { id: 'spend', label: 'Unusual spend', values: anomaliesByDay, color: 'var(--viz-2)' },
@@ -428,12 +518,22 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
               selected={kind}
               onSelect={(id) => filters.set({ kind: id ?? undefined })}
               filters={filters}
-              finding={describeRecordDays(days, days.map((_, i) => alertsByDay[i] + anomaliesByDay[i]), 'alert', 'alerts')}
-              info={`Select a color or a day to see only those in the lists. ${more > 0 ? `This page reads the newest ${ALERT_LIMIT} budget alerts. There are ${more} older ones.` : ''}`}
-              loading={isLoading}
-              error={alertLoad.error && anomalyLoad.error ? alertLoad.error : null}
+              finding={
+                chartModel
+                  ? describeRecordDays(
+                      days,
+                      days.map((_, i) => (alertsByDay[i] ?? 0) + (anomaliesByDay[i] ?? 0)),
+                      'alert',
+                      'alerts',
+                    )
+                  : null
+              }
+              info="Exact server counts across the entire selected period. Select a color or a day to filter the lists below."
+              loading={isChartLoading}
+              error={chartError}
               onRetry={() => {
-                alertLoad.reload();
+                seriesLoad.reload();
+                pagedAlertLoad.reload();
                 anomalyLoad.reload();
               }}
             />
@@ -443,110 +543,122 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
               icon={Gauge}
               tone="hot"
               title="Limits passed"
-              finding={describeLimitsPassed(periodAlerts)}
-              info="How much of its cap a person, team or unit had used when the alert was sent. At 90% requests move to a cheaper model, and at 100% they stop."
+              testId="audit-alerts-thresholds-card"
+              finding={chartModel?.limitsFinding ?? null}
+              info="Exact server totals of how much of its cap a person, team, or unit had used when the alert fired. At 90% requests move to a cheaper model, and at 100% they stop."
             >
-              <ColumnChart
-                label="Alerts by limit"
-                height={178}
-                hideAxis
-                track
-                topLabels={(i) => String(periodAlerts.filter((a) => a.thresholdPct === limits[i]).length)}
-                x={limits.map((l) => `${l}%`)}
-                series={[{ id: 'alerts', label: 'Alerts', values: limits.map((l) => periodAlerts.filter((a) => a.thresholdPct === l).length), color: 'var(--hot-fill)' }]}
-                format={(v) => String(v)}
-              />
-              <div className="mt-auto pt-4">
-                <SplitBar
-                  label="Limit alerts handled"
-                  parts={[
-                    { id: 'open', label: 'Waiting', value: limitWaiting, color: 'var(--viz-1)', display: String(limitWaiting) },
-                    { id: 'closed', label: 'Handled', value: limitHandled, color: 'var(--viz-0)', display: String(limitHandled) },
-                  ]}
-                />
-                <Legend
-                  className="mt-1 -ml-2.5"
-                  items={[
-                    { id: 'open', label: 'Waiting', color: 'var(--viz-1)', display: String(limitWaiting) },
-                    { id: 'closed', label: 'Handled', color: 'var(--viz-0)', display: String(limitHandled) },
-                  ]}
-                  selected={status}
-                  onSelect={(id) => filters.set({ status: id ?? undefined })}
-                />
-              </div>
+              {chartError ? (
+                <LoadError what="Alert thresholds" detail={chartError} onRetry={seriesLoad.reload} />
+              ) : isChartLoading || !chartModel ? (
+                <Skeleton className="h-[228px] w-full" />
+              ) : (
+                <>
+                  <ColumnChart
+                    label="Alerts by limit"
+                    height={178}
+                    hideAxis
+                    track
+                    topLabels={(i) => (thresholds[i]?.count ?? 0).toLocaleString('en-US')}
+                    x={thresholds.map((t) => `${t.pct}%`)}
+                    series={[
+                      {
+                        id: 'alerts',
+                        label: 'Alerts',
+                        values: thresholds.map((t) => t.count),
+                        color: 'var(--hot-fill)',
+                      },
+                    ]}
+                    format={(v) => v.toLocaleString('en-US')}
+                  />
+                  <div className="mt-auto pt-4">
+                    <SplitBar
+                      label="Limit alerts handled"
+                      parts={[
+                        {
+                          id: 'open',
+                          label: 'Waiting',
+                          value: limitWaiting,
+                          color: 'var(--viz-1)',
+                          display: limitWaiting.toLocaleString('en-US'),
+                        },
+                        {
+                          id: 'closed',
+                          label: 'Handled',
+                          value: limitHandled,
+                          color: 'var(--viz-0)',
+                          display: limitHandled.toLocaleString('en-US'),
+                        },
+                      ]}
+                    />
+                    <Legend
+                      className="mt-1 -ml-2.5"
+                      items={[
+                        {
+                          id: 'open',
+                          label: 'Waiting',
+                          color: 'var(--viz-1)',
+                          display: limitWaiting.toLocaleString('en-US'),
+                        },
+                        {
+                          id: 'closed',
+                          label: 'Handled',
+                          color: 'var(--viz-0)',
+                          display: limitHandled.toLocaleString('en-US'),
+                        },
+                      ]}
+                      selected={status}
+                      onSelect={(id) => filters.set({ status: id ?? undefined })}
+                    />
+                  </div>
+                </>
+              )}
             </Card>
           </>
         )}
-
       </Grid>
 
-      {isEmpty && !filters.hasFilters ? null : (
-            <FilterRow filters={filters} bare>
-              <SearchBox
-                value={q}
-                onChange={(next) => filters.set({ q: next || undefined })}
-                label="Search alerts by scope, person, or model"
-                placeholder="Search team, person, model…"
-              />
-              <FilterSelect
-                label="Filter by alert type"
-                value={kind ?? ''}
-                options={[
-                  { value: '', label: 'All alert types' },
-                  { value: 'budget', label: 'Budget limits' },
-                  { value: 'spend', label: 'Unusual spend' },
-                ]}
-                onChange={(next) => filters.set({ kind: next })}
-              />
-              <FilterSelect
-                label="Filter by alert status"
-                value={status ?? ''}
-                options={[
-                  { value: '', label: 'Open and closed' },
-                  { value: 'open', label: 'Open only' },
-                  { value: 'closed', label: 'Closed only' },
-                ]}
-                onChange={(next) => filters.set({ status: next })}
-              />
-              <label className="inline-flex items-center gap-1.5 text-caption text-mid">
-                <span>From</span>
-                <input
-                  type="date"
-                  aria-label="Filter alerts from date"
-                  data-testid="audit-alerts-from-date"
-                  value={fromDate}
-                  onChange={(e) => setFromDate(e.target.value)}
-                  className="ledger-input h-9 w-auto font-mono-tabular text-small"
-                />
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-caption text-mid">
-                <span>To</span>
-                <input
-                  type="date"
-                  aria-label="Filter alerts to date"
-                  data-testid="audit-alerts-to-date"
-                  value={toDate}
-                  onChange={(e) => setToDate(e.target.value)}
-                  className="ledger-input h-9 w-auto font-mono-tabular text-small"
-                />
-              </label>
-              {fromDate || toDate ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFromDate('');
-                    setToDate('');
-                  }}
-                  className="ledger-btn-secondary ledger-btn-sm"
-                >
-                  Clear dates
-                </button>
-              ) : null}
-            </FilterRow>
+      {isEmpty && !hasAnyFilter ? null : (
+        <FilterRow filters={filters} bare>
+          <SearchBox
+            value={q}
+            onChange={(next) => filters.set({ q: next || undefined })}
+            label="Search alerts by scope, person, or model"
+            placeholder="Search team, person, model…"
+          />
+          <FilterSelect
+            label="Filter by alert type"
+            value={kind ?? ''}
+            options={[
+              { value: '', label: 'All alert types' },
+              { value: 'budget', label: 'Budget limits' },
+              { value: 'spend', label: 'Unusual spend' },
+            ]}
+            onChange={(next) => filters.set({ kind: next })}
+          />
+          <FilterSelect
+            label="Filter by alert status"
+            value={status ?? ''}
+            options={[
+              { value: '', label: 'Open and closed' },
+              { value: 'open', label: 'Open only' },
+              { value: 'closed', label: 'Closed only' },
+            ]}
+            onChange={(next) => filters.set({ status: next })}
+          />
+          <UnitFilter filters={filters} />
+          <DateRangeInputs
+            fromDate={fromDate}
+            toDate={toDate}
+            onFromChange={setFromDate}
+            onToChange={setToDate}
+            onClear={clearDates}
+            testIdPrefix="audit-alerts"
+            itemName="alerts"
+          />
+        </FilterRow>
       )}
 
       <Grid>
-
         {isEmpty || kind === 'spend' ? null : (
           <Card
             flush
@@ -554,12 +666,16 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             tone="hot"
             title="Budget limits"
             testId="gateway-alerts-table"
-            finding={alertLoad.data ? `**${countOf(displayedAlertTotal, 'alert', 'alerts')}**${filters.hasFilters || fromDate || toDate ? ' match' : ', newest first'}.` : null}
+            finding={
+              pagedAlertLoad.data
+                ? `**${countOf(displayedAlertTotal, 'alert', 'alerts')}**${hasAnyFilter ? ' match' : ', newest first'}.`
+                : null
+            }
             info="Sent when a person, team, unit or the organization passes one of the limits set in Guardrails."
           >
             <AlertList
-              load={useServerAlertPage ? pagedAlertLoad : alertLoad}
-              alerts={displayedAlerts}
+              load={pagedAlertLoad}
+              alerts={serverPagedAlerts}
               modelNames={modelNames}
               timeZone={timeZone}
               filterKey={alertFilterKey}
@@ -587,14 +703,18 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             icon={Zap}
             title="Unusual spend"
             testId="finops-anomalies-panel"
-            finding={anomalyLoad.data || checked ? `**${countOf(shownAnomalies.length, 'event', 'events')}**${filters.hasFilters ? ' match' : ', newest first'}.` : null}
+            finding={
+              anomalyLoad.data || checked
+                ? `**${countOf(shownAnomalies.length, 'event', 'events')}**${hasAnyFilter ? ' match' : ', newest first'}.`
+                : null
+            }
             info="Spend in a day or an hour that is far above what is usual for the same person, team or unit."
           >
             <AnomalyList
               load={anomalyLoad}
               anomalies={shownAnomalies}
               timeZone={timeZone}
-              filterKey={JSON.stringify([q, status, range, day])}
+              filterKey={JSON.stringify([q, status, range, day, unitId, fromDate, toDate])}
               canManage={canManageAnomalies}
               busyId={updatingAnomalyId}
               onUpdate={(anomaly, next) => void handleUpdateAnomaly(anomaly, next)}

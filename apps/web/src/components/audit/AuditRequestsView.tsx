@@ -1,41 +1,42 @@
 import { useMemo, useState } from 'react';
 import {
-  DECISION_TIME_STEPS,
-  countDecisionTimes,
   countOf,
-  decisionHours,
-  describeDecisionTimes,
   describeRecordDays,
-  describeRequestResults,
   type TopUpRequest,
   type TopUpStatus,
+  type TopupsByDaySeries,
 } from '@agy/shared';
-import { CircleCheckBig, Clock, Download, Wallet } from 'lucide-react';
+import { ChartColumn, CircleCheckBig, Clock, Download, Wallet } from 'lucide-react';
 import { buildTopUpsExportCsvUrl, cancelOrRevokeTopUp, getTopUpsPage } from '../../api/client';
+import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatDisplayCurrency } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
-import { BarList } from '../ui/Bars';
+import { BarList, Legend } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
 import { Dialog } from '../ui/Dialog';
 import { DonutList } from '../ui/DonutList';
 import { EmptyArt } from '../ui/EmptyArt';
+import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { SearchBox } from '../ui/SearchBox';
 import { useLoad } from '../ui/useLoad';
-import { AuditTopRow, FilterRow, FilterSelect, RefreshButton } from './AuditControls';
+import { ColumnChart } from '../viz';
+import { AuditTopRow, DateRangeInputs, FilterRow, FilterSelect, RefreshButton, UnitFilter } from './AuditControls';
 import { BudgetRequestDrawer } from './BudgetRequestDrawer';
 import { DayChartCard } from './DayChartCard';
 import { RequestsTable } from './RequestsTable';
 import { TimelineSkeleton } from './Timeline';
-import { auditWindow, dayOf, lastDays } from './auditUtils';
+import {
+  belongsToSelectedUnit,
+  customAuditWindow,
+  longDay,
+  seriesWindowParams,
+  shortDay,
+} from './auditUtils';
 import { useAuditFilters, usePage } from './useAuditFilters';
-
-/** The most the server gives at once. The charts are drawn from these. */
-const NEWEST = 200;
-const CHART_DAYS = 30;
 
 const STATUSES: ReadonlyArray<{ id: TopUpStatus; label: string; color: string }> = [
   { id: 'approved', label: 'Approved', color: 'var(--good-fill)' },
@@ -44,37 +45,119 @@ const STATUSES: ReadonlyArray<{ id: TopUpStatus; label: string; color: string }>
   { id: 'expired', label: 'Approved (ended)', color: 'var(--viz-0)' },
 ];
 
+const LATENCY_BUCKET_ORDER: ReadonlyArray<{ serverKey: string; label: string }> = [
+  { serverKey: '< 1h', label: 'Under 1 hour' },
+  { serverKey: '1h - 4h', label: '1 to 4 hours' },
+  { serverKey: '4h - 24h', label: '4 to 24 hours' },
+  { serverKey: '1d - 3d', label: '1 to 3 days' },
+  { serverKey: '> 3d', label: 'Over 3 days' },
+];
+
+export type TopupChartMetric = 'count' | 'volume';
+
+/** Normalizes server-aggregated decision latency buckets into the 5 canonical buckets. */
+export function normalizeDecisionLatencyBuckets(
+  buckets: TopupsByDaySeries['decisionLatencyBuckets'],
+): Array<{ id: string; label: string; value: number; display: string }> {
+  const byKey = new Map(buckets.map((b) => [b.label.trim(), b.count]));
+  return LATENCY_BUCKET_ORDER.map(({ serverKey, label }) => {
+    const value = byKey.get(serverKey) ?? byKey.get(label) ?? 0;
+    return { id: serverKey, label, value, display: value.toLocaleString('en-US') };
+  });
+}
+
+/** Summarizes exact server status totals in plain language. */
+export function describeServerRequestResults(statusCounts: Readonly<Record<string, number>>): string | null {
+  const waiting = statusCounts.pending ?? 0;
+  const approved = (statusCounts.approved ?? 0) + (statusCounts.expired ?? 0);
+  const rejected = statusCounts.rejected ?? 0;
+  const decided = approved + rejected;
+  if (decided === 0) {
+    return waiting > 0 ? `**${waiting.toLocaleString('en-US')}** still waiting, none decided yet.` : null;
+  }
+  if (approved === decided) return 'Every decision was a **yes**.';
+  return `**${approved.toLocaleString('en-US')} of ${decided.toLocaleString('en-US')}** decisions were a yes.`;
+}
+
+/** Summarizes server decision latency buckets cleanly. */
+export function describeServerLatencyFinding(
+  buckets: ReadonlyArray<{ label: string; value: number }>,
+): string | null {
+  const total = buckets.reduce((sum, b) => sum + b.value, 0);
+  if (total === 0) return null;
+  let running = 0;
+  const midpoint = total / 2;
+  for (const bucket of buckets) {
+    running += bucket.value;
+    if (running >= midpoint) {
+      return `Half of **${total.toLocaleString('en-US')}** decisions finish in **${bucket.label.toLowerCase()}**.`;
+    }
+  }
+  return `**${total.toLocaleString('en-US')}** decided requests in this period.`;
+}
+
+/** Summarizes total requested vs approved dollar volume across the selected period. */
+export function describeServerVolumeFinding(
+  requestedUsd: readonly number[],
+  approvedUsd: readonly number[],
+): string | null {
+  const totalRequested = requestedUsd.reduce((sum, v) => sum + v, 0);
+  const totalApproved = approvedUsd.reduce((sum, v) => sum + v, 0);
+  if (totalRequested <= 0 && totalApproved <= 0) return null;
+  const pct = totalRequested > 0 ? Math.round((totalApproved / totalRequested) * 100) : 0;
+  return `**${formatDisplayCurrency(totalApproved)}** approved of **${formatDisplayCurrency(totalRequested)}** requested (${pct}%).`;
+}
+
 export function AuditRequestsView() {
-  const { role, can, reloadTree, refreshInbox } = useSession();
+  const { role, can, tree, reloadTree, refreshInbox } = useSession();
   const { pushToast } = useToast();
   const filters = useAuditFilters('all');
-  const { q, day, timeZone } = filters;
+  const { q, range, day, unitId, timeZone, fromDate, toDate, setFromDate, setToDate, clearDates } = filters;
   const status = STATUSES.find((s) => s.id === filters.status)?.id ?? null;
 
   const isReadOnly = role === 'finops_viewer' || role === 'security_auditor';
+  const canViewSeries = role !== 'developer' && role !== 'security_auditor';
   const canRequest = !isReadOnly && role !== null;
   const canIssueEmergency = can.canIssueEmergencyTopUp;
 
+  const [chartMetric, setChartMetric] = useState<TopupChartMetric>('count');
   const [pageSize, setPageSize] = useState(25);
-  const filterKey = JSON.stringify([q, status, day]);
+  const filterKey = JSON.stringify([q, status, range, day, unitId, fromDate, toDate]);
   const [page, setPage] = usePage(filterKey);
 
-  const newest = useLoad('newest', () => getTopUpsPage({ page: 1, pageSize: NEWEST }), 'The budget requests could not be read.', true);
-  const known = useMemo(() => newest.data?.topups ?? [], [newest.data]);
-  const hasMore = newest.data !== null && newest.data.total > known.length;
-  const dayBounds = useMemo(() => (day ? auditWindow('all', day, timeZone) : {}), [day, timeZone]);
+  const effectiveBounds = useMemo(
+    () => customAuditWindow(range, day, timeZone, fromDate, toDate),
+    [range, day, timeZone, fromDate, toDate],
+  );
+  const seriesParams = useMemo(
+    () => ({
+      ...seriesWindowParams(range, fromDate, toDate),
+      ...(unitId ? { scopeType: 'bu' as const, scopeId: unitId } : {}),
+    }),
+    [range, fromDate, toDate, unitId],
+  );
 
-  // Always drive table results from server pagination with search & day filters forwarded.
-  const useServer = true;
+  // Server-aggregated daily counts, dollar volumes, status distribution & decision latency (zero 200-row truncation).
+  const seriesLoad = useLoad(
+    canViewSeries && filters.ready
+      ? `topups-series:${JSON.stringify([seriesParams, timeZone])}`
+      : null,
+    (signal) => getSeries(['topups_by_day'], seriesParams, signal),
+    'The budget requests summary could not be read.',
+    true,
+  );
+
   const paged = useLoad(
-    JSON.stringify([status, q, day, dayBounds.from, dayBounds.to, page, pageSize]),
+    filters.ready
+      ? JSON.stringify([status, q, day, effectiveBounds.from, effectiveBounds.to, page, pageSize])
+      : null,
     () =>
       getTopUpsPage({
         status: status ?? undefined,
         search: q.trim() || undefined,
         day: day ?? undefined,
-        from: dayBounds.from,
-        to: dayBounds.to,
+        from: effectiveBounds.from,
+        to: effectiveBounds.to,
         page,
         pageSize,
       }),
@@ -84,17 +167,21 @@ export function AuditRequestsView() {
 
   const list = paged;
   const total = paged.data?.total ?? 0;
-  const rows = paged.data?.topups ?? [];
+  const rows = useMemo(
+    () => (paged.data?.topups ?? []).filter((r) => belongsToSelectedUnit(r.scopeType, r.scopeId, unitId, tree)),
+    [paged.data, unitId, tree],
+  );
+
   const exportCsvHref = useMemo(
     () =>
       buildTopUpsExportCsvUrl({
         status: status ?? undefined,
         search: q.trim() || undefined,
         day: day ?? undefined,
-        from: dayBounds.from,
-        to: dayBounds.to,
+        from: effectiveBounds.from,
+        to: effectiveBounds.to,
       }),
-    [status, q, day, dayBounds.from, dayBounds.to],
+    [status, q, day, effectiveBounds.from, effectiveBounds.to],
   );
 
   const [confirmTarget, setConfirmTarget] = useState<TopUpRequest | null>(null);
@@ -103,8 +190,8 @@ export function AuditRequestsView() {
   const [drawerMode, setDrawerMode] = useState<'request' | 'emergency' | null>(null);
 
   function reload() {
-    newest.reload();
-    if (useServer) paged.reload();
+    seriesLoad.reload();
+    paged.reload();
   }
 
   async function handleConfirmCancelOrRevoke() {
@@ -137,20 +224,66 @@ export function AuditRequestsView() {
     }
   }
 
-  const days = useMemo(() => lastDays(CHART_DAYS, timeZone), [timeZone]);
-  const createdOn = known.map((r) => ({ status: r.status, day: dayOf(r.createdAt, timeZone) }));
-  const series = STATUSES.map((s) => ({ ...s, values: days.map((d) => createdOn.filter((r) => r.status === s.id && r.day === d).length) }));
-  const byDay = days.map((_, i) => series.reduce((n, s) => n + s.values[i], 0));
-  const hours = decisionHours(known);
-  const times = countDecisionTimes(hours);
-  const isEmpty = newest.data !== null && newest.data.total === 0;
-  const waiting = known.filter((r) => r.status === 'pending').length;
-  const scopeNote = hasMore ? `The newest ${NEWEST} requests.` : 'All requests so far.';
+  const topupsSeries = seriesLoad.data?.topupsByDay ?? null;
+  const days = topupsSeries?.days ?? [];
+  const countSeries = useMemo(
+    () =>
+      topupsSeries
+        ? [
+            { id: 'approved', label: 'Approved', color: 'var(--good-fill)', values: topupsSeries.approvedCount },
+            { id: 'rejected', label: 'Declined', color: 'var(--bad-fill)', values: topupsSeries.deniedCount },
+            { id: 'pending', label: 'Waiting', color: 'var(--viz-1)', values: topupsSeries.pendingCount },
+          ]
+        : [],
+    [topupsSeries],
+  );
+  const byDayCount = useMemo(
+    () => days.map((_, i) => countSeries.reduce((sum, s) => sum + (s.values[i] ?? 0), 0)),
+    [days, countSeries],
+  );
+  const volumeSeries = useMemo(
+    () =>
+      topupsSeries
+        ? [
+            { id: 'requested', label: 'Requested ($)', color: 'var(--viz-2)', values: topupsSeries.requestedUsd },
+            { id: 'approved', label: 'Approved ($)', color: 'var(--good-fill)', values: topupsSeries.approvedUsd },
+          ]
+        : [],
+    [topupsSeries],
+  );
+
+  const latencyBuckets = useMemo(
+    () => (topupsSeries ? normalizeDecisionLatencyBuckets(topupsSeries.decisionLatencyBuckets) : []),
+    [topupsSeries],
+  );
+  const decidedCount = latencyBuckets.reduce((sum, b) => sum + b.value, 0);
+  const statusCounts = topupsSeries?.statusCounts ?? {};
+  const totalSeriesCount = topupsSeries?.totalCount ?? 0;
+  const waiting = statusCounts.pending ?? 0;
+  const hasAnyFilter = filters.hasFilters || Boolean(fromDate || toDate);
+  const isEmpty =
+    topupsSeries !== null && totalSeriesCount === 0 && paged.data !== null && paged.data.total === 0 && !hasAnyFilter;
+  const chartError =
+    seriesLoad.error ?? (seriesLoad.data && !topupsSeries ? 'The budget requests summary could not be read.' : null);
+  const selectedDayIdx = day ? days.indexOf(day) : -1;
   const grantUsd = confirmTarget ? (confirmTarget.approvedUsd ?? confirmTarget.requestedUsd) : 0;
+
+  const metricToggle = (
+    <Segmented
+      label="Chart metric"
+      testId="topups-chart-metric-toggle"
+      options={[
+        { id: 'count', label: 'Count', testId: 'topups-metric-count' },
+        { id: 'volume', label: 'Dollar volume ($)', testId: 'topups-metric-volume' },
+      ]}
+      value={chartMetric}
+      onChange={setChartMetric}
+    />
+  );
 
   return (
     <div className="space-y-[18px]" data-testid="audit-requests-view">
-      <AuditTopRow>
+      <AuditTopRow filters={filters}>
         <Link to={{ page: 'inbox', params: { kind: 'request' } }} className={`${linkClass} text-small`}>
           {waiting > 0 ? `${waiting.toLocaleString('en-US')} waiting in Inbox` : 'Open Inbox'}
         </Link>
@@ -164,7 +297,7 @@ export function AuditRequestsView() {
             <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
             Export CSV
           </a>
-          <RefreshButton loading={list.loading} onClick={reload} />
+          <RefreshButton loading={list.loading || seriesLoad.loading} onClick={reload} />
           {canRequest ? (
             <button type="button" data-testid="btn-new-topup-request" onClick={() => setDrawerMode('request')} className="ledger-btn-secondary">
               Request more budget
@@ -179,51 +312,128 @@ export function AuditRequestsView() {
       </AuditTopRow>
 
       <Grid>
-        {isEmpty || newest.error ? null : (
+        {isEmpty ? null : (
           <>
-            <DayChartCard
-              span={6}
-              height={272}
-              title={`Requests, last ${CHART_DAYS} days`}
-              days={newest.data ? days : []}
-              series={series}
-              selected={status}
-              onSelect={(id) => filters.set({ status: id ?? undefined })}
-              filters={filters}
-              finding={newest.data ? describeRecordDays(days, byDay, 'request', 'requests') : null}
-              info="Each request is on the day it was made, in the color of how it stands now. Select a color or a day to see only those in the list."
-              loading={newest.loading}
-              error={null}
-              onRetry={newest.reload}
-            />
-            <Card span={3} icon={CircleCheckBig} title="How they ended" finding={describeRequestResults(known)} info={`${scopeNote} Expired means the extra budget has run out.`}>
-              {newest.data ? (
-                <DonutList
-                  size={128}
-                  label="Budget requests by result"
-                  parts={STATUSES.map((s) => ({ ...s, value: known.filter((r) => r.status === s.id).length }))}
-                  centre={
-                    <>
-                      <b className="font-mono-tabular text-title leading-6 font-semibold">{known.length.toLocaleString('en-US')}</b>
-                      <span className="text-caption text-muted">{known.length === 1 ? 'request' : 'requests'}</span>
-                    </>
-                  }
-                />
+            {chartMetric === 'count' ? (
+              <DayChartCard
+                span={6}
+                height={272}
+                title="Requests by day"
+                days={topupsSeries ? days : []}
+                series={countSeries}
+                selected={status}
+                onSelect={(id) => filters.set({ status: id ?? undefined })}
+                filters={filters}
+                action={metricToggle}
+                finding={topupsSeries ? describeRecordDays(days, byDayCount, 'request', 'requests') : null}
+                info="Exact server counts across the selected period. Switch to Dollar volume ($) to compare requested vs approved budget grants."
+                loading={seriesLoad.loading}
+                error={chartError}
+                onRetry={seriesLoad.reload}
+              />
+            ) : (
+              <Card
+                span={6}
+                wide
+                icon={ChartColumn}
+                title="Requested vs approved ($)"
+                testId="topups-volume-chart-card"
+                finding={
+                  topupsSeries
+                    ? describeServerVolumeFinding(topupsSeries.requestedUsd, topupsSeries.approvedUsd)
+                    : null
+                }
+                info="Compares total budget requested against total budget approved each day across the entire selected period."
+                action={metricToggle}
+              >
+                {chartError ? (
+                  <LoadError what="Dollar volume" detail={chartError} onRetry={seriesLoad.reload} />
+                ) : !topupsSeries ? (
+                  <Skeleton className="h-[312px] w-full" />
+                ) : (
+                  <ColumnChart
+                    label="Requested vs approved budget volume by day"
+                    height={272}
+                    x={days.map(shortDay)}
+                    titles={days.map(longDay)}
+                    series={volumeSeries}
+                    format={(v) => formatDisplayCurrency(v)}
+                    selected={selectedDayIdx >= 0 ? selectedDayIdx : null}
+                    onSelect={(i) => filters.setDay(i === selectedDayIdx ? null : days[i])}
+                    header={
+                      <Legend
+                        items={volumeSeries.map((s) => ({
+                          label: s.label,
+                          color: s.color,
+                          display: formatDisplayCurrency(s.values.reduce((sum, v) => sum + v, 0)),
+                        }))}
+                      />
+                    }
+                    table={{
+                      columns: ['Day', 'Requested ($)', 'Approved ($)'],
+                      rows: days.map((d, i) => [
+                        shortDay(d),
+                        formatDisplayCurrency(topupsSeries.requestedUsd[i] ?? 0),
+                        formatDisplayCurrency(topupsSeries.approvedUsd[i] ?? 0),
+                      ]),
+                    }}
+                  />
+                )}
+              </Card>
+            )}
+
+            <Card
+              span={3}
+              icon={CircleCheckBig}
+              title="How they ended"
+              testId="topups-status-donut-card"
+              finding={topupsSeries ? describeServerRequestResults(statusCounts) : null}
+              info="Exact server totals across the selected period. Expired means the extra budget has run out."
+            >
+              {chartError ? (
+                <LoadError what="Request outcomes" detail={chartError} onRetry={seriesLoad.reload} />
+              ) : topupsSeries ? (
+                totalSeriesCount === 0 ? (
+                  <EmptyArt size="sm" title="No requests in this period" />
+                ) : (
+                  <DonutList
+                    size={128}
+                    label="Budget requests by result"
+                    parts={STATUSES.map((s) => ({ ...s, value: statusCounts[s.id] ?? 0 }))}
+                    centre={
+                      <>
+                        <b className="font-mono-tabular text-title leading-6 font-semibold">
+                          {totalSeriesCount.toLocaleString('en-US')}
+                        </b>
+                        <span className="text-caption text-muted">
+                          {totalSeriesCount === 1 ? 'request' : 'requests'}
+                        </span>
+                      </>
+                    }
+                  />
+                )
               ) : (
                 <Skeleton className="h-[240px] w-full" />
               )}
             </Card>
-            <Card span={3} icon={Clock} title="Time to a decision" finding={describeDecisionTimes(hours)} info={`${scopeNote} From asking to the answer, for requests that were decided.`}>
-              {!newest.data ? (
+
+            <Card
+              span={3}
+              icon={Clock}
+              title="Time to a decision"
+              testId="topups-decision-latency-card"
+              finding={topupsSeries ? describeServerLatencyFinding(latencyBuckets) : null}
+              info="Exact server distribution from asking to the answer, for every decided request in the selected period."
+            >
+              {chartError ? (
+                <LoadError what="Decision latency" detail={chartError} onRetry={seriesLoad.reload} />
+              ) : !topupsSeries ? (
                 <Skeleton className="h-[240px] w-full" />
-              ) : hours.length === 0 ? (
+              ) : decidedCount === 0 ? (
                 <EmptyArt size="sm" title="Nothing decided yet" />
               ) : (
                 <div className="my-auto">
-                  <BarList
-                    label="Decisions by how long they took"
-                    items={DECISION_TIME_STEPS.map((step, i) => ({ id: step.label, label: step.label, value: times[i], display: String(times[i]) }))}
-                  />
+                  <BarList label="Decisions by how long they took" items={latencyBuckets} />
                 </div>
               )}
             </Card>
@@ -235,8 +445,12 @@ export function AuditRequestsView() {
           icon={Wallet}
           tone="plain"
           title="Budget requests"
-          finding={list.data && total > 0 ? `**${countOf(total, 'request', 'requests')}**${filters.hasFilters ? ' match' : ', newest first'}.` : null}
-          info={hasMore ? `Charts summarize the newest ${NEWEST} requests; table search and filters page across the full history.` : undefined}
+          finding={
+            list.data && total > 0
+              ? `**${countOf(total, 'request', 'requests')}**${hasAnyFilter ? ' match' : ', newest first'}.`
+              : null
+          }
+          info="All charts and table totals are computed on the server across the full selected date range."
         >
           {isEmpty ? null : (
             <FilterRow filters={filters}>
@@ -257,6 +471,16 @@ export function AuditRequestsView() {
                   { value: 'expired', label: 'Expired' },
                 ]}
                 onChange={(next) => filters.set({ status: next })}
+              />
+              <UnitFilter filters={filters} />
+              <DateRangeInputs
+                fromDate={fromDate}
+                toDate={toDate}
+                onFromChange={setFromDate}
+                onToChange={setToDate}
+                onClear={clearDates}
+                testIdPrefix="audit-requests"
+                itemName="budget requests"
               />
             </FilterRow>
           )}
@@ -310,7 +534,11 @@ export function AuditRequestsView() {
 
       {confirmTarget ? (
         <Dialog
-          title={confirmTarget.status === 'approved' ? `Revoke ${formatDisplayCurrency(grantUsd)} grant?` : `Cancel request for ${confirmTarget.scopeName}?`}
+          title={
+            confirmTarget.status === 'approved'
+              ? `Revoke ${formatDisplayCurrency(grantUsd)} grant?`
+              : `Cancel request for ${confirmTarget.scopeName}?`
+          }
           busy={revoking}
           onClose={() => setConfirmTarget(null)}
           testId="confirm-topup-revoke-dialog"

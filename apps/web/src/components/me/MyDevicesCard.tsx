@@ -1,6 +1,22 @@
 import { useState } from 'react';
-import { Clock3, KeyRound, Laptop, LaptopMinimal, Monitor, RefreshCw, Terminal, Unplug, type LucideIcon } from 'lucide-react';
-import type { EnrolledDevice } from '@agy/shared';
+import {
+  Clock3,
+  KeyRound,
+  Laptop,
+  LaptopMinimal,
+  Monitor,
+  Radio,
+  RefreshCw,
+  Terminal,
+  Unplug,
+  type LucideIcon,
+} from 'lucide-react';
+import {
+  formatClientSurfaceLabel,
+  normalizeClientSurface,
+  type EnrolledDevice,
+  type PortalTelemetryHealth,
+} from '@agy/shared';
 import { getBrokerDevices, revokeBrokerDevice } from '../../api/client';
 import { fill, type PortalCopy } from '../../i18n/portalCopy';
 import { cn } from '../../utils/cn';
@@ -11,11 +27,29 @@ import { Dialog } from '../ui/Dialog';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError } from '../ui/Page';
 import { osName } from './connect/connection';
+import { getPortalDeepDiveCopy } from './deepDiveCopy';
 import type { MyFormat } from './format';
 
 const OS_ICON: Record<string, LucideIcon> = { windows: Monitor, linux: Terminal };
 /** With more places than this, single tiles would say less than the sentence does. */
 const MOST_SLOTS = 6;
+
+/** Formats the compact live Tool Telemetry pill label from `portalMe.telemetryHealth`. */
+export function formatTelemetryPillText(
+  health: PortalTelemetryHealth | null | undefined,
+  locale: MyFormat['locale'],
+): { active: boolean; text: string } {
+  const tc = getPortalDeepDiveCopy(locale).telemetry;
+  if (!health?.otlpActive) {
+    return { active: false, text: tc.wireOnly };
+  }
+  const version = health.lastClientVersion
+    ? `v${health.lastClientVersion.trim().replace(/^v/i, '')}`
+    : null;
+  const repo = health.lastRepoSlug?.trim() || null;
+  const parts = [tc.active, version, repo].filter((p): p is string => Boolean(p));
+  return { active: true, text: parts.join(' · ') };
+}
 
 /** The laptops that send requests in this person's name, and how many more can join. */
 export function MyDevicesCard({
@@ -23,6 +57,7 @@ export function MyDevicesCard({
   initial,
   max,
   canDisconnect,
+  telemetryHealth,
   copy,
   format,
   onChanged,
@@ -31,12 +66,15 @@ export function MyDevicesCard({
   initial: readonly EnrolledDevice[];
   max: number;
   canDisconnect: boolean;
+  telemetryHealth?: PortalTelemetryHealth | null;
   copy: PortalCopy;
   format: MyFormat;
   /** Called after a laptop was disconnected, and with the list after a refresh. */
   onChanged: () => void;
 }) {
   const td = copy.devices;
+  const tp = copy.portal;
+  const tc = getPortalDeepDiveCopy(format.locale).telemetry;
   const { pushToast } = useToast();
   const [fresh, setFresh] = useState<{ from: readonly EnrolledDevice[]; items: EnrolledDevice[] } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -49,6 +87,12 @@ export function MyDevicesCard({
   const active = devices.filter((d) => d.status === 'active');
   const old = devices.filter((d) => d.status !== 'active');
   const slots = Math.max(max, active.length);
+
+  const telemetry = formatTelemetryPillText(telemetryHealth, format.locale);
+  const surfaceText = telemetryHealth?.lastClientSurface
+    ? (tp.surfaces[normalizeClientSurface(telemetryHealth.lastClientSurface)] ??
+      formatClientSurfaceLabel(telemetryHealth.lastClientSurface))
+    : null;
 
   async function reload() {
     setLoading(true);
@@ -94,6 +138,33 @@ export function MyDevicesCard({
         </button>
       }
     >
+      <div
+        data-testid="portal-telemetry-health"
+        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper px-3 py-2"
+      >
+        <div className="min-w-0">
+          <p className="text-caption font-medium text-mid">{tc.label}</p>
+          {telemetry.active && (telemetryHealth?.lastOtlpAt || surfaceText) ? (
+            <p className="truncate text-caption text-muted">
+              {[
+                telemetryHealth?.lastOtlpAt ? fill(tc.lastSignal, { ago: format.ago(telemetryHealth.lastOtlpAt) }) : null,
+                surfaceText,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          ) : null}
+        </div>
+        <Chip
+          tone={telemetry.active ? 'good' : 'warn'}
+          icon={Radio}
+          title={telemetry.text}
+          className="max-w-full"
+        >
+          <span data-testid="portal-telemetry-status-pill">{telemetry.text}</span>
+        </Chip>
+      </div>
+
       {error ? (
         <LoadError what={td.loadErrorWhat} detail={error} onRetry={() => void reload()} />
       ) : devices.length === 0 ? (

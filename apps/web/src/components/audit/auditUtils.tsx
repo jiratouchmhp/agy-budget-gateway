@@ -1,5 +1,11 @@
 import React from 'react';
-import { addDaysToDateKey, type FinOpsAnomaly, type ModelCatalogEntry, type UsageTimeRange } from '@agy/shared';
+import {
+  addDaysToDateKey,
+  type FinOpsAnomaly,
+  type HierarchyTreeResponse,
+  type ModelCatalogEntry,
+  type UsageTimeRange,
+} from '@agy/shared';
 
 export type AuditTimeRange = '24h' | '7d' | '30d' | 'all';
 
@@ -65,6 +71,80 @@ export function auditWindow(range: AuditTimeRange, day: string | null, timeZone:
   if (range === 'all') return {};
   if (range === '24h') return { from: new Date(Date.now() - 24 * 3_600_000).toISOString() };
   return { from: startOfDay(lastDays(RANGE_DAYS[range], timeZone)[0], timeZone).toISOString() };
+}
+
+/**
+ * ISO `[from, to]` bounds combining a clicked chart day, optional custom `From`/`To` dates,
+ * and the preset `AuditTimeRange`. A clicked day takes priority over custom dates and preset range.
+ */
+export function customAuditWindow(
+  range: AuditTimeRange,
+  day: string | null,
+  timeZone: string,
+  fromDate: string,
+  toDate: string,
+): { from?: string; to?: string } {
+  if (day) return auditWindow(range, day, timeZone);
+  const cleanFrom = /^\d{4}-\d{2}-\d{2}$/.test(fromDate) ? fromDate : '';
+  const cleanTo = /^\d{4}-\d{2}-\d{2}$/.test(toDate) ? toDate : '';
+  if (cleanFrom || cleanTo) {
+    const [startYmd, endYmd] =
+      cleanFrom && cleanTo && cleanFrom > cleanTo ? [cleanTo, cleanFrom] : [cleanFrom, cleanTo];
+    return {
+      from: startYmd ? startOfDay(startYmd, timeZone).toISOString() : undefined,
+      to: endYmd
+        ? new Date(startOfDay(addDaysToDateKey(endYmd, 1), timeZone).getTime() - 1).toISOString()
+        : undefined,
+    };
+  }
+  return auditWindow(range, null, timeZone);
+}
+
+/** Query parameters for `/api/v1/analytics/series`, honoring custom `From`/`To` date inputs. */
+export function seriesWindowParams(
+  range: AuditTimeRange,
+  fromDate: string,
+  toDate: string,
+): { range: UsageTimeRange; from?: string; to?: string } {
+  const cleanFrom = /^\d{4}-\d{2}-\d{2}$/.test(fromDate) ? fromDate : '';
+  const cleanTo = /^\d{4}-\d{2}-\d{2}$/.test(toDate) ? toDate : '';
+  if (cleanFrom || cleanTo) {
+    const [startYmd, endYmd] =
+      cleanFrom && cleanTo && cleanFrom > cleanTo ? [cleanTo, cleanFrom] : [cleanFrom, cleanTo];
+    return {
+      range: 'custom',
+      from: startYmd || undefined,
+      to: endYmd || undefined,
+    };
+  }
+  return { range: SERIES_RANGE[range] };
+}
+
+/**
+ * Returns true when an alert, anomaly, or top-up request is compatible with a selected BU filter.
+ * Records explicitly scoped to another BU or another BU's team are excluded; user-level records
+ * stay visible unless excluded by server scope filtering.
+ */
+export function belongsToSelectedUnit(
+  scopeType: string,
+  scopeId: string,
+  unitId: string,
+  tree: HierarchyTreeResponse | null,
+): boolean {
+  if (!unitId) return true;
+  if (scopeType === 'bu' || scopeType === 'bu_monthly') {
+    return scopeId === unitId;
+  }
+  if (scopeType === 'team' || scopeType === 'team_monthly') {
+    const units = tree?.organizations?.[0]?.businessUnits ?? [];
+    const selectedBu = units.find((u) => u.buId === unitId);
+    if (!selectedBu) return true;
+    const selectedTeams = new Set(selectedBu.teams.map((t) => t.teamId));
+    if (selectedTeams.has(scopeId)) return true;
+    const anyKnownTeam = units.some((u) => u.teams.some((t) => t.teamId === scopeId));
+    return !anyKnownTeam;
+  }
+  return true;
 }
 
 const inWords = (day: string, options: Intl.DateTimeFormatOptions) =>

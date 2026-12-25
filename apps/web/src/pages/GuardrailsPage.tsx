@@ -6,6 +6,7 @@ import { ApprovalsCard } from '../components/guardrails/ApprovalsCard';
 import { BudgetLimitsCard } from '../components/guardrails/BudgetLimitsCard';
 import { BudgetSafetyCard } from '../components/guardrails/BudgetSafetyCard';
 import { FindingsCard } from '../components/guardrails/FindingsCard';
+import { GuardrailEfficacyCard } from '../components/guardrails/GuardrailEfficacyCard';
 import { ProtectionCard } from '../components/guardrails/ProtectionCard';
 import { KeyPolicyCard, SpendAlertsCard } from '../components/guardrails/SmallCards';
 import { ReadOnlyNotice } from '../components/settings/SettingsShared';
@@ -17,8 +18,16 @@ import { useSession } from '../session';
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : 'Please try again.');
 
 export function GuardrailsPage() {
-  const { can, capabilities, tree, reloadTree } = useSession();
-  const canEdit = can.canManageSettingsAndGuardrails || capabilities.authMode === 'dev_open';
+  const { can, capabilities, role, tree, reloadTree } = useSession();
+  const canEdit =
+    can.canManageSettingsAndGuardrails || (!role && capabilities.authMode === 'dev_open');
+  const canViewGuardrails =
+    can.canManageSettingsAndGuardrails ||
+    can.canViewSettingsReadOnly ||
+    (!role && capabilities.authMode === 'dev_open');
+  const canBacktest =
+    role !== 'developer' &&
+    (can.canViewOrgAndFinops || (!role && capabilities.authMode === 'dev_open'));
   const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const org = tree?.organizations[0] ?? null;
 
@@ -27,8 +36,10 @@ export function GuardrailsPage() {
   const [error, setError] = useState<string | null>(null);
   const [limits, setLimits] = useState<BudgetLimitsResponse | null>(null);
   const [limitsError, setLimitsError] = useState<string | null>(null);
+  const [efficacyRefreshKey, setEfficacyRefreshKey] = useState(0);
 
   const loadSettings = useCallback(async () => {
+    if (!canViewGuardrails) return;
     setError(null);
     try {
       const [s, m] = await Promise.all([getOpsSettings(), getModels().catch(() => [])]);
@@ -37,15 +48,16 @@ export function GuardrailsPage() {
     } catch (err) {
       setError(messageOf(err));
     }
-  }, []);
+  }, [canViewGuardrails]);
   const loadLimits = useCallback(async () => {
+    if (!canViewGuardrails) return;
     setLimitsError(null);
     try {
       setLimits(await getBudgetLimits());
     } catch (err) {
       setLimitsError(messageOf(err));
     }
-  }, []);
+  }, [canViewGuardrails]);
   useEffect(() => {
     void loadSettings();
     void loadLimits();
@@ -64,9 +76,11 @@ export function GuardrailsPage() {
           onRetry={() => void loadLimits()}
           onSaved={async (next) => {
             setLimits(next);
+            setEfficacyRefreshKey((k) => k + 1);
             await reloadTree();
           }}
           canEdit={canEdit}
+          canBacktest={canBacktest}
           watchOnly={org?.policy.enforcementMode === 'shadow'}
           cheaperOn={settings?.autoDowngradeEnabled ?? true}
         />
@@ -74,6 +88,10 @@ export function GuardrailsPage() {
         {card ? (
           <>
             <ProtectionCard {...card} />
+            <GuardrailEfficacyCard
+              protectionOff={settings?.modelArmorMode === 'disabled'}
+              refreshKey={efficacyRefreshKey}
+            />
             <BudgetSafetyCard {...card} org={org} models={models} />
             <ApprovalsCard {...card} />
             <SpendAlertsCard {...card} />

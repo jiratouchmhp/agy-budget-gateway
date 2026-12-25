@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { resolvePersonBudgetStatus, type BudgetStatus } from '@agy/shared';
-import { ArrowDownRight, Ban, Check, KeyRound, type LucideIcon } from 'lucide-react';
+import { ArrowDownRight, Ban, Check, KeyRound, Shield, ShieldCheck, type LucideIcon } from 'lucide-react';
 import { getSeries } from '../../api/series';
 import { cn } from '../../utils/cn';
 import { formatRoleLabel, formatUsdSubtitle } from '../../utils/format';
@@ -93,6 +93,29 @@ function PersonStatus({ person, capUsageByScopeId }: { person: DirectoryPerson; 
   );
 }
 
+export type ClientPosture = 'device' | 'mtls' | 'key';
+
+const POSTURE_BADGES: Record<ClientPosture, { label: string; title: string; tone: Tone; icon: LucideIcon }> = {
+  device: {
+    label: 'Device proof',
+    title: 'Signed workstation device proof-of-possession',
+    tone: 'good',
+    icon: ShieldCheck,
+  },
+  mtls: {
+    label: 'mTLS',
+    title: 'Mutual TLS workstation certificate',
+    tone: 'blue',
+    icon: Shield,
+  },
+  key: {
+    label: 'Key',
+    title: 'Active personal API key',
+    tone: 'plain',
+    icon: KeyRound,
+  },
+};
+
 export interface PeopleSelection {
   ids: ReadonlySet<string>;
   /** Why this person cannot be selected, or null when they can. */
@@ -109,6 +132,7 @@ export function PeopleTable({
   people,
   version,
   capUsageByScopeId,
+  postureByUserId,
   selection,
   sort,
   onSort,
@@ -119,6 +143,8 @@ export function PeopleTable({
   people: readonly DirectoryPerson[];
   version: number;
   capUsageByScopeId: ReadonlyMap<string, number>;
+  /** Optional map of per-person client auth posture (`device` / `mtls` / `key`). */
+  postureByUserId?: ReadonlyMap<string, ClientPosture>;
   /** Left out for people who may not change anyone. */
   selection?: PeopleSelection;
   sort: PeopleSort;
@@ -189,6 +215,9 @@ export function PeopleTable({
               {formatMoney(p.monthlySpendUsd)}
             </span>
           );
+          const posture: ClientPosture | undefined =
+            postureByUserId?.get(p.userId) ?? (p.activeKeyCount > 0 ? 'key' : undefined);
+          const postureMeta = posture ? POSTURE_BADGES[posture] : null;
           return (
             <tr key={p.userId} data-testid={`people-row-${p.userId}`} data-selected={selected || undefined}>
               {selection ? (
@@ -209,7 +238,18 @@ export function PeopleTable({
                 <div className="flex items-center gap-2.5">
                   <Face name={p.displayName} />
                   <div className="min-w-0">
-                    <p className="font-semibold text-ink">{p.displayName}</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="font-semibold text-ink">{p.displayName}</p>
+                      {postureMeta ? (
+                        <Chip
+                          tone={postureMeta.tone}
+                          icon={postureMeta.icon}
+                          title={postureMeta.title}
+                        >
+                          {postureMeta.label}
+                        </Chip>
+                      ) : null}
+                    </div>
                     <p title={p.email} className="max-w-[150px] truncate text-caption text-muted">
                       {p.email}
                     </p>

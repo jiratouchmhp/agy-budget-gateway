@@ -89,12 +89,16 @@ export function SpendCard({
   error,
   onRetry,
   canOpenTest,
+  periodLabel,
+  scopeLabel,
 }: {
   models: readonly ModelCatalogEntry[];
   usage: UsageByModel | null;
   error: string | null;
   onRetry: () => void;
   canOpenTest: boolean;
+  periodLabel?: string;
+  scopeLabel?: string;
 }) {
   const points = useMemo(() => {
     const byId = new Map(models.map((m) => [m.modelId, m]));
@@ -104,6 +108,8 @@ export function SpendCard({
       .sort((a, b) => b.spendUsd - a.spendUsd);
   }, [models, usage]);
   const share = (n: number) => (n > 0 && n < 1 ? 'under 1%' : `${Number(n.toFixed(1))}%`);
+  const periodText = periodLabel ?? 'This month';
+  const contextLead = scopeLabel ? `${scopeLabel} · ${periodText}.` : `${periodText}.`;
 
   return (
     <Card
@@ -113,8 +119,8 @@ export function SpendCard({
       finding={usage && !error ? describeCatalogSpend(points) : null}
       info={
         points.length < FEW
-          ? 'This month.'
-          : 'This month. Each circle is a model, and a larger circle cost more. Above the dashed line a model takes more of the spend than of the requests.'
+          ? contextLead
+          : `${contextLead} Each circle is a model, and a larger circle cost more. Above the dashed line a model takes more of the spend than of the requests.`
       }
       testId="model-spend-card"
     >
@@ -124,7 +130,7 @@ export function SpendCard({
         <Skeleton className="h-[424px]" />
       ) : points.length === 0 ? (
         <EmptyArt
-          title="No requests this month"
+          title={periodLabel ? `No requests in ${periodLabel.toLowerCase()}` : 'No requests this month'}
           detail="Each model appears here after its first request."
           action={
             canOpenTest ? (
