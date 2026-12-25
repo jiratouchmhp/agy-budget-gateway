@@ -17,13 +17,20 @@ const {
   validateEndpointUrl,
 } = require('./uriValidator');
 const {
+  MANAGED_OTEL_ENV_KEYS,
+  STANDARD_OTEL_ENV_KEYS,
   applyGatewayConfig,
+  buildOtlpEnvVars,
   getBackupStatus,
+  isManagedByExtension,
   readConfiguredGatewayInfo,
   readConfiguredLocalSecret,
+  removeGatewayEnv,
   revertGatewayConfig,
   syncAllowedModelsConfig,
+  writeGatewayEnv,
 } = require('./configBackup');
+const { createWorkspaceAttributionResolver } = require('./workspaceAttribution');
 const {
   DEFAULT_PORT,
   createLoopbackProxy,
@@ -85,6 +92,9 @@ let usageUnsubscribe = null;
 let externalUsageTimer = null;
 let externalAlertEvaluator = new ThresholdAlertEvaluator();
 let activeExtensionContext = null;
+let workspaceAttributionResolver = null;
+let activeLocalSecret = null;
+let lastRenderedRepoSlug = null;
 let updateCheckDoneThisSession = false;
 let updateCheckTimer = null;
 let lastUpstreamAlertByKey = new Map();
@@ -212,6 +222,10 @@ function getExtensionConfig() {
     Number.isFinite(rawRefreshSec) && rawRefreshSec > 0
       ? Math.min(3600, Math.floor(rawRefreshSec))
       : 0;
+  const enableOtlpTelemetry = cfg.get('enableOtlpTelemetry', true) !== false;
+  const exportStandardOtelEnv = cfg.get('exportStandardOtelEnv', false) === true;
+  const sendWorkspaceAttribution = cfg.get('sendWorkspaceAttribution', true) !== false;
+  const projectTag = String(cfg.get('projectTag', '') || '').trim();
 
   return {
     trustedBrokerHosts: Array.isArray(trustedBrokerHosts) ? trustedBrokerHosts : [],
@@ -221,6 +235,160 @@ function getExtensionConfig() {
     usageAlertsEnabled,
     statusBarFormat,
     usageRefreshSeconds,
+    enableOtlpTelemetry,
+    exportStandardOtelEnv,
+    sendWorkspaceAttribution,
+    projectTag,
+  };
+}
+
+function getOrCreateWorkspaceAttributionResolver() {
+  if (!workspaceAttributionResolver) {
+    workspaceAttributionResolver = createWorkspaceAttributionResolver({
+      vscodeApi: vscode,
+      getConfig: () => getExtensionConfig(),
+    });
+  }
+  return workspaceAttributionResolver;
+}
+
+/**
+ * Clears all Antigravity/standard OTLP environment variables from VS Code's
+ * `context.environmentVariableCollection` so integrated terminals no longer inherit them.
+ * @param {import('vscode').ExtensionContext | null | undefined} context
+ */
+function clearOtlpEnvironmentCollection(context) {
+  const collection = context && context.environmentVariableCollection;
+  if (!collection || typeof collection.delete !== 'function') {
+    return { cleared: false, keys: [] };
+  }
+  for (const key of MANAGED_OTEL_ENV_KEYS) {
+    collection.delete(key);
+  }
+  return { cleared: true, keys: [...MANAGED_OTEL_ENV_KEYS] };
+}
+
+/**
+ * Applies (or clears) local loopback OTLP environment variables on VS Code's
+ * `context.environmentVariableCollection` so integrated terminals and spawned
+ * Antigravity/AGY subprocesses inherit OTLP immediately.
+ *
+ * @param {import('vscode').ExtensionContext | null | undefined} context
+ * @param {{
+ *   port: number,
+ *   localSecret: string,
+ *   enableOtlpTelemetry?: boolean,
+ *   exportStandardOtelEnv?: boolean
+ * }} options
+ */
+function applyOtlpEnvironmentCollection(
+  context,
+  { port, localSecret, enableOtlpTelemetry = true, exportStandardOtelEnv = false },
+) {
+  const collection = context && context.environmentVariableCollection;
+  if (!collection || typeof collection.replace !== 'function') {
+    return { applied: false, envVars: {} };
+  }
+
+  if (
+    !enableOtlpTelemetry ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    typeof localSecret !== 'string' ||
+    !localSecret.trim()
+  ) {
+    clearOtlpEnvironmentCollection(context);
+    return { applied: false, envVars: {} };
+  }
+
+  const envVars = buildOtlpEnvVars({
+    port,
+    localSecret,
+    enableOtlpTelemetry: true,
+    exportStandardOtelEnv: Boolean(exportStandardOtelEnv),
+  });
+
+  for (const [key, value] of Object.entries(envVars)) {
+    collection.replace(key, value);
+  }
+
+  if (!exportStandardOtelEnv && typeof collection.delete === 'function') {
+    for (const stdKey of STANDARD_OTEL_ENV_KEYS) {
+      collection.delete(stdKey);
+    }
+  }
+
+  return { applied: true, envVars };
+}
+
+/**
+ * Synchronizes both `~/.config/antigravity/gateway.env` (atomic 0600) and
+ * `context.environmentVariableCollection` according to `enableOtlpTelemetry` and
+ * `exportStandardOtelEnv`.
+ */
+function syncOtlpTelemetryEnvironment(
+  context,
+  {
+    homeDir = os.homedir(),
+    port,
+    localSecret,
+    enableOtlpTelemetry = true,
+    exportStandardOtelEnv = false,
+    allowedModels = undefined,
+    externalDaemon = false,
+  },
+) {
+  const envCollectionRes = applyOtlpEnvironmentCollection(context, {
+    port,
+    localSecret,
+    enableOtlpTelemetry,
+    exportStandardOtelEnv,
+  });
+
+  let wroteEnvFile = false;
+  let removedEnvFile = false;
+  if (
+    enableOtlpTelemetry &&
+    Number.isInteger(port) &&
+    port >= 1 &&
+    port <= 65535 &&
+    typeof localSecret === 'string' &&
+    localSecret.trim()
+  ) {
+    try {
+      writeGatewayEnv({
+        homeDir,
+        port,
+        localSecret,
+        enableOtlpTelemetry: true,
+        exportStandardOtelEnv: Boolean(exportStandardOtelEnv),
+        allowedModels,
+      });
+      wroteEnvFile = true;
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Failed to write ~/.config/antigravity/gateway.env: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  } else if (!enableOtlpTelemetry && !externalDaemon && isManagedByExtension({ homeDir })) {
+    try {
+      const rem = removeGatewayEnv({ homeDir });
+      removedEnvFile = rem.removed;
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Failed to remove ~/.config/antigravity/gateway.env: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return {
+    appliedCollection: envCollectionRes.applied,
+    envVars: envCollectionRes.envVars,
+    wroteEnvFile,
+    removedEnvFile,
   };
 }
 
@@ -650,6 +818,8 @@ async function switchProfile(context, profileName, options = {}) {
   }
 
   activeCreds = null;
+  activeLocalSecret = null;
+  clearOtlpEnvironmentCollection(context);
   const cfg = getExtensionConfig();
   updateStatusBar('disconnected', null, cfg.localPort);
   if (usageViewProvider) {
@@ -693,6 +863,8 @@ async function deleteProfile(context, profileName, options = {}) {
       });
     } else {
       activeCreds = null;
+      activeLocalSecret = null;
+      clearOtlpEnvironmentCollection(context);
       const cfg = getExtensionConfig();
       updateStatusBar('disconnected', null, cfg.localPort);
       if (usageViewProvider) {
@@ -1589,7 +1761,17 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
   activePort = targetPort;
   activeCreds = adoptedCreds;
   activeHomeDir = homeDir;
+  activeLocalSecret = configuredSecret;
   latestUsageSnapshot = null;
+
+  syncOtlpTelemetryEnvironment(context, {
+    homeDir,
+    port: targetPort,
+    localSecret: configuredSecret,
+    enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+    exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+    externalDaemon: true,
+  });
 
   if (probe.data.upgradeRequired || probe.data.lastErrorCode) {
     lastAuthError = {
@@ -1661,8 +1843,9 @@ async function ensureLoopbackProxyRunning(
   initialExpiresInSec = 0,
   options = {},
 ) {
-  const { localPort } = getExtensionConfig();
-  const homeDir = options.homeDir || os.homedir();
+  const cfg = getExtensionConfig();
+  const { localPort } = cfg;
+  const homeDir = options.homeDir || activeHomeDir || os.homedir();
   const allowedModels = Array.isArray(options.allowedModels) ? options.allowedModels : undefined;
   const otlpEndpoint = options.otlpEndpoint || null;
 
@@ -1683,6 +1866,22 @@ async function ensureLoopbackProxyRunning(
         activeCreds = creds;
         activeHomeDir = homeDir;
         latestUsageSnapshot = null;
+        let reusedSecret = readConfiguredLocalSecret({ homeDir });
+        if (!reusedSecret && context && context.secrets && typeof context.secrets.get === 'function') {
+          reusedSecret = await context.secrets.get(LOCAL_SECRET_KEY);
+        }
+        activeLocalSecret = reusedSecret || null;
+        if (reusedSecret) {
+          syncOtlpTelemetryEnvironment(context, {
+            homeDir,
+            port: localPort,
+            localSecret: reusedSecret,
+            enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+            exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+            allowedModels,
+            externalDaemon: true,
+          });
+        }
         if (probe.data && (probe.data.lastErrorCode || probe.data.upgradeRequired)) {
           lastAuthError = {
             code:
@@ -1771,6 +1970,7 @@ async function ensureLoopbackProxyRunning(
       teamName: creds.teamName,
       cohortExpiresAt: creds.cohortExpiresAt,
       clientVersion: EXTENSION_VERSION,
+      attributionProvider: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
       secretStore: {
         saveCredentials: async (updated) => {
           await saveStoredCredentials(context, {
@@ -1882,6 +2082,8 @@ async function ensureLoopbackProxyRunning(
       localSecret,
       gatewayUrl: creds.gatewayUrl,
       otlpEndpoint,
+      enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+      exportStandardOtelEnv: cfg.exportStandardOtelEnv,
       allowedModels,
     });
     if (portConflict) {
@@ -1896,9 +2098,20 @@ async function ensureLoopbackProxyRunning(
   activePort = started.port;
   activeCreds = creds;
   activeHomeDir = homeDir;
+  activeLocalSecret = localSecret;
   externalDaemonHealthy = false;
   lastAuthError = null;
   latestUsageSnapshot = proxy.getUsageSnapshot();
+
+  syncOtlpTelemetryEnvironment(context, {
+    homeDir,
+    port: started.port,
+    localSecret,
+    enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+    exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+    allowedModels,
+    externalDaemon: false,
+  });
 
   if (proxy.usageTracker) {
     usageUnsubscribe = proxy.usageTracker.subscribe((snap) => {
@@ -1936,7 +2149,7 @@ async function performEnrollment(
   options = {},
 ) {
   const cfg = getExtensionConfig();
-  const homeDir = options.homeDir || os.homedir();
+  const homeDir = options.homeDir || activeHomeDir || os.homedir();
 
   const confirmSpec = buildEnrollmentConfirmation(brokerHost, cfg.trustedBrokerHosts);
   if (confirmSpec.blocked) {
@@ -2038,7 +2251,18 @@ async function performEnrollment(
         localSecret,
         gatewayUrl: creds.gatewayUrl,
         otlpEndpoint: enrolled.otlpEndpoint || null,
+        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
         allowedModels,
+      });
+      syncOtlpTelemetryEnvironment(context, {
+        homeDir,
+        port: started.port,
+        localSecret,
+        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+        allowedModels,
+        externalDaemon: true,
       });
     }
 
@@ -3170,7 +3394,7 @@ async function handleStatus(context) {
 
 async function handleRevert(context, options = {}) {
   const cfg = getExtensionConfig();
-  const homeDir = options.homeDir || os.homedir();
+  const homeDir = options.homeDir || activeHomeDir || os.homedir();
   if (!options.skipConfirm) {
     const confirm = await vscode.window.showWarningMessage(
       'Disconnect Antigravity Zero-Key Connect, revoke this device, clear saved credentials, and restore your original ~/.gemini/config/config.json?',
@@ -3189,14 +3413,16 @@ async function handleRevert(context, options = {}) {
     await revokeDeviceBestEffort(creds);
   }
 
-  // 2. Stop in-process loopback proxy
+  // 2. Stop in-process loopback proxy & clear integrated terminal OTLP env vars
   await stopActiveProxy();
   activeCreds = null;
+  activeLocalSecret = null;
   lastAuthError = null;
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
   activePort = cfg.localPort;
+  clearOtlpEnvironmentCollection(context);
 
   // 3. Clear VS Code SecretStorage entries for the active profile
   const profileStore = await loadProfileStore(context);
@@ -3259,6 +3485,12 @@ async function activate(context, options = {}) {
   lastAuthError = null;
   latestUsageSnapshot = null;
   activeCreds = null;
+  activeLocalSecret = null;
+  lastRenderedRepoSlug = null;
+  workspaceAttributionResolver = createWorkspaceAttributionResolver({
+    vscodeApi: vscode,
+    getConfig: () => getExtensionConfig(),
+  });
   lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator = new ThresholdAlertEvaluator();
   activePort = getExtensionConfig().localPort;
@@ -3267,14 +3499,23 @@ async function activate(context, options = {}) {
   // Register Activity Bar Usage Monitor WebviewViewProvider
   usageViewProvider = createUsageViewProvider({
     getUsageSnapshot: () => latestUsageSnapshot,
-    getUiState: () => ({
-      connected: Boolean(activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)),
-      userEmail: activeCreds ? activeCreds.userEmail : '',
-      teamName: activeCreds ? activeCreds.teamName : '',
-      port: activePort,
-      externalDaemon: externalDaemonHealthy,
-      authError: lastAuthError,
-    }),
+    getUiState: () => {
+      const cfgNow = getExtensionConfig();
+      const attr = workspaceAttributionResolver ? workspaceAttributionResolver.getAttribution() : null;
+      const repoSlug = attr && attr.enabled ? attr.repoSlug : null;
+      lastRenderedRepoSlug = repoSlug;
+      return {
+        connected: Boolean(activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)),
+        userEmail: activeCreds ? activeCreds.userEmail : '',
+        teamName: activeCreds ? activeCreds.teamName : '',
+        port: activePort,
+        externalDaemon: externalDaemonHealthy,
+        authError: lastAuthError,
+        otlpEnabled: cfgNow.enableOtlpTelemetry,
+        repoSlug,
+        projectTag: attr && attr.enabled ? attr.projectTag : null,
+      };
+    },
     onAction: async (msg) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'refresh') {
@@ -3305,7 +3546,8 @@ async function activate(context, options = {}) {
     );
   }
 
-  // React to settings updates (statusBarFormat, usageRefreshSeconds, usageAlertsEnabled)
+  // React to settings updates (statusBarFormat, usageRefreshSeconds, usageAlertsEnabled,
+  // enableOtlpTelemetry, exportStandardOtelEnv, sendWorkspaceAttribution, projectTag)
   if (vscode.workspace && typeof vscode.workspace.onDidChangeConfiguration === 'function') {
     context.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
@@ -3313,12 +3555,56 @@ async function activate(context, options = {}) {
           return;
         }
         const cfg = getExtensionConfig();
+        if (workspaceAttributionResolver) {
+          workspaceAttributionResolver.clearCache();
+        }
         if (activeProxy && activeProxy.usageTracker) {
           activeProxy.usageTracker.setOverrideIntervalMs(
             cfg.usageRefreshSeconds > 0 ? cfg.usageRefreshSeconds * 1000 : null,
           );
         }
+        if (
+          activeCreds &&
+          ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy) &&
+          activeLocalSecret
+        ) {
+          syncOtlpTelemetryEnvironment(context, {
+            homeDir: activeHomeDir || os.homedir(),
+            port: activePort,
+            localSecret: activeLocalSecret,
+            enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+            exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+            externalDaemon: externalDaemonHealthy,
+          });
+        }
         refreshUsageUi();
+      }),
+    );
+  }
+
+  // Refresh workspace attribution cache when folders or active editor repo change
+  if (vscode.workspace && typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        if (workspaceAttributionResolver) {
+          workspaceAttributionResolver.clearCache();
+        }
+        if (usageViewProvider) {
+          usageViewProvider.refresh();
+        }
+      }),
+    );
+  }
+  if (vscode.window && typeof vscode.window.onDidChangeActiveTextEditor === 'function') {
+    context.subscriptions.push(
+      vscode.window.onDidChangeActiveTextEditor(() => {
+        if (!workspaceAttributionResolver || !usageViewProvider) return;
+        const attr = workspaceAttributionResolver.getAttribution();
+        const nextRepo = attr && attr.enabled ? attr.repoSlug : null;
+        if (nextRepo !== lastRenderedRepoSlug) {
+          lastRenderedRepoSlug = nextRepo;
+          usageViewProvider.refresh();
+        }
       }),
     );
   }
@@ -3429,6 +3715,9 @@ async function deactivate() {
   activeProfileName = DEFAULT_PROFILE_NAME;
   await stopActiveProxy();
   activeCreds = null;
+  activeLocalSecret = null;
+  workspaceAttributionResolver = null;
+  lastRenderedRepoSlug = null;
   activeExtensionContext = null;
   lastAuthError = null;
   latestUsageSnapshot = null;
@@ -3481,8 +3770,12 @@ module.exports = {
   revokeDeviceBestEffort,
   ensureLoopbackProxyRunning,
   adoptExternalDaemonIfRunning,
+  applyOtlpEnvironmentCollection,
+  clearOtlpEnvironmentCollection,
+  syncOtlpTelemetryEnvironment,
   performEnrollment,
   handleConnectWithCode,
+  handleRevert,
   handleOpenUsageMonitor,
   handleRefreshUsage,
   handleRequestTopUp,

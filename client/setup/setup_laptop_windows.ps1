@@ -677,9 +677,26 @@ elseif ($Mode -eq "mtls") {
     [System.IO.File]::WriteAllText($settingsPath, $jsonContent, $utf8NoBom)
     & icacls $settingsPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(R)" | Out-Null
 
-    # Remove legacy Phase 1 personal API key env var so workstation authenticates via mTLS exclusively
-    [Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_API_KEY", $null, "User")
-    Remove-Item -Path "Env:AGY_LLM_GATEWAY_API_KEY" -ErrorAction SilentlyContinue
+    # Remove legacy Phase 1 personal API key & OTLP auth header env vars so workstation authenticates via mTLS exclusively
+    foreach ($staleVar in @("AGY_LLM_GATEWAY_API_KEY", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS")) {
+        [Environment]::SetEnvironmentVariable($staleVar, $null, "User")
+        Remove-Item -Path ("Env:" + $staleVar) -ErrorAction SilentlyContinue
+    }
+    if (-not $NoOtel) {
+        $gwTrimmed = $GatewayUrl.TrimEnd('/')
+        $otelEndpoint = "$gwTrimmed/agy-otel"
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", $otelEndpoint, "User")
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "User")
+        $env:ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT = $otelEndpoint
+        $env:ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
+        Write-Host "[OK] Persisted User-scoped OTLP telemetry env vars ($otelEndpoint, protocol=http/protobuf)." -ForegroundColor Green
+    }
+    else {
+        foreach ($otelVar in @("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL")) {
+            [Environment]::SetEnvironmentVariable($otelVar, $null, "User")
+            Remove-Item -Path ("Env:" + $otelVar) -ErrorAction SilentlyContinue
+        }
+    }
 
     Write-Host "[OK] Installed mTLS workstation certificate ($installedCert), private key ($installedKey), and locked $settingsPath." -ForegroundColor Green
     Write-Host "     Launch Antigravity App, VS Code, or 'agy' directly — zero API key and zero login required."
@@ -798,9 +815,29 @@ else {
         Write-UnifiedUserConfig -Url $GatewayUrl -Key $ApiKey -KeyOnly $true
         [Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_API_KEY", $ApiKey, "User")
         $env:AGY_LLM_GATEWAY_API_KEY = $ApiKey
+        if (-not $NoOtel) {
+            $gwTrimmed = $GatewayUrl.TrimEnd('/')
+            $otelEndpoint = "$gwTrimmed/agy-otel"
+            $otelHeaders  = "Authorization=Bearer $ApiKey"
+            [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", $otelEndpoint, "User")
+            [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/json", "User")
+            [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", $otelHeaders, "User")
+            $env:ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT = $otelEndpoint
+            $env:ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL = "http/json"
+            $env:ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS  = $otelHeaders
+        }
         Write-Host "[OK] Persisted personal key separately in $UserConfigPath and User env var AGY_LLM_GATEWAY_API_KEY." -ForegroundColor Green
     }
     else {
+        if (-not $NoOtel) {
+            $gwTrimmed = $GatewayUrl.TrimEnd('/')
+            $otelEndpoint = "$gwTrimmed/agy-otel"
+            [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", $otelEndpoint, "User")
+            [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "User")
+            $env:ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT = $otelEndpoint
+            $env:ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
+            Write-Host "[OK] Persisted User-scoped OTLP telemetry env vars ($otelEndpoint, protocol=http/protobuf)." -ForegroundColor Green
+        }
         Write-Host "[INFO] No -ApiKey supplied. Save your personal key in $UserConfigPath or set User env var AGY_LLM_GATEWAY_API_KEY before running agy." -ForegroundColor Yellow
     }
 }
@@ -843,7 +880,16 @@ Write-Host "[OK] Detected agy CLI: $agyVersion" -ForegroundColor Green
 
 $savedEnv = @{}
 if ($Mode -eq "mtls") {
-    foreach ($k in $AllGatewayEnvNames) {
+    foreach ($k in @(
+        "AGY_LLM_GATEWAY_URL",
+        "AGY_LLM_GATEWAY_API_KEY",
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+        "AGY_LLM_GATEWAY_HEADERS",
+        "AGY_LLM_GATEWAY_MODELS",
+        "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+        "AGY_LLM_GATEWAY_TIER_FLASH",
+        "AGY_LLM_GATEWAY_TIER_PRO"
+    )) {
         $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, "Process")
         Remove-Item -Path ("Env:" + $k) -ErrorAction SilentlyContinue
     }

@@ -7,6 +7,17 @@ const path = require('node:path');
 
 const LOCAL_BROKER_MANAGED_API_KEY = 'local-broker-managed';
 const LOCAL_SECRET_HEADER_NAME = 'X-AGY-Local-Secret';
+const STANDARD_OTEL_ENV_KEYS = Object.freeze([
+  'OTEL_EXPORTER_OTLP_ENDPOINT',
+  'OTEL_EXPORTER_OTLP_PROTOCOL',
+  'OTEL_EXPORTER_OTLP_HEADERS',
+]);
+const MANAGED_OTEL_ENV_KEYS = Object.freeze([
+  'ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT',
+  'ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL',
+  'ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS',
+  ...STANDARD_OTEL_ENV_KEYS,
+]);
 
 /**
  * Resolves exact Antigravity user config and backup paths matching `client/agy-connect/config_backup.go`.
@@ -16,19 +27,235 @@ function getBackupPaths(homeDir = os.homedir()) {
   const geminiConfigDir = path.join(homeDir, '.gemini', 'config');
   const configPath = path.join(geminiConfigDir, 'config.json');
   const antigravityConfigDir = path.join(homeDir, '.config', 'antigravity');
+  const gatewayEnvPath = path.join(antigravityConfigDir, 'gateway.env');
   const backupDir = path.join(antigravityConfigDir, 'backups');
   const manifestPath = path.join(backupDir, 'manifest.json');
   const goMetadataPath = path.join(backupDir, 'metadata.json');
   const originalConfigBackup = path.join(backupDir, 'original-config.json');
+  const originalGatewayEnvBackup = path.join(backupDir, 'original-gateway.env');
   return {
     geminiConfigDir,
     configPath,
     antigravityConfigDir,
+    gatewayEnvPath,
     backupDir,
     manifestPath,
     goMetadataPath,
     originalConfigBackup,
+    originalGatewayEnvBackup,
   };
+}
+
+/**
+ * Single-quotes a string safely for POSIX shells (`sh`/`bash`/`zsh`).
+ * @param {unknown} value
+ * @returns {string}
+ */
+function posixShellQuote(value) {
+  return `'${String(value ?? '').replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Builds the local loopback OTLP environment variables for `gateway.env` and VS Code
+ * `environmentVariableCollection`.
+ *
+ * @param {{
+ *   port: number,
+ *   localSecret: string,
+ *   enableOtlpTelemetry?: boolean,
+ *   exportStandardOtelEnv?: boolean
+ * }} options
+ * @returns {Record<string, string>}
+ */
+function buildOtlpEnvVars({
+  port,
+  localSecret,
+  enableOtlpTelemetry = true,
+  exportStandardOtelEnv = false,
+}) {
+  if (!enableOtlpTelemetry) {
+    return {};
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid loopback proxy port: ${String(port)}`);
+  }
+  if (typeof localSecret !== 'string' || !localSecret.trim()) {
+    throw new Error('localSecret must be a non-empty string');
+  }
+
+  const endpoint = `http://127.0.0.1:${port}/agy-otel`;
+  const headersValue = `${LOCAL_SECRET_HEADER_NAME}=${localSecret.trim()}`;
+  const envVars = {
+    ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT: endpoint,
+    ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf',
+    ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS: headersValue,
+  };
+  if (exportStandardOtelEnv) {
+    envVars.OTEL_EXPORTER_OTLP_ENDPOINT = endpoint;
+    envVars.OTEL_EXPORTER_OTLP_PROTOCOL = 'http/protobuf';
+    envVars.OTEL_EXPORTER_OTLP_HEADERS = headersValue;
+  }
+  return envVars;
+}
+
+/**
+ * Renders POSIX shell `export` statements for `~/.config/antigravity/gateway.env` (0600,
+ * zero upstream tokens or static API keys).
+ *
+ * @param {{
+ *   port: number,
+ *   localSecret: string,
+ *   enableOtlpTelemetry?: boolean,
+ *   exportStandardOtelEnv?: boolean,
+ *   models?: { list?: Array<{ modelId: string }>, tiers?: { flashLite?: string[], flash?: string[], pro?: string[] } } | null,
+ *   allowedModels?: unknown
+ * }} options
+ * @returns {string}
+ */
+function renderGatewayEnv({
+  port,
+  localSecret,
+  enableOtlpTelemetry = true,
+  exportStandardOtelEnv = false,
+  models = null,
+  allowedModels = undefined,
+}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid loopback proxy port: ${String(port)}`);
+  }
+  if (typeof localSecret !== 'string' || !localSecret.trim()) {
+    throw new Error('localSecret must be a non-empty string');
+  }
+
+  const cleanedSecret = localSecret.trim();
+  const localBaseUrl = `http://127.0.0.1:${port}`;
+  const effectiveModels =
+    models && typeof models === 'object' && Array.isArray(models.list) && models.list.length > 0
+      ? models
+      : buildModelsConfigFromAllowed(allowedModels, null) || defaultAntigravityModelsConfig();
+  const modelIds = effectiveModels.list.map((m) => m.modelId).filter(Boolean);
+  const modelsCsv = modelIds.join(',') || 'gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon';
+  const flashLiteTier =
+    (effectiveModels.tiers && effectiveModels.tiers.flashLite && effectiveModels.tiers.flashLite[0]) ||
+    modelIds[0] ||
+    'gemini-4-hydrogen';
+  const flashTier =
+    (effectiveModels.tiers && effectiveModels.tiers.flash && effectiveModels.tiers.flash[0]) ||
+    flashLiteTier;
+  const proTier =
+    (effectiveModels.tiers && effectiveModels.tiers.pro && effectiveModels.tiers.pro[0]) ||
+    modelIds[0] ||
+    'gemini-4-neon';
+
+  const lines = [
+    '# Antigravity Connect — Zero-Key-Exposure Local Loopback Configuration',
+    '# Permissions: chmod 600 (contains ZERO upstream tokens or static API keys)',
+    `export AGY_LLM_GATEWAY_URL=${posixShellQuote(localBaseUrl)}`,
+    `export AGY_LLM_GATEWAY_API_KEY=${posixShellQuote(LOCAL_BROKER_MANAGED_API_KEY)}`,
+    "export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'",
+    `export AGY_LLM_GATEWAY_HEADERS=${posixShellQuote(`${LOCAL_SECRET_HEADER_NAME}:${cleanedSecret}`)}`,
+    `export AGY_LLM_GATEWAY_MODELS=${posixShellQuote(modelsCsv)}`,
+    `export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${posixShellQuote(flashLiteTier)}`,
+    `export AGY_LLM_GATEWAY_TIER_FLASH=${posixShellQuote(flashTier)}`,
+    `export AGY_LLM_GATEWAY_TIER_PRO=${posixShellQuote(proTier)}`,
+  ];
+
+  if (enableOtlpTelemetry) {
+    const otlpVars = buildOtlpEnvVars({
+      port,
+      localSecret: cleanedSecret,
+      enableOtlpTelemetry: true,
+      exportStandardOtelEnv: Boolean(exportStandardOtelEnv),
+    });
+    lines.push(
+      '# Antigravity Native Client OTLP/HTTP Telemetry (metadata only, routed via local DPoP broker)',
+    );
+    lines.push(
+      `export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${posixShellQuote(otlpVars.ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT)}`,
+    );
+    lines.push(
+      `export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=${posixShellQuote(otlpVars.ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL)}`,
+    );
+    lines.push(
+      `export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=${posixShellQuote(otlpVars.ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS)}`,
+    );
+    if (exportStandardOtelEnv) {
+      lines.push('# Standard OpenTelemetry OTLP/HTTP Telemetry (opt-in)');
+      lines.push(
+        `export OTEL_EXPORTER_OTLP_ENDPOINT=${posixShellQuote(otlpVars.OTEL_EXPORTER_OTLP_ENDPOINT)}`,
+      );
+      lines.push(
+        `export OTEL_EXPORTER_OTLP_PROTOCOL=${posixShellQuote(otlpVars.OTEL_EXPORTER_OTLP_PROTOCOL)}`,
+      );
+      lines.push(
+        `export OTEL_EXPORTER_OTLP_HEADERS=${posixShellQuote(otlpVars.OTEL_EXPORTER_OTLP_HEADERS)}`,
+      );
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Atomically writes `~/.config/antigravity/gateway.env` with `0600` file permissions.
+ *
+ * @param {{
+ *   homeDir?: string,
+ *   port: number,
+ *   localSecret: string,
+ *   enableOtlpTelemetry?: boolean,
+ *   exportStandardOtelEnv?: boolean,
+ *   models?: object | null,
+ *   allowedModels?: unknown
+ * }} options
+ */
+function writeGatewayEnv({
+  homeDir = os.homedir(),
+  port,
+  localSecret,
+  enableOtlpTelemetry = true,
+  exportStandardOtelEnv = false,
+  models = null,
+  allowedModels = undefined,
+}) {
+  const paths = getBackupPaths(homeDir);
+  const content = renderGatewayEnv({
+    port,
+    localSecret,
+    enableOtlpTelemetry,
+    exportStandardOtelEnv,
+    models,
+    allowedModels,
+  });
+  writeFileAtomic(paths.gatewayEnvPath, Buffer.from(content, 'utf8'), 0o600, 0o700);
+  return {
+    gatewayEnvPath: paths.gatewayEnvPath,
+    envVars: buildOtlpEnvVars({
+      port,
+      localSecret,
+      enableOtlpTelemetry,
+      exportStandardOtelEnv,
+    }),
+    written: true,
+  };
+}
+
+/**
+ * Cleanly removes `~/.config/antigravity/gateway.env` if present.
+ * @param {{ homeDir?: string }} [options={}]
+ * @returns {{ removed: boolean, gatewayEnvPath: string }}
+ */
+function removeGatewayEnv({ homeDir = os.homedir() } = {}) {
+  const paths = getBackupPaths(homeDir);
+  try {
+    fs.unlinkSync(paths.gatewayEnvPath);
+    return { removed: true, gatewayEnvPath: paths.gatewayEnvPath };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { removed: false, gatewayEnvPath: paths.gatewayEnvPath };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -487,6 +714,8 @@ function syncAllowedModelsConfig({ homeDir = os.homedir(), allowedModels }) {
  *   localSecret: string,
  *   gatewayUrl?: string | null,
  *   otlpEndpoint?: string | null,
+ *   enableOtlpTelemetry?: boolean,
+ *   exportStandardOtelEnv?: boolean,
  *   models?: object,
  *   allowedModels?: unknown
  * }} options
@@ -497,6 +726,8 @@ function applyGatewayConfig({
   localSecret,
   gatewayUrl = null,
   otlpEndpoint = null,
+  enableOtlpTelemetry = true,
+  exportStandardOtelEnv = false,
   models,
   allowedModels,
 }) {
@@ -517,6 +748,7 @@ function applyGatewayConfig({
       version: 1,
       backedUpAt: new Date().toISOString(),
       existedBefore: false,
+      gatewayEnvExisted: false,
       managedBy: 'agy-connect-vscode',
     };
 
@@ -525,6 +757,12 @@ function applyGatewayConfig({
       manifest.existedBefore = true;
       manifest.originalConfigSha256 = sha256Hex(origBytes);
       writeFileAtomic(paths.originalConfigBackup, origBytes, 0o600, 0o700);
+    }
+
+    const origEnvBytes = readFileOrNull(paths.gatewayEnvPath);
+    if (origEnvBytes !== null) {
+      manifest.gatewayEnvExisted = true;
+      writeFileAtomic(paths.originalGatewayEnvBackup, origEnvBytes, 0o600, 0o700);
     }
 
     writeFileAtomic(paths.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 0o600, 0o700);
@@ -567,6 +805,19 @@ function applyGatewayConfig({
   const encodedCfg = Buffer.from(`${JSON.stringify(existingCfg, null, 2)}\n`, 'utf8');
   writeFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
 
+  let wroteGatewayEnv = false;
+  if (enableOtlpTelemetry) {
+    writeGatewayEnv({
+      homeDir,
+      port,
+      localSecret,
+      enableOtlpTelemetry: true,
+      exportStandardOtelEnv: Boolean(exportStandardOtelEnv),
+      models: existingCfg.models,
+    });
+    wroteGatewayEnv = true;
+  }
+
   // Record post-write hash (and non-secret routing metadata) in manifest.json + Go-compatible metadata.json.
   manifest.writtenConfigSha256 = sha256Hex(encodedCfg);
   manifest.localPort = port;
@@ -597,6 +848,8 @@ function applyGatewayConfig({
 
   return {
     configPath: paths.configPath,
+    gatewayEnvPath: paths.gatewayEnvPath,
+    wroteGatewayEnv,
     backupDir: paths.backupDir,
     manifestPath: paths.manifestPath,
     originalConfigBackup: paths.originalConfigBackup,
@@ -716,8 +969,15 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     }
   }
 
+  const removedEnvRes = removeGatewayEnv({ homeDir });
+
   let clearedBackup = false;
-  for (const p of [paths.manifestPath, paths.goMetadataPath, paths.originalConfigBackup]) {
+  for (const p of [
+    paths.manifestPath,
+    paths.goMetadataPath,
+    paths.originalConfigBackup,
+    paths.originalGatewayEnvBackup,
+  ]) {
     try {
       fs.unlinkSync(p);
       clearedBackup = true;
@@ -732,6 +992,8 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     action,
     description,
     configPath: paths.configPath,
+    gatewayEnvPath: paths.gatewayEnvPath,
+    removedGatewayEnv: removedEnvRes.removed,
     clearedBackup,
   };
 }
@@ -739,7 +1001,14 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
 module.exports = {
   LOCAL_BROKER_MANAGED_API_KEY,
   LOCAL_SECRET_HEADER_NAME,
+  STANDARD_OTEL_ENV_KEYS,
+  MANAGED_OTEL_ENV_KEYS,
   getBackupPaths,
+  posixShellQuote,
+  buildOtlpEnvVars,
+  renderGatewayEnv,
+  writeGatewayEnv,
+  removeGatewayEnv,
   defaultAntigravityModelsConfig,
   normalizeAllowedModels,
   buildModelsConfigFromAllowed,

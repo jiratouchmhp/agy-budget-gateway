@@ -22,6 +22,7 @@ const loopbackProxy = require('../src/loopbackProxy.js');
 const uninstallHook = require('../src/uninstallHook.js');
 const usageTracker = require('../src/usageTracker.js');
 const usageWebview = require('../src/usageWebview.js');
+const workspaceAttribution = require('../src/workspaceAttribution.js');
 import { buildVsix } from '../scripts/build_vsix.mjs';
 
 /**
@@ -868,6 +869,7 @@ describe('build_vsix.mjs', () => {
         'extension/src/uriValidator.js',
         'extension/src/usageTracker.js',
         'extension/src/usageWebview.js',
+        'extension/src/workspaceAttribution.js',
         'extension/assets/antigravity-activitybar.svg',
       ]) {
         assert.ok(
@@ -4326,5 +4328,678 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
       await new Promise((resolve) => goDaemonStub.close(resolve));
       fs.rmSync(homeDir, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. PR40 Track 1: OTLP Closure, Workspace Attribution & Telemetry Status UI
+// ---------------------------------------------------------------------------
+describe('PR40 Track 1: workspaceAttribution (pure fs git walk, sanitization, caching & resolver)', () => {
+  it('sanitizes HTTPS, credentials, SSH/SCP, git:// remote URLs and rejects traversal or invalid characters', () => {
+    assert.equal(
+      workspaceAttribution.sanitizeRepoSlug('https://github.com/acme/checkout-service.git'),
+      'acme/checkout-service',
+    );
+    assert.equal(
+      workspaceAttribution.sanitizeRepoSlug('https://user:secret_pass@github.com/acme/checkout-service.git'),
+      'acme/checkout-service',
+    );
+    assert.equal(
+      workspaceAttribution.sanitizeRepoSlug('https://oauth2:tok_123@gitlab.example.com/group/sub/service.git/'),
+      'group/sub/service',
+    );
+    assert.equal(
+      workspaceAttribution.sanitizeRepoSlug('ssh://git@github.com:22/acme/platform.git'),
+      'acme/platform',
+    );
+    assert.equal(
+      workspaceAttribution.sanitizeRepoSlug('git://git.example.com/acme/cli-tool.git'),
+      'acme/cli-tool',
+    );
+    assert.equal(
+      workspaceAttribution.sanitizeRepoSlug('git@github.com:acme/checkout-service.git'),
+      'acme/checkout-service',
+    );
+    assert.equal(
+      workspaceAttribution.sanitizeRepoSlug('/acme/direct-slug/'),
+      'acme/direct-slug',
+    );
+
+    // Reject traversal, embedded local file paths, control chars, and SQL/shell injection payloads
+    for (const bad of [
+      '../../etc/passwd',
+      'acme/../secret',
+      'https://github.com/acme/../../etc/passwd',
+      'git@github.com:../../etc/passwd',
+      'acme\\secret',
+      'file:///Users/alice/private/repo.git',
+      'acme/repo; DROP TABLE events;--',
+      'acme/repo\r\nX-Injected: true',
+      '',
+      '   ',
+      null,
+      123,
+    ]) {
+      assert.equal(
+        workspaceAttribution.sanitizeRepoSlug(bad),
+        null,
+        `Expected sanitizeRepoSlug(${JSON.stringify(bad)}) to return null`,
+      );
+    }
+
+    // Enforce 128-char bound
+    const longSlug = `acme/${'a'.repeat(200)}`;
+    const bounded = workspaceAttribution.sanitizeRepoSlug(longSlug);
+    assert.ok(bounded && bounded.length === 128);
+    assert.ok(bounded.startsWith('acme/aaaa'));
+  });
+
+  it('parses [remote "origin"] from .git/config text without spawning git', () => {
+    const sampleConfig = [
+      '[core]',
+      '\trepositoryformatversion = 0',
+      '\tfilemode = true',
+      '[remote "upstream"]',
+      '\turl = https://github.com/other/upstream-repo.git',
+      '[remote "origin"]',
+      '\t# Primary remote',
+      '\turl = https://alice:s3cr3t@github.com/acme/payments-api.git',
+      '\tpushurl = git@github.com:acme/ignored-push.git',
+      '\tfetch = +refs/heads/*:refs/remotes/origin/*',
+      '[branch "main"]',
+      '\tremote = origin',
+    ].join('\n');
+
+    assert.equal(
+      workspaceAttribution.parseGitConfigRemoteSlug(sampleConfig),
+      'acme/payments-api',
+    );
+
+    assert.equal(
+      workspaceAttribution.parseGitConfigRemoteSlug('[remote "upstream"]\n\turl = git@github.com:a/b.git\n'),
+      null,
+    );
+  });
+
+  it('walks upward via pure fs (.git/config + worktree gitdir + .agy-project), caches 30s, detects surface/language, and honors sendWorkspaceAttribution', () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-attr-repo-'));
+    try {
+      const nestedDir = path.join(repoRoot, 'packages', 'billing', 'src');
+      fs.mkdirSync(nestedDir, { recursive: true });
+      fs.mkdirSync(path.join(repoRoot, '.git'), { recursive: true });
+      const gitConfigPath = path.join(repoRoot, '.git', 'config');
+      fs.writeFileSync(
+        gitConfigPath,
+        '[remote "origin"]\n\turl = git@github.com:acme/billing-core.git\n',
+      );
+      fs.writeFileSync(
+        path.join(repoRoot, '.agy-project'),
+        '# Cost center tag\npayments:core-2026\n',
+      );
+
+      let fakeNow = Date.parse('2026-12-25T00:00:00Z');
+      let sendAttribution = true;
+      let configuredProjectTag = '';
+      let activeLang = 'TypeScriptReact';
+      let appName = 'Antigravity IDE';
+
+      const resolver = workspaceAttribution.createWorkspaceAttributionResolver({
+        getWorkspaceFolder: () => nestedDir,
+        getActiveLanguageId: () => activeLang,
+        getConfig: () => ({
+          sendWorkspaceAttribution: sendAttribution,
+          projectTag: configuredProjectTag,
+        }),
+        getAppName: () => appName,
+        cacheTtlMs: 30_000,
+        nowFn: () => fakeNow,
+      });
+
+      assert.match(resolver.sessionId, /^agy-vsix-[0-9a-f-]{36}$/i);
+
+      const h1 = resolver.getHeaders();
+      assert.equal(h1['X-AGY-Repo'], 'acme/billing-core');
+      assert.equal(h1['X-AGY-Project'], 'payments:core-2026');
+      assert.equal(h1['X-AGY-Workflow'], 'interactive_ide');
+      assert.equal(h1['X-AGY-Client-Surface'], 'antigravity-ide');
+      assert.equal(h1['X-AGY-Programming-Language'], 'typescriptreact');
+      assert.equal(h1['X-AGY-Conversation-Id'], resolver.sessionId);
+
+      // Update .git/config on disk -> 30s cache keeps returning old slug until TTL expires
+      fs.writeFileSync(
+        gitConfigPath,
+        '[remote "origin"]\n\turl = https://github.com/acme/billing-v2.git\n',
+      );
+      fakeNow += 15_000;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'acme/billing-core');
+
+      // Advance past 30s TTL -> picks up updated .git/config
+      fakeNow += 16_000;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'acme/billing-v2');
+
+      // Config projectTag overrides .agy-project, surface falls back to vscode, language sanitizes
+      configuredProjectTag = 'finops:tier-1';
+      appName = 'Visual Studio Code';
+      activeLang = 'c++';
+      const h2 = resolver.getHeaders();
+      assert.equal(h2['X-AGY-Project'], 'finops:tier-1');
+      assert.equal(h2['X-AGY-Client-Surface'], 'vscode');
+      assert.equal(h2['X-AGY-Programming-Language'], 'c++');
+      assert.equal(h2['X-AGY-Conversation-Id'], resolver.sessionId);
+
+      // Disallowed language ID is safely omitted
+      activeLang = 'bad lang; rm -rf';
+      assert.equal('X-AGY-Programming-Language' in resolver.getHeaders(), false);
+
+      // Disabling sendWorkspaceAttribution suppresses all attribution headers
+      sendAttribution = false;
+      assert.deepEqual(resolver.getHeaders(), {});
+      assert.equal(resolver.getAttribution().enabled, false);
+
+      // Worktree `.git` file with `gitdir:` + `commondir` support
+      const wtRoot = path.join(repoRoot, 'wt-branch');
+      const wtMetaDir = path.join(repoRoot, '.git', 'worktrees', 'wt-branch');
+      fs.mkdirSync(wtRoot, { recursive: true });
+      fs.mkdirSync(wtMetaDir, { recursive: true });
+      fs.writeFileSync(path.join(wtMetaDir, 'commondir'), '../..\n');
+      fs.writeFileSync(path.join(wtRoot, '.git'), `gitdir: ${wtMetaDir}\n`);
+      const wtResult = workspaceAttribution.findGitRepoSlugUpward(wtRoot);
+      assert.equal(wtResult.repoSlug, 'acme/billing-v2');
+    } finally {
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PR40 Track 1: OTLP gateway.env, environmentVariableCollection, revert & uninstallHook', () => {
+  it('contributes PR40 configuration properties in package.json with expected defaults', () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
+    );
+    const props = pkg.contributes.configuration.properties;
+    assert.equal(props['agyConnect.enableOtlpTelemetry'].type, 'boolean');
+    assert.equal(props['agyConnect.enableOtlpTelemetry'].default, true);
+    assert.equal(props['agyConnect.exportStandardOtelEnv'].type, 'boolean');
+    assert.equal(props['agyConnect.exportStandardOtelEnv'].default, false);
+    assert.equal(props['agyConnect.sendWorkspaceAttribution'].type, 'boolean');
+    assert.equal(props['agyConnect.sendWorkspaceAttribution'].default, true);
+    assert.equal(props['agyConnect.projectTag'].type, 'string');
+    assert.equal(props['agyConnect.projectTag'].default, '');
+  });
+
+  it('writes atomic 0600 gateway.env (ANTIGRAVITY_OTEL_* by default, OTEL_* only when opted in) and cleans up on revert & uninstallHook', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-pr40-env-'));
+    try {
+      const paths = configBackup.getBackupPaths(homeDir);
+
+      // 1. Default enableOtlpTelemetry=true, exportStandardOtelEnv=false
+      const res1 = configBackup.applyGatewayConfig({
+        homeDir,
+        port: 18787,
+        localSecret: 'sec-otlp-default',
+      });
+      assert.equal(res1.wroteGatewayEnv, true);
+      assert.equal(fs.existsSync(paths.gatewayEnvPath), true);
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(paths.gatewayEnvPath).mode & 0o777, 0o600);
+      }
+      const envDefault = fs.readFileSync(paths.gatewayEnvPath, 'utf8');
+      assert.ok(
+        envDefault.includes("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:18787/agy-otel'"),
+      );
+      assert.ok(
+        envDefault.includes("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'"),
+      );
+      assert.ok(
+        envDefault.includes("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=sec-otlp-default'"),
+      );
+      assert.equal(/^export OTEL_EXPORTER_OTLP_/m.test(envDefault), false);
+
+      // 2. Opt-in exportStandardOtelEnv=true
+      configBackup.applyGatewayConfig({
+        homeDir,
+        port: 18787,
+        localSecret: 'sec-otlp-std',
+        enableOtlpTelemetry: true,
+        exportStandardOtelEnv: true,
+      });
+      const envStd = fs.readFileSync(paths.gatewayEnvPath, 'utf8');
+      assert.ok(
+        envStd.includes("export OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:18787/agy-otel'"),
+      );
+      assert.ok(envStd.includes("export OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'"));
+      assert.ok(
+        envStd.includes("export OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=sec-otlp-std'"),
+      );
+
+      // 3. uninstallHook removes gateway.env cleanly
+      const uninstallRes = uninstallHook.runUninstallHook({
+        homeDir,
+        logger: { info() {}, warn() {} },
+      });
+      assert.equal(uninstallRes.reverted, true);
+      assert.equal(uninstallRes.removedGatewayEnv, true);
+      assert.equal(fs.existsSync(paths.gatewayEnvPath), false);
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs context.environmentVariableCollection and gateway.env on proxy start, config change, and clears both on revert', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-pr40-envcol-'));
+    const freePort = await allocateFreeLocalPort();
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const envCollectionMap = new Map();
+    const configListeners = [];
+    const configState = {
+      localPort: freePort,
+      enableOtlpTelemetry: true,
+      exportStandardOtelEnv: false,
+      sendWorkspaceAttribution: true,
+      projectTag: 'core:platform',
+    };
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => (Object.prototype.hasOwnProperty.call(configState, key) ? configState[key] : def),
+        }),
+        onDidChangeConfiguration: (cb) => {
+          configListeners.push(cb);
+          return { dispose() {} };
+        },
+      },
+      window: {
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => 'Disconnect & Restore',
+        showErrorMessage: async (msg) => {
+          throw new Error(`Unexpected error: ${msg}`);
+        },
+        showQuickPick: async () => undefined,
+        showInputBox: async () => undefined,
+      },
+      commands: { registerCommand: () => ({ dispose() {} }) },
+      env: { appName: 'Antigravity IDE', openExternal: async () => true },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const secretMap = new Map();
+    const mockContext = {
+      subscriptions: [],
+      secrets: {
+        get: async (k) => secretMap.get(k),
+        store: async (k, v) => secretMap.set(k, v),
+        delete: async (k) => secretMap.delete(k),
+      },
+      environmentVariableCollection: {
+        replace(k, v) {
+          envCollectionMap.set(k, v);
+        },
+        delete(k) {
+          envCollectionMap.delete(k);
+        },
+      },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      await ext.activate(mockContext, { homeDir });
+      const started = await ext.ensureLoopbackProxyRunning(
+        mockContext,
+        {
+          deviceId: 'dev-otlp-env-1',
+          privateJwk: kp.privateJwk,
+          publicJwk: kp.publicJwk,
+          refreshToken: 'rt_otlp_env_1',
+          brokerUrl: 'http://127.0.0.1:9999/agy-broker',
+          gatewayUrl: 'http://127.0.0.1:9999',
+          userEmail: 'dev@example.com',
+          teamName: 'Platform',
+        },
+        null,
+        0,
+        { homeDir },
+      );
+
+      const localSecret = secretMap.get(ext.LOCAL_SECRET_KEY);
+      const expectedEndpoint = `http://127.0.0.1:${started.port}/agy-otel`;
+      const expectedHeaders = `X-AGY-Local-Secret=${localSecret}`;
+
+      // 1. Default OTLP active: ANTIGRAVITY_OTEL_* set in environmentVariableCollection, OTEL_* absent
+      assert.equal(envCollectionMap.get('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'), expectedEndpoint);
+      assert.equal(envCollectionMap.get('ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL'), 'http/protobuf');
+      assert.equal(envCollectionMap.get('ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS'), expectedHeaders);
+      assert.equal(envCollectionMap.has('OTEL_EXPORTER_OTLP_ENDPOINT'), false);
+
+      const paths = configBackup.getBackupPaths(homeDir);
+      assert.equal(fs.existsSync(paths.gatewayEnvPath), true);
+      const env1 = fs.readFileSync(paths.gatewayEnvPath, 'utf8');
+      assert.ok(env1.includes(`ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='${expectedEndpoint}'`));
+      assert.equal(/^export OTEL_EXPORTER_OTLP_/m.test(env1), false);
+
+      // 2. Toggle exportStandardOtelEnv -> true via configuration change listener
+      configState.exportStandardOtelEnv = true;
+      for (const listener of configListeners) {
+        listener({ affectsConfiguration: () => true });
+      }
+      assert.equal(envCollectionMap.get('OTEL_EXPORTER_OTLP_ENDPOINT'), expectedEndpoint);
+      assert.equal(envCollectionMap.get('OTEL_EXPORTER_OTLP_PROTOCOL'), 'http/protobuf');
+      assert.equal(envCollectionMap.get('OTEL_EXPORTER_OTLP_HEADERS'), expectedHeaders);
+      const env2 = fs.readFileSync(paths.gatewayEnvPath, 'utf8');
+      assert.ok(env2.includes(`export OTEL_EXPORTER_OTLP_ENDPOINT='${expectedEndpoint}'`));
+
+      // 3. Toggle enableOtlpTelemetry -> false clears env collection and removes gateway.env
+      configState.enableOtlpTelemetry = false;
+      for (const listener of configListeners) {
+        listener({ affectsConfiguration: () => true });
+      }
+      assert.equal(envCollectionMap.size, 0);
+      assert.equal(fs.existsSync(paths.gatewayEnvPath), false);
+
+      // 4. Re-enable OTLP, then revert clears environmentVariableCollection and deletes gateway.env
+      configState.enableOtlpTelemetry = true;
+      for (const listener of configListeners) {
+        listener({ affectsConfiguration: () => true });
+      }
+      assert.equal(envCollectionMap.get('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'), expectedEndpoint);
+      assert.equal(fs.existsSync(paths.gatewayEnvPath), true);
+
+      await ext.handleRevert(mockContext, { homeDir, skipConfirm: true });
+      assert.equal(envCollectionMap.size, 0);
+      assert.equal(fs.existsSync(paths.gatewayEnvPath), false);
+
+      await ext.deactivate();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PR40 Track 1: loopbackProxy OTLP rewrite/DPoP/UA, attribution headers, usageTracker counters & usageWebview status row', () => {
+  it('rewrites bare /v1/{logs,traces,metrics} to /agy-otel/v1/* with rewritten DPoP htu, enforces OTLP User-Agent, injects non-overwriting attribution headers, and excludes OTLP from LLM counts', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const localSecret = dpopCrypto.generateLocalSecret(24);
+    let fakeNowMs = Date.parse('2026-12-25T01:00:00Z');
+    const accessToken = makeStubBrokerAccessToken(Math.floor(fakeNowMs / 1000) + 900, 'pr40');
+
+    // Pure unit assertions on usageTracker.isInferenceRequest()
+    assert.equal(usageTracker.isInferenceRequest('POST', 'v1/logs', {}), false);
+    assert.equal(usageTracker.isInferenceRequest('POST', '/v1/logs', { 'x-agy-budget-action': 'allowed' }), false);
+    assert.equal(usageTracker.isInferenceRequest('POST', 'v1/traces', {}), false);
+    assert.equal(usageTracker.isInferenceRequest('POST', 'v1/metrics', {}), false);
+    assert.equal(usageTracker.isInferenceRequest('POST', 'agy-otel/v1/logs', {}), false);
+    assert.equal(usageTracker.isInferenceRequest('POST', 'agy-otel/v1/traces', {}), false);
+    assert.equal(usageTracker.isInferenceRequest('POST', 'agy-otel/v1/metrics', {}), false);
+    assert.equal(usageTracker.isInferenceRequest('POST', 'v1beta/models/gemini-4-hydrogen:generateContent', {}), true);
+
+    const upstreamCaptured = [];
+    const stubGateway = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const expectedUrl = `http://127.0.0.1:${stubPort}${reqUrl.pathname}`;
+        const verified = dpopCrypto.verifyDpopProofForTest(req.headers.dpop, {
+          expectedMethod: req.method,
+          expectedUrl,
+          expectedThumbprint: kp.jwkThumbprint,
+          expectedAccessToken: accessToken,
+          nowSec: Math.floor(fakeNowMs / 1000),
+        });
+
+        upstreamCaptured.push({
+          method: req.method,
+          pathname: reqUrl.pathname,
+          dpopHtu: verified.payload.htu,
+          headers: { ...req.headers },
+        });
+
+        if (reqUrl.pathname.startsWith('/agy-otel/')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ accepted: true, path: reqUrl.pathname }));
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'X-AGY-Served-Model': 'gemini-4-hydrogen',
+          'X-AGY-Budget-Action': 'allowed',
+        });
+        res.end(
+          JSON.stringify({
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50 },
+          }),
+        );
+      });
+    });
+
+    await new Promise((resolve) => stubGateway.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubGateway.address().port;
+
+    const attributionResolver = workspaceAttribution.createWorkspaceAttributionResolver({
+      getWorkspaceFolder: () => null,
+      getActiveLanguageId: () => 'typescript',
+      getConfig: () => ({ sendWorkspaceAttribution: true, projectTag: 'finops:alpha' }),
+      getAppName: () => 'Antigravity IDE',
+      sessionId: 'agy-vsix-11111111-2222-3333-4444-555555555555',
+    });
+
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret,
+      deviceId: 'dev-pr40-1',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${stubPort}/agy-broker`,
+      gatewayUrl: `http://127.0.0.1:${stubPort}`,
+      refreshToken: 'rt_pr40_1',
+      accessToken,
+      accessTokenExpiresAt: fakeNowMs + 900_000,
+      nowFn: () => fakeNowMs,
+      attributionProvider: () => ({
+        ...attributionResolver.getHeaders(),
+        'X-AGY-Repo': 'acme/platform-service',
+      }),
+    });
+
+    const { port: proxyPort } = await proxy.start();
+    try {
+      // 1. Bare /v1/logs with non-Antigravity UA -> rewritten to /agy-otel/v1/logs, DPoP htu rewritten, UA appended
+      const rLogs = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1/logs',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+          'User-Agent': 'opentelemetry-js/1.28.0',
+        },
+        body: { resourceLogs: [] },
+      });
+      assert.equal(rLogs.statusCode, 200);
+      assert.equal(rLogs.json.path, '/agy-otel/v1/logs');
+      assert.equal(upstreamCaptured[0].pathname, '/agy-otel/v1/logs');
+      assert.equal(upstreamCaptured[0].dpopHtu, `http://127.0.0.1:${stubPort}/agy-otel/v1/logs`);
+      assert.equal(
+        upstreamCaptured[0].headers['user-agent'],
+        `opentelemetry-js/1.28.0 agy-connect-vscode/${loopbackProxy.DEFAULT_CLIENT_VERSION} (antigravity-otlp)`,
+      );
+
+      // 2. Bare /v1/traces with missing UA -> rewritten to /agy-otel/v1/traces, UA set
+      const rTraces = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1/traces',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+        },
+        body: { resourceSpans: [] },
+      });
+      assert.equal(rTraces.statusCode, 200);
+      assert.equal(upstreamCaptured[1].pathname, '/agy-otel/v1/traces');
+      assert.equal(upstreamCaptured[1].dpopHtu, `http://127.0.0.1:${stubPort}/agy-otel/v1/traces`);
+      assert.equal(
+        upstreamCaptured[1].headers['user-agent'],
+        `agy-connect-vscode/${loopbackProxy.DEFAULT_CLIENT_VERSION} (antigravity-otlp)`,
+      );
+
+      // 3. Bare /v1/metrics with recognized Antigravity UA -> rewritten to /agy-otel/v1/metrics, UA preserved
+      const rMetrics = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1/metrics',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+          'User-Agent': 'antigravity-cli/2.1.0',
+        },
+        body: { resourceMetrics: [] },
+      });
+      assert.equal(rMetrics.statusCode, 200);
+      assert.equal(upstreamCaptured[2].pathname, '/agy-otel/v1/metrics');
+      assert.equal(upstreamCaptured[2].dpopHtu, `http://127.0.0.1:${stubPort}/agy-otel/v1/metrics`);
+      assert.equal(upstreamCaptured[2].headers['user-agent'], 'antigravity-cli/2.1.0');
+
+      // 4. LLM inference request with NO caller attribution -> receives all 6 injected headers
+      const rInferDefault = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+        },
+        body: { contents: [] },
+      });
+      assert.equal(rInferDefault.statusCode, 200);
+      const hDef = upstreamCaptured[3].headers;
+      assert.equal(hDef['x-agy-repo'], 'acme/platform-service');
+      assert.equal(hDef['x-agy-project'], 'finops:alpha');
+      assert.equal(hDef['x-agy-workflow'], 'interactive_ide');
+      assert.equal(hDef['x-agy-client-surface'], 'antigravity-ide');
+      assert.equal(hDef['x-agy-programming-language'], 'typescript');
+      assert.equal(hDef['x-agy-conversation-id'], 'agy-vsix-11111111-2222-3333-4444-555555555555');
+
+      // 5. LLM inference request WITH caller-supplied attribution -> caller values MUST win
+      const rInferOverride = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+          'X-AGY-Repo': 'custom/caller-repo',
+          'X-AGY-Project': 'caller:proj',
+          'X-AGY-Workflow': 'background_subagent',
+          'X-AGY-Client-Surface': 'cli',
+          'X-AGY-Programming-Language': 'python',
+          'X-AGY-Conversation-Id': 'conv-caller-999',
+        },
+        body: { contents: [] },
+      });
+      assert.equal(rInferOverride.statusCode, 200);
+      const hOvr = upstreamCaptured[4].headers;
+      assert.equal(hOvr['x-agy-repo'], 'custom/caller-repo');
+      assert.equal(hOvr['x-agy-project'], 'caller:proj');
+      assert.equal(hOvr['x-agy-workflow'], 'background_subagent');
+      assert.equal(hOvr['x-agy-client-surface'], 'cli');
+      assert.equal(hOvr['x-agy-programming-language'], 'python');
+      assert.equal(hOvr['x-agy-conversation-id'], 'conv-caller-999');
+
+      // 6. Caller providing X-AGY-Session-Id suppresses fallback X-AGY-Conversation-Id
+      const rInferSession = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+          'X-AGY-Session-Id': 'sess-explicit-777',
+        },
+        body: { contents: [] },
+      });
+      assert.equal(rInferSession.statusCode, 200);
+      assert.equal(upstreamCaptured[5].headers['x-agy-session-id'], 'sess-explicit-777');
+      assert.equal(upstreamCaptured[5].headers['x-agy-conversation-id'], undefined);
+
+      // 7. Usage tracker counted ONLY the 3 LLM inference calls (NOT the 3 OTLP pushes) and tracked OTLP counters
+      const snap = proxy.getUsageSnapshot();
+      assert.equal(snap.localSession.requestCount, 3);
+      assert.equal(snap.localSession.recentCalls.length, 3);
+      assert.equal(snap.localSession.otlpEventsSent, 3);
+      assert.equal(snap.localSession.lastOtlpAt, new Date(fakeNowMs).toISOString());
+    } finally {
+      await proxy.stop();
+      await new Promise((resolve) => stubGateway.close(resolve));
+    }
+  });
+
+  it('renders compact telemetry & workspace status row in usageWebview with strict CSP and XSS escaping', () => {
+    const snap = {
+      ok: true,
+      source: 'local_only',
+      cloud: null,
+      localSession: {
+        startedAt: '2026-12-25T00:00:00Z',
+        requestCount: 1,
+        totalTokens: 500,
+        inputTokens: 300,
+        cachedInputTokens: 0,
+        outputTokens: 200,
+        thinkingTokens: 0,
+        estimatedSpendUsd: 0.001,
+        liveTokensPerSec: 40,
+        otlpEventsSent: 4,
+        lastOtlpAt: '2026-12-25T00:59:50Z',
+        recentCalls: [],
+      },
+      lastCloudSyncAt: null,
+      lastCloudError: null,
+      stale: false,
+    };
+
+    const activeHtml = usageWebview.renderUsageWebviewHtml(snap, {
+      nonce: 'Pr40Nonce1234567',
+      state: {
+        connected: true,
+        otlpEnabled: true,
+        repoSlug: 'acme/checkout-service',
+        projectTag: 'payments:core',
+        nowMs: Date.parse('2026-12-25T01:00:00Z'),
+      },
+    });
+    assert.ok(activeHtml.includes('telemetry-row'));
+    assert.ok(activeHtml.includes('OTLP active · 4 sent'));
+    assert.ok(activeHtml.includes('acme/checkout-service'));
+    assert.equal(/\sstyle\s*=/i.test(activeHtml), false);
+    assert.equal(/\son[a-z]+\s*=/i.test(activeHtml), false);
+
+    // Disabled OTLP + XSS attempt in repoSlug must be cleanly escaped
+    const xssHtml = usageWebview.renderUsageWebviewHtml(snap, {
+      nonce: 'Pr40Nonce7654321',
+      state: {
+        connected: true,
+        otlpEnabled: false,
+        repoSlug: 'acme/<img src=x onerror=alert(1)>',
+      },
+    });
+    assert.ok(xssHtml.includes('OTLP off'));
+    assert.equal(xssHtml.includes('<img src=x'), false);
+    assert.ok(xssHtml.includes('&lt;img src=x'));
   });
 });

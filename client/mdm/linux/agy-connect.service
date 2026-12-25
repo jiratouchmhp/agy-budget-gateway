@@ -6,6 +6,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel
+Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 ExecStart=/usr/local/bin/agy-connect serve --port 8787
 Restart=on-failure
 RestartSec=15

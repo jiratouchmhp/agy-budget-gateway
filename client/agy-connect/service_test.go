@@ -995,3 +995,60 @@ func TestRenderWindowsTaskXMLAndUTF16LE(t *testing.T) {
 		t.Fatalf("Exec.Arguments = %q, want %q", parsed.Actions.Exec.Arguments, "serve --port 8787")
 	}
 }
+
+func TestRenderLaunchAgentPlistIncludesOTLPEnvironmentVariables(t *testing.T) {
+	home := t.TempDir()
+	cfgMgr := &ConfigManager{
+		HomeDir:       home,
+		ShellProfiles: []string{filepath.Join(home, ".zshrc")},
+		GOOS:          "darwin",
+		LaunchctlFn:   func(...string) error { return nil },
+	}
+	if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
+		Port:               9234,
+		LocalSecret:        "plist-secret-xyz",
+		NoOtel:             false,
+		ExportStandardOtel: true,
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	plist := RenderLaunchAgentPlist("/usr/local/bin/agy-connect", 9234, home)
+	dec := xml.NewDecoder(strings.NewReader(plist))
+	for {
+		_, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("invalid XML in LaunchAgent plist: %v\n%s", err, plist)
+		}
+	}
+	for _, want := range []string{
+		"<key>EnvironmentVariables</key>",
+		"<key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT</key>",
+		"<string>http://127.0.0.1:9234/agy-otel</string>",
+		"<key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL</key>",
+		"<string>http/protobuf</string>",
+		"<key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS</key>",
+		"<string>X-AGY-Local-Secret=plist-secret-xyz</string>",
+		"<key>OTEL_EXPORTER_OTLP_ENDPOINT</key>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("LaunchAgent plist missing %q:\n%s", want, plist)
+		}
+	}
+
+	// When --no-otel is set, gateway.env omits OTLP and plist omits EnvironmentVariables.
+	if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
+		Port:        9234,
+		LocalSecret: "plist-secret-xyz",
+		NoOtel:      true,
+	}); err != nil {
+		t.Fatalf("ApplyConfig no-otel: %v", err)
+	}
+	plistNoOtel := RenderLaunchAgentPlist("/usr/local/bin/agy-connect", 9234, home)
+	if strings.Contains(plistNoOtel, "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT") {
+		t.Fatalf("expected OTLP env omitted from plist when NoOtel=true:\n%s", plistNoOtel)
+	}
+}

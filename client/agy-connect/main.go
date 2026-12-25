@@ -278,6 +278,8 @@ func cmdLogin(args []string) error {
 	noBrowser := fs.Bool("no-browser", false, "Do not open the OS browser automatically (print verification URL & code)")
 	noService := fs.Bool("no-service", false, "Do not install or start the user background service")
 	noOtel := fs.Bool("no-otel", false, "Skip configuring OTLP client telemetry env vars in gateway.env")
+	exportStandardOtel := fs.Bool("export-standard-otel", false, "Also export standard OTEL_EXPORTER_OTLP_* env vars alongside ANTIGRAVITY_OTEL_EXPORTER_OTLP_*")
+	noAttribution := fs.Bool("no-attribution", false, "Disable automatic X-AGY-Repo/Project/Workflow/Client-Surface attribution headers")
 	deviceNameFlag := fs.String("device-name", "", "Optional device display name override (defaults to hostname)")
 
 	if err := fs.Parse(args); err != nil {
@@ -303,15 +305,17 @@ func cmdLogin(args []string) error {
 	}
 	if oidcToken != "" || oidcTokenEnv != "" {
 		res, err := runWorkloadLogin(context.Background(), workloadLoginOptions{
-			ControlPlaneURL: cpURL,
-			BrokerURL:       strings.TrimSpace(*brokerURLFlag),
-			GatewayURL:      gwURLFlag,
-			OIDCToken:       oidcToken,
-			OIDCTokenEnv:    oidcTokenEnv,
-			SAID:            strings.TrimSpace(*saIDFlag),
-			NoOtel:          *noOtel,
-			AsJSON:          *asJSON,
-			PinnedHostsCSV:  PinnedBrokerHosts,
+			ControlPlaneURL:    cpURL,
+			BrokerURL:          strings.TrimSpace(*brokerURLFlag),
+			GatewayURL:         gwURLFlag,
+			OIDCToken:          oidcToken,
+			OIDCTokenEnv:       oidcTokenEnv,
+			SAID:               strings.TrimSpace(*saIDFlag),
+			NoOtel:             *noOtel,
+			ExportStandardOtel: *exportStandardOtel,
+			NoAttribution:      *noAttribution,
+			AsJSON:             *asJSON,
+			PinnedHostsCSV:     PinnedBrokerHosts,
 		})
 		if err != nil {
 			return err
@@ -334,17 +338,19 @@ func cmdLogin(args []string) error {
 	}
 
 	return runBootstrapEnrollment(enrollmentOptions{
-		ControlPlaneURL: cpURL,
-		BrokerURL:       brokerURL,
-		GatewayURL:      gwURLFlag,
-		GatewayExplicit: gwURLFlag != "",
-		BootstrapCode:   strings.TrimSpace(*bootstrapCode),
-		Port:            *port,
-		NoBrowser:       *noBrowser,
-		NoService:       *noService,
-		NoOtel:          *noOtel,
-		DeviceName:      strings.TrimSpace(*deviceNameFlag),
-		PinnedHostsCSV:  PinnedBrokerHosts,
+		ControlPlaneURL:    cpURL,
+		BrokerURL:          brokerURL,
+		GatewayURL:         gwURLFlag,
+		GatewayExplicit:    gwURLFlag != "",
+		BootstrapCode:      strings.TrimSpace(*bootstrapCode),
+		Port:               *port,
+		NoBrowser:          *noBrowser,
+		NoService:          *noService,
+		NoOtel:             *noOtel,
+		ExportStandardOtel: *exportStandardOtel,
+		NoAttribution:      *noAttribution,
+		DeviceName:         strings.TrimSpace(*deviceNameFlag),
+		PinnedHostsCSV:     PinnedBrokerHosts,
 	})
 }
 
@@ -358,6 +364,8 @@ type enrollmentOptions struct {
 	NoBrowser              bool
 	NoService              bool
 	NoOtel                 bool
+	ExportStandardOtel     bool
+	NoAttribution          bool
 	DeviceName             string
 	PinnedHostsCSV         string
 	AllowInsecureLocalhost bool
@@ -590,6 +598,10 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		CohortExpiresAt:       enrolled.CohortExpiresAt,
 		LocalSecret:           localSecret,
 		Port:                  targetPort,
+		NoOtel:                opts.NoOtel,
+		ExportStandardOtel:    opts.ExportStandardOtel,
+		NoAttribution:         opts.NoAttribution,
+		AllowedModels:         normalizeAllowedModels(enrolled.AllowedModels),
 		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := store.Save(creds); err != nil {
@@ -602,10 +614,12 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 
 	// 4. Merge ~/.gemini/config/config.json (0600) + write ~/.config/antigravity/gateway.env (0600).
 	applyOpts := ApplyConfigOptions{
-		Port:          targetPort,
-		LocalSecret:   localSecret,
-		NoOtel:        opts.NoOtel,
-		AllowedModels: enrolled.AllowedModels,
+		Port:               targetPort,
+		LocalSecret:        localSecret,
+		NoOtel:             opts.NoOtel,
+		ExportStandardOtel: opts.ExportStandardOtel,
+		NoAttribution:      opts.NoAttribution,
+		AllowedModels:      enrolled.AllowedModels,
 	}
 	if err := cfgMgr.ApplyConfig(applyOpts); err != nil {
 		return fmt.Errorf("configure Antigravity local settings: %w", err)
@@ -842,6 +856,7 @@ func runInteractiveDeviceEnrollment(
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	portFlag := fs.Int("port", 0, "Local loopback listen port (defaults to saved port or 8787)")
+	noAttributionFlag := fs.Bool("no-attribution", false, "Disable automatic X-AGY-* attribution header injection")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -882,6 +897,9 @@ func cmdServe(args []string) error {
 		tokenMgr.SetConfigManager(NewConfigManager(homeDir))
 	}
 	proxy := NewLoopbackProxy(tokenMgr, httpClient)
+	if *noAttributionFlag || creds.NoAttribution {
+		proxy.SetNoAttribution(true)
+	}
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	defer cancelServe()
 	proxy.StartUsagePoller(serveCtx)
@@ -971,21 +989,23 @@ func cmdStatus(args []string) error {
 	}
 
 	type statusReport struct {
-		Version         string              `json:"version"`
-		Profile         string              `json:"profile"`
-		Enrolled        bool                `json:"enrolled"`
-		ServiceHealthy  bool                `json:"serviceHealthy"`
-		ServiceURL      string              `json:"serviceUrl"`
-		Health          *HealthResponse     `json:"health,omitempty"`
-		Usage           *statusUsageSummary `json:"usage,omitempty"`
-		UserEmail       string              `json:"userEmail,omitempty"`
-		TeamName        string              `json:"teamName,omitempty"`
-		DeviceID        string              `json:"deviceId,omitempty"`
-		GatewayURL      string              `json:"gatewayUrl,omitempty"`
-		BrokerURL       string              `json:"brokerUrl,omitempty"`
-		KeychainBackend string              `json:"keychainBackend"`
-		Backup          BackupStatus        `json:"backup"`
-		AgyCLIPath      string              `json:"agyCliPath,omitempty"`
+		Version            string              `json:"version"`
+		Profile            string              `json:"profile"`
+		Enrolled           bool                `json:"enrolled"`
+		ServiceHealthy     bool                `json:"serviceHealthy"`
+		ServiceURL         string              `json:"serviceUrl"`
+		Health             *HealthResponse     `json:"health,omitempty"`
+		Usage              *statusUsageSummary `json:"usage,omitempty"`
+		OtlpForwardedCount int64               `json:"otlpForwardedCount"`
+		LastOtlpSuccessAt  string              `json:"lastOtlpSuccessAt,omitempty"`
+		UserEmail          string              `json:"userEmail,omitempty"`
+		TeamName           string              `json:"teamName,omitempty"`
+		DeviceID           string              `json:"deviceId,omitempty"`
+		GatewayURL         string              `json:"gatewayUrl,omitempty"`
+		BrokerURL          string              `json:"brokerUrl,omitempty"`
+		KeychainBackend    string              `json:"keychainBackend"`
+		Backup             BackupStatus        `json:"backup"`
+		AgyCLIPath         string              `json:"agyCliPath,omitempty"`
 	}
 
 	activeProfile, _ := ResolveActiveProfile(homeDir)
@@ -1003,6 +1023,10 @@ func cmdStatus(args []string) error {
 		KeychainBackend: store.BackendName(),
 		Backup:          backup,
 		AgyCLIPath:      agyPath,
+	}
+	if health != nil {
+		rep.OtlpForwardedCount = health.OtlpForwardedCount
+		rep.LastOtlpSuccessAt = health.LastOtlpSuccessAt
 	}
 	if creds != nil {
 		rep.UserEmail = creds.UserEmail
@@ -1090,6 +1114,11 @@ func cmdStatus(args []string) error {
 		}
 		if rep.Health.UpgradeHint != "" {
 			fmt.Printf("  Upgrade:      %s\n", rep.Health.UpgradeHint)
+		}
+		if rep.LastOtlpSuccessAt != "" {
+			fmt.Printf("  OTLP Sent:    %d batches (last success %s)\n", rep.OtlpForwardedCount, rep.LastOtlpSuccessAt)
+		} else {
+			fmt.Printf("  OTLP Sent:    %d batches\n", rep.OtlpForwardedCount)
 		}
 	} else {
 		fmt.Printf("  Service:      stopped (%s)\n", rep.ServiceURL)
@@ -1218,6 +1247,12 @@ func cmdRevert(args []string, isUninstall bool) error {
 	fmt.Printf("[OK] Config revert: %s\n", revertRes.ConfigAction)
 	if revertRes.RemovedGatewayEnv {
 		fmt.Printf("[OK] Removed %s\n", cfgMgr.GatewayEnvPath())
+	}
+	if revertRes.RemovedLinuxEnvD {
+		fmt.Printf("[OK] Removed %s\n", cfgMgr.LinuxEnvironmentDPath())
+	}
+	if revertRes.RemovedFishConfig {
+		fmt.Printf("[OK] Removed %s\n", cfgMgr.FishConfigPath())
 	}
 	for _, prof := range revertRes.CleanedProfiles {
 		fmt.Printf("[OK] Removed agy-connect source block from %s\n", prof)
@@ -1550,7 +1585,32 @@ Named profiles map to com.antigravity.connect.<profile> and ~/.config/antigravit
 			return err
 		}
 		if creds, loadErr := store.Load(); loadErr == nil && creds != nil {
-			_ = RecordProfileMetadata(homeDir, name, creds)
+			prevMeta, hasMeta := GetProfileMetadata(homeDir, name)
+			effectiveNoOtel := creds.NoOtel
+			effectiveExportStdOtel := creds.ExportStandardOtel
+			effectiveNoAttribution := creds.NoAttribution
+			effectiveModels := creds.AllowedModels
+			if hasMeta {
+				if !effectiveNoOtel && prevMeta.NoOtel {
+					effectiveNoOtel = true
+				}
+				if !effectiveExportStdOtel && prevMeta.ExportStandardOtel {
+					effectiveExportStdOtel = true
+				}
+				if !effectiveNoAttribution && prevMeta.NoAttribution {
+					effectiveNoAttribution = true
+				}
+				if len(effectiveModels) == 0 && len(prevMeta.AllowedModels) > 0 {
+					effectiveModels = prevMeta.AllowedModels
+				}
+			}
+			mergedCreds := creds.Clone()
+			mergedCreds.NoOtel = effectiveNoOtel
+			mergedCreds.ExportStandardOtel = effectiveExportStdOtel
+			mergedCreds.NoAttribution = effectiveNoAttribution
+			mergedCreds.AllowedModels = effectiveModels
+			_ = RecordProfileMetadata(homeDir, name, mergedCreds)
+
 			port := creds.Port
 			if port < 1 || port > 65535 {
 				port = DefaultListenPort
@@ -1558,8 +1618,12 @@ Named profiles map to com.antigravity.connect.<profile> and ~/.config/antigravit
 			if strings.TrimSpace(creds.LocalSecret) != "" {
 				cfgMgr := NewConfigManager(homeDir)
 				_ = cfgMgr.ApplyConfig(ApplyConfigOptions{
-					Port:        port,
-					LocalSecret: creds.LocalSecret,
+					Port:               port,
+					LocalSecret:        creds.LocalSecret,
+					NoOtel:             effectiveNoOtel,
+					ExportStandardOtel: effectiveExportStdOtel,
+					NoAttribution:      effectiveNoAttribution,
+					AllowedModels:      effectiveModels,
 				})
 			}
 			fmt.Fprintf(stdout, "[OK] Switched active profile to %q (%s @ %s)\n", name, creds.UserEmail, creds.GatewayURL)
@@ -1636,6 +1700,8 @@ type workloadLoginOptions struct {
 	OIDCTokenEnv           string
 	SAID                   string
 	NoOtel                 bool
+	ExportStandardOtel     bool
+	NoAttribution          bool
 	AsJSON                 bool
 	PinnedHostsCSV         string
 	AllowInsecureLocalhost bool
@@ -1842,7 +1908,7 @@ func runWorkloadLogin(ctx context.Context, opts workloadLoginOptions) (*workload
 		}
 	}
 	cfgMgr := NewConfigManager(homeDir)
-	if err := writeHeadlessWorkloadConfig(cfgMgr, finalGatewayURL, workloadToken, resp.AllowedModels, opts.NoOtel); err != nil {
+	if err := writeHeadlessWorkloadConfigWithOptions(cfgMgr, finalGatewayURL, workloadToken, resp.AllowedModels, opts.NoOtel, opts.ExportStandardOtel); err != nil {
 		return nil, err
 	}
 
@@ -1902,6 +1968,17 @@ func writeHeadlessWorkloadConfig(
 	allowedModels []AllowedModelEntry,
 	noOtel bool,
 ) error {
+	return writeHeadlessWorkloadConfigWithOptions(cfgMgr, gatewayURL, workloadToken, allowedModels, noOtel, false)
+}
+
+func writeHeadlessWorkloadConfigWithOptions(
+	cfgMgr *ConfigManager,
+	gatewayURL string,
+	workloadToken string,
+	allowedModels []AllowedModelEntry,
+	noOtel bool,
+	exportStandardOtel bool,
+) error {
 	meta, _, err := cfgMgr.EnsureBackup()
 	if err != nil {
 		return fmt.Errorf("backup existing config before headless workload login: %w", err)
@@ -1956,6 +2033,11 @@ func writeHeadlessWorkloadConfig(
 		fmt.Fprintf(&envBuf, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(gatewayURL+"/agy-otel"))
 		envBuf.WriteString("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/json'\n")
 		fmt.Fprintf(&envBuf, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote("Authorization=Bearer "+workloadToken))
+		if exportStandardOtel {
+			fmt.Fprintf(&envBuf, "export OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(gatewayURL+"/agy-otel"))
+			envBuf.WriteString("export OTEL_EXPORTER_OTLP_PROTOCOL='http/json'\n")
+			fmt.Fprintf(&envBuf, "export OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote("Authorization=Bearer "+workloadToken))
+		}
 	}
 	if err := writeFileAtomic(cfgMgr.GatewayEnvPath(), []byte(envBuf.String()), 0o600, 0o700); err != nil {
 		return fmt.Errorf("write %s: %w", cfgMgr.GatewayEnvPath(), err)

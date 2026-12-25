@@ -671,6 +671,8 @@ fi
 
 rm -f \\
   "\${HOME}/.config/antigravity/gateway.env" \\
+  "\${HOME}/.config/environment.d/60-antigravity-gateway.conf" \\
+  "\${HOME}/.config/fish/conf.d/antigravity-gateway.fish" \\
   "\${HOME}/.config/antigravity/credentials.enc" \\
   "\${HOME}/.config/antigravity"/credentials.*.enc \\
   "\${HOME}/.config/antigravity/profiles.json" \\
@@ -830,6 +832,15 @@ function renderMacosMdmBundle(params: {
   </dict>
   <key>ThrottleInterval</key>
   <integer>30</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/usr/bin:/bin</string>
+    <key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT</key>
+    <string>http://127.0.0.1:8787/agy-otel</string>
+    <key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL</key>
+    <string>http/protobuf</string>
+  </dict>
 </dict>
 </plist>
 `;
@@ -851,8 +862,27 @@ install -o root -g wheel -m 0644 "\${TMP_DIR}/admin_settings.json" "\${TARGET_FI
 ${
   params.mode === 'mtls'
     ? `
-mkdir -p "\${TARGET_DIR}/certs"
+mkdir -p "\${TARGET_DIR}/certs" /etc/profile.d
 chmod 0755 "\${TARGET_DIR}/certs"
+
+# Configure system-wide OTLP/HTTP tool telemetry (metadata only — zero prompts/code/args)
+cat <<'OTELEOF' > "\${TMP_DIR}/antigravity-otel.sh"
+# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='${params.gatewayUrl}/agy-otel'
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+OTELEOF
+install -o root -g wheel -m 0644 "\${TMP_DIR}/antigravity-otel.sh" /etc/profile.d/antigravity-otel.sh
+
+# Propagate OTLP env vars to active GUI console user session (non-fatal on headless/loginwindow installs)
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
+  CONSOLE_UID="$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
+  if [ -n "\${CONSOLE_UID}" ] && launchctl print "gui/\${CONSOLE_UID}" >/dev/null 2>&1; then
+    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT '${params.gatewayUrl}/agy-otel' >/dev/null 2>&1 || true
+    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf' >/dev/null 2>&1 || true
+  fi
+fi
+
 echo "[INFO] Deploy SCEP/Jamf client cert/key (0600) to \${TARGET_DIR}/certs/client.pem and client.key."
 `
     : params.mode === 'broker'
@@ -877,17 +907,27 @@ if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
   exit 1
 fi
 
-mkdir -p /usr/local/bin /Library/LaunchAgents
+mkdir -p /usr/local/bin /Library/LaunchAgents /etc/profile.d
 install -o root -g wheel -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" /usr/local/bin/agy-connect
 PLIST_PATH="/Library/LaunchAgents/com.antigravity.connect.plist"
 printf '%s' '${plistB64}' | base64 -D > "\${TMP_DIR}/com.antigravity.connect.plist"
 install -o root -g wheel -m 0644 "\${TMP_DIR}/com.antigravity.connect.plist" "\${PLIST_PATH}"
+
+# Configure system-wide OTLP/HTTP tool telemetry via local DPoP broker (metadata only)
+cat <<'OTELEOF' > "\${TMP_DIR}/antigravity-otel.sh"
+# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+OTELEOF
+install -o root -g wheel -m 0644 "\${TMP_DIR}/antigravity-otel.sh" /etc/profile.d/antigravity-otel.sh
 
 # Bootstrap & kickstart LaunchAgent for the active console user (non-fatal on headless/loginwindow installs)
 CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
 if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
   CONSOLE_UID="$(id -u "\${CONSOLE_USER}" 2>/dev/null || true)"
   if [ -n "\${CONSOLE_UID}" ] && launchctl print "gui/\${CONSOLE_UID}" >/dev/null 2>&1; then
+    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT 'http://127.0.0.1:8787/agy-otel' >/dev/null 2>&1 || true
+    launchctl asuser "\${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf' >/dev/null 2>&1 || true
     launchctl bootout "gui/\${CONSOLE_UID}" "\${PLIST_PATH}" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/\${CONSOLE_UID}" "\${PLIST_PATH}" >/dev/null 2>&1 || true
     launchctl kickstart -k "gui/\${CONSOLE_UID}/com.antigravity.connect" >/dev/null 2>&1 || true
@@ -980,6 +1020,10 @@ $CertDir = Join-Path $TargetDir 'certs'
 New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
 & icacls $CertDir /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
 # SCEP Helper: deploy workstation client.pem + client.key via Intune SCEP/PKCS certificate profile into $CertDir.
+
+# Configure Machine-level OTLP/HTTP tool telemetry (metadata only — zero prompts/code/args)
+[Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT', '${params.gatewayUrl}/agy-otel', 'Machine')
+[Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf', 'Machine')
 `
     : params.mode === 'broker'
       ? `
@@ -1028,6 +1072,10 @@ try {
         $UpdatedPath = if ([string]::IsNullOrWhiteSpace($MachinePath)) { $InstallBinDir } else { "$MachinePath;$InstallBinDir" }
         [Environment]::SetEnvironmentVariable('Path', $UpdatedPath, 'Machine')
     }
+
+    # Configure Machine-level OTLP/HTTP tool telemetry routed via local DPoP broker (metadata only)
+    [Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT', 'http://127.0.0.1:8787/agy-otel', 'Machine')
+    [Environment]::SetEnvironmentVariable('ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf', 'Machine')
 
     # Register AtLogon Scheduled Task running under each logged-in user (Users group) so DPAPI credentials stay per-user
     try {
@@ -1163,6 +1211,8 @@ After=network-online.target
 
 [Service]
 Type=simple
+Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel
+Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 ExecStart=/usr/local/bin/agy-connect serve --port 8787
 Restart=on-failure
 RestartSec=3
@@ -1202,8 +1252,24 @@ install -o root -g root -m 0644 "\${TMP_DIR}/admin_settings.json" "\${TARGET_FIL
 ${
   params.mode === 'mtls'
     ? `
-mkdir -p "\${TARGET_DIR}/certs"
+mkdir -p "\${TARGET_DIR}/certs" /etc/profile.d /etc/environment.d
 chmod 0755 "\${TARGET_DIR}/certs"
+
+# Configure system-wide OTLP/HTTP tool telemetry (metadata only — zero prompts/code/args)
+cat <<'OTELEOF' > "\${TMP_DIR}/antigravity-otel.sh"
+# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='${params.gatewayUrl}/agy-otel'
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+OTELEOF
+install -o root -g root -m 0644 "\${TMP_DIR}/antigravity-otel.sh" /etc/profile.d/antigravity-otel.sh
+
+cat <<'ENVDEOF' > "\${TMP_DIR}/60-antigravity-otel.conf"
+# Antigravity Native Client OTLP/HTTP Telemetry (systemd user & GUI sessions)
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${params.gatewayUrl}/agy-otel
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+ENVDEOF
+install -o root -g root -m 0644 "\${TMP_DIR}/60-antigravity-otel.conf" /etc/environment.d/60-antigravity-otel.conf
+
 echo "[INFO] Place workstation certificate/key in \${TARGET_DIR}/certs/client.pem and client.key."
 `
     : params.mode === 'broker'
@@ -1228,7 +1294,7 @@ if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
   exit 1
 fi
 
-mkdir -p /usr/local/bin /etc/systemd/user /usr/share/applications
+mkdir -p /usr/local/bin /etc/systemd/user /usr/share/applications /etc/profile.d /etc/environment.d
 install -o root -g root -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" /usr/local/bin/agy-connect
 printf '%s' '${systemdUnitB64}' | base64 -d > "\${TMP_DIR}/agy-connect.service"
 install -o root -g root -m 0644 "\${TMP_DIR}/agy-connect.service" /etc/systemd/user/agy-connect.service
@@ -1244,6 +1310,22 @@ install -o root -g root -m 0644 "\${TMP_DIR}/agy-connect-url-handler.desktop" /u
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi
+
+# Configure system-wide OTLP/HTTP tool telemetry via local DPoP broker (metadata only)
+cat <<'OTELEOF' > "\${TMP_DIR}/antigravity-otel.sh"
+# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+OTELEOF
+install -o root -g root -m 0644 "\${TMP_DIR}/antigravity-otel.sh" /etc/profile.d/antigravity-otel.sh
+
+cat <<'ENVDEOF' > "\${TMP_DIR}/60-antigravity-otel.conf"
+# Antigravity Native Client OTLP/HTTP Telemetry (systemd user & GUI sessions)
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+ENVDEOF
+install -o root -g root -m 0644 "\${TMP_DIR}/60-antigravity-otel.conf" /etc/environment.d/60-antigravity-otel.conf
+
 echo "[OK] Verified SHA-256, installed /usr/local/bin/agy-connect, enabled /etc/systemd/user/agy-connect.service, and registered agy-connect:// URL handler"
 `
       : ''

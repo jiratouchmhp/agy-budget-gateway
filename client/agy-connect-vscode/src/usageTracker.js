@@ -194,6 +194,27 @@ function parseBudgetHeaders(headers) {
 }
 
 /**
+ * Returns true when a request path targets an OTLP telemetry endpoint
+ * (`/agy-otel/*` or bare `/v1/logs`, `/v1/traces`, `/v1/metrics`).
+ * @param {string} cleanPath
+ * @returns {boolean}
+ */
+function isOtlpPath(cleanPath) {
+  const normPath = String(cleanPath || '')
+    .split('?')[0]
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  return (
+    normPath === 'agy-otel' ||
+    normPath.startsWith('agy-otel/') ||
+    normPath === 'v1/logs' ||
+    normPath === 'v1/traces' ||
+    normPath === 'v1/metrics'
+  );
+}
+
+/**
  * Returns true if a proxied request/response represents an LLM inference call
  * that should be passively observed by the usage tracker.
  * @param {string} method
@@ -203,7 +224,12 @@ function parseBudgetHeaders(headers) {
  */
 function isInferenceRequest(method, cleanPath, responseHeaders = {}) {
   const normMethod = String(method || '').toUpperCase();
-  const normPath = String(cleanPath || '').replace(/^\/+/, '').toLowerCase();
+  const normPath = String(cleanPath || '').split('?')[0].replace(/^\/+/, '').toLowerCase();
+
+  // Never miscount OTLP telemetry or key-management endpoints as LLM inference calls.
+  if (isOtlpPath(normPath) || normPath.startsWith('key/')) {
+    return false;
+  }
 
   if (
     getHeaderValue(responseHeaders, 'x-agy-budget-action') ||
@@ -214,9 +240,6 @@ function isInferenceRequest(method, cleanPath, responseHeaders = {}) {
   }
 
   if (normMethod !== 'POST') {
-    return false;
-  }
-  if (normPath.startsWith('agy-otel/') || normPath.startsWith('key/')) {
     return false;
   }
   return true;
@@ -1054,6 +1077,8 @@ function createUsageTracker(options) {
     lastHeaderDailySpendUsd: null,
     lastHeaderDailyPct: null,
     lastCallAt: null,
+    otlpEventsSent: 0,
+    lastOtlpAt: null,
     recentCalls: [],
   };
 
@@ -1100,6 +1125,8 @@ function createUsageTracker(options) {
         lastHeaderDailySpendUsd: localSession.lastHeaderDailySpendUsd,
         lastHeaderDailyPct: localSession.lastHeaderDailyPct,
         lastCallAt: localSession.lastCallAt,
+        otlpEventsSent: localSession.otlpEventsSent,
+        lastOtlpAt: localSession.lastOtlpAt,
         recentCalls: localSession.recentCalls.slice(),
       },
       lastCloudSyncAt: lastCloudSyncAtMs ? new Date(lastCloudSyncAtMs).toISOString() : null,
@@ -1547,8 +1574,22 @@ function createUsageTracker(options) {
     alertEvaluator.reset();
   }
 
+  /**
+   * Records a lightweight counter increment when an OTLP telemetry export completes
+   * (never counted as an LLM inference call and does not trigger `/me/usage` cloud polling).
+   *
+   * @param {{ count?: number, timestampMs?: number }} [params={}]
+   */
+  function recordOtlpExport({ count = 1, timestampMs = nowFn() } = {}) {
+    const inc = typeof count === 'number' && Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
+    localSession.otlpEventsSent += inc;
+    localSession.lastOtlpAt = new Date(timestampMs).toISOString();
+    emitUpdate();
+  }
+
   return {
     createStreamTap,
+    recordOtlpExport,
     refreshCloud,
     getSnapshot,
     evaluateThresholdAlert,
@@ -1572,6 +1613,7 @@ module.exports = {
   getJsonBuiltin,
   extractRequestedModelFromPath,
   parseBudgetHeaders,
+  isOtlpPath,
   isInferenceRequest,
   parseUsageFromResponseText,
   estimateLocalCostUsd,

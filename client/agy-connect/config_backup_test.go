@@ -316,3 +316,171 @@ func TestRenderOSServiceManifests(t *testing.T) {
 		t.Fatalf("unexpected Windows Task XML:\n%s", winXML)
 	}
 }
+
+func TestConfigExportStandardOtelLinuxEnvDFishAndBashProfile(t *testing.T) {
+	home := t.TempDir()
+	// Pre-create .bash_profile and ~/.config/fish so Linux/shell detection hooks them.
+	bashProfile := filepath.Join(home, ".bash_profile")
+	if err := os.WriteFile(bashProfile, []byte("# existing bash_profile\n"), 0o644); err != nil {
+		t.Fatalf("seed .bash_profile: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".config", "fish"), 0o755); err != nil {
+		t.Fatalf("mkdir .config/fish: %v", err)
+	}
+
+	mgr := &ConfigManager{
+		HomeDir:  home,
+		GOOS:     "linux",
+		ShellEnv: "/bin/bash",
+	}
+
+	if err := mgr.ApplyConfig(ApplyConfigOptions{
+		Port:               8787,
+		LocalSecret:        "sec-std-otel-123",
+		NoOtel:             false,
+		ExportStandardOtel: true,
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	// 1. gateway.env has BOTH ANTIGRAVITY_OTEL_EXPORTER_OTLP_* and OTEL_EXPORTER_OTLP_*.
+	envBytes, err := os.ReadFile(mgr.GatewayEnvPath())
+	if err != nil {
+		t.Fatalf("read gateway.env: %v", err)
+	}
+	envStr := string(envBytes)
+	for _, want := range []string{
+		`ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'`,
+		`OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:8787/agy-otel'`,
+		`OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'`,
+		`OTEL_EXPORTER_OTLP_HEADERS='X-AGY-Local-Secret=sec-std-otel-123'`,
+	} {
+		if !strings.Contains(envStr, want) {
+			t.Fatalf("gateway.env missing %q:\n%s", want, envStr)
+		}
+	}
+
+	// 2. Linux ~/.config/environment.d/60-antigravity-gateway.conf written with 0600 perms.
+	envDPath := mgr.LinuxEnvironmentDPath()
+	envDBytes, err := os.ReadFile(envDPath)
+	if err != nil {
+		t.Fatalf("read environment.d file: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(envDPath)
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected environment.d perm 0600, got %o", info.Mode().Perm())
+		}
+	}
+	for _, want := range []string{
+		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel",
+		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
+		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=X-AGY-Local-Secret=sec-std-otel-123",
+		"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel",
+	} {
+		if !strings.Contains(string(envDBytes), want) {
+			t.Fatalf("60-antigravity-gateway.conf missing %q:\n%s", want, string(envDBytes))
+		}
+	}
+
+	// 3. ~/.bash_profile hooked alongside ~/.bashrc.
+	bpRaw, _ := os.ReadFile(bashProfile)
+	if !strings.Contains(string(bpRaw), profileMarkerStart) {
+		t.Fatalf("expected .bash_profile to be hooked:\n%s", string(bpRaw))
+	}
+	bashrcRaw, _ := os.ReadFile(filepath.Join(home, ".bashrc"))
+	if !strings.Contains(string(bashrcRaw), profileMarkerStart) {
+		t.Fatalf("expected .bashrc to be hooked:\n%s", string(bashrcRaw))
+	}
+
+	// 4. ~/.config/fish/conf.d/antigravity-gateway.fish written with 0600 perms and Fish syntax.
+	fishPath := mgr.FishConfigPath()
+	fishRaw, err := os.ReadFile(fishPath)
+	if err != nil {
+		t.Fatalf("read fish config: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(fishPath)
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected fish config perm 0600, got %o", info.Mode().Perm())
+		}
+	}
+	for _, want := range []string{
+		"set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT 'http://127.0.0.1:8787/agy-otel'",
+		"set -gx OTEL_EXPORTER_OTLP_ENDPOINT 'http://127.0.0.1:8787/agy-otel'",
+	} {
+		if !strings.Contains(string(fishRaw), want) {
+			t.Fatalf("antigravity-gateway.fish missing %q:\n%s", want, string(fishRaw))
+		}
+	}
+
+	// 5. RevertConfig removes 60-antigravity-gateway.conf, fish conf.d, and .bash_profile marker.
+	res, err := mgr.RevertConfig()
+	if err != nil {
+		t.Fatalf("RevertConfig: %v", err)
+	}
+	if !res.RemovedLinuxEnvD || !res.RemovedFishConfig || !res.RemovedGatewayEnv {
+		t.Fatalf("expected RemovedLinuxEnvD/RemovedFishConfig/RemovedGatewayEnv all true, got %+v", res)
+	}
+	if _, err := os.Stat(envDPath); !os.IsNotExist(err) {
+		t.Fatal("60-antigravity-gateway.conf should have been removed on Revert")
+	}
+	if _, err := os.Stat(fishPath); !os.IsNotExist(err) {
+		t.Fatal("antigravity-gateway.fish should have been removed on Revert")
+	}
+	bpAfter, _ := os.ReadFile(bashProfile)
+	if strings.Contains(string(bpAfter), profileMarkerStart) {
+		t.Fatalf("expected .bash_profile marker removed, got:\n%s", string(bpAfter))
+	}
+}
+
+func TestConfigMacOSLaunchctlSetenvAndUnsetenv(t *testing.T) {
+	home := t.TempDir()
+	var calls [][]string
+	mgr := &ConfigManager{
+		HomeDir:       home,
+		ShellProfiles: []string{filepath.Join(home, ".zshrc")},
+		GOOS:          "darwin",
+		LaunchctlFn: func(args ...string) error {
+			calls = append(calls, append([]string(nil), args...))
+			return nil
+		},
+	}
+
+	if err := mgr.ApplyConfig(ApplyConfigOptions{
+		Port:               8787,
+		LocalSecret:        "mac-secret-99",
+		NoOtel:             false,
+		ExportStandardOtel: true,
+	}); err != nil {
+		t.Fatalf("ApplyConfig darwin: %v", err)
+	}
+
+	hasCall := func(want ...string) bool {
+		wantJoined := strings.Join(want, " ")
+		for _, c := range calls {
+			if strings.Join(c, " ") == wantJoined {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasCall("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:8787/agy-otel") ||
+		!hasCall("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf") ||
+		!hasCall("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", "X-AGY-Local-Secret=mac-secret-99") ||
+		!hasCall("setenv", "OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:8787/agy-otel") {
+		t.Fatalf("expected launchctl setenv calls for OTLP vars, got: %v", calls)
+	}
+
+	calls = nil
+	if _, err := mgr.Revert(); err != nil {
+		t.Fatalf("Revert darwin: %v", err)
+	}
+	if !hasCall("unsetenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT") ||
+		!hasCall("unsetenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL") ||
+		!hasCall("unsetenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS") ||
+		!hasCall("unsetenv", "OTEL_EXPORTER_OTLP_ENDPOINT") {
+		t.Fatalf("expected launchctl unsetenv calls on Revert, got: %v", calls)
+	}
+}

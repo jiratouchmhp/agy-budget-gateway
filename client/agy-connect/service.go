@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -53,9 +54,32 @@ func serviceLogPaths(homeDir string) (stdoutLog, stderrLog string) {
 	return filepath.Join(logDir, "agy-connect.stdout.log"), filepath.Join(logDir, "agy-connect.stderr.log")
 }
 
-// RenderLaunchAgentPlist produces the macOS user LaunchAgent plist XML.
+// RenderLaunchAgentPlist produces the macOS user LaunchAgent plist XML including
+// ANTIGRAVITY_OTEL_EXPORTER_OTLP_* EnvironmentVariables (loaded from gateway.env when present).
 func RenderLaunchAgentPlist(binaryPath string, port int, homeDir string) string {
+	return RenderLaunchAgentPlistWithEnv(binaryPath, port, homeDir, resolveLaunchAgentEnvVars(homeDir, port))
+}
+
+// RenderLaunchAgentPlistWithEnv produces the macOS user LaunchAgent plist XML with explicit EnvironmentVariables.
+func RenderLaunchAgentPlistWithEnv(binaryPath string, port int, homeDir string, envVars map[string]string) string {
 	stdoutLog, stderrLog := serviceLogPaths(homeDir)
+	var envBlock strings.Builder
+	if len(envVars) > 0 {
+		keys := make([]string, 0, len(envVars))
+		for k := range envVars {
+			if strings.TrimSpace(k) != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		if len(keys) > 0 {
+			envBlock.WriteString("  <key>EnvironmentVariables</key>\n  <dict>\n")
+			for _, k := range keys {
+				fmt.Fprintf(&envBlock, "    <key>%s</key>\n    <string>%s</string>\n", xmlEscape(k), xmlEscape(envVars[k]))
+			}
+			envBlock.WriteString("  </dict>\n")
+		}
+	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -69,7 +93,7 @@ func RenderLaunchAgentPlist(binaryPath string, port int, homeDir string) string 
     <string>--port</string>
     <string>%d</string>
   </array>
-  <key>RunAtLoad</key>
+%s  <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
@@ -79,7 +103,39 @@ func RenderLaunchAgentPlist(binaryPath string, port int, homeDir string) string 
   <string>%s</string>
 </dict>
 </plist>
-`, xmlEscape(macOSLaunchAgentLabel), xmlEscape(binaryPath), port, xmlEscape(stdoutLog), xmlEscape(stderrLog))
+`, xmlEscape(macOSLaunchAgentLabel), xmlEscape(binaryPath), port, envBlock.String(), xmlEscape(stdoutLog), xmlEscape(stderrLog))
+}
+
+func resolveLaunchAgentEnvVars(homeDir string, port int) map[string]string {
+	cfgMgr := NewConfigManager(homeDir)
+	if raw, err := os.ReadFile(cfgMgr.GatewayEnvPath()); err == nil {
+		parsed := parseShellExports(string(raw))
+		envVars := map[string]string{}
+		for _, k := range []string{
+			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
+			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
+			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS",
+			"OTEL_EXPORTER_OTLP_ENDPOINT",
+			"OTEL_EXPORTER_OTLP_PROTOCOL",
+			"OTEL_EXPORTER_OTLP_HEADERS",
+		} {
+			if v := strings.TrimSpace(parsed[k]); v != "" {
+				envVars[k] = v
+			}
+		}
+		return envVars
+	}
+
+	// Default OTLP environment variables when gateway.env has not been written yet.
+	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	envVars := map[string]string{
+		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT": localBaseURL + "/agy-otel",
+		"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+	}
+	if _, secret, err := readLocalGatewayConfig(cfgMgr.GeminiConfigPath()); err == nil && secret != "" {
+		envVars["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + secret
+	}
+	return envVars
 }
 
 // RenderSystemdUnit produces the Linux user-level systemd unit file.
@@ -260,7 +316,7 @@ func installDarwinLaunchAgent(binaryPath string, port int, homeDir string) (*Ser
 	}
 
 	content := RenderLaunchAgentPlist(binaryPath, port, homeDir)
-	if err := writeFileAtomic(plistPath, []byte(content), 0o644, 0o755); err != nil {
+	if err := writeFileAtomic(plistPath, []byte(content), 0o600, 0o755); err != nil {
 		return nil, fmt.Errorf("write LaunchAgent plist: %w", err)
 	}
 

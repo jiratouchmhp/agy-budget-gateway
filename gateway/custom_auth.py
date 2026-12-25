@@ -922,6 +922,11 @@ async def _enforce_antigravity_client_policy(
     """Enforce `agy:ops:settings.enforce_antigravity_client_only` consistently across DPoP & mTLS."""
     if not await _is_strict_antigravity_client_enforced(r):
         return
+    # Strongly authenticated OTLP telemetry ingestion (`/agy-otel/*`) is exempt from User-Agent
+    # rejection because standard OpenTelemetry HTTP exporters emit SDK-default User-Agents while
+    # full DPoP/mTLS/CI auth, revocation, cohort, and rate-limit checks remain enforced.
+    if effective_path is not None and effective_path.startswith("/agy-otel/"):
+        return
     path_allowed = (
         True
         if effective_path is None
@@ -2005,10 +2010,24 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
     """
     headers = _normalize_headers(request)
     token = (api_key or "").strip()
+    token_lower = token.lower()
+    if token_lower.startswith("dpop "):
+        candidate = token[5:].strip()
+        if candidate.startswith(BROKER_TOKEN_PREFIX):
+            token = candidate
+    elif token_lower.startswith("bearer "):
+        candidate = token[7:].strip()
+        if candidate.startswith(BROKER_TOKEN_PREFIX):
+            token = candidate
     if not token:
         auth_hdr = headers.get("authorization", "")
-        if auth_hdr.lower().startswith("bearer "):
+        auth_lower = auth_hdr.lower()
+        if auth_lower.startswith("bearer "):
             candidate = auth_hdr[7:].strip()
+            if candidate.startswith(BROKER_TOKEN_PREFIX):
+                token = candidate
+        elif auth_lower.startswith("dpop "):
+            candidate = auth_hdr[5:].strip()
             if candidate.startswith(BROKER_TOKEN_PREFIX):
                 token = candidate
         if not token:

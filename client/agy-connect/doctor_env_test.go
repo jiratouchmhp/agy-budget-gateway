@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -43,14 +44,43 @@ func makeTestStoredCreds(t *testing.T, gatewayURL, brokerURL string) *StoredCred
 
 func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	home := t.TempDir()
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var otlpProbeSeen atomic.Bool
 
 	gwSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/agy-broker/jwks.json" {
+		switch r.URL.Path {
+		case "/agy-broker/jwks.json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"keys":[]}`))
-			return
+		case "/agy-broker/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
+				DeviceID:     "dev-doc-001",
+				AccessToken:  makeFakeBrokerJWT(fixedNow.Add(15*time.Minute), 1),
+				RefreshToken: "rt-doc-rotated",
+				ExpiresIn:    900,
+				GatewayURL:   "https://" + r.Host,
+			})
+		case "/agy-otel/v1/logs":
+			body, _ := io.ReadAll(r.Body)
+			if strings.TrimSpace(string(body)) != `{"resourceLogs":[]}` {
+				http.Error(w, "unexpected probe payload", http.StatusBadRequest)
+				return
+			}
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+BrokerTokenPrefix) || r.Header.Get("DPoP") == "" {
+				http.Error(w, "missing DPoP auth", http.StatusUnauthorized)
+				return
+			}
+			if !hasAntigravityUserAgentIndicator(r.Header.Get("User-Agent")) {
+				http.Error(w, "missing antigravity user-agent", http.StatusForbidden)
+				return
+			}
+			otlpProbeSeen.Store(true)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"partialSuccess":{},"acceptedRecords":0,"persistedRows":0}`))
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer gwSrv.Close()
 
@@ -74,7 +104,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 		HomeDir:    home,
 		Store:      store,
 		HTTPClient: gwSrv.Client(),
-		NowFn:      func() time.Time { return time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC) },
+		NowFn:      func() time.Time { return fixedNow },
 		FetchHealthFn: func(port int) (*HealthResponse, error) {
 			if port != creds.Port {
 				return nil, errors.New("unexpected port")
@@ -95,8 +125,11 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	if !report.OK || report.OverallStatus != DoctorStatusPass {
 		t.Fatalf("expected PASS overall, got %+v", report)
 	}
-	if report.Summary.Pass != 5 || report.Summary.Warn != 0 || report.Summary.Fail != 0 {
-		t.Fatalf("expected 5/0/0 summary, got %+v", report.Summary)
+	if !otlpProbeSeen.Load() {
+		t.Fatal("expected Check 6 OTLP probe to hit /agy-otel/v1/logs")
+	}
+	if report.Summary.Pass != 6 || report.Summary.Warn != 0 || report.Summary.Fail != 0 {
+		t.Fatalf("expected 6/0/0 summary, got %+v", report.Summary)
 	}
 
 	var humanBuf bytes.Buffer
@@ -104,7 +137,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 		t.Fatalf("writeDoctorReport human: %v", err)
 	}
 	humanOut := humanBuf.String()
-	for _, want := range []string{"[PASS]", "Credentials & Cohort", "Local Loopback Proxy", "Remote Gateway TLS", "TLS 1.", "Antigravity Config", "0600", "agy 2.4.1", "Summary: 5 PASS, 0 WARN, 0 FAIL"} {
+	for _, want := range []string{"[PASS]", "Credentials & Cohort", "Local Loopback Proxy", "Remote Gateway TLS", "TLS 1.", "Antigravity Config", "0600", "agy 2.4.1", "OTLP Tool Telemetry", "Summary: 6 PASS, 0 WARN, 0 FAIL"} {
 		if !strings.Contains(humanOut, want) {
 			t.Errorf("human doctor output missing %q:\n%s", want, humanOut)
 		}
@@ -118,7 +151,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
 		t.Fatalf("unmarshal doctor JSON: %v\nraw:\n%s", err, jsonBuf.String())
 	}
-	if !decoded.OK || len(decoded.Checks) != 5 {
+	if !decoded.OK || len(decoded.Checks) != 6 {
 		t.Fatalf("unexpected decoded JSON doctor report: %+v", decoded)
 	}
 }
@@ -396,6 +429,89 @@ func TestPortOwnershipVerificationRestartsOrSelectsFallbackPort(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), "18799") {
 			t.Errorf("expected stderr warning about switching to port 18799:\n%s", stderr.String())
+		}
+	})
+}
+
+func TestDoctorCheck6OTLPTelemetryModes(t *testing.T) {
+	t.Run("PASS end-to-end through live local LoopbackProxy", func(t *testing.T) {
+		var sawProbe atomic.Bool
+		var returnStatus atomic.Int32
+		returnStatus.Store(http.StatusOK)
+
+		proxySrv, _, clock, store, _, localSecret := setupTestProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/agy-otel/v1/logs" {
+				body, _ := io.ReadAll(r.Body)
+				if strings.TrimSpace(string(body)) == `{"resourceLogs":[]}` &&
+					r.Header.Get("X-AGY-Client-Version") == Version &&
+					hasAntigravityUserAgentIndicator(r.Header.Get("User-Agent")) {
+					sawProbe.Store(true)
+				}
+				w.WriteHeader(int(returnStatus.Load()))
+				_, _ = w.Write([]byte(`{"partialSuccess":{},"acceptedRecords":0}`))
+				return
+			}
+			http.NotFound(w, r)
+		})
+
+		home := t.TempDir()
+		cfgMgr := &ConfigManager{
+			HomeDir:       home,
+			ShellProfiles: []string{filepath.Join(home, ".bashrc")},
+			GOOS:          "linux",
+		}
+		if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
+			Port:        8787,
+			LocalSecret: localSecret,
+			NoOtel:      false,
+		}); err != nil {
+			t.Fatalf("ApplyConfig: %v", err)
+		}
+
+		creds, _ := store.Load()
+		check := doctorCheckOTLPTelemetry(context.Background(), cfgMgr, creds, store, 8787, true, proxySrv.Client(), doctorOptions{
+			HomeDir:        home,
+			LocalProxyBase: proxySrv.URL,
+			NowFn:          clock.Now,
+			EnvLookup:      func(string) string { return "" },
+		})
+		if check.Status != DoctorStatusPass || !sawProbe.Load() {
+			t.Fatalf("expected PASS via local proxy, got %+v (sawProbe=%v)", check, sawProbe.Load())
+		}
+
+		// Verify upstream HTTP 403 causes FAIL.
+		returnStatus.Store(http.StatusForbidden)
+		checkFail := doctorCheckOTLPTelemetry(context.Background(), cfgMgr, creds, store, 8787, true, proxySrv.Client(), doctorOptions{
+			HomeDir:        home,
+			LocalProxyBase: proxySrv.URL,
+			NowFn:          clock.Now,
+			EnvLookup:      func(string) string { return "" },
+		})
+		if checkFail.Status != DoctorStatusFail || !strings.Contains(checkFail.Message, "HTTP 403") {
+			t.Fatalf("expected FAIL on HTTP 403, got %+v", checkFail)
+		}
+	})
+
+	t.Run("WARN when OTLP is not configured (--no-otel)", func(t *testing.T) {
+		home := t.TempDir()
+		cfgMgr := &ConfigManager{
+			HomeDir:       home,
+			ShellProfiles: []string{filepath.Join(home, ".bashrc")},
+			GOOS:          "linux",
+		}
+		if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
+			Port:        8787,
+			LocalSecret: "no-otel-sec",
+			NoOtel:      true,
+		}); err != nil {
+			t.Fatalf("ApplyConfig: %v", err)
+		}
+		check := doctorCheckOTLPTelemetry(context.Background(), cfgMgr, nil, nil, 8787, false, &http.Client{}, doctorOptions{
+			HomeDir:   home,
+			EnvLookup: func(string) string { return "" },
+		})
+		if check.Status != DoctorStatusWarn {
+			t.Fatalf("expected WARN when --no-otel, got %+v", check)
 		}
 	})
 }

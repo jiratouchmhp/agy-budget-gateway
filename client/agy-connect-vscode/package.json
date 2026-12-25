@@ -132,6 +132,26 @@
           "minimum": 0,
           "maximum": 3600,
           "description": "Override cloud usage polling interval in seconds (0 = automatic adaptive burn-rate cadence between 30s and 5m)."
+        },
+        "agyConnect.enableOtlpTelemetry": {
+          "type": "boolean",
+          "default": true,
+          "description": "Write local OTLP/HTTP telemetry environment configuration (~/.config/antigravity/gateway.env and integrated terminal environment) routed through the local DPoP loopback proxy."
+        },
+        "agyConnect.exportStandardOtelEnv": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also export standard OTEL_EXPORTER_OTLP_* environment variables alongside ANTIGRAVITY_OTEL_EXPORTER_OTLP_* when OTLP telemetry is enabled."
+        },
+        "agyConnect.sendWorkspaceAttribution": {
+          "type": "boolean",
+          "default": true,
+          "description": "Attach sanitized workspace attribution headers (X-AGY-Repo, X-AGY-Project, X-AGY-Workflow, X-AGY-Client-Surface, X-AGY-Programming-Language, and fallback X-AGY-Conversation-Id) when not already provided by the caller."
+        },
+        "agyConnect.projectTag": {
+          "type": "string",
+          "default": "",
+          "description": "Optional project tag sent in X-AGY-Project ([a-zA-Z0-9._:-]{1,64}). Overrides any .agy-project file in the workspace."
         }
       }
     }

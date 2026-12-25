@@ -52,6 +52,10 @@
       ansible.builtin.set_fact:
         agy_bin_arch: "{{ agy_arch_map[ansible_facts['architecture']] | default('') }}"
         agy_gateway_url_clean: "{{ agy_gateway_url | regex_replace('/+$', '') }}"
+        agy_otel_endpoint: >-
+          {{ ('http://127.0.0.1:' ~ (agy_broker_port | string) ~ '/agy-otel')
+             if agy_mode == 'broker'
+             else ((agy_gateway_url | regex_replace('/+$', '')) ~ '/agy-otel') }}
 
     - name: Ensure CPU architecture is supported by agy-connect
       when: agy_mode == 'broker'
@@ -163,6 +167,8 @@
 
           [Service]
           Type=simple
+          Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:{{ agy_broker_port }}/agy-otel
+          Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
           ExecStart=/usr/local/bin/agy-connect serve --port {{ agy_broker_port }}
           Restart=on-failure
           RestartSec=15
@@ -275,3 +281,39 @@
       ansible.builtin.command:
         cmd: python3 -m json.tool "{{ agy_mdm_dir }}/admin_settings.json"
       changed_when: false
+
+    # --------------------------------------------------------------------------
+    # System-wide OTLP/HTTP Tool Telemetry (shells + systemd user/GUI sessions)
+    # --------------------------------------------------------------------------
+    - name: Ensure /etc/profile.d and /etc/environment.d directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/profile.d
+        - /etc/environment.d
+
+    - name: Write /etc/profile.d/antigravity-otel.sh (0644, root:root)
+      ansible.builtin.copy:
+        dest: /etc/profile.d/antigravity-otel.sh
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+          export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='{{ agy_otel_endpoint }}'
+          export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+
+    - name: Write /etc/environment.d/60-antigravity-otel.conf (0644, root:root)
+      ansible.builtin.copy:
+        dest: /etc/environment.d/60-antigravity-otel.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Antigravity Native Client OTLP/HTTP Telemetry (systemd user & GUI sessions)
+          ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT={{ agy_otel_endpoint }}
+          ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf

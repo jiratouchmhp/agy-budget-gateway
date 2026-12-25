@@ -51,13 +51,17 @@ var ErrInvalidProfileName = errors.New("invalid profile name")
 
 // ProfileMetadata stores non-secret summary info for a named profile in profiles.json.
 type ProfileMetadata struct {
-	Name       string `json:"name"`
-	GatewayURL string `json:"gatewayUrl,omitempty"`
-	BrokerURL  string `json:"brokerUrl,omitempty"`
-	UserEmail  string `json:"userEmail,omitempty"`
-	TeamName   string `json:"teamName,omitempty"`
-	DeviceID   string `json:"deviceId,omitempty"`
-	UpdatedAt  string `json:"updatedAt,omitempty"`
+	Name               string              `json:"name"`
+	GatewayURL         string              `json:"gatewayUrl,omitempty"`
+	BrokerURL          string              `json:"brokerUrl,omitempty"`
+	UserEmail          string              `json:"userEmail,omitempty"`
+	TeamName           string              `json:"teamName,omitempty"`
+	DeviceID           string              `json:"deviceId,omitempty"`
+	NoOtel             bool                `json:"noOtel,omitempty"`
+	ExportStandardOtel bool                `json:"exportStandardOtel,omitempty"`
+	NoAttribution      bool                `json:"noAttribution,omitempty"`
+	AllowedModels      []AllowedModelEntry `json:"allowedModels,omitempty"`
+	UpdatedAt          string              `json:"updatedAt,omitempty"`
 }
 
 // ProfileInfo describes a known profile for `agy-connect profile list`.
@@ -253,6 +257,20 @@ func saveProfileRegistry(homeDir string, reg *profileRegistryFile) error {
 	return writeFileAtomic(ProfileRegistryFilePath(homeDir), data, 0o600, 0o700)
 }
 
+// GetProfileMetadata returns non-secret recorded metadata for a profile from profiles.json.
+func GetProfileMetadata(homeDir, profile string) (ProfileMetadata, bool) {
+	norm, err := NormalizeProfileName(profile)
+	if err != nil {
+		return ProfileMetadata{}, false
+	}
+	reg := loadProfileRegistry(homeDir)
+	meta, ok := reg.Profiles[norm]
+	if ok && len(meta.AllowedModels) > 0 {
+		meta.AllowedModels = append([]AllowedModelEntry(nil), meta.AllowedModels...)
+	}
+	return meta, ok
+}
+
 // RecordProfileMetadata updates non-secret summary metadata for a profile in profiles.json.
 func RecordProfileMetadata(homeDir, profile string, creds *StoredCredentials) error {
 	norm, err := NormalizeProfileName(profile)
@@ -260,6 +278,7 @@ func RecordProfileMetadata(homeDir, profile string, creds *StoredCredentials) er
 		return err
 	}
 	reg := loadProfileRegistry(homeDir)
+	prev := reg.Profiles[norm]
 	meta := ProfileMetadata{
 		Name:      norm,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -270,6 +289,14 @@ func RecordProfileMetadata(homeDir, profile string, creds *StoredCredentials) er
 		meta.UserEmail = creds.UserEmail
 		meta.TeamName = creds.TeamName
 		meta.DeviceID = creds.DeviceID
+		meta.NoOtel = creds.NoOtel
+		meta.ExportStandardOtel = creds.ExportStandardOtel
+		meta.NoAttribution = creds.NoAttribution
+		if len(creds.AllowedModels) > 0 {
+			meta.AllowedModels = append([]AllowedModelEntry(nil), creds.AllowedModels...)
+		} else if len(prev.AllowedModels) > 0 {
+			meta.AllowedModels = append([]AllowedModelEntry(nil), prev.AllowedModels...)
+		}
 		if creds.UpdatedAt != "" {
 			meta.UpdatedAt = creds.UpdatedAt
 		}
@@ -433,22 +460,26 @@ var ErrCredentialsNotFound = errors.New("agy-connect credentials not found")
 // strictly inside the encrypted credential store under the cross-process refresh lock
 // so concurrent CLI processes reuse a fresh token instead of racing single-use refresh rotation.
 type StoredCredentials struct {
-	DevicePrivateKeyPKCS8 string `json:"devicePrivateKeyPkcs8"`
-	DeviceID              string `json:"deviceId"`
-	RefreshToken          string `json:"refreshToken"`
-	AccessToken           string `json:"accessToken,omitempty"`
-	AccessTokenExpiresAt  string `json:"accessTokenExpiresAt,omitempty"`
-	ControlPlaneURL       string `json:"controlPlaneUrl,omitempty"`
-	BrokerURL             string `json:"brokerUrl"`
-	GatewayURL            string `json:"gatewayUrl"`
-	OTLPEndpoint          string `json:"otlpEndpoint,omitempty"`
-	UserEmail             string `json:"userEmail"`
-	DisplayName           string `json:"displayName,omitempty"`
-	TeamName              string `json:"teamName,omitempty"`
-	CohortExpiresAt       string `json:"cohortExpiresAt,omitempty"`
-	LocalSecret           string `json:"localSecret"`
-	Port                  int    `json:"port,omitempty"`
-	UpdatedAt             string `json:"updatedAt,omitempty"`
+	DevicePrivateKeyPKCS8 string              `json:"devicePrivateKeyPkcs8"`
+	DeviceID              string              `json:"deviceId"`
+	RefreshToken          string              `json:"refreshToken"`
+	AccessToken           string              `json:"accessToken,omitempty"`
+	AccessTokenExpiresAt  string              `json:"accessTokenExpiresAt,omitempty"`
+	ControlPlaneURL       string              `json:"controlPlaneUrl,omitempty"`
+	BrokerURL             string              `json:"brokerUrl"`
+	GatewayURL            string              `json:"gatewayUrl"`
+	OTLPEndpoint          string              `json:"otlpEndpoint,omitempty"`
+	UserEmail             string              `json:"userEmail"`
+	DisplayName           string              `json:"displayName,omitempty"`
+	TeamName              string              `json:"teamName,omitempty"`
+	CohortExpiresAt       string              `json:"cohortExpiresAt,omitempty"`
+	LocalSecret           string              `json:"localSecret"`
+	Port                  int                 `json:"port,omitempty"`
+	NoOtel                bool                `json:"noOtel,omitempty"`
+	ExportStandardOtel    bool                `json:"exportStandardOtel,omitempty"`
+	NoAttribution         bool                `json:"noAttribution,omitempty"`
+	AllowedModels         []AllowedModelEntry `json:"allowedModels,omitempty"`
+	UpdatedAt             string              `json:"updatedAt,omitempty"`
 }
 
 // ResolvedAccessTokenExpiry returns the effective UTC expiry time of the cached
@@ -503,6 +534,9 @@ func (c *StoredCredentials) Clone() *StoredCredentials {
 		return nil
 	}
 	cp := *c
+	if len(c.AllowedModels) > 0 {
+		cp.AllowedModels = append([]AllowedModelEntry(nil), c.AllowedModels...)
+	}
 	return &cp
 }
 

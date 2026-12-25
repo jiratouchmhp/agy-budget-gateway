@@ -95,7 +95,7 @@ METADATA_IDENTITY_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
 )
 INVOKER_TOKEN_TTL_SECONDS = 45 * 60  # Cache GCE OIDC identity tokens for 45 minutes
-GATEWAY_PATH_PREFIXES = ("v1beta/", "v1beta1/", "v1/", "key/", "chat/", "models")
+GATEWAY_PATH_PREFIXES = ("v1beta/", "v1beta1/", "v1/", "agy-otel/", "key/", "chat/", "models")
 
 # Placeholder apiKey strings injected by MDM phase2 config that must never be forwarded upstream
 PLACEHOLDER_API_KEYS = frozenset({

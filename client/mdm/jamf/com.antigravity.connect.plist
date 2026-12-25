@@ -35,6 +35,10 @@
   <dict>
     <key>PATH</key>
     <string>/usr/local/bin:/usr/bin:/bin</string>
+    <key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT</key>
+    <string>http://127.0.0.1:8787/agy-otel</string>
+    <key>ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL</key>
+    <string>http/protobuf</string>
   </dict>
 </dict>
 </plist>

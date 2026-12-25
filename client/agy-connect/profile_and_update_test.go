@@ -683,3 +683,107 @@ func TestHeadlessCICDWorkloadExchangeLogin(t *testing.T) {
 		t.Fatalf("expected agy_bt_ prefix validation failure, got: %v", err)
 	}
 }
+
+func TestProfileUsePreservesFlagsAndAllowedModels(t *testing.T) {
+	home := t.TempDir()
+	t.Cleanup(func() { _ = SetActiveProfileOverride("") })
+	t.Setenv(ProfileEnvVar, "")
+
+	priv1, _ := GenerateP256KeyPair()
+	pkcs8_1, _ := EncodePrivateKeyPKCS8Base64(priv1)
+	priv2, _ := GenerateP256KeyPair()
+	pkcs8_2, _ := EncodePrivateKeyPKCS8Base64(priv2)
+
+	makeIsolatedStore := func(homeDir, profile string) (SecretStore, error) {
+		enc, err := NewEncryptedFileStoreForProfile(homeDir, profile)
+		if err != nil {
+			return nil, err
+		}
+		enc.MachineID = "deterministic-profile-flags-test"
+		return enc, nil
+	}
+
+	// Profile A: ExportStandardOtel=true, NoAttribution=true, custom AllowedModels.
+	profACreds := &StoredCredentials{
+		DevicePrivateKeyPKCS8: pkcs8_1,
+		DeviceID:              "dev-prof-a",
+		RefreshToken:          "rt-prof-a",
+		BrokerURL:             "https://a.example.com/agy-broker",
+		GatewayURL:            "https://a.example.com",
+		UserEmail:             "alice@a.example.com",
+		LocalSecret:           "sec-prof-a",
+		Port:                  18801,
+		NoOtel:                false,
+		ExportStandardOtel:    true,
+		NoAttribution:         true,
+		AllowedModels: []AllowedModelEntry{
+			{ModelID: "gemini-4-carbon", DisplayName: "Carbon Only", Provider: "google", SupportsThinking: true},
+		},
+	}
+	// Profile B: NoOtel=true, custom AllowedModels.
+	profBCreds := &StoredCredentials{
+		DevicePrivateKeyPKCS8: pkcs8_2,
+		DeviceID:              "dev-prof-b",
+		RefreshToken:          "rt-prof-b",
+		BrokerURL:             "https://b.example.com/agy-broker",
+		GatewayURL:            "https://b.example.com",
+		UserEmail:             "alice@b.example.com",
+		LocalSecret:           "sec-prof-b",
+		Port:                  18802,
+		NoOtel:                true,
+		ExportStandardOtel:    false,
+		NoAttribution:         false,
+		AllowedModels: []AllowedModelEntry{
+			{ModelID: "gemini-4-hydrogen", DisplayName: "Hydrogen Only", Provider: "google", SupportsThinking: true},
+		},
+	}
+
+	sA, _ := makeIsolatedStore(home, "alpha")
+	sB, _ := makeIsolatedStore(home, "beta")
+	if err := sA.Save(profACreds); err != nil {
+		t.Fatalf("save alpha: %v", err)
+	}
+	if err := RecordProfileMetadata(home, "alpha", profACreds); err != nil {
+		t.Fatalf("record alpha meta: %v", err)
+	}
+	if err := sB.Save(profBCreds); err != nil {
+		t.Fatalf("save beta: %v", err)
+	}
+	if err := RecordProfileMetadata(home, "beta", profBCreds); err != nil {
+		t.Fatalf("record beta meta: %v", err)
+	}
+
+	cfgMgr := NewConfigManager(home)
+
+	// Switch to beta -> NoOtel=true, AllowedModels=[gemini-4-hydrogen].
+	var out bytes.Buffer
+	if err := runProfileCommand([]string{"use", "beta"}, home, &out, makeIsolatedStore); err != nil {
+		t.Fatalf("profile use beta: %v", err)
+	}
+	envBeta, _ := os.ReadFile(cfgMgr.GatewayEnvPath())
+	if strings.Contains(string(envBeta), "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT") {
+		t.Fatalf("expected NoOtel=true preserved for beta:\n%s", string(envBeta))
+	}
+	cfgBetaRaw, _ := os.ReadFile(cfgMgr.GeminiConfigPath())
+	if !strings.Contains(string(cfgBetaRaw), "Hydrogen Only") || strings.Contains(string(cfgBetaRaw), "Carbon Only") {
+		t.Fatalf("expected AllowedModels preserved for beta:\n%s", string(cfgBetaRaw))
+	}
+
+	// Switch to alpha -> ExportStandardOtel=true, NoAttribution=true, AllowedModels=[gemini-4-carbon].
+	out.Reset()
+	if err := runProfileCommand([]string{"use", "alpha"}, home, &out, makeIsolatedStore); err != nil {
+		t.Fatalf("profile use alpha: %v", err)
+	}
+	envAlpha, _ := os.ReadFile(cfgMgr.GatewayEnvPath())
+	if !strings.Contains(string(envAlpha), "OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:18801/agy-otel'") {
+		t.Fatalf("expected ExportStandardOtel=true preserved for alpha:\n%s", string(envAlpha))
+	}
+	cfgAlphaRaw, _ := os.ReadFile(cfgMgr.GeminiConfigPath())
+	if !strings.Contains(string(cfgAlphaRaw), "Carbon Only") {
+		t.Fatalf("expected AllowedModels preserved for alpha:\n%s", string(cfgAlphaRaw))
+	}
+	metaAlpha, ok := GetProfileMetadata(home, "alpha")
+	if !ok || !metaAlpha.ExportStandardOtel || !metaAlpha.NoAttribution || metaAlpha.NoOtel || len(metaAlpha.AllowedModels) != 1 || metaAlpha.AllowedModels[0].ModelID != "gemini-4-carbon" {
+		t.Fatalf("expected profile metadata preserved for alpha, got: %+v (ok=%v)", metaAlpha, ok)
+	}
+}

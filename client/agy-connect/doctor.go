@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -49,15 +50,17 @@ type DoctorReport struct {
 }
 
 type doctorOptions struct {
-	HomeDir       string
-	Store         SecretStore
-	PortOverride  int
-	HTTPClient    *http.Client
-	NowFn         func() time.Time
-	FetchHealthFn func(port int) (*HealthResponse, error)
-	FindAgyPathFn func(homeDir string) string
-	AgyVersionFn  func(agyPath string) (string, error)
-	GOOS          string
+	HomeDir        string
+	Store          SecretStore
+	PortOverride   int
+	HTTPClient     *http.Client
+	NowFn          func() time.Time
+	FetchHealthFn  func(port int) (*HealthResponse, error)
+	FindAgyPathFn  func(homeDir string) string
+	AgyVersionFn   func(agyPath string) (string, error)
+	EnvLookup      func(string) string // optional env lookup override for deterministic tests
+	LocalProxyBase string              // optional local proxy base URL override for OTLP probe tests
+	GOOS           string
 }
 
 func cmdDoctor(args []string) error {
@@ -173,7 +176,10 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) DoctorReport {
 	// 5. agy CLI detection & version.
 	check5 := doctorCheckAgyCLI(opts.HomeDir, findAgy, agyVersion)
 
-	checks := []DoctorCheck{check1, check2, check3, check4, check5}
+	// 6. OTLP Tool Telemetry config + authenticated empty-batch JSON probe to /agy-otel/v1/logs.
+	check6 := doctorCheckOTLPTelemetry(ctx, cfgMgr, creds, opts.Store, port, check2.Status == DoctorStatusPass, httpClient, opts)
+
+	checks := []DoctorCheck{check1, check2, check3, check4, check5, check6}
 	var summary DoctorSummary
 	for _, c := range checks {
 		switch c.Status {
@@ -465,6 +471,261 @@ func doctorCheckAgyCLI(homeDir string, findAgy func(string) string, getVersion f
 	return check
 }
 
+const emptyOTLPLogsProbePayload = `{"resourceLogs":[]}`
+
+func doctorCheckOTLPTelemetry(
+	ctx context.Context,
+	cfgMgr *ConfigManager,
+	creds *StoredCredentials,
+	store SecretStore,
+	port int,
+	localProxyHealthy bool,
+	httpClient *http.Client,
+	opts doctorOptions,
+) DoctorCheck {
+	check := DoctorCheck{
+		ID:   "otlp_telemetry",
+		Name: "OTLP Tool Telemetry",
+	}
+
+	envLookup := opts.EnvLookup
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+
+	var otlpEndpoint string
+	var otlpHeaders string
+	configSource := ""
+
+	if envRaw, err := os.ReadFile(cfgMgr.GatewayEnvPath()); err == nil {
+		envMap := parseShellExports(string(envRaw))
+		if ep := strings.TrimSpace(envMap["ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"]); ep != "" {
+			otlpEndpoint = ep
+			otlpHeaders = strings.TrimSpace(envMap["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"])
+			configSource = "gateway.env"
+		}
+	}
+	if otlpEndpoint == "" {
+		if ep := strings.TrimSpace(envLookup("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT")); ep != "" {
+			otlpEndpoint = ep
+			otlpHeaders = strings.TrimSpace(envLookup("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"))
+			configSource = "environment"
+		}
+	}
+
+	if otlpEndpoint == "" {
+		check.Status = DoctorStatusWarn
+		check.Message = "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT not configured in gateway.env or environment (disabled via --no-otel or not logged in)"
+		return check
+	}
+
+	parsedHeaders := parseOTLPKeyValueHeaders(otlpHeaders)
+	endpointIsLoopback := isLoopbackEndpointURL(otlpEndpoint)
+
+	// 1. Prefer probing via the local loopback proxy when healthy (or explicitly overridden in tests).
+	if opts.LocalProxyBase != "" || (endpointIsLoopback && localProxyHealthy) {
+		localSecret := strings.TrimSpace(parsedHeaders[LocalSecretHeaderName])
+		if localSecret == "" {
+			for k, v := range parsedHeaders {
+				if strings.EqualFold(k, LocalSecretHeaderName) && strings.TrimSpace(v) != "" {
+					localSecret = strings.TrimSpace(v)
+					break
+				}
+			}
+		}
+		if localSecret == "" {
+			if _, cfgSecret, err := readLocalGatewayConfig(cfgMgr.GeminiConfigPath()); err == nil && cfgSecret != "" {
+				localSecret = cfgSecret
+			}
+		}
+		if localSecret == "" && creds != nil {
+			localSecret = strings.TrimSpace(creds.LocalSecret)
+		}
+
+		probeURL := resolveOTLPLogsProbeURL(otlpEndpoint)
+		if opts.LocalProxyBase != "" {
+			probeURL = strings.TrimRight(strings.TrimSpace(opts.LocalProxyBase), "/") + "/agy-otel/v1/logs"
+		}
+
+		hdrs := map[string]string{}
+		if localSecret != "" {
+			hdrs[LocalSecretHeaderName] = localSecret
+		}
+		status, detail, err := sendEmptyOTLPLogsProbe(ctx, httpClient, probeURL, hdrs)
+		if err == nil {
+			if status >= 200 && status < 300 {
+				check.Status = DoctorStatusPass
+				check.Message = fmt.Sprintf("configured in %s (%s); probe %s -> HTTP %d via local proxy", configSource, otlpEndpoint, probeURL, status)
+				return check
+			}
+			check.Status = DoctorStatusFail
+			check.Message = fmt.Sprintf("configured (%s), but OTLP probe %s returned HTTP %d%s", otlpEndpoint, probeURL, status, formatProbeDetailSuffix(detail))
+			return check
+		}
+		// If explicit local proxy test override failed or no direct gateway creds exist, fail cleanly.
+		if opts.LocalProxyBase != "" || creds == nil || strings.TrimSpace(creds.GatewayURL) == "" {
+			check.Status = DoctorStatusFail
+			check.Message = fmt.Sprintf("configured (%s), but local proxy OTLP probe %s failed: %v", otlpEndpoint, probeURL, err)
+			return check
+		}
+		// Otherwise fall through to direct gateway probe (e.g. local proxy not listening on that socket).
+	}
+
+	// 2. Direct gateway OTLP probe (headless workload Authorization header OR DPoP TokenManager).
+	if !endpointIsLoopback && len(parsedHeaders) > 0 {
+		directURL := resolveOTLPLogsProbeURL(otlpEndpoint)
+		status, detail, err := sendEmptyOTLPLogsProbe(ctx, httpClient, directURL, parsedHeaders)
+		if err != nil {
+			check.Status = DoctorStatusFail
+			check.Message = fmt.Sprintf("configured in %s (%s), but direct OTLP probe %s failed: %v", configSource, otlpEndpoint, directURL, err)
+			return check
+		}
+		if status >= 200 && status < 300 {
+			check.Status = DoctorStatusPass
+			check.Message = fmt.Sprintf("configured in %s (%s); direct probe %s -> HTTP %d", configSource, otlpEndpoint, directURL, status)
+			return check
+		}
+		check.Status = DoctorStatusFail
+		check.Message = fmt.Sprintf("configured in %s (%s), but direct OTLP probe %s returned HTTP %d%s", configSource, otlpEndpoint, directURL, status, formatProbeDetailSuffix(detail))
+		return check
+	}
+
+	if creds != nil && strings.TrimSpace(creds.GatewayURL) != "" {
+		directURL := strings.TrimRight(strings.TrimSpace(creds.GatewayURL), "/") + "/agy-otel/v1/logs"
+		nowFn := opts.NowFn
+		if nowFn == nil {
+			nowFn = func() time.Time { return time.Now().UTC() }
+		}
+		tm, tmErr := NewTokenManager(store, creds, httpClient)
+		if tmErr != nil {
+			check.Status = DoctorStatusFail
+			check.Message = fmt.Sprintf("configured (%s), but could not initialize DPoP signer for direct OTLP probe: %v", otlpEndpoint, tmErr)
+			return check
+		}
+		tm.nowFn = nowFn
+
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		accessToken, tokErr := tm.GetToken(probeCtx)
+		if tokErr != nil {
+			check.Status = DoctorStatusFail
+			check.Message = fmt.Sprintf("configured (%s), but failed to acquire broker token for direct OTLP probe %s: %v", otlpEndpoint, directURL, tokErr)
+			return check
+		}
+		dpopProof, dpopErr := SignDPoPProof(tm.PrivateKey(), http.MethodPost, directURL, accessToken, nowFn())
+		if dpopErr != nil {
+			check.Status = DoctorStatusFail
+			check.Message = fmt.Sprintf("configured (%s), but failed to sign DPoP proof for direct OTLP probe: %v", otlpEndpoint, dpopErr)
+			return check
+		}
+
+		status, detail, err := sendEmptyOTLPLogsProbe(probeCtx, httpClient, directURL, map[string]string{
+			"Authorization": "Bearer " + accessToken,
+			"DPoP":          dpopProof,
+		})
+		if err != nil {
+			check.Status = DoctorStatusFail
+			check.Message = fmt.Sprintf("configured (%s), but direct gateway OTLP probe %s failed: %v", otlpEndpoint, directURL, err)
+			return check
+		}
+		if status >= 200 && status < 300 {
+			check.Status = DoctorStatusPass
+			check.Message = fmt.Sprintf("configured in %s (%s); direct gateway probe %s -> HTTP %d", configSource, otlpEndpoint, directURL, status)
+			return check
+		}
+		check.Status = DoctorStatusFail
+		check.Message = fmt.Sprintf("configured (%s), but direct gateway OTLP probe %s returned HTTP %d%s", otlpEndpoint, directURL, status, formatProbeDetailSuffix(detail))
+		return check
+	}
+
+	check.Status = DoctorStatusFail
+	check.Message = fmt.Sprintf("configured in %s (%s), but neither local proxy nor gateway credentials are available to probe /agy-otel/v1/logs", configSource, otlpEndpoint)
+	return check
+}
+
+func sendEmptyOTLPLogsProbe(
+	ctx context.Context,
+	client *http.Client,
+	probeURL string,
+	extraHeaders map[string]string,
+) (statusCode int, detail string, err error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, probeURL, bytes.NewReader([]byte(emptyOTLPLogsProbePayload)))
+	if err != nil {
+		return 0, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", fmt.Sprintf("agy-connect/%s (antigravity-otlp)", Version))
+	req.Header.Set("X-AGY-Client-Version", Version)
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	_ = resp.Body.Close()
+	return resp.StatusCode, strings.TrimSpace(string(bodyBytes)), nil
+}
+
+func resolveOTLPLogsProbeURL(otlpEndpoint string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(otlpEndpoint), "/")
+	if strings.HasSuffix(trimmed, "/v1/logs") {
+		return trimmed
+	}
+	if strings.HasSuffix(trimmed, "/agy-otel") {
+		return trimmed + "/v1/logs"
+	}
+	return trimmed + "/agy-otel/v1/logs"
+}
+
+func isLoopbackEndpointURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	_, _, ok := parseLoopbackHost(u.Host)
+	return ok
+}
+
+func parseOTLPKeyValueHeaders(raw string) map[string]string {
+	out := map[string]string{}
+	for _, item := range strings.Split(strings.TrimSpace(raw), ",") {
+		p := strings.TrimSpace(item)
+		if p == "" {
+			continue
+		}
+		eq := strings.IndexByte(p, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(p[:eq])
+		v := strings.TrimSpace(p[eq+1:])
+		if k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func formatProbeDetailSuffix(detail string) string {
+	d := strings.TrimSpace(detail)
+	if d == "" {
+		return ""
+	}
+	if len(d) > 160 {
+		d = d[:160] + "..."
+	}
+	return ": " + d
+}
+
 func detectAgyCLIVersion(agyPath string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -543,12 +804,16 @@ func readLocalGatewayConfig(configPath string) (port int, localSecret string, er
 // ---------------------------------------------------------------------------
 
 type envExportData struct {
-	Port         int
-	LocalSecret  string
-	OTLPIncluded bool
-	OTLPEndpoint string
-	OTLPProtocol string
-	OTLPHeaders  string
+	Port                 int
+	LocalSecret          string
+	OTLPIncluded         bool
+	OTLPEndpoint         string
+	OTLPProtocol         string
+	OTLPHeaders          string
+	StandardOTLPIncluded bool
+	StandardOTLPEndpoint string
+	StandardOTLPProtocol string
+	StandardOTLPHeaders  string
 }
 
 type envOptions struct {
@@ -627,6 +892,13 @@ func renderEnvCommand(opts envOptions) (string, error) {
 			kv{key: "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", val: data.OTLPEndpoint},
 			kv{key: "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", val: data.OTLPProtocol},
 			kv{key: "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", val: data.OTLPHeaders},
+		)
+	}
+	if data.StandardOTLPIncluded {
+		pairs = append(pairs,
+			kv{key: "OTEL_EXPORTER_OTLP_ENDPOINT", val: data.StandardOTLPEndpoint},
+			kv{key: "OTEL_EXPORTER_OTLP_PROTOCOL", val: data.StandardOTLPProtocol},
+			kv{key: "OTEL_EXPORTER_OTLP_HEADERS", val: data.StandardOTLPHeaders},
 		)
 	}
 
@@ -714,6 +986,20 @@ func loadEnvExportData(homeDir string, store SecretStore) (*envExportData, error
 				data.OTLPHeaders = hdr
 			} else {
 				data.OTLPHeaders = LocalSecretHeaderName + "=" + secret
+			}
+		}
+		if stdEp, ok := envMap["OTEL_EXPORTER_OTLP_ENDPOINT"]; ok && stdEp != "" {
+			data.StandardOTLPIncluded = true
+			data.StandardOTLPEndpoint = stdEp
+			if proto := envMap["OTEL_EXPORTER_OTLP_PROTOCOL"]; proto != "" {
+				data.StandardOTLPProtocol = proto
+			} else {
+				data.StandardOTLPProtocol = "http/protobuf"
+			}
+			if hdr := envMap["OTEL_EXPORTER_OTLP_HEADERS"]; hdr != "" {
+				data.StandardOTLPHeaders = hdr
+			} else {
+				data.StandardOTLPHeaders = LocalSecretHeaderName + "=" + secret
 			}
 		}
 	} else if creds != nil && strings.TrimSpace(creds.OTLPEndpoint) != "" {

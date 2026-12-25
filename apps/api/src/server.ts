@@ -74,6 +74,7 @@ import { registerHierarchyRoutes } from './routes/hierarchy.js';
 import { registerHomeRoutes } from './routes/home.js';
 import { registerIdentityRoutes } from './routes/identity.js';
 import { registerInboxRoutes } from './routes/inbox.js';
+import { registerInternalTelemetryRoutes } from './routes/internalTelemetry.js';
 import { registerLiveGatewayRoutes } from './routes/liveGateway.js';
 import { registerLogRoutes } from './routes/logs.js';
 import { registerModelAndOpsRoutes } from './routes/models.js';
@@ -330,6 +331,7 @@ const PUBLIC_API_PATHS = new Set([
   '/api/v1/broker/me/usage',
   '/api/v1/broker/me/topups',
   '/api/v1/internal/alerts/ingest',
+  '/api/v1/internal/telemetry/ingest',
   '/api/v1/portal/whoami',
 ]);
 
@@ -359,6 +361,7 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/api/v1/broker/me/usage',
   '/api/v1/broker/me/topups',
   '/api/v1/internal/alerts/ingest',
+  '/api/v1/internal/telemetry/ingest',
   '/api/v1/portal/whoami',
 ]);
 
@@ -411,6 +414,7 @@ const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
   '/api/v1/broker/revoke',
   '/api/v1/broker/me/topups',
   '/api/v1/internal/alerts/ingest',
+  '/api/v1/internal/telemetry/ingest',
 ]);
 
 function hasBrowserSessionOrIapAuth(req: FastifyRequest): boolean {
@@ -2152,6 +2156,7 @@ export async function buildApp(
   registerPortalRoutes(app, services);
   registerLogRoutes(app, services);
   registerAlertRoutes(app, services);
+  registerInternalTelemetryRoutes(app, services);
   registerInboxRoutes(app, services);
   registerScimRoutes(app, services);
   registerServiceAccountRoutes(app, services);

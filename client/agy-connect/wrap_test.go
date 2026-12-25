@@ -359,3 +359,145 @@ func TestShellInitSnippets(t *testing.T) {
 		t.Fatal("expected error for unsupported shell 'fish'")
 	}
 }
+
+func TestWrapOverlaysGatewayEnvAndInjectsAttribution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test helper requires unix")
+	}
+	clearAttributionCIEnv(t)
+	clearAttributionCache()
+	t.Cleanup(clearAttributionCache)
+
+	home := t.TempDir()
+	cfgMgr := &ConfigManager{
+		HomeDir:       home,
+		ShellProfiles: []string{filepath.Join(home, ".bashrc")},
+		GOOS:          "linux",
+	}
+	if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
+		Port:               18787,
+		LocalSecret:        "wrap-local-secret",
+		NoOtel:             false,
+		ExportStandardOtel: true,
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/acme-org/cli-wrapped-repo.git\n"), 0o644); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".agy-project"), []byte("proj-wrap-42\n"), 0o644); err != nil {
+		t.Fatalf("write .agy-project: %v", err)
+	}
+
+	fakeAgy := writeFakeAgyScript(t, t.TempDir(), "agy", `#!/bin/sh
+printf 'GW_URL=%s\n' "$AGY_LLM_GATEWAY_URL"
+printf 'GW_HDRS=%s\n' "$AGY_LLM_GATEWAY_HEADERS"
+printf 'OTLP_EP=%s\n' "$ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"
+printf 'OTLP_HDRS=%s\n' "$ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"
+printf 'STD_OTLP_HDRS=%s\n' "$OTEL_EXPORTER_OTLP_HEADERS"
+printf 'REPO_SLUG=%s\n' "$AGY_REPO_SLUG"
+printf 'WORKFLOW=%s\n' "$AGY_WORKFLOW_TYPE"
+printf 'CONV_ID=%s\n' "$AGY_CONVERSATION_ID"
+printf 'PARENT_KEEP=%s\n' "$PARENT_KEEP"
+`)
+
+	runOnce := func(baseEnv []string, noAttr bool) map[string]string {
+		var stdoutBuf, stderrBuf bytes.Buffer
+		err := runWrap([]string{"-p", "hi"}, wrapOptions{
+			Port:          18787,
+			HomeDir:       home,
+			WorkDir:       repoDir,
+			BaseEnv:       baseEnv,
+			NoAttribution: noAttr,
+			BinaryPath:    fakeAgy,
+			Stdout:        &stdoutBuf,
+			Stderr:        &stderrBuf,
+			StderrIsTTY:   boolPtr(false),
+			FetchHealthFn: func(int) (*HealthResponse, error) {
+				return &HealthResponse{Status: "ok", DeviceID: "dev-wrap"}, nil
+			},
+			FetchUsageFn: func(context.Context, int) (*LocalUsageResponse, error) {
+				return &LocalUsageResponse{OK: true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("runWrap failed: %v (stderr=%s)", err, stderrBuf.String())
+		}
+		kv := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(stdoutBuf.String()), "\n") {
+			if eq := strings.IndexByte(line, '='); eq > 0 {
+				kv[line[:eq]] = line[eq+1:]
+			}
+		}
+		return kv
+	}
+
+	baseEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"PARENT_KEEP=from-parent",
+		"AGY_LLM_GATEWAY_URL=http://127.0.0.1:19999", // parent value MUST win over gateway.env!
+	}
+	res1 := runOnce(baseEnv, false)
+	res2 := runOnce(baseEnv, false)
+
+	if res1["PARENT_KEEP"] != "from-parent" {
+		t.Fatalf("lost parent env var: %+v", res1)
+	}
+	if res1["GW_URL"] != "http://127.0.0.1:19999" {
+		t.Fatalf("parent env AGY_LLM_GATEWAY_URL must take precedence over gateway.env, got %q", res1["GW_URL"])
+	}
+	if res1["OTLP_EP"] != "http://127.0.0.1:18787/agy-otel" {
+		t.Fatalf("expected gateway.env OTLP endpoint overlaid, got %q", res1["OTLP_EP"])
+	}
+	if res1["REPO_SLUG"] != "acme-org/cli-wrapped-repo" || res1["WORKFLOW"] != "interactive_ide" {
+		t.Fatalf("unexpected repo/workflow env: %+v", res1)
+	}
+	if !strings.HasPrefix(res1["CONV_ID"], "agy-wrap-") || len(res1["CONV_ID"]) < len("agy-wrap-")+32 {
+		t.Fatalf("expected agy-wrap-<uuid> conversation ID, got %q", res1["CONV_ID"])
+	}
+	if res1["CONV_ID"] == res2["CONV_ID"] {
+		t.Fatalf("expected distinct per-invocation conversation IDs, both got %q", res1["CONV_ID"])
+	}
+
+	for _, want := range []string{
+		"X-AGY-Local-Secret:wrap-local-secret",
+		"X-AGY-Repo:acme-org/cli-wrapped-repo",
+		"X-AGY-Project:proj-wrap-42",
+		"X-AGY-Workflow:interactive_ide",
+		"X-AGY-Client-Surface:agy-cli",
+		"X-AGY-Conversation-Id:" + res1["CONV_ID"],
+	} {
+		if !strings.Contains(res1["GW_HDRS"], want) {
+			t.Errorf("AGY_LLM_GATEWAY_HEADERS missing %q: %q", want, res1["GW_HDRS"])
+		}
+	}
+	for _, want := range []string{
+		"X-AGY-Local-Secret=wrap-local-secret",
+		"X-AGY-Repo=acme-org/cli-wrapped-repo",
+		"X-AGY-Project=proj-wrap-42",
+		"X-AGY-Workflow=interactive_ide",
+		"X-AGY-Client-Surface=agy-cli",
+		"X-AGY-Conversation-Id=" + res1["CONV_ID"],
+	} {
+		if !strings.Contains(res1["OTLP_HDRS"], want) {
+			t.Errorf("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS missing %q: %q", want, res1["OTLP_HDRS"])
+		}
+		if !strings.Contains(res1["STD_OTLP_HDRS"], want) {
+			t.Errorf("OTEL_EXPORTER_OTLP_HEADERS missing %q: %q", want, res1["STD_OTLP_HDRS"])
+		}
+	}
+
+	// NoAttribution=true still overlays gateway.env but omits attribution vars/headers.
+	resNoAttr := runOnce(baseEnv, true)
+	if resNoAttr["OTLP_EP"] != "http://127.0.0.1:18787/agy-otel" {
+		t.Fatalf("expected gateway.env still overlaid with NoAttribution=true, got %+v", resNoAttr)
+	}
+	if resNoAttr["REPO_SLUG"] != "" || strings.Contains(resNoAttr["OTLP_HDRS"], "X-AGY-Repo") {
+		t.Fatalf("expected no attribution injected when NoAttribution=true, got %+v", resNoAttr)
+	}
+}

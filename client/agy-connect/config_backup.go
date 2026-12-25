@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -46,16 +47,20 @@ type AllowedModelEntry struct {
 
 // ApplyConfigOptions configures managed Antigravity user config & gateway.env generation.
 type ApplyConfigOptions struct {
-	Port          int
-	LocalSecret   string
-	NoOtel        bool
-	AllowedModels []AllowedModelEntry
+	Port               int
+	LocalSecret        string
+	NoOtel             bool
+	ExportStandardOtel bool
+	NoAttribution      bool
+	AllowedModels      []AllowedModelEntry
 }
 
 // RevertResult describes the exact actions performed by ConfigManager.Revert().
 type RevertResult struct {
 	ConfigAction      string
 	RemovedGatewayEnv bool
+	RemovedLinuxEnvD  bool
+	RemovedFishConfig bool
 	CleanedProfiles   []string
 	ClearedBackup     bool
 }
@@ -72,8 +77,10 @@ type BackupStatus struct {
 // ConfigManager manages atomic backups, merges, and clean reverts of Antigravity user config.
 type ConfigManager struct {
 	HomeDir       string
-	ShellProfiles []string // optional override for deterministic tests
-	GOOS          string   // defaults to runtime.GOOS
+	ShellProfiles []string                  // optional override for deterministic tests
+	ShellEnv      string                    // optional SHELL env override for deterministic tests
+	GOOS          string                    // defaults to runtime.GOOS
+	LaunchctlFn   func(args ...string) error // optional launchctl runner override for deterministic tests
 }
 
 func NewConfigManager(homeDir string) *ConfigManager {
@@ -90,6 +97,13 @@ func (m *ConfigManager) effectiveOS() string {
 	return runtime.GOOS
 }
 
+func (m *ConfigManager) effectiveShell() string {
+	if m.ShellEnv != "" {
+		return m.ShellEnv
+	}
+	return os.Getenv("SHELL")
+}
+
 func (m *ConfigManager) GeminiConfigDir() string {
 	return filepath.Join(m.HomeDir, ".gemini", "config")
 }
@@ -104,6 +118,14 @@ func (m *ConfigManager) AntigravityConfigDir() string {
 
 func (m *ConfigManager) GatewayEnvPath() string {
 	return filepath.Join(m.AntigravityConfigDir(), "gateway.env")
+}
+
+func (m *ConfigManager) LinuxEnvironmentDPath() string {
+	return filepath.Join(m.HomeDir, ".config", "environment.d", "60-antigravity-gateway.conf")
+}
+
+func (m *ConfigManager) FishConfigPath() string {
+	return filepath.Join(m.HomeDir, ".config", "fish", "conf.d", "antigravity-gateway.fish")
 }
 
 func (m *ConfigManager) BackupDir() string {
@@ -271,7 +293,8 @@ func (m *ConfigManager) ApplyConfig(opts ApplyConfigOptions) error {
 		return fmt.Errorf("write %s: %w", m.GatewayEnvPath(), err)
 	}
 
-	// 3. Add guarded shell profile source block on Unix (or set User env vars on Windows).
+	// 3. Add guarded shell profile source block on Unix (or set User env vars on Windows),
+	//    plus OS-native GUI session propagation (Linux systemd environment.d, Fish conf.d, macOS launchctl setenv).
 	if m.effectiveOS() == "windows" && len(m.ShellProfiles) == 0 {
 		applyWindowsUserEnvVars(opts)
 	} else {
@@ -285,9 +308,29 @@ func (m *ConfigManager) ApplyConfig(opts ApplyConfigOptions) error {
 				meta.ModifiedShellProfiles = appendUniqueString(meta.ModifiedShellProfiles, prof)
 			}
 		}
+		if m.shouldWriteFishConfig() {
+			fishContent := RenderFishGatewayConfig(opts)
+			if err := writeFileAtomic(m.FishConfigPath(), []byte(fishContent), 0o600, 0o700); err != nil {
+				return fmt.Errorf("write %s: %w", m.FishConfigPath(), err)
+			}
+		}
+		if m.effectiveOS() == "linux" {
+			envDContent := RenderLinuxEnvironmentD(opts)
+			if err := writeFileAtomic(m.LinuxEnvironmentDPath(), []byte(envDContent), 0o600, 0o700); err != nil {
+				return fmt.Errorf("write %s: %w", m.LinuxEnvironmentDPath(), err)
+			}
+		}
+		if m.effectiveOS() == "darwin" {
+			m.applyDarwinLaunchctlEnv(opts)
+		}
 	}
 
 	return m.saveMetadata(meta)
+}
+
+// RevertConfig is an alias for Revert.
+func (m *ConfigManager) RevertConfig() (*RevertResult, error) {
+	return m.Revert()
 }
 
 // Revert restores the user's original ~/.gemini/config/config.json cleanly (or removes it if
@@ -372,7 +415,26 @@ func (m *ConfigManager) Revert() (*RevertResult, error) {
 		return nil, fmt.Errorf("remove gateway.env: %w", err)
 	}
 
-	// Clean shell profiles (recorded + standard ~/.zshrc & ~/.bashrc) or Windows user env vars.
+	// Remove Linux systemd environment.d drop-in if present
+	if err := os.Remove(m.LinuxEnvironmentDPath()); err == nil {
+		result.RemovedLinuxEnvD = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("remove %s: %w", m.LinuxEnvironmentDPath(), err)
+	}
+
+	// Remove Fish shell conf.d drop-in if present
+	if err := os.Remove(m.FishConfigPath()); err == nil {
+		result.RemovedFishConfig = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("remove %s: %w", m.FishConfigPath(), err)
+	}
+
+	// Clear macOS launchctl GUI session env vars (best-effort)
+	if m.effectiveOS() == "darwin" {
+		m.clearDarwinLaunchctlEnv()
+	}
+
+	// Clean shell profiles (recorded + standard ~/.zshrc, ~/.bashrc, ~/.bash_profile) or Windows user env vars.
 	if m.effectiveOS() == "windows" && len(m.ShellProfiles) == 0 {
 		clearWindowsUserEnvVars()
 	}
@@ -427,6 +489,75 @@ func RenderGatewayEnv(opts ApplyConfigOptions) string {
 		fmt.Fprintf(&b, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(localBaseURL+"/agy-otel"))
 		b.WriteString("export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n")
 		fmt.Fprintf(&b, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+		if opts.ExportStandardOtel {
+			b.WriteString("# Standard OpenTelemetry OTLP/HTTP Telemetry (opt-in via --export-standard-otel)\n")
+			fmt.Fprintf(&b, "export OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(localBaseURL+"/agy-otel"))
+			b.WriteString("export OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n")
+			fmt.Fprintf(&b, "export OTEL_EXPORTER_OTLP_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+		}
+	}
+	return b.String()
+}
+
+// RenderLinuxEnvironmentD formats ~/.config/environment.d/60-antigravity-gateway.conf
+// for Linux systemd/Wayland/X11 GUI session propagation (0600, zero upstream tokens).
+func RenderLinuxEnvironmentD(opts ApplyConfigOptions) string {
+	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
+	var b strings.Builder
+	b.WriteString("# Antigravity Connect — Linux GUI Session Environment (systemd environment.d)\n")
+	b.WriteString("# Permissions: chmod 600 (contains ZERO upstream tokens or static API keys)\n")
+	fmt.Fprintf(&b, "AGY_LLM_GATEWAY_URL=%s\n", localBaseURL)
+	fmt.Fprintf(&b, "AGY_LLM_GATEWAY_API_KEY=%s\n", LocalBrokerManagedAPIKey)
+	b.WriteString("AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai\n")
+	fmt.Fprintf(&b, "AGY_LLM_GATEWAY_HEADERS=%s:%s\n", LocalSecretHeaderName, opts.LocalSecret)
+	if !opts.NoOtel {
+		fmt.Fprintf(&b, "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s/agy-otel\n", localBaseURL)
+		b.WriteString("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n")
+		fmt.Fprintf(&b, "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=%s=%s\n", LocalSecretHeaderName, opts.LocalSecret)
+		if opts.ExportStandardOtel {
+			fmt.Fprintf(&b, "OTEL_EXPORTER_OTLP_ENDPOINT=%s/agy-otel\n", localBaseURL)
+			b.WriteString("OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n")
+			fmt.Fprintf(&b, "OTEL_EXPORTER_OTLP_HEADERS=%s=%s\n", LocalSecretHeaderName, opts.LocalSecret)
+		}
+	}
+	return b.String()
+}
+
+// RenderFishGatewayConfig formats ~/.config/fish/conf.d/antigravity-gateway.fish
+// using native Fish `set -gx` syntax (0600, zero upstream tokens).
+func RenderFishGatewayConfig(opts ApplyConfigOptions) string {
+	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
+	modelsCSV := "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+	flashTier := "gemini-4-hydrogen"
+	proTier := "gemini-4-neon"
+	if norm := normalizeAllowedModels(opts.AllowedModels); len(norm) > 0 {
+		ids := make([]string, 0, len(norm))
+		for _, m := range norm {
+			ids = append(ids, m.ModelID)
+		}
+		modelsCSV = strings.Join(ids, ",")
+		flashTier = pickPreferredModelID(norm, "gemini-4-hydrogen")
+		proTier = pickPreferredModelID(norm, "gemini-4-neon")
+	}
+	var b strings.Builder
+	b.WriteString("# Antigravity Connect — Fish Shell Configuration (chmod 600, zero upstream tokens)\n")
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_URL %s\n", fishShellQuote(localBaseURL))
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_API_KEY %s\n", fishShellQuote(LocalBrokerManagedAPIKey))
+	b.WriteString("set -gx AGY_LLM_GATEWAY_WIRE_PROTOCOL 'genai'\n")
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+":"+opts.LocalSecret))
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_MODELS %s\n", fishShellQuote(modelsCSV))
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_FLASH_LITE %s\n", fishShellQuote(flashTier))
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_FLASH %s\n", fishShellQuote(flashTier))
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_PRO %s\n", fishShellQuote(proTier))
+	if !opts.NoOtel {
+		fmt.Fprintf(&b, "set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT %s\n", fishShellQuote(localBaseURL+"/agy-otel"))
+		b.WriteString("set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf'\n")
+		fmt.Fprintf(&b, "set -gx ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+		if opts.ExportStandardOtel {
+			fmt.Fprintf(&b, "set -gx OTEL_EXPORTER_OTLP_ENDPOINT %s\n", fishShellQuote(localBaseURL+"/agy-otel"))
+			b.WriteString("set -gx OTEL_EXPORTER_OTLP_PROTOCOL 'http/protobuf'\n")
+			fmt.Fprintf(&b, "set -gx OTEL_EXPORTER_OTLP_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+"="+opts.LocalSecret))
+		}
 	}
 	return b.String()
 }
@@ -609,16 +740,43 @@ func (m *ConfigManager) SyncAllowedModels(allowed []AllowedModelEntry) (bool, er
 	return true, nil
 }
 
+func (m *ConfigManager) shouldWriteFishConfig() bool {
+	if m.effectiveOS() == "windows" {
+		return false
+	}
+	if strings.Contains(strings.ToLower(m.effectiveShell()), "fish") {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(m.HomeDir, ".config", "fish")); err == nil && info.IsDir() {
+		return true
+	}
+	return false
+}
+
 func (m *ConfigManager) targetShellProfilesForInstall() []string {
 	if len(m.ShellProfiles) > 0 {
 		return append([]string(nil), m.ShellProfiles...)
 	}
 	zshrc := filepath.Join(m.HomeDir, ".zshrc")
 	bashrc := filepath.Join(m.HomeDir, ".bashrc")
-	if m.effectiveOS() == "darwin" || strings.Contains(strings.ToLower(os.Getenv("SHELL")), "zsh") {
-		return []string{zshrc}
+	bashProfile := filepath.Join(m.HomeDir, ".bash_profile")
+
+	var targets []string
+	if m.effectiveOS() == "darwin" || strings.Contains(strings.ToLower(m.effectiveShell()), "zsh") {
+		targets = append(targets, zshrc)
+		if info, err := os.Stat(bashrc); err == nil && !info.IsDir() {
+			targets = appendUniqueString(targets, bashrc)
+		}
+	} else {
+		targets = append(targets, bashrc)
+		if info, err := os.Stat(zshrc); err == nil && !info.IsDir() {
+			targets = appendUniqueString(targets, zshrc)
+		}
 	}
-	return []string{bashrc}
+	if info, err := os.Stat(bashProfile); err == nil && !info.IsDir() {
+		targets = appendUniqueString(targets, bashProfile)
+	}
+	return targets
 }
 
 func (m *ConfigManager) candidateShellProfilesForRevert(meta *BackupMetadata) []string {
@@ -629,6 +787,7 @@ func (m *ConfigManager) candidateShellProfilesForRevert(meta *BackupMetadata) []
 		list = append(list,
 			filepath.Join(m.HomeDir, ".zshrc"),
 			filepath.Join(m.HomeDir, ".bashrc"),
+			filepath.Join(m.HomeDir, ".bash_profile"),
 		)
 	}
 	if meta != nil {
@@ -813,6 +972,78 @@ func posixShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func fishShellQuote(s string) string {
+	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `'`, `\'`)
+	return "'" + escaped + "'"
+}
+
+func (m *ConfigManager) runDarwinLaunchctl(args ...string) {
+	if m.effectiveOS() != "darwin" {
+		return
+	}
+	if m.LaunchctlFn != nil {
+		_ = m.LaunchctlFn(args...)
+		return
+	}
+	// Guard real host `launchctl` invocations so non-macOS hosts and temp-dir unit tests
+	// never execute launchctl or mutate a developer's live macOS GUI session.
+	if runtime.GOOS != "darwin" || len(m.ShellProfiles) > 0 {
+		return
+	}
+	realHome, err := os.UserHomeDir()
+	if err != nil || filepath.Clean(m.HomeDir) != filepath.Clean(realHome) {
+		return
+	}
+	if _, err := exec.LookPath("launchctl"); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "launchctl", args...).Run()
+}
+
+var darwinManagedOTLPEnvKeys = []string{
+	"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
+	"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
+	"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS",
+}
+
+var darwinStandardOTLPEnvKeys = []string{
+	"OTEL_EXPORTER_OTLP_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_PROTOCOL",
+	"OTEL_EXPORTER_OTLP_HEADERS",
+}
+
+func (m *ConfigManager) applyDarwinLaunchctlEnv(opts ApplyConfigOptions) {
+	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
+	if opts.NoOtel {
+		m.clearDarwinLaunchctlEnv()
+		return
+	}
+	m.runDarwinLaunchctl("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", localBaseURL+"/agy-otel")
+	m.runDarwinLaunchctl("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+	m.runDarwinLaunchctl("setenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", LocalSecretHeaderName+"="+opts.LocalSecret)
+	if opts.ExportStandardOtel {
+		m.runDarwinLaunchctl("setenv", "OTEL_EXPORTER_OTLP_ENDPOINT", localBaseURL+"/agy-otel")
+		m.runDarwinLaunchctl("setenv", "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+		m.runDarwinLaunchctl("setenv", "OTEL_EXPORTER_OTLP_HEADERS", LocalSecretHeaderName+"="+opts.LocalSecret)
+	} else {
+		for _, k := range darwinStandardOTLPEnvKeys {
+			m.runDarwinLaunchctl("unsetenv", k)
+		}
+	}
+}
+
+func (m *ConfigManager) clearDarwinLaunchctlEnv() {
+	for _, k := range darwinManagedOTLPEnvKeys {
+		m.runDarwinLaunchctl("unsetenv", k)
+	}
+	for _, k := range darwinStandardOTLPEnvKeys {
+		m.runDarwinLaunchctl("unsetenv", k)
+	}
+}
+
 func appendUniqueString(slice []string, item string) []string {
 	for _, existing := range slice {
 		if existing == item {
@@ -834,6 +1065,9 @@ var windowsManagedEnvNames = []string{
 	"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
 	"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
 	"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS",
+	"OTEL_EXPORTER_OTLP_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_PROTOCOL",
+	"OTEL_EXPORTER_OTLP_HEADERS",
 }
 
 func applyWindowsUserEnvVars(opts ApplyConfigOptions) {
@@ -867,6 +1101,11 @@ func applyWindowsUserEnvVars(opts ApplyConfigOptions) {
 		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"] = localBaseURL + "/agy-otel"
 		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
 		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + opts.LocalSecret
+		if opts.ExportStandardOtel {
+			pairs["OTEL_EXPORTER_OTLP_ENDPOINT"] = localBaseURL + "/agy-otel"
+			pairs["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
+			pairs["OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + opts.LocalSecret
+		}
 	}
 	var lines []string
 	for k, v := range pairs {
@@ -878,6 +1117,17 @@ func applyWindowsUserEnvVars(opts ApplyConfigOptions) {
 			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
 			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
 			"ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS",
+			"OTEL_EXPORTER_OTLP_ENDPOINT",
+			"OTEL_EXPORTER_OTLP_PROTOCOL",
+			"OTEL_EXPORTER_OTLP_HEADERS",
+		} {
+			lines = append(lines, fmt.Sprintf("[Environment]::SetEnvironmentVariable('%s', $null, 'User')", k))
+		}
+	} else if !opts.ExportStandardOtel {
+		for _, k := range []string{
+			"OTEL_EXPORTER_OTLP_ENDPOINT",
+			"OTEL_EXPORTER_OTLP_PROTOCOL",
+			"OTEL_EXPORTER_OTLP_HEADERS",
 		} {
 			lines = append(lines, fmt.Sprintf("[Environment]::SetEnvironmentVariable('%s', $null, 'User')", k))
 		}

@@ -28,7 +28,8 @@ function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
 
     const result = revertGatewayConfig({ homeDir });
     if (logger && typeof logger.info === 'function') {
-      logger.info(`[agy-connect] Uninstall cleanup complete: ${result.description}`);
+      const envNote = result.removedGatewayEnv ? ' (removed ~/.config/antigravity/gateway.env)' : '';
+      logger.info(`[agy-connect] Uninstall cleanup complete: ${result.description}${envNote}`);
     }
     return {
       reverted: true,
@@ -36,6 +37,8 @@ function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
       action: result.action,
       description: result.description,
       configPath: result.configPath,
+      gatewayEnvPath: result.gatewayEnvPath,
+      removedGatewayEnv: Boolean(result.removedGatewayEnv),
       clearedBackup: result.clearedBackup,
     };
   } catch (err) {

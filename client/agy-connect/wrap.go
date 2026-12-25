@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +32,10 @@ type wrapOptions struct {
 	Port          int
 	NoFooter      bool
 	NoColor       bool
+	NoAttribution bool
 	HomeDir       string
+	WorkDir       string   // optional override for deterministic attribution tests
+	BaseEnv       []string // optional override for os.Environ() in tests
 	PathEnv       string
 	SelfPath      string
 	BinaryPath    string // optional explicit override for tests
@@ -54,31 +60,34 @@ func cmdWrap(args []string) error {
 
 	homeDir, _ := os.UserHomeDir()
 	resolvedPort := port
-	if resolvedPort == 0 {
-		if store, sErr := DefaultSecretStore(); sErr == nil && store != nil {
-			if creds, lErr := store.Load(); lErr == nil && creds != nil && creds.Port > 0 {
+	noAttribution := false
+	if store, sErr := DefaultSecretStore(); sErr == nil && store != nil {
+		if creds, lErr := store.Load(); lErr == nil && creds != nil {
+			if resolvedPort == 0 && creds.Port > 0 {
 				resolvedPort = creds.Port
 			}
+			noAttribution = creds.NoAttribution
 		}
-		if resolvedPort == 0 && homeDir != "" {
-			if cfgPort, _ := readLocalProxyConfigFromGeminiConfig(homeDir); cfgPort > 0 {
-				resolvedPort = cfgPort
-			}
+	}
+	if resolvedPort == 0 && homeDir != "" {
+		if cfgPort, _ := readLocalProxyConfigFromGeminiConfig(homeDir); cfgPort > 0 {
+			resolvedPort = cfgPort
 		}
-		if resolvedPort == 0 {
-			resolvedPort = DefaultListenPort
-		}
+	}
+	if resolvedPort == 0 {
+		resolvedPort = DefaultListenPort
 	}
 
 	return runWrap(childArgs, wrapOptions{
-		Port:     resolvedPort,
-		NoFooter: noFooter,
-		NoColor:  strings.TrimSpace(os.Getenv("NO_COLOR")) != "",
-		HomeDir:  homeDir,
-		PathEnv:  os.Getenv("PATH"),
-		Stdin:    os.Stdin,
-		Stdout:   os.Stdout,
-		Stderr:   os.Stderr,
+		Port:          resolvedPort,
+		NoFooter:      noFooter,
+		NoColor:       strings.TrimSpace(os.Getenv("NO_COLOR")) != "",
+		NoAttribution: noAttribution,
+		HomeDir:       homeDir,
+		PathEnv:       os.Getenv("PATH"),
+		Stdin:         os.Stdin,
+		Stdout:        os.Stdout,
+		Stderr:        os.Stderr,
 	})
 }
 
@@ -213,8 +222,13 @@ func runWrap(childArgs []string, opts wrapOptions) error {
 		cancel()
 	}
 
-	// 4. Execute real `agy` with stdin/stdout/stderr directly inherited.
+	// 4. Execute real `agy` with stdin/stdout/stderr directly inherited and gateway.env + attribution overlayed.
 	cmd := exec.Command(agyBin, childArgs...)
+	baseEnv := opts.BaseEnv
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	cmd.Env = buildWrapEnv(baseEnv, opts.HomeDir, opts.WorkDir, opts.NoAttribution)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -290,6 +304,218 @@ func fetchLocalHealthWithTimeout(port int, timeout time.Duration) (*HealthRespon
 
 func newLocalFastHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout}
+}
+
+// buildWrapEnv starts from parentEnv, overlays unset variables from ~/.config/antigravity/gateway.env,
+// and injects AGY_REPO_SLUG / X-AGY-Repo / X-AGY-Workflow / per-invocation X-AGY-Conversation-Id
+// (`agy-wrap-<uuid>`) so wrapped `agy` CLI invocations always emit Layer 2 OTLP + attribution.
+func buildWrapEnv(parentEnv []string, homeDir string, workDir string, noAttribution bool) []string {
+	type envEntry struct {
+		key string
+		val string
+	}
+	var entries []envEntry
+	indexByNormKey := make(map[string]int, len(parentEnv)+16)
+	normKey := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	setEntry := func(k, v string) {
+		nk := normKey(k)
+		if idx, exists := indexByNormKey[nk]; exists {
+			entries[idx].val = v
+			return
+		}
+		indexByNormKey[nk] = len(entries)
+		entries = append(entries, envEntry{key: k, val: v})
+	}
+	getEntry := func(k string) (string, bool) {
+		if idx, exists := indexByNormKey[normKey(k)]; exists {
+			return entries[idx].val, true
+		}
+		return "", false
+	}
+	setIfUnset := func(k, v string) {
+		if strings.TrimSpace(v) == "" {
+			return
+		}
+		if existing, exists := getEntry(k); exists && strings.TrimSpace(existing) != "" {
+			return
+		}
+		setEntry(k, v)
+	}
+
+	for _, kv := range parentEnv {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		setEntry(kv[:eq], kv[eq+1:])
+	}
+
+	// 1. Overlay parsed ~/.config/antigravity/gateway.env entries when unset in parent env.
+	if strings.TrimSpace(homeDir) != "" {
+		envPath := NewConfigManager(homeDir).GatewayEnvPath()
+		if raw, err := os.ReadFile(envPath); err == nil {
+			parsed := parseShellExports(string(raw))
+			keys := make([]string, 0, len(parsed))
+			for k := range parsed {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				setIfUnset(k, parsed[k])
+			}
+		}
+	}
+
+	// 2. Inject attribution env vars and merge X-AGY-* headers + per-invocation X-AGY-Conversation-Id.
+	if !noAttribution {
+		attrs := ResolveAttributionHeaders(workDir, true)
+		// Respect parent env overrides when BaseEnv was injected in tests.
+		if parentRepo, ok := getEntry("AGY_REPO_SLUG"); ok {
+			if clean := SanitizeRepoSlug(parentRepo); clean != "" {
+				attrs[AttributionRepoHeader] = clean
+			}
+		}
+		if parentProj, ok := getEntry("AGY_PROJECT_TAG"); ok {
+			if clean := SanitizeProjectTag(parentProj); clean != "" {
+				attrs[AttributionProjectHeader] = clean
+			}
+		}
+		if parentWF, ok := getEntry("AGY_WORKFLOW_TYPE"); ok {
+			if clean := strings.ToLower(strings.TrimSpace(parentWF)); clean != "" {
+				if _, allowed := allowedWorkflowTypes[clean]; allowed {
+					attrs[AttributionWorkflowHeader] = clean
+				}
+			}
+		}
+		if parentSurf, ok := getEntry("AGY_CLIENT_SURFACE"); ok {
+			if clean := strings.ToLower(strings.TrimSpace(parentSurf)); clean != "" && clientSurfaceRE.MatchString(clean) {
+				attrs[AttributionClientSurfaceHeader] = clean
+			}
+		}
+
+		convID := "agy-wrap-" + generateUUIDv4()
+		if existingConv, ok := getEntry("AGY_CONVERSATION_ID"); ok && strings.TrimSpace(existingConv) != "" {
+			convID = strings.TrimSpace(existingConv)
+		}
+		attrs[AttributionConversationHeader] = convID
+
+		setIfUnset("AGY_REPO_SLUG", attrs[AttributionRepoHeader])
+		setIfUnset("AGY_PROJECT_TAG", attrs[AttributionProjectHeader])
+		setIfUnset("AGY_WORKFLOW_TYPE", attrs[AttributionWorkflowHeader])
+		setIfUnset("AGY_CLIENT_SURFACE", attrs[AttributionClientSurfaceHeader])
+		setIfUnset("AGY_CONVERSATION_ID", convID)
+
+		if gwHdrs, ok := getEntry("AGY_LLM_GATEWAY_HEADERS"); ok && strings.TrimSpace(gwHdrs) != "" {
+			setEntry("AGY_LLM_GATEWAY_HEADERS", mergeGatewayHeaders(gwHdrs, attrs))
+		}
+		if otlpHdrs, ok := getEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"); ok && strings.TrimSpace(otlpHdrs) != "" {
+			setEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders(otlpHdrs, attrs))
+		} else if ep, ok := getEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"); ok && strings.TrimSpace(ep) != "" {
+			setEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders("", attrs))
+		}
+		if stdOtlpHdrs, ok := getEntry("OTEL_EXPORTER_OTLP_HEADERS"); ok && strings.TrimSpace(stdOtlpHdrs) != "" {
+			setEntry("OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders(stdOtlpHdrs, attrs))
+		} else if ep, ok := getEntry("OTEL_EXPORTER_OTLP_ENDPOINT"); ok && strings.TrimSpace(ep) != "" {
+			setEntry("OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders("", attrs))
+		}
+	}
+
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.key+"="+e.val)
+	}
+	return out
+}
+
+func generateUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func sortedHeaderKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k, v := range m {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func mergeGatewayHeaders(existing string, additions map[string]string) string {
+	trimmed := strings.TrimSpace(existing)
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj != nil {
+			lowerSeen := make(map[string]bool, len(obj))
+			for k := range obj {
+				lowerSeen[strings.ToLower(strings.TrimSpace(k))] = true
+			}
+			for _, k := range sortedHeaderKeys(additions) {
+				if !lowerSeen[strings.ToLower(k)] {
+					obj[k] = additions[k]
+				}
+			}
+			if encoded, mErr := json.Marshal(obj); mErr == nil {
+				return string(encoded)
+			}
+		}
+	}
+
+	var parts []string
+	lowerSeen := map[string]bool{}
+	if trimmed != "" {
+		for _, item := range strings.Split(trimmed, ",") {
+			p := strings.TrimSpace(item)
+			if p == "" {
+				continue
+			}
+			parts = append(parts, p)
+			if colon := strings.IndexByte(p, ':'); colon > 0 {
+				lowerSeen[strings.ToLower(strings.TrimSpace(p[:colon]))] = true
+			}
+		}
+	}
+	for _, k := range sortedHeaderKeys(additions) {
+		if !lowerSeen[strings.ToLower(k)] {
+			parts = append(parts, k+":"+additions[k])
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func mergeOTLPHeaders(existing string, additions map[string]string) string {
+	trimmed := strings.TrimSpace(existing)
+	var parts []string
+	lowerSeen := map[string]bool{}
+	if trimmed != "" {
+		for _, item := range strings.Split(trimmed, ",") {
+			p := strings.TrimSpace(item)
+			if p == "" {
+				continue
+			}
+			parts = append(parts, p)
+			if eq := strings.IndexByte(p, '='); eq > 0 {
+				lowerSeen[strings.ToLower(strings.TrimSpace(p[:eq]))] = true
+			}
+		}
+	}
+	for _, k := range sortedHeaderKeys(additions) {
+		if !lowerSeen[strings.ToLower(k)] {
+			parts = append(parts, k+"="+additions[k])
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 // findRealAgyBinary locates the real `agy` CLI binary on PATH (and fallback directories),

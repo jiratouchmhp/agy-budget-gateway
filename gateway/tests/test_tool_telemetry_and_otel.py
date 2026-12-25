@@ -348,7 +348,7 @@ class TestOtlpIngestEndpoint(unittest.TestCase):
                                         {"key": "antigravity.hook.type", "value": {"stringValue": "PreToolUse"}},
                                         {"key": "antigravity.hook.source", "value": {"stringValue": "builtin"}},
                                         {"key": "antigravity.hook.name", "value": {"stringValue": "safety-guard"}},
-                                        {"key": "antigravity.hook.outcome", "value": {"stringValue": "ok"}},
+                                        {"key": "antigravity.hook.outcome", "value": {"stringValue": "denied"}},
                                         {"key": "antigravity.duration_ms", "value": {"intValue": "18"}},
                                     ],
                                 },

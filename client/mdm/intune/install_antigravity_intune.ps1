@@ -275,6 +275,10 @@ try {
                 Write-Log "INFO" "Removed $f"
             }
         }
+        foreach ($envName in @("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL")) {
+            [Environment]::SetEnvironmentVariable($envName, $null, "Machine")
+        }
+        Write-Log "INFO" "Cleared Machine OTLP telemetry environment variables."
         Write-Log "INFO" "Uninstall complete."
         exit 0
     }
@@ -324,6 +328,11 @@ try {
         Add-MachinePathEntry -DirPath $InstallBinDir
         Register-InteractiveLogonTask -ExePath $InstalledExe -ListenPort $Port
 
+        $otelEndpoint = "http://127.0.0.1:$Port/agy-otel"
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", $otelEndpoint, "Machine")
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "Machine")
+        Write-Log "INFO" "Configured Machine OTLP telemetry endpoint ($otelEndpoint, protocol=http/protobuf)"
+
         # Omit gateway.customHeaders here so each user's owner-only X-AGY-Local-Secret
         # written by `agy-connect login` in %USERPROFILE%\.gemini\config\config.json is respected.
         $settingsObj["gateway"] = [ordered]@{
@@ -357,6 +366,11 @@ try {
             Write-Log "INFO" "Running SCEP certificate export helper ($exportScript)..."
             & $exportScript @exportArgs
         }
+
+        $otelEndpoint = "$GatewayUrl/agy-otel"
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT", $otelEndpoint, "Machine")
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "Machine")
+        Write-Log "INFO" "Configured Machine OTLP telemetry endpoint ($otelEndpoint, protocol=http/protobuf)"
 
         $settingsObj["gateway"] = [ordered]@{
             enabled        = $true

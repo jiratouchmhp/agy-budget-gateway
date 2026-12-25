@@ -197,6 +197,9 @@ USER_GEMINI_DIR="${HOME}/.gemini/config"
 USER_GEMINI_CONFIG="${USER_GEMINI_DIR}/config.json"
 CONFIG_DIR="${HOME}/.config/antigravity"
 ENV_FILE="${CONFIG_DIR}/gateway.env"
+ENVD_DIR="${HOME}/.config/environment.d"
+ENVD_FILE="${ENVD_DIR}/60-antigravity-gateway.conf"
+FISH_CONF_FILE="${HOME}/.config/fish/conf.d/antigravity-gateway.fish"
 BACKUP_DIR="${CONFIG_DIR}/backups"
 BACKUP_CONFIG_FILE="${BACKUP_DIR}/original-config.json"
 BACKUP_ENV_FILE="${BACKUP_DIR}/original-gateway.env"
@@ -422,10 +425,18 @@ if [[ "${RESET_CONFIG}" == "true" ]]; then
   # 1. Stop agy-connect daemon / service & revoke broker session if present
   stop_agy_connect_if_present
 
-  # 2. Remove gateway.env
+  # 2. Remove gateway.env & Linux systemd user environment.d config
   if [[ -f "${ENV_FILE}" ]]; then
     rm -f "${ENV_FILE}"
     echo "[OK] Deleted ${ENV_FILE}"
+  fi
+  if [[ -f "${ENVD_FILE}" ]]; then
+    rm -f "${ENVD_FILE}"
+    echo "[OK] Deleted ${ENVD_FILE}"
+  fi
+  if [[ -f "${FISH_CONF_FILE}" ]]; then
+    rm -f "${FISH_CONF_FILE}"
+    echo "[OK] Deleted ${FISH_CONF_FILE}"
   fi
 
   # 3. Clean shell profiles (both explicit --profile and standard rc files) portably via awk
@@ -526,6 +537,15 @@ fi
 sh_quote() {
   local s="$1"
   printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+# Escape a string safely for systemd environment.d(5) double-quoted values
+envd_quote() {
+  local v="$1"
+  v="${v//\\/\\\\}"
+  v="${v//\"/\\\"}"
+  v="${v//\$/\\\$}"
+  printf '"%s"' "${v}"
 }
 
 # Portable timeout wrapper (works on Linux and stock macOS without GNU coreutils)
@@ -841,6 +861,32 @@ EOF
   chmod 0600 "${ENV_FILE}"
   echo "[OK] Saved ${ENV_FILE} (mode 600; personal API key protected)."
 
+  if [[ "${OS_NAME}" == "Linux" ]]; then
+    mkdir -p -m 0700 "${ENVD_DIR}"
+    (
+      umask 077
+      cat <<EOF >"${ENVD_FILE}"
+# Antigravity Enterprise Budget Gateway — Linux systemd user & GUI session env
+AGY_LLM_GATEWAY_URL=${GATEWAY_URL}
+AGY_LLM_GATEWAY_API_KEY=$(envd_quote "${API_KEY}")
+AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
+AGY_LLM_GATEWAY_MODELS=${MODELS_CSV}
+AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_FLASH_LITE}
+AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH}
+AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO}
+EOF
+      if [[ "${NO_OTEL}" != "true" ]]; then
+        cat <<EOF >>"${ENVD_FILE}"
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${GATEWAY_URL%/}/agy-otel
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=$(envd_quote "Authorization=Bearer ${API_KEY}")
+EOF
+      fi
+    )
+    chmod 0600 "${ENVD_FILE}"
+    echo "[OK] Saved ${ENVD_FILE} (mode 600; covers Linux desktop / systemd user sessions)."
+  fi
+
   if [[ -n "${PROFILE_PATH}" ]]; then
     append_to_profile "${PROFILE_PATH}"
   fi
@@ -1036,11 +1082,61 @@ EOF
     )
     chmod 0600 "${ENV_FILE}"
     echo "[OK] Saved personal API key separately in ${USER_GEMINI_CONFIG} & ${ENV_FILE} (chmod 600, never stored in world-readable admin_settings.json)."
+    if [[ "${OS_NAME}" == "Linux" ]]; then
+      mkdir -p -m 0700 "${ENVD_DIR}"
+      (
+        umask 077
+        cat <<EOF >"${ENVD_FILE}"
+# Antigravity Enterprise Budget Gateway — Personal Virtual API Key (MDM Mode)
+AGY_LLM_GATEWAY_API_KEY=$(envd_quote "${API_KEY}")
+EOF
+        if [[ "${NO_OTEL}" != "true" ]]; then
+          cat <<EOF >>"${ENVD_FILE}"
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${GATEWAY_URL%/}/agy-otel
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=$(envd_quote "Authorization=Bearer ${API_KEY}")
+EOF
+        fi
+      )
+      chmod 0600 "${ENVD_FILE}"
+      echo "[OK] Saved ${ENVD_FILE} (mode 600; covers Linux desktop / systemd user sessions)."
+    fi
     if [[ -n "${PROFILE_PATH}" ]]; then
       append_to_profile "${PROFILE_PATH}"
     fi
     echo "Next: Launch Antigravity App, VS Code, or 'agy' CLI directly (do NOT click 'Continue with Google Cloud' or 'WIF Config')."
   else
+    if [[ "${NO_OTEL}" != "true" ]]; then
+      mkdir -p -m 0700 "${CONFIG_DIR}"
+      chmod 0700 "${CONFIG_DIR}"
+      (
+        umask 077
+        cat <<EOF >"${ENV_FILE}"
+# Antigravity Enterprise Budget Gateway — Native Client OTLP/HTTP Telemetry (MDM Mode)
+# Gateway URL & model catalog are governed by ${MDM_PATH}.
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=$(sh_quote "${GATEWAY_URL%/}/agy-otel")
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+EOF
+      )
+      chmod 0600 "${ENV_FILE}"
+      echo "[OK] Saved OTLP telemetry configuration in ${ENV_FILE} (chmod 600)."
+      if [[ "${OS_NAME}" == "Linux" ]]; then
+        mkdir -p -m 0700 "${ENVD_DIR}"
+        (
+          umask 077
+          cat <<EOF >"${ENVD_FILE}"
+# Antigravity Enterprise Budget Gateway — Native Client OTLP/HTTP Telemetry (MDM Mode)
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${GATEWAY_URL%/}/agy-otel
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+EOF
+        )
+        chmod 0600 "${ENVD_FILE}"
+        echo "[OK] Saved ${ENVD_FILE} (mode 600; covers Linux desktop / systemd user sessions)."
+      fi
+      if [[ -n "${PROFILE_PATH}" ]]; then
+        append_to_profile "${PROFILE_PATH}"
+      fi
+    fi
     echo "[INFO] No --api-key provided; save your personal key in ~/.gemini/config/config.json or export AGY_LLM_GATEWAY_API_KEY='<YOUR_VIRTUAL_KEY>' before running agy."
   fi
 elif [[ "${MODE}" == "mtls" ]]; then
@@ -1118,10 +1214,50 @@ PYEOF
   sudo install -m 0644 -o root -g "${MDM_GROUP}" "${MDM_STAGING}" "${MDM_PATH}"
   echo "[OK] Installed mTLS admin_settings.json (${MDM_PATH}), clientCertPath (${INSTALLED_CERT}), clientKeyPath (${INSTALLED_KEY})."
 
-  # Cleanly remove any leftover Phase 1 personal API key so workstation uses mTLS exclusively
-  if [[ -f "${ENV_FILE}" ]]; then
-    rm -f "${ENV_FILE}"
-    echo "[OK] Removed legacy Phase 1 ${ENV_FILE} (workstation now authenticates via mTLS certificate)."
+  # Replace any legacy Phase 1 personal API key in gateway.env with mTLS OTLP telemetry config
+  # (zero static API keys — workstation authenticates exclusively via mTLS client certificate).
+  if [[ "${NO_OTEL}" != "true" ]]; then
+    mkdir -p -m 0700 "${CONFIG_DIR}"
+    chmod 0700 "${CONFIG_DIR}"
+    (
+      umask 077
+      cat <<EOF >"${ENV_FILE}"
+# Antigravity Enterprise Budget Gateway — mTLS Workstation Telemetry Configuration
+# Gateway URL & client certificate are governed by ${MDM_PATH} (zero static API keys).
+# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=$(sh_quote "${GATEWAY_URL%/}/agy-otel")
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+EOF
+    )
+    chmod 0600 "${ENV_FILE}"
+    echo "[OK] Wrote mTLS OTLP telemetry config to ${ENV_FILE} (chmod 600; zero static API keys)."
+
+    if [[ "${OS_NAME}" == "Linux" ]]; then
+      mkdir -p -m 0700 "${ENVD_DIR}"
+      (
+        umask 077
+        cat <<EOF >"${ENVD_FILE}"
+# Antigravity Enterprise Budget Gateway — Native Client OTLP/HTTP Telemetry (mTLS mode)
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${GATEWAY_URL%/}/agy-otel
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+EOF
+      )
+      chmod 0600 "${ENVD_FILE}"
+      echo "[OK] Saved ${ENVD_FILE} (mode 600; covers Linux desktop / systemd user sessions)."
+    fi
+
+    if [[ -n "${PROFILE_PATH}" ]]; then
+      append_to_profile "${PROFILE_PATH}"
+    fi
+  else
+    if [[ -f "${ENV_FILE}" ]]; then
+      rm -f "${ENV_FILE}"
+      echo "[OK] Removed legacy Phase 1 ${ENV_FILE} (--no-otel set; workstation authenticates via mTLS certificate)."
+    fi
+    if [[ -f "${ENVD_FILE}" ]]; then
+      rm -f "${ENVD_FILE}"
+      echo "[OK] Removed ${ENVD_FILE} (--no-otel set)."
+    fi
   fi
   if [[ -f "${USER_GEMINI_CONFIG}" ]] && command -v python3 >/dev/null 2>&1; then
     python3 - "${USER_GEMINI_CONFIG}" <<'PYEOF'

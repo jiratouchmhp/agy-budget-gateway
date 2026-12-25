@@ -929,3 +929,237 @@ func TestLiveAllowedModelsSyncOnRefreshAndEnrollmentPreservesBackup(t *testing.T
 		t.Fatalf("expected exact original config restored after sync+revert:\ngot:\n%s\nwant:\n%s", string(revertedRaw), origUserCfg)
 	}
 }
+
+func TestProxyClientVersionBareOTLPRewriteUAAndAttribution(t *testing.T) {
+	clearAttributionCIEnv(t)
+	clearAttributionCache()
+	t.Cleanup(clearAttributionCache)
+
+	// Prepare a fake git repo + .agy-project directory for attribution discovery.
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = git@github.com:acme-org/telemetry-app.git\n"), 0o644); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".agy-project"), []byte("team:obs-v1\n"), 0o644); err != nil {
+		t.Fatalf("write .agy-project: %v", err)
+	}
+
+	priv, err := GenerateP256KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateP256KeyPair: %v", err)
+	}
+	pkcs8, _ := EncodePrivateKeyPKCS8Base64(priv)
+	pubJWK, _ := PublicJWKFromKey(&priv.PublicKey)
+	deviceJKT, _ := ComputeJWKThumbprint(pubJWK)
+	localSecret := "otlp-attr-local-secret"
+	clock := &testClock{now: time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)}
+
+	type capturedReq struct {
+		Path          string
+		ClientVersion string
+		UserAgent     string
+		Repo          string
+		Project       string
+		Workflow      string
+		Surface       string
+	}
+	var mu sync.Mutex
+	var captured []capturedReq
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		tok := strings.TrimPrefix(auth, "Bearer ")
+		expectedHTU := "http://" + r.Host + r.URL.Path
+		if _, vErr := VerifyDPoPProof(r.Header.Get("DPoP"), r.Method, expectedHTU, deviceJKT, tok, clock.Now()); vErr != nil {
+			http.Error(w, "dpop verify failed for "+expectedHTU+": "+vErr.Error(), http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		captured = append(captured, capturedReq{
+			Path:          r.URL.Path,
+			ClientVersion: r.Header.Get("X-AGY-Client-Version"),
+			UserAgent:     r.Header.Get("User-Agent"),
+			Repo:          r.Header.Get(AttributionRepoHeader),
+			Project:       r.Header.Get(AttributionProjectHeader),
+			Workflow:      r.Header.Get(AttributionWorkflowHeader),
+			Surface:       r.Header.Get(AttributionClientSurfaceHeader),
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstreamSrv.Close)
+
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
+			DeviceID:     "dev-otlp-attr",
+			AccessToken:  makeFakeBrokerJWT(clock.Now().Add(15*time.Minute), 1),
+			RefreshToken: "rt-rot-1",
+			ExpiresIn:    900,
+			GatewayURL:   upstreamSrv.URL,
+		})
+	}))
+	t.Cleanup(brokerSrv.Close)
+
+	creds := &StoredCredentials{
+		DevicePrivateKeyPKCS8: pkcs8,
+		DeviceID:              "dev-otlp-attr",
+		RefreshToken:          "rt-init",
+		BrokerURL:             brokerSrv.URL + "/agy-broker",
+		GatewayURL:            upstreamSrv.URL,
+		UserEmail:             "telemetry@example.com",
+		LocalSecret:           localSecret,
+		Port:                  8787,
+	}
+	tm, err := NewTokenManager(NewMemorySecretStore(creds), creds, brokerSrv.Client())
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	tm.nowFn = clock.Now
+
+	proxy := NewLoopbackProxy(tm, upstreamSrv.Client())
+	proxy.SetWorkDir(repoDir)
+	proxySrv := httptest.NewServer(proxy)
+	t.Cleanup(proxySrv.Close)
+	client := proxySrv.Client()
+
+	// Verify bare OTLP paths are excluded directly in isTrackableInferenceCall.
+	for _, p := range []string{"v1/logs", "v1/traces", "v1/metrics", "agy-otel/v1/logs", "agy-otel/v1/traces"} {
+		if isTrackableInferenceCall(http.MethodPost, p, nil) {
+			t.Fatalf("expected isTrackableInferenceCall(POST, %q) == false", p)
+		}
+	}
+
+	// 1. Bare /v1/logs, /v1/traces, /v1/metrics are rewritten to /agy-otel/v1/* BEFORE DPoP htu!
+	//    Generic User-Agent gets agy-connect/<Version> (antigravity-otlp) appended.
+	for _, barePath := range []string{"/v1/logs", "/v1/traces", "/v1/metrics"} {
+		req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+barePath, strings.NewReader(`{"resourceLogs":[]}`))
+		req.Header.Set(LocalSecretHeaderName, localSecret)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "otel-sdk/1.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request %s failed: %v", barePath, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected HTTP 200 on bare %s, got %d: %s", barePath, resp.StatusCode, string(body))
+		}
+	}
+
+	// 2. /agy-otel/v1/logs with an existing Antigravity UA indicator keeps UA untouched,
+	//    and caller-supplied X-AGY-Repo / X-AGY-Workflow are NOT overwritten.
+	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/agy-otel/v1/logs", strings.NewReader(`{"resourceLogs":[]}`))
+	req.Header.Set(LocalSecretHeaderName, localSecret)
+	req.Header.Set("User-Agent", "antigravity-ide/2.1.0")
+	req.Header.Set(AttributionRepoHeader, "custom-org/caller-repo")
+	req.Header.Set(AttributionWorkflowHeader, "ci_agent")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("explicit /agy-otel/v1/logs failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", resp.StatusCode)
+	}
+
+	// 3. Regular inference call with NoAttribution=true omits attribution headers while keeping X-AGY-Client-Version.
+	proxy.SetNoAttribution(true)
+	req, _ = http.NewRequest(http.MethodPost, proxySrv.URL+"/v1beta/models/gemini-4-hydrogen:generateContent", strings.NewReader(`{}`))
+	req.Header.Set(LocalSecretHeaderName, localSecret)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("inference call with NoAttribution=true failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 5 {
+		t.Fatalf("expected 5 upstream requests, got %d", len(captured))
+	}
+	wantPaths := []string{"/agy-otel/v1/logs", "/agy-otel/v1/traces", "/agy-otel/v1/metrics", "/agy-otel/v1/logs", "/v1beta/models/gemini-4-hydrogen:generateContent"}
+	for i, wantPath := range wantPaths {
+		if captured[i].Path != wantPath {
+			t.Errorf("req[%d].Path = %q, want %q", i, captured[i].Path, wantPath)
+		}
+		if captured[i].ClientVersion != Version {
+			t.Errorf("req[%d].ClientVersion = %q, want %q", i, captured[i].ClientVersion, Version)
+		}
+	}
+	wantSuffix := fmt.Sprintf("agy-connect/%s (antigravity-otlp)", Version)
+	if captured[0].UserAgent != "otel-sdk/1.0 "+wantSuffix {
+		t.Errorf("expected OTLP User-Agent suffix appended, got %q", captured[0].UserAgent)
+	}
+	if captured[0].Repo != "acme-org/telemetry-app" || captured[0].Project != "team:obs-v1" || captured[0].Workflow != "interactive_ide" || captured[0].Surface != "agy-cli" {
+		t.Errorf("unexpected default attribution headers on req[0]: %+v", captured[0])
+	}
+	if captured[3].UserAgent != "antigravity-ide/2.1.0" {
+		t.Errorf("existing Antigravity UA should be preserved untouched, got %q", captured[3].UserAgent)
+	}
+	if captured[3].Repo != "custom-org/caller-repo" || captured[3].Workflow != "ci_agent" {
+		t.Errorf("caller-supplied attribution headers must not be overwritten: %+v", captured[3])
+	}
+	if captured[4].Repo != "" || captured[4].Project != "" || captured[4].Workflow != "" || captured[4].Surface != "" {
+		t.Errorf("expected no attribution headers when NoAttribution=true, got %+v", captured[4])
+	}
+
+	// 4. Verify local status (/health and /usage) tracks otlpForwardedCount=4, lastOtlpSuccessAt set,
+	//    and OTLP requests did NOT inflate inference RequestCount (only 1 inference call).
+	hResp, err := client.Get(proxySrv.URL + "/_agy_connect/health")
+	if err != nil {
+		t.Fatalf("GET health: %v", err)
+	}
+	var health HealthResponse
+	_ = json.NewDecoder(hResp.Body).Decode(&health)
+	hResp.Body.Close()
+	if health.OtlpForwardedCount != 4 || health.LastOtlpSuccessAt == "" {
+		t.Fatalf("expected health otlpForwardedCount=4 and lastOtlpSuccessAt set, got %+v", health)
+	}
+
+	uReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/usage", nil)
+	uReq.Header.Set(LocalSecretHeaderName, localSecret)
+	uResp, err := client.Do(uReq)
+	if err != nil {
+		t.Fatalf("GET usage: %v", err)
+	}
+	var usageSnap LocalUsageResponse
+	_ = json.NewDecoder(uResp.Body).Decode(&usageSnap)
+	uResp.Body.Close()
+	if usageSnap.LocalSession.RequestCount != 1 {
+		t.Fatalf("expected inference RequestCount=1 (OTLP excluded), got %d", usageSnap.LocalSession.RequestCount)
+	}
+	if usageSnap.LocalSession.OtlpForwardedCount != 4 || usageSnap.LocalSession.LastOtlpSuccessAt == nil || *usageSnap.LocalSession.LastOtlpSuccessAt == "" {
+		t.Fatalf("expected usage otlpForwardedCount=4 and lastOtlpSuccessAt set, got %+v", usageSnap.LocalSession)
+	}
+}
+
+func TestRewriteBareOTLPPath_TrailingSlashAndCaseParity(t *testing.T) {
+	cases := map[string]string{
+		"v1/logs":             "agy-otel/v1/logs",
+		"v1/logs/":            "agy-otel/v1/logs",
+		"V1/TRACES/":          "agy-otel/v1/traces",
+		"v1/metrics/":         "agy-otel/v1/metrics",
+		"agy-otel/v1/metrics": "agy-otel/v1/metrics",
+		"v1/chat/completions": "v1/chat/completions",
+	}
+	for in, want := range cases {
+		if got := rewriteBareOTLPPath(in); got != want {
+			t.Errorf("rewriteBareOTLPPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, p := range []string{"v1/logs/", "V1/METRICS/", "/agy-otel/v1/traces/"} {
+		if !isOTLPTelemetryPath(p) {
+			t.Errorf("expected isOTLPTelemetryPath(%q) = true", p)
+		}
+	}
+}

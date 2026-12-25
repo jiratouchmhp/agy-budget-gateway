@@ -234,6 +234,8 @@ type LocalSessionUsage struct {
 	LastHeaderDailySpendUsd *float64          `json:"lastHeaderDailySpendUsd"`
 	LastHeaderDailyPct      *float64          `json:"lastHeaderDailyPct"`
 	LastCallAt              *string           `json:"lastCallAt"`
+	OtlpForwardedCount      int64             `json:"otlpForwardedCount"`
+	LastOtlpSuccessAt       *string           `json:"lastOtlpSuccessAt,omitempty"`
 	RecentCalls             []LocalCallRecord `json:"recentCalls"`
 }
 
@@ -603,6 +605,7 @@ func fetchBrokerPersonalUsage(
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("DPoP", dpopProof)
 		req.Header.Set("Accept", "application/json")
+		req.Header.Set("X-AGY-Client-Version", Version)
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
@@ -649,6 +652,7 @@ func (u *UsageTracker) Snapshot() LocalUsageResponse {
 	sessionCopy.LastHeaderDailySpendUsd = cloneFloatPtr(u.session.LastHeaderDailySpendUsd)
 	sessionCopy.LastHeaderDailyPct = cloneFloatPtr(u.session.LastHeaderDailyPct)
 	sessionCopy.LastCallAt = cloneStringPtr(u.session.LastCallAt)
+	sessionCopy.LastOtlpSuccessAt = cloneStringPtr(u.session.LastOtlpSuccessAt)
 
 	var cloudCopy *BrokerPersonalUsageResponse
 	if u.cloud != nil {
@@ -713,10 +717,47 @@ func (u *UsageTracker) HandleUsageEndpoint(w http.ResponseWriter, r *http.Reques
 	_ = json.NewEncoder(w).Encode(snap)
 }
 
+// RecordOTLPForward records an upstream OTLP telemetry forward attempt.
+// On HTTP 2xx, it increments otlpForwardedCount and updates lastOtlpSuccessAt.
+func (u *UsageTracker) RecordOTLPForward(statusCode int) {
+	if u == nil {
+		return
+	}
+	if statusCode >= 200 && statusCode < 300 {
+		ts := u.now().UTC().Format(time.RFC3339)
+		u.mu.Lock()
+		u.session.OtlpForwardedCount++
+		u.session.LastOtlpSuccessAt = &ts
+		u.mu.Unlock()
+	}
+}
+
+// SnapshotOTLPStats returns the thread-safe OTLP forwarded count and last success timestamp.
+func (u *UsageTracker) SnapshotOTLPStats() (count int64, lastSuccessAt string) {
+	if u == nil {
+		return 0, ""
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.session.LastOtlpSuccessAt != nil {
+		lastSuccessAt = *u.session.LastOtlpSuccessAt
+	}
+	return u.session.OtlpForwardedCount, lastSuccessAt
+}
+
+func isOTLPTelemetryPath(cleanPath string) bool {
+	norm := strings.ToLower(strings.TrimRight(strings.TrimLeft(cleanPath, "/"), "/"))
+	return strings.HasPrefix(norm, "agy-otel/") ||
+		norm == "agy-otel" ||
+		norm == "v1/logs" ||
+		norm == "v1/traces" ||
+		norm == "v1/metrics"
+}
+
 // isTrackableInferenceCall determines whether a proxied request should be tracked
 // as an LLM inference call (excluding OTLP telemetry & key management paths).
 func isTrackableInferenceCall(method, cleanPath string, respHeaders http.Header) bool {
-	if strings.HasPrefix(cleanPath, "agy-otel/") || strings.HasPrefix(cleanPath, "key/") {
+	if isOTLPTelemetryPath(cleanPath) || strings.HasPrefix(cleanPath, "key/") {
 		return false
 	}
 	if respHeaders != nil {

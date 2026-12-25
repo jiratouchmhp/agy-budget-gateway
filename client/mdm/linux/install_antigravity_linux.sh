@@ -139,17 +139,19 @@ SYSTEMD_USER_DIR="/etc/systemd/user"
 SYSTEMD_UNIT_PATH="${SYSTEMD_USER_DIR}/agy-connect.service"
 SYSTEMD_WANTS_LINK="${SYSTEMD_USER_DIR}/default.target.wants/agy-connect.service"
 DESKTOP_HANDLER_PATH="/usr/share/applications/agy-connect-url-handler.desktop"
+PROFILE_OTEL_PATH="/etc/profile.d/antigravity-otel.sh"
+ENVD_OTEL_PATH="/etc/environment.d/60-antigravity-otel.conf"
 
 if [[ "${UNINSTALL}" == "true" ]]; then
   echo "==> Uninstalling Antigravity Enterprise Gateway Linux MDM configuration..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --global disable agy-connect.service >/dev/null 2>&1 || true
   fi
-  rm -f "${SYSTEMD_WANTS_LINK}" "${SYSTEMD_UNIT_PATH}" "${INSTALLED_BIN}" "${MDM_SETTINGS}" "${DESKTOP_HANDLER_PATH}"
+  rm -f "${SYSTEMD_WANTS_LINK}" "${SYSTEMD_UNIT_PATH}" "${INSTALLED_BIN}" "${MDM_SETTINGS}" "${DESKTOP_HANDLER_PATH}" "${PROFILE_OTEL_PATH}" "${ENVD_OTEL_PATH}"
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
   fi
-  echo "[OK] Removed ${SYSTEMD_UNIT_PATH}, ${DESKTOP_HANDLER_PATH}, ${INSTALLED_BIN}, and ${MDM_SETTINGS}."
+  echo "[OK] Removed ${SYSTEMD_UNIT_PATH}, ${DESKTOP_HANDLER_PATH}, ${PROFILE_OTEL_PATH}, ${ENVD_OTEL_PATH}, ${INSTALLED_BIN}, and ${MDM_SETTINGS}."
   echo "     Note: individual users can restore their personal ~/.gemini/config/config.json backup via setup_laptop_unix.sh --reset."
   exit 0
 fi
@@ -196,6 +198,34 @@ if [[ "${MODE}" == "mtls" ]]; then
     exit 1
   fi
 fi
+
+sh_quote() {
+  local s="$1"
+  printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+write_system_otel_env() {
+  local endpoint="$1"
+  local profile_tmp="${TMP_DIR}/antigravity-otel.sh"
+  local envd_tmp="${TMP_DIR}/60-antigravity-otel.conf"
+
+  cat <<EOF >"${profile_tmp}"
+# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=$(sh_quote "${endpoint}")
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'
+EOF
+  install -d -m 0755 -o root -g root /etc/profile.d
+  install -m 0644 -o root -g root "${profile_tmp}" "${PROFILE_OTEL_PATH}"
+
+  cat <<EOF >"${envd_tmp}"
+# Antigravity Native Client OTLP/HTTP Telemetry (systemd user & GUI sessions)
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${endpoint}
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+EOF
+  install -d -m 0755 -o root -g root /etc/environment.d
+  install -m 0644 -o root -g root "${envd_tmp}" "${ENVD_OTEL_PATH}"
+  echo "[OK] Configured system-wide OTLP telemetry (${PROFILE_OTEL_PATH}, ${ENVD_OTEL_PATH} -> ${endpoint})"
+}
 
 sha256_file() {
   local target="$1"
@@ -292,7 +322,11 @@ if [[ "${MODE}" == "broker" ]]; then
   # Render and install systemd user unit globally via awk
   STAGED_UNIT="${TMP_DIR}/agy-connect.service"
   if [[ -f "${UNIT_TEMPLATE}" ]]; then
-    awk -v port="${BROKER_PORT}" '{ gsub(/--port 8787/, "--port " port); print }' "${UNIT_TEMPLATE}" >"${STAGED_UNIT}"
+    awk -v port="${BROKER_PORT}" '{
+      gsub(/--port 8787/, "--port " port);
+      gsub(/http:\/\/127\.0\.0\.1:8787\/agy-otel/, "http://127.0.0.1:" port "/agy-otel");
+      print
+    }' "${UNIT_TEMPLATE}" >"${STAGED_UNIT}"
   else
     cat <<EOF >"${STAGED_UNIT}"
 [Unit]
@@ -302,6 +336,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:${BROKER_PORT}/agy-otel
+Environment=ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 ExecStart=/usr/local/bin/agy-connect serve --port ${BROKER_PORT}
 Restart=on-failure
 RestartSec=15
@@ -426,6 +462,7 @@ EOF
 
   install -m 0644 -o root -g root "${STAGED_SETTINGS}" "${MDM_SETTINGS}"
   echo "[OK] Installed ${MDM_SETTINGS} (0644, root:root)"
+  write_system_otel_env "http://127.0.0.1:${BROKER_PORT}/agy-otel"
   echo ""
   echo "Fleet setup complete (mode=broker). Each user completes 1-time SSO enrollment with:"
   echo "  agy-connect login --gateway-url \"${GATEWAY_URL}\""
@@ -488,4 +525,5 @@ PYEOF
 
   install -m 0644 -o root -g root "${STAGED_SETTINGS}" "${MDM_SETTINGS}"
   echo "[OK] Installed mTLS ${MDM_SETTINGS} (0644, root:root)"
+  write_system_otel_env "${GATEWAY_URL}/agy-otel"
 fi

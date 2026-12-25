@@ -237,6 +237,8 @@ ALLOWED_WORKFLOW_TYPES = frozenset({
 })
 _ATTRIBUTION_REPO_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._/-]+\Z")
 _ATTRIBUTION_TAG_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
+_CLIENT_VERSION_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._+-]+\Z")
+_PROGRAMMING_LANGUAGE_CHARSET_RE = re.compile(r"^[a-z0-9._+-]+\Z")
 
 SCOPE_DISPLAY_LABELS: Dict[str, str] = {
     "user_daily": "Personal daily budget",
@@ -829,6 +831,7 @@ def _usage_obj_to_dict(raw: Any) -> Optional[Dict[str, Any]]:
         "completion_tokens",
         "input_tokens",
         "output_tokens",
+        "thinking_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
         "prompt_tokens_details",
@@ -1663,6 +1666,31 @@ def _extract_attribution_headers(
     }
 
 
+def _extract_client_version(data: Any) -> Optional[str]:
+    """Extract sanitized `X-AGY-Client-Version` (`[a-zA-Z0-9._+-]{1,48}`) from request headers."""
+    lower_headers = _collect_request_headers(data)
+    return _sanitize_attribution_token(
+        lower_headers.get("x-agy-client-version"),
+        _CLIENT_VERSION_CHARSET_RE,
+        48,
+    )
+
+
+def _extract_programming_language(data: Any) -> Optional[str]:
+    """Extract sanitized `X-AGY-Programming-Language` (`[a-z0-9._+-]{1,48}`) from request headers."""
+    lower_headers = _collect_request_headers(data)
+    raw = lower_headers.get("x-agy-programming-language")
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str):
+        raw = raw.strip().lower()
+    return _sanitize_attribution_token(
+        raw,
+        _PROGRAMMING_LANGUAGE_CHARSET_RE,
+        48,
+    )
+
+
 def _parse_billing_cycle_start_day(raw: Any) -> int:
     """Parse `billing_cycle_start_day` from `agy:ops:settings` (integer 1..28, default 1)."""
     if raw is None or isinstance(raw, bool):
@@ -1888,7 +1916,10 @@ def extract_tool_declarations(data: Any) -> List[Dict[str, Any]]:
         if isinstance(fn_obj, dict):
             raw_name = fn_obj.get("name")
             clean, cat, mcp_srv = _classify_wire_tool(raw_name)
-            explicit_srv = _normalize_server(fn_obj.get("mcp_server")) or entry_srv
+            explicit_srv = (
+                _normalize_server(fn_obj.get("mcp_server") or fn_obj.get("server_label"))
+                or entry_srv
+            )
             if explicit_srv and not mcp_srv:
                 mcp_srv = explicit_srv
                 cat = "mcp"
@@ -1920,6 +1951,27 @@ def extract_tool_declarations(data: Any) -> List[Dict[str, Any]]:
     return declared
 
 
+def _resolve_declared_mcp_server(
+    tool_name: str,
+    cat: str,
+    mcp_srv: Optional[str],
+    declared_mcp_servers: Optional[Mapping[str, str]],
+) -> Tuple[str, Optional[str]]:
+    """Enrich a tool classification using explicit per-request declared `{tool_name -> mcp_server}`."""
+    if mcp_srv or not declared_mcp_servers or not tool_name:
+        return cat, mcp_srv
+    mapped = declared_mcp_servers.get(tool_name)
+    if not mapped:
+        low = tool_name.lower()
+        for k, v in declared_mcp_servers.items():
+            if k.lower() == low:
+                mapped = v
+                break
+    if mapped:
+        return "mcp", str(mapped)
+    return cat, mcp_srv
+
+
 def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
     """Extract metadata-only tool declarations & trailing tool results from an LLM request.
 
@@ -1930,12 +1982,14 @@ def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
         "declared_mcp_tool_count": 0,
         "tool_schema_est_tokens": 0,
         "declared_tools": [],
+        "declared_mcp_servers": {},
         "tool_results": [],
     }
     if not isinstance(data, dict):
         return out
 
     # 1. Declared tool inventory & schema token tax
+    declared_mcp_servers: Dict[str, str] = {}
     tools = data.get("tools")
     if isinstance(tools, list) and tools:
         _, schema_tokens = _estimate_json_bytes_and_tokens(tools)
@@ -1946,6 +2000,12 @@ def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
         out["declared_mcp_tool_count"] = sum(
             1 for item in declared_tools if item.get("tool_category") == "mcp"
         )
+        for item in declared_tools:
+            tname = str(item.get("tool_name") or "").strip()
+            msrv = item.get("mcp_server")
+            if tname and msrv:
+                declared_mcp_servers[tname] = str(msrv)
+        out["declared_mcp_servers"] = declared_mcp_servers
 
     # 2. Trailing GenAI functionResponse parts (ONLY turns after the last model/assistant turn)
     tool_results: List[Dict[str, Any]] = []
@@ -1983,6 +2043,7 @@ def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
                 name, cat, mcp_srv = _classify_wire_tool(fr.get("name"))
                 if not name:
                     continue
+                cat, mcp_srv = _resolve_declared_mcp_server(name, cat, mcp_srv, declared_mcp_servers)
                 resp_payload = fr.get("response")
                 res_bytes, res_tokens = _estimate_json_bytes_and_tokens(resp_payload)
                 is_err = False
@@ -2010,32 +2071,92 @@ def _extract_request_tool_metadata(data: Any) -> Dict[str, Any]:
                     "is_error": is_err,
                 })
 
-    # 3. Trailing OpenAI role="tool" messages (ONLY messages after the last assistant message)
+    # 3. Trailing OpenAI role="tool" & Anthropic `tool_result` blocks (ONLY messages after the last assistant message)
     messages = data.get("messages")
     if isinstance(messages, list) and messages:
-        trailing_msgs: List[Dict[str, Any]] = []
-        for msg in reversed(messages):
+        last_assistant_idx = -1
+        for idx, msg in enumerate(messages):
+            if isinstance(msg, dict) and str(msg.get("role") or "").strip().lower() == "assistant":
+                last_assistant_idx = idx
+
+        # Build lookback map {tool_call_id -> tool_name} from preceding assistant tool_calls / tool_use blocks
+        id_to_tool_name: Dict[str, str] = {}
+        if last_assistant_idx >= 0:
+            for msg in messages[: last_assistant_idx + 1]:
+                if not isinstance(msg, dict):
+                    continue
+                if str(msg.get("role") or "").strip().lower() != "assistant":
+                    continue
+                tcs = msg.get("tool_calls")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        tc_id = _normalize_tool_call_id(tc.get("id"))
+                        fn = tc.get("function")
+                        fn_name = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+                        if tc_id and fn_name:
+                            id_to_tool_name[tc_id] = str(fn_name)
+                msg_content = msg.get("content")
+                if isinstance(msg_content, list):
+                    for blk in msg_content:
+                        if not isinstance(blk, dict):
+                            continue
+                        if str(blk.get("type") or "").strip().lower() == "tool_use":
+                            tu_id = _normalize_tool_call_id(blk.get("id"))
+                            tu_name = blk.get("name")
+                            if tu_id and tu_name:
+                                id_to_tool_name[tu_id] = str(tu_name)
+
+        trailing_msgs = messages[last_assistant_idx + 1 :] if last_assistant_idx >= 0 else messages
+        for msg in trailing_msgs:
             if not isinstance(msg, dict):
                 continue
             role = str(msg.get("role") or "").strip().lower()
-            if role == "assistant":
-                break
-            trailing_msgs.append(msg)
-        for msg in reversed(trailing_msgs):
-            if str(msg.get("role") or "").strip().lower() != "tool":
+            if role == "tool":
+                call_id = _normalize_tool_call_id(msg.get("tool_call_id"))
+                raw_name = msg.get("name")
+                if not raw_name or not str(raw_name).strip():
+                    raw_name = id_to_tool_name.get(call_id) if call_id else None
+                name, cat, mcp_srv = _classify_wire_tool(raw_name or "tool")
+                name = name or "tool"
+                cat, mcp_srv = _resolve_declared_mcp_server(name, cat, mcp_srv, declared_mcp_servers)
+                res_bytes, res_tokens = _estimate_json_bytes_and_tokens(msg.get("content"))
+                is_err = bool(msg.get("is_error") is True or msg.get("isError") is True)
+                tool_results.append({
+                    "tool_name": name,
+                    "tool_category": cat,
+                    "mcp_server": mcp_srv,
+                    "tool_call_id": call_id,
+                    "result_bytes": res_bytes,
+                    "result_est_tokens": res_tokens,
+                    "is_error": is_err,
+                })
                 continue
-            name, cat, mcp_srv = _classify_wire_tool(msg.get("name") or "tool")
-            res_bytes, res_tokens = _estimate_json_bytes_and_tokens(msg.get("content"))
-            is_err = bool(msg.get("is_error") is True or msg.get("isError") is True)
-            tool_results.append({
-                "tool_name": name or "tool",
-                "tool_category": cat,
-                "mcp_server": mcp_srv,
-                "tool_call_id": _normalize_tool_call_id(msg.get("tool_call_id")),
-                "result_bytes": res_bytes,
-                "result_est_tokens": res_tokens,
-                "is_error": is_err,
-            })
+
+            msg_content = msg.get("content")
+            if isinstance(msg_content, list):
+                for blk in msg_content:
+                    if not isinstance(blk, dict):
+                        continue
+                    if str(blk.get("type") or "").strip().lower() != "tool_result":
+                        continue
+                    call_id = _normalize_tool_call_id(blk.get("tool_use_id") or blk.get("id"))
+                    raw_name = blk.get("name") or (id_to_tool_name.get(call_id) if call_id else None)
+                    name, cat, mcp_srv = _classify_wire_tool(raw_name or "tool")
+                    name = name or "tool"
+                    cat, mcp_srv = _resolve_declared_mcp_server(name, cat, mcp_srv, declared_mcp_servers)
+                    res_bytes, res_tokens = _estimate_json_bytes_and_tokens(blk.get("content"))
+                    is_err = bool(blk.get("is_error") is True or blk.get("isError") is True)
+                    tool_results.append({
+                        "tool_name": name,
+                        "tool_category": cat,
+                        "mcp_server": mcp_srv,
+                        "tool_call_id": call_id,
+                        "result_bytes": res_bytes,
+                        "result_est_tokens": res_tokens,
+                        "is_error": is_err,
+                    })
 
     out["tool_results"] = tool_results
     return out
@@ -2045,7 +2166,7 @@ def _extract_response_tool_calls(
     response_obj: Any,
     stream_tool_calls: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Extract metadata-only tool calls proposed by the model (GenAI or OpenAI, sync or SSE)."""
+    """Extract metadata-only tool calls proposed by the model (GenAI, OpenAI, Anthropic, Responses API)."""
     found: List[Dict[str, Any]] = []
 
     if response_obj is not None and response_obj != "redacted-by-litellm":
@@ -2074,29 +2195,95 @@ def _extract_response_tool_calls(
                         "arg_bytes": arg_bytes,
                     })
 
-        # 2. OpenAI choices[*].message.tool_calls
+        # 2. OpenAI choices[*].message.tool_calls & legacy choices[*].message.function_call
         choices = _safe_field(response_obj, "choices")
         if isinstance(choices, list):
             for ch in choices:
                 msg = _safe_field(ch, "message")
                 tcs = _safe_field(msg, "tool_calls")
-                if not isinstance(tcs, list):
-                    continue
-                for tc in tcs:
-                    fn = _safe_field(tc, "function")
-                    raw_name = _safe_field(fn, "name") if fn is not None else _safe_field(tc, "name")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        fn = _safe_field(tc, "function")
+                        raw_name = _safe_field(fn, "name") if fn is not None else _safe_field(tc, "name")
+                        name, cat, mcp_srv = _classify_wire_tool(raw_name)
+                        if not name:
+                            continue
+                        raw_args = _safe_field(fn, "arguments") if fn is not None else _safe_field(tc, "arguments")
+                        arg_bytes, _ = _estimate_json_bytes_and_tokens(raw_args)
+                        found.append({
+                            "tool_name": name,
+                            "tool_category": cat,
+                            "mcp_server": mcp_srv,
+                            "tool_call_id": _normalize_tool_call_id(_safe_field(tc, "id")),
+                            "arg_bytes": arg_bytes,
+                        })
+                legacy_fc = _safe_field(msg, "function_call")
+                if legacy_fc is not None:
+                    raw_name = _safe_field(legacy_fc, "name")
                     name, cat, mcp_srv = _classify_wire_tool(raw_name)
-                    if not name:
-                        continue
-                    raw_args = _safe_field(fn, "arguments") if fn is not None else _safe_field(tc, "arguments")
-                    arg_bytes, _ = _estimate_json_bytes_and_tokens(raw_args)
-                    found.append({
-                        "tool_name": name,
-                        "tool_category": cat,
-                        "mcp_server": mcp_srv,
-                        "tool_call_id": _normalize_tool_call_id(_safe_field(tc, "id")),
-                        "arg_bytes": arg_bytes,
-                    })
+                    if name:
+                        raw_args = _safe_field(legacy_fc, "arguments")
+                        arg_bytes, _ = _estimate_json_bytes_and_tokens(raw_args)
+                        found.append({
+                            "tool_name": name,
+                            "tool_category": cat,
+                            "mcp_server": mcp_srv,
+                            "tool_call_id": None,
+                            "arg_bytes": arg_bytes,
+                        })
+
+        # 3. Anthropic content[*]` blocks with `type == "tool_use"`
+        content_blocks = _safe_field(response_obj, "content")
+        if isinstance(content_blocks, list):
+            for blk in content_blocks:
+                if str(_safe_field(blk, "type") or "").strip().lower() != "tool_use":
+                    continue
+                raw_name = _safe_field(blk, "name")
+                name, cat, mcp_srv = _classify_wire_tool(raw_name)
+                if not name:
+                    continue
+                arg_bytes, _ = _estimate_json_bytes_and_tokens(_safe_field(blk, "input"))
+                found.append({
+                    "tool_name": name,
+                    "tool_category": cat,
+                    "mcp_server": mcp_srv,
+                    "tool_call_id": _normalize_tool_call_id(_safe_field(blk, "id")),
+                    "arg_bytes": arg_bytes,
+                })
+
+        # 4. OpenAI Responses API `output[*]` (`type in ("function_call", "mcp_call")`)
+        output_items = _safe_field(response_obj, "output")
+        if isinstance(output_items, list):
+            for item in output_items:
+                item_type = str(_safe_field(item, "type") or "").strip().lower()
+                if item_type not in ("function_call", "mcp_call"):
+                    continue
+                raw_name = _safe_field(item, "name")
+                name, cat, mcp_srv = _classify_wire_tool(raw_name)
+                if not name:
+                    continue
+                if item_type == "mcp_call":
+                    srv_label = _safe_field(item, "server_label") or _safe_field(item, "mcp_server")
+                    if srv_label:
+                        cleaned_srv = re.sub(r"[^a-z0-9._-]", "-", str(srv_label).strip().lower())[:64]
+                        if cleaned_srv:
+                            mcp_srv = cleaned_srv
+                            cat = "mcp"
+                    elif not mcp_srv:
+                        cat = "mcp"
+                        mcp_srv = "mcp-server"
+                raw_args = _safe_field(item, "arguments")
+                if raw_args is None:
+                    raw_args = _safe_field(item, "input")
+                arg_bytes, _ = _estimate_json_bytes_and_tokens(raw_args)
+                call_id = _safe_field(item, "call_id") or _safe_field(item, "id")
+                found.append({
+                    "tool_name": name,
+                    "tool_category": cat,
+                    "mcp_server": mcp_srv,
+                    "tool_call_id": _normalize_tool_call_id(call_id),
+                    "arg_bytes": arg_bytes,
+                })
 
     if not found and isinstance(stream_tool_calls, list):
         for item in stream_tool_calls:
@@ -2105,6 +2292,12 @@ def _extract_response_tool_calls(
             name, cat, mcp_srv = _classify_wire_tool(item.get("tool_name"))
             if not name:
                 continue
+            explicit_srv = item.get("mcp_server")
+            if explicit_srv and not mcp_srv:
+                cleaned_srv = re.sub(r"[^a-z0-9._-]", "-", str(explicit_srv).strip().lower())[:64]
+                if cleaned_srv:
+                    mcp_srv = cleaned_srv
+                    cat = "mcp"
             found.append({
                 "tool_name": name,
                 "tool_category": cat,
@@ -2127,6 +2320,7 @@ def _scan_sse_payload_for_tools(
         return
     _merge_stream_usage(request_data, frame)
 
+    # 1. Native GenAI candidates[*].content.parts[*].functionCall (including partialArgs / willContinue)
     candidates = _safe_field(frame, "candidates")
     if isinstance(candidates, list):
         for cand in candidates:
@@ -2134,48 +2328,160 @@ def _scan_sse_payload_for_tools(
             parts = _safe_field(content, "parts")
             if not isinstance(parts, list):
                 continue
-            for part in parts:
+            for part_idx, part in enumerate(parts):
                 fc = _safe_field(part, "functionCall") or _safe_field(part, "function_call")
                 if fc is None:
                     continue
-                name, cat, mcp_srv = _classify_wire_tool(_safe_field(fc, "name"))
-                if not name:
+                raw_name = _safe_field(fc, "name")
+                fc_id = _normalize_tool_call_id(_safe_field(fc, "id"))
+                fc_args = _safe_field(fc, "args")
+                partial_args = _safe_field(fc, "partialArgs") or _safe_field(fc, "partial_args")
+                will_continue = bool(_safe_field(fc, "willContinue") or _safe_field(fc, "will_continue"))
+                arg_bytes = 0
+                if fc_args is not None:
+                    arg_bytes += _estimate_json_bytes_and_tokens(fc_args)[0]
+                if partial_args is not None:
+                    arg_bytes += _estimate_json_bytes_and_tokens(partial_args)[0]
+
+                clean_name, cat, mcp_srv = _classify_wire_tool(raw_name) if raw_name else ("", "other", None)
+                matched_open: Optional[Dict[str, Any]] = None
+                for existing in reversed(genai_calls):
+                    if not existing.get("_will_continue"):
+                        continue
+                    if fc_id and existing.get("tool_call_id") == fc_id:
+                        matched_open = existing
+                        break
+                    if clean_name and existing.get("tool_name") == clean_name:
+                        matched_open = existing
+                        break
+                    if not clean_name and existing.get("_part_index") == part_idx:
+                        matched_open = existing
+                        break
+                if matched_open is None and not clean_name:
+                    for existing in reversed(genai_calls):
+                        if existing.get("_will_continue"):
+                            matched_open = existing
+                            break
+
+                if matched_open is not None:
+                    matched_open["arg_bytes"] = int(matched_open.get("arg_bytes") or 0) + arg_bytes
+                    if fc_id and not matched_open.get("tool_call_id"):
+                        matched_open["tool_call_id"] = fc_id
+                    matched_open["_will_continue"] = will_continue
                     continue
-                arg_bytes, _ = _estimate_json_bytes_and_tokens(_safe_field(fc, "args"))
-                genai_calls.append({
-                    "tool_name": name,
+
+                if not clean_name:
+                    continue
+                entry_g: Dict[str, Any] = {
+                    "tool_name": clean_name,
                     "tool_category": cat,
                     "mcp_server": mcp_srv,
-                    "tool_call_id": str(_safe_field(fc, "id") or "").strip()[:128] or None,
+                    "tool_call_id": fc_id,
                     "arg_bytes": arg_bytes,
-                })
+                }
+                if will_continue:
+                    entry_g["_will_continue"] = True
+                    entry_g["_part_index"] = part_idx
+                genai_calls.append(entry_g)
 
+    # 2. Anthropic SSE `content_block_start` (`tool_use`) + `content_block_delta` (`input_json_delta`)
+    frame_type = str(_safe_field(frame, "type") or "").strip().lower()
+    if frame_type == "content_block_start":
+        cb = _safe_field(frame, "content_block")
+        if cb is not None and str(_safe_field(cb, "type") or "").strip().lower() == "tool_use":
+            idx = _safe_int(_safe_field(frame, "index", 0))
+            name, cat, mcp_srv = _classify_wire_tool(_safe_field(cb, "name"))
+            init_input = _safe_field(cb, "input")
+            init_bytes = 0
+            if init_input not in (None, {}, "", []):
+                init_bytes, _ = _estimate_json_bytes_and_tokens(init_input)
+            openai_accum[idx] = {
+                "tool_name": name,
+                "tool_category": cat,
+                "mcp_server": mcp_srv,
+                "tool_call_id": _normalize_tool_call_id(_safe_field(cb, "id")),
+                "arg_bytes": init_bytes,
+                "_source": "anthropic",
+            }
+    elif frame_type == "content_block_delta":
+        delta_blk = _safe_field(frame, "delta")
+        if (
+            delta_blk is not None
+            and str(_safe_field(delta_blk, "type") or "").strip().lower() == "input_json_delta"
+        ):
+            idx = _safe_int(_safe_field(frame, "index", 0))
+            partial = _safe_field(delta_blk, "partial_json")
+            if isinstance(partial, str) and partial:
+                entry = openai_accum.get(idx)
+                if entry is not None:
+                    entry["arg_bytes"] = int(entry.get("arg_bytes") or 0) + len(
+                        partial.encode("utf-8", errors="ignore")
+                    )
+
+    # 3. OpenAI choices[*].delta.tool_calls / terminal choices[*].message.tool_calls (deduplicated)
     choices = _safe_field(frame, "choices")
     if isinstance(choices, list):
         for ch in choices:
-            delta = _safe_field(ch, "delta") or _safe_field(ch, "message")
-            tcs = _safe_field(delta, "tool_calls")
-            if not isinstance(tcs, list):
-                continue
-            for pos, tc in enumerate(tcs):
-                idx = _safe_int(_safe_field(tc, "index", pos))
-                entry = openai_accum.setdefault(
-                    idx,
-                    {"tool_name": "", "tool_call_id": None, "arg_bytes": 0},
-                )
-                tc_id = _safe_field(tc, "id")
-                if tc_id:
-                    entry["tool_call_id"] = _normalize_tool_call_id(tc_id)
-                fn = _safe_field(tc, "function")
-                if fn is not None:
-                    fn_name = _safe_field(fn, "name")
-                    if fn_name:
-                        entry["tool_name"] = str(entry["tool_name"]) + str(fn_name)
-                    fn_args = _safe_field(fn, "arguments")
-                    if isinstance(fn_args, str):
-                        entry["arg_bytes"] = int(entry["arg_bytes"]) + len(
-                            fn_args.encode("utf-8", errors="ignore")
-                        )
+            delta_obj = _safe_field(ch, "delta")
+            msg_obj = _safe_field(ch, "message")
+            delta_tcs = _safe_field(delta_obj, "tool_calls") if delta_obj is not None else None
+            msg_tcs = _safe_field(msg_obj, "tool_calls") if msg_obj is not None else None
+
+            if isinstance(delta_tcs, list):
+                for pos, tc in enumerate(delta_tcs):
+                    idx = _safe_int(_safe_field(tc, "index", pos))
+                    entry = openai_accum.setdefault(
+                        idx,
+                        {"tool_name": "", "tool_call_id": None, "arg_bytes": 0},
+                    )
+                    entry["_saw_delta"] = True
+                    tc_id = _safe_field(tc, "id")
+                    if tc_id:
+                        entry["tool_call_id"] = _normalize_tool_call_id(tc_id)
+                    fn = _safe_field(tc, "function")
+                    if fn is not None:
+                        fn_name = _safe_field(fn, "name")
+                        if fn_name:
+                            entry["tool_name"] = str(entry["tool_name"]) + str(fn_name)
+                        fn_args = _safe_field(fn, "arguments")
+                        if isinstance(fn_args, str):
+                            entry["arg_bytes"] = int(entry["arg_bytes"]) + len(
+                                fn_args.encode("utf-8", errors="ignore")
+                            )
+            elif isinstance(msg_tcs, list):
+                for pos, tc in enumerate(msg_tcs):
+                    idx = _safe_int(_safe_field(tc, "index", pos))
+                    entry = openai_accum.setdefault(
+                        idx,
+                        {"tool_name": "", "tool_call_id": None, "arg_bytes": 0},
+                    )
+                    # Prevent duplicate concatenation when terminal message.tool_calls follows delta.tool_calls
+                    if entry.get("_saw_delta"):
+                        tc_id = _safe_field(tc, "id")
+                        if tc_id and not entry.get("tool_call_id"):
+                            entry["tool_call_id"] = _normalize_tool_call_id(tc_id)
+                        fn = _safe_field(tc, "function")
+                        if fn is not None:
+                            fn_name = _safe_field(fn, "name")
+                            if fn_name and not entry.get("tool_name"):
+                                entry["tool_name"] = str(fn_name)
+                            fn_args = _safe_field(fn, "arguments")
+                            if isinstance(fn_args, str) and int(entry.get("arg_bytes") or 0) == 0:
+                                entry["arg_bytes"] = len(fn_args.encode("utf-8", errors="ignore"))
+                        continue
+                    tc_id = _safe_field(tc, "id")
+                    if tc_id:
+                        entry["tool_call_id"] = _normalize_tool_call_id(tc_id)
+                    fn = _safe_field(tc, "function")
+                    if fn is not None:
+                        fn_name = _safe_field(fn, "name")
+                        if fn_name:
+                            entry["tool_name"] = str(fn_name)
+                        fn_args = _safe_field(fn, "arguments")
+                        if isinstance(fn_args, str):
+                            entry["arg_bytes"] = len(fn_args.encode("utf-8", errors="ignore"))
+                        elif fn_args is not None:
+                            entry["arg_bytes"] = _estimate_json_bytes_and_tokens(fn_args)[0]
 
 
 def _normalize_protojson_schema(node: Any) -> Any:
@@ -3004,11 +3310,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             model_armor_ms=model_armor_ms,
         )
 
-        if (
-            budget_cb is None
-            or getattr(budget_cb, "_bq_client", None) is None
-            or not getattr(budget_cb, "_bq_finops_table", "")
-        ):
+        if budget_cb is None or not budget_cb._has_finops_sink():
             return
 
         budget_cb._enqueue_telemetry(
@@ -3036,7 +3338,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 conversation_id=conversation_id,
             ),
             label="BigQuery FinOps insert on Model Armor 503",
-            client=budget_cb._bq_client,
+            client=budget_cb._bq_client or "local_relay",
         )
 
     @staticmethod
@@ -3218,11 +3520,26 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if "conversation_id" in ctx
                 else fallback_attr["conversation_id"]
             )
+            declared_tool_count = int(ctx.get("declared_tool_count") or 0)
+            tool_schema_est_tokens = int(ctx.get("tool_schema_est_tokens") or 0)
+            request_tool_results = list(ctx.get("request_tool_results") or [])
+            declared_mcp_servers = ctx.get("declared_mcp_servers") or _lookup_metadata_key(
+                data, "_agy_declared_mcp_servers"
+            )
+            client_version = ctx.get("client_version") or _extract_client_version(data)
+            programming_language = ctx.get("programming_language") or _extract_programming_language(data)
         else:
             repo_slug = fallback_attr["repo_slug"]
             project_tag = fallback_attr["project_tag"]
             workflow_type = fallback_attr["workflow_type"]
             conversation_id = fallback_attr["conversation_id"]
+            fb_tool_meta = _extract_request_tool_metadata(data)
+            declared_tool_count = int(fb_tool_meta["declared_tool_count"] or 0)
+            tool_schema_est_tokens = int(fb_tool_meta["tool_schema_est_tokens"] or 0)
+            request_tool_results = list(fb_tool_meta["tool_results"] or [])
+            declared_mcp_servers = fb_tool_meta["declared_mcp_servers"]
+            client_version = _extract_client_version(data)
+            programming_language = _extract_programming_language(data)
 
         in_logged, cache_logged, out_logged, think_logged = actual_tokens
         cost_usd_logged = actual_micro_usd / MICRO_USD
@@ -3254,56 +3571,87 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             output_tokens=out_logged or None,
             thinking_tokens=think_logged or None,
             estimated_usd=round(cost_usd_logged, 6) if cost_usd_logged > 0 else None,
+            declared_tool_count=declared_tool_count or None,
+            tool_schema_est_tokens=tool_schema_est_tokens or None,
             latency_ms=latency_ms,
             model_armor_ms=model_armor_ms,
             budget_check_ms=budget_check_ms,
         )
 
-        if budget_cb is None or getattr(budget_cb, "_bq_client", None) is None:
+        if budget_cb is None:
             return
 
-        budget_cb._enqueue_telemetry(
-            lambda: budget_cb._emit_finops_row(
-                request_id=request_id,
-                trace_id=trace_id,
-                hierarchy=hierarchy,
-                requested_model=requested_model,
-                served_model=served_model,
-                budget_action="BLOCK",
-                triggered_scope=f"model_armor_{stage}",
-                tokens=actual_tokens,
-                cost_usd=cost_usd_logged,
-                latency_ms=latency_ms,
-                http_status=400,
-                client_surface=client_surface,
-                auth_method=auth_method,
-                error_code=error_code,
-                ttft_ms=ttft_ms,
-                budget_check_ms=budget_check_ms,
-                model_armor_ms=model_armor_ms,
-                repo_slug=repo_slug,
-                project_tag=project_tag,
-                workflow_type=workflow_type,
-                conversation_id=conversation_id,
-            ),
-            label="BigQuery FinOps insert on Model Armor BLOCK",
-            client=budget_cb._bq_client,
-        )
-        budget_cb._enqueue_telemetry(
-            lambda: budget_cb._emit_soc_audit_row(
-                request_id=request_id,
-                trace_id=trace_id,
-                hierarchy=hierarchy,
-                served_model=served_model,
-                model_armor_verdict="BLOCKED",
-                redacted_prompt=redacted_prompt,
-                redacted_response=redacted_response,
-                client_ip_hash=client_ip_hash,
-                detected_findings=list(matched_filters),
-            ),
-            label="BigQuery SOC audit insert on Model Armor BLOCK",
-            client=budget_cb._bq_client,
-        )
+        if budget_cb._has_finops_sink():
+            budget_cb._enqueue_telemetry(
+                lambda: budget_cb._emit_finops_row(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    served_model=served_model,
+                    budget_action="BLOCK",
+                    triggered_scope=f"model_armor_{stage}",
+                    tokens=actual_tokens,
+                    cost_usd=cost_usd_logged,
+                    latency_ms=latency_ms,
+                    http_status=400,
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    error_code=error_code,
+                    ttft_ms=ttft_ms,
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=model_armor_ms,
+                    declared_tool_count=declared_tool_count or None,
+                    tool_schema_est_tokens=tool_schema_est_tokens or None,
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
+                ),
+                label="BigQuery FinOps insert on Model Armor BLOCK",
+                client=budget_cb._bq_client or "local_relay",
+            )
+        if stage == "response" and request_tool_results and budget_cb._has_tool_sink():
+            budget_cb._enqueue_telemetry(
+                lambda: budget_cb._emit_tool_usage_rows(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    hierarchy=hierarchy,
+                    served_model=served_model,
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    cost_usd=cost_usd_logged,
+                    declared_tool_count=declared_tool_count,
+                    tool_schema_est_tokens=tool_schema_est_tokens,
+                    proposed_tools=[],
+                    tool_results=request_tool_results,
+                    repo_slug=repo_slug,
+                    project_tag=project_tag,
+                    workflow_type=workflow_type,
+                    conversation_id=conversation_id,
+                    client_version=client_version,
+                    programming_language=programming_language,
+                    declared_mcp_servers=declared_mcp_servers,
+                ),
+                label="BigQuery gateway_wire tool telemetry insert on Model Armor response BLOCK",
+                client=budget_cb._bq_client or "local_relay",
+            )
+        if getattr(budget_cb, "_bq_client", None) is not None:
+            budget_cb._enqueue_telemetry(
+                lambda: budget_cb._emit_soc_audit_row(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    hierarchy=hierarchy,
+                    served_model=served_model,
+                    model_armor_verdict="BLOCKED",
+                    redacted_prompt=redacted_prompt,
+                    redacted_response=redacted_response,
+                    client_ip_hash=client_ip_hash,
+                    detected_findings=list(matched_filters),
+                ),
+                label="BigQuery SOC audit insert on Model Armor BLOCK",
+                client=budget_cb._bq_client,
+            )
 
     @staticmethod
     def _extract_prompt_scan_items(data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -5273,11 +5621,101 @@ class HierarchicalBudgetCallback(CustomLogger):
         target = client if client is not None else self._bq_client
         if target is None:
             return False
+        if target == "local_relay":
+            return True
         if bigquery is not None and isinstance(target, getattr(bigquery, "Client", ())):
             return True
         if pubsub_v1 is not None and isinstance(target, getattr(pubsub_v1, "PublisherClient", ())):
             return True
         return False
+
+    def _has_finops_sink(self) -> bool:
+        if self._bq_client and self._bq_finops_table:
+            return True
+        return (not self._bq_finops_table) and bool(
+            (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip()
+        )
+
+    def _has_tool_sink(self) -> bool:
+        if self._bq_client and self._bq_tool_usage_table:
+            return True
+        return (not self._bq_tool_usage_table) and bool(
+            (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip()
+        )
+
+    @staticmethod
+    def _resolve_local_relay_secret() -> str:
+        if _otel_ingest is not None and callable(
+            getattr(_otel_ingest, "_resolve_broker_relay_secret", None)
+        ):
+            return str(_otel_ingest._resolve_broker_relay_secret() or "")
+        explicit = (os.getenv("AGY_BROKER_RELAY_SECRET") or "").strip()
+        if explicit and not re.match(r"(?i)^placeholder[-_]", explicit):
+            return explicit
+        master_key = (os.getenv("LITELLM_MASTER_KEY") or "").strip()
+        if not master_key:
+            return ""
+        import hmac as _hmac
+
+        return _hmac.new(
+            master_key.encode("utf-8"),
+            b"agy-broker-relay-v1",
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _relay_local_telemetry_rows(
+        self,
+        *,
+        finops_events: Optional[List[Dict[str, Any]]] = None,
+        tool_usage_events: Optional[List[Dict[str, Any]]] = None,
+        timeout_sec: float = 3.0,
+    ) -> bool:
+        """Non-fatal local Control Plane telemetry relay invoked ONLY when BigQuery tables are unset."""
+        base_url = (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip().rstrip("/")
+        if not base_url:
+            return False
+        payload: Dict[str, Any] = {}
+        if finops_events:
+            payload["finopsEvents"] = list(finops_events)[:512]
+        if tool_usage_events:
+            payload["toolUsageEvents"] = list(tool_usage_events)[:512]
+        if not payload:
+            return False
+        relay_secret = self._resolve_local_relay_secret()
+        if not relay_secret:
+            logger.debug("Skipping local Control Plane telemetry relay: relay secret unavailable")
+            return False
+
+        url = f"{base_url}/api/v1/internal/telemetry/ingest"
+        headers = {
+            "Content-Type": "application/json",
+            "X-AGY-Relay-Secret": relay_secret,
+        }
+        try:
+            eff_timeout = float(os.getenv("TELEMETRY_RELAY_TIMEOUT_SEC", str(timeout_sec)))
+        except ValueError:
+            eff_timeout = timeout_sec
+        eff_timeout = max(0.5, min(10.0, eff_timeout))
+
+        try:
+            if httpx is not None:
+                resp = httpx.post(url, json=payload, headers=headers, timeout=eff_timeout)
+                status_code = int(getattr(resp, "status_code", 0) or 0)
+            else:
+                raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                req = urllib.request.Request(url, data=raw_bytes, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=eff_timeout) as resp:  # noqa: S310
+                    status_code = int(getattr(resp, "status", 200) or 200)
+            if 200 <= status_code < 300:
+                return True
+            logger.warning(
+                "Non-fatal local Control Plane telemetry relay returned HTTP %s",
+                status_code,
+            )
+            return False
+        except Exception as exc:
+            logger.warning("Non-fatal local Control Plane telemetry relay failed: %s", exc)
+            return False
 
     def _ensure_telemetry_worker(self) -> Optional[asyncio.Queue[Any]]:
         """Lazily bind a bounded asyncio.Queue(maxsize=1000) and worker task to the running loop."""
@@ -6232,6 +6670,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             else None
         )
         now_ms = int(time.time() * 1000)
+        client_version = _extract_client_version(data)
+        programming_language = _extract_programming_language(data)
+        declared_mcp_servers = dict(req_tool_meta.get("declared_mcp_servers") or {})
+        if declared_mcp_servers:
+            _sync_metadata_key(data, "_agy_declared_mcp_servers", declared_mcp_servers)
         return _RequestState({
             "fail_open": True,
             "request_id": request_id,
@@ -6254,6 +6697,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             "deprecation_notice": deprecation_notice,
             "replacement_model_id": replacement_model_id,
             "client_surface": client_surface,
+            "client_version": client_version,
+            "programming_language": programming_language,
             "client_ip_hash": client_ip_hash,
             "auth_method": auth_method,
             "repo_slug": attr.get("repo_slug"),
@@ -6265,6 +6710,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "declared_tool_count": req_tool_meta["declared_tool_count"],
             "declared_mcp_tool_count": req_tool_meta["declared_mcp_tool_count"],
             "tool_schema_est_tokens": req_tool_meta["tool_schema_est_tokens"],
+            "declared_mcp_servers": declared_mcp_servers,
             "request_tool_results": req_tool_meta["tool_results"],
             "reserved_micro_usd": 0,
             "reservation_micro_usd": 0,
@@ -7328,6 +7774,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         tokens: Tuple[int, int, int, int] = (0, 0, 0, 0),
         cost_usd: float = 0.0,
         served_model: Optional[str] = None,
+        tool_call_count: Optional[int] = None,
+        tool_names: Optional[List[str]] = None,
+        declared_tool_count: Optional[int] = None,
+        tool_schema_est_tokens: Optional[int] = None,
         repo_slug: Optional[str] = None,
         project_tag: Optional[str] = None,
         workflow_type: Optional[str] = None,
@@ -7359,8 +7809,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             budget_check_ms=budget_check_ms,
             model_armor_ms=model_armor_ms,
             estimated_usd=round(cost_usd, 6) if cost_usd else None,
+            tool_call_count=tool_call_count,
+            tool_names=tool_names or None,
+            declared_tool_count=declared_tool_count,
+            tool_schema_est_tokens=tool_schema_est_tokens,
         )
-        if not self._bq_client or not self._bq_finops_table:
+        if not self._has_finops_sink():
             return
         self._enqueue_telemetry(
             lambda: self._emit_finops_row(
@@ -7380,13 +7834,17 @@ class HierarchicalBudgetCallback(CustomLogger):
                 error_code=error_code,
                 budget_check_ms=budget_check_ms,
                 model_armor_ms=model_armor_ms,
+                tool_call_count=tool_call_count,
+                tool_names=tool_names,
+                declared_tool_count=declared_tool_count,
+                tool_schema_est_tokens=tool_schema_est_tokens,
                 repo_slug=repo_slug,
                 project_tag=project_tag,
                 workflow_type=workflow_type,
                 conversation_id=conversation_id,
             ),
             label=f"BigQuery FinOps insert on {error_code} path",
-            client=self._bq_client,
+            client=self._bq_client or "local_relay",
         )
 
     @staticmethod
@@ -8748,6 +9206,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                     pass
 
         # Attach tracking state in metadata for post-call settlement & headers
+        client_version = _extract_client_version(data)
+        programming_language = _extract_programming_language(data)
+        declared_mcp_servers = dict(req_tool_meta.get("declared_mcp_servers") or {})
+        if declared_mcp_servers:
+            _sync_metadata_key(data, "_agy_declared_mcp_servers", declared_mcp_servers)
         ctx = _RequestState({
             "request_id": request_id,
             "trace_id": trace_id,
@@ -8776,6 +9239,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             "user_daily_spend_usd": user_snapshot.get("user_daily_spend_usd"),
             "user_daily_pct": user_snapshot.get("user_daily_pct"),
             "client_surface": client_surface,
+            "client_version": client_version,
+            "programming_language": programming_language,
             "client_ip_hash": client_ip_hash,
             "auth_method": auth_method,
             "repo_slug": repo_slug,
@@ -8787,6 +9252,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "declared_tool_count": req_tool_meta["declared_tool_count"],
             "declared_mcp_tool_count": req_tool_meta["declared_mcp_tool_count"],
             "tool_schema_est_tokens": req_tool_meta["tool_schema_est_tokens"],
+            "declared_mcp_servers": declared_mcp_servers,
             "request_tool_results": req_tool_meta["tool_results"],
             "reserved_micro_usd": effective_reserved_micro,
             "reservation_micro_usd": effective_reserved_micro,
@@ -8802,6 +9268,29 @@ class HierarchicalBudgetCallback(CustomLogger):
         })
         _sync_metadata_key(data, "_agy_ctx", ctx)
         return data
+
+    async def async_post_call_success_hook(
+        self,
+        data: Dict[str, Any],
+        user_api_key_dict: Any,
+        response: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Capture pre-redaction usage & proposed tool calls before `turn_off_message_logging` strips them."""
+        if isinstance(data, dict) and response is not None and response != "redacted-by-litellm":
+            usage_details = self._extract_usage_details(response)
+            if (
+                usage_details["input_tokens"]
+                or usage_details["output_tokens"]
+                or usage_details["cached_tokens"]
+                or usage_details["thinking_tokens"]
+                or usage_details["cache_creation_tokens"]
+            ):
+                _sync_metadata_key(data, "_agy_sync_usage", usage_details)
+            proposed_tools = _extract_response_tool_calls(response)
+            if proposed_tools:
+                _sync_metadata_key(data, "_agy_sync_tool_calls", proposed_tools)
+        return response
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -8906,11 +9395,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                     sse_buffer += tail
             if sse_buffer.strip():
                 _flush_sse_event(sse_buffer)
-            merged_stream_tools = list(genai_stream_tools)
+            merged_stream_tools = [
+                {k: v for k, v in item.items() if not k.startswith("_")}
+                for item in genai_stream_tools
+            ]
             for idx in sorted(openai_stream_tools.keys()):
                 item = openai_stream_tools[idx]
                 if item.get("tool_name"):
-                    merged_stream_tools.append(item)
+                    merged_stream_tools.append(
+                        {k: v for k, v in item.items() if not k.startswith("_")}
+                    )
             if merged_stream_tools:
                 _sync_metadata_key(req_data, "_agy_stream_tool_calls", merged_stream_tools)
             completed_normally = True
@@ -8983,6 +9477,18 @@ class HierarchicalBudgetCallback(CustomLogger):
                             int(time.time() * 1000) - int(ctx_now.get("started_at_ms") or 0), 0
                         )
                         ma_ms = self._extract_model_armor_ms(request_data)
+                        dc_declared_count = int(ctx_now.get("declared_tool_count") or 0)
+                        dc_schema_tokens = int(ctx_now.get("tool_schema_est_tokens") or 0)
+                        dc_tool_results = list(ctx_now.get("request_tool_results") or [])
+                        dc_served_model = str(
+                            ctx_now.get("served_model")
+                            or ctx_now.get("requested_model")
+                            or ""
+                        )
+                        dc_client_surface = str(
+                            ctx_now.get("client_surface") or "antigravity"
+                        )
+                        dc_auth_method = str(ctx_now.get("auth_method") or "virtual_key")
                         try:
                             await asyncio.shield(
                                 self._emit_policy_rejection_telemetry(
@@ -8991,18 +9497,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                                     span_id=str(ctx_now.get("span_id") or ""),
                                     hierarchy=ctx_now["hierarchy"],
                                     requested_model=str(ctx_now.get("requested_model") or ""),
-                                    served_model=str(
-                                        ctx_now.get("served_model")
-                                        or ctx_now.get("requested_model")
-                                        or ""
-                                    ),
+                                    served_model=dc_served_model,
                                     triggered_scope=str(ctx_now.get("triggered_scope") or ""),
                                     http_status=499,
                                     error_code="CLIENT_DISCONNECTED",
-                                    client_surface=str(
-                                        ctx_now.get("client_surface") or "antigravity"
-                                    ),
-                                    auth_method=str(ctx_now.get("auth_method") or "virtual_key"),
+                                    client_surface=dc_client_surface,
+                                    auth_method=dc_auth_method,
                                     latency_ms=latency_ms,
                                     budget_check_ms=ctx_now.get("budget_check_ms"),
                                     model_armor_ms=ma_ms,
@@ -9010,6 +9510,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                                     message="Client disconnected mid-stream",
                                     tokens=partial_tokens,
                                     cost_usd=partial_cost_micro / MICRO_USD,
+                                    declared_tool_count=dc_declared_count or None,
+                                    tool_schema_est_tokens=dc_schema_tokens or None,
                                     repo_slug=ctx_now.get("repo_slug"),
                                     project_tag=ctx_now.get("project_tag"),
                                     workflow_type=ctx_now.get("workflow_type"),
@@ -9018,6 +9520,35 @@ class HierarchicalBudgetCallback(CustomLogger):
                             )
                         except BaseException:
                             pass
+                        if dc_tool_results and self._has_tool_sink():
+                            try:
+                                self._enqueue_telemetry(
+                                    lambda: self._emit_tool_usage_rows(
+                                        request_id=str(ctx_now.get("request_id") or ""),
+                                        trace_id=str(ctx_now.get("trace_id") or ""),
+                                        hierarchy=ctx_now["hierarchy"],
+                                        served_model=dc_served_model,
+                                        client_surface=dc_client_surface,
+                                        auth_method=dc_auth_method,
+                                        cost_usd=partial_cost_micro / MICRO_USD,
+                                        declared_tool_count=dc_declared_count,
+                                        tool_schema_est_tokens=dc_schema_tokens,
+                                        proposed_tools=[],
+                                        tool_results=dc_tool_results,
+                                        repo_slug=ctx_now.get("repo_slug"),
+                                        project_tag=ctx_now.get("project_tag"),
+                                        workflow_type=ctx_now.get("workflow_type"),
+                                        conversation_id=ctx_now.get("conversation_id"),
+                                        client_version=ctx_now.get("client_version"),
+                                        programming_language=ctx_now.get("programming_language"),
+                                        declared_mcp_servers=ctx_now.get("declared_mcp_servers")
+                                        or _lookup_metadata_key(req_data, "_agy_declared_mcp_servers"),
+                                    ),
+                                    label="BigQuery gateway_wire tool telemetry insert on 499 disconnect",
+                                    client=self._bq_client or "local_relay",
+                                )
+                            except BaseException:
+                                pass
 
     async def async_post_call_response_headers_hook(
         self,
@@ -9182,11 +9713,18 @@ class HierarchicalBudgetCallback(CustomLogger):
             lc_mult = _safe_float(
                 pricing_override.get("long_context_multiplier"), default_lc_mult
             )
+            raw_lc_out = pricing_override.get("long_context_output_multiplier")
+            lc_out_mult = (
+                _safe_float(raw_lc_out, lc_mult)
+                if raw_lc_out is not None and str(raw_lc_out).strip() != ""
+                else lc_mult
+            )
         else:
             in_rate, out_rate, cache_rate = default_in, default_out, default_cache
             think_rate = out_rate
             cache_create_rate = in_rate * 1.25
             lc_thresh, lc_mult = default_lc_thresh, default_lc_mult
+            lc_out_mult = lc_mult
 
         safe_in = max(0, int(input_tokens or 0))
         safe_out = max(0, int(output_tokens or 0))
@@ -9201,12 +9739,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             non_thinking_out = safe_out
             context_input_total = safe_in + safe_cached + safe_cache_create
         elif fmt == "openai":
-            # OpenAI `prompt_tokens` includes `cached_tokens` and `completion_tokens` includes `reasoning_tokens`
+            # OpenAI `prompt_tokens` includes `cached_tokens` (and LiteLLM-translated Anthropic
+            # responses may also carry `cache_creation_input_tokens`); `completion_tokens` includes `reasoning_tokens`.
             safe_cached = min(safe_in, max(0, int(cached_tokens or 0)))
-            billable_input = max(safe_in - safe_cached, 0)
+            billable_input = max(safe_in - safe_cached - safe_cache_create, 0)
             non_thinking_out = max(safe_out - safe_think, 0)
-            context_input_total = safe_in
-            safe_cache_create = 0
+            context_input_total = max(safe_in, billable_input + safe_cached + safe_cache_create)
         else:
             # Google GenAI `promptTokenCount` includes `cachedContentTokenCount`; `candidatesTokenCount` excludes `thoughtsTokenCount`
             safe_cached = min(safe_in, max(0, int(cached_tokens or 0)))
@@ -9215,17 +9753,15 @@ class HierarchicalBudgetCallback(CustomLogger):
             context_input_total = safe_in
             safe_cache_create = 0
 
-        multiplier = (
-            lc_mult
-            if (lc_thresh > 0 and context_input_total > lc_thresh and lc_mult > 1.0)
-            else 1.0
-        )
+        in_long_context = lc_thresh > 0 and context_input_total > lc_thresh
+        input_multiplier = lc_mult if (in_long_context and lc_mult > 1.0) else 1.0
+        output_multiplier = lc_out_mult if (in_long_context and lc_out_mult > 1.0) else 1.0
         cost_micro = (
-            (billable_input * in_rate * multiplier)
-            + (safe_cached * cache_rate * multiplier)
-            + (safe_cache_create * cache_create_rate * multiplier)
-            + (non_thinking_out * out_rate * multiplier)
-            + (safe_think * think_rate * multiplier)
+            (billable_input * in_rate * input_multiplier)
+            + (safe_cached * cache_rate * input_multiplier)
+            + (safe_cache_create * cache_create_rate * input_multiplier)
+            + (non_thinking_out * out_rate * output_multiplier)
+            + (safe_think * think_rate * output_multiplier)
         )
         return int(round(cost_micro))
 
@@ -9342,7 +9878,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         workflow_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
     ) -> None:
-        if not self._bq_client or not self._bq_finops_table:
+        has_bq = bool(self._bq_client and self._bq_finops_table)
+        use_local_relay = (not self._bq_finops_table) and bool(
+            (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip()
+        )
+        if not has_bq and not use_local_relay:
             return
         in_tok, cache_tok, out_tok, think_tok = tokens
         clean_tool_names = [str(n)[:128] for n in (tool_names or []) if str(n).strip()][:50]
@@ -9381,9 +9921,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             "declared_tool_count": declared_tool_count,
             "tool_schema_est_tokens": tool_schema_est_tokens,
         }
-        errors = self._bq_client.insert_rows_json(self._bq_finops_table, [row])
-        if errors:
-            logger.warning("BigQuery FinOps insert errors: %s", errors)
+        if has_bq:
+            errors = self._bq_client.insert_rows_json(self._bq_finops_table, [row])
+            if errors:
+                logger.warning("BigQuery FinOps insert errors: %s", errors)
+        else:
+            self._relay_local_telemetry_rows(finops_events=[row])
 
     def _emit_tool_usage_rows(
         self,
@@ -9403,10 +9946,17 @@ class HierarchicalBudgetCallback(CustomLogger):
         project_tag: Optional[str] = None,
         workflow_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        client_version: Optional[str] = None,
+        programming_language: Optional[str] = None,
+        declared_mcp_servers: Optional[Mapping[str, str]] = None,
     ) -> None:
-        """Stream metadata-only Layer 1 (`gateway_wire`) tool rows into Plane A BigQuery."""
+        """Stream metadata-only Layer 1 (`gateway_wire`) tool rows into Plane A BigQuery (or local relay)."""
         table = self._bq_tool_usage_table
-        if not self._bq_client or not table:
+        has_bq = bool(self._bq_client and table)
+        use_local_relay = (not table) and bool(
+            (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip()
+        )
+        if not has_bq and not use_local_relay:
             return
         if not proposed_tools and not tool_results:
             return
@@ -9416,6 +9966,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         per_tool_usd = round(cost_usd / len(proposed_tools), 6) if proposed_tools else 0.0
 
         for idx, tc in enumerate(proposed_tools):
+            t_cat, t_mcp = _resolve_declared_mcp_server(
+                str(tc.get("tool_name") or ""),
+                str(tc.get("tool_category") or "other"),
+                tc.get("mcp_server"),
+                declared_mcp_servers,
+            )
             rows.append({
                 "event_ts": now_iso,
                 "event_id": f"{request_id}-prop-{idx}",
@@ -9436,12 +9992,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "user_id": hierarchy["user_id"],
                 "user_email": hierarchy["user_email"],
                 "client_surface": client_surface or "antigravity",
-                "client_version": None,
+                "client_version": client_version,
                 "auth_method": auth_method,
                 "served_model": served_model,
                 "tool_name": tc["tool_name"],
-                "tool_category": tc["tool_category"],
-                "mcp_server": tc.get("mcp_server"),
+                "tool_category": t_cat,
+                "mcp_server": t_mcp,
                 "step_type": None,
                 "status": "PROPOSED",
                 "error_code": None,
@@ -9453,11 +10009,17 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "tool_schema_est_tokens": tool_schema_est_tokens if idx == 0 and tool_schema_est_tokens > 0 else None,
                 "attributed_usd": per_tool_usd,
                 "generator_invocations": None,
-                "programming_language": None,
+                "programming_language": programming_language,
                 "termination_reason": None,
             })
 
         for idx, tr in enumerate(tool_results):
+            r_cat, r_mcp = _resolve_declared_mcp_server(
+                str(tr.get("tool_name") or ""),
+                str(tr.get("tool_category") or "other"),
+                tr.get("mcp_server"),
+                declared_mcp_servers,
+            )
             rows.append({
                 "event_ts": now_iso,
                 "event_id": f"{request_id}-res-{idx}",
@@ -9478,12 +10040,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "user_id": hierarchy["user_id"],
                 "user_email": hierarchy["user_email"],
                 "client_surface": client_surface or "antigravity",
-                "client_version": None,
+                "client_version": client_version,
                 "auth_method": auth_method,
                 "served_model": served_model,
                 "tool_name": tr["tool_name"],
-                "tool_category": tr["tool_category"],
-                "mcp_server": tr.get("mcp_server"),
+                "tool_category": r_cat,
+                "mcp_server": r_mcp,
                 "step_type": None,
                 "status": "ERROR" if tr.get("is_error") else "DONE",
                 "error_code": "TOOL_RESULT_ERROR" if tr.get("is_error") else None,
@@ -9495,13 +10057,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "tool_schema_est_tokens": None,
                 "attributed_usd": None,
                 "generator_invocations": None,
-                "programming_language": None,
+                "programming_language": programming_language,
                 "termination_reason": None,
             })
 
-        errors = self._bq_client.insert_rows_json(table, rows)
-        if errors:
-            logger.warning("BigQuery gateway_wire tool_usage_events insert errors: %s", errors[:3])
+        if has_bq:
+            errors = self._bq_client.insert_rows_json(table, rows)
+            if errors:
+                logger.warning("BigQuery gateway_wire tool_usage_events insert errors: %s", errors[:3])
+        else:
+            self._relay_local_telemetry_rows(tool_usage_events=rows)
 
     def _emit_soc_audit_row(
         self,
@@ -9585,8 +10150,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                     else _safe_field(usage, "cache_read_input_tokens")
                 )
                 comp_details = _safe_field(usage, "completion_tokens_details")
-                think_tok = _safe_int(_safe_field(comp_details, "reasoning_tokens"))
-                cache_create_tok = _safe_int(_safe_field(usage, "cache_creation_input_tokens"))
+                think_tok = _safe_int(
+                    _safe_field(comp_details, "reasoning_tokens")
+                    if _safe_field(comp_details, "reasoning_tokens") is not None
+                    else _safe_field(usage, "thinking_tokens")
+                )
+                cache_create_tok = _safe_int(
+                    _safe_field(usage, "cache_creation_input_tokens")
+                    if _safe_field(usage, "cache_creation_input_tokens") is not None
+                    else _safe_field(prompt_details, "cache_creation_tokens")
+                )
                 if in_tok or out_tok or cache_tok or think_tok or cache_create_tok:
                     return {
                         "input_tokens": in_tok,
@@ -9720,7 +10293,30 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         stream_usage = _lookup_metadata_key(kwargs, "_agy_stream_usage")
         stream_tool_calls = _lookup_metadata_key(kwargs, "_agy_stream_tool_calls")
+        sync_usage = _lookup_metadata_key(kwargs, "_agy_sync_usage")
+        sync_tool_calls = _lookup_metadata_key(kwargs, "_agy_sync_tool_calls")
         usage_details = self._extract_usage_details(response_obj, stream_usage=stream_usage)
+        if (
+            not (
+                usage_details["input_tokens"]
+                or usage_details["output_tokens"]
+                or usage_details["cached_tokens"]
+                or usage_details["thinking_tokens"]
+                or usage_details["cache_creation_tokens"]
+            )
+            and isinstance(sync_usage, dict)
+        ):
+            if "usage_format" in sync_usage and "input_tokens" in sync_usage:
+                usage_details = {
+                    "input_tokens": _safe_int(sync_usage.get("input_tokens")),
+                    "output_tokens": _safe_int(sync_usage.get("output_tokens")),
+                    "cached_tokens": _safe_int(sync_usage.get("cached_tokens")),
+                    "thinking_tokens": _safe_int(sync_usage.get("thinking_tokens")),
+                    "cache_creation_tokens": _safe_int(sync_usage.get("cache_creation_tokens")),
+                    "usage_format": str(sync_usage.get("usage_format") or "genai"),
+                }
+            else:
+                usage_details = self._extract_usage_details(None, stream_usage=sync_usage)
         in_tok = usage_details["input_tokens"]
         out_tok = usage_details["output_tokens"]
         cache_tok = usage_details["cached_tokens"]
@@ -9730,9 +10326,16 @@ class HierarchicalBudgetCallback(CustomLogger):
         proposed_tools = _extract_response_tool_calls(
             response_obj, stream_tool_calls=stream_tool_calls
         )
+        if not proposed_tools and isinstance(sync_tool_calls, list) and sync_tool_calls:
+            proposed_tools = _extract_response_tool_calls(None, stream_tool_calls=sync_tool_calls)
         request_tool_results = list(ctx.get("request_tool_results") or [])
         declared_tool_count = int(ctx.get("declared_tool_count") or 0)
         tool_schema_est_tokens = int(ctx.get("tool_schema_est_tokens") or 0)
+        declared_mcp_servers = ctx.get("declared_mcp_servers") or _lookup_metadata_key(
+            kwargs, "_agy_declared_mcp_servers"
+        )
+        client_version = ctx.get("client_version") or _extract_client_version(kwargs)
+        programming_language = ctx.get("programming_language") or _extract_programming_language(kwargs)
         proposed_tool_names = [t["tool_name"] for t in proposed_tools]
 
         served_model, model_cfg = await self._resolve_actual_served_model(
@@ -9845,6 +10448,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        client_version=client_version,
+                        programming_language=programming_language,
+                        declared_mcp_servers=declared_mcp_servers,
                     ),
                 )
             except Exception as exc:
@@ -10009,7 +10615,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             error_code=error_code,
         )
 
-        if not self._bq_client or not self._bq_finops_table:
+        if not self._has_finops_sink():
             return
         loop = asyncio.get_running_loop()
         try:

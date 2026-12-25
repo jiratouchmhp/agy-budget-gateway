@@ -192,6 +192,11 @@ if [[ -z "${OUT_PKG}" ]]; then
   fi
 fi
 
+sh_quote() {
+  local s="$1"
+  printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
 sha256_file() {
   local target="$1"
   if command -v shasum >/dev/null 2>&1; then
@@ -303,8 +308,11 @@ if [[ "${MODE}" == "broker" ]]; then
     exit 1
   fi
   STAGED_PLIST="${PKG_ROOT}/Library/LaunchAgents/com.antigravity.connect.plist"
-  awk -v port="${BROKER_PORT}" '{ gsub(/<string>8787<\/string>/, "<string>" port "</string>"); print }' \
-    "${PLIST_TEMPLATE}" >"${STAGED_PLIST}"
+  awk -v port="${BROKER_PORT}" '{
+    gsub(/<string>8787<\/string>/, "<string>" port "</string>");
+    gsub(/http:\/\/127\.0\.0\.1:8787\/agy-otel/, "http://127.0.0.1:" port "/agy-otel");
+    print
+  }' "${PLIST_TEMPLATE}" >"${STAGED_PLIST}"
   chmod 0644 "${STAGED_PLIST}"
 
   # Write broker-mode admin_settings.json (omits gateway.customHeaders so each user's
@@ -347,9 +355,11 @@ with open(out_path, "w", encoding="utf-8") as fh:
 PYEOF
   chmod 0644 "${MDM_SUBDIR}/admin_settings.json"
 
-  cat <<'POSTEOF' >"${PKG_SCRIPTS}/postinstall"
-#!/usr/bin/env bash
-set -euo pipefail
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n\n'
+    printf 'OTEL_ENDPOINT=%s\n' "$(sh_quote "http://127.0.0.1:${BROKER_PORT}/agy-otel")"
+    cat <<'POSTEOF'
 
 BIN_PATH="/usr/local/bin/agy-connect"
 PLIST_PATH="/Library/LaunchAgents/com.antigravity.connect.plist"
@@ -368,11 +378,25 @@ if [[ -d "${MDM_DIR}/certs" ]]; then
   fi
 fi
 
-# Bootstrap LaunchAgent into the active GUI console user session (if any)
+# Configure system-wide OTLP/HTTP tool telemetry via local DPoP broker (metadata only)
+mkdir -p /etc/profile.d
+OTEL_TMP="$(mktemp)"
+OTEL_ENDPOINT_SQ="${OTEL_ENDPOINT//\'/\'\\\'\'}"
+{
+  printf '# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)\n'
+  printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='%s'\n" "${OTEL_ENDPOINT_SQ}"
+  printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n"
+} >"${OTEL_TMP}"
+install -o root -g wheel -m 0644 "${OTEL_TMP}" /etc/profile.d/antigravity-otel.sh
+rm -f "${OTEL_TMP}"
+
+# Bootstrap LaunchAgent & propagate OTLP env vars into the active GUI console user session (if any)
 CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
 if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" ]]; then
   CONSOLE_UID="$(id -u "${CONSOLE_USER}" 2>/dev/null || true)"
   if [[ -n "${CONSOLE_UID}" ]]; then
+    launchctl asuser "${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT "${OTEL_ENDPOINT}" >/dev/null 2>&1 || true
+    launchctl asuser "${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL "http/protobuf" >/dev/null 2>&1 || true
     launchctl bootout "gui/${CONSOLE_UID}" "${PLIST_PATH}" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/${CONSOLE_UID}" "${PLIST_PATH}" >/dev/null 2>&1 || true
   fi
@@ -380,6 +404,7 @@ fi
 
 exit 0
 POSTEOF
+  } >"${PKG_SCRIPTS}/postinstall"
   chmod 0755 "${PKG_SCRIPTS}/postinstall"
 else
   # mTLS mode: root-owned 0644 admin_settings.json pointing to SCEP/PKI workstation cert
@@ -427,9 +452,11 @@ with open(out_path, "w", encoding="utf-8") as fh:
 PYEOF
   chmod 0644 "${MDM_SUBDIR}/admin_settings.json"
 
-  cat <<'POSTEOF' >"${PKG_SCRIPTS}/postinstall"
-#!/usr/bin/env bash
-set -euo pipefail
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n\n'
+    printf 'OTEL_ENDPOINT=%s\n' "$(sh_quote "${GATEWAY_URL}/agy-otel")"
+    cat <<'POSTEOF'
 
 MDM_DIR="/Library/Application Support/Antigravity"
 MDM_SETTINGS="${MDM_DIR}/admin_settings.json"
@@ -444,8 +471,31 @@ if [[ -f "${CERT_DIR}/corp-ca.pem" ]]; then
   chmod 0644 "${CERT_DIR}/corp-ca.pem"
 fi
 
+# Configure system-wide OTLP/HTTP tool telemetry (metadata only — zero prompts/code/args)
+mkdir -p /etc/profile.d
+OTEL_TMP="$(mktemp)"
+OTEL_ENDPOINT_SQ="${OTEL_ENDPOINT//\'/\'\\\'\'}"
+{
+  printf '# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)\n'
+  printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT='%s'\n" "${OTEL_ENDPOINT_SQ}"
+  printf "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf'\n"
+} >"${OTEL_TMP}"
+install -o root -g wheel -m 0644 "${OTEL_TMP}" /etc/profile.d/antigravity-otel.sh
+rm -f "${OTEL_TMP}"
+
+# Propagate OTLP env vars into the active GUI console user session (if any)
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" ]]; then
+  CONSOLE_UID="$(id -u "${CONSOLE_USER}" 2>/dev/null || true)"
+  if [[ -n "${CONSOLE_UID}" ]]; then
+    launchctl asuser "${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT "${OTEL_ENDPOINT}" >/dev/null 2>&1 || true
+    launchctl asuser "${CONSOLE_UID}" launchctl setenv ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL "http/protobuf" >/dev/null 2>&1 || true
+  fi
+fi
+
 exit 0
 POSTEOF
+  } >"${PKG_SCRIPTS}/postinstall"
   chmod 0755 "${PKG_SCRIPTS}/postinstall"
 fi
 

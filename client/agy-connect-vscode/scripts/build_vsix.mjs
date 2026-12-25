@@ -19,6 +19,7 @@ export const REQUIRED_SRC_FILES = [
   'uriValidator.js',
   'usageTracker.js',
   'usageWebview.js',
+  'workspaceAttribution.js',
 ];
 
 export const REQUIRED_ASSET_FILES = ['antigravity-activitybar.svg'];

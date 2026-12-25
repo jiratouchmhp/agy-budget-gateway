@@ -568,6 +568,39 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     .dot-ok { background: var(--agy-green); }
     .dot-warn { background: var(--agy-amber); }
     .dot-err { background: var(--agy-red); }
+    .dot-muted { background: var(--agy-muted); opacity: 0.55; }
+
+    /* Compact telemetry & workspace status row */
+    .telemetry-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--agy-border);
+      background: var(--agy-surface);
+      font-size: 10.5px;
+      color: var(--agy-muted);
+      min-width: 0;
+    }
+    .telemetry-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .telemetry-repo {
+      font-family: var(--agy-mono);
+      font-size: 10px;
+      color: var(--agy-fg);
+      opacity: 0.85;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
     .icon-btn {
       appearance: none;
       border: 1px solid var(--agy-border);
@@ -1213,6 +1246,48 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const wThinkCls = addWidthClass(pctThink);
     const wOutCls = addWidthClass(pctOut);
 
+    const otlpEventsSent = Math.max(0, Math.round(toSafeNumber(local && local.otlpEventsSent, 0)));
+    const lastOtlpAt = local && typeof local.lastOtlpAt === 'string' ? local.lastOtlpAt : null;
+    const otlpEnabled = state.otlpEnabled !== undefined ? Boolean(state.otlpEnabled) : true;
+    const repoSlug =
+      typeof state.repoSlug === 'string' && state.repoSlug.trim() ? state.repoSlug.trim() : '';
+    const projectTag =
+      typeof state.projectTag === 'string' && state.projectTag.trim() ? state.projectTag.trim() : '';
+    const showTelemetryRow =
+      state.otlpEnabled !== undefined || Boolean(repoSlug) || Boolean(projectTag) || otlpEventsSent > 0;
+    const otlpDotClass = otlpEnabled ? 'dot-ok' : 'dot-muted';
+    const otlpStatusText = otlpEnabled
+      ? otlpEventsSent > 0
+        ? `OTLP active · ${otlpEventsSent} sent`
+        : 'OTLP active'
+      : 'OTLP off';
+    const otlpTitle =
+      otlpEnabled && lastOtlpAt
+        ? `Last OTLP export ${formatRelativeTime(lastOtlpAt, nowMs)}`
+        : otlpEnabled
+          ? 'Local OTLP telemetry active via loopback DPoP proxy'
+          : 'Local OTLP telemetry disabled in settings';
+    const workspaceLabel = repoSlug || projectTag;
+    const workspaceTitle =
+      repoSlug && projectTag
+        ? `Repo: ${repoSlug} · Project: ${projectTag}`
+        : repoSlug
+          ? `Repo: ${repoSlug}`
+          : projectTag
+            ? `Project: ${projectTag}`
+            : '';
+    const telemetryRowHtml = showTelemetryRow
+      ? `
+          <div class="telemetry-row" aria-label="Telemetry and workspace status">
+            <span class="telemetry-left" title="${escapeHtml(otlpTitle)}">
+              <span class="dot ${otlpDotClass}"></span>
+              <span class="mono">${escapeHtml(otlpStatusText)}</span>
+            </span>
+            ${workspaceLabel ? `<span class="telemetry-repo" title="${escapeHtml(workspaceTitle)}">${escapeHtml(workspaceLabel)}</span>` : ''}
+          </div>
+        `
+      : '';
+
     bodyHtml = `
       <div class="wrap">
         <header class="topbar">
@@ -1233,6 +1308,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
             </div>
             <span class="mono muted text-xs">${escapeHtml(String(metrics.requestCount))} calls</span>
           </div>
+          ${telemetryRowHtml}
         </header>
 
         ${authBannerHtml}

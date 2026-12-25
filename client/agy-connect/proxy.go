@@ -44,16 +44,18 @@ type TokenRefreshResponse struct {
 
 // HealthResponse is returned by loopback GET /_agy_connect/health (strictly no secrets).
 type HealthResponse struct {
-	Status            string `json:"status"`
-	DeviceID          string `json:"deviceId"`
-	UserEmail         string `json:"userEmail"`
-	GatewayURL        string `json:"gatewayUrl"`
-	TokenExpiresInSec int64  `json:"tokenExpiresInSec"`
-	LastErrorCode     string `json:"lastErrorCode,omitempty"`
-	LastErrorMessage  string `json:"lastErrorMessage,omitempty"`
-	MinClientVersion  string `json:"minClientVersion,omitempty"`
-	UpgradeRequired   bool   `json:"upgradeRequired,omitempty"`
-	UpgradeHint       string `json:"upgradeHint,omitempty"`
+	Status             string `json:"status"`
+	DeviceID           string `json:"deviceId"`
+	UserEmail          string `json:"userEmail"`
+	GatewayURL         string `json:"gatewayUrl"`
+	TokenExpiresInSec  int64  `json:"tokenExpiresInSec"`
+	LastErrorCode      string `json:"lastErrorCode,omitempty"`
+	LastErrorMessage   string `json:"lastErrorMessage,omitempty"`
+	MinClientVersion   string `json:"minClientVersion,omitempty"`
+	UpgradeRequired    bool   `json:"upgradeRequired,omitempty"`
+	UpgradeHint        string `json:"upgradeHint,omitempty"`
+	OtlpForwardedCount int64  `json:"otlpForwardedCount"`
+	LastOtlpSuccessAt  string `json:"lastOtlpSuccessAt,omitempty"`
 }
 
 // BrokerRefreshError captures actionable broker /token failure classifications.
@@ -435,6 +437,9 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 		if resp.OTLPEndpoint != "" && resp.OTLPEndpoint != m.creds.OTLPEndpoint {
 			m.creds.OTLPEndpoint = resp.OTLPEndpoint
 		}
+		if len(resp.AllowedModels) > 0 {
+			m.creds.AllowedModels = normalizeAllowedModels(resp.AllowedModels)
+		}
 		var credsToPersist *StoredCredentials
 		if m.store != nil {
 			m.creds.UpdatedAt = now.Format(time.RFC3339)
@@ -748,22 +753,62 @@ func classifyBrokerRefreshError(httpStatus int, rawBody []byte, portalURL string
 
 // LoopbackProxy is the hardened 127.0.0.1 DPoP-signing proxy server.
 type LoopbackProxy struct {
-	tokens     *TokenManager
-	httpClient *http.Client
-	maxBody    int64
-	usage      *UsageTracker
+	tokens        *TokenManager
+	httpClient    *http.Client
+	maxBody       int64
+	usage         *UsageTracker
+	mu            sync.RWMutex
+	noAttribution bool
+	workDir       string
 }
 
 func NewLoopbackProxy(tokens *TokenManager, httpClient *http.Client) *LoopbackProxy {
 	if httpClient == nil {
 		httpClient = newUpstreamHTTPClient()
 	}
-	return &LoopbackProxy{
-		tokens:     tokens,
-		httpClient: httpClient,
-		maxBody:    MaxProxyRequestBodySize,
-		usage:      NewUsageTracker(tokens, httpClient),
+	noAttr := false
+	if tokens != nil {
+		tokens.mu.Lock()
+		if tokens.creds != nil {
+			noAttr = tokens.creds.NoAttribution
+		}
+		tokens.mu.Unlock()
 	}
+	return &LoopbackProxy{
+		tokens:        tokens,
+		httpClient:    httpClient,
+		maxBody:       MaxProxyRequestBodySize,
+		usage:         NewUsageTracker(tokens, httpClient),
+		noAttribution: noAttr,
+	}
+}
+
+// SetNoAttribution toggles automatic X-AGY-* attribution header injection on proxied requests.
+func (p *LoopbackProxy) SetNoAttribution(disabled bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.noAttribution = disabled
+	p.mu.Unlock()
+}
+
+// SetWorkDir overrides the working directory used for .git/config & .agy-project attribution discovery.
+func (p *LoopbackProxy) SetWorkDir(dir string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.workDir = dir
+	p.mu.Unlock()
+}
+
+func (p *LoopbackProxy) attributionConfig() (disabled bool, workDir string) {
+	p.mu.RLock()
+	disabled = p.noAttribution
+	workDir = p.workDir
+	p.mu.RUnlock()
+	return disabled, workDir
 }
 
 // Usage returns the passive usage tracker attached to this proxy.
@@ -927,6 +972,9 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		health := p.tokens.SnapshotHealth()
+		if p.usage != nil {
+			health.OtlpForwardedCount, health.LastOtlpSuccessAt = p.usage.SnapshotOTLPStats()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -955,7 +1003,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanPath := strings.TrimPrefix(r.URL.Path, "/")
+	cleanPath := rewriteBareOTLPPath(strings.TrimPrefix(r.URL.Path, "/"))
 
 	// 6. Immediately acknowledge Antigravity /v1internal:* & /v1beta:* telemetry endpoints.
 	if strings.HasPrefix(cleanPath, "v1internal:") || strings.HasPrefix(cleanPath, "v1beta:") {
@@ -1031,6 +1079,19 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copySanitizedRequestHeaders(upReq.Header, r.Header)
 	upReq.Header.Set("Authorization", "Bearer "+accessToken)
 	upReq.Header.Set("DPoP", dpopProof)
+	upReq.Header.Set("X-AGY-Client-Version", Version)
+
+	isOTLP := strings.HasPrefix(cleanPath, "agy-otel/")
+	if isOTLP {
+		ensureOTLPUserAgent(upReq.Header)
+	}
+	if noAttr, workDir := p.attributionConfig(); !noAttr {
+		for k, v := range ResolveAttributionHeaders(workDir, true) {
+			if strings.TrimSpace(upReq.Header.Get(k)) == "" && v != "" {
+				upReq.Header.Set(k, v)
+			}
+		}
+	}
 
 	reqStarted := p.tokens.now()
 	upResp, err := p.httpClient.Do(upReq)
@@ -1051,6 +1112,10 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if minVer := strings.TrimSpace(upResp.Header.Get(MinClientVersionHeader)); minVer != "" || upResp.StatusCode == http.StatusUpgradeRequired {
 		p.tokens.RecordMinClientVersion(minVer, upResp.StatusCode == http.StatusUpgradeRequired)
+	}
+
+	if isOTLP && p.usage != nil {
+		p.usage.RecordOTLPForward(upResp.StatusCode)
 	}
 
 	var obs *StreamUsageObserver
@@ -1237,6 +1302,47 @@ func hasPathTraversal(rawPath string) bool {
 		candidate = decoded
 	}
 	return false
+}
+
+func rewriteBareOTLPPath(cleanPath string) string {
+	normalized := strings.ToLower(strings.TrimRight(cleanPath, "/"))
+	switch normalized {
+	case "v1/logs", "v1/traces", "v1/metrics":
+		return "agy-otel/" + normalized
+	default:
+		return cleanPath
+	}
+}
+
+var antigravityUAIndicators = []string{
+	"antigravity",
+	"agy",
+	"jetski",
+	"google-genai",
+	"gl-go",
+}
+
+func hasAntigravityUserAgentIndicator(ua string) bool {
+	lower := strings.ToLower(ua)
+	for _, ind := range antigravityUAIndicators {
+		if strings.Contains(lower, ind) {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureOTLPUserAgent(h http.Header) {
+	ua := strings.TrimSpace(h.Get("User-Agent"))
+	if hasAntigravityUserAgentIndicator(ua) {
+		return
+	}
+	suffix := fmt.Sprintf("agy-connect/%s (antigravity-otlp)", Version)
+	if ua == "" {
+		h.Set("User-Agent", suffix)
+	} else {
+		h.Set("User-Agent", ua+" "+suffix)
+	}
 }
 
 func isAllowedProxyPath(cleanPath string) bool {

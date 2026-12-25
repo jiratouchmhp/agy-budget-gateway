@@ -97,6 +97,16 @@ try:
 except ImportError:  # pragma: no cover
     logs_service_pb2 = None  # type: ignore[assignment]
 
+try:
+    from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2
+except ImportError:  # pragma: no cover
+    metrics_service_pb2 = None  # type: ignore[assignment]
+
+try:
+    from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
+except ImportError:  # pragma: no cover
+    trace_service_pb2 = None  # type: ignore[assignment]
+
 logger = logging.getLogger("agy.gateway.otel_ingest")
 
 MAX_OTLP_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap (compressed & decompressed)
@@ -196,6 +206,9 @@ ALLOWED_WORKFLOW_TYPES = frozenset({
 })
 _ATTRIBUTION_REPO_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._/-]+\Z")
 _ATTRIBUTION_TAG_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
+_CLIENT_VERSION_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._+-]+\Z")
+_PROGRAMMING_LANGUAGE_CHARSET_RE = re.compile(r"^[a-z0-9._+-]+\Z")
+_CLIENT_SURFACE_CHARSET_RE = re.compile(r"^[a-z0-9._-]+\Z")
 
 
 def _sanitize_attribution_token(
@@ -254,6 +267,29 @@ def sanitize_conversation_id(raw: Any) -> Optional[str]:
     return _sanitize_attribution_token(raw, _ATTRIBUTION_TAG_CHARSET_RE, 128)
 
 
+def sanitize_client_version(raw: Any) -> Optional[str]:
+    """Sanitize X-AGY-Client-Version (`[a-zA-Z0-9._+-]{1,48}`)."""
+    return _sanitize_attribution_token(raw, _CLIENT_VERSION_CHARSET_RE, 48)
+
+
+def sanitize_programming_language(raw: Any) -> Optional[str]:
+    """Sanitize X-AGY-Programming-Language (`[a-z0-9._+-]{1,48}`, lowercased)."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str):
+        raw = raw.strip().lower()
+    return _sanitize_attribution_token(raw, _PROGRAMMING_LANGUAGE_CHARSET_RE, 48)
+
+
+def sanitize_client_surface_header(raw: Any) -> Optional[str]:
+    """Sanitize X-AGY-Client-Surface (`[a-z0-9._-]{1,48}`, lowercased)."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str):
+        raw = raw.strip().lower()
+    return _sanitize_attribution_token(raw, _CLIENT_SURFACE_CHARSET_RE, 48)
+
+
 def normalize_workflow_type(raw: Any, *, client_surface: Optional[str] = None) -> str:
     """Validate workflow_type against the allowlist with ci_workload default fallback."""
     cleaned = str(raw or "").strip().lower()
@@ -292,6 +328,13 @@ def extract_attribution_from_headers(
             else ("ci_agent" if eff_surface == "ci_workload" else None)
         ),
         "conversation_id": sanitize_conversation_id(raw_conv),
+        "client_version": sanitize_client_version(lower_headers.get("x-agy-client-version")),
+        "programming_language": sanitize_programming_language(
+            lower_headers.get("x-agy-programming-language")
+        ),
+        "client_surface": sanitize_client_surface_header(
+            lower_headers.get("x-agy-client-surface")
+        ),
     }
 
 
@@ -435,6 +478,8 @@ def _decode_json_any_value(av: Any) -> Any:
             return av["doubleValue"]
     if "arrayValue" in av and isinstance(av["arrayValue"], dict):
         return [_decode_json_any_value(v) for v in av["arrayValue"].get("values") or []]
+    if "kvlistValue" in av and isinstance(av["kvlistValue"], dict):
+        return _attrs_from_json_list(av["kvlistValue"].get("values"))
     return None
 
 
@@ -463,6 +508,8 @@ def _decode_proto_any_value(av: Any) -> Any:
         return float(av.double_value)
     if kind == "array_value":
         return [_decode_proto_any_value(v) for v in av.array_value.values]
+    if kind == "kvlist_value":
+        return _attrs_from_proto_list(av.kvlist_value.values)
     return None
 
 
@@ -547,6 +594,9 @@ def parse_otlp_logs_payload_with_stats(
                         continue
                     rec_attrs = _attrs_from_proto_list(lr.attributes)
                     body_val = _decode_proto_any_value(lr.body) if lr.HasField("body") else None
+                    body_kv: Optional[Dict[str, Any]] = body_val if isinstance(body_val, dict) else None
+                    body_str = "" if isinstance(body_val, dict) else (str(body_val) if body_val is not None else "")
+                    ev_name = str(getattr(lr, "event_name", "") or "").strip()
                     records.append(
                         (
                             res_attrs,
@@ -554,7 +604,9 @@ def parse_otlp_logs_payload_with_stats(
                                 "time_unix_nano": lr.time_unix_nano or lr.observed_time_unix_nano,
                                 "severity_text": lr.severity_text,
                                 "severity_number": lr.severity_number,
-                                "body": str(body_val) if body_val is not None else "",
+                                "event_name": ev_name,
+                                "body": body_str,
+                                "body_kv": body_kv,
                                 "trace_id": lr.trace_id.hex() if lr.trace_id else "",
                                 "span_id": lr.span_id.hex() if lr.span_id else "",
                                 "attributes": rec_attrs,
@@ -586,6 +638,9 @@ def parse_otlp_logs_payload_with_stats(
                     continue
                 rec_attrs = _attrs_from_json_list(lr.get("attributes"))
                 body_val = _decode_json_any_value(lr.get("body"))
+                body_kv = body_val if isinstance(body_val, dict) else None
+                body_str = "" if isinstance(body_val, dict) else (str(body_val) if body_val is not None else "")
+                ev_name = str(lr.get("eventName") or lr.get("event_name") or "").strip()
                 records.append(
                     (
                         res_attrs,
@@ -593,7 +648,9 @@ def parse_otlp_logs_payload_with_stats(
                             "time_unix_nano": lr.get("timeUnixNano") or lr.get("observedTimeUnixNano"),
                             "severity_text": str(lr.get("severityText") or ""),
                             "severity_number": _safe_opt_int(lr.get("severityNumber")) or 0,
-                            "body": str(body_val) if body_val is not None else "",
+                            "event_name": ev_name,
+                            "body": body_str,
+                            "body_kv": body_kv,
                             "trace_id": str(lr.get("traceId") or "").strip().lower(),
                             "span_id": str(lr.get("spanId") or "").strip().lower(),
                             "attributes": rec_attrs,
@@ -613,6 +670,184 @@ def parse_otlp_logs_payload(
     return records
 
 
+_TOOL_EXECUTION_EVENT_NAMES = frozenset({
+    "antigravity.tool.execution",
+    "gen_ai.tool.call",
+    "gen_ai.client.tool.call",
+    "agy.tool.execution",
+})
+
+_SPOOFABLE_TRACE_USER_ATTR_KEYS = frozenset({
+    "enduser.id",
+    "user.email",
+    "antigravity.user.email",
+})
+
+
+def _sanitize_mcp_server_label(raw: Any) -> Optional[str]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "-", s)[:64]
+    return cleaned or None
+
+
+def _extract_otlp_duration_ms(attrs: Mapping[str, Any]) -> Optional[int]:
+    for ms_key in ("antigravity.duration_ms", "gen_ai.tool.duration_ms", "gen_ai.client.operation.duration_ms", "duration_ms"):
+        raw = attrs.get(ms_key)
+        if raw is not None and raw != "":
+            parsed = _safe_opt_int(raw)
+            if parsed is not None:
+                return max(0, parsed)
+    for sec_key in ("gen_ai.client.operation.duration", "gen_ai.client.tool.call.duration"):
+        raw_s = attrs.get(sec_key)
+        if raw_s is not None and raw_s != "":
+            try:
+                return max(0, int(round(float(raw_s) * 1000.0)))
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _extract_otlp_error_code(attrs: Mapping[str, Any]) -> Optional[str]:
+    for k in ("error.code", "error.type"):
+        val = attrs.get(k)
+        if val not in (None, "", 0, False):
+            cleaned = str(val).strip()[:64]
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _resolve_otlp_mcp_override(
+    attrs: Mapping[str, Any],
+    res_attrs: Mapping[str, Any],
+    category: str,
+    mcp_server: Optional[str],
+) -> Tuple[str, Optional[str]]:
+    explicit = (
+        _sanitize_mcp_server_label(attrs.get("mcp.server.name"))
+        or _sanitize_mcp_server_label(attrs.get("antigravity.mcp.server"))
+        or _sanitize_mcp_server_label(res_attrs.get("mcp.server.name"))
+        or _sanitize_mcp_server_label(res_attrs.get("antigravity.mcp.server"))
+    )
+    if explicit:
+        return "mcp", explicit
+    return category, mcp_server
+
+
+def _build_otlp_base_row(
+    res_attrs: Mapping[str, Any],
+    attrs: Mapping[str, Any],
+    *,
+    event_ts: str,
+    trace_id: Optional[str],
+    hierarchy: Dict[str, str],
+    auth_method: str,
+    header_repo: Optional[str],
+    header_project: Optional[str],
+    header_conv: Optional[str],
+    header_wf: Optional[str],
+    header_client_version: Optional[str] = None,
+    header_programming_language: Optional[str] = None,
+    header_client_surface: Optional[str] = None,
+) -> Dict[str, Any]:
+    raw_res_surface = res_attrs.get("antigravity.surface")
+    raw_res_ide = res_attrs.get("antigravity.ide.name")
+    if raw_res_surface or raw_res_ide:
+        client_surface = _normalize_surface(raw_res_surface, raw_res_ide)
+    elif header_client_surface:
+        client_surface = _normalize_surface(header_client_surface)
+    else:
+        client_surface = "antigravity"
+    client_version = (
+        str(res_attrs.get("service.version") or "").strip()[:64]
+        or header_client_version
+        or None
+    )
+    programming_language = (
+        sanitize_programming_language(attrs.get("antigravity.language"))
+        or header_programming_language
+        or None
+    )
+    raw_conv_attr = attrs.get("gen_ai.conversation.id") or attrs.get("session.id")
+    conversation_id = sanitize_conversation_id(raw_conv_attr) or header_conv
+    repo_slug = (
+        sanitize_repo_slug(attrs.get("antigravity.repo"))
+        or sanitize_repo_slug(attrs.get("git.repository.slug"))
+        or sanitize_repo_slug(res_attrs.get("antigravity.repo"))
+        or sanitize_repo_slug(res_attrs.get("git.repository.slug"))
+        or header_repo
+    )
+    project_tag = (
+        sanitize_project_tag(attrs.get("antigravity.project"))
+        or sanitize_project_tag(attrs.get("project.tag"))
+        or sanitize_project_tag(res_attrs.get("antigravity.project"))
+        or sanitize_project_tag(res_attrs.get("project.tag"))
+        or header_project
+    )
+    raw_rec_wf = (
+        attrs.get("antigravity.workflow")
+        or res_attrs.get("antigravity.workflow")
+        or header_wf
+    )
+    workflow_type = normalize_workflow_type(
+        raw_rec_wf,
+        client_surface="ci_workload" if auth_method == "ci_workload" else client_surface,
+    )
+    trajectory_id = str(attrs.get("antigravity.trajectory_id") or "").strip()[:128] or None
+    execution_id = str(attrs.get("antigravity.execution_id") or "").strip()[:128] or None
+    served_model_raw = (
+        attrs.get("gen_ai.response.model")
+        or attrs.get("gen_ai.request.model")
+        or res_attrs.get("gen_ai.response.model")
+        or res_attrs.get("gen_ai.request.model")
+    )
+    served_model = str(served_model_raw or "").strip()[:96] or None
+
+    return {
+        "event_ts": event_ts,
+        "event_id": str(uuid.uuid4()),
+        "telemetry_source": "client_otlp",
+        "request_id": None,
+        "trace_id": trace_id,
+        "conversation_id": conversation_id,
+        "repo_slug": repo_slug,
+        "project_tag": project_tag,
+        "workflow_type": workflow_type,
+        "trajectory_id": trajectory_id,
+        "execution_id": execution_id,
+        "tool_call_id": None,
+        "org_id": hierarchy["org_id"],
+        "bu_id": hierarchy["bu_id"],
+        "team_id": hierarchy["team_id"],
+        "user_id": hierarchy["user_id"],
+        "user_email": hierarchy["user_email"],
+        "client_surface": client_surface,
+        "client_version": client_version,
+        "auth_method": auth_method,
+        "served_model": served_model,
+        "tool_name": None,
+        "tool_category": None,
+        "mcp_server": None,
+        "step_type": None,
+        "status": "DONE",
+        "error_code": None,
+        "duration_ms": _extract_otlp_duration_ms(attrs),
+        "arg_bytes": None,
+        "result_bytes": None,
+        "result_est_tokens": None,
+        "declared_tool_count": None,
+        "tool_schema_est_tokens": None,
+        "attributed_usd": None,
+        "generator_invocations": None,
+        "programming_language": programming_language,
+        "termination_reason": None,
+    }
+
+
 def build_tool_rows_from_otlp_records(
     records: List[Tuple[Dict[str, Any], Dict[str, Any]]],
     *,
@@ -620,112 +855,100 @@ def build_tool_rows_from_otlp_records(
     auth_method: str,
     attribution: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Map Antigravity OTLP operational log records to Plane A `tool_usage_events` rows."""
+    """Map Antigravity & OTel GenAI OTLP operational log records to Plane A `tool_usage_events` rows."""
     header_attr = attribution if isinstance(attribution, Mapping) else {}
     header_repo = sanitize_repo_slug(header_attr.get("repo_slug"))
     header_project = sanitize_project_tag(header_attr.get("project_tag"))
     header_conv = sanitize_conversation_id(header_attr.get("conversation_id"))
     header_wf_raw = str(header_attr.get("workflow_type") or "").strip().lower()
     header_wf = header_wf_raw if header_wf_raw in ALLOWED_WORKFLOW_TYPES else None
+    header_client_version = sanitize_client_version(header_attr.get("client_version"))
+    header_prog_lang = sanitize_programming_language(header_attr.get("programming_language"))
+    header_surface = sanitize_client_surface_header(header_attr.get("client_surface"))
 
     rows: List[Dict[str, Any]] = []
     for res_attrs, rec in records:
-        attrs = rec.get("attributes") or {}
-        event_name = str(attrs.get("event.name") or rec.get("body") or "").strip()
+        rec_attrs = rec.get("attributes") or {}
+        body_kv = rec.get("body_kv")
+        if isinstance(body_kv, dict) and body_kv:
+            attrs = dict(body_kv)
+            attrs.update(rec_attrs)
+        else:
+            attrs = rec_attrs
+        event_name = str(
+            rec.get("event_name")
+            or attrs.get("event.name")
+            or rec.get("body")
+            or ""
+        ).strip()
         if not event_name:
             continue
 
-        client_surface = _normalize_surface(
-            res_attrs.get("antigravity.surface"),
-            res_attrs.get("antigravity.ide.name"),
-        )
-        client_version = str(res_attrs.get("service.version") or "").strip()[:64] or None
         trace_id = str(rec.get("trace_id") or "").strip().lower()[:64] or None
-        raw_conv_attr = attrs.get("gen_ai.conversation.id") or attrs.get("session.id")
-        conversation_id = sanitize_conversation_id(raw_conv_attr) or header_conv
-        repo_slug = (
-            sanitize_repo_slug(attrs.get("antigravity.repo"))
-            or sanitize_repo_slug(attrs.get("git.repository.slug"))
-            or sanitize_repo_slug(res_attrs.get("antigravity.repo"))
-            or sanitize_repo_slug(res_attrs.get("git.repository.slug"))
-            or header_repo
-        )
-        project_tag = (
-            sanitize_project_tag(attrs.get("antigravity.project"))
-            or sanitize_project_tag(attrs.get("project.tag"))
-            or sanitize_project_tag(res_attrs.get("antigravity.project"))
-            or sanitize_project_tag(res_attrs.get("project.tag"))
-            or header_project
-        )
-        raw_rec_wf = (
-            attrs.get("antigravity.workflow")
-            or res_attrs.get("antigravity.workflow")
-            or header_wf
-        )
-        workflow_type = normalize_workflow_type(
-            raw_rec_wf,
-            client_surface="ci_workload" if auth_method == "ci_workload" else client_surface,
-        )
-        trajectory_id = str(attrs.get("antigravity.trajectory_id") or "").strip()[:128] or None
-        execution_id = str(attrs.get("antigravity.execution_id") or "").strip()[:128] or None
         event_ts = _unix_nano_to_iso(rec.get("time_unix_nano"))
         sev_num = int(rec.get("severity_number") or 0)
         sev_text = str(rec.get("severity_text") or "").upper()
         is_sev_err = sev_num >= 17 or sev_text == "ERROR"
 
-        base_row: Dict[str, Any] = {
-            "event_ts": event_ts,
-            "event_id": str(uuid.uuid4()),
-            "telemetry_source": "client_otlp",
-            "request_id": None,
-            "trace_id": trace_id,
-            "conversation_id": conversation_id,
-            "repo_slug": repo_slug,
-            "project_tag": project_tag,
-            "workflow_type": workflow_type,
-            "trajectory_id": trajectory_id,
-            "execution_id": execution_id,
-            "tool_call_id": None,
-            "org_id": hierarchy["org_id"],
-            "bu_id": hierarchy["bu_id"],
-            "team_id": hierarchy["team_id"],
-            "user_id": hierarchy["user_id"],
-            "user_email": hierarchy["user_email"],
-            "client_surface": client_surface,
-            "client_version": client_version,
-            "auth_method": auth_method,
-            "served_model": None,
-            "tool_name": None,
-            "tool_category": None,
-            "mcp_server": None,
-            "step_type": None,
-            "status": "DONE",
-            "error_code": None,
-            "duration_ms": _safe_opt_int(attrs.get("antigravity.duration_ms")),
-            "arg_bytes": None,
-            "result_bytes": None,
-            "result_est_tokens": None,
-            "declared_tool_count": None,
-            "tool_schema_est_tokens": None,
-            "attributed_usd": None,
-            "generator_invocations": None,
-            "programming_language": None,
-            "termination_reason": None,
-        }
+        base_row = _build_otlp_base_row(
+            res_attrs,
+            attrs,
+            event_ts=event_ts,
+            trace_id=trace_id,
+            hierarchy=hierarchy,
+            auth_method=auth_method,
+            header_repo=header_repo,
+            header_project=header_project,
+            header_conv=header_conv,
+            header_wf=header_wf,
+            header_client_version=header_client_version,
+            header_programming_language=header_prog_lang,
+            header_client_surface=header_surface,
+        )
 
-        if event_name == "antigravity.tool.execution":
+        if event_name in _TOOL_EXECUTION_EVENT_NAMES:
             step_type = str(attrs.get("antigravity.step.type") or "").strip()[:96] or None
-            raw_tool = str(attrs.get("gen_ai.tool.name") or "").strip()
+            raw_tool = str(
+                attrs.get("gen_ai.tool.name")
+                or attrs.get("antigravity.tool.name")
+                or attrs.get("tool.name")
+                or ""
+            ).strip()
             if not raw_tool and step_type:
                 raw_tool = step_type.replace("CORTEX_STEP_TYPE_", "").lower()
             tool_name = sanitize_tool_name(raw_tool) or "unknown_tool"
             category, mcp_server = classify_tool_name(tool_name, step_type)
-            err_code_raw = attrs.get("error.code") or attrs.get("error.type")
-            err_code = str(err_code_raw).strip()[:64] if err_code_raw not in (None, "", 0) else None
+            category, mcp_server = _resolve_otlp_mcp_override(attrs, res_attrs, category, mcp_server)
+            err_code = _extract_otlp_error_code(attrs)
+            raw_status = (
+                attrs.get("antigravity.step.status")
+                or attrs.get("gen_ai.tool.status")
+                or attrs.get("status")
+            )
+            arg_bytes = _safe_opt_int(
+                attrs.get("gen_ai.tool.arg_bytes")
+                if attrs.get("gen_ai.tool.arg_bytes") is not None
+                else attrs.get("antigravity.arg_bytes")
+            )
+            result_bytes = _safe_opt_int(
+                attrs.get("gen_ai.tool.result_bytes")
+                if attrs.get("gen_ai.tool.result_bytes") is not None
+                else attrs.get("antigravity.result_bytes")
+            )
+            result_est_tokens = _safe_opt_int(
+                attrs.get("gen_ai.tool.result_est_tokens")
+                if attrs.get("gen_ai.tool.result_est_tokens") is not None
+                else attrs.get("antigravity.result_est_tokens")
+            )
+            if result_est_tokens is None and result_bytes is not None and result_bytes > 0:
+                result_est_tokens = (result_bytes + 3) // 4
             row = dict(base_row)
-            raw_call_id = str(attrs.get("gen_ai.tool.call.id") or "").strip()
+            raw_call_id = str(
+                attrs.get("gen_ai.tool.call.id") or attrs.get("tool.call.id") or ""
+            ).strip()
             if "__thought__" in raw_call_id:
                 raw_call_id = raw_call_id.split("__thought__", 1)[0].strip()
+            inferred_err = is_sev_err or (not raw_status and bool(err_code))
             row.update({
                 "event_kind": "tool_execution",
                 "tool_call_id": raw_call_id[:128] or None,
@@ -733,10 +956,11 @@ def build_tool_rows_from_otlp_records(
                 "tool_category": category,
                 "mcp_server": mcp_server,
                 "step_type": step_type,
-                "status": _normalize_step_status(
-                    attrs.get("antigravity.step.status"), is_error=is_sev_err
-                ),
+                "status": _normalize_step_status(raw_status, is_error=inferred_err),
                 "error_code": err_code,
+                "arg_bytes": arg_bytes,
+                "result_bytes": result_bytes,
+                "result_est_tokens": result_est_tokens,
             })
             rows.append(row)
         elif event_name == "antigravity.execution.completed":
@@ -747,7 +971,7 @@ def build_tool_rows_from_otlp_records(
                 "tool_name": "agent_turn",
                 "tool_category": "planning",
                 "status": "ERROR" if (is_sev_err or (reason and "ERROR" in reason.upper())) else "DONE",
-                "error_code": str(attrs.get("error.type") or "").strip()[:64] or None,
+                "error_code": _extract_otlp_error_code(attrs),
                 "generator_invocations": _safe_opt_int(attrs.get("antigravity.generator_invocations")),
                 "termination_reason": reason,
             })
@@ -757,21 +981,34 @@ def build_tool_rows_from_otlp_records(
             hook_name = sanitize_tool_name(attrs.get("antigravity.hook.name") or "")
             label = f"{hook_type}:{hook_name}" if hook_name else hook_type
             outcome = str(attrs.get("antigravity.hook.outcome") or "").strip()
-            is_denied = sev_num == 13 or sev_text == "WARN"
-            status = "DENIED" if is_denied else _normalize_step_status(outcome, is_error=is_sev_err)
+            is_warn = (13 <= sev_num < 17) or sev_text == "WARN"
+            if outcome:
+                status = _normalize_step_status(outcome, is_error=is_sev_err)
+            elif is_sev_err:
+                status = "ERROR"
+            elif is_warn:
+                status = "DENIED"
+            else:
+                status = "DONE"
             row = dict(base_row)
             row.update({
                 "event_kind": "hook_execution",
                 "tool_name": label[:128],
                 "tool_category": "hook",
                 "status": status,
-                "error_code": str(attrs.get("error.type") or "").strip()[:64] or None,
+                "error_code": _extract_otlp_error_code(attrs),
             })
             rows.append(row)
         elif event_name == "antigravity.command.usage":
             req_source = sanitize_tool_name(attrs.get("antigravity.request_source") or "command")
-            lang = str(attrs.get("antigravity.language") or "").strip()[:64] or None
-            model = str(attrs.get("gen_ai.request.model") or "").strip()[:96] or None
+            lang = (
+                str(attrs.get("antigravity.language") or "").strip()[:64]
+                or base_row.get("programming_language")
+            )
+            model = (
+                str(attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model") or "").strip()[:96]
+                or base_row.get("served_model")
+            )
             row = dict(base_row)
             row.update({
                 "event_kind": "command_usage",
@@ -786,10 +1023,482 @@ def build_tool_rows_from_otlp_records(
     return rows
 
 
+def parse_otlp_metrics_payload(
+    raw_body: bytes,
+    content_type: str,
+    content_encoding: str = "",
+) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Parse OTLP ExportMetricsServiceRequest (JSON or Protobuf when available)."""
+    body = _decompress_and_bound(raw_body, content_encoding)
+    if not body:
+        return []
+
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    datapoints: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+
+    if ct == "application/x-protobuf" or (not ct and body[:1] not in (b"{", b"[")):
+        if metrics_service_pb2 is None:
+            return []
+        msg = metrics_service_pb2.ExportMetricsServiceRequest()
+        try:
+            msg.ParseFromString(body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Malformed OTLP protobuf metrics payload.") from exc
+        for rm in msg.resource_metrics:
+            res_attrs = _attrs_from_proto_list(rm.resource.attributes)
+            for sm in rm.scope_metrics:
+                for m in sm.metrics:
+                    m_name = str(getattr(m, "name", "") or "").strip()
+                    m_unit = str(getattr(m, "unit", "") or "").strip()
+                    data_kind = m.WhichOneof("data") if hasattr(m, "WhichOneof") else None
+                    data_obj = getattr(m, data_kind, None) if data_kind else None
+                    pts = getattr(data_obj, "data_points", None) if data_obj is not None else None
+                    if not pts:
+                        continue
+                    for dp in pts:
+                        if len(datapoints) >= MAX_RECORDS_PER_BATCH:
+                            return datapoints
+                        dp_attrs = _attrs_from_proto_list(dp.attributes)
+                        val: Optional[float] = None
+                        if hasattr(dp, "WhichOneof"):
+                            vk = dp.WhichOneof("value")
+                            if vk == "as_int":
+                                val = float(dp.as_int)
+                            elif vk == "as_double":
+                                val = float(dp.as_double)
+                        dp_sum = getattr(dp, "sum", None) if hasattr(dp, "sum") else None
+                        dp_count = getattr(dp, "count", None) if hasattr(dp, "count") else None
+                        datapoints.append(
+                            (
+                                res_attrs,
+                                {
+                                    "metric_name": m_name,
+                                    "unit": m_unit,
+                                    "time_unix_nano": getattr(dp, "time_unix_nano", 0)
+                                    or getattr(dp, "start_time_unix_nano", 0),
+                                    "attributes": dp_attrs,
+                                    "value": val,
+                                    "sum": float(dp_sum) if dp_sum is not None else None,
+                                    "count": int(dp_count) if dp_count is not None else None,
+                                },
+                            )
+                        )
+        return datapoints
+
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Malformed OTLP JSON metrics payload.") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="OTLP JSON root must be an object.")
+
+    for rm in parsed.get("resourceMetrics") or []:
+        if not isinstance(rm, dict):
+            continue
+        res_attrs = _attrs_from_json_list((rm.get("resource") or {}).get("attributes"))
+        for sm in rm.get("scopeMetrics") or []:
+            if not isinstance(sm, dict):
+                continue
+            for m in sm.get("metrics") or []:
+                if not isinstance(m, dict):
+                    continue
+                m_name = str(m.get("name") or "").strip()
+                m_unit = str(m.get("unit") or "").strip()
+                for container_key in ("sum", "gauge", "histogram", "exponentialHistogram", "summary"):
+                    container = m.get(container_key)
+                    if not isinstance(container, dict):
+                        continue
+                    for dp in container.get("dataPoints") or []:
+                        if not isinstance(dp, dict):
+                            continue
+                        if len(datapoints) >= MAX_RECORDS_PER_BATCH:
+                            return datapoints
+                        dp_attrs = _attrs_from_json_list(dp.get("attributes"))
+                        val: Optional[float] = None
+                        if dp.get("asDouble") is not None:
+                            try:
+                                val = float(dp["asDouble"])
+                            except (TypeError, ValueError):
+                                val = None
+                        elif dp.get("asInt") is not None:
+                            try:
+                                val = float(dp["asInt"])
+                            except (TypeError, ValueError):
+                                val = None
+                        raw_sum = dp.get("sum")
+                        dp_sum: Optional[float] = None
+                        if raw_sum is not None:
+                            try:
+                                dp_sum = float(raw_sum)
+                            except (TypeError, ValueError):
+                                dp_sum = None
+                        datapoints.append(
+                            (
+                                res_attrs,
+                                {
+                                    "metric_name": m_name,
+                                    "unit": m_unit,
+                                    "time_unix_nano": dp.get("timeUnixNano") or dp.get("startTimeUnixNano"),
+                                    "attributes": dp_attrs,
+                                    "value": val,
+                                    "sum": dp_sum,
+                                    "count": _safe_opt_int(dp.get("count")),
+                                },
+                            )
+                        )
+    return datapoints
+
+
+def build_tool_rows_from_otlp_metrics(
+    datapoints: List[Tuple[Dict[str, Any], Dict[str, Any]]],
+    *,
+    hierarchy: Dict[str, str],
+    auth_method: str,
+    attribution: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract tool usage rows from OTLP `gen_ai.client.tool.call*` / `antigravity.tool.*` metric datapoints."""
+    header_attr = attribution if isinstance(attribution, Mapping) else {}
+    header_repo = sanitize_repo_slug(header_attr.get("repo_slug"))
+    header_project = sanitize_project_tag(header_attr.get("project_tag"))
+    header_conv = sanitize_conversation_id(header_attr.get("conversation_id"))
+    header_wf_raw = str(header_attr.get("workflow_type") or "").strip().lower()
+    header_wf = header_wf_raw if header_wf_raw in ALLOWED_WORKFLOW_TYPES else None
+    header_client_version = sanitize_client_version(header_attr.get("client_version"))
+    header_prog_lang = sanitize_programming_language(header_attr.get("programming_language"))
+    header_surface = sanitize_client_surface_header(header_attr.get("client_surface"))
+
+    rows: List[Dict[str, Any]] = []
+    for res_attrs, dp in datapoints:
+        m_name = str(dp.get("metric_name") or "").strip()
+        m_lower = m_name.lower()
+        if not (
+            m_lower.startswith("gen_ai.client.tool.call")
+            or m_lower.startswith("antigravity.tool.")
+            or m_lower == "gen_ai.tool.call"
+        ):
+            continue
+        attrs = dp.get("attributes") or {}
+        raw_tool = str(
+            attrs.get("gen_ai.tool.name")
+            or attrs.get("antigravity.tool.name")
+            or attrs.get("tool.name")
+            or ""
+        ).strip()
+        tool_name = sanitize_tool_name(raw_tool)
+        if not tool_name:
+            continue
+
+        step_type = str(attrs.get("antigravity.step.type") or "").strip()[:96] or None
+        category, mcp_server = classify_tool_name(tool_name, step_type)
+        category, mcp_server = _resolve_otlp_mcp_override(attrs, res_attrs, category, mcp_server)
+        err_code = _extract_otlp_error_code(attrs)
+        raw_status = (
+            attrs.get("antigravity.step.status")
+            or attrs.get("gen_ai.tool.status")
+            or attrs.get("status")
+        )
+        duration_ms = _extract_otlp_duration_ms(attrs)
+        if duration_ms is None and "duration" in m_lower:
+            unit = str(dp.get("unit") or "").strip().lower()
+            is_ms = unit == "ms"
+            dp_sum = dp.get("sum")
+            dp_count = dp.get("count")
+            dp_val = dp.get("value")
+            if dp_sum is not None and dp_count and dp_count > 0:
+                avg = float(dp_sum) / float(dp_count)
+                duration_ms = max(0, int(round(avg if is_ms else avg * 1000.0)))
+            elif dp_val is not None:
+                duration_ms = max(0, int(round(float(dp_val) if is_ms else float(dp_val) * 1000.0)))
+
+        base_row = _build_otlp_base_row(
+            res_attrs,
+            attrs,
+            event_ts=_unix_nano_to_iso(dp.get("time_unix_nano")),
+            trace_id=None,
+            hierarchy=hierarchy,
+            auth_method=auth_method,
+            header_repo=header_repo,
+            header_project=header_project,
+            header_conv=header_conv,
+            header_wf=header_wf,
+            header_client_version=header_client_version,
+            header_programming_language=header_prog_lang,
+            header_client_surface=header_surface,
+        )
+        raw_call_id = str(attrs.get("gen_ai.tool.call.id") or attrs.get("tool.call.id") or "").strip()
+        if "__thought__" in raw_call_id:
+            raw_call_id = raw_call_id.split("__thought__", 1)[0].strip()
+        base_row.update({
+            "event_kind": "tool_execution",
+            "tool_call_id": raw_call_id[:128] or None,
+            "tool_name": tool_name,
+            "tool_category": category,
+            "mcp_server": mcp_server,
+            "step_type": step_type,
+            "status": _normalize_step_status(raw_status, is_error=(not raw_status and bool(err_code))),
+            "error_code": err_code,
+            "duration_ms": duration_ms,
+        })
+        rows.append(base_row)
+    return rows
+
+
+def parse_otlp_traces_payload(
+    raw_body: bytes,
+    content_type: str,
+    content_encoding: str = "",
+) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[Dict[str, Any]]]:
+    """Parse OTLP ExportTraceServiceRequest into `(spans_list, parsed_json_dict_or_none)`."""
+    body = _decompress_and_bound(raw_body, content_encoding)
+    if not body:
+        return [], None
+
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    spans: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+
+    if ct == "application/x-protobuf" or (not ct and body[:1] not in (b"{", b"[")):
+        if trace_service_pb2 is None:
+            return [], None
+        msg = trace_service_pb2.ExportTraceServiceRequest()
+        try:
+            msg.ParseFromString(body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Malformed OTLP protobuf traces payload.") from exc
+        for rs in msg.resource_spans:
+            res_attrs = _attrs_from_proto_list(rs.resource.attributes)
+            for ss in rs.scope_spans:
+                for sp in ss.spans:
+                    if len(spans) >= MAX_RECORDS_PER_BATCH:
+                        return spans, None
+                    sp_status = getattr(sp, "status", None)
+                    spans.append(
+                        (
+                            res_attrs,
+                            {
+                                "name": str(getattr(sp, "name", "") or "").strip(),
+                                "trace_id": sp.trace_id.hex() if getattr(sp, "trace_id", None) else "",
+                                "span_id": sp.span_id.hex() if getattr(sp, "span_id", None) else "",
+                                "start_time_unix_nano": getattr(sp, "start_time_unix_nano", 0),
+                                "end_time_unix_nano": getattr(sp, "end_time_unix_nano", 0),
+                                "status_code": getattr(sp_status, "code", 0) if sp_status is not None else 0,
+                                "status_message": str(getattr(sp_status, "message", "") or "")
+                                if sp_status is not None
+                                else "",
+                                "attributes": _attrs_from_proto_list(sp.attributes),
+                            },
+                        )
+                    )
+        return spans, None
+
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Malformed OTLP JSON traces payload.") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="OTLP JSON root must be an object.")
+
+    for rs in parsed.get("resourceSpans") or []:
+        if not isinstance(rs, dict):
+            continue
+        res_attrs = _attrs_from_json_list((rs.get("resource") or {}).get("attributes"))
+        for ss in rs.get("scopeSpans") or []:
+            if not isinstance(ss, dict):
+                continue
+            for sp in ss.get("spans") or []:
+                if not isinstance(sp, dict):
+                    continue
+                if len(spans) >= MAX_RECORDS_PER_BATCH:
+                    return spans, parsed
+                st_obj = sp.get("status") if isinstance(sp.get("status"), dict) else {}
+                spans.append(
+                    (
+                        res_attrs,
+                        {
+                            "name": str(sp.get("name") or "").strip(),
+                            "trace_id": str(sp.get("traceId") or "").strip().lower(),
+                            "span_id": str(sp.get("spanId") or "").strip().lower(),
+                            "start_time_unix_nano": sp.get("startTimeUnixNano"),
+                            "end_time_unix_nano": sp.get("endTimeUnixNano"),
+                            "status_code": st_obj.get("code", 0),
+                            "status_message": str(st_obj.get("message") or ""),
+                            "attributes": _attrs_from_json_list(sp.get("attributes")),
+                        },
+                    )
+                )
+    return spans, parsed
+
+
+def sanitize_otlp_traces_json(parsed: Dict[str, Any]) -> bytes:
+    """Strip spoofable client-supplied `enduser.id` / user email attributes before forwarding JSON traces."""
+    def _filter_attrs(items: Any) -> Any:
+        if not isinstance(items, list):
+            return items
+        return [
+            kv
+            for kv in items
+            if not (
+                isinstance(kv, dict)
+                and str(kv.get("key") or "").strip().lower() in _SPOOFABLE_TRACE_USER_ATTR_KEYS
+            )
+        ]
+
+    for rs in parsed.get("resourceSpans") or []:
+        if not isinstance(rs, dict):
+            continue
+        res = rs.get("resource")
+        if isinstance(res, dict) and "attributes" in res:
+            res["attributes"] = _filter_attrs(res.get("attributes"))
+        for ss in rs.get("scopeSpans") or []:
+            if not isinstance(ss, dict):
+                continue
+            for sp in ss.get("spans") or []:
+                if not isinstance(sp, dict):
+                    continue
+                if "attributes" in sp:
+                    sp["attributes"] = _filter_attrs(sp.get("attributes"))
+                for ev in sp.get("events") or []:
+                    if isinstance(ev, dict) and "attributes" in ev:
+                        ev["attributes"] = _filter_attrs(ev.get("attributes"))
+    return json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+
+
+def build_tool_rows_from_otlp_spans(
+    spans: List[Tuple[Dict[str, Any], Dict[str, Any]]],
+    *,
+    hierarchy: Dict[str, str],
+    auth_method: str,
+    attribution: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Map OTLP tool spans (`execute_tool`, `antigravity.tool.*`, `gen_ai.tool.name`) to `tool_usage_events` rows."""
+    header_attr = attribution if isinstance(attribution, Mapping) else {}
+    header_repo = sanitize_repo_slug(header_attr.get("repo_slug"))
+    header_project = sanitize_project_tag(header_attr.get("project_tag"))
+    header_conv = sanitize_conversation_id(header_attr.get("conversation_id"))
+    header_wf_raw = str(header_attr.get("workflow_type") or "").strip().lower()
+    header_wf = header_wf_raw if header_wf_raw in ALLOWED_WORKFLOW_TYPES else None
+    header_client_version = sanitize_client_version(header_attr.get("client_version"))
+    header_prog_lang = sanitize_programming_language(header_attr.get("programming_language"))
+    header_surface = sanitize_client_surface_header(header_attr.get("client_surface"))
+
+    rows: List[Dict[str, Any]] = []
+    for res_attrs, sp in spans:
+        span_name = str(sp.get("name") or "").strip()
+        span_lower = span_name.lower()
+        attrs = sp.get("attributes") or {}
+        op_name = str(attrs.get("gen_ai.operation.name") or "").strip().lower()
+        has_tool_attr = bool(attrs.get("gen_ai.tool.name") or attrs.get("antigravity.tool.name"))
+        matches_span = (
+            has_tool_attr
+            or op_name == "execute_tool"
+            or span_lower == "execute_tool"
+            or span_lower.startswith("execute_tool ")
+            or span_lower.startswith("antigravity.tool.")
+            or span_lower in _TOOL_EXECUTION_EVENT_NAMES
+        )
+        if not matches_span:
+            continue
+
+        raw_tool = str(
+            attrs.get("gen_ai.tool.name")
+            or attrs.get("antigravity.tool.name")
+            or attrs.get("tool.name")
+            or ""
+        ).strip()
+        if not raw_tool:
+            if span_lower.startswith("execute_tool "):
+                raw_tool = span_name[len("execute_tool ") :].strip()
+            elif span_lower.startswith("antigravity.tool."):
+                suffix = span_name[len("antigravity.tool.") :].strip()
+                if suffix and suffix.lower() != "execution":
+                    raw_tool = suffix
+        tool_name = sanitize_tool_name(raw_tool) or "unknown_tool"
+        step_type = str(attrs.get("antigravity.step.type") or "").strip()[:96] or None
+        category, mcp_server = classify_tool_name(tool_name, step_type)
+        category, mcp_server = _resolve_otlp_mcp_override(attrs, res_attrs, category, mcp_server)
+        err_code = _extract_otlp_error_code(attrs)
+
+        st_code = sp.get("status_code")
+        is_span_err = (
+            st_code == 2
+            or str(st_code or "").strip().upper() in ("2", "ERROR", "STATUS_CODE_ERROR")
+        )
+        raw_status = (
+            attrs.get("antigravity.step.status")
+            or attrs.get("gen_ai.tool.status")
+            or attrs.get("status")
+        )
+        duration_ms = _extract_otlp_duration_ms(attrs)
+        if duration_ms is None:
+            start_ns = _safe_opt_int(sp.get("start_time_unix_nano"))
+            end_ns = _safe_opt_int(sp.get("end_time_unix_nano"))
+            if start_ns is not None and end_ns is not None and end_ns >= start_ns:
+                duration_ms = (end_ns - start_ns) // 1_000_000
+
+        arg_bytes = _safe_opt_int(
+            attrs.get("gen_ai.tool.arg_bytes")
+            if attrs.get("gen_ai.tool.arg_bytes") is not None
+            else attrs.get("antigravity.arg_bytes")
+        )
+        result_bytes = _safe_opt_int(
+            attrs.get("gen_ai.tool.result_bytes")
+            if attrs.get("gen_ai.tool.result_bytes") is not None
+            else attrs.get("antigravity.result_bytes")
+        )
+        result_est_tokens = _safe_opt_int(
+            attrs.get("gen_ai.tool.result_est_tokens")
+            if attrs.get("gen_ai.tool.result_est_tokens") is not None
+            else attrs.get("antigravity.result_est_tokens")
+        )
+        if result_est_tokens is None and result_bytes is not None and result_bytes > 0:
+            result_est_tokens = (result_bytes + 3) // 4
+
+        trace_id = str(sp.get("trace_id") or "").strip().lower()[:64] or None
+        event_ts = _unix_nano_to_iso(sp.get("end_time_unix_nano") or sp.get("start_time_unix_nano"))
+        base_row = _build_otlp_base_row(
+            res_attrs,
+            attrs,
+            event_ts=event_ts,
+            trace_id=trace_id,
+            hierarchy=hierarchy,
+            auth_method=auth_method,
+            header_repo=header_repo,
+            header_project=header_project,
+            header_conv=header_conv,
+            header_wf=header_wf,
+            header_client_version=header_client_version,
+            header_programming_language=header_prog_lang,
+            header_client_surface=header_surface,
+        )
+        raw_call_id = str(attrs.get("gen_ai.tool.call.id") or attrs.get("tool.call.id") or "").strip()
+        if "__thought__" in raw_call_id:
+            raw_call_id = raw_call_id.split("__thought__", 1)[0].strip()
+        base_row.update({
+            "event_kind": "tool_execution",
+            "tool_call_id": raw_call_id[:128] or None,
+            "tool_name": tool_name,
+            "tool_category": category,
+            "mcp_server": mcp_server,
+            "step_type": step_type,
+            "status": _normalize_step_status(
+                raw_status, is_error=is_span_err or (not raw_status and bool(err_code))
+            ),
+            "error_code": err_code,
+            "duration_ms": duration_ms,
+            "arg_bytes": arg_bytes,
+            "result_bytes": result_bytes,
+            "result_est_tokens": result_est_tokens,
+        })
+        rows.append(base_row)
+    return rows
+
+
 def _extract_bearer_token(request: Request) -> str:
     auth_hdr = (request.headers.get("authorization") or "").strip()
-    if auth_hdr.lower().startswith("bearer "):
+    auth_lower = auth_hdr.lower()
+    if auth_lower.startswith("bearer "):
         return auth_hdr[7:].strip()
+    if auth_lower.startswith("dpop "):
+        return auth_hdr[5:].strip()
     for alt in ("x-api-key", "x-goog-api-key", "api-key"):
         val = (request.headers.get(alt) or "").strip()
         if val:
@@ -1032,18 +1741,108 @@ def resolve_bq_tool_usage_table() -> str:
     return ""
 
 
+def _relay_local_telemetry_batch_sync(
+    *,
+    finops_events: Optional[List[Dict[str, Any]]] = None,
+    tool_usage_events: Optional[List[Dict[str, Any]]] = None,
+    timeout_sec: float = 3.0,
+) -> Tuple[int, int]:
+    """Post a signed HMAC batch to `<CONTROL_PLANE_INTERNAL_URL>/api/v1/internal/telemetry/ingest`.
+
+    Used ONLY as a local/non-BQ fallback when BigQuery tables are not configured.
+    Non-fatal on failure; returns `(persisted_finops_count, persisted_tool_count)`.
+    """
+    base_url = (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip().rstrip("/")
+    if not base_url:
+        return 0, 0
+    payload: Dict[str, Any] = {}
+    finops_list = list(finops_events or [])[:MAX_RECORDS_PER_BATCH]
+    tools_list = list(tool_usage_events or [])[:MAX_RECORDS_PER_BATCH]
+    if finops_list:
+        payload["finopsEvents"] = finops_list
+    if tools_list:
+        payload["toolUsageEvents"] = tools_list
+    if not payload:
+        return 0, 0
+
+    relay_secret = _resolve_broker_relay_secret()
+    if not relay_secret:
+        logger.debug("Skipping local Control Plane telemetry relay: relay secret not configured")
+        return 0, 0
+
+    url = f"{base_url}/api/v1/internal/telemetry/ingest"
+    headers = {
+        "Content-Type": "application/json",
+        RELAY_SECRET_HEADER: relay_secret,
+    }
+    try:
+        eff_timeout = float(os.getenv("TELEMETRY_RELAY_TIMEOUT_SEC", str(timeout_sec)))
+    except ValueError:
+        eff_timeout = timeout_sec
+    eff_timeout = max(0.5, min(10.0, eff_timeout))
+
+    try:
+        body_data: Any = None
+        status_code = 0
+        if httpx is not None:
+            resp = httpx.post(url, json=payload, headers=headers, timeout=eff_timeout)
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if 200 <= status_code < 300:
+                try:
+                    body_data = resp.json()
+                except Exception:
+                    body_data = None
+        else:
+            import urllib.request
+
+            raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            req = urllib.request.Request(url, data=raw_bytes, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:  # noqa: S310
+                status_code = int(getattr(resp, "status", 200) or 200)
+                if 200 <= status_code < 300:
+                    raw_text = resp.read().decode("utf-8", errors="replace").strip()
+                    if raw_text:
+                        try:
+                            body_data = json.loads(raw_text)
+                        except Exception:
+                            body_data = None
+        if not (200 <= status_code < 300):
+            logger.warning(
+                "Non-fatal local Control Plane telemetry relay returned HTTP %s",
+                status_code,
+            )
+            return 0, 0
+        if isinstance(body_data, dict):
+            persisted_finops = _safe_opt_int(body_data.get("persistedFinopsEvents"))
+            persisted_tools = _safe_opt_int(body_data.get("persistedToolUsageEvents"))
+            return (
+                persisted_finops if persisted_finops is not None else len(finops_list),
+                persisted_tools if persisted_tools is not None else len(tools_list),
+            )
+        return len(finops_list), len(tools_list)
+    except Exception as exc:
+        logger.warning("Non-fatal local Control Plane telemetry relay failed: %s", exc)
+        return 0, 0
+
+
 class OtlpToolIngestSink:
     """Streams parsed OTLP tool usage rows into BigQuery Plane A (`ag_finops.tool_usage_events`)."""
 
     def __init__(self, bq_client: Any = None, table_fqn: Optional[str] = None) -> None:
+        self._explicit_table = table_fqn is not None
         self._table_fqn = (
             table_fqn if table_fqn is not None else resolve_bq_tool_usage_table()
         )
         self._bq_client = bq_client
         self._trace_client: Any = None
 
+    def _effective_table(self) -> str:
+        if self._explicit_table:
+            return self._table_fqn
+        return self._table_fqn or resolve_bq_tool_usage_table()
+
     def is_configured(self) -> bool:
-        table = self._table_fqn or resolve_bq_tool_usage_table()
+        table = self._effective_table()
         if not table:
             return False
         return self._bq_client is not None or bigquery is not None
@@ -1051,7 +1850,8 @@ class OtlpToolIngestSink:
     def _get_bq_client(self) -> Any:
         if self._bq_client is not None:
             return self._bq_client
-        if bigquery is None or not self._table_fqn:
+        table = self._effective_table()
+        if bigquery is None or not table:
             return None
         self._bq_client = bigquery.Client()
         return self._bq_client
@@ -1059,15 +1859,21 @@ class OtlpToolIngestSink:
     def insert_rows_sync(self, rows: List[Dict[str, Any]]) -> int:
         if not rows:
             return 0
-        table = self._table_fqn or resolve_bq_tool_usage_table()
-        client = self._get_bq_client()
-        if not client or not table:
-            return 0
-        errors = client.insert_rows_json(table, rows)
-        if errors:
-            logger.warning("BigQuery tool_usage_events insert errors: %s", errors[:3])
-            return max(0, len(rows) - len(errors))
-        return len(rows)
+        table = self._effective_table()
+        if table:
+            client = self._get_bq_client()
+            if not client:
+                return 0
+            errors = client.insert_rows_json(table, rows)
+            if errors:
+                logger.warning("BigQuery tool_usage_events insert errors: %s", errors[:3])
+                return max(0, len(rows) - len(errors))
+            return len(rows)
+        # Local non-BQ fallback: ONLY when BQ_TOOL_USAGE_TABLE is unset and CONTROL_PLANE_INTERNAL_URL is set
+        if (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip():
+            _, persisted_tools = _relay_local_telemetry_batch_sync(tool_usage_events=rows)
+            return persisted_tools
+        return 0
 
     async def forward_traces_to_sidecar(
         self,
@@ -1272,6 +2078,49 @@ def build_otel_router(
                 "persistedRows": accepted,
             }
 
+    @router.post("/v1/metrics")
+    async def ingest_otlp_metrics(request: Request) -> Any:
+        await _enforce_endpoint_rate_limit(
+            request,
+            bucket_prefix="otel",
+            limit_per_min=OTEL_INGEST_RATE_LIMIT_PER_MIN,
+            counter_slot="_otel_rate_counter",
+        )
+        sem = _get_loop_semaphore("_otel_concurrency_sem", OTEL_INGEST_MAX_CONCURRENCY)
+        async with sem:
+            hierarchy, auth_method = await active_auth(request)
+            _check_content_length_bound(request, MAX_OTLP_BODY_BYTES, "OTLP")
+            raw_body = await _read_relay_body(request, MAX_OTLP_BODY_BYTES)
+            if raw_body is None:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"OTLP payload exceeds {MAX_OTLP_BODY_BYTES} bytes limit.",
+                )
+            ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            datapoints = parse_otlp_metrics_payload(
+                raw_body,
+                request.headers.get("content-type", ""),
+                request.headers.get("content-encoding", ""),
+            )
+            header_attribution = extract_attribution_from_headers(request.headers)
+            rows = build_tool_rows_from_otlp_metrics(
+                datapoints,
+                hierarchy=hierarchy,
+                auth_method=auth_method,
+                attribution=header_attribution,
+            )
+            if rows:
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(
+                        None, lambda: active_sink.insert_rows_sync(rows)
+                    )
+                except Exception as exc:
+                    logger.warning("Non-fatal OTLP metrics tool row insert failed: %s", exc)
+            if ct == "application/x-protobuf" and Response is not None:
+                return Response(content=b"", status_code=200, media_type="application/x-protobuf")
+            return {}
+
     @router.post("/v1/traces")
     async def ingest_otlp_traces(request: Request) -> Any:
         await _enforce_endpoint_rate_limit(
@@ -1282,7 +2131,7 @@ def build_otel_router(
         )
         sem = _get_loop_semaphore("_otel_concurrency_sem", OTEL_INGEST_MAX_CONCURRENCY)
         async with sem:
-            await active_auth(request)
+            hierarchy, auth_method = await active_auth(request)
             _check_content_length_bound(request, MAX_OTLP_BODY_BYTES, "OTLP")
             raw_body = await _read_relay_body(request, MAX_OTLP_BODY_BYTES)
             if raw_body is None:
@@ -1291,16 +2140,42 @@ def build_otel_router(
                     detail=f"OTLP payload exceeds {MAX_OTLP_BODY_BYTES} bytes limit.",
                 )
             ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-            # Validate payload bounds and optional gzip integrity before forwarding
-            _decompress_and_bound(raw_body, request.headers.get("content-encoding", ""))
             content_type_hdr = request.headers.get("content-type", "")
             content_encoding_hdr = request.headers.get("content-encoding", "")
+            spans, parsed_json = parse_otlp_traces_payload(
+                raw_body, content_type_hdr, content_encoding_hdr
+            )
+            if spans:
+                header_attribution = extract_attribution_from_headers(request.headers)
+                span_rows = build_tool_rows_from_otlp_spans(
+                    spans,
+                    hierarchy=hierarchy,
+                    auth_method=auth_method,
+                    attribution=header_attribution,
+                )
+                if span_rows:
+                    loop = asyncio.get_running_loop()
+                    try:
+                        await loop.run_in_executor(
+                            None, lambda: active_sink.insert_rows_sync(span_rows)
+                        )
+                    except Exception as exc:
+                        logger.warning("Non-fatal OTLP trace tool row insert failed: %s", exc)
+
+            forward_body = raw_body
+            forward_ct = content_type_hdr
+            forward_ce = content_encoding_hdr
+            if parsed_json is not None:
+                forward_body = sanitize_otlp_traces_json(parsed_json)
+                forward_ct = "application/json"
+                forward_ce = ""
+
             fwd_sem = _get_loop_semaphore("_trace_forward_sem", TRACE_FORWARD_MAX_CONCURRENCY)
 
             async def _bounded_forward() -> None:
                 async with fwd_sem:
                     await active_sink.forward_traces_to_sidecar(
-                        raw_body, content_type_hdr, content_encoding_hdr
+                        forward_body, forward_ct, forward_ce
                     )
 
             task = asyncio.create_task(_bounded_forward(), name="agy-otel-trace-forward")
@@ -5263,7 +6138,7 @@ def try_register_routes() -> bool:
     if "/agy-otel/v1/logs" not in existing_paths:
         app.include_router(build_otel_router())
         logger.info(
-            "Registered Antigravity OTLP telemetry routes: POST /agy-otel/v1/logs, POST /agy-otel/v1/traces"
+            "Registered Antigravity OTLP telemetry routes: POST /agy-otel/v1/logs, POST /agy-otel/v1/metrics, POST /agy-otel/v1/traces"
         )
     if "/agy-broker/jwks.json" not in existing_paths:
         app.include_router(build_broker_relay_router())

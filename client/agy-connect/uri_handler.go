@@ -41,6 +41,8 @@ type enrollURIFlags struct {
 	Yes                    bool
 	NoService              bool
 	NoOtel                 bool
+	ExportStandardOtel     bool
+	NoAttribution          bool
 	Port                   int
 	AllowInsecureLocalhost bool
 	DeviceName             string
@@ -420,6 +422,8 @@ func parseEnrollURIArgs(args []string) (*enrollURIFlags, bool, error) {
 	yes := fs.Bool("yes", false, "Skip interactive host confirmation prompt")
 	noService := fs.Bool("no-service", false, "Do not install or start the user background service")
 	noOtel := fs.Bool("no-otel", false, "Skip configuring OTLP client telemetry env vars in gateway.env")
+	exportStandardOtel := fs.Bool("export-standard-otel", false, "Also export standard OTEL_EXPORTER_OTLP_* env vars alongside ANTIGRAVITY_OTEL_EXPORTER_OTLP_*")
+	noAttribution := fs.Bool("no-attribution", false, "Disable automatic X-AGY-* attribution headers")
 	port := fs.Int("port", DefaultListenPort, "Local loopback proxy port (127.0.0.1:<port>)")
 	allowInsecureLocalhost := fs.Bool("allow-insecure-localhost", false, "Allow http:// URLs strictly for localhost or 127.0.0.1 (testing only)")
 	deviceName := fs.String("device-name", "", "Optional device display name override (defaults to hostname)")
@@ -447,6 +451,8 @@ func parseEnrollURIArgs(args []string) (*enrollURIFlags, bool, error) {
 		Yes:                    *yes,
 		NoService:              *noService,
 		NoOtel:                 *noOtel,
+		ExportStandardOtel:     *exportStandardOtel,
+		NoAttribution:          *noAttribution,
 		Port:                   *port,
 		AllowInsecureLocalhost: *allowInsecureLocalhost,
 		DeviceName:             strings.TrimSpace(*deviceName),
@@ -493,6 +499,8 @@ func cmdEnrollURI(args []string) error {
 		NoBrowser:              true,
 		NoService:              opts.NoService,
 		NoOtel:                 opts.NoOtel,
+		ExportStandardOtel:     opts.ExportStandardOtel,
+		NoAttribution:          opts.NoAttribution,
 		DeviceName:             opts.DeviceName,
 		PinnedHostsCSV:         PinnedBrokerHosts,
 		AllowInsecureLocalhost: opts.AllowInsecureLocalhost,

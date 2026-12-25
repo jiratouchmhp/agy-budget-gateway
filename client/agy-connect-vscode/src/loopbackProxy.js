@@ -11,6 +11,7 @@ const {
   createUsageTracker,
   extractRequestedModelFromPath,
   isInferenceRequest,
+  isOtlpPath,
 } = require('./usageTracker');
 const { createOutboundRequest } = require('./netTransport');
 
@@ -32,6 +33,21 @@ const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
 const DEFAULT_PERMANENT_ERROR_BACKOFF_MS = 60 * 1000; // 60 seconds
 const LOCAL_SECRET_HEADER = 'x-agy-local-secret';
 const MIN_CLIENT_VERSION_HEADER = 'x-agy-min-client-version';
+const BARE_OTLP_PATH_REWRITES = Object.freeze({
+  'v1/logs': 'agy-otel/v1/logs',
+  'v1/traces': 'agy-otel/v1/traces',
+  'v1/metrics': 'agy-otel/v1/metrics',
+});
+const ANTIGRAVITY_UA_INDICATOR_RE = /antigravity|agy|jetski|google-genai|gl-go/i;
+const ATTRIBUTION_HEADER_NAMES = Object.freeze([
+  'X-AGY-Repo',
+  'X-AGY-Project',
+  'X-AGY-Workflow',
+  'X-AGY-Client-Surface',
+  'X-AGY-Programming-Language',
+  'X-AGY-Conversation-Id',
+]);
+const HEADER_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 const PERMANENT_REFRESH_ERRORS = Object.freeze({
   DEVICE_REVOKED: Object.freeze({
@@ -479,6 +495,97 @@ function hasPathTraversal(rawPath) {
 }
 
 /**
+ * Rewrites bare OTLP paths (`/v1/logs`, `/v1/traces`, `/v1/metrics`) to `/agy-otel/v1/*`
+ * before upstream forwarding and DPoP `htu` signing.
+ * @param {string} cleanPath
+ * @returns {string}
+ */
+function rewriteUpstreamProxyPath(cleanPath) {
+  const normalized = String(cleanPath || '').replace(/^\/+/, '');
+  const lookupKey = normalized.replace(/\/+$/, '').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(BARE_OTLP_PATH_REWRITES, lookupKey)) {
+    return BARE_OTLP_PATH_REWRITES[lookupKey];
+  }
+  return normalized;
+}
+
+/**
+ * Ensures `/agy-otel/*` requests carry a recognized Antigravity User-Agent indicator
+ * (`antigravity|agy|jetski|google-genai|gl-go`) so strict client enforcement never 403s
+ * OTLP pushes.
+ * @param {Record<string, string | string[]>} headers
+ * @param {string} [clientVersion=DEFAULT_CLIENT_VERSION]
+ */
+function ensureOtlpUserAgent(headers, clientVersion = DEFAULT_CLIENT_VERSION) {
+  let existingKey = null;
+  let existingVal = '';
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'user-agent') {
+      existingKey = k;
+      const raw = Array.isArray(v) ? v[0] : v;
+      existingVal = typeof raw === 'string' ? raw.trim() : '';
+      break;
+    }
+  }
+  if (existingVal && ANTIGRAVITY_UA_INDICATOR_RE.test(existingVal)) {
+    return headers;
+  }
+  const ver =
+    typeof clientVersion === 'string' && clientVersion.trim()
+      ? clientVersion.trim()
+      : DEFAULT_CLIENT_VERSION;
+  const suffix = `agy-connect-vscode/${ver} (antigravity-otlp)`;
+  if (existingKey && existingKey !== 'User-Agent') {
+    delete headers[existingKey];
+  }
+  headers['User-Agent'] = existingVal ? `${existingVal} ${suffix}` : suffix;
+  return headers;
+}
+
+/**
+ * Injects sanitized workspace attribution headers ONLY when the caller did not already provide them.
+ * @param {Record<string, string | string[]>} upstreamHeaders
+ * @param {Record<string, string> | null | undefined} attributionHeaders
+ */
+function applyAttributionHeaders(upstreamHeaders, attributionHeaders) {
+  if (!attributionHeaders || typeof attributionHeaders !== 'object') {
+    return upstreamHeaders;
+  }
+
+  const existingLower = new Set();
+  for (const [k, v] of Object.entries(upstreamHeaders)) {
+    const raw = Array.isArray(v) ? v[0] : v;
+    if (typeof raw === 'string' && raw.trim()) {
+      existingLower.add(k.toLowerCase());
+    }
+  }
+
+  const providedByLower = new Map();
+  for (const [k, v] of Object.entries(attributionHeaders)) {
+    if (typeof v === 'string' && v.trim() && !HEADER_CONTROL_CHAR_RE.test(v)) {
+      providedByLower.set(k.toLowerCase(), v.trim());
+    }
+  }
+
+  for (const canonicalName of ATTRIBUTION_HEADER_NAMES) {
+    const lk = canonicalName.toLowerCase();
+    if (existingLower.has(lk)) {
+      continue;
+    }
+    if (lk === 'x-agy-conversation-id' && existingLower.has('x-agy-session-id')) {
+      continue;
+    }
+    const candidate = providedByLower.get(lk);
+    if (candidate) {
+      upstreamHeaders[canonicalName] = candidate;
+      existingLower.add(lk);
+    }
+  }
+
+  return upstreamHeaders;
+}
+
+/**
  * Enforces allowed Antigravity inference and OTLP telemetry path prefixes.
  * @param {string} cleanPath
  * @returns {boolean}
@@ -717,6 +824,7 @@ class LoopbackProxy {
       typeof options.onUpgradeRequired === 'function' ? options.onUpgradeRequired : null;
     this._onUpstreamAlert =
       typeof options.onUpstreamAlert === 'function' ? options.onUpstreamAlert : null;
+    this._attributionProvider = options.attributionProvider || null;
     this._caCertPath = options.caCertPath || null;
     this._adminSettingsPaths = Array.isArray(options.adminSettingsPaths)
       ? options.adminSettingsPaths
@@ -1371,6 +1479,9 @@ class LoopbackProxy {
       return;
     }
 
+    const upstreamCleanPath = rewriteUpstreamProxyPath(cleanPath);
+    const isOtlpRequest = isOtlpPath(upstreamCleanPath);
+
     // 8. Validate Content-Length before streaming
     const contentLengthHeader = req.headers['content-length'];
     if (contentLengthHeader !== undefined) {
@@ -1420,7 +1531,7 @@ class LoopbackProxy {
 
     // 10. Build upstream target URL & forward with fresh per-request ES256 DPoP proof (`ath`).
     //     For idempotent GET/HEAD calls, retry once after HTTP 401 token invalidation/refresh.
-    const targetWithoutQuery = `${this._gatewayUrl}/${cleanPath}`;
+    const targetWithoutQuery = `${this._gatewayUrl}/${upstreamCleanPath}`;
     const targetUrl = rawQueryPart ? `${targetWithoutQuery}?${rawQueryPart}` : targetWithoutQuery;
 
     let parsedTarget;
@@ -1434,7 +1545,24 @@ class LoopbackProxy {
     const method = (req.method || 'POST').toUpperCase();
     const isIdempotentRead = method === 'GET' || method === 'HEAD';
     const requestStartedAtMs = this._nowFn();
-    const requestedModelHint = extractRequestedModelFromPath(cleanPath);
+    const requestedModelHint = extractRequestedModelFromPath(upstreamCleanPath);
+
+    let resolvedAttributionHeaders = null;
+    if (this._attributionProvider) {
+      try {
+        if (typeof this._attributionProvider === 'function') {
+          resolvedAttributionHeaders = this._attributionProvider();
+        } else if (typeof this._attributionProvider.getHeaders === 'function') {
+          resolvedAttributionHeaders = this._attributionProvider.getHeaders();
+        }
+      } catch (attrErr) {
+        if (this._logger && typeof this._logger.warn === 'function') {
+          this._logger.warn(
+            `attributionProvider threw: ${attrErr instanceof Error ? attrErr.message : String(attrErr)}`,
+          );
+        }
+      }
+    }
 
     const forwardAttempt = async (currentToken, allowRetryOn401) => {
       const dpopProof = createDpopProof({
@@ -1447,6 +1575,12 @@ class LoopbackProxy {
       });
 
       const upstreamHeaders = sanitizeRequestHeaders(req.headers);
+      if (resolvedAttributionHeaders) {
+        applyAttributionHeaders(upstreamHeaders, resolvedAttributionHeaders);
+      }
+      if (isOtlpRequest) {
+        ensureOtlpUserAgent(upstreamHeaders, this._clientVersion);
+      }
       upstreamHeaders.Authorization = `Bearer ${currentToken}`;
       upstreamHeaders.DPoP = dpopProof;
       upstreamHeaders.Host = parsedTarget.host;
@@ -1488,7 +1622,7 @@ class LoopbackProxy {
             }
 
             const shouldTap = Boolean(
-              this._usageTracker && isInferenceRequest(method, cleanPath, upRes.headers),
+              this._usageTracker && isInferenceRequest(method, upstreamCleanPath, upRes.headers),
             );
             const streamTap = shouldTap
               ? this._usageTracker.createStreamTap({
@@ -1498,6 +1632,16 @@ class LoopbackProxy {
                   responseHeaders: upRes.headers,
                 })
               : null;
+
+            if (
+              isOtlpRequest &&
+              statusCode >= 200 &&
+              statusCode < 300 &&
+              this._usageTracker &&
+              typeof this._usageTracker.recordOtlpExport === 'function'
+            ) {
+              this._usageTracker.recordOtlpExport({ timestampMs: this._nowFn() });
+            }
 
             if ((statusCode === 429 || statusCode === 403) && this._onUpstreamAlert) {
               const hdrGet = (name) => {
@@ -1809,5 +1953,8 @@ module.exports = {
   isAllowedLoopbackOrigin,
   hasPathTraversal,
   isAllowedProxyPath,
+  rewriteUpstreamProxyPath,
+  ensureOtlpUserAgent,
+  applyAttributionHeaders,
   postJsonBuiltin,
 };
