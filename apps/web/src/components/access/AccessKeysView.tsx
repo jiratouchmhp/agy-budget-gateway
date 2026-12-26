@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import type { AdminKeyRecord, PaginatedKeysResponse, UserRole } from '@agy/shared';
 import { KeyRound, ShieldOff } from 'lucide-react';
 import { getAdminKeys, revokeAdminKey } from '../../api/client';
-import { useRoute } from '../../router';
+import { Link, useRoute } from '../../router';
+import { allowedViews, canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
@@ -103,11 +104,14 @@ function KeyMixCard({ summary }: { summary: PaginatedKeysResponse['summary'] | u
 
 export function AccessKeysView() {
   const { route, setParams } = useRoute();
-  const { role } = useSession();
+  const { role, access } = useSession();
   const { pushToast } = useToast();
   const when = useWhen();
   const summary = useAccessSummary();
   const elevatedRoles = useElevatedRoleLookup(role);
+  const canSeeDevices = allowedViews('access', access).some((v) => v.id === 'devices');
+  const canSeeWorkstations =
+    canOpenPage('settings', access) && allowedViews('settings', access).some((v) => v.id === 'workstations');
 
   const query = route.params.q ?? '';
   const status: Status = pick(STATUSES, route.params.status, 'active');
@@ -222,12 +226,37 @@ export function AccessKeysView() {
               className="border-t border-line"
               scene={filtered ? 'search' : 'done'}
               title={filtered ? 'No keys match these filters' : 'No active keys'}
-              detail={filtered ? undefined : 'Enrolled devices authenticate with short-lived tokens instead of static keys.'}
+              detail={
+                filtered
+                  ? undefined
+                  : 'Zero static keys is the recommended secure posture. Enrolled devices authenticate automatically with short-lived tokens instead of long-lived keys.'
+              }
               action={
                 filtered ? (
                   <button type="button" onClick={() => showOnly('all')} className="ledger-btn-secondary">
                     Show all keys
                   </button>
+                ) : canSeeDevices || canSeeWorkstations ? (
+                  <>
+                    {canSeeDevices ? (
+                      <Link
+                        to={{ page: 'access', view: 'devices' }}
+                        data-testid="btn-keys-empty-devices"
+                        className="ledger-btn-secondary"
+                      >
+                        View enrolled devices
+                      </Link>
+                    ) : null}
+                    {canSeeWorkstations ? (
+                      <Link
+                        to={{ page: 'settings', view: 'workstations' }}
+                        data-testid="btn-keys-empty-workstations"
+                        className="ledger-btn-secondary"
+                      >
+                        Workstation auth settings
+                      </Link>
+                    ) : null}
+                  </>
                 ) : undefined
               }
             />

@@ -1,7 +1,10 @@
 'use strict';
 
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
+const path = require('node:path');
 const vscode = require('vscode');
 const {
   createDpopProof,
@@ -61,6 +64,8 @@ const EXTENSION_VERSION = PACKAGE_VERSION;
 const CREDENTIALS_SECRET_KEY = 'agyConnect.credentials.v1';
 const PROFILES_SECRET_KEY = 'agyConnect.profiles.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
+const LAST_PORTAL_URL_STATE_KEY = 'agyConnect.lastPortalUrl';
+const DEFAULT_BUNDLED_DEFAULTS_PATH = path.join(__dirname, '..', 'defaults.json');
 const DEFAULT_PROFILE_NAME = 'default';
 const PROFILE_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 const INITIAL_USAGE_POLL_DELAY_MS = 1500;
@@ -69,6 +74,9 @@ const LIVE_SPEED_RECENCY_MS = 30 * 1000;
 const UPDATE_CHECK_DELAY_MS = 2000;
 const UPDATE_CHECK_TIMEOUT_MS = 8000;
 const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
+const DEVICE_POLL_INTERVAL_MS = 2500;
+const DEVICE_POLL_MAX_MS = 3 * 60 * 1000;
+const CLI_TEST_COMMAND = 'source ~/.config/antigravity/gateway.env && agy -p "Hello"';
 
 const BROKER_DOMAIN_404_CODES = new Set([
   'DEVICE_NOT_FOUND',
@@ -98,6 +106,8 @@ let lastRenderedRepoSlug = null;
 let updateCheckDoneThisSession = false;
 let updateCheckTimer = null;
 let lastUpstreamAlertByKey = new Map();
+let activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
+let activePendingSignIn = null;
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -204,11 +214,86 @@ function isConnectConfirmed(choice) {
   );
 }
 
-function getExtensionConfig() {
+/**
+ * Safely reads pre-configured deployment defaults from `defaults.json` stamped inside
+ * the `.vsix` package. Returns `{}` if absent or invalid — never throws.
+ * @param {string} [defaultsPath]
+ */
+function loadBundledDefaults(defaultsPath = activeBundledDefaultsPath) {
+  try {
+    if (!defaultsPath || typeof defaultsPath !== 'string') {
+      return {};
+    }
+    const raw = fs.readFileSync(defaultsPath, 'utf8');
+    if (!raw || !raw.trim()) {
+      return {};
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const out = {};
+    if (typeof parsed.defaultPortalUrl === 'string' && parsed.defaultPortalUrl.trim()) {
+      out.defaultPortalUrl = parsed.defaultPortalUrl.trim();
+    }
+    if (typeof parsed.defaultBrokerUrl === 'string' && parsed.defaultBrokerUrl.trim()) {
+      out.defaultBrokerUrl = parsed.defaultBrokerUrl.trim();
+    }
+    if (typeof parsed.defaultGatewayUrl === 'string' && parsed.defaultGatewayUrl.trim()) {
+      out.defaultGatewayUrl = parsed.defaultGatewayUrl.trim();
+    }
+    const trusted = normalizeTrustedBrokerHosts(parsed.trustedBrokerHosts);
+    if (trusted.length > 0) {
+      out.trustedBrokerHosts = trusted;
+    }
+    if (typeof parsed.preconfiguredHost === 'string' && parsed.preconfiguredHost.trim()) {
+      out.preconfiguredHost = parsed.preconfiguredHost.trim().toLowerCase();
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function getExtensionConfig(options = {}) {
   const cfg = vscode.workspace.getConfiguration('agyConnect');
-  const trustedBrokerHosts = cfg.get('trustedBrokerHosts', []);
-  const defaultBrokerUrl = String(cfg.get('defaultBrokerUrl', '') || '').trim();
-  const defaultGatewayUrl = String(cfg.get('defaultGatewayUrl', '') || '').trim();
+  const bundled = loadBundledDefaults(options.defaultsPath || activeBundledDefaultsPath);
+
+  const configuredTrusted = normalizeTrustedBrokerHosts(cfg.get('trustedBrokerHosts', []));
+  const trustedBrokerHosts =
+    configuredTrusted.length > 0
+      ? configuredTrusted
+      : Array.isArray(bundled.trustedBrokerHosts)
+        ? bundled.trustedBrokerHosts
+        : [];
+
+  const configuredBrokerUrl = String(cfg.get('defaultBrokerUrl', '') || '').trim();
+  const defaultBrokerUrl = configuredBrokerUrl || bundled.defaultBrokerUrl || '';
+
+  const configuredGatewayUrl = String(cfg.get('defaultGatewayUrl', '') || '').trim();
+  const defaultGatewayUrl = configuredGatewayUrl || bundled.defaultGatewayUrl || '';
+
+  const configuredPortalUrl = String(cfg.get('defaultPortalUrl', '') || '').trim();
+  const ctx = options.context || activeExtensionContext;
+  let savedPortalUrl = '';
+  if (ctx && ctx.globalState && typeof ctx.globalState.get === 'function') {
+    const rawSaved = ctx.globalState.get(LAST_PORTAL_URL_STATE_KEY);
+    if (typeof rawSaved === 'string' && rawSaved.trim()) {
+      savedPortalUrl = rawSaved.trim();
+    }
+  }
+  const defaultPortalUrl = configuredPortalUrl || bundled.defaultPortalUrl || savedPortalUrl || '';
+
+  let preconfiguredHost = bundled.preconfiguredHost || '';
+  if (!preconfiguredHost && (bundled.defaultPortalUrl || bundled.defaultBrokerUrl)) {
+    try {
+      preconfiguredHost = new URL(bundled.defaultPortalUrl || bundled.defaultBrokerUrl)
+        .hostname.toLowerCase();
+    } catch {
+      preconfiguredHost = '';
+    }
+  }
+
   const rawPort = Number(cfg.get('localPort', DEFAULT_PORT));
   const localPort =
     Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : DEFAULT_PORT;
@@ -228,9 +313,11 @@ function getExtensionConfig() {
   const projectTag = String(cfg.get('projectTag', '') || '').trim();
 
   return {
-    trustedBrokerHosts: Array.isArray(trustedBrokerHosts) ? trustedBrokerHosts : [],
+    trustedBrokerHosts,
+    defaultPortalUrl,
     defaultBrokerUrl,
     defaultGatewayUrl,
+    preconfiguredHost,
     localPort,
     usageAlertsEnabled,
     statusBarFormat,
@@ -1183,8 +1270,8 @@ function formatStatusBarPresentation({
 }) {
   if (state === 'connecting') {
     return {
-      text: '$(sync~spin) AI Grant: Connecting...',
-      tooltipText: 'Completing zero-key-exposure Antigravity enrollment...',
+      text: '$(sync~spin) Antigravity: Connecting...',
+      tooltipText: 'Completing Antigravity Connect device sign-in...',
       tooltipMarkdown: null,
       backgroundColorId: null,
       command: 'agyConnect.status',
@@ -1200,7 +1287,7 @@ function formatStatusBarPresentation({
         authError.code === 'CLIENT_UPGRADE_REQUIRED'))
   ) {
     const err = authError;
-    const lines = ['Antigravity Zero-Key Connect — Upgrade Required'];
+    const lines = ['Antigravity Connect — Upgrade Required'];
     if (err && err.minClientVersion) {
       lines.push(`Minimum Supported Version: v${err.minClientVersion} (current: v${EXTENSION_VERSION})`);
     }
@@ -1213,7 +1300,7 @@ function formatStatusBarPresentation({
     lines.push('Click to view upgrade details.');
 
     return {
-      text: '$(arrow-circle-up) AI Grant: Upgrade Required',
+      text: '$(arrow-circle-up) Antigravity: Upgrade Required',
       tooltipText: lines.join('\n'),
       tooltipMarkdown: null,
       backgroundColorId: 'statusBarItem.errorBackground',
@@ -1223,7 +1310,7 @@ function formatStatusBarPresentation({
 
   if (state === 're_enroll') {
     const err = authError;
-    const lines = ['Antigravity Zero-Key Connect — Re-enrollment Required'];
+    const lines = ['Antigravity Connect — Reconnect Required'];
     if (err && err.code) {
       lines.push(`Reason: ${err.code}`);
     }
@@ -1233,10 +1320,10 @@ function formatStatusBarPresentation({
     if (err && err.portalUrl) {
       lines.push(`Portal: ${err.portalUrl}`);
     }
-    lines.push('Click to re-enroll this workstation.');
+    lines.push('Click to reconnect this workstation.');
 
     return {
-      text: '$(warning) AI Grant: Re-enroll Required',
+      text: '$(warning) Antigravity: Reconnect Required',
       tooltipText: lines.join('\n'),
       tooltipMarkdown: null,
       backgroundColorId: 'statusBarItem.errorBackground',
@@ -1261,24 +1348,24 @@ function formatStatusBarPresentation({
 
     const proxyDesc = externalDaemon
       ? `127.0.0.1:${port} (standalone daemon)`
-      : `127.0.0.1:${port} (in-process DPoP)`;
+      : `127.0.0.1:${port} (local proxy)`;
 
     if (!hasUsageData) {
       const plainLines = [
-        'Antigravity Zero-Key Connect (ES256 + DPoP)',
+        'Antigravity Connect',
         `User: ${creds.userEmail || 'Unknown'}`,
       ];
       if (profileName && profileName !== DEFAULT_PROFILE_NAME) {
         plainLines.push(`Profile: ${profileName}`);
       }
-      if (creds.teamName) plainLines.push(`Team / Cohort: ${creds.teamName}`);
-      if (creds.cohortExpiresAt) plainLines.push(`Grant Expires: ${creds.cohortExpiresAt}`);
+      if (creds.teamName) plainLines.push(`Team: ${creds.teamName}`);
+      if (creds.cohortExpiresAt) plainLines.push(`Access Expires: ${creds.cohortExpiresAt}`);
       plainLines.push(`Device ID: ${creds.deviceId}`);
       plainLines.push(`Proxy: ${proxyDesc}`);
       plainLines.push('Click to open Antigravity Usage Monitor.');
 
       return {
-        text: '$(shield) AI Grant: Connected',
+        text: '$(shield) Antigravity: Connected',
         tooltipText: plainLines.join('\n'),
         tooltipMarkdown: null,
         backgroundColorId: null,
@@ -1453,8 +1540,8 @@ function formatStatusBarPresentation({
   }
 
   return {
-    text: '$(shield) AI Grant: Disconnected',
-    tooltipText: 'Antigravity Zero-Key Connect — click to sign in or check status',
+    text: '$(shield) Antigravity: Not Connected',
+    tooltipText: 'Antigravity Connect — click to sign in and connect',
     tooltipMarkdown: null,
     backgroundColorId: null,
     command: 'agyConnect.connect',
@@ -1520,6 +1607,8 @@ function refreshUsageUi() {
     );
   } else if (activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)) {
     updateStatusBar('connected', activeCreds, activePort);
+  } else if (activePendingSignIn) {
+    updateStatusBar('connecting', null, activePort);
   } else {
     updateStatusBar('disconnected', null, activePort);
   }
@@ -2141,6 +2230,674 @@ async function ensureLoopbackProxyRunning(
 }
 
 /**
+ * Generates an RFC 7636 PKCE S256 verifier/challenge pair using Node crypto.
+ */
+function generatePkcePair() {
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto
+    .createHash('sha256')
+    .update(codeVerifier, 'utf8')
+    .digest('base64url');
+  return { codeVerifier, codeChallenge };
+}
+
+/**
+ * Derives the Token Broker API base URL from a portal or broker URL.
+ * Keeps explicit `/api/v1/broker` or `/agy-broker` paths intact; otherwise derives
+ * `${origin}/api/v1/broker`.
+ */
+function deriveBrokerUrlFromPortal(rawUrl) {
+  const parsed = new URL(String(rawUrl || '').trim());
+  const cleanedPath = parsed.pathname.replace(/\/+$/, '');
+  if (cleanedPath.endsWith('/api/v1/broker') || cleanedPath.endsWith('/agy-broker')) {
+    return `${parsed.origin}${cleanedPath}`;
+  }
+  return `${parsed.origin}/api/v1/broker`;
+}
+
+/**
+ * Builds `<portalUrl>/me?connect=ide&from=extension&editor=<uriScheme>` for 1-click portal handoff.
+ */
+function buildPortalConnectUrl(rawPortalUrl, editorScheme = 'vscode') {
+  const parsed = new URL(String(rawPortalUrl || '').trim());
+  const cleanedPath = parsed.pathname.replace(/\/+$/, '');
+  if (
+    !cleanedPath ||
+    cleanedPath === '/' ||
+    cleanedPath.endsWith('/api/v1/broker') ||
+    cleanedPath.endsWith('/agy-broker')
+  ) {
+    parsed.pathname = '/me';
+  }
+  parsed.searchParams.set('connect', 'ide');
+  parsed.searchParams.set('from', 'extension');
+  parsed.searchParams.set(
+    'editor',
+    typeof editorScheme === 'string' && editorScheme.trim() ? editorScheme.trim() : 'vscode',
+  );
+  return parsed.toString();
+}
+
+async function saveLastPortalUrl(context, rawUrl) {
+  if (!context || !context.globalState || typeof context.globalState.update !== 'function') {
+    return;
+  }
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    const cleanedPath = parsed.pathname.replace(/\/+$/, '');
+    const portalUrl =
+      !cleanedPath ||
+      cleanedPath === '/' ||
+      cleanedPath.endsWith('/api/v1/broker') ||
+      cleanedPath.endsWith('/agy-broker')
+        ? `${parsed.origin}/me`
+        : `${parsed.origin}${cleanedPath}`;
+    await context.globalState.update(LAST_PORTAL_URL_STATE_KEY, portalUrl);
+  } catch {
+    // Ignore invalid portal URL persistence errors
+  }
+}
+
+/**
+ * Opens `<portalUrl>/me?connect=ide&from=extension&editor=<uriScheme>` in the user's browser,
+ * prompting ONCE for the Antigravity Portal URL only when not pre-configured or remembered.
+ */
+async function openPortalInBrowser(context, options = {}) {
+  const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
+  const allowInsecureLocalhost = Boolean(options.allowInsecureLocalhost);
+
+  let candidateUrl = cfg.defaultPortalUrl;
+  if (!candidateUrl && activeCreds && activeCreds.controlPlaneUrl) {
+    candidateUrl = activeCreds.controlPlaneUrl;
+  }
+  if (!candidateUrl && cfg.defaultBrokerUrl) {
+    try {
+      candidateUrl = `${new URL(cfg.defaultBrokerUrl).origin}/me`;
+    } catch {
+      candidateUrl = '';
+    }
+  }
+  if (!candidateUrl && activeCreds && activeCreds.brokerUrl) {
+    try {
+      candidateUrl = `${new URL(activeCreds.brokerUrl).origin}/me`;
+    } catch {
+      candidateUrl = '';
+    }
+  }
+
+  let prompted = false;
+  if (!candidateUrl) {
+    prompted = true;
+    const entered = await vscode.window.showInputBox({
+      title: 'Open Antigravity Portal',
+      prompt: 'Enter your Antigravity Portal URL (https://...)',
+      placeHolder: 'https://ai-portal.example.com',
+      ignoreFocusOut: true,
+      validateInput: (val) => {
+        try {
+          validateEndpointUrl(val, 'portal', { allowInsecureLocalhost });
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      },
+    });
+    if (!entered || !entered.trim()) {
+      return null;
+    }
+    candidateUrl = entered.trim();
+  }
+
+  let validated;
+  try {
+    validated = validateEndpointUrl(candidateUrl, 'portal', { allowInsecureLocalhost });
+  } catch (err) {
+    vscode.window.showErrorMessage(
+      `Invalid portal URL: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+
+  if (prompted) {
+    await saveLastPortalUrl(context, validated.url);
+  }
+
+  const editorScheme =
+    options.editorScheme ||
+    (vscode.env && typeof vscode.env.uriScheme === 'string' && vscode.env.uriScheme.trim()) ||
+    'vscode';
+  const targetUrl = buildPortalConnectUrl(validated.url, editorScheme);
+
+  if (vscode.env && typeof vscode.env.openExternal === 'function') {
+    await vscode.env.openExternal(vscode.Uri.parse(targetUrl));
+  }
+  return targetUrl;
+}
+
+/**
+ * Shared post-enrollment finalizer for both deep-link/bootstrap and native device-flow sign-in:
+ * persists credentials (never accessToken), configures `~/.gemini/config/config.json`,
+ * `~/.config/antigravity/gateway.env`, and terminal OTLP env, starts local loopback proxy,
+ * clears pending sign-in state, opens the sidebar immediately, and shows confirmation.
+ */
+async function finalizeEnrolledCredentials(
+  context,
+  enrolled,
+  {
+    privateJwk,
+    publicJwk,
+    brokerUrl,
+    gatewayUrl = null,
+    controlPlaneUrl = null,
+    homeDir = null,
+    profileName = null,
+    defaultsPath = null,
+  },
+) {
+  const cfg = getExtensionConfig({ context, defaultsPath });
+  const targetHomeDir = homeDir || activeHomeDir || os.homedir();
+
+  const finalBrokerUrl = String(enrolled.brokerUrl || brokerUrl).trim().replace(/\/+$/, '');
+  const finalGatewayUrl = String(
+    enrolled.gatewayUrl || gatewayUrl || cfg.defaultGatewayUrl || '',
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  if (!finalGatewayUrl) {
+    throw new Error(
+      'Broker enrollment succeeded, but no gatewayUrl was returned or configured in agyConnect.defaultGatewayUrl',
+    );
+  }
+
+  const finalControlPlaneUrl =
+    String(enrolled.controlPlaneUrl || enrolled.portalUrl || controlPlaneUrl || '')
+      .trim()
+      .replace(/\/+$/, '') || null;
+
+  const creds = await saveStoredCredentials(
+    context,
+    {
+      deviceId: enrolled.deviceId,
+      privateJwk,
+      publicJwk,
+      refreshToken: enrolled.refreshToken,
+      brokerUrl: finalBrokerUrl,
+      gatewayUrl: finalGatewayUrl,
+      controlPlaneUrl: finalControlPlaneUrl,
+      userEmail: enrolled.userEmail || '',
+      teamName: enrolled.teamName || '',
+      cohortExpiresAt: enrolled.cohortExpiresAt || null,
+    },
+    profileName || null,
+  );
+
+  let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
+  if (!localSecret) {
+    localSecret = generateLocalSecret(32);
+    await context.secrets.store(LOCAL_SECRET_KEY, localSecret);
+  }
+
+  const allowedModels = Array.isArray(enrolled.allowedModels)
+    ? enrolled.allowedModels
+    : undefined;
+
+  activePendingSignIn = null;
+  await stopActiveProxy();
+  const started = await ensureLoopbackProxyRunning(
+    context,
+    creds,
+    enrolled.accessToken || null,
+    Number(enrolled.expiresIn) || 0,
+    {
+      homeDir: targetHomeDir,
+      otlpEndpoint: enrolled.otlpEndpoint || null,
+      allowedModels,
+      forceConfigUpdate: true,
+    },
+  );
+
+  if (started.externalDaemon) {
+    applyGatewayConfig({
+      homeDir: targetHomeDir,
+      port: started.port,
+      localSecret,
+      gatewayUrl: creds.gatewayUrl,
+      otlpEndpoint: enrolled.otlpEndpoint || null,
+      enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+      exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+      allowedModels,
+    });
+    syncOtlpTelemetryEnvironment(context, {
+      homeDir: targetHomeDir,
+      port: started.port,
+      localSecret,
+      enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+      exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+      allowedModels,
+      externalDaemon: true,
+    });
+  }
+
+  refreshUsageUi();
+  await handleOpenUsageMonitor(context, { refresh: false });
+
+  const teamSuffix = creds.teamName ? ` (${creds.teamName})` : '';
+  vscode.window.showInformationMessage(
+    `Antigravity Connect: Connected as ${creds.userEmail || creds.deviceId}${teamSuffix}. Your previous config was backed up automatically.`,
+  );
+  return { creds, started };
+}
+
+/**
+ * Native In-Extension Sign-In (PKCE S256 + ES256 DPoP Device Authorization Flow):
+ * 1. Resolves brokerUrl from pre-configured defaults/settings or prompts ONCE for Portal URL.
+ * 2. POST <brokerUrl>/device/start with fresh ES256 keypair + PKCE challenge.
+ * 3. Renders verification userCode in the sidebar and opens verificationUrl in browser.
+ * 4. Polls GET <brokerUrl>/device/poll until approved (with clean Cancel + expiry handling).
+ * 5. POST <brokerUrl>/device/complete with ES256 DPoP proof (ath omitted) + codeVerifier.
+ * 6. Persists credentials, configures gateway + OTLP env, starts proxy, and opens Ready-to-Code sidebar.
+ */
+async function handleSignInFromExtension(context, options = {}) {
+  const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
+  const allowInsecureLocalhost = Boolean(options.allowInsecureLocalhost);
+  const cleanedTrusted = normalizeTrustedBrokerHosts(cfg.trustedBrokerHosts);
+  const postJson = typeof options.postJson === 'function' ? options.postJson : postJsonBuiltin;
+  const getJson = typeof options.getJson === 'function' ? options.getJson : getJsonBuiltin;
+  const pollIntervalMs =
+    typeof options.pollIntervalMs === 'number' && options.pollIntervalMs >= 0
+      ? options.pollIntervalMs
+      : DEVICE_POLL_INTERVAL_MS;
+  const maxWaitMs =
+    typeof options.maxWaitMs === 'number' && options.maxWaitMs > 0
+      ? options.maxWaitMs
+      : DEVICE_POLL_MAX_MS;
+
+  let rawBrokerCandidate = options.brokerUrl || cfg.defaultBrokerUrl || '';
+  let controlPlaneUrl = cfg.defaultPortalUrl
+    ? (() => {
+        try {
+          return new URL(cfg.defaultPortalUrl).origin;
+        } catch {
+          return null;
+        }
+      })()
+    : null;
+
+  if (!rawBrokerCandidate && cfg.defaultPortalUrl) {
+    try {
+      const validatedPortal = validateEndpointUrl(cfg.defaultPortalUrl, 'portal', {
+        allowInsecureLocalhost,
+      });
+      controlPlaneUrl = new URL(validatedPortal.url).origin;
+      rawBrokerCandidate = deriveBrokerUrlFromPortal(validatedPortal.url);
+    } catch {
+      rawBrokerCandidate = '';
+    }
+  }
+
+  if (!rawBrokerCandidate) {
+    const rawPortalInput = await vscode.window.showInputBox({
+      title: 'Antigravity Connect: Sign In',
+      prompt: 'Enter your Antigravity Portal URL (https://...)',
+      placeHolder: 'https://ai-portal.example.com',
+      ignoreFocusOut: true,
+      validateInput: (val) => {
+        try {
+          const parsed = validateEndpointUrl(val, 'portal', { allowInsecureLocalhost });
+          if (cleanedTrusted.length > 0 && !isTrustedHost(parsed.hostname, cleanedTrusted)) {
+            return `Host "${parsed.hostname}" is not allowed by agyConnect.trustedBrokerHosts`;
+          }
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      },
+    });
+    if (!rawPortalInput || !rawPortalInput.trim()) {
+      return false;
+    }
+
+    let validatedPortal;
+    try {
+      validatedPortal = validateEndpointUrl(rawPortalInput, 'portal', { allowInsecureLocalhost });
+    } catch (err) {
+      vscode.window.showErrorMessage(
+        `Invalid Antigravity Portal URL: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+
+    await saveLastPortalUrl(context, validatedPortal.url);
+    controlPlaneUrl = new URL(validatedPortal.url).origin;
+    rawBrokerCandidate = deriveBrokerUrlFromPortal(validatedPortal.url);
+  }
+
+  let validatedBroker;
+  try {
+    validatedBroker = validateEndpointUrl(rawBrokerCandidate, 'broker', {
+      allowInsecureLocalhost,
+    });
+  } catch (err) {
+    vscode.window.showErrorMessage(
+      `Invalid Broker URL: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+
+  if (cleanedTrusted.length > 0 && !isTrustedHost(validatedBroker.hostname, cleanedTrusted)) {
+    vscode.window.showErrorMessage(
+      `Blocked untrusted broker host "${validatedBroker.hostname}" (not in agyConnect.trustedBrokerHosts).`,
+    );
+    return false;
+  }
+
+  if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
+    activePendingSignIn.cancel();
+  }
+
+  const brokerUrl = validatedBroker.url;
+  const { privateJwk, publicJwk } = generateDeviceKeypair();
+  const { codeVerifier, codeChallenge } = generatePkcePair();
+
+  updateStatusBar('connecting');
+
+  let enrollmentId = '';
+  let cancelled = false;
+  let sleepTimer = null;
+  let resolveSleep = null;
+
+  const sleepCancellable = (ms) =>
+    new Promise((resolve) => {
+      if (cancelled || ms <= 0) {
+        resolve();
+        return;
+      }
+      resolveSleep = resolve;
+      sleepTimer = setTimeout(() => {
+        sleepTimer = null;
+        resolveSleep = null;
+        resolve();
+      }, ms);
+      if (typeof sleepTimer.unref === 'function') {
+        sleepTimer.unref();
+      }
+    });
+
+  const cancelCurrent = () => {
+    if (cancelled) return;
+    cancelled = true;
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+    if (resolveSleep) {
+      const fn = resolveSleep;
+      resolveSleep = null;
+      fn();
+    }
+    if (activePendingSignIn && activePendingSignIn.enrollmentId === enrollmentId) {
+      activePendingSignIn = null;
+    }
+    refreshUsageUi();
+  };
+
+  try {
+    const startResp = await postJson(
+      `${brokerUrl}/device/start`,
+      {
+        deviceName: os.hostname() || 'workstation',
+        os: normalizePlatform(process.platform),
+        arch: normalizeArch(process.arch),
+        clientVersion: EXTENSION_VERSION,
+        publicJwk,
+        codeChallenge,
+      },
+      { 'X-AGY-Client-Version': EXTENSION_VERSION },
+      30 * 1000,
+    );
+
+    if (
+      startResp.statusCode < 200 ||
+      startResp.statusCode >= 300 ||
+      !startResp.json ||
+      typeof startResp.json !== 'object'
+    ) {
+      const errMsg =
+        (startResp.json && typeof startResp.json.error === 'string' && startResp.json.error) ||
+        (startResp.bodyText && startResp.bodyText.trim().slice(0, 300)) ||
+        `HTTP ${startResp.statusCode}`;
+      throw new Error(`Could not start device sign-in (${startResp.statusCode}): ${errMsg}`);
+    }
+
+    const startData = startResp.json;
+    enrollmentId = String(startData.enrollmentId || '').trim();
+    const userCode = String(startData.userCode || '').trim();
+    const rawVerificationUrl = String(startData.verificationUrl || '').trim();
+    if (!enrollmentId || !rawVerificationUrl) {
+      throw new Error('Broker /device/start returned empty enrollmentId or verificationUrl');
+    }
+
+    const validatedVerification = validateEndpointUrl(rawVerificationUrl, 'verificationUrl', {
+      allowInsecureLocalhost,
+    });
+    if (!controlPlaneUrl) {
+      controlPlaneUrl = new URL(validatedVerification.url).origin;
+    }
+
+    const defaultDeadlineMs = Date.now() + maxWaitMs;
+    const parsedExpMs = startData.expiresAt ? Date.parse(startData.expiresAt) : NaN;
+    const pollDeadlineMs =
+      Number.isFinite(parsedExpMs) && parsedExpMs > Date.now()
+        ? Math.min(defaultDeadlineMs, parsedExpMs)
+        : defaultDeadlineMs;
+    const expiresAtIso = new Date(pollDeadlineMs).toISOString();
+
+    activePendingSignIn = {
+      enrollmentId,
+      userCode,
+      verificationUrl: validatedVerification.url,
+      expiresAt: expiresAtIso,
+      brokerUrl,
+      cancel: cancelCurrent,
+    };
+    refreshUsageUi();
+
+    if (vscode.commands && typeof vscode.commands.executeCommand === 'function') {
+      vscode.commands.executeCommand('workbench.view.extension.agyConnect').catch(() => {});
+    }
+
+    if (vscode.env && typeof vscode.env.openExternal === 'function') {
+      await vscode.env.openExternal(vscode.Uri.parse(validatedVerification.url));
+    }
+
+    if (typeof options.onPendingStarted === 'function') {
+      options.onPendingStarted(activePendingSignIn);
+    }
+
+    const pollUrl = `${brokerUrl}/device/poll?enrollmentId=${encodeURIComponent(enrollmentId)}`;
+    let exchangeCode = '';
+    let consecutiveErrors = 0;
+
+    while (!cancelled) {
+      if (Date.now() >= pollDeadlineMs) {
+        throw new Error('Timed out waiting for browser approval. Click Sign In & Connect to try again.');
+      }
+
+      let pollResp;
+      try {
+        pollResp = await getJson(pollUrl, {}, 15 * 1000);
+        consecutiveErrors = 0;
+      } catch (pollErr) {
+        if (cancelled) break;
+        consecutiveErrors += 1;
+        logMessage(
+          'WARN',
+          `Device sign-in poll error (${consecutiveErrors}/5): ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`,
+        );
+        if (consecutiveErrors >= 5) {
+          throw new Error(
+            `Lost connection while waiting for browser approval: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`,
+          );
+        }
+        await sleepCancellable(pollIntervalMs);
+        continue;
+      }
+
+      if (cancelled) break;
+
+      if (pollResp.statusCode === 404 || pollResp.statusCode === 410) {
+        throw new Error('Sign-in session expired before approval. Click Sign In & Connect to try again.');
+      }
+      if (pollResp.statusCode >= 500) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          throw new Error(`Sign-in poll failed (${pollResp.statusCode}). Please try again.`);
+        }
+        await sleepCancellable(pollIntervalMs);
+        continue;
+      }
+      if (
+        pollResp.statusCode < 200 ||
+        pollResp.statusCode >= 300 ||
+        !pollResp.json ||
+        typeof pollResp.json !== 'object'
+      ) {
+        const errMsg =
+          (pollResp.json && typeof pollResp.json.error === 'string' && pollResp.json.error) ||
+          `HTTP ${pollResp.statusCode}`;
+        throw new Error(`Sign-in poll failed (${pollResp.statusCode}): ${errMsg}`);
+      }
+
+      const pollStatus = String(pollResp.json.status || '').trim().toLowerCase();
+      if (pollStatus === 'approved') {
+        exchangeCode = String(pollResp.json.exchangeCode || '').trim();
+        if (!exchangeCode) {
+          throw new Error('Device was approved without an exchangeCode');
+        }
+        break;
+      }
+      if (pollStatus === 'expired') {
+        throw new Error('Sign-in code expired before approval. Click Sign In & Connect to try again.');
+      }
+      if (pollStatus === 'pending' || pollStatus === '') {
+        await sleepCancellable(pollIntervalMs);
+        continue;
+      }
+      throw new Error(`Unexpected device sign-in status: "${pollStatus}"`);
+    }
+
+    if (cancelled) {
+      return false;
+    }
+
+    const completeUrl = `${brokerUrl}/device/complete`;
+    // Per wire contract: `ath` is omitted on /device/complete.
+    const dpopProof = createDpopProof({
+      privateJwk,
+      publicJwk,
+      method: 'POST',
+      url: completeUrl,
+    });
+
+    const completeResp = await postJson(
+      completeUrl,
+      {
+        enrollmentId,
+        exchangeCode,
+        codeVerifier,
+      },
+      {
+        DPoP: dpopProof,
+        'X-AGY-Client-Version': EXTENSION_VERSION,
+      },
+      30 * 1000,
+    );
+
+    if (
+      completeResp.statusCode < 200 ||
+      completeResp.statusCode >= 300 ||
+      !completeResp.json ||
+      typeof completeResp.json !== 'object'
+    ) {
+      const errMsg =
+        (completeResp.json &&
+          typeof completeResp.json.error === 'string' &&
+          completeResp.json.error) ||
+        (completeResp.bodyText && completeResp.bodyText.trim().slice(0, 300)) ||
+        `HTTP ${completeResp.statusCode}`;
+      throw new Error(`Sign-in completion failed (${completeResp.statusCode}): ${errMsg}`);
+    }
+
+    const completeData = completeResp.json;
+    if (!completeData.deviceId || !completeData.refreshToken) {
+      throw new Error('Broker /device/complete response missing deviceId or refreshToken');
+    }
+
+    await finalizeEnrolledCredentials(context, completeData, {
+      privateJwk,
+      publicJwk,
+      brokerUrl,
+      gatewayUrl: cfg.defaultGatewayUrl || null,
+      controlPlaneUrl,
+      homeDir: options.homeDir || null,
+      profileName: options.profileName || null,
+      defaultsPath: options.defaultsPath || null,
+    });
+    return true;
+  } catch (err) {
+    if (activePendingSignIn && activePendingSignIn.enrollmentId === enrollmentId) {
+      activePendingSignIn = null;
+    }
+    if (!cancelled) {
+      refreshUsageUi();
+      vscode.window.showErrorMessage(
+        `Antigravity Connect sign-in failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return false;
+  } finally {
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+    resolveSleep = null;
+    if (activePendingSignIn && activePendingSignIn.enrollmentId === enrollmentId) {
+      activePendingSignIn = null;
+      refreshUsageUi();
+    }
+  }
+}
+
+/**
+ * Opens a VS Code integrated terminal inheriting `environmentVariableCollection`
+ * and runs `agy models` to verify live gateway connectivity.
+ */
+function handleOpenTestTerminal() {
+  if (!vscode.window || typeof vscode.window.createTerminal !== 'function') {
+    return { opened: false, command: 'agy models' };
+  }
+  const term = vscode.window.createTerminal({ name: 'Antigravity' });
+  if (term && typeof term.show === 'function') {
+    term.show(true);
+  }
+  if (term && typeof term.sendText === 'function') {
+    term.sendText('agy models', true);
+  }
+  return { opened: true, command: 'agy models', terminal: term };
+}
+
+/**
+ * Copies the quick external-shell CLI verification command to the clipboard.
+ */
+async function handleCopyTestCommand() {
+  if (vscode.env && vscode.env.clipboard && typeof vscode.env.clipboard.writeText === 'function') {
+    await vscode.env.clipboard.writeText(CLI_TEST_COMMAND);
+  }
+  vscode.window.showInformationMessage('Copied CLI test command to clipboard.');
+  return CLI_TEST_COMMAND;
+}
+
+/**
  * End-to-end enrollment flow shared by URI handler and manual Enrollment Code command.
  */
 async function performEnrollment(
@@ -2148,7 +2905,7 @@ async function performEnrollment(
   { code, brokerUrl, gatewayUrl, controlPlaneUrl = null, brokerHost },
   options = {},
 ) {
-  const cfg = getExtensionConfig();
+  const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
   const homeDir = options.homeDir || activeHomeDir || os.homedir();
 
   const confirmSpec = buildEnrollmentConfirmation(brokerHost, cfg.trustedBrokerHosts);
@@ -2185,91 +2942,16 @@ async function performEnrollment(
       publicJwk,
     });
 
-    const finalBrokerUrl = String(enrolled.brokerUrl || brokerUrl).trim().replace(/\/+$/, '');
-    const finalGatewayUrl = String(
-      enrolled.gatewayUrl || gatewayUrl || cfg.defaultGatewayUrl || '',
-    )
-      .trim()
-      .replace(/\/+$/, '');
-    if (!finalGatewayUrl) {
-      throw new Error(
-        'Broker enrollment succeeded, but no gatewayUrl was returned or configured in agyConnect.defaultGatewayUrl',
-      );
-    }
-
-    const finalControlPlaneUrl = String(
-      enrolled.controlPlaneUrl || enrolled.portalUrl || controlPlaneUrl || '',
-    )
-      .trim()
-      .replace(/\/+$/, '') || null;
-
-    const creds = await saveStoredCredentials(
-      context,
-      {
-        deviceId: enrolled.deviceId,
-        privateJwk,
-        publicJwk,
-        refreshToken: enrolled.refreshToken,
-        brokerUrl: finalBrokerUrl,
-        gatewayUrl: finalGatewayUrl,
-        controlPlaneUrl: finalControlPlaneUrl,
-        userEmail: enrolled.userEmail || '',
-        teamName: enrolled.teamName || '',
-        cohortExpiresAt: enrolled.cohortExpiresAt || null,
-      },
-      options.profileName || null,
-    );
-
-    let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-    if (!localSecret) {
-      localSecret = generateLocalSecret(32);
-      await context.secrets.store(LOCAL_SECRET_KEY, localSecret);
-    }
-
-    const allowedModels = Array.isArray(enrolled.allowedModels)
-      ? enrolled.allowedModels
-      : undefined;
-
-    await stopActiveProxy();
-    const started = await ensureLoopbackProxyRunning(
-      context,
-      creds,
-      enrolled.accessToken || null,
-      Number(enrolled.expiresIn) || 0,
-      {
-        homeDir,
-        otlpEndpoint: enrolled.otlpEndpoint || null,
-        allowedModels,
-        forceConfigUpdate: true,
-      },
-    );
-
-    if (started.externalDaemon) {
-      applyGatewayConfig({
-        homeDir,
-        port: started.port,
-        localSecret,
-        gatewayUrl: creds.gatewayUrl,
-        otlpEndpoint: enrolled.otlpEndpoint || null,
-        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
-        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-        allowedModels,
-      });
-      syncOtlpTelemetryEnvironment(context, {
-        homeDir,
-        port: started.port,
-        localSecret,
-        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
-        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-        allowedModels,
-        externalDaemon: true,
-      });
-    }
-
-    const teamSuffix = creds.teamName ? ` (${creds.teamName})` : '';
-    vscode.window.showInformationMessage(
-      `Antigravity Connect: Connected as ${creds.userEmail || creds.deviceId}${teamSuffix}. Your previous config was backed up automatically.`,
-    );
+    await finalizeEnrolledCredentials(context, enrolled, {
+      privateJwk,
+      publicJwk,
+      brokerUrl,
+      gatewayUrl,
+      controlPlaneUrl,
+      homeDir,
+      profileName: options.profileName || null,
+      defaultsPath: options.defaultsPath || null,
+    });
     return true;
   } catch (err) {
     const existing = await loadStoredCredentials(context);
@@ -2286,13 +2968,13 @@ async function performEnrollment(
 }
 
 async function handleConnectWithCode(context, options = {}) {
-  const cfg = getExtensionConfig();
+  const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
   const cleanedTrusted = normalizeTrustedBrokerHosts(cfg.trustedBrokerHosts);
 
   const rawInput = await vscode.window.showInputBox({
-    title: 'Antigravity Connect: Paste Enrollment Link or Code',
+    title: 'Antigravity Connect: Connect with Link or Code',
     prompt:
-      'Paste a full antigravity:// or vscode:// enrollment link from your portal, OR a 5-minute enrollment code (boot_...)',
+      'Paste a full antigravity:// or vscode:// link from your portal, or a 5-minute code (boot_...)',
     placeHolder:
       'antigravity://gov-agy.agy-connect/enroll?code=boot_...&broker=https://...  or  boot_...',
     ignoreFocusOut: true,
@@ -2369,6 +3051,13 @@ async function handleConnectWithCode(context, options = {}) {
       );
       validatedBroker = null;
     }
+  } else if (cfg.defaultPortalUrl) {
+    try {
+      const derived = deriveBrokerUrlFromPortal(cfg.defaultPortalUrl);
+      validatedBroker = validateEndpointUrl(derived, 'broker');
+    } catch {
+      validatedBroker = null;
+    }
   }
 
   if (!validatedBroker) {
@@ -2409,13 +3098,22 @@ async function handleConnectWithCode(context, options = {}) {
     return false;
   }
 
+  let fallbackControlPlane = null;
+  if (cfg.defaultPortalUrl) {
+    try {
+      fallbackControlPlane = new URL(cfg.defaultPortalUrl).origin;
+    } catch {
+      fallbackControlPlane = null;
+    }
+  }
+
   return performEnrollment(
     context,
     {
       code: trimmedInput,
       brokerUrl: validatedBroker.url,
       gatewayUrl: cfg.defaultGatewayUrl || null,
-      controlPlaneUrl: null,
+      controlPlaneUrl: fallbackControlPlane,
       brokerHost: validatedBroker.hostname,
     },
     options,
@@ -2517,11 +3215,18 @@ async function handleSwitchProfile(context, options = {}) {
 }
 
 async function handleConnectMenu(context) {
-  const cfg = getExtensionConfig();
+  const cfg = getExtensionConfig({ context });
   const items = [
     {
-      label: '$(key) Connect with Enrollment Link or Code',
-      description: 'Paste a full antigravity:// link or 5-minute bootstrap code from your portal',
+      label: '$(sign-in) Sign In & Connect',
+      description: cfg.preconfiguredHost
+        ? `Sign in via browser (${cfg.preconfiguredHost})`
+        : 'Sign in via browser to connect this editor automatically',
+      action: 'signIn',
+    },
+    {
+      label: '$(key) Connect with Link or Code',
+      description: 'Paste a full antigravity:// or vscode:// link or 5-minute code from your portal',
       action: 'code',
     },
     {
@@ -2530,48 +3235,31 @@ async function handleConnectMenu(context) {
       action: 'profile',
     },
     {
-      label: '$(globe) Open Portal in Browser',
-      description: cfg.defaultBrokerUrl || 'Sign in via browser to get a 1-click deep link',
+      label: '$(globe) Open Antigravity Portal',
+      description: cfg.defaultPortalUrl || cfg.defaultBrokerUrl || 'Open your Antigravity Portal in browser',
       action: 'portal',
     },
     {
-      label: '$(shield) View Connection & Grant Status',
-      description: 'Inspect user, team, grant expiry, and loopback proxy health',
+      label: '$(shield) Connection & Usage Status',
+      description: 'Inspect account, team, access expiry, and local proxy health',
       action: 'status',
     },
   ];
 
   const picked = await vscode.window.showQuickPick(items, {
-    title: 'Antigravity Zero-Key Connect',
+    title: 'Antigravity Connect',
     placeHolder: 'Choose how to connect Antigravity',
   });
   if (!picked) return;
 
-  if (picked.action === 'code') {
+  if (picked.action === 'signIn') {
+    await handleSignInFromExtension(context);
+  } else if (picked.action === 'code') {
     await handleConnectWithCode(context);
   } else if (picked.action === 'profile') {
     await handleSwitchProfile(context);
   } else if (picked.action === 'portal') {
-    let targetUrl = cfg.defaultBrokerUrl;
-    if (!targetUrl) {
-      targetUrl =
-        (await vscode.window.showInputBox({
-          title: 'Open AI Grant Portal',
-          prompt: 'Enter your AI Grant Portal URL (https://...)',
-          placeHolder: 'https://ai-portal.example.com',
-          ignoreFocusOut: true,
-        })) || '';
-    }
-    if (!targetUrl.trim()) return;
-    try {
-      const validated = validateEndpointUrl(targetUrl, 'portal');
-      const originUrl = new URL(validated.url).origin;
-      await vscode.env.openExternal(vscode.Uri.parse(originUrl));
-    } catch (err) {
-      vscode.window.showErrorMessage(
-        `Invalid portal URL: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    await openPortalInBrowser(context);
   } else if (picked.action === 'status') {
     await handleStatus(context);
   }
@@ -2592,7 +3280,9 @@ async function handleOpenUsageMonitor(context, options = {}) {
     openUsagePanel({ vscodeApi: vscode, provider: usageViewProvider });
   }
   // Trigger a non-blocking background refresh if connected
-  handleRefreshUsage(context, { force: false }).catch(() => {});
+  if (!options || options.refresh !== false) {
+    handleRefreshUsage(context, { force: false }).catch(() => {});
+  }
 }
 
 async function handleRefreshUsage(context, { force = true } = {}) {
@@ -3287,8 +3977,8 @@ async function handleStatus(context) {
 
     if (activeErrorCode) {
       items.push({
-        label: `$(warning) Re-enroll Required (${activeErrorCode})`,
-        description: activeErrorMessage || 'Select to re-enroll this workstation',
+        label: `$(warning) Reconnect Required (${activeErrorCode})`,
+        description: activeErrorMessage || 'Select to reconnect this workstation',
         action: 'connect',
       });
     }
@@ -3308,7 +3998,7 @@ async function handleStatus(context) {
       action: 'noop',
     });
     items.push({
-      label: `$(calendar) Grant Expires: ${creds.cohortExpiresAt || 'No cohort expiry set'}`,
+      label: `$(calendar) Access Expires: ${creds.cohortExpiresAt || 'No expiry set'}`,
       description: `Device ID: ${creds.deviceId}`,
       action: 'noop',
     });
@@ -3319,7 +4009,7 @@ async function handleStatus(context) {
       description: health.healthy
         ? externalDaemonHealthy
           ? 'Standalone agy-connect daemon'
-          : 'In-process ES256 DPoP proxy'
+          : 'In-process local proxy'
         : 'Select to restart local proxy',
       action: health.healthy ? 'noop' : 'restart',
     });
@@ -3340,12 +4030,17 @@ async function handleStatus(context) {
   } else {
     items.push({
       label: '$(circle-slash) Not Connected',
-      description: 'No enrolled Antigravity Zero-Key Connect device found',
+      description: 'No connected Antigravity Connect device found',
       action: 'noop',
     });
     items.push({
-      label: '$(plug) Connect with Enrollment Link or Code',
-      description: 'Enroll this workstation with zero static API keys',
+      label: '$(sign-in) Sign In & Connect',
+      description: 'Sign in via browser to connect this editor automatically',
+      action: 'signIn',
+    });
+    items.push({
+      label: '$(plug) Connect with Link or Code',
+      description: 'Paste a full enrollment link or 5-minute code from your portal',
       action: 'connect',
     });
     items.push({
@@ -3363,7 +4058,7 @@ async function handleStatus(context) {
   }
 
   const picked = await vscode.window.showQuickPick(items, {
-    title: 'Antigravity Connect: Connection & Grant Status',
+    title: 'Antigravity Connect: Connection & Usage Status',
     placeHolder: creds
       ? `Connected to ${creds.gatewayUrl}`
       : 'Not connected — choose an action',
@@ -3372,6 +4067,8 @@ async function handleStatus(context) {
 
   if (picked.action === 'usage') {
     await handleOpenUsageMonitor(context);
+  } else if (picked.action === 'signIn') {
+    await handleSignInFromExtension(context);
   } else if (picked.action === 'profile') {
     await handleSwitchProfile(context);
   } else if (picked.action === 'revert') {
@@ -3397,7 +4094,7 @@ async function handleRevert(context, options = {}) {
   const homeDir = options.homeDir || activeHomeDir || os.homedir();
   if (!options.skipConfirm) {
     const confirm = await vscode.window.showWarningMessage(
-      'Disconnect Antigravity Zero-Key Connect, revoke this device, clear saved credentials, and restore your original ~/.gemini/config/config.json?',
+      'Disconnect Antigravity Connect, revoke this device, clear saved credentials, and restore your original ~/.gemini/config/config.json?',
       { modal: true },
       'Disconnect & Restore',
     );
@@ -3474,8 +4171,13 @@ async function activate(context, options = {}) {
   activeExtensionContext = context;
   const startupHomeDir = (options && options.homeDir) || os.homedir();
   activeHomeDir = startupHomeDir;
+  activeBundledDefaultsPath =
+    options && typeof options.defaultsPath === 'string'
+      ? options.defaultsPath
+      : DEFAULT_BUNDLED_DEFAULTS_PATH;
+  activePendingSignIn = null;
   if (typeof vscode.window.createOutputChannel === 'function') {
-    outputChannel = vscode.window.createOutputChannel('Antigravity Zero-Key Connect');
+    outputChannel = vscode.window.createOutputChannel('Antigravity Connect');
     context.subscriptions.push(outputChannel);
   }
 
@@ -3500,7 +4202,7 @@ async function activate(context, options = {}) {
   usageViewProvider = createUsageViewProvider({
     getUsageSnapshot: () => latestUsageSnapshot,
     getUiState: () => {
-      const cfgNow = getExtensionConfig();
+      const cfgNow = getExtensionConfig({ context });
       const attr = workspaceAttributionResolver ? workspaceAttributionResolver.getAttribution() : null;
       const repoSlug = attr && attr.enabled ? attr.repoSlug : null;
       lastRenderedRepoSlug = repoSlug;
@@ -3514,6 +4216,15 @@ async function activate(context, options = {}) {
         otlpEnabled: cfgNow.enableOtlpTelemetry,
         repoSlug,
         projectTag: attr && attr.enabled ? attr.projectTag : null,
+        preconfiguredHost: cfgNow.preconfiguredHost || '',
+        pendingSignIn: activePendingSignIn
+          ? {
+              enrollmentId: activePendingSignIn.enrollmentId,
+              userCode: activePendingSignIn.userCode,
+              verificationUrl: activePendingSignIn.verificationUrl,
+              expiresAt: activePendingSignIn.expiresAt,
+            }
+          : null,
       };
     },
     onAction: async (msg) => {
@@ -3529,10 +4240,31 @@ async function activate(context, options = {}) {
           await vscode.env.clipboard.writeText('agy-connect usage');
         }
         vscode.window.showInformationMessage('Copied `agy-connect usage` to clipboard.');
+      } else if (msg.type === 'openTestTerminal') {
+        handleOpenTestTerminal();
+      } else if (msg.type === 'copyTestCommand') {
+        await handleCopyTestCommand();
       } else if (msg.type === 'status') {
         await handleStatus(context);
-      } else if (msg.type === 'connect') {
-        await handleConnectMenu(context);
+      } else if (msg.type === 'signIn' || msg.type === 'connect') {
+        await handleSignInFromExtension(context);
+      } else if (msg.type === 'openPortal') {
+        await openPortalInBrowser(context);
+      } else if (msg.type === 'copyDeviceCode') {
+        const code = activePendingSignIn ? activePendingSignIn.userCode : '';
+        if (code && vscode.env && vscode.env.clipboard && typeof vscode.env.clipboard.writeText === 'function') {
+          await vscode.env.clipboard.writeText(code);
+          vscode.window.showInformationMessage(`Copied verification code ${code} to clipboard.`);
+        }
+      } else if (msg.type === 'reopenVerificationUrl') {
+        const url = activePendingSignIn ? activePendingSignIn.verificationUrl : '';
+        if (url && vscode.env && typeof vscode.env.openExternal === 'function') {
+          await vscode.env.openExternal(vscode.Uri.parse(url));
+        }
+      } else if (msg.type === 'cancelSignIn') {
+        if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
+          activePendingSignIn.cancel();
+        }
       } else if (msg.type === 'connectWithCode') {
         await handleConnectWithCode(context);
       }
@@ -3640,7 +4372,11 @@ async function activate(context, options = {}) {
 
   // Register commands
   context.subscriptions.push(
-    vscode.commands.registerCommand('agyConnect.connect', () => handleConnectMenu(context)),
+    vscode.commands.registerCommand('agyConnect.connect', () =>
+      activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)
+        ? handleConnectMenu(context)
+        : handleSignInFromExtension(context),
+    ),
     vscode.commands.registerCommand('agyConnect.connectWithCode', () =>
       handleConnectWithCode(context),
     ),
@@ -3707,6 +4443,11 @@ async function activate(context, options = {}) {
 }
 
 async function deactivate() {
+  if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
+    activePendingSignIn.cancel();
+  }
+  activePendingSignIn = null;
+  activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
   if (updateCheckTimer) {
     clearTimeout(updateCheckTimer);
     updateCheckTimer = null;
@@ -3747,8 +4488,20 @@ module.exports = {
   CREDENTIALS_SECRET_KEY,
   PROFILES_SECRET_KEY,
   LOCAL_SECRET_KEY,
+  LAST_PORTAL_URL_STATE_KEY,
   DEFAULT_PROFILE_NAME,
   PROFILE_NAME_RE,
+  CLI_TEST_COMMAND,
+  loadBundledDefaults,
+  getExtensionConfig,
+  generatePkcePair,
+  deriveBrokerUrlFromPortal,
+  buildPortalConnectUrl,
+  openPortalInBrowser,
+  handleSignInFromExtension,
+  handleOpenTestTerminal,
+  handleCopyTestCommand,
+  getActivePendingSignIn: () => activePendingSignIn,
   validateProfileName,
   normalizeProfileName,
   loadProfileStore,

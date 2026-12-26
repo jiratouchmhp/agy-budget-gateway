@@ -9,10 +9,20 @@ import type {
   CompareScopesResponse,
   HierarchyTreeResponse,
   HomeSummaryResponse,
+  ModelCatalogEntry,
+  OpsCapabilities,
 } from '@agy/shared';
+import { getRoleCapabilities } from '@agy/shared';
 import { RouterProvider } from '../../../router';
 import { SessionContext, type Session } from '../../../session';
+import { ToastProvider } from '../../ToastProvider';
+import { buildWorkstationRolloutPlan, LaptopsCard } from '../../setup/LaptopsCard';
+import { SetupStepActivate, summarizeModelsReadiness } from '../../setup/SetupStepActivate';
+import { SetupStepIdp } from '../../setup/SetupStepIdp';
+import type { PeopleStep } from '../../setup/usePeopleStep';
+import type { SignInStep } from '../../setup/useSignInStep';
 import { ChangeCard, resolveChangeStepRoute } from '../ChangeCard';
+import { SetupCard, setupSteps } from '../SetupCard';
 import {
   ExecutiveCompareCard,
   assignDistinctCompareColors,
@@ -468,12 +478,368 @@ describe('ExecutiveCompareCard trajectory and compare data logic', () => {
   });
 });
 
+describe('SetupCard checklist and Track 3 onboarding alignment', () => {
+  function makeChecklistSession(
+    capOverrides: Partial<OpsCapabilities> = {},
+    options: { canTestModels?: boolean; tree?: HierarchyTreeResponse | null } = {},
+  ): Session {
+    return {
+      capabilities: {
+        authMode: 'local_pilot',
+        authPosture: 'platform_only',
+        seedMode: 'none',
+        enableGatewaySimulator: true,
+        liveGatewayConnected: true,
+        telemetrySource: 'sql',
+        socViewerEnabled: false,
+        billingExportConfigured: false,
+        selfServeInviteRequired: true,
+        onboardingCompleted: true,
+        activeIdpProvider: 'standalone_local',
+        oidcSsoReady: false,
+        oidcProviderLabel: 'Platform',
+        unmappedUserPolicy: 'deny',
+        allowLocalSelfRegistration: false,
+        bootstrapAdminRetired: false,
+        primaryDistributionChannel: 'ide_extension',
+        activeEnrolledDeviceCount: 0,
+        activePhase1KeyCount: 0,
+        displayCurrency: 'USD',
+        exchangeRateToUsd: 1,
+        ...capOverrides,
+      },
+      whoAmI: { authenticated: true, onboardingCompleted: true } as Session['whoAmI'],
+      health: null,
+      authMethods: null,
+      authMethod: 'password',
+      localAuthEnabled: true,
+      role: 'org_admin',
+      can: getRoleCapabilities('org_admin'),
+      access: { role: 'org_admin', canTestModels: options.canTestModels ?? true },
+      userId: 'u-admin',
+      email: 'admin@example.com',
+      teamId: 'team-1',
+      buId: 'bu-1',
+      tree: options.tree ?? makeTree(1, 1),
+      treeError: null,
+      reloadTree: async () => {},
+      inboxCounts: null,
+      refreshInbox: () => {},
+      refresh: async () => {},
+      setupFinished: true,
+      openSetup: () => {},
+      restartSetup: async () => {},
+    };
+  }
+
+  it('aligns SetupCard connect and first-request steps with IDE extension vs desktop installer rollout', () => {
+    const ideSteps = setupSteps(makeChecklistSession({ primaryDistributionChannel: 'ide_extension' }), 0);
+    const ideConnect = ideSteps.find((s) => s.id === 'laptop');
+    expect(ideConnect).toMatchObject({
+      title: 'Connect your IDE or CLI',
+      detail: 'Install the pre-configured IDE extension and connect from My usage',
+      done: false,
+      to: { page: 'me', params: { connect: 'ide' } },
+      action: 'My usage',
+    });
+
+    const ideRequest = ideSteps.find((s) => s.id === 'request');
+    expect(ideRequest).toMatchObject({
+      title: 'Send your first request',
+      done: false,
+      to: { page: 'models', view: 'test' },
+      action: 'Model test',
+    });
+    expect(ideRequest?.detail).toContain('Connect your IDE or CLI first');
+
+    const noModelTestSteps = setupSteps(
+      makeChecklistSession({ primaryDistributionChannel: 'ide_extension' }, { canTestModels: false }),
+      0,
+    );
+    expect(noModelTestSteps.find((s) => s.id === 'request')).toMatchObject({
+      title: 'Send your first request',
+      to: { page: 'me', params: { connect: 'ide' } },
+      action: 'My usage',
+    });
+
+    const desktopSteps = setupSteps(makeChecklistSession({ primaryDistributionChannel: 'desktop_installer' }), 0);
+    expect(desktopSteps.find((s) => s.id === 'laptop')).toMatchObject({
+      title: 'Connect your IDE or CLI',
+      detail: 'Download the desktop installer from My usage',
+      done: false,
+      to: { page: 'me', params: { connect: 'desktop' } },
+      action: 'My usage',
+    });
+
+    const connectedSteps = setupSteps(
+      makeChecklistSession({ primaryDistributionChannel: 'ide_extension', activeEnrolledDeviceCount: 2 }),
+      0,
+    );
+    expect(connectedSteps.find((s) => s.id === 'laptop')).toMatchObject({
+      title: 'IDE or CLI connected',
+      done: true,
+    });
+    expect(connectedSteps.find((s) => s.id === 'request')).toMatchObject({
+      title: 'Send your first request',
+      done: false,
+      to: { page: 'me' },
+      action: 'My usage',
+    });
+    expect(connectedSteps.find((s) => s.id === 'request')?.detail).toContain('verify live usage');
+
+    const html = renderToStaticMarkup(
+      createElement(
+        RouterProvider,
+        null,
+        createElement(
+          SessionContext.Provider,
+          { value: makeChecklistSession({ primaryDistributionChannel: 'ide_extension' }) },
+          createElement(SetupCard, { steps: ideSteps, primary: true }),
+        ),
+      ),
+    );
+    expect(html).toContain('home-setup-card');
+    expect(html).toContain('Connect your IDE or CLI');
+    expect(html).toContain('Send your first request');
+  });
+
+  it('builds real rollout guides without fake bash comments or nonexistent setup_laptop paths', () => {
+    const portal = 'https://console.example.com/me';
+    const gateway = 'https://gateway.example.com';
+    const broker = 'https://console.example.com/api/v1/broker';
+
+    const idePlan = buildWorkstationRolloutPlan({
+      app: 'ide_extension',
+      signIn: 'zero_exposure',
+      os: 'macos',
+      gateway,
+      broker,
+      portal,
+      sampleModelId: 'gemini-2.5-flash',
+    });
+    expect(idePlan.steps).toHaveLength(3);
+    expect(idePlan.steps[0].title).toBe(`Open ${portal}`);
+    expect(idePlan.steps[1].title).toBe('Connect editor');
+    expect(idePlan.steps[2].title).toBe('Start coding');
+    expect(idePlan.copyLabel).toBe('Copy onboarding message');
+    expect(idePlan.snippetKind).toBe('message');
+    expect(idePlan.snippet).not.toMatch(/^#/m);
+    expect(idePlan.snippet).toContain(portal);
+    expect(idePlan.snippet).toContain('agy-connect.vsix');
+
+    const desktopPlan = buildWorkstationRolloutPlan({
+      app: 'desktop_installer',
+      signIn: 'zero_exposure',
+      os: 'macos',
+      gateway,
+      broker,
+      portal,
+      sampleModelId: 'gemini-2.5-flash',
+    });
+    expect(desktopPlan.steps).toHaveLength(3);
+    expect(desktopPlan.snippet).not.toMatch(/^#/m);
+    expect(desktopPlan.snippet).toContain(`agy-connect login --broker-url "${broker}" --gateway-url "${gateway}"`);
+    expect(desktopPlan.snippet).toContain('agy-connect doctor');
+
+    for (const signIn of ['mtls', 'phase1'] as const) {
+      for (const os of ['macos', 'linux', 'windows'] as const) {
+        const plan = buildWorkstationRolloutPlan({
+          app: 'ide_extension',
+          signIn,
+          os,
+          gateway,
+          broker,
+          portal,
+          sampleModelId: 'gemini-2.5-flash',
+        });
+        expect(plan.snippet).not.toContain('setup_laptop_unix.sh');
+        expect(plan.snippet).not.toContain('setup_laptop_windows.ps1');
+        expect(plan.snippet).toContain('agy models && agy --model gemini-2.5-flash -p "Hello"');
+      }
+    }
+  });
+
+  it('computes AI models readiness and keeps shareLink pointing to /me on SetupStepActivate', () => {
+    const model = (overrides: Partial<ModelCatalogEntry>): ModelCatalogEntry =>
+      ({
+        modelId: 'gemini-2.5-flash',
+        enabled: true,
+        lifecycleStatus: 'active',
+        lastLiveTestStatus: 'passed',
+        routeSyncStatus: 'synced',
+        ...overrides,
+      }) as ModelCatalogEntry;
+
+    expect(summarizeModelsReadiness([])).toEqual({ enabledCount: 0, readyCount: 0, isReady: false });
+    expect(
+      summarizeModelsReadiness([
+        model({ modelId: 'm1', enabled: true, lifecycleStatus: 'draft' }),
+        model({ modelId: 'm2', enabled: true, lastLiveTestStatus: 'failed' }),
+        model({ modelId: 'm3', enabled: false }),
+      ]),
+    ).toEqual({ enabledCount: 2, readyCount: 0, isReady: false });
+    expect(
+      summarizeModelsReadiness([
+        model({ modelId: 'm1', enabled: true, lifecycleStatus: 'active', routeSyncStatus: 'synced' }),
+        model({ modelId: 'm2', enabled: true, routeSyncStatus: 'drift_missing_in_gateway' }),
+        model({ modelId: 'm3', enabled: false }),
+      ]),
+    ).toEqual({ enabledCount: 2, readyCount: 1, isReady: true });
+
+    const fakePeople = {
+      syncing: false,
+      syncResult: null,
+      sync: async () => {},
+      people: null,
+      search: '',
+      setSearch: () => {},
+      showLeft: false,
+      toggleLeft: () => {},
+      page: 1,
+      setPage: () => {},
+      rows: [],
+      addRow: () => {},
+      changeRow: () => {},
+      removeRow: () => {},
+      savingRows: false,
+      saveRows: async () => {},
+      adminPassword: '',
+      setAdminPassword: () => {},
+      retirePassword: false,
+      setRetirePassword: () => {},
+      laptopApp: 'ide_extension' as const,
+      setLaptopApp: () => {},
+      laptopSignIn: 'zero_exposure' as const,
+      setLaptopSignIn: () => {},
+      finishing: false,
+      finish: async () => true,
+      load: () => {},
+    } satisfies PeopleStep;
+
+    const activateHtml = renderToStaticMarkup(
+      createElement(
+        RouterProvider,
+        null,
+        createElement(
+          ToastProvider,
+          null,
+          createElement(SetupStepActivate, {
+            people: fakePeople,
+            provider: 'entra_id',
+            citizen: false,
+            ruleCount: 2,
+            summary: undefined,
+            canRetirePassword: true,
+            verifiedAt: null,
+            verifiedEmail: null,
+            addresses: {
+              gateway: 'https://gateway.example.com',
+              broker: 'https://console.example.com/api/v1/broker',
+              portal: 'https://console.example.com/me',
+              home: 'https://console.example.com/',
+            },
+          }),
+        ),
+      ),
+    );
+    expect(activateHtml).toContain('onboarding-models-readiness-card');
+    expect(activateHtml).toContain('Open models');
+    expect(activateHtml).toContain('href="/models"');
+    expect(activateHtml).toMatch(/data-testid="onboarding-portal-url"[^>]*>https:\/\/console\.example\.com\/me<\/code>/);
+    expect(activateHtml).not.toMatch(/data-testid="onboarding-portal-url"[^>]*>https:\/\/console\.example\.com\/<\/code>/);
+    expect(activateHtml).toContain('User onboarding portal URL');
+    expect(activateHtml).toContain('Copy onboarding message');
+
+    const laptopsHtml = renderToStaticMarkup(
+      createElement(
+        ToastProvider,
+        null,
+        createElement(LaptopsCard, {
+          people: fakePeople,
+          citizen: false,
+          gateway: 'https://gateway.example.com',
+          broker: 'https://console.example.com/api/v1/broker',
+          portal: 'https://console.example.com/me',
+          shareLink: 'https://console.example.com/me',
+          models: [],
+        }),
+      ),
+    );
+    expect(laptopsHtml).toContain('id="btn-copy-cli-setup"');
+    expect(laptopsHtml).toContain('data-testid="onboarding-cli-snippet"');
+  });
+
+  it('keeps ThaID preset out of the Step 1 card header while preserving its test selector below choices', () => {
+    const fakeSignIn = {
+      form: {
+        deploymentProfile: 'enterprise',
+        activeProvider: 'standalone_local',
+        gcpDomain: '',
+        gcpCustomerId: '',
+        gcpClientId: '',
+        entraTenantId: '',
+        entraClientId: '',
+        entraIssuerUrl: '',
+        oidcIssuerUrl: '',
+        oidcClientId: '',
+        oidcGroupsClaim: 'groups',
+        oidcScopes: 'openid email profile',
+        oidcAcrValues: '',
+        oidcCitizenIdClaim: '',
+        samlEntityId: '',
+        samlSsoUrl: '',
+        samlCertificatePem: '',
+        samlMetadataUrl: '',
+        samlAllowIdpInitiated: false,
+        allowLocalSelfRegistration: false,
+        syncIntervalMinutes: '15',
+        autoOffboardEnabled: true,
+      },
+      change: () => {},
+      load: () => {},
+      applyCitizenPreset: () => {},
+      chooseProvider: () => {},
+      testing: false,
+      testResult: null,
+      test: async () => {},
+      saving: false,
+      save: async () => null,
+    } satisfies SignInStep;
+
+    const html = renderToStaticMarkup(
+      createElement(SetupStepIdp, {
+        formId: 'setup-form',
+        authMode: 'local_pilot',
+        localAuthEnabled: true,
+        iapProtected: false,
+        signIn: fakeSignIn,
+        onCitizenPreset: () => {},
+        serviceAccountEmail: null,
+        redirectUri: 'https://console.example.com/api/v1/auth/oidc/callback',
+        origin: 'https://console.example.com',
+        allowedDomains: [],
+        onSave: () => {},
+      }),
+    );
+
+    const choicesPos = html.indexOf('onboarding-profile-gov-citizen');
+    const thaidBtnPos = html.indexOf('data-testid="btn-onboarding-thaid-preset"');
+    expect(choicesPos).toBeGreaterThan(-1);
+    expect(thaidBtnPos).toBeGreaterThan(choicesPos);
+    expect(html).toContain('id="btn-onboarding-thaid-preset"');
+  });
+});
+
 describe('Typography guard on Stage 2A owned Home files', () => {
   it('uses only valid design-system text sizes (no Tailwind default text-xs/sm/base/lg/xl/2xl or arbitrary text-[...])', () => {
     const forbidden = /\btext-(?:xs|sm|base|lg|xl|[2-9]xl|\[[^\]]+px\])\b/g;
     const files = [
       resolve(import.meta.dirname, '../ChangeCard.tsx'),
       resolve(import.meta.dirname, '../ExecutiveCompareCard.tsx'),
+      resolve(import.meta.dirname, '../SetupCard.tsx'),
+      resolve(import.meta.dirname, '../../setup/LaptopsCard.tsx'),
+      resolve(import.meta.dirname, '../../setup/SetupStepActivate.tsx'),
+      resolve(import.meta.dirname, '../../setup/SetupStepIdp.tsx'),
       resolve(import.meta.dirname, '../../../pages/HomePage.tsx'),
     ];
     for (const file of files) {

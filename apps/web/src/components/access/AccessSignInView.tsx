@@ -38,7 +38,6 @@ import { GroupRulesCard } from './GroupRulesCard';
 import { SignInPath } from './SignInPath';
 import { SignInPeopleCard } from './SignInPeopleCard';
 import { SourcesCard } from './SourcesCard';
-import { ExtraAccessCard, KeyExpiryCard, SystemsCard } from './SummaryCards';
 import { SyncPreviewDrawer } from './SyncPreviewDrawer';
 import { SyncRulesCard } from './SyncRulesCard';
 import { FoldCard, Notice } from './controls';
@@ -408,8 +407,6 @@ export function AccessSignInView({
   const needsAttention = status.overallStatus === 'action_required' || status.overallStatus === 'not_configured';
   const activeRoleMode =
     status.roleManagementMode ?? config?.roleManagementMode ?? primarySource?.roleManagementMode ?? 'platform_managed';
-  // Without the right to read laptops and keys, their cards are left out. Zero would be wrong.
-  const showDevices = summary.data?.devicesAndKeysVisible !== false;
   const teamName = (id: string) => allTeamsFlat.find((t) => t.teamId === id)?.name ?? id;
   const testedBannerSource = activeSsoBanner?.sourceId
     ? sources.find((s) => s.sourceId === activeSsoBanner.sourceId) ?? null
@@ -527,46 +524,40 @@ export function AccessSignInView({
           onSync={() => void handleRunSync(false)}
         />
 
-        <ExtraAccessCard summary={summary} span={showDevices ? 5 : 12} />
-        {showDevices ? (
-          <>
-            <SystemsCard summary={summary} span={3} link={{ page: 'access', view: 'devices' }} />
-            <KeyExpiryCard summary={summary} link={{ page: 'access', view: 'keys' }} />
-          </>
-        ) : null}
-
-        <SourcesCard
-          status={status}
-          sources={sortedSources}
-          canManage={canManageIdentity}
-          scimBaseUrl={scimBaseUrl}
-          testingId={testingSourceId}
-          syncingId={syncingSourceId}
-          scimBusyId={scimBusySourceId}
-          scimTokens={revealedScimTokens}
-          onForgetToken={(id) => setRevealedScimTokens(({ [id]: _gone, ...rest }) => rest)}
-          testResult={inlineTestResult}
-          onCloseTest={() => setInlineTestResult(null)}
-          onConnect={openConnectWizard}
-          actions={{
-            test: (source) => void handleRunLiveTest(source),
-            sync: (source, preview) => void handleRunSync(preview, source.sourceId),
-            edit: (source) => {
-              setEditingSource(source);
-              setSourceDrawerOpen(true);
-            },
-            openWizard: (source) => {
-              setWizardMode('edit');
-              setWizardSource(source);
-              setWizardInitialStep(2);
-              setWizardOpen(true);
-            },
-            makePrimary: (source) => void handleSetPrimary(source),
-            remove: setSourceToRemove,
-            toggleScim: (source) => void handleToggleScim(source),
-            rotateScimToken: (source) => void handleRotateScimToken(source),
-          }}
-        />
+        <div id="idp-sources-section" data-span="12" data-wide="" className="scroll-mt-20">
+          <SourcesCard
+            status={status}
+            sources={sortedSources}
+            canManage={canManageIdentity}
+            scimBaseUrl={scimBaseUrl}
+            testingId={testingSourceId}
+            syncingId={syncingSourceId}
+            scimBusyId={scimBusySourceId}
+            scimTokens={revealedScimTokens}
+            onForgetToken={(id) => setRevealedScimTokens(({ [id]: _gone, ...rest }) => rest)}
+            testResult={inlineTestResult}
+            onCloseTest={() => setInlineTestResult(null)}
+            onConnect={openConnectWizard}
+            actions={{
+              test: (source) => void handleRunLiveTest(source),
+              sync: (source, preview) => void handleRunSync(preview, source.sourceId),
+              edit: (source) => {
+                setEditingSource(source);
+                setSourceDrawerOpen(true);
+              },
+              openWizard: (source) => {
+                setWizardMode('edit');
+                setWizardSource(source);
+                setWizardInitialStep(2);
+                setWizardOpen(true);
+              },
+              makePrimary: (source) => void handleSetPrimary(source),
+              remove: setSourceToRemove,
+              toggleScim: (source) => void handleToggleScim(source),
+              rotateScimToken: (source) => void handleRotateScimToken(source),
+            }}
+          />
+        </div>
 
         <GroupRulesCard
           sources={sources}

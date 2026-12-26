@@ -871,6 +871,8 @@ describe('build_vsix.mjs', () => {
         'extension/src/usageWebview.js',
         'extension/src/workspaceAttribution.js',
         'extension/assets/antigravity-activitybar.svg',
+        'extension/assets/antigravity-icon.svg',
+        'extension/assets/icon.png',
       ]) {
         assert.ok(
           inspected.names.includes(expectedEntry),
@@ -881,8 +883,12 @@ describe('build_vsix.mjs', () => {
       assert.ok(inspected.manifest.includes('Publisher="gov-agy"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
       assert.ok(inspected.manifest.includes('Version="1.1.0"'));
+      assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
+      assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
       assert.ok(inspected.ct.includes('Extension=".svg"'));
+      assert.ok(inspected.ct.includes('Extension=".png"'));
+      assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'gov-agy');
       assert.equal(inspected.pkg.version, '1.1.0');
@@ -1005,7 +1011,7 @@ describe('extension.js lifecycle & secret hygiene', () => {
       ]) {
         assert.ok(registeredCommands.has(cmd), `Command ${cmd} must be registered`);
       }
-      assert.equal(statusBar.text, '$(shield) AI Grant: Disconnected');
+      assert.equal(statusBar.text, '$(shield) Antigravity: Not Connected');
 
       // Exercise completeBootstrapEnrollment + revokeDeviceBestEffort + probeLocalHealth against local stub
       const kp = dpopCrypto.generateDeviceKeypair();
@@ -1382,7 +1388,7 @@ describe('EUX-02 & EUX-09: paste full deep-link fallback & unpinned host warning
         cfg.models.list.map((m) => m.modelId),
         ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
       );
-      assert.equal(verifiedHarness.statusBar.text, '$(shield) AI Grant: Connected');
+      assert.equal(verifiedHarness.statusBar.text, '$(shield) Antigravity: Connected');
     } finally {
       await verifiedHarness.cleanup();
       fs.rmSync(homeDir, { recursive: true, force: true });
@@ -1556,7 +1562,7 @@ describe('EUX-07: loopback proxy deviceId ownership check & ephemeral port fallb
         assert.equal(reused.externalDaemon, true);
         assert.equal(reused.portConflict, false);
         assert.equal(reused.port, occupiedPort);
-        assert.equal(hReuse.statusBar.text, '$(shield) AI Grant: Connected');
+        assert.equal(hReuse.statusBar.text, '$(shield) Antigravity: Connected');
       } finally {
         await hReuse.cleanup();
       }
@@ -1711,7 +1717,7 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
     }
   });
 
-  it('immediately updates VS Code status bar to "$(warning) AI Grant: Re-enroll Required" on onAuthFailure', async () => {
+  it('immediately updates VS Code status bar to "$(warning) Antigravity: Reconnect Required" on onAuthFailure', async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-eux03-sb-'));
     const freePort = await allocateFreeLocalPort();
     const kp = dpopCrypto.generateDeviceKeypair();
@@ -1758,7 +1764,7 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
         0,
         { homeDir },
       );
-      assert.equal(harness.statusBar.text, '$(shield) AI Grant: Connected');
+      assert.equal(harness.statusBar.text, '$(shield) Antigravity: Connected');
 
       const localSecret = await harness.mockContext.secrets.get(harness.ext.LOCAL_SECRET_KEY);
       const res = await rawHttpRequest({
@@ -1769,7 +1775,7 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
       });
       assert.equal(res.statusCode, 401);
       assert.equal(res.json.code, 'DEVICE_REVOKED');
-      assert.equal(harness.statusBar.text, '$(warning) AI Grant: Re-enroll Required');
+      assert.equal(harness.statusBar.text, '$(warning) Antigravity: Reconnect Required');
       assert.ok(harness.statusBar.tooltip.includes('DEVICE_REVOKED'));
       assert.ok(harness.statusBar.tooltip.includes('https://portal.example.go.th'));
     } finally {
@@ -4266,7 +4272,7 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
 
       // Activate with EMPTY credentials in SecretStorage -> seamlessly adopts CLI Go daemon!
       await ext.activate(mockContext, { homeDir });
-      assert.equal(statusBar.text, '$(shield) AI Grant: Connected');
+      assert.equal(statusBar.text, '$(shield) Antigravity: Connected');
 
       // Refresh usage uses config.json secret (NOT stale SecretStorage secret)
       const usageSnap = await ext.handleRefreshUsage(mockContext, { force: true });
@@ -4318,7 +4324,7 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
           fix: 'Please update to v2.0.0',
         },
       });
-      assert.equal(upgradePres.text, '$(arrow-circle-up) AI Grant: Upgrade Required');
+      assert.equal(upgradePres.text, '$(arrow-circle-up) Antigravity: Upgrade Required');
       assert.equal(upgradePres.backgroundColorId, 'statusBarItem.errorBackground');
 
       await ext.deactivate();
@@ -5001,5 +5007,534 @@ describe('PR40 Track 1: loopbackProxy OTLP rewrite/DPoP/UA, attribution headers,
     assert.ok(xssHtml.includes('OTLP off'));
     assert.equal(xssHtml.includes('<img src=x'), false);
     assert.ok(xssHtml.includes('&lt;img src=x'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 13. Track 1: Pre-Configured defaults.json, Native PKCE+DPoP Sign-In & Ready-to-Code UX
+// ---------------------------------------------------------------------------
+describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & Ready-to-Code UX', () => {
+  it('contributes agyConnect.defaultPortalUrl, retires AI Grant branding, and preserves all agyConnect.* command IDs', () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
+    );
+    assert.equal(pkg.displayName, 'Antigravity Connect');
+    assert.equal(JSON.stringify(pkg).includes('AI Grant'), false);
+    assert.equal(
+      pkg.contributes.configuration.properties['agyConnect.defaultPortalUrl'].type,
+      'string',
+    );
+    assert.equal(
+      pkg.contributes.configuration.properties['agyConnect.defaultPortalUrl'].default,
+      '',
+    );
+    const cmdIds = pkg.contributes.commands.map((c) => c.command);
+    for (const expectedId of [
+      'agyConnect.connect',
+      'agyConnect.connectWithCode',
+      'agyConnect.switchProfile',
+      'agyConnect.status',
+      'agyConnect.revert',
+      'agyConnect.openUsageMonitor',
+      'agyConnect.refreshUsage',
+      'agyConnect.requestTopUp',
+    ]) {
+      assert.ok(cmdIds.includes(expectedId), `Missing command ID ${expectedId}`);
+    }
+  });
+
+  it('loads defaults.json safely with strict precedence (VS Code/MDM > defaults.json > globalState)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-defaults-'));
+    const defaultsFile = path.join(tmpDir, 'defaults.json');
+    const brokenFile = path.join(tmpDir, 'broken.json');
+    fs.writeFileSync(
+      defaultsFile,
+      JSON.stringify({
+        defaultPortalUrl: 'https://portal.acme.dev/me',
+        defaultBrokerUrl: 'https://gw.acme.dev/agy-broker',
+        defaultGatewayUrl: 'https://gw.acme.dev',
+        trustedBrokerHosts: ['gw.acme.dev', 'portal.acme.dev'],
+        preconfiguredHost: 'portal.acme.dev',
+      }),
+    );
+    fs.writeFileSync(brokenFile, '{not-valid-json');
+
+    const vsCodeSettings = {
+      trustedBrokerHosts: [],
+      defaultBrokerUrl: '',
+      defaultGatewayUrl: '',
+      defaultPortalUrl: '',
+    };
+    const globalStateMap = new Map();
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') {
+        return {
+          StatusBarAlignment: { Right: 2 },
+          workspace: {
+            getConfiguration: () => ({
+              get: (key, def) =>
+                Object.prototype.hasOwnProperty.call(vsCodeSettings, key)
+                  ? vsCodeSettings[key]
+                  : def,
+            }),
+          },
+          window: {
+            createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+            registerUriHandler: () => ({ dispose() {} }),
+            registerWebviewViewProvider: () => ({ dispose() {} }),
+          },
+          commands: { registerCommand: () => ({ dispose() {} }) },
+          env: { openExternal: async () => true, uriScheme: 'antigravity' },
+          Uri: { parse: (s) => ({ toString: () => s }) },
+        };
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      // Missing or broken defaults.json NEVER throws
+      assert.deepEqual(ext.loadBundledDefaults(path.join(tmpDir, 'missing.json')), {});
+      assert.deepEqual(ext.loadBundledDefaults(brokenFile), {});
+
+      const mockContext = {
+        subscriptions: [],
+        secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
+        globalState: {
+          get: (k) => globalStateMap.get(k),
+          update: async (k, v) => {
+            globalStateMap.set(k, v);
+          },
+        },
+      };
+
+      // 1. Empty VS Code settings -> falls back cleanly to defaults.json
+      const fromDefaults = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: defaultsFile,
+      });
+      assert.equal(fromDefaults.defaultPortalUrl, 'https://portal.acme.dev/me');
+      assert.equal(fromDefaults.defaultBrokerUrl, 'https://gw.acme.dev/agy-broker');
+      assert.equal(fromDefaults.defaultGatewayUrl, 'https://gw.acme.dev');
+      assert.deepEqual(fromDefaults.trustedBrokerHosts, ['gw.acme.dev', 'portal.acme.dev']);
+      assert.equal(fromDefaults.preconfiguredHost, 'portal.acme.dev');
+
+      // 2. Explicit VS Code / MDM settings override defaults.json
+      vsCodeSettings.trustedBrokerHosts = ['mdm.corp.internal'];
+      vsCodeSettings.defaultBrokerUrl = 'https://mdm.corp.internal/api/v1/broker';
+      vsCodeSettings.defaultGatewayUrl = 'https://gw-mdm.corp.internal';
+      vsCodeSettings.defaultPortalUrl = 'https://portal-mdm.corp.internal/me';
+      const fromMdm = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: defaultsFile,
+      });
+      assert.deepEqual(fromMdm.trustedBrokerHosts, ['mdm.corp.internal']);
+      assert.equal(fromMdm.defaultBrokerUrl, 'https://mdm.corp.internal/api/v1/broker');
+      assert.equal(fromMdm.defaultGatewayUrl, 'https://gw-mdm.corp.internal');
+      assert.equal(fromMdm.defaultPortalUrl, 'https://portal-mdm.corp.internal/me');
+
+      // 3. No defaults.json + no VS Code setting -> falls back to globalState lastPortalUrl
+      vsCodeSettings.trustedBrokerHosts = [];
+      vsCodeSettings.defaultBrokerUrl = '';
+      vsCodeSettings.defaultGatewayUrl = '';
+      vsCodeSettings.defaultPortalUrl = '';
+      globalStateMap.set(ext.LAST_PORTAL_URL_STATE_KEY, 'https://remembered.corp.dev/me');
+      const fromGlobalState = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: path.join(tmpDir, 'missing.json'),
+      });
+      assert.equal(fromGlobalState.defaultPortalUrl, 'https://remembered.corp.dev/me');
+      assert.equal(fromGlobalState.preconfiguredHost, '');
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('completes native PKCE S256 + ES256 DPoP device sign-in end-to-end, opens sidebar, and supports mid-poll cancellation', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-signin-e2e-'));
+    const freePort = await allocateFreeLocalPort();
+    let pollAttempts = 0;
+    let savedChallenge = '';
+    let savedThumbprint = '';
+    let savedEnrollmentId = '';
+    let completeVerified = false;
+    let stayPendingForever = false;
+
+    const brokerStub = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/device/start') {
+          savedChallenge = body.codeChallenge;
+          savedThumbprint = dpopCrypto.computeJwkThumbprint(body.publicJwk);
+          savedEnrollmentId = `enr_${crypto.randomBytes(6).toString('hex')}`;
+          pollAttempts = 0;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              enrollmentId: savedEnrollmentId,
+              userCode: 'K7M2-P9Q4',
+              verificationUrl: `http://127.0.0.1:${brokerPort}/?mode=approve-device&enrollmentId=${savedEnrollmentId}`,
+              expiresAt: new Date(Date.now() + 180_000).toISOString(),
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/api/v1/broker/device/poll') {
+          pollAttempts += 1;
+          if (stayPendingForever || pollAttempts === 1) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status: 'pending' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              status: 'approved',
+              exchangeCode: 'exc_native_flow_approved_999',
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/device/complete') {
+          // Verify PKCE S256 codeVerifier against codeChallenge
+          const computedChallenge = crypto
+            .createHash('sha256')
+            .update(String(body.codeVerifier || ''), 'utf8')
+            .digest('base64url');
+          assert.equal(computedChallenge, savedChallenge);
+          assert.equal(body.enrollmentId, savedEnrollmentId);
+          assert.equal(body.exchangeCode, 'exc_native_flow_approved_999');
+
+          // Verify ES256 DPoP proof (ath MUST be omitted on /device/complete)
+          const verified = dpopCrypto.verifyDpopProofForTest(req.headers.dpop, {
+            expectedMethod: 'POST',
+            expectedUrl: `http://127.0.0.1:${brokerPort}/api/v1/broker/device/complete`,
+            expectedThumbprint: savedThumbprint,
+          });
+          assert.equal('ath' in verified.payload, false);
+          completeVerified = true;
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deviceId: 'dev-native-01',
+              accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'native'),
+              refreshToken: 'rt_native_flow_secret_1',
+              expiresIn: 900,
+              brokerUrl: `http://127.0.0.1:${brokerPort}/api/v1/broker`,
+              gatewayUrl: `http://127.0.0.1:${brokerPort}`,
+              userEmail: 'dev@acme.dev',
+              teamName: 'Core Engineering',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((resolve) => brokerStub.listen(0, '127.0.0.1', resolve));
+    const brokerPort = brokerStub.address().port;
+
+    const openedUrls = [];
+    const executedCommands = [];
+    const clipboardWrites = [];
+    const createdTerminals = [];
+    const secretMap = new Map();
+    const globalStateMap = new Map();
+    const envCollectionMap = new Map();
+    const statusBar = {
+      text: '',
+      tooltip: '',
+      command: '',
+      backgroundColor: undefined,
+      show() {},
+      dispose() {},
+    };
+    let registeredProvider = null;
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+            if (key === 'defaultBrokerUrl') return '';
+            if (key === 'defaultPortalUrl') return '';
+            return def;
+          },
+        }),
+      },
+      window: {
+        createStatusBarItem: () => statusBar,
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: (_id, provider) => {
+          registeredProvider = provider;
+          return { dispose() {} };
+        },
+        createTerminal: (opts) => {
+          const term = {
+            name: opts.name,
+            shown: false,
+            sent: [],
+            show() {
+              this.shown = true;
+            },
+            sendText(txt) {
+              this.sent.push(txt);
+            },
+          };
+          createdTerminals.push(term);
+          return term;
+        },
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async (msg) => {
+          throw new Error(`Unexpected error toast: ${msg}`);
+        },
+        showQuickPick: async () => undefined,
+        showInputBox: async () => `http://127.0.0.1:${brokerPort}`,
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        executeCommand: async (id) => {
+          executedCommands.push(id);
+        },
+      },
+      env: {
+        uriScheme: 'antigravity',
+        openExternal: async (uri) => {
+          openedUrls.push(uri.toString());
+          return true;
+        },
+        clipboard: {
+          writeText: async (text) => {
+            clipboardWrites.push(text);
+          },
+        },
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      const mockContext = {
+        subscriptions: [],
+        secrets: {
+          get: async (k) => secretMap.get(k),
+          store: async (k, v) => secretMap.set(k, v),
+          delete: async (k) => secretMap.delete(k),
+        },
+        globalState: {
+          get: (k) => globalStateMap.get(k),
+          update: async (k, v) => globalStateMap.set(k, v),
+        },
+        environmentVariableCollection: {
+          replace: (k, v) => envCollectionMap.set(k, v),
+          delete: (k) => envCollectionMap.delete(k),
+        },
+      };
+
+      const fakeWebviewView = {
+        webview: { options: null, html: '', onDidReceiveMessage: () => {} },
+        onDidDispose: () => {},
+      };
+      await ext.activate(mockContext, { homeDir });
+      assert.ok(registeredProvider);
+      registeredProvider.resolveWebviewView(fakeWebviewView);
+
+      let pendingSnapshotHtml = '';
+      const ok = await ext.handleSignInFromExtension(mockContext, {
+        homeDir,
+        allowInsecureLocalhost: true,
+        pollIntervalMs: 15,
+        onPendingStarted: (pending) => {
+          assert.equal(pending.userCode, 'K7M2-P9Q4');
+          pendingSnapshotHtml = fakeWebviewView.webview.html;
+        },
+      });
+
+      assert.equal(ok, true);
+      assert.equal(completeVerified, true);
+      assert.equal(pollAttempts, 2);
+      assert.equal(ext.getActivePendingSignIn(), null);
+      assert.ok(
+        openedUrls.some((u) => u.includes('/?mode=approve-device&enrollmentId=')),
+        'Must auto-open verificationUrl in browser',
+      );
+      assert.equal(
+        globalStateMap.get(ext.LAST_PORTAL_URL_STATE_KEY),
+        `http://127.0.0.1:${brokerPort}/me`,
+        'Prompted portal URL must be remembered in globalState',
+      );
+      // Pending HTML rendered the monospace user code and action buttons
+      assert.ok(pendingSnapshotHtml.includes('Confirm sign-in in your browser'));
+      assert.ok(pendingSnapshotHtml.includes('K7M2-P9Q4'));
+      assert.ok(pendingSnapshotHtml.includes('data-action="copyDeviceCode"'));
+      assert.ok(pendingSnapshotHtml.includes('data-action="cancelSignIn"'));
+
+      // Post-connect: credentials persisted without accessToken, config.json & gateway.env written, sidebar focused, Ready-to-Code shown!
+      const storedCreds = JSON.parse(secretMap.get(ext.CREDENTIALS_SECRET_KEY));
+      assert.equal(storedCreds.deviceId, 'dev-native-01');
+      assert.equal(storedCreds.refreshToken, 'rt_native_flow_secret_1');
+      assert.equal('accessToken' in storedCreds, false);
+      assert.equal(statusBar.text, '$(shield) Antigravity: Connected');
+      assert.ok(executedCommands.includes('workbench.view.extension.agyConnect'));
+      assert.ok(envCollectionMap.has('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'));
+      assert.equal(fs.existsSync(configBackup.getBackupPaths(homeDir).configPath), true);
+      assert.equal(fs.existsSync(configBackup.getBackupPaths(homeDir).gatewayEnvPath), true);
+      assert.ok(fakeWebviewView.webview.html.includes('Connected &mdash; Ready to code'));
+      assert.ok(fakeWebviewView.webview.html.includes(`127.0.0.1:${freePort}`));
+      assert.ok(fakeWebviewView.webview.html.includes('data-action="openTestTerminal"'));
+      assert.ok(fakeWebviewView.webview.html.includes('data-action="copyTestCommand"'));
+
+      // Exercise openPortalInBrowser -> <portalUrl>/me?connect=ide&from=extension&editor=antigravity
+      const portalUrl = await ext.openPortalInBrowser(mockContext, {
+        allowInsecureLocalhost: true,
+      });
+      assert.equal(
+        portalUrl,
+        `http://127.0.0.1:${brokerPort}/me?connect=ide&from=extension&editor=antigravity`,
+      );
+
+      // Exercise handleOpenTestTerminal & handleCopyTestCommand
+      const termRes = ext.handleOpenTestTerminal();
+      assert.equal(termRes.opened, true);
+      assert.equal(createdTerminals.length, 1);
+      assert.equal(createdTerminals[0].shown, true);
+      assert.deepEqual(createdTerminals[0].sent, ['agy models']);
+
+      const copiedCmd = await ext.handleCopyTestCommand();
+      assert.equal(copiedCmd, 'source ~/.config/antigravity/gateway.env && agy -p "Hello"');
+      assert.equal(clipboardWrites[clipboardWrites.length - 1], copiedCmd);
+
+      // Exercise clean cancellation during pending poll
+      stayPendingForever = true;
+      const cancelledOk = await ext.handleSignInFromExtension(mockContext, {
+        homeDir,
+        allowInsecureLocalhost: true,
+        pollIntervalMs: 5000,
+        onPendingStarted: (pending) => {
+          setTimeout(() => pending.cancel(), 20);
+        },
+      });
+      assert.equal(cancelledOk, false);
+      assert.equal(ext.getActivePendingSignIn(), null);
+
+      await ext.deactivate();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      await new Promise((resolve) => brokerStub.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('renders Track 1 disconnected 3-step onboarding, pending sign-in, and Ready-to-Code states with strict CSP & XSS escaping', () => {
+    const xssHost = 'evil.com"><script>alert(1)</script>';
+    const disconnHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: 'Track1Nonce12345',
+      state: {
+        connected: false,
+        preconfiguredHost: xssHost,
+      },
+    });
+    assert.ok(disconnHtml.includes('Pre-configured for evil.com&quot;&gt;&lt;script&gt;'));
+    assert.equal(disconnHtml.includes('<script>alert(1)'), false);
+    assert.ok(disconnHtml.includes('Sign in via your browser'));
+    assert.ok(disconnHtml.includes('Approve this device'));
+    assert.ok(disconnHtml.includes('Start coding in Antigravity IDE, VS Code, or agy CLI'));
+    assert.ok(disconnHtml.includes('data-action="signIn"'));
+    assert.ok(disconnHtml.includes('data-action="connectWithCode"'));
+    assert.ok(disconnHtml.includes('data-action="openPortal"'));
+    assert.equal(/\sstyle\s*=/i.test(disconnHtml), false);
+    assert.equal(/<[a-z][^>]*\son[a-z]+\s*=\s*["']/i.test(disconnHtml), false);
+
+    // Pending sign-in state
+    const pendingHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: 'Track1Pending123',
+      state: {
+        connected: false,
+        pendingSignIn: {
+          enrollmentId: 'enr-1',
+          userCode: 'ABCD-1234',
+          verificationUrl: 'https://portal.acme.dev/?mode=approve-device',
+          expiresAt: '2026-12-26T06:03:00.000Z',
+        },
+        nowMs: Date.parse('2026-12-26T06:00:00.000Z'),
+      },
+    });
+    assert.ok(pendingHtml.includes('Confirm sign-in in your browser'));
+    assert.ok(pendingHtml.includes('ABCD-1234'));
+    assert.ok(pendingHtml.includes('Expires in 3m 0s'));
+    assert.ok(pendingHtml.includes('data-action="copyDeviceCode"'));
+    assert.ok(pendingHtml.includes('data-action="reopenVerificationUrl"'));
+    assert.ok(pendingHtml.includes('data-action="cancelSignIn"'));
+    assert.equal(/\sstyle\s*=/i.test(pendingHtml), false);
+
+    // Connected zero-request state shows Ready-to-Code quickstart card
+    const readyHtml = usageWebview.renderUsageWebviewHtml(
+      {
+        ok: true,
+        source: 'local_only',
+        cloud: null,
+        localSession: { requestCount: 0, totalTokens: 0, recentCalls: [] },
+      },
+      {
+        nonce: 'Track1Ready12345',
+        state: { connected: true, port: 8787 },
+      },
+    );
+    assert.ok(readyHtml.includes('Connected &mdash; Ready to code'));
+    assert.ok(readyHtml.includes('127.0.0.1:8787'));
+    assert.ok(readyHtml.includes('Config backed up'));
+    assert.ok(readyHtml.includes('data-action="openTestTerminal"'));
+    assert.ok(readyHtml.includes('data-action="copyTestCommand"'));
+    assert.equal(/\sstyle\s*=/i.test(readyHtml), false);
+
+    // Connected with >=1 request hides Ready-to-Code card
+    const activeHtml = usageWebview.renderUsageWebviewHtml(
+      {
+        ok: true,
+        source: 'cloud+local',
+        cloud: makeSampleCloudUsage(),
+        localSession: { requestCount: 1, totalTokens: 1000, recentCalls: [] },
+      },
+      {
+        nonce: 'Track1Active1234',
+        state: { connected: true, port: 8787 },
+      },
+    );
+    assert.equal(activeHtml.includes('Connected &mdash; Ready to code'), false);
   });
 });

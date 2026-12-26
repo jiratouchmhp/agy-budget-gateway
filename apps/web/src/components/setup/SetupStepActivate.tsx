@@ -1,5 +1,15 @@
-import type { IdpProvider, IdpSyncResult, OnboardingHierarchySummary } from '@agy/shared';
-import { FolderSync, KeyRound, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  isModelConnectionComplete,
+  isModelSelectableForRouting,
+  type IdpProvider,
+  type IdpSyncResult,
+  type ModelCatalogEntry,
+  type OnboardingHierarchySummary,
+} from '@agy/shared';
+import { AlertTriangle, CheckCircle2, Cpu, FolderSync, KeyRound, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
+import { getModels } from '../../api/client';
+import { Link } from '../../router';
 import { formatDateTime, formatIdpProviderLabel, formatSyncModeLabel } from '../../utils/format';
 import { PasswordInput } from '../auth/PasswordInput';
 import { Callout } from '../ui/Callout';
@@ -12,6 +22,24 @@ import { CheckRow, Disclosure, Field } from './parts';
 import { PeopleCard } from './PeopleCard';
 import { isStandaloneProvider } from './types';
 import { MIN_PASSWORD, type PeopleStep } from './usePeopleStep';
+
+export interface ModelsReadinessSummary {
+  enabledCount: number;
+  readyCount: number;
+  isReady: boolean;
+}
+
+export function summarizeModelsReadiness(models: readonly ModelCatalogEntry[]): ModelsReadinessSummary {
+  const enabled = models.filter((m) => m.enabled);
+  const ready = enabled.filter(
+    (m) => isModelSelectableForRouting(m) || (isModelConnectionComplete(m) && m.lifecycleStatus === 'pilot'),
+  );
+  return {
+    enabledCount: enabled.length,
+    readyCount: ready.length,
+    isReady: ready.length >= 1,
+  };
+}
 
 export function SetupStepActivate({
   people,
@@ -37,10 +65,31 @@ export function SetupStepActivate({
   verifiedEmail: string | null;
   addresses: { gateway: string; broker: string; portal: string; home: string };
 }) {
+  const [models, setModels] = useState<ModelCatalogEntry[] | null>(null);
+  const [modelsError, setModelsError] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getModels()
+      .then((list) => {
+        if (!active) return;
+        setModels(list);
+        setModelsError(false);
+      })
+      .catch(() => {
+        if (!active) return;
+        setModelsError(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const local = isStandaloneProvider(provider);
   const isSaml = provider === 'saml_sso';
   const teams = summary?.teams ?? [];
   const verified = Boolean(verifiedAt?.trim());
+  const modelReadiness = models ? summarizeModelsReadiness(models) : null;
 
   return (
     <div data-testid="onboarding-step-4" className="space-y-[18px]">
@@ -115,13 +164,58 @@ export function SetupStepActivate({
         </Disclosure>
       ) : null}
 
+      <Card
+        testId="onboarding-models-readiness-card"
+        icon={Cpu}
+        tone={modelReadiness ? (modelReadiness.isReady ? 'good' : 'warn') : modelsError ? 'warn' : 'plain'}
+        title="AI models readiness"
+        finding={
+          modelReadiness
+            ? `**${modelReadiness.readyCount} of ${modelReadiness.enabledCount}** enabled models verified ready`
+            : modelsError
+              ? 'Could not verify the model catalog right now.'
+              : 'Checking enabled models…'
+        }
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            {modelReadiness ? (
+              modelReadiness.isReady ? (
+                <Chip tone="good" icon={CheckCircle2}>
+                  Ready
+                </Chip>
+              ) : (
+                <Chip tone="warn" icon={AlertTriangle}>
+                  Check models
+                </Chip>
+              )
+            ) : modelsError ? (
+              <Chip tone="warn" icon={AlertTriangle}>
+                Check models
+              </Chip>
+            ) : (
+              <Chip tone="plain">Checking</Chip>
+            )}
+            <Link to={{ page: 'models' }} data-testid="btn-onboarding-open-models" className="ledger-btn-secondary ledger-btn-sm">
+              Open models
+            </Link>
+          </div>
+        }
+      >
+        <p className="text-small text-mid">
+          {modelReadiness?.isReady
+            ? 'Users need at least one verified model enabled before sending their first prompt. You can manage enabled models or run a live check anytime in Models.'
+            : 'Users need at least one verified model enabled before sending their first prompt. Open Models to enable a model and verify its gateway connection.'}
+        </p>
+      </Card>
+
       <LaptopsCard
         people={people}
         citizen={citizen}
         gateway={addresses.gateway}
         broker={addresses.broker}
         portal={addresses.portal}
-        shareLink={local ? addresses.portal : addresses.home}
+        shareLink={addresses.portal}
+        models={models}
       />
 
       {local ? (

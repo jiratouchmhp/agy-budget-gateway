@@ -22,7 +22,7 @@ export const REQUIRED_SRC_FILES = [
   'workspaceAttribution.js',
 ];
 
-export const REQUIRED_ASSET_FILES = ['antigravity-activitybar.svg'];
+export const REQUIRED_ASSET_FILES = ['antigravity-activitybar.svg', 'icon.png'];
 
 // Precompute standard IEEE 802.3 CRC-32 lookup table (polynomial 0xedb88320).
 const CRC32_TABLE = (() => {
@@ -165,6 +165,7 @@ export function renderContentTypesXml() {
   <Default Extension=".json" ContentType="application/json" />
   <Default Extension=".js" ContentType="application/javascript" />
   <Default Extension=".svg" ContentType="image/svg+xml" />
+  <Default Extension=".png" ContentType="image/png" />
   <Default Extension=".md" ContentType="text/markdown" />
   <Default Extension=".txt" ContentType="text/plain" />
 </Types>
@@ -180,6 +181,15 @@ export function renderVsixManifestXml(pkg) {
   const categories = escapeXml(Array.isArray(pkg.categories) ? pkg.categories.join(',') : 'Other');
   const tags = escapeXml(Array.isArray(pkg.keywords) ? pkg.keywords.join(',') : '');
   const vscodeEngine = escapeXml((pkg.engines && pkg.engines.vscode) || '^1.85.0');
+  const iconRel =
+    typeof pkg.icon === 'string' && pkg.icon.trim()
+      ? pkg.icon.trim().replace(/\\/g, '/').replace(/^\.?\//, '')
+      : '';
+  const iconAssetPath = iconRel ? `extension/${iconRel}` : '';
+  const iconMetaXml = iconAssetPath ? `\n    <Icon>${escapeXml(iconAssetPath)}</Icon>` : '';
+  const iconAssetXml = iconAssetPath
+    ? `\n    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="${escapeXml(iconAssetPath)}" Addressable="true" />`
+    : '';
 
   return `<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
@@ -195,7 +205,7 @@ export function renderVsixManifestXml(pkg) {
       <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace,ui" />
-    </Properties>
+    </Properties>${iconMetaXml}
   </Metadata>
   <Installation>
     <InstallationTarget Id="Microsoft.VisualStudio.Code" />
@@ -203,7 +213,7 @@ export function renderVsixManifestXml(pkg) {
   <Dependencies />
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
-    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />${iconAssetXml}
   </Assets>
 </PackageManifest>
 `;

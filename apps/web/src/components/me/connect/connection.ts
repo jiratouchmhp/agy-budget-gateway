@@ -1,6 +1,16 @@
-import type { PrimaryDistributionChannel, SetupManifestArtifact, SetupManifestResponse } from '@agy/shared';
+import type {
+  EnrolledDevice,
+  EnrollmentDeepLinks,
+  PrimaryDistributionChannel,
+  SetupManifestArtifact,
+  SetupManifestResponse,
+} from '@agy/shared';
 import type { PortalMeResponse } from '../../../api/client';
 import type { useSession } from '../../../session';
+
+export type IdeEditorChoice = 'antigravity' | 'vscode' | 'vscode-insiders';
+
+export const EDITOR_STORAGE_KEY = 'agy.connect.editor';
 
 type Capabilities = ReturnType<typeof useSession>['capabilities'];
 
@@ -123,4 +133,104 @@ export function saveJson(name: string, value: unknown) {
   link.download = name;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+const PLACEHOLDER_HOSTS = new Set(['example', 'example.com', 'example.org', 'example.net']);
+const PLACEHOLDER_SUFFIXES = ['.example', '.example.com', '.example.org', '.example.net'];
+
+/** Returns a real hostname for display (skipping `.example` / `.example.com` placeholders). */
+export function hostnameOf(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.trim().toLowerCase();
+    if (!host) return null;
+    if (PLACEHOLDER_HOSTS.has(host) || PLACEHOLDER_SUFFIXES.some((s) => host.endsWith(s))) {
+      return null;
+    }
+    return host;
+  } catch {
+    return null;
+  }
+}
+
+/** Normalizes an `?editor=` query param or stored value to a known editor choice. */
+export function normalizeEditorChoice(raw: string | null | undefined): IdeEditorChoice | null {
+  if (!raw) return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'antigravity' || v === 'antigravity-ide') return 'antigravity';
+  if (v === 'vscode' || v === 'code') return 'vscode';
+  if (v === 'vscode-insiders' || v === 'code-insiders' || v === 'insiders') return 'vscode-insiders';
+  return null;
+}
+
+export function readStoredEditorChoice(): IdeEditorChoice {
+  if (typeof window === 'undefined') return 'antigravity';
+  try {
+    return normalizeEditorChoice(window.localStorage?.getItem(EDITOR_STORAGE_KEY)) ?? 'antigravity';
+  } catch {
+    return 'antigravity';
+  }
+}
+
+export function writeStoredEditorChoice(editor: IdeEditorChoice): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.setItem(EDITOR_STORAGE_KEY, editor);
+  } catch {
+    // Ignore restricted storage access
+  }
+}
+
+/** Picks the exact URI scheme for the selected editor, falling back cleanly if a scheme was omitted. */
+export function deepLinkForEditor(
+  deepLinks: EnrollmentDeepLinks,
+  editor: IdeEditorChoice = 'antigravity',
+): string {
+  if (editor === 'vscode') {
+    return deepLinks.vscode || deepLinks.antigravityIde.replace(/^antigravity:\/\//i, 'vscode://');
+  }
+  if (editor === 'vscode-insiders') {
+    return (
+      deepLinks.vscodeInsiders ||
+      deepLinks.antigravityIde.replace(/^antigravity:\/\//i, 'vscode-insiders://')
+    );
+  }
+  return deepLinks.antigravityIde;
+}
+
+/** Returns the 1-line CLI command to install `agy-connect.vsix` into the selected editor. */
+export function vsixCliCommand(editor: IdeEditorChoice): string {
+  if (editor === 'vscode') return 'code --install-extension ~/Downloads/agy-connect.vsix';
+  if (editor === 'vscode-insiders') return 'code-insiders --install-extension ~/Downloads/agy-connect.vsix';
+  return 'antigravity --install-extension ~/Downloads/agy-connect.vsix';
+}
+
+/** Resolves the pre-configured host for a ready `.vsix` artifact, respecting explicit server metadata. */
+export function resolveVsixPreconfiguredHost(
+  vsix: (SetupManifestArtifact & { preconfiguredForHost?: string | null }) | null,
+  connection: LaptopConnection,
+): string | null {
+  if (!vsix?.available) return null;
+  if ('preconfiguredForHost' in vsix) {
+    const raw = vsix.preconfiguredForHost?.trim();
+    if (!raw) return null;
+    return hostnameOf(raw.includes('://') ? raw : `https://${raw}`);
+  }
+  return hostnameOf(connection.controlPlaneUrl) ?? hostnameOf(connection.brokerUrl);
+}
+
+/** Returns the most recently active enrolled device, if any. */
+export function latestActiveDevice(devices: readonly EnrolledDevice[] | undefined): EnrolledDevice | null {
+  if (!devices || devices.length === 0) return null;
+  const active = devices.filter((d) => d.status === 'active');
+  if (active.length === 0) return null;
+  return active.reduce((best, cur) => {
+    const bestTs = Date.parse(best.lastSeenAt || best.createdAt || '') || 0;
+    const curTs = Date.parse(cur.lastSeenAt || cur.createdAt || '') || 0;
+    return curTs >= bestTs ? cur : best;
+  });
 }

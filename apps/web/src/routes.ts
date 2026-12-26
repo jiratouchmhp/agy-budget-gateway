@@ -142,6 +142,8 @@ export const ROUTE_PARAMS = [
   'app',
   'spend',
   'day',
+  'connect',
+  'editor',
 ] as const;
 
 export type RouteParamName = (typeof ROUTE_PARAMS)[number];
@@ -210,7 +212,7 @@ export function normalizeRoute(input: RouteInput): Route {
     delete params.scopeType;
     delete params.scopeId;
   }
-  if (Boolean(params.from) !== Boolean(params.to)) {
+  if (Boolean(params.from) !== Boolean(params.to) && !(input.page === 'me' && params.connect && params.from)) {
     delete params.from;
     delete params.to;
   }

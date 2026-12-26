@@ -115,6 +115,8 @@ describe('parseRoute and routeHref round-trips', () => {
       app: 'vscode',
       spend: '0.5-1.25',
       day: '2026-12-22',
+      connect: 'ide',
+      editor: 'vscode',
     };
     const route = normalizeRoute({ page: 'costs', view: 'requests', params });
     const href = routeHref(route);
@@ -126,6 +128,12 @@ describe('parseRoute and routeHref round-trips', () => {
 
     const withExtra = `${url.search}&unknown=1&foo=bar`;
     expect(parseRoute(url.pathname, withExtra)).toEqual(route);
+
+    expect(parseRoute('/me', '?connect=ide&from=extension&editor=vscode')).toEqual({
+      page: 'me',
+      view: null,
+      params: { connect: 'ide', from: 'extension', editor: 'vscode' },
+    });
   });
 
   it('falls back to the default view when an unknown view segment is given', () => {

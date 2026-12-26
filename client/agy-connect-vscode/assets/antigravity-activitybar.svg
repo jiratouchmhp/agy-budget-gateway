@@ -1,7 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M12 3L4.5 19.5" />
-  <path d="M12 3L19.5 19.5" />
-  <path d="M7.5 14H16.5" />
-  <circle cx="12" cy="18.5" r="1.5" fill="currentColor" stroke="none" />
-  <path d="M5 6.5A9 9 0 0 1 19 6.5" stroke-opacity="0.55" />
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+  <!-- Official sculpted Antigravity A-arch silhouette paired with FinOps telemetry meter bars -->
+  <g transform="translate(1.68 0.9) scale(0.86)">
+    <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" />
+  </g>
+  <rect x="8.3" y="18.6" width="1.9" height="3.6" rx="0.95" />
+  <rect x="11.05" y="16.1" width="1.9" height="6.1" rx="0.95" />
+  <rect x="13.8" y="17.5" width="1.9" height="4.7" rx="0.95" />
 </svg>

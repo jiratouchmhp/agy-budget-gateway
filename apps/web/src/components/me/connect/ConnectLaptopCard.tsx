@@ -1,12 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AppWindow, ChevronRight, CodeXml, Globe, LaptopMinimal, MonitorDown, Terminal, Undo2, type LucideIcon } from 'lucide-react';
-import type { PrimaryDistributionChannel } from '@agy/shared';
+import type { EnrolledDevice, PrimaryDistributionChannel } from '@agy/shared';
 import type { PortalCopy } from '../../../i18n/portalCopy';
 import { cn } from '../../../utils/cn';
 import { Card } from '../../ui/Card';
 import { Chip, IconTile } from '../../ui/Chip';
 import type { MyFormat } from '../format';
-import type { LaptopConnection } from './connection';
+import type { IdeEditorChoice, LaptopConnection } from './connection';
 import { DesktopPanel } from './DesktopPanel';
 import { IdePanel } from './IdePanel';
 import { BrowserPanel, ShellPanel } from './OtherPanels';
@@ -24,13 +24,25 @@ const ICONS: Record<PrimaryDistributionChannel, LucideIcon> = {
 export function ConnectLaptopCard({
   connection,
   activeDevices,
+  devices = [],
   allowed,
+  onRefreshDevices,
+  requestedChannel = null,
+  requestedEditor = null,
+  expandNonce = 0,
+  fromExtension = false,
   copy,
   format,
 }: {
   connection: LaptopConnection;
   activeDevices: number;
+  devices?: readonly EnrolledDevice[];
   allowed: boolean;
+  onRefreshDevices?: () => Promise<void> | void;
+  requestedChannel?: PrimaryDistributionChannel | null;
+  requestedEditor?: IdeEditorChoice | null;
+  expandNonce?: number;
+  fromExtension?: boolean;
   copy: PortalCopy;
   format: MyFormat;
 }) {
@@ -38,9 +50,18 @@ export function ConnectLaptopCard({
   const { channels, primaryChannel } = connection;
   const link = useLaptopLink(copy);
   const connected = activeDevices > 0;
-  const [open, setOpen] = useState<boolean | null>(null);
+  const [open, setOpen] = useState<boolean | null>(() => (expandNonce > 0 ? true : null));
   const expanded = open ?? !connected;
-  const [picked, setPicked] = useState<PrimaryDistributionChannel | null>(null);
+  const [picked, setPicked] = useState<PrimaryDistributionChannel | null>(() => requestedChannel);
+
+  useEffect(() => {
+    if (expandNonce <= 0) return;
+    setOpen(true);
+    if (requestedChannel && channels.includes(requestedChannel)) {
+      setPicked(requestedChannel);
+    }
+  }, [expandNonce, requestedChannel, channels]);
+
   const channel = picked && channels.includes(picked) ? picked : channels[0];
 
   const labels: Record<PrimaryDistributionChannel, string> = {
@@ -60,7 +81,13 @@ export function ConnectLaptopCard({
 
   if (!expanded) {
     return (
-      <Card span={12} flush label={tp.connectCardTitle} testId="portal-zero-exposure-connect">
+      <Card
+        span={12}
+        flush
+        id="portal-zero-exposure-connect"
+        label={tp.connectCardTitle}
+        testId="portal-zero-exposure-connect"
+      >
         <button
           type="button"
           id="portal-connect-summary-toggle"
@@ -82,11 +109,12 @@ export function ConnectLaptopCard({
     );
   }
 
-  const panel = { connection, copy, format, link, allowed };
+  const panel = { connection, copy, format, link, allowed, activeDevices, devices, onRefreshDevices };
   return (
     <Card
       span={12}
       flush
+      id="portal-zero-exposure-connect"
       icon={LaptopMinimal}
       title={tp.connectCardTitle}
       info={tp.connectCardSubtitle}
@@ -143,7 +171,9 @@ export function ConnectLaptopCard({
           ) : null}
 
           <div key={channel} className="anim-fade [--d:0ms]">
-            {channel === 'ide_extension' ? <IdePanel {...panel} /> : null}
+            {channel === 'ide_extension' ? (
+              <IdePanel {...panel} requestedEditor={requestedEditor} fromExtension={fromExtension} />
+            ) : null}
             {channel === 'desktop_installer' ? <DesktopPanel {...panel} /> : null}
             {channel === 'browser_workspace' ? <BrowserPanel connection={connection} copy={copy} /> : null}
             {channel === 'pipe_to_shell' ? <ShellPanel connection={connection} copy={copy} /> : null}

@@ -10,10 +10,28 @@ import type {
   PortalRunningTotalSeries,
   PortalTelemetryHealth,
   PortalWorkflowSpendRow,
+  SelfBootstrapResponse,
 } from '@agy/shared';
 import { getPortalMe } from '../../../api/client';
 import { PORTAL_COPY } from '../../../i18n/portalCopy';
+import {
+  parseConnectLaunchIntent,
+  stripTransientConnectSearch,
+} from '../../../pages/DeveloperPortalPage';
 import { ToastProvider } from '../../ToastProvider';
+import { ConnectLaptopCard } from '../connect/ConnectLaptopCard';
+import {
+  deepLinkForEditor,
+  hostnameOf,
+  latestActiveDevice,
+  normalizeEditorChoice,
+  resolveVsixPreconfiguredHost,
+  vsixCliCommand,
+  type LaptopConnection,
+} from '../connect/connection';
+import { DesktopPanel } from '../connect/DesktopPanel';
+import { IdePanel } from '../connect/IdePanel';
+import { resolveConnectLaunchUri, type LaptopLink } from '../connect/useLaptopLink';
 import { makeMyFormat } from '../format';
 import { MyDevicesCard, formatTelemetryPillText } from '../MyDevicesCard';
 import {
@@ -528,6 +546,306 @@ describe('MyDevicesCard Tool Telemetry status pill', () => {
   });
 });
 
+describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)', () => {
+  const sampleBootstrap: SelfBootstrapResponse = {
+    bootstrapCode: 'boot_abc12345',
+    expiresAt: '2026-12-26T06:00:00.000Z',
+    brokerUrl: 'https://ai-portal.acme.com/api/v1/broker',
+    gatewayUrl: 'https://ai-gateway.acme.com',
+    controlPlaneUrl: 'https://ai-portal.acme.com',
+    deepLinks: {
+      antigravityIde: 'antigravity://antigravity.agy-connect/enroll?code=boot_abc12345',
+      desktopApp: 'agy-connect://enroll?code=boot_abc12345',
+      vscode: 'vscode://antigravity.agy-connect/enroll?code=boot_abc12345',
+      vscodeInsiders: 'vscode-insiders://antigravity.agy-connect/enroll?code=boot_abc12345',
+    },
+  };
+
+  const sampleConnection: LaptopConnection = {
+    gatewayUrl: 'https://ai-gateway.acme.com',
+    controlPlaneUrl: 'https://ai-portal.acme.com',
+    brokerUrl: 'https://ai-portal.acme.com/api/v1/broker',
+    setupUrl: 'https://ai-portal.acme.com/api/v1/setup',
+    cloudIdeUrl: '',
+    marketplaceUrl: 'https://open-vsx.org/extension/antigravity/agy-connect',
+    checksumsUrl: 'https://ai-portal.acme.com/api/v1/setup/checksums.txt',
+    artifacts: [
+      {
+        id: 'extension-vsix',
+        kind: 'vsix',
+        os: 'all',
+        arch: 'universal',
+        filename: 'agy-connect.vsix',
+        available: true,
+        sizeBytes: 49152,
+        sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        downloadUrl: 'https://ai-portal.acme.com/api/v1/setup/extension.vsix',
+      },
+      {
+        id: 'macos-pkg',
+        kind: 'installer',
+        os: 'macos',
+        arch: 'universal',
+        filename: 'agy-connect.pkg',
+        available: true,
+        sizeBytes: 12 * 1024 * 1024,
+        sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+        downloadUrl: 'https://ai-portal.acme.com/api/v1/setup/agy-connect.pkg',
+      },
+    ],
+    channels: ['ide_extension', 'desktop_installer'],
+    primaryChannel: 'ide_extension',
+  };
+
+  const activeDevice: EnrolledDevice = {
+    deviceId: 'dev-mbp',
+    userId: 'user-alice',
+    userEmail: 'alice@acme.com',
+    deviceName: 'Alice MacBook Pro',
+    os: 'macos',
+    arch: 'arm64',
+    clientVersion: '1.2.0',
+    jwkThumbprint: 'thumbprint123456',
+    status: 'active',
+    createdAt: '2026-12-20T00:00:00.000Z',
+    lastSeenAt: '2026-12-26T05:00:00.000Z',
+    revokedAt: null,
+    revokeReason: null,
+  };
+
+  const idleLink: LaptopLink = {
+    busy: null,
+    made: null,
+    error: null,
+    connect: async () => {},
+  };
+
+  it('extracts real hostnames while skipping placeholder .example/.example.com domains', () => {
+    expect(hostnameOf('https://ai-portal.acme.com/api/v1/broker')).toBe('ai-portal.acme.com');
+    expect(hostnameOf('http://localhost:8080/me')).toBe('localhost');
+    expect(hostnameOf('https://portal.example.com')).toBeNull();
+    expect(hostnameOf('https://gateway.example')).toBeNull();
+    expect(hostnameOf('https://example.com')).toBeNull();
+    expect(hostnameOf('not-a-url')).toBeNull();
+    expect(hostnameOf('')).toBeNull();
+  });
+
+  it('maps editor choices to exact URI schemes and CLI install commands', () => {
+    expect(normalizeEditorChoice('VSCode')).toBe('vscode');
+    expect(normalizeEditorChoice('vscode-insiders')).toBe('vscode-insiders');
+    expect(normalizeEditorChoice('antigravity')).toBe('antigravity');
+    expect(normalizeEditorChoice('unknown')).toBeNull();
+
+    expect(resolveConnectLaunchUri('ide', sampleBootstrap, 'antigravity')).toBe(
+      sampleBootstrap.deepLinks.antigravityIde,
+    );
+    expect(resolveConnectLaunchUri('ide', sampleBootstrap, 'vscode')).toBe(
+      sampleBootstrap.deepLinks.vscode,
+    );
+    expect(resolveConnectLaunchUri('ide', sampleBootstrap, 'vscode-insiders')).toBe(
+      sampleBootstrap.deepLinks.vscodeInsiders,
+    );
+    expect(resolveConnectLaunchUri('desktop', sampleBootstrap)).toBe(
+      sampleBootstrap.deepLinks.desktopApp,
+    );
+
+    // Falls back cleanly if backend omitted optional vscode/vscodeInsiders properties
+    expect(
+      deepLinkForEditor(
+        {
+          antigravityIde: 'antigravity://antigravity.agy-connect/enroll?code=boot_x',
+          desktopApp: 'agy-connect://enroll?code=boot_x',
+        },
+        'vscode',
+      ),
+    ).toBe('vscode://antigravity.agy-connect/enroll?code=boot_x');
+
+    expect(vsixCliCommand('antigravity')).toBe('antigravity --install-extension ~/Downloads/agy-connect.vsix');
+    expect(vsixCliCommand('vscode')).toBe('code --install-extension ~/Downloads/agy-connect.vsix');
+    expect(vsixCliCommand('vscode-insiders')).toBe(
+      'code-insiders --install-extension ~/Downloads/agy-connect.vsix',
+    );
+  });
+
+  it('parses ?connect, ?editor, and ?from=extension query params and strips only transient params', () => {
+    expect(parseConnectLaunchIntent('?connect=ide&editor=vscode&from=extension')).toEqual({
+      channel: 'ide_extension',
+      editor: 'vscode',
+      fromExtension: true,
+    });
+    expect(parseConnectLaunchIntent('?connect=desktop')).toEqual({
+      channel: 'desktop_installer',
+      editor: undefined,
+      fromExtension: false,
+    });
+    expect(parseConnectLaunchIntent('?connect=ide&editor=vscode-insiders')).toEqual({
+      channel: 'ide_extension',
+      editor: 'vscode-insiders',
+      fromExtension: false,
+    });
+    expect(parseConnectLaunchIntent('?range=7d')).toBeNull();
+
+    expect(stripTransientConnectSearch('?range=7d&connect=ide&editor=vscode&from=extension')).toBe('?range=7d');
+    expect(stripTransientConnectSearch('?connect=desktop')).toBe('');
+    expect(stripTransientConnectSearch('?month=2026-11')).toBe('?month=2026-11');
+  });
+
+  it('picks latest active device and respects preconfigured host metadata', () => {
+    const revokedNewer: EnrolledDevice = {
+      ...activeDevice,
+      deviceId: 'dev-old',
+      deviceName: 'Revoked Laptop',
+      status: 'revoked',
+      lastSeenAt: '2026-12-26T05:30:00.000Z',
+    };
+    expect(latestActiveDevice([revokedNewer, activeDevice])?.deviceName).toBe('Alice MacBook Pro');
+    expect(latestActiveDevice([revokedNewer])).toBeNull();
+
+    expect(resolveVsixPreconfiguredHost(sampleConnection.artifacts[0], sampleConnection)).toBe('ai-portal.acme.com');
+    expect(
+      resolveVsixPreconfiguredHost(
+        { ...sampleConnection.artifacts[0], preconfiguredForHost: null },
+        sampleConnection,
+      ),
+    ).toBeNull();
+    expect(
+      resolveVsixPreconfiguredHost(sampleConnection.artifacts[0], {
+        ...sampleConnection,
+        controlPlaneUrl: 'https://portal.example.com',
+        brokerUrl: 'https://broker.example.com',
+      }),
+    ).toBeNull();
+  });
+
+  it('renders IdePanel 3-step flow in English with VS Code selector, pre-configured chip, sidebar fallback, and live status', () => {
+    const madeLink: LaptopLink = {
+      busy: null,
+      made: { target: 'ide', editor: 'vscode', data: sampleBootstrap },
+      error: null,
+      connect: async () => {},
+    };
+    const waitingHtml = renderToStaticMarkup(
+      createElement(IdePanel, {
+        connection: sampleConnection,
+        link: madeLink,
+        allowed: true,
+        activeDevices: 0,
+        devices: [],
+        onRefreshDevices: () => {},
+        requestedEditor: 'vscode',
+        fromExtension: true,
+        copy: EN_COPY,
+        format: EN_FMT,
+      }),
+    );
+
+    expect(waitingHtml).toContain('portal-ide-editor-selector');
+    expect(waitingHtml).toContain('Pre-configured for ai-portal.acme.com');
+    expect(waitingHtml).toContain('Package ready · 48 KB');
+    expect(waitingHtml).toContain('Extensions → ⋯ → Install from VSIX…');
+    expect(waitingHtml).toContain('code --install-extension ~/Downloads/agy-connect.vsix');
+    expect(waitingHtml).toContain('Connect in VS Code');
+    expect(waitingHtml).toContain('ledger-btn-primary');
+    expect(waitingHtml).toContain('Sign In &amp; Connect');
+    expect(waitingHtml).toContain('Paste Link or Code');
+    expect(waitingHtml).toContain('vscode://antigravity.agy-connect/enroll?code=boot_abc12345');
+    expect(waitingHtml).toContain('btn-copy-ide-code');
+    expect(waitingHtml).toContain('portal-ide-step3');
+    expect(waitingHtml).toContain('127.0.0.1:8787');
+    expect(waitingHtml).toContain('source ~/.config/antigravity/gateway.env &amp;&amp; agy models');
+    expect(waitingHtml).toContain('agy -p &quot;Hello&quot;');
+    expect(waitingHtml).toContain('Waiting for your editor to connect…');
+    expect(waitingHtml).toContain('Check connection');
+
+    const connectedHtml = renderToStaticMarkup(
+      createElement(IdePanel, {
+        connection: sampleConnection,
+        link: idleLink,
+        allowed: true,
+        activeDevices: 1,
+        devices: [activeDevice],
+        onRefreshDevices: () => {},
+        requestedEditor: 'vscode',
+        copy: EN_COPY,
+        format: EN_FMT,
+      }),
+    );
+    expect(connectedHtml).toContain('Connected · Alice MacBook Pro');
+    expect(connectedHtml).toContain('1 active device');
+  });
+
+  it('renders IdePanel and DesktopPanel 3-step flows completely localized in Thai (th-TH)', () => {
+    const ideThHtml = renderToStaticMarkup(
+      createElement(IdePanel, {
+        connection: sampleConnection,
+        link: idleLink,
+        allowed: true,
+        activeDevices: 0,
+        devices: [],
+        onRefreshDevices: () => {},
+        requestedEditor: 'vscode',
+        copy: TH_COPY,
+        format: TH_FMT,
+      }),
+    );
+    expect(ideThHtml).toContain('ตั้งค่าล่วงหน้าสำหรับ ai-portal.acme.com');
+    expect(ideThHtml).toContain('เชื่อมต่อใน VS Code');
+    expect(ideThHtml).toContain('เริ่มใช้งานเครื่องมือ AI และตรวจสอบการเชื่อมต่อ');
+    expect(ideThHtml).toContain('รอการเชื่อมต่อจากโปรแกรมแก้ไขโค้ดของคุณ…');
+    expect(ideThHtml).toContain('ตรวจสอบการเชื่อมต่อ');
+    expect(ideThHtml).not.toContain('Pre-configured for');
+    expect(ideThHtml).not.toContain('Check connection');
+
+    const desktopThHtml = renderToStaticMarkup(
+      createElement(DesktopPanel, {
+        connection: sampleConnection,
+        link: idleLink,
+        allowed: true,
+        activeDevices: 1,
+        devices: [activeDevice],
+        onRefreshDevices: () => {},
+        copy: TH_COPY,
+        format: TH_FMT,
+      }),
+    );
+    expect(desktopThHtml).toContain('portal-desktop-step3');
+    expect(desktopThHtml).toContain('agy-connect doctor');
+    expect(desktopThHtml).toContain('agy -p &quot;Hello&quot;');
+    expect(desktopThHtml).toContain('เชื่อมต่อแล้ว · Alice MacBook Pro');
+    expect(desktopThHtml).toContain('ใช้งานอยู่ 1 อุปกรณ์');
+  });
+
+  it('auto-expands ConnectLaptopCard with anchor id #portal-zero-exposure-connect for deep-link intents', () => {
+    const expandedHtml = renderToStaticMarkup(
+      createElement(
+        ToastProvider,
+        null,
+        createElement(ConnectLaptopCard, {
+          connection: sampleConnection,
+          activeDevices: 1,
+          devices: [activeDevice],
+          allowed: true,
+          onRefreshDevices: () => {},
+          requestedChannel: 'desktop_installer',
+          expandNonce: 1,
+          copy: EN_COPY,
+          format: EN_FMT,
+        }),
+      ),
+    );
+    expect(expandedHtml).toContain('id="portal-zero-exposure-connect"');
+    expect(expandedHtml).toContain('portal-channel-panel-desktop_installer');
+    expect(expandedHtml).toContain('portal-desktop-step3');
+
+    const portalSource = readFileSync(
+      resolve(import.meta.dirname, '../../../pages/DeveloperPortalPage.tsx'),
+      'utf8',
+    );
+    expect(portalSource).toContain('const isNew = activeDevices === 0;');
+    expect(portalSource).not.toContain('activeDevices === 0 && requests.length === 0');
+  });
+});
+
 describe('Track 4 typography, jargon, and public repo hygiene guard', () => {
   it('enforces design-system typography tokens, no uppercase, no banned jargon, and clean repo hygiene', () => {
     const forbiddenSize = /\btext-(?:xs|sm|base|lg|xl|[2-9]xl|\[\d+(?:\.\d+)?(?:px|rem|em)\])\b/g;
@@ -541,6 +859,13 @@ describe('Track 4 typography, jargon, and public repo hygiene guard', () => {
       resolve(import.meta.dirname, '../RecentRequestsCard.tsx'),
       resolve(import.meta.dirname, '../MyDevicesCard.tsx'),
       resolve(import.meta.dirname, '../usePortalData.ts'),
+      resolve(import.meta.dirname, '../connect/ConnectLaptopCard.tsx'),
+      resolve(import.meta.dirname, '../connect/IdePanel.tsx'),
+      resolve(import.meta.dirname, '../connect/DesktopPanel.tsx'),
+      resolve(import.meta.dirname, '../connect/useLaptopLink.ts'),
+      resolve(import.meta.dirname, '../connect/connection.ts'),
+      resolve(import.meta.dirname, '../../../i18n/copy.en.ts'),
+      resolve(import.meta.dirname, '../../../i18n/copy.th.ts'),
       resolve(import.meta.dirname, '../../../pages/DeveloperPortalPage.tsx'),
     ];
     for (const file of files) {

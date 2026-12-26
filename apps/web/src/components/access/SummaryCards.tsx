@@ -2,8 +2,7 @@ import type { AccessSummary } from '@agy/shared';
 import { describeExtraAccess, describeKeyExpiry } from '@agy/shared';
 import { Clock, Laptop, Users } from 'lucide-react';
 import { Link } from '../../router';
-import { allowedViews, type RouteInput } from '../../routes';
-import { useSession } from '../../session';
+import { type RouteInput } from '../../routes';
 import { formatRoleLabel } from '../../utils/format';
 import { Legend } from '../ui/Bars';
 import { Card } from '../ui/Card';
@@ -97,6 +96,11 @@ export function ExtraAccessCard({ summary, span }: { summary: AccessSummaryState
   );
 }
 
+const CONNECT_IDE_ROUTE: RouteInput = {
+  page: 'me',
+  params: { connect: 'ide' },
+};
+
 export function SystemsCard({
   summary,
   span = 4,
@@ -110,8 +114,6 @@ export function SystemsCard({
   height?: number;
   link?: RouteInput;
 }) {
-  const { access } = useSession();
-  const canSeeInstallers = allowedViews('settings', access).some((v) => v.id === 'distribution');
   const parts = systemParts(summary.data?.devicesByOs ?? []);
   const total = parts.reduce((n, p) => n + p.value, 0);
   return (
@@ -140,11 +142,13 @@ export function SystemsCard({
           title="No devices enrolled"
           detail="Devices appear here once users sign in from a client."
           action={
-            canSeeInstallers ? (
-              <Link to={{ page: 'settings', view: 'distribution' }} className="ledger-btn-secondary">
-                Download installer
-              </Link>
-            ) : undefined
+            <Link
+              to={CONNECT_IDE_ROUTE}
+              data-testid="btn-systems-connect-device"
+              className="ledger-btn-secondary"
+            >
+              Connect a device
+            </Link>
           }
         />
       ) : (

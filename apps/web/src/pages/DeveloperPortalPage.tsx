@@ -1,10 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { HandCoins } from 'lucide-react';
+import type { PrimaryDistributionChannel } from '@agy/shared';
 import { AdminPreviewPicker } from '../components/me/AdminPreviewPicker';
 import { BudgetRequestsCard } from '../components/me/BudgetRequestsCard';
 import { ConnectLaptopCard } from '../components/me/connect/ConnectLaptopCard';
 import { LegacyKeysCard } from '../components/me/connect/LegacyKeysCard';
-import { readLaptopConnection } from '../components/me/connect/connection';
+import {
+  normalizeEditorChoice,
+  readLaptopConnection,
+  writeStoredEditorChoice,
+  type IdeEditorChoice,
+} from '../components/me/connect/connection';
 import { EnrollCard } from '../components/me/EnrollCard';
 import { makeMyFormat } from '../components/me/format';
 import { MyDevicesCard } from '../components/me/MyDevicesCard';
@@ -36,6 +42,56 @@ import { PortalLocaleToggle, fill, formatNextMonthlyResetDate, usePortalLocale }
 import { useRoute } from '../router';
 import { useSession } from '../session';
 
+export interface ConnectLaunchIntent {
+  channel: PrimaryDistributionChannel;
+  editor?: IdeEditorChoice;
+  fromExtension: boolean;
+}
+
+const TRANSIENT_CONNECT_PARAMS = ['connect', 'editor', 'from'] as const;
+
+/** Parses `?connect=ide|desktop`, `?editor=vscode|antigravity|vscode-insiders`, and `?from=extension`. */
+export function parseConnectLaunchIntent(
+  search: string,
+  routeParams?: Record<string, string | undefined>,
+): ConnectLaunchIntent | null {
+  const qs = new URLSearchParams(search);
+  const rawConnect = (qs.get('connect') ?? routeParams?.connect ?? '').trim().toLowerCase();
+  const rawEditor = qs.get('editor') ?? routeParams?.editor ?? '';
+  const rawFrom = (qs.get('from') ?? routeParams?.from ?? '').trim().toLowerCase();
+
+  let channel: PrimaryDistributionChannel | null = null;
+  if (rawConnect === 'ide' || rawConnect === 'ide_extension') channel = 'ide_extension';
+  else if (rawConnect === 'desktop' || rawConnect === 'desktop_installer') channel = 'desktop_installer';
+  else if (rawConnect === 'browser' || rawConnect === 'browser_workspace') channel = 'browser_workspace';
+  else if (rawConnect === 'shell' || rawConnect === 'pipe_to_shell') channel = 'pipe_to_shell';
+
+  const editor = normalizeEditorChoice(rawEditor) ?? undefined;
+  const fromExtension = rawFrom === 'extension';
+
+  if (!channel && !editor && !fromExtension) return null;
+  return {
+    channel: channel ?? 'ide_extension',
+    editor,
+    fromExtension,
+  };
+}
+
+/** Strips transient connect query parameters while preserving period and other filters. */
+export function stripTransientConnectSearch(search: string): string {
+  const qs = new URLSearchParams(search);
+  let changed = false;
+  for (const key of TRANSIENT_CONNECT_PARAMS) {
+    if (qs.has(key)) {
+      qs.delete(key);
+      changed = true;
+    }
+  }
+  if (!changed) return search;
+  const next = qs.toString();
+  return next ? `?${next}` : '';
+}
+
 /** My usage: what is left, where it went, and how to connect a laptop. In English and Thai. */
 export function DeveloperPortalPage() {
   const { route, setParams } = useRoute();
@@ -54,6 +110,12 @@ export function DeveloperPortalPage() {
   const data = usePortalData(period);
   const { portalMe: me, usage, manifest, load } = data;
   const [topUp, setTopUp] = useState<TopUpDrawerTarget | null>(null);
+  const routeParamsRecord = route.params as Record<string, string | undefined>;
+  const [pendingConnect, setPendingConnect] = useState<ConnectLaunchIntent | null>(() =>
+    typeof window !== 'undefined' ? parseConnectLaunchIntent(window.location.search, routeParamsRecord) : null,
+  );
+  const [appliedConnect, setAppliedConnect] = useState<(ConnectLaunchIntent & { nonce: number }) | null>(null);
+  const connectNonceRef = useRef(0);
 
   const timeZone = usage?.timezone || me?.user.policy?.resetTimezone || 'UTC';
   const format = useMemo(() => makeMyFormat(locale, timeZone), [locale, timeZone]);
@@ -82,6 +144,56 @@ export function DeveloperPortalPage() {
     if (action || scope) setParams({ action: undefined, scope: undefined });
     if (asked.fromHash) window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
   }, [me, canRequestTopUp, action, scope, setParams]);
+
+  // Capture connect deep-link params arriving via SPA route transitions as well as direct page loads.
+  const connectParam = routeParamsRecord.connect;
+  const editorParam = routeParamsRecord.editor;
+  const fromParam = routeParamsRecord.from;
+  useEffect(() => {
+    const intent = parseConnectLaunchIntent(
+      typeof window !== 'undefined' ? window.location.search : '',
+      { connect: connectParam, editor: editorParam, from: fromParam },
+    );
+    if (intent) setPendingConnect(intent);
+  }, [connectParam, editorParam, fromParam]);
+
+  // Apply `?connect=ide|desktop` & `?editor=...` once the portal renders and strip transient params.
+  useEffect(() => {
+    if (!me || !pendingConnect) return;
+    const nextNonce = ++connectNonceRef.current;
+    if (pendingConnect.editor) writeStoredEditorChoice(pendingConnect.editor);
+    setAppliedConnect({ ...pendingConnect, nonce: nextNonce });
+    setPendingConnect(null);
+
+    const paramPatch: Record<string, undefined> = {};
+    for (const key of TRANSIENT_CONNECT_PARAMS) {
+      if (routeParamsRecord[key] !== undefined) paramPatch[key] = undefined;
+    }
+    if (Object.keys(paramPatch).length > 0) {
+      setParams(paramPatch as Parameters<typeof setParams>[0], { replace: true });
+    }
+    if (typeof window !== 'undefined') {
+      const cleanedSearch = stripTransientConnectSearch(window.location.search);
+      if (cleanedSearch !== window.location.search) {
+        window.history.replaceState({}, '', `${window.location.pathname}${cleanedSearch}${window.location.hash}`);
+      }
+    }
+  }, [me, pendingConnect, routeParamsRecord, setParams]);
+
+  // Smoothly scroll to `#portal-zero-exposure-connect` after the card expands for a connect link.
+  const appliedConnectNonce = appliedConnect?.nonce ?? 0;
+  useEffect(() => {
+    if (appliedConnectNonce <= 0 || typeof window === 'undefined') return;
+    const raf = window.requestAnimationFrame?.(() => {
+      document.getElementById('portal-zero-exposure-connect')?.scrollIntoView?.({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    });
+    return () => {
+      if (typeof raf === 'number') window.cancelAnimationFrame?.(raf);
+    };
+  }, [appliedConnectNonce]);
 
   const profile = manifest?.deploymentProfile ?? me?.deploymentProfile ?? capabilities.deploymentProfile ?? 'enterprise';
   const keysAllowed =
@@ -124,10 +236,22 @@ export function DeveloperPortalPage() {
     const requests = me.recentRequests ?? [];
     const shared = { copy, format };
     const connect = canConnect ? (
-      <ConnectLaptopCard key="connect" {...shared} connection={connection} activeDevices={activeDevices} allowed={user.userStatus === 'active'} />
+      <ConnectLaptopCard
+        key="connect"
+        {...shared}
+        connection={connection}
+        activeDevices={activeDevices}
+        devices={devices}
+        allowed={user.userStatus === 'active'}
+        onRefreshDevices={() => load(true, user.userId)}
+        requestedChannel={appliedConnect?.channel ?? null}
+        requestedEditor={appliedConnect?.editor ?? null}
+        expandNonce={appliedConnect?.nonce ?? 0}
+        fromExtension={appliedConnect?.fromExtension ?? false}
+      />
     ) : null;
-    /** Someone who has not started yet needs the laptop first and the charts later. */
-    const isNew = activeDevices === 0 && requests.length === 0;
+    /** Anyone without an active connected device sees Connect a device prominently at the top. */
+    const isNew = activeDevices === 0;
     const activePeriodRange = me.periodRange ?? period.portalRange;
 
     return (

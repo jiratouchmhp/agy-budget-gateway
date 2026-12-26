@@ -75,6 +75,11 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
   const teams = units.reduce((n, u) => n + u.teams.length, 0);
   const people = tree?.totals.activeUsers ?? 0;
   const laptop = (c.activeEnrolledDeviceCount ?? 0) > 0 || (c.activePhase1KeyCount ?? 0) > 0;
+  const usesDesktopInstaller = c.primaryDistributionChannel === 'desktop_installer';
+  const connectParams: Record<string, string> = {
+    connect: usesDesktopInstaller ? 'desktop' : 'ide',
+  };
+  const connectRoute: RouteInput = { page: 'me', params: connectParams };
   const test = access.canTestModels ? open('models', 'test') : null;
   const email = c.emailTransport !== undefined && c.emailTransport !== 'none';
 
@@ -92,19 +97,34 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
     },
     {
       id: 'laptop',
-      title: laptop ? 'Workstation connected' : 'Connect a workstation',
-      detail: laptop ? 'Antigravity is connected to this gateway' : 'Download the installer from My usage',
+      title: laptop ? 'IDE or CLI connected' : 'Connect your IDE or CLI',
+      detail: laptop
+        ? usesDesktopInstaller
+          ? 'Desktop client is connected to this gateway'
+          : 'IDE extension or CLI is connected to this gateway'
+        : usesDesktopInstaller
+          ? 'Download the desktop installer from My usage'
+          : 'Install the pre-configured IDE extension and connect from My usage',
       done: laptop,
-      to: { page: 'me' },
+      to: connectRoute,
       action: 'My usage',
     },
     {
       id: 'request',
-      title: requests > 0 ? 'First request recorded' : 'Send a test request',
-      detail: requests > 0 ? 'Requests are flowing through the gateway' : 'Verify budget enforcement and cost tracking',
+      title: requests > 0 ? 'First request recorded' : 'Send your first request',
+      detail:
+        requests > 0
+          ? 'Requests are flowing through the gateway'
+          : laptop
+            ? test
+              ? 'Send a prompt from your connected tool and verify live usage in My usage or Model test'
+              : 'Send a prompt from your connected tool and verify live usage in My usage'
+            : test
+              ? 'Connect your IDE or CLI first, or run a gateway test in Model test'
+              : 'Connect your IDE or CLI from My usage, then send your first prompt',
       done: requests > 0,
-      to: test ?? { page: 'me' },
-      action: test ? 'Model test' : 'My usage',
+      to: laptop ? { page: 'me' } : (test ?? connectRoute),
+      action: laptop ? 'My usage' : test ? 'Model test' : 'My usage',
     },
     {
       id: 'people',

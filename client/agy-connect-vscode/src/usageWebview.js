@@ -133,6 +133,78 @@ function formatRelativeTime(iso, nowMs = Date.now()) {
   return `${diffDays}d ago`;
 }
 
+/**
+ * Renders the official multi-color Google Antigravity A-arch vector mark
+ * aligned with the Antigravity FinOps web console (`BrandIcons.tsx`).
+ * Uses a scoped ID prefix so multiple marks never collide in the DOM.
+ * @param {number} size
+ * @param {string} uidPrefix
+ * @returns {string}
+ */
+function renderAntigravityLogoSvg(size = 22, uidPrefix = 'agy') {
+  const safePrefix = String(uidPrefix || 'agy').replace(/[^A-Za-z0-9_-]/g, '');
+  const m0 = `${safePrefix}-m0`;
+  const f1 = `${safePrefix}-f1`;
+  const f2 = `${safePrefix}-f2`;
+  const f3 = `${safePrefix}-f3`;
+  const f5 = `${safePrefix}-f5`;
+  const f6 = `${safePrefix}-f6`;
+  const f7 = `${safePrefix}-f7`;
+  const f8 = `${safePrefix}-f8`;
+  const f9 = `${safePrefix}-f9`;
+  const f10 = `${safePrefix}-f10`;
+  const f11 = `${safePrefix}-f11`;
+
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="brand-svg">
+    <mask id="${m0}" height="23" maskUnits="userSpaceOnUse" width="24" x="0" y="1">
+      <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="#fff" />
+    </mask>
+    <g mask="url(#${m0})">
+      <g filter="url(#${f1})"><path d="M-1.018-3.992c-.408 3.591 2.686 6.89 6.91 7.37 4.225.48 7.98-2.043 8.387-5.633.408-3.59-2.686-6.89-6.91-7.37-4.225-.479-7.98 2.043-8.387 5.633z" fill="#FFE432" /></g>
+      <g filter="url(#${f2})"><path d="M15.269 7.747c1.058 4.557 5.691 7.374 10.348 6.293 4.657-1.082 7.575-5.653 6.516-10.21-1.058-4.556-5.691-7.374-10.348-6.292-4.657 1.082-7.575 5.653-6.516 10.21z" fill="#FC413D" /></g>
+      <g filter="url(#${f3})"><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C" /></g>
+      <g filter="url(#${f5})"><path d="M-7.608 14.703c3.352 3.424 9.126 3.208 12.896-.483 3.77-3.69 4.108-9.459.756-12.883C2.69-2.087-3.083-1.871-6.853 1.82c-3.77 3.69-4.108 9.458-.755 12.883z" fill="#00B95C" /></g>
+      <g filter="url(#${f6})"><path d="M9.932 27.617c1.04 4.482 5.384 7.303 9.7 6.3 4.316-1.002 6.971-5.448 5.93-9.93-1.04-4.483-5.384-7.304-9.7-6.301-4.316 1.002-6.971 5.448-5.93 9.93z" fill="#3186FF" /></g>
+      <g filter="url(#${f7})"><path d="M2.572-8.185C.392-3.329 2.778 2.472 7.9 4.771c5.122 2.3 11.042.227 13.222-4.63 2.18-4.855-.205-10.656-5.327-12.955-5.122-2.3-11.042-.227-13.222 4.63z" fill="#FBBC04" /></g>
+      <g filter="url(#${f8})"><path d="M-3.267 38.686c-5.277-2.072 3.742-19.117 5.984-24.83 2.243-5.712 8.34-8.664 13.616-6.592 5.278 2.071 11.533 13.482 9.29 19.195-2.242 5.713-23.613 14.298-28.89 12.227z" fill="#3186FF" /></g>
+      <g filter="url(#${f9})"><path d="M28.71 17.471c-1.413 1.649-5.1.808-8.236-1.878-3.135-2.687-4.531-6.201-3.118-7.85 1.412-1.649 5.1-.808 8.235 1.878s4.532 6.2 3.119 7.85z" fill="#749BFF" /></g>
+      <g filter="url(#${f10})"><path d="M18.163 9.077c5.81 3.93 12.502 4.19 14.946.577 2.443-3.612-.287-9.727-6.098-13.658-5.81-3.931-12.502-4.19-14.946-.577-2.443 3.612.287 9.727 6.098 13.658z" fill="#FC413D" /></g>
+      <g filter="url(#${f11})"><path d="M-.915 2.684c-1.44 3.473-.97 6.967 1.05 7.804 2.02.837 4.824-1.3 6.264-4.772 1.44-3.473.97-6.967-1.05-7.804-2.02-.837-4.824 1.3-6.264 4.772z" fill="#FFEE48" /></g>
+    </g>
+    <defs>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="17.587" id="${f1}" width="19.838" x="-3.288" y="-11.917"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="1.117" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="38.565" id="${f2}" width="38.9" x="4.251" y="-13.493"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="5.4" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="${f3}" width="40.955" x="-21.889" y="-10.592"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.591" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.595" id="${f5}" width="36.632" x="-19.099" y="-10.278"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.591" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="34.087" id="${f6}" width="33.533" x=".981" y="8.758"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.363" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="35.276" id="${f7}" width="35.978" x="-6.143" y="-21.659"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.954" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="46.523" id="${f8}" width="45.114" x="-11.96" y="-.46"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.531" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="24.054" id="${f9}" width="25.094" x="10.485" y=".58"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.159" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="30.007" id="${f10}" width="33.508" x="5.833" y="-12.467"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="2.669" /></filter>
+      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="26.151" id="${f11}" width="22.194" x="-8.355" y="-8.876"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.303" /></filter>
+    </defs>
+  </svg>`;
+}
+
+/**
+ * Renders the elevated brand emblem (official Antigravity mark + cobalt FinOps
+ * telemetry badge) used in disconnected and pending-approval states.
+ * @param {string} uidPrefix
+ * @returns {string}
+ */
+function renderBrandEmblem(uidPrefix = 'hero') {
+  return `<div class="brand-emblem" aria-hidden="true">
+    ${renderAntigravityLogoSvg(28, uidPrefix)}
+    <span class="brand-emblem-badge">
+      <svg width="10" height="10" viewBox="0 0 12 12" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="1.5" y="6.2" width="2.2" height="4.3" rx="1.1" fill="#DBEAFE" />
+        <rect x="4.9" y="2.2" width="2.2" height="8.3" rx="1.1" fill="#FFFFFF" />
+        <rect x="8.3" y="4.2" width="2.2" height="6.3" rx="1.1" fill="#93C5FD" />
+      </svg>
+    </span>
+  </div>`;
+}
+
 function formatSyncClock(iso) {
   if (!iso || typeof iso !== 'string') return '';
   const d = new Date(iso);
@@ -396,6 +468,18 @@ function renderLimitRow(limit, currency, nowMs, addWidthClass) {
   `;
 }
 
+function formatPendingExpiry(expiresAtIso, nowMs = Date.now()) {
+  if (!expiresAtIso || typeof expiresAtIso !== 'string') return '';
+  const targetMs = Date.parse(expiresAtIso);
+  if (!Number.isFinite(targetMs)) return '';
+  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+  if (diffSec <= 0) return 'Expiring soon';
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins > 0) return `Expires in ${mins}m ${secs}s`;
+  return `Expires in ${secs}s`;
+}
+
 /**
  * Renders the complete self-contained HTML for the Antigravity Usage Monitor Webview
  * with strict nonce-based CSP and full HTML escaping.
@@ -411,6 +495,9 @@ function renderLimitRow(limit, currency, nowMs, addWidthClass) {
  *     port?: number,
  *     externalDaemon?: boolean,
  *     authError?: { code?: string, message?: string, fix?: string } | null,
+ *     preconfiguredHost?: string,
+ *     pendingSignIn?: { enrollmentId?: string, userCode?: string, verificationUrl?: string, expiresAt?: string } | null,
+ *     backupSaved?: boolean,
  *     nowMs?: number
  *   }
  * }} [options={}]
@@ -423,6 +510,16 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
   const period = PERIOD_KEYS.includes(state.period) ? state.period : 'today';
   const nowMs = typeof state.nowMs === 'number' && Number.isFinite(state.nowMs) ? state.nowMs : Date.now();
   const authError = state.authError && typeof state.authError === 'object' ? state.authError : null;
+  const preconfiguredHost =
+    typeof state.preconfiguredHost === 'string' && state.preconfiguredHost.trim()
+      ? state.preconfiguredHost.trim()
+      : '';
+  const pendingSignIn =
+    state.pendingSignIn && typeof state.pendingSignIn === 'object' ? state.pendingSignIn : null;
+  const displayPort =
+    typeof state.port === 'number' && Number.isInteger(state.port) && state.port > 0
+      ? state.port
+      : 8787;
 
   const cloud = snapshot && snapshot.cloud ? snapshot.cloud : null;
   const local = snapshot && snapshot.localSession ? snapshot.localSession : null;
@@ -967,11 +1064,87 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       border-color: transparent;
     }
     .btn-primary:hover { background: var(--agy-btn-hover); }
+    .btn-link {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--agy-accent-2);
+      font-family: var(--agy-sans);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 6px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn-link:hover { text-decoration: underline; }
 
-    /* Empty disconnected state */
+    /* Brand lockup & emblem */
+    .brand-svg {
+      display: block;
+      flex-shrink: 0;
+    }
+    .brand-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--agy-border);
+    }
+    .brand-lockup {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--agy-fg);
+      min-width: 0;
+    }
+    .brand-lockup-sub {
+      font-weight: 400;
+      color: var(--agy-muted);
+    }
+    .brand-emblem {
+      position: relative;
+      width: 48px;
+      height: 48px;
+      border-radius: 13px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(155deg, #131f38 0%, #0b1220 100%);
+      border: 1px solid rgba(96, 165, 250, 0.32);
+      box-shadow: 0 3px 12px rgba(15, 23, 42, 0.22);
+    }
+    .brand-emblem-badge {
+      position: absolute;
+      right: -4px;
+      bottom: -4px;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #3B82F6 0%, #1D4ED8 100%);
+      border: 2px solid var(--agy-surface);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .brand-eyebrow {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--agy-fg);
+    }
+    .brand-eyebrow-sub {
+      font-weight: 400;
+      color: var(--agy-muted);
+    }
+
+    /* Empty disconnected & pending sign-in states */
     .empty-state {
-      margin-top: 24px;
-      padding: 20px 16px;
+      margin-top: 16px;
+      padding: 18px 14px;
       border-radius: 10px;
       border: 1px solid var(--agy-border);
       background: var(--agy-surface);
@@ -983,8 +1156,111 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     }
     .empty-title { font-size: 14px; font-weight: 600; margin: 0; }
     .empty-desc { font-size: 12px; color: var(--agy-muted); margin: 0; max-width: 280px; }
-    .empty-actions { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: 220px; margin-top: 4px; }
+    .empty-actions { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: 240px; margin-top: 4px; }
     .empty-hint { font-size: 11px; color: var(--agy-muted); padding: 4px 0; }
+
+    /* 3-step onboarding list */
+    .onboard-steps {
+      list-style: none;
+      margin: 2px 0;
+      padding: 0;
+      width: 100%;
+      max-width: 260px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      text-align: left;
+    }
+    .onboard-step {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--agy-fg);
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--agy-border);
+      background: var(--agy-bg);
+    }
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 17px;
+      height: 17px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      background: rgba(21, 93, 252, 0.14);
+      color: var(--agy-accent-2);
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    /* Pending device code box */
+    .device-code-box {
+      width: 100%;
+      max-width: 240px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid rgba(21, 93, 252, 0.35);
+      background: rgba(21, 93, 252, 0.08);
+      text-align: center;
+    }
+    .device-code {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: var(--agy-fg);
+      user-select: all;
+    }
+    .pending-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--agy-muted);
+    }
+
+    /* Post-connect Ready to code card */
+    .ready-card {
+      border-color: rgba(22, 163, 74, 0.32);
+      background: linear-gradient(180deg, rgba(22, 163, 74, 0.06) 0%, var(--agy-surface) 100%);
+    }
+    .ready-head {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .ready-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--agy-fg);
+    }
+    .ready-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .ready-desc {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--agy-muted);
+    }
+    .ready-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .inline-code {
+      font-family: var(--agy-mono);
+      font-size: 11px;
+      padding: 0 3px;
+      border-radius: 3px;
+      background: var(--agy-bar-track);
+      color: var(--agy-fg);
+    }
   `;
 
   const script = `
@@ -1009,21 +1285,50 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 
   let bodyHtml = '';
 
-  if (!connected) {
+  if (!connected && pendingSignIn) {
+    const expiryText = formatPendingExpiry(pendingSignIn.expiresAt, nowMs);
     bodyHtml = `
       <div class="wrap">
         <div class="empty-state">
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3L4.5 19.5" />
-            <path d="M12 3L19.5 19.5" />
-            <path d="M7.5 14H16.5" />
-            <circle cx="12" cy="18.5" r="1.5" fill="currentColor" stroke="none" />
-          </svg>
-          <h2 class="empty-title">Not Connected</h2>
-          <p class="empty-desc">Connect with Antigravity Zero-Key Connect to view live token usage, cache savings, and budget limits.</p>
+          ${renderBrandEmblem('pending')}
+          <div class="brand-eyebrow">Antigravity <span class="brand-eyebrow-sub">FinOps</span></div>
+          <h2 class="empty-title">Confirm sign-in in your browser</h2>
+          <p class="empty-desc">Approve this device in the browser page that just opened and confirm the verification code below.</p>
+          <div class="device-code-box" aria-label="Device verification code">
+            <span class="device-code mono">${escapeHtml(pendingSignIn.userCode || '')}</span>
+          </div>
+          <div class="pending-status">
+            <span class="dot dot-warn"></span>
+            <span>Waiting for approval${expiryText ? ` · ${escapeHtml(expiryText)}` : '...'}</span>
+          </div>
           <div class="empty-actions">
-            <button type="button" class="btn btn-primary" data-action="connect">Sign In &amp; Connect</button>
-            <button type="button" class="btn" data-action="connectWithCode">Connect with Code</button>
+            <button type="button" class="btn btn-primary" data-action="copyDeviceCode">Copy Code</button>
+            <button type="button" class="btn" data-action="reopenVerificationUrl">Open Browser Again</button>
+            <button type="button" class="btn-link" data-action="cancelSignIn">Cancel</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (!connected) {
+    const hostPillHtml = preconfiguredHost
+      ? `<span class="pill pill-accent">Pre-configured for ${escapeHtml(preconfiguredHost)}</span>`
+      : '';
+    bodyHtml = `
+      <div class="wrap">
+        <div class="empty-state">
+          ${renderBrandEmblem('disconnected')}
+          <div class="brand-eyebrow">Antigravity <span class="brand-eyebrow-sub">FinOps</span></div>
+          <h2 class="empty-title">Not Connected</h2>
+          ${hostPillHtml}
+          <ol class="onboard-steps" aria-label="Onboarding steps">
+            <li class="onboard-step"><span class="step-num mono">1</span><span>Sign in via your browser</span></li>
+            <li class="onboard-step"><span class="step-num mono">2</span><span>Approve this device</span></li>
+            <li class="onboard-step"><span class="step-num mono">3</span><span>Start coding in Antigravity IDE, VS Code, or agy CLI</span></li>
+          </ol>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-primary" data-action="signIn">Sign In &amp; Connect</button>
+            <button type="button" class="btn" data-action="connectWithCode">Paste Link or Code</button>
+            <button type="button" class="btn-link" data-action="openPortal">Open Portal in Browser</button>
           </div>
         </div>
       </div>
@@ -1220,9 +1525,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const authBannerHtml = authError
       ? `
         <div class="banner">
-          <div><strong>Re-enrollment Required${authError.code ? ` (${escapeHtml(authError.code)})` : ''}</strong></div>
-          <div class="muted">${escapeHtml(authError.fix || authError.message || 'Please re-enroll this workstation.')}</div>
-          <div><button type="button" class="btn btn-primary" data-action="connectWithCode">Re-enroll Device</button></div>
+          <div><strong>Reconnect Required${authError.code ? ` (${escapeHtml(authError.code)})` : ''}</strong></div>
+          <div class="muted">${escapeHtml(authError.fix || authError.message || 'Please reconnect this workstation.')}</div>
+          <div><button type="button" class="btn btn-primary" data-action="signIn">Reconnect Device</button></div>
         </div>
       `
       : '';
@@ -1233,6 +1538,47 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           <div class="banner banner-warn">
             <div>Showing cached/local data — cloud sync unavailable: ${escapeHtml(snapshot.lastCloudError)}</div>
           </div>
+        `
+        : '';
+
+    const cloudTodayReqs =
+      cloud && cloud.windows && cloud.windows.today
+        ? toSafeNumber(cloud.windows.today.requestCount, 0)
+        : 0;
+    const cloudMonthReqs =
+      cloud && cloud.windows && cloud.windows.month
+        ? toSafeNumber(cloud.windows.month.requestCount, 0)
+        : 0;
+    const cloudRollingReqs =
+      cloud && cloud.windows && cloud.windows.rolling14d
+        ? toSafeNumber(cloud.windows.rolling14d.requestCount, 0)
+        : 0;
+    const localReqs = local ? toSafeNumber(local.requestCount, 0) : 0;
+    const totalObservedRequests = Math.max(
+      metrics.requestCount,
+      cloudTodayReqs,
+      cloudMonthReqs,
+      cloudRollingReqs,
+      localReqs,
+    );
+    const readyCardHtml =
+      !authError && totalObservedRequests === 0
+        ? `
+          <section class="card ready-card" aria-label="Ready to code">
+            <div class="ready-head">
+              <span class="dot dot-ok"></span>
+              <span class="ready-title">Connected &mdash; Ready to code</span>
+            </div>
+            <div class="ready-meta">
+              <span class="pill mono">127.0.0.1:${escapeHtml(String(displayPort))}</span>
+              <span class="pill">Config backed up</span>
+            </div>
+            <p class="ready-desc">Chat in Antigravity IDE or open a new VS Code terminal to run <span class="inline-code">agy</span> CLI.</p>
+            <div class="ready-actions">
+              <button type="button" class="btn btn-primary" data-action="openTestTerminal">Open Terminal &amp; Check</button>
+              <button type="button" class="btn" data-action="copyTestCommand">Copy CLI Test Command</button>
+            </div>
+          </section>
         `
         : '';
 
@@ -1291,15 +1637,21 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     bodyHtml = `
       <div class="wrap">
         <header class="topbar">
-          <div class="identity-row">
-            <div class="identity-left">
-              <span class="email" title="${escapeHtml(userEmail)}">${escapeHtml(userEmail)}</span>
-              ${teamName ? `<span class="team-sub" title="${escapeHtml(teamName)}">${escapeHtml(teamName)}</span>` : ''}
+          <div class="brand-bar">
+            <div class="brand-lockup">
+              ${renderAntigravityLogoSvg(18, 'connected')}
+              <span>Antigravity <span class="brand-lockup-sub">FinOps</span></span>
             </div>
             <div class="sync-cluster">
               <span class="dot ${syncDotClass}" title="${escapeHtml(syncLabel)}"></span>
               <span class="mono muted text-xs">${escapeHtml(syncLabel)}</span>
               <button type="button" class="icon-btn" data-action="refresh" title="Refresh usage now">Refresh</button>
+            </div>
+          </div>
+          <div class="identity-row">
+            <div class="identity-left">
+              <span class="email" title="${escapeHtml(userEmail)}">${escapeHtml(userEmail)}</span>
+              ${teamName ? `<span class="team-sub" title="${escapeHtml(teamName)}">${escapeHtml(teamName)}</span>` : ''}
             </div>
           </div>
           <div class="switcher-row">
@@ -1313,6 +1665,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 
         ${authBannerHtml}
         ${cloudErrorBannerHtml}
+        ${readyCardHtml}
 
         <section class="card" aria-label="Token summary">
           <div class="hero-eyebrow">Total Tokens · ${escapeHtml(PERIOD_LABELS[period])}</div>

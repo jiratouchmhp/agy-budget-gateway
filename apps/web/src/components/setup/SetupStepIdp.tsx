@@ -72,39 +72,46 @@ export function SetupStepIdp({
         icon={Users}
         title="Deployment profile"
         info="A public citizen program authenticates users with a national digital ID, assigns each citizen an individual budget, and disables static API keys. The ThaID preset applies these defaults."
-        action={
-          <button
-            type="button"
-            id="btn-onboarding-thaid-preset"
-            data-testid="btn-onboarding-thaid-preset"
-            onClick={onCitizenPreset}
-            className="ledger-btn-secondary ledger-btn-sm"
-          >
-            ThaID preset
-          </button>
-        }
       >
-        <Choices
-          label="Deployment profile"
-          value={form.deploymentProfile}
-          onChange={(id) => (id === 'government_citizen' ? onCitizenPreset() : change({ deploymentProfile: id }))}
-          options={[
-            {
-              id: 'enterprise',
-              icon: Building2,
-              label: 'Enterprise organization',
-              detail: 'Budgets for business units, teams, and users',
-              testId: 'onboarding-profile-enterprise',
-            },
-            {
-              id: 'government_citizen',
-              icon: Landmark,
-              label: 'Public citizen program',
-              detail: 'National digital ID with individual budgets',
-              testId: 'onboarding-profile-gov-citizen',
-            },
-          ]}
-        />
+        <div className="space-y-3">
+          <Choices
+            label="Deployment profile"
+            value={form.deploymentProfile}
+            onChange={(id) => (id === 'government_citizen' ? onCitizenPreset() : change({ deploymentProfile: id }))}
+            options={[
+              {
+                id: 'enterprise',
+                icon: Building2,
+                label: 'Enterprise organization',
+                detail: 'Budgets for business units, teams, and users',
+                testId: 'onboarding-profile-enterprise',
+              },
+              {
+                id: 'government_citizen',
+                icon: Landmark,
+                label: 'Public citizen program',
+                detail: 'National digital ID with individual budgets',
+                testId: 'onboarding-profile-gov-citizen',
+              },
+            ]}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper px-3.5 py-2.5">
+            <p className="text-small text-mid">
+              {form.deploymentProfile === 'government_citizen'
+                ? 'Public citizen defaults are active with individual budgets and static API keys disabled.'
+                : 'Running a national digital ID program? Apply the ThaID citizen defaults in one step.'}
+            </p>
+            <button
+              type="button"
+              id="btn-onboarding-thaid-preset"
+              data-testid="btn-onboarding-thaid-preset"
+              onClick={onCitizenPreset}
+              className="ledger-btn-secondary ledger-btn-sm shrink-0"
+            >
+              {form.deploymentProfile === 'government_citizen' ? 'Re-apply ThaID preset' : 'ThaID preset'}
+            </button>
+          </div>
+        </div>
       </Card>
 
       <Card

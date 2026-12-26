@@ -1,5 +1,8 @@
 import { countOf, type IdpRoleManagementMode, type IdpSourceConfig, type IdpStatusSummary } from '@agy/shared';
-import { Building2, KeyRound, Laptop, Network, RefreshCw, ShieldCheck, Users } from 'lucide-react';
+import { ArrowRight, Building2, KeyRound, Laptop, Network, RefreshCw, ShieldCheck, Users } from 'lucide-react';
+import { Link } from '../../router';
+import { allowedViews, canOpenPage } from '../../routes';
+import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
 import { Card } from '../ui/Card';
@@ -20,6 +23,20 @@ function minutesText(minutes: number): string {
   if (minutes % 1440 === 0) return minutes === 1440 ? 'Every day' : `Every ${minutes / 1440} days`;
   if (minutes % 60 === 0) return minutes === 60 ? 'Every hour' : `Every ${minutes / 60} hours`;
   return `Every ${minutes} min`;
+}
+
+function scrollToIdpSources() {
+  const target =
+    document.getElementById('idp-sources-section') ??
+    document.querySelector('[data-testid="idp-sources-list"]');
+  if (!target) return;
+  const scrollable =
+    typeof window !== 'undefined' &&
+    window.getComputedStyle(target).display === 'contents' &&
+    target.firstElementChild instanceof HTMLElement
+      ? target.firstElementChild
+      : target;
+  scrollable.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 /** From the sign-in source to the laptop, each step with its state right now. */
@@ -50,7 +67,12 @@ export function SignInPath({
   onPreview: () => void;
   onSync: () => void;
 }) {
+  const { access } = useSession();
   const when = useWhen();
+  const accessViews = allowedViews('access', access);
+  const canSeeRoles = accessViews.some((v) => v.id === 'roles');
+  const canSeeDevices = accessViews.some((v) => v.id === 'devices');
+  const canSeePeople = canOpenPage('people', access);
   const provider = primarySource?.provider ?? status.activeProvider;
   const local = isLocalProvider(provider);
   const broken = status.sources.filter((s) => s.overallStatus === 'action_required' || s.overallStatus === 'not_configured');
@@ -92,7 +114,7 @@ export function SignInPath({
     { id: 'teams', icon: Network, label: 'Teams', detail: pluralize(teamCount, 'team'), state: teamCount > 0 ? 'ok' : 'off' },
     ...(laptops === null
       ? []
-      : [{ id: 'laptops', icon: Laptop, label: 'Devices', detail: laptops > 0 ? `${laptops.toLocaleString('en-US')} connected` : 'None enrolled', state: laptops > 0 ? 'ok' : 'off' } as const]),
+      : [{ id: 'laptops', icon: Laptop, label: 'Devices', detail: laptops > 0 ? `${laptops.toLocaleString('en-US')} connected` : '0 enrolled', state: laptops > 0 ? 'ok' : 'off' } as const]),
   ];
 
   const finding = !hasExternalSource
@@ -124,6 +146,64 @@ export function SignInPath({
       }
     >
       <RequestPath label="Authentication and provisioning flow" steps={steps} live={usedToday && broken.length === 0} height={104} />
+      <nav
+        aria-label="Authentication flow shortcuts"
+        data-testid="sign-in-path-quick-links"
+        className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3"
+      >
+        <span className="mr-1 text-caption font-medium text-muted">Jump to</span>
+        <button
+          type="button"
+          data-testid="sign-in-path-jump-sources"
+          onClick={scrollToIdpSources}
+          className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-line bg-paper px-2.5 py-1 text-small font-medium text-ink transition-colors hover:border-plot hover:bg-accent-subtle/50 hover:text-plot"
+        >
+          <Building2 className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+          <span>Identity providers</span>
+          <span className="font-mono-tabular text-caption text-muted">({sources.length})</span>
+        </button>
+        {canSeeRoles ? (
+          <Link
+            to={{ page: 'access', view: 'roles' }}
+            data-testid="sign-in-path-jump-roles"
+            className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-line bg-paper px-2.5 py-1 text-small font-medium text-ink transition-colors hover:border-plot hover:bg-accent-subtle/50 hover:text-plot"
+          >
+            <ShieldCheck className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+            <span>Roles</span>
+            <ArrowRight className="size-3 text-muted" strokeWidth={1.75} aria-hidden="true" />
+          </Link>
+        ) : null}
+        {canSeePeople ? (
+          <Link
+            to={{ page: 'people' }}
+            data-testid="sign-in-path-jump-teams"
+            className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-line bg-paper px-2.5 py-1 text-small font-medium text-ink transition-colors hover:border-plot hover:bg-accent-subtle/50 hover:text-plot"
+          >
+            <Network className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+            <span>Teams</span>
+            <ArrowRight className="size-3 text-muted" strokeWidth={1.75} aria-hidden="true" />
+          </Link>
+        ) : null}
+        {laptops !== null && canSeeDevices ? (
+          <Link
+            to={{ page: 'access', view: 'devices' }}
+            data-testid="sign-in-path-jump-devices"
+            className={cn(
+              'inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-small font-medium transition-colors',
+              laptops === 0
+                ? 'border-accent-border bg-accent-subtle/60 text-plot hover:border-plot hover:bg-accent-subtle'
+                : 'border-line bg-paper text-ink hover:border-plot hover:bg-accent-subtle/50 hover:text-plot',
+            )}
+          >
+            <Laptop className={cn('size-3.5', laptops === 0 ? 'text-plot' : 'text-muted')} strokeWidth={1.75} aria-hidden="true" />
+            <span>Devices</span>
+            <span className={cn('text-caption', laptops === 0 ? 'font-semibold text-plot' : 'font-mono-tabular text-muted')}>
+              {laptops === 0 ? '0 enrolled — set up' : `${laptops.toLocaleString('en-US')} connected`}
+            </span>
+            <ArrowRight className={cn('size-3', laptops === 0 ? 'text-plot' : 'text-muted')} strokeWidth={1.75} aria-hidden="true" />
+          </Link>
+        ) : null}
+      </nav>
     </Card>
   );
 }

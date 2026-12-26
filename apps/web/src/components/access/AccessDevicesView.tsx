@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
-import { describeDeviceVersions, describeLastSeen, type EnrolledDevice, type PaginatedDevicesResponse, type UserRole } from '@agy/shared';
-import { Clock, Package } from 'lucide-react';
+import {
+  describeDeviceVersions,
+  describeLastSeen,
+  type EnrolledDevice,
+  type PaginatedDevicesResponse,
+  type PrimaryDistributionChannel,
+  type UserRole,
+} from '@agy/shared';
+import { Check, ChevronDown, Clock, Copy, Laptop, Package, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { getBrokerDevices } from '../../api/client';
 import { Link, useRoute } from '../../router';
-import { allowedViews } from '../../routes';
+import { allowedViews, canOpenPage, type RouteInput } from '../../routes';
 import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
 import { BarList } from '../ui/Bars';
@@ -19,6 +27,204 @@ import { FilterSelect, PersonCell, RefreshButton, SearchField, Toolbar, canRevok
 import { RevokeDeviceDialog, describeSystem, shortFingerprint, systemIcon } from './deviceParts';
 import { useAccessSummary, type AccessSummaryState } from './useAccessSummary';
 import { useWhen } from './useWhen';
+
+const CONNECT_IDE_ROUTE: RouteInput = {
+  page: 'me',
+  params: { connect: 'ide' },
+};
+
+export function formatPrimaryChannelLabel(channel: PrimaryDistributionChannel | undefined): string {
+  switch (channel) {
+    case 'desktop_installer':
+      return 'Desktop installer';
+    case 'browser_workspace':
+      return 'Browser workspace';
+    case 'pipe_to_shell':
+      return 'Command line';
+    case 'ide_extension':
+    default:
+      return 'IDE extension';
+  }
+}
+
+function OnboardingSteps({ channel }: { channel: PrimaryDistributionChannel | undefined }) {
+  const downloadLabel =
+    channel === 'desktop_installer'
+      ? 'Users download the desktop installer and sign in'
+      : 'Users download the pre-configured extension and sign in';
+  const steps = [
+    {
+      step: '1',
+      title: 'Share /me',
+      detail: 'Send team members the My usage link so they sign in with their account.',
+    },
+    {
+      step: '2',
+      title: downloadLabel,
+      detail: 'Portal URLs and trusted hosts are included automatically with zero manual setup.',
+    },
+    {
+      step: '3',
+      title: 'Devices appear here automatically',
+      detail: 'View operating system, client version, last activity, and revoke access anytime.',
+    },
+  ];
+  return (
+    <ol className="grid gap-3 md:grid-cols-3">
+      {steps.map((item) => (
+        <li
+          key={item.step}
+          className="flex items-start gap-2.5 rounded-xl border border-line bg-paper p-3"
+        >
+          <span
+            aria-hidden="true"
+            className="grid size-6 shrink-0 place-items-center rounded-full bg-accent-subtle font-mono-tabular text-caption font-semibold text-plot"
+          >
+            {item.step}
+          </span>
+          <div className="min-w-0">
+            <p className="text-small font-semibold text-secondary-ink">{item.title}</p>
+            <p className="mt-0.5 text-caption text-mid">{item.detail}</p>
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+export function DeviceOnboardingCard({
+  empty,
+  channel,
+  canSeeInstallers,
+  copied,
+  onCopySetupLink,
+}: {
+  empty: boolean;
+  channel: PrimaryDistributionChannel | undefined;
+  canSeeInstallers: boolean;
+  copied: boolean;
+  onCopySetupLink: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const channelLabel = formatPrimaryChannelLabel(channel);
+  const CopyIcon = copied ? Check : Copy;
+
+  if (empty) {
+    return (
+      <Card
+        span={12}
+        icon={Laptop}
+        tone="blue"
+        title="User device onboarding"
+        finding="Connect your editor or share the setup link so users can enroll their devices."
+        testId="access-devices-onboarding-card"
+        action={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Chip tone="blue">{channelLabel}</Chip>
+            <Chip tone="good" icon={ShieldCheck}>
+              Short-lived device tokens
+            </Chip>
+          </div>
+        }
+      >
+        <OnboardingSteps channel={channel} />
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-line pt-3.5">
+          <Link
+            to={CONNECT_IDE_ROUTE}
+            data-testid="btn-devices-connect-this"
+            className="ledger-btn-primary"
+          >
+            <Laptop className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            Connect this device
+          </Link>
+          <button
+            type="button"
+            data-testid="btn-devices-copy-setup-link"
+            onClick={onCopySetupLink}
+            className="ledger-btn-secondary"
+          >
+            <CopyIcon className={cn('size-3.5', copied && 'text-good')} strokeWidth={1.75} aria-hidden="true" />
+            {copied ? 'Setup link copied' : 'Copy user setup link'}
+          </button>
+          {canSeeInstallers ? (
+            <Link
+              to={{ page: 'settings', view: 'distribution' }}
+              data-testid="btn-devices-configure-installers"
+              className="ledger-btn-secondary"
+            >
+              <SlidersHorizontal className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Configure installers &amp; MDM
+            </Link>
+          ) : null}
+        </div>
+      </Card>
+    );
+  }
+
+  return (
+    <Card span={12} flush label="User device onboarding" testId="access-devices-onboarding-card">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <IconTile icon={Laptop} tone="blue" size="sm" />
+          <span className="text-small font-semibold text-secondary-ink">User device onboarding</span>
+          <Chip tone="blue">{channelLabel}</Chip>
+          <Chip tone="good" icon={ShieldCheck}>
+            Short-lived device tokens
+          </Chip>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="btn-devices-copy-setup-link"
+            onClick={onCopySetupLink}
+            className="ledger-btn-secondary ledger-btn-sm"
+          >
+            <CopyIcon className={cn('size-3.5', copied && 'text-good')} strokeWidth={1.75} aria-hidden="true" />
+            {copied ? 'Copied' : 'Copy user setup link'}
+          </button>
+          {canSeeInstallers ? (
+            <Link
+              to={{ page: 'settings', view: 'distribution' }}
+              data-testid="btn-devices-configure-installers"
+              className="ledger-btn-secondary ledger-btn-sm"
+            >
+              Configure installers
+            </Link>
+          ) : null}
+          <button
+            type="button"
+            data-testid="btn-devices-onboarding-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((open) => !open)}
+            className="ledger-btn-secondary ledger-btn-sm"
+          >
+            Setup steps
+            <ChevronDown
+              className={cn('size-3.5 transition-transform duration-200', expanded && 'rotate-180')}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+      </div>
+      {expanded ? (
+        <div className="anim-fade space-y-3 border-t border-line bg-paper/50 px-[18px] py-3.5">
+          <OnboardingSteps channel={channel} />
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to={CONNECT_IDE_ROUTE}
+              data-testid="btn-devices-connect-this"
+              className="ledger-btn-primary ledger-btn-sm"
+            >
+              <Laptop className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Connect this device
+            </Link>
+          </div>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
 
 type Status = 'active' | 'revoked' | 'all';
 const STATUSES = [
@@ -106,7 +312,7 @@ function DeviceCharts({ summary }: { summary: AccessSummaryState }) {
 
 export function AccessDevicesView() {
   const { route, setParams } = useRoute();
-  const { role, access } = useSession();
+  const { role, access, capabilities } = useSession();
   const { pushToast } = useToast();
   const when = useWhen();
   const summary = useAccessSummary();
@@ -119,6 +325,7 @@ export function AccessDevicesView() {
   const [place, setPlace] = useState({ page: 1, size: 25, of: '' });
   const [tick, setTick] = useState(0);
   const [toRevoke, setToRevoke] = useState<EnrolledDevice | null>(null);
+  const [setupLinkCopied, setSetupLinkCopied] = useState(false);
 
   const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
   // A new search or status starts on the first page again.
@@ -126,6 +333,41 @@ export function AccessDevicesView() {
   const page = place.of === filters ? place.page : 1;
   const filtered = Boolean(query) || status !== 'active';
   const elevatedRoles = useElevatedRoleLookup(role);
+
+  useEffect(() => {
+    if (!setupLinkCopied) return;
+    const timer = window.setTimeout(() => setSetupLinkCopied(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [setupLinkCopied]);
+
+  const handleCopySetupLink = useCallback(() => {
+    const setupUrl = `${window.location.origin}/me?connect=ide`;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(setupUrl).then(
+        () => {
+          setSetupLinkCopied(true);
+          pushToast({
+            variant: 'success',
+            title: 'User setup link copied',
+            description: setupUrl,
+          });
+        },
+        () => {
+          pushToast({
+            variant: 'warning',
+            title: 'Copy link manually',
+            description: setupUrl,
+          });
+        },
+      );
+      return;
+    }
+    pushToast({
+      variant: 'info',
+      title: 'User setup link',
+      description: setupUrl,
+    });
+  }, [pushToast]);
 
   useEffect(() => {
     const stop = new AbortController();
@@ -152,11 +394,20 @@ export function AccessDevicesView() {
     setParams({ q: undefined, status: 'all' }, { replace: true });
   };
   const nothingYet = !filtered && data?.total === 0;
-  const canSeeInstallers = allowedViews('settings', access).some((v) => v.id === 'distribution');
+  const canSeeInstallers =
+    canOpenPage('settings', access) && allowedViews('settings', access).some((v) => v.id === 'distribution');
 
   return (
     <div data-testid="access-devices-view">
       <Grid>
+        <DeviceOnboardingCard
+          empty={nothingYet}
+          channel={capabilities.primaryDistributionChannel}
+          canSeeInstallers={canSeeInstallers}
+          copied={setupLinkCopied}
+          onCopySetupLink={handleCopySetupLink}
+        />
+
         {nothingYet ? null : (
           <>
             <SystemsCard summary={summary} title="Systems" height={172} />
@@ -222,17 +473,36 @@ export function AccessDevicesView() {
               className="border-t border-line"
               scene={filtered ? 'search' : 'list'}
               title={filtered ? 'No devices match these filters' : 'No devices enrolled'}
-              detail={filtered ? undefined : 'Devices appear here once users sign in from a client.'}
+              detail={
+                filtered
+                  ? undefined
+                  : 'Devices appear here automatically once users download the client and sign in from My usage.'
+              }
               action={
                 filtered ? (
                   <button type="button" onClick={showAll} className="ledger-btn-secondary">
                     Show all devices
                   </button>
-                ) : canSeeInstallers ? (
-                  <Link to={{ page: 'settings', view: 'distribution' }} className="ledger-btn-secondary">
-                    Download installer
-                  </Link>
-                ) : undefined
+                ) : (
+                  <>
+                    <Link
+                      to={CONNECT_IDE_ROUTE}
+                      data-testid="btn-devices-empty-connect"
+                      className="ledger-btn-secondary"
+                    >
+                      Connect this device
+                    </Link>
+                    {canSeeInstallers ? (
+                      <Link
+                        to={{ page: 'settings', view: 'distribution' }}
+                        data-testid="btn-devices-empty-installers"
+                        className="ledger-btn-secondary"
+                      >
+                        Configure installers
+                      </Link>
+                    ) : null}
+                  </>
+                )
               }
             />
           ) : (

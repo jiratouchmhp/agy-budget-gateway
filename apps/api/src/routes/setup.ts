@@ -22,6 +22,12 @@ import {
   resolveEffectiveExtensionPublisherId,
 } from '../config.js';
 import {
+  clearStampedVsixCache,
+  getCachedStampedVsix,
+  type StampedVsixResult,
+  type VsixRuntimeDefaults,
+} from '../services/vsixStamper.js';
+import {
   getAuthenticatedUser,
   parseOrReply,
   resolvePublicEndpoints,
@@ -53,6 +59,115 @@ const checksumsFileCache = new Map<string, CachedChecksumsFile>();
 export function clearSetupArtifactHashCache(): void {
   artifactShaCache.clear();
   checksumsFileCache.clear();
+  clearStampedVsixCache();
+}
+
+const STAMPABLE_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function parseStampableEndpointUrl(
+  raw: string | null | undefined,
+): { url: string; hostname: string } | null {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!hostname) return null;
+  if (
+    hostname === 'example.com' ||
+    hostname.endsWith('.example.com') ||
+    hostname === 'example' ||
+    hostname.endsWith('.example')
+  ) {
+    return null;
+  }
+  if (parsed.protocol === 'https:') {
+    return { url: parsed.toString().replace(/\/+$/, ''), hostname };
+  }
+  if (parsed.protocol === 'http:' && STAMPABLE_LOOPBACK_HOSTS.has(hostname)) {
+    return { url: parsed.toString().replace(/\/+$/, ''), hostname };
+  }
+  return null;
+}
+
+export function resolveVsixRuntimeDefaults(
+  opsSettings: Parameters<typeof resolvePublicEndpoints>[0],
+  config: Parameters<typeof resolvePublicEndpoints>[1],
+  isRelay: boolean,
+): VsixRuntimeDefaults | null {
+  const endpoints = resolvePublicEndpoints(opsSettings, config, isRelay);
+  const broker = parseStampableEndpointUrl(endpoints.brokerPublicUrl);
+  const controlPlane = parseStampableEndpointUrl(endpoints.controlPlaneHost);
+  if (!broker || !controlPlane) {
+    return null;
+  }
+  const gateway = parseStampableEndpointUrl(endpoints.gatewayPublicHost);
+  const trustedBrokerHosts = [broker.hostname];
+  if (controlPlane.hostname !== broker.hostname) {
+    trustedBrokerHosts.push(controlPlane.hostname);
+  }
+  return {
+    defaultPortalUrl: `${controlPlane.url}/me`,
+    defaultBrokerUrl: broker.url,
+    defaultGatewayUrl: gateway ? gateway.url : '',
+    trustedBrokerHosts,
+    preconfiguredHost: controlPlane.hostname,
+  };
+}
+
+async function resolveVsixArtifactForRequest(
+  downloadsDir: string,
+  opsSettings: Parameters<typeof resolvePublicEndpoints>[0],
+  config: Parameters<typeof resolvePublicEndpoints>[1],
+  isRelay: boolean,
+): Promise<
+  | { status: 'invalid_path' }
+  | { status: 'not_found' }
+  | { status: 'ok'; result: StampedVsixResult }
+> {
+  const filePath = path.resolve(downloadsDir, VSIX_FILENAME);
+  if (!filePath.startsWith(downloadsDir + path.sep)) {
+    return { status: 'invalid_path' };
+  }
+  const stat = await safeStatFile(filePath);
+  if (!stat) {
+    return { status: 'not_found' };
+  }
+  const defaults = resolveVsixRuntimeDefaults(opsSettings, config, isRelay);
+  const result = await getCachedStampedVsix(filePath, stat, defaults);
+  return { status: 'ok', result };
+}
+
+function replaceVsixChecksumInText(
+  content: string,
+  vsixSha256: string,
+  appendIfMissing: boolean,
+): string {
+  const rawLines = content.split(/\r?\n/);
+  const hasTrailingEmpty = rawLines.length > 0 && rawLines[rawLines.length - 1] === '';
+  const bodyLines = hasTrailingEmpty ? rawLines.slice(0, -1) : rawLines;
+
+  let replaced = false;
+  const updatedLines = bodyLines.map((line) => {
+    const match = /^([0-9a-fA-F]{64})(\s+\*?)(.+)$/.exec(line.trim());
+    if (match && match[3].trim() === VSIX_FILENAME) {
+      replaced = true;
+      return `${vsixSha256}${match[2]}${VSIX_FILENAME}`;
+    }
+    return line;
+  });
+
+  if (!replaced && appendIfMissing) {
+    updatedLines.push(`${vsixSha256}  ${VSIX_FILENAME}`);
+  }
+  return `${updatedLines.join('\n')}\n`;
 }
 
 async function computeFileSha256Async(filePath: string): Promise<string> {
@@ -1478,24 +1593,32 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   // 5. Public Distribution Manifest (channels, endpoints, and verified artifact metadata)
   app.get('/api/v1/setup/manifest', async (req, reply) => {
     const opsSettings = await services.repo.getOpsSettings();
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const isRelay = isRelayRequest(req);
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
     const checksumsIndex = await loadChecksumsIndex(downloadsDir);
 
-    const artifacts: SetupManifestArtifact[] = [];
+    const artifacts: Array<SetupManifestArtifact & { preconfiguredForHost?: string | null }> = [];
 
     // Antigravity IDE Extension (.vsix)
-    const vsixMeta = await inspectDownloadArtifact(downloadsDir, VSIX_FILENAME, checksumsIndex);
+    const vsixResolved = await resolveVsixArtifactForRequest(
+      downloadsDir,
+      opsSettings,
+      services.config,
+      isRelay,
+    );
+    const vsixAvailable = vsixResolved.status === 'ok';
     artifacts.push({
       id: 'extension-vsix',
       kind: 'vsix',
       os: 'all',
       arch: 'universal',
       filename: VSIX_FILENAME,
-      available: vsixMeta.available,
-      sizeBytes: vsixMeta.sizeBytes,
-      sha256: vsixMeta.sha256,
+      available: vsixAvailable,
+      sizeBytes: vsixAvailable ? vsixResolved.result.sizeBytes : null,
+      sha256: vsixAvailable ? vsixResolved.result.sha256 : null,
       downloadUrl: `${endpoints.setupBaseUrl}/extension.vsix`,
+      preconfiguredForHost: vsixAvailable ? vsixResolved.result.preconfiguredHost : null,
     });
 
     // Signed OS Desktop Installers (.pkg, .msi, .deb, .rpm)
@@ -1604,19 +1727,23 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     return response;
   });
 
-  // 6. Antigravity IDE Extension VSIX Download (strict path containment)
-  app.get('/api/v1/setup/extension.vsix', async (_req, reply) => {
+  // 6. Antigravity IDE Extension VSIX Download (strict path containment + dynamic defaults stamping)
+  app.get('/api/v1/setup/extension.vsix', async (req, reply) => {
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
-    const filePath = path.resolve(downloadsDir, VSIX_FILENAME);
-    if (!filePath.startsWith(downloadsDir + path.sep)) {
+    const opsSettings = await services.repo.getOpsSettings();
+    const vsixResolved = await resolveVsixArtifactForRequest(
+      downloadsDir,
+      opsSettings,
+      services.config,
+      isRelayRequest(req),
+    );
+    if (vsixResolved.status === 'invalid_path') {
       return reply.code(400).send({
         error: 'Invalid download path',
         code: 'INVALID_PATH',
       });
     }
-
-    const stat = await safeStatFile(filePath);
-    if (!stat) {
+    if (vsixResolved.status === 'not_found') {
       return reply.code(404).send({
         error: `IDE extension package '${VSIX_FILENAME}' is not available on this server`,
         code: 'VSIX_NOT_FOUND',
@@ -1624,11 +1751,11 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     }
 
     reply.header('Content-Disposition', `attachment; filename="${VSIX_FILENAME}"`);
-    reply.header('Content-Length', String(stat.size));
+    reply.header('Content-Length', String(vsixResolved.result.sizeBytes));
     reply.header('Cache-Control', 'public, max-age=300');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.type('application/vsix');
-    return reply.send(fs.createReadStream(filePath));
+    return reply.send(vsixResolved.result.buffer);
   });
 
   // 7. Signed OS Desktop Installer Package Download (strict allowlist + path containment)
@@ -1680,16 +1807,32 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   );
 
   // 8. SHA-256 Checksums for agy-connect binaries, VSIX extension, and signed OS installers
-  app.get('/api/v1/setup/checksums.txt', async (_req, reply) => {
+  app.get('/api/v1/setup/checksums.txt', async (req, reply) => {
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+    const opsSettings = await services.repo.getOpsSettings();
+    const vsixResolved = await resolveVsixArtifactForRequest(
+      downloadsDir,
+      opsSettings,
+      services.config,
+      isRelayRequest(req),
+    );
+
     for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
       const candidatePath = path.resolve(downloadsDir, candidate);
       if (!candidatePath.startsWith(downloadsDir + path.sep)) continue;
       const stat = await safeStatFile(candidatePath);
       if (stat) {
+        const rawText = await fs.promises.readFile(candidatePath, 'utf8');
         reply.header('Cache-Control', 'public, max-age=60');
         reply.type('text/plain; charset=utf-8');
-        return fs.promises.readFile(candidatePath, 'utf8');
+        if (vsixResolved.status === 'ok') {
+          return replaceVsixChecksumInText(
+            rawText,
+            vsixResolved.result.sha256,
+            vsixResolved.result.stamped,
+          );
+        }
+        return rawText;
       }
     }
 
@@ -1701,6 +1844,12 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     ];
     const lines: string[] = [];
     for (const filename of hashTargets) {
+      if (filename === VSIX_FILENAME) {
+        if (vsixResolved.status === 'ok') {
+          lines.push(`${vsixResolved.result.sha256}  ${VSIX_FILENAME}`);
+        }
+        continue;
+      }
       const binPath = path.resolve(downloadsDir, filename);
       if (!binPath.startsWith(downloadsDir + path.sep)) continue;
       const stat = await safeStatFile(binPath);

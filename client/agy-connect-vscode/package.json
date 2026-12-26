@@ -2,8 +2,9 @@
   "name": "agy-connect",
   "publisher": "gov-agy",
   "version": "1.1.0",
-  "displayName": "Antigravity Zero-Key Connect",
-  "description": "Zero-key-exposure ES256 + RFC 9449 DPoP connector for Antigravity Enterprise & Government Citizen AI Grants with built-in individual usage monitoring and 1-click config backup/revert.",
+  "displayName": "Antigravity Connect",
+  "icon": "assets/icon.png",
+  "description": "Connect Antigravity IDE, VS Code, and agy CLI to your organization's AI gateway with short-lived device credentials, live usage monitoring, and 1-click config backup/revert.",
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
@@ -13,10 +14,9 @@
   ],
   "keywords": [
     "antigravity",
-    "dpop",
-    "es256",
-    "zero-key",
-    "ai-grant",
+    "connect",
+    "enterprise",
+    "gateway",
     "usage-monitor"
   ],
   "activationEvents": [
@@ -56,7 +56,7 @@
       },
       {
         "command": "agyConnect.connectWithCode",
-        "title": "Antigravity Connect: Connect with Enrollment Code"
+        "title": "Antigravity Connect: Connect with Link or Code"
       },
       {
         "command": "agyConnect.switchProfile",
@@ -64,7 +64,7 @@
       },
       {
         "command": "agyConnect.status",
-        "title": "Antigravity Connect: Connection & Grant Status"
+        "title": "Antigravity Connect: Connection & Usage Status"
       },
       {
         "command": "agyConnect.revert",
@@ -84,8 +84,13 @@
       }
     ],
     "configuration": {
-      "title": "Antigravity Zero-Key Connect",
+      "title": "Antigravity Connect",
       "properties": {
+        "agyConnect.defaultPortalUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Default Antigravity Portal URL (for example, https://ai-portal.example.com/me)."
+        },
         "agyConnect.trustedBrokerHosts": {
           "type": "array",
           "items": {

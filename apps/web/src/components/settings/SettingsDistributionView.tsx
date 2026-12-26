@@ -8,8 +8,20 @@ import {
   type SetupManifestArtifact,
   type SetupManifestResponse,
 } from '@agy/shared';
-import { Building2, Download, IdCard, SlidersHorizontal, SquareTerminal, Star, type LucideIcon } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Building2,
+  Download,
+  IdCard,
+  ShieldCheck,
+  SlidersHorizontal,
+  SquareTerminal,
+  Star,
+  type LucideIcon,
+} from 'lucide-react';
 import { getSetupManifest } from '../../api/client';
+import { Link } from '../../router';
+import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { Grid } from '../ui/Card';
@@ -18,6 +30,30 @@ import { ManagedKitsCard } from './ManagedKitsCard';
 import { ChoiceTiles, Code, ConfirmDialog, CopyButton, Field, SettingsCard, SwitchRow, type Fact } from './SettingsCard';
 import { CHANNELS, DEFAULT_PUBLISHER, channelById, firstChannel, firstWithout, isChannelOn } from './installChannels';
 import { Invalid, httpsAddress, useSettings, useSettingsCard, type SettingsPatch } from './settingsStore';
+
+const CONNECT_IDE_ROUTE: RouteInput = {
+  page: 'me',
+  params: { connect: 'ide' },
+};
+
+const PLACEHOLDER_HOST_RE =
+  /(?:^|\.)example\.(?:com|org|net)$|\.invalid$|^your[-_.]|placeholder|change[-_]?me/i;
+
+/** Extracts a non-placeholder host from `controlPlaneUrl` for pre-configured extension notices. */
+export function resolvePreconfiguredHost(controlPlaneUrl: string | null | undefined): string | null {
+  if (!controlPlaneUrl) return null;
+  const trimmed = controlPlaneUrl.trim();
+  if (!trimmed || trimmed.includes('<') || trimmed.includes('>')) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.host.trim();
+    if (!host || PLACEHOLDER_HOST_RE.test(parsed.hostname)) return null;
+    return host;
+  } catch {
+    return null;
+  }
+}
 
 function formatSize(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
@@ -99,6 +135,19 @@ function OpensFirstCard() {
           }))}
         />
       ) : null}
+      <div className="order-1 mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+        <span className="text-caption text-mid">
+          Verify what developers see when connecting their editor from My usage.
+        </span>
+        <Link
+          to={CONNECT_IDE_ROUTE}
+          data-testid="btn-distribution-preview-user-setup"
+          className="ledger-btn-secondary ledger-btn-sm shrink-0"
+        >
+          Preview user setup
+          <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+        </Link>
+      </div>
     </SettingsCard>
   );
 }
@@ -319,6 +368,7 @@ export function SettingsDistributionView() {
   const ready = (manifest?.artifacts ?? []).filter((a) => a.available);
   const extension = ready.find((a) => a.kind === 'vsix');
   const installers = ready.filter((a) => a.kind === 'installer');
+  const preconfiguredHost = resolvePreconfiguredHost(manifest?.controlPlaneUrl);
   const publisher =
     settings.extensionPublisherId && settings.extensionPublisherId !== DEFAULT_PUBLISHER
       ? settings.extensionPublisherId
@@ -371,6 +421,16 @@ export function SettingsDistributionView() {
         >
           {extension ? (
             <div className="order-1 space-y-2.5 border-t border-line pt-3">
+              {preconfiguredHost ? (
+                <div data-testid="ide-extension-preconfigured-chip" className="space-y-1">
+                  <Chip tone="good" icon={ShieldCheck} title={`Pre-configured for ${preconfiguredHost}`}>
+                    Pre-configured for {preconfiguredHost}
+                  </Chip>
+                  <p className="text-caption text-mid">
+                    Downloads automatically include this portal&apos;s URLs and trusted host allowlist.
+                  </p>
+                </div>
+              ) : null}
               <Files files={[extension]} />
               {extension.sha256 ? <CopyButton text={extension.sha256} label="Copy SHA-256" copied="Checksum copied" /> : null}
             </div>
