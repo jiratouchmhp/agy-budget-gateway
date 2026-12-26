@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import {
+  NO_DOWNGRADE_SENTINEL,
   computeCostBreakdown,
   containsEnvInterpolation,
   hasModelRoutingChanges,
@@ -39,7 +40,7 @@ import {
   Users,
   Waypoints,
 } from 'lucide-react';
-import { ApiError, getProviderCredentials, testCandidateModel, updateModel } from '../../../api/client';
+import { ApiError, getOpsSettings, getProviderCredentials, testCandidateModel, updateModel } from '../../../api/client';
 import { useSession } from '../../../session';
 import { cn } from '../../../utils/cn';
 import {
@@ -199,6 +200,8 @@ export function ModelEditForm({
   models,
   teams = [],
   readiness,
+  globalDowngradeModelId,
+  globalFallbackModelIds,
   onSaving,
   onCanSaveChange,
   onSaved,
@@ -208,6 +211,8 @@ export function ModelEditForm({
   models: readonly ModelCatalogEntry[];
   teams?: readonly ModelWizardTeamOption[];
   readiness?: ModelOnboardingReadinessResponse | null;
+  globalDowngradeModelId?: string | null;
+  globalFallbackModelIds?: readonly string[];
   onSaving: (saving: boolean) => void;
   onCanSaveChange?: (canSave: boolean) => void;
   onSaved: () => Promise<void>;
@@ -222,6 +227,12 @@ export function ModelEditForm({
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
   const [keysAllowed, setKeysAllowed] = useState(Boolean(capabilities.allowManagedVaultApiKeys ?? true));
   const [enableTarget, setEnableTarget] = useState<EnableModelGardenTarget | null>(null);
+  const [loadedGlobalDowngradeId, setLoadedGlobalDowngradeId] = useState<string | null>(
+    globalDowngradeModelId ?? null,
+  );
+  const [loadedGlobalFallbackIds, setLoadedGlobalFallbackIds] = useState<readonly string[]>(
+    globalFallbackModelIds ?? [],
+  );
 
   const [form, setForm] = useState({
     displayName: model.displayName,
@@ -314,6 +325,25 @@ export function ModelEditForm({
       setForm((f) => ({ ...f, inlineApiKey: '' }));
     };
   }, [modelGardenMaasOnly]);
+
+  useEffect(() => {
+    if (globalDowngradeModelId !== undefined || globalFallbackModelIds !== undefined) {
+      setLoadedGlobalDowngradeId(globalDowngradeModelId ?? null);
+      setLoadedGlobalFallbackIds(globalFallbackModelIds ?? []);
+      return;
+    }
+    let active = true;
+    getOpsSettings()
+      .then((ops) => {
+        if (!active) return;
+        setLoadedGlobalDowngradeId(ops.defaultDowngradeModelId ?? null);
+        setLoadedGlobalFallbackIds(ops.defaultFallbackModelIds ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [globalDowngradeModelId, globalFallbackModelIds]);
 
   const availableBackends = useMemo(() => {
     if (!modelGardenMaasOnly) return BACKENDS;
@@ -678,9 +708,21 @@ export function ModelEditForm({
     () => models.filter((m) => m.modelId !== model.modelId && isModelSelectableForRouting(m)),
     [models, model.modelId],
   );
-  const currentCheaperEntry = form.cheaper
-    ? models.find((m) => m.modelId === form.cheaper && !routableOthers.some((o) => o.modelId === m.modelId))
-    : null;
+  const currentCheaperEntry =
+    form.cheaper && form.cheaper !== NO_DOWNGRADE_SENTINEL
+      ? models.find((m) => m.modelId === form.cheaper && !routableOthers.some((o) => o.modelId === m.modelId))
+      : null;
+  const effectiveGlobalDowngradeId =
+    globalDowngradeModelId !== undefined ? globalDowngradeModelId : loadedGlobalDowngradeId;
+  const globalDowngradeName = useMemo(() => {
+    if (!effectiveGlobalDowngradeId) return null;
+    return models.find((m) => m.modelId === effectiveGlobalDowngradeId)?.displayName ?? effectiveGlobalDowngradeId;
+  }, [effectiveGlobalDowngradeId, models]);
+  const globalFallbackNames = useMemo(() => {
+    const ids = globalFallbackModelIds !== undefined ? globalFallbackModelIds : loadedGlobalFallbackIds;
+    const byId = new Map(models.map((m) => [m.modelId, m.displayName]));
+    return ids.filter((id) => id !== model.modelId).map((id) => byId.get(id) ?? id);
+  }, [globalFallbackModelIds, loadedGlobalFallbackIds, models, model.modelId]);
   const currentReplacementEntry = form.replacement
     ? models.find((m) => m.modelId === form.replacement && !routableOthers.some((o) => o.modelId === m.modelId))
     : null;
@@ -1396,16 +1438,22 @@ export function ModelEditForm({
         <DrawerSection
           icon={ArrowRightLeft}
           title="Budget downgrade"
-          info="When a user reaches the downgrade threshold, requests automatically route to this fallback model. Thresholds are configured in Guardrails."
+          info="When a user reaches the downgrade threshold, requests route to the global economy target unless customized or disabled here."
         >
-          <Field id="model-downgrade-target" label="Fallback model">
+          <Field id="model-downgrade-target" label="Downgrade target">
             <select
               id="model-downgrade-target"
+              data-testid="model-downgrade-target"
               value={form.cheaper}
               onChange={(e) => set({ cheaper: e.target.value })}
               className="ledger-input"
             >
-              <option value="">None (stay on this model)</option>
+              <option value="">
+                {globalDowngradeName
+                  ? `Follow global default (${globalDowngradeName})`
+                  : 'Follow global default'}
+              </option>
+              <option value={NO_DOWNGRADE_SENTINEL}>Never downgrade</option>
               {currentCheaperEntry ? (
                 <option value={currentCheaperEntry.modelId}>
                   {currentCheaperEntry.displayName} ({formatTierLabel(currentCheaperEntry.tier)}, currently unavailable)
@@ -1420,7 +1468,13 @@ export function ModelEditForm({
           </Field>
         </DrawerSection>
 
-        <FallbackEditor model={model} models={models} value={fallbacks} onChange={setFallbacks} />
+        <FallbackEditor
+          model={model}
+          models={models}
+          value={fallbacks}
+          onChange={setFallbacks}
+          globalFallbackNames={globalFallbackNames}
+        />
 
         {lifecycle !== 'draft' ? (
           <DrawerSection icon={Power} title="Availability">

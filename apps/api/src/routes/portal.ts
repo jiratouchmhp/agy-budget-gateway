@@ -41,14 +41,18 @@ import {
 } from '../services/budgetEngine.js';
 import {
   aggregatePersonalUsageBuckets,
+  computePersonalAllowanceMeta,
   computePersonalToolStats,
+  computeSharedPoolNotice,
   fetchPersonalRecentRequests,
   getBurnDayKeys,
   isSyntheticProbeRecord,
 } from '../services/personalUsageService.js';
+import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
 import { resolveUsageWindow } from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
+  computeEffectiveUserStatus,
   getAuthenticatedSource,
   getAuthenticatedUser,
   getIapIdentity,
@@ -306,17 +310,11 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       throw err;
     }
 
-    const opsSettings = await services.repo.getOpsSettings();
-    const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
-      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
-      dailyUsdLimit:
-        opsSettings.defaultUserDailyUsdLimit !== undefined
-          ? opsSettings.defaultUserDailyUsdLimit
-          : 25,
-      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: iapIdentity ? `iap-self-enroll:${effectiveEmail}` : 'portal-self-enroll',
-    });
-    await services.budgetEngine.syncPolicyToRedis(policy);
+    const policy = await applyInheritedAllowanceForUser(
+      services,
+      createdUser,
+      iapIdentity ? `iap-self-enroll:${effectiveEmail}` : 'portal-self-enroll',
+    );
     await services.budgetEngine.syncUserIdentityToRedis(createdUser);
 
     const response: SelfEnrollResponse = {
@@ -707,9 +705,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       ).length;
       const { status: userStatus, ...userRest } = targetUser;
 
-      const userNode = {
-        ...userRest,
-        userStatus,
+      const baseUserMetrics = {
         policy: effectivePol,
         monthlySpendUsd,
         monthlySpendMicroUsd: Math.round(monthlySpendUsd * 1_000_000),
@@ -717,6 +713,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         baseLimitUsd: effectivePol.monthlyUsdLimit,
         activeTopupUsd,
         effectiveLimitUsd,
+        monthlyUncapped: Boolean(effectivePol.monthlyUncapped),
         topupExpiresAt: activeTopupUsd > 0 ? effectivePol.tempTopupExpiresAt : null,
         dailySpendUsd,
         dailyLimitUsd,
@@ -726,7 +723,21 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         requestCount: 0,
         downgradedCount: 0,
         blockedCount: 0,
+      };
+      const { effectiveStatus, limitingScope } = computeEffectiveUserStatus({
+        userMetrics: baseUserMetrics,
+        teamMetrics: teamNode,
+        buMetrics: buNode,
+        orgMetrics: orgNode,
+      });
+
+      const userNode = {
+        ...userRest,
+        ...baseUserMetrics,
+        userStatus,
         activeKeyCount,
+        limitingScope,
+        effectiveStatus,
       };
 
       const gwHost = opsSettings.gatewayPublicHost;
@@ -880,7 +891,41 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         lastRepoSlug: null,
       };
 
-      const redactOrgBuDollars = authUser?.role === 'developer';
+      const sharedPoolNotice = computeSharedPoolNotice({
+        teamStatus: teamNode.status,
+        teamName: teamNode.name,
+        buStatus: buNode.status,
+        buName: buNode.name,
+        orgStatus: orgNode.status,
+        orgName: orgNode.name,
+        defaultDowngradeModelId: opsSettings.defaultDowngradeModelId,
+        catalogById,
+        models,
+      });
+
+      const allowanceMeta = computePersonalAllowanceMeta({
+        userPolicy,
+        teamPolicy: teamNode.policy,
+        buPolicy: buNode.policy,
+        orgPolicy: orgNode.policy,
+        opsSettings,
+        scopeNames: {
+          orgId: orgNode.orgId,
+          orgName: orgNode.name,
+          buId: buNode.buId,
+          buName: buNode.name,
+          teamId: teamNode.teamId,
+          teamName: teamNode.name,
+        },
+        monthlySpendUsd,
+        effectiveMonthlyLimitUsd: effectiveLimitUsd,
+        monthlyUncapped: Boolean(effectivePol.monthlyUncapped),
+        now,
+        timeZone: tz,
+        billingCycleStartDay,
+      });
+
+      const redactSharedPoolDollars = authUser?.role === 'developer';
       const response: PortalMeResponse = {
         user: userNode,
         team: {
@@ -888,32 +933,35 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           name: teamNode.name,
           managerEmail: teamNode.managerEmail,
           expiresAt: teamNode.expiresAt ?? null,
-          monthlySpendUsd: teamNode.monthlySpendUsd,
-          effectiveLimitUsd: teamNode.effectiveLimitUsd,
+          monthlySpendUsd: redactSharedPoolDollars ? 0 : teamNode.monthlySpendUsd,
+          effectiveLimitUsd: redactSharedPoolDollars ? 0 : teamNode.effectiveLimitUsd,
           monthlyUncapped: Boolean(teamNode.monthlyUncapped ?? teamNode.policy.monthlyUncapped),
-          utilizationPct: teamNode.utilizationPct,
+          utilizationPct: redactSharedPoolDollars ? 0 : teamNode.utilizationPct,
           downgradePct: teamNode.policy.downgradePct,
           status: teamNode.status,
+          ...(redactSharedPoolDollars ? { redacted: true } : {}),
         },
         bu: {
           buId: buNode.buId,
           name: buNode.name,
-          monthlySpendUsd: redactOrgBuDollars ? 0 : buNode.monthlySpendUsd,
-          effectiveLimitUsd: redactOrgBuDollars ? 0 : buNode.effectiveLimitUsd,
+          monthlySpendUsd: redactSharedPoolDollars ? 0 : buNode.monthlySpendUsd,
+          effectiveLimitUsd: redactSharedPoolDollars ? 0 : buNode.effectiveLimitUsd,
           monthlyUncapped: Boolean(buNode.monthlyUncapped ?? buNode.policy.monthlyUncapped),
-          utilizationPct: buNode.utilizationPct,
+          utilizationPct: redactSharedPoolDollars ? 0 : buNode.utilizationPct,
           downgradePct: buNode.policy.downgradePct,
           status: buNode.status,
+          ...(redactSharedPoolDollars ? { redacted: true } : {}),
         },
         org: {
           orgId: orgNode.orgId,
           name: orgNode.name,
-          monthlySpendUsd: redactOrgBuDollars ? 0 : orgNode.monthlySpendUsd,
-          effectiveLimitUsd: redactOrgBuDollars ? 0 : orgNode.effectiveLimitUsd,
+          monthlySpendUsd: redactSharedPoolDollars ? 0 : orgNode.monthlySpendUsd,
+          effectiveLimitUsd: redactSharedPoolDollars ? 0 : orgNode.effectiveLimitUsd,
           monthlyUncapped: Boolean(orgNode.monthlyUncapped ?? orgNode.policy.monthlyUncapped),
-          utilizationPct: orgNode.utilizationPct,
+          utilizationPct: redactSharedPoolDollars ? 0 : orgNode.utilizationPct,
           downgradePct: orgNode.policy.downgradePct,
           status: orgNode.status,
+          ...(redactSharedPoolDollars ? { redacted: true } : {}),
         },
         periodRange,
         runningTotal,
@@ -921,6 +969,8 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         byRepo,
         byWorkflow,
         telemetryHealth,
+        sharedPoolNotice,
+        allowanceMeta,
         gatewayPublicHost: gwHost,
         controlPlaneHost: cpHost,
         brokerPublicUrl: publicEndpoints.brokerPublicUrl,

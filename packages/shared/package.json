@@ -36,6 +36,11 @@
       "types": "./dist/modelVisibility.d.ts",
       "import": "./dist/modelVisibility.js",
       "default": "./dist/modelVisibility.js"
+    },
+    "./memberAllowance": {
+      "types": "./dist/memberAllowance.d.ts",
+      "import": "./dist/memberAllowance.js",
+      "default": "./dist/memberAllowance.js"
     }
   },
   "files": [

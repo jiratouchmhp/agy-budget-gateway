@@ -248,6 +248,11 @@ SCOPE_DISPLAY_LABELS: Dict[str, str] = {
     "org_monthly": "Organization monthly budget",
 }
 
+# Sentinel written into `agy:model:<id>.downgrade_target_model_id` when an admin
+# explicitly opts a model out of automatic budget downgrading (empty string ""
+# means "inherit global default", whereas "__none__" means "never downgrade").
+NO_DOWNGRADE_SENTINEL = "__none__"
+
 DEFAULT_DOWNGRADE_MAP: Dict[str, str] = {
     "gemini-4-argon": "gemini-4-hydrogen",
     "gemini-4-carbon": "gemini-4-hydrogen",
@@ -6318,6 +6323,21 @@ class HierarchicalBudgetCallback(CustomLogger):
             return None
 
     @staticmethod
+    def _parse_non_negative_float_field(raw: Any) -> Optional[float]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        s = str(raw).strip()
+        if not s or s.lower() in ("null", "none"):
+            return None
+        try:
+            val = float(s)
+            return val if (math.isfinite(val) and val >= 0.0) else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
     def _matches_blocked_tool_pattern(tool_name: str, patterns: Set[str]) -> Optional[str]:
         """Match tool name against blocked_tools (exact match or `*` suffix/glob patterns)."""
         clean = str(tool_name or "").strip().lower()
@@ -7489,6 +7509,56 @@ class HierarchicalBudgetCallback(CustomLogger):
             pass
         return False
 
+    @classmethod
+    def _is_cheaper_or_equal_tier_ok(
+        cls,
+        requested_cfg: Optional[Mapping[str, Any]],
+        target_cfg: Optional[Mapping[str, Any]],
+        *,
+        requested_model: Optional[str] = None,
+        target_model: Optional[str] = None,
+    ) -> bool:
+        """Cost-direction safety guard for automatic/global budget downgrades.
+
+        Prevents "downgrading" a cheaper model into a strictly more expensive or
+        same-price-tier model when BOTH models have known unit pricing (from live
+        Redis `input_usd_per_1m`/`output_usd_per_1m` or `FALLBACK_PRICING_PER_1M`).
+        When either model lacks pricing data, returns True so custom/unpriced
+        catalog targets remain usable.
+        """
+        def _resolve_rates(
+            cfg: Optional[Mapping[str, Any]], model_id: Optional[str]
+        ) -> Tuple[Optional[float], Optional[float]]:
+            in_rate = (
+                cls._parse_non_negative_float_field(cfg.get("input_usd_per_1m"))
+                if isinstance(cfg, Mapping)
+                else None
+            )
+            out_rate = (
+                cls._parse_non_negative_float_field(cfg.get("output_usd_per_1m"))
+                if isinstance(cfg, Mapping)
+                else None
+            )
+            if (in_rate is None or out_rate is None) and model_id:
+                fb = FALLBACK_PRICING_PER_1M.get(_normalize_model_id(model_id))
+                if fb is not None:
+                    if in_rate is None:
+                        in_rate = float(fb[0])
+                    if out_rate is None:
+                        out_rate = float(fb[1])
+            return in_rate, out_rate
+
+        req_in, req_out = _resolve_rates(requested_cfg, requested_model)
+        target_in, target_out = _resolve_rates(target_cfg, target_model)
+        if req_out is None or target_out is None:
+            return True
+        if target_out > req_out:
+            return False
+        if target_out == req_out:
+            if req_in is None or target_in is None or target_in >= req_in:
+                return False
+        return True
+
     async def _resolve_live_downgrade_target(
         self,
         *,
@@ -7500,8 +7570,9 @@ class HierarchicalBudgetCallback(CustomLogger):
         ops_cfg: Optional[Mapping[str, Any]] = None,
         req_wire_protocol: Optional[str] = None,
     ) -> Optional[str]:
-        """Resolve 90% downgrade target honoring policy map override, live Redis model config,
-        org default downgrade model, fallback map, scope allowlist, live health, and wire protocol.
+        """Resolve 90% downgrade target honoring no-downgrade sentinel, scope policy map,
+        per-model Redis target, global org default downgrade model, static fallback map,
+        cost-direction safety guard, scope allowlist, live health, and wire protocol.
 
         Enforces enabled == 'true', lifecycle_status != 'draft', last_live_test_status != 'failed',
         catalog presence (when Redis catalog is loaded), pilot_team_ids, and wire-protocol compatibility.
@@ -7548,6 +7619,15 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return False
             return True
 
+        # 0. Explicit per-model "never downgrade" sentinel (`__none__`) always opts out
+        raw_model_target = (
+            str(model_cfg.get("downgrade_target_model_id") or "").strip()
+            if isinstance(model_cfg, Mapping)
+            else ""
+        )
+        if raw_model_target.lower() == NO_DOWNGRADE_SENTINEL:
+            return None
+
         # 1. Check triggered scope policy hash for an explicit downgrade_map_json override
         #    (honored even when equal to the static default map target)
         policy_suffix_map = {
@@ -7567,23 +7647,26 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if isinstance(raw_map, str) and raw_map.strip():
                         parsed_map = json.loads(raw_map)
                         if isinstance(parsed_map, dict) and requested_model in parsed_map:
-                            candidate = await _resolve_candidate_id(parsed_map[requested_model])
+                            raw_scope_target = str(parsed_map[requested_model] or "").strip()
+                            if raw_scope_target.lower() == NO_DOWNGRADE_SENTINEL:
+                                return None
+                            candidate = await _resolve_candidate_id(raw_scope_target)
                             if await _is_usable_target(candidate):
                                 return candidate
             except Exception:
                 pass
 
-        # 2. Honor live `downgrade_target_model_id` from Redis `agy:model:<model_id>`
-        if isinstance(model_cfg, dict) and "downgrade_target_model_id" in model_cfg:
-            raw_target = str(model_cfg.get("downgrade_target_model_id") or "").strip()
-            if not raw_target:
-                return None
-            target = await _resolve_candidate_id(raw_target)
+        # 2. Honor explicit non-empty `downgrade_target_model_id` from Redis `agy:model:<model_id>`.
+        #    Empty string "" (written by Control Plane when inheriting global default) MUST fall
+        #    through to org-wide `default_downgrade_model_id` below.
+        if raw_model_target:
+            target = await _resolve_candidate_id(raw_model_target)
             if await _is_usable_target(target):
                 return target
             return None
 
         # 3. Honor org-configured `default_downgrade_model_id` (Redis `agy:ops:settings` or env var)
+        #    across all 5 scopes, guarded against downgrading to an equal/pricier model tier.
         effective_ops = ops_cfg if isinstance(ops_cfg, Mapping) else await self._get_ops_settings()
         org_default_raw = (
             str(effective_ops.get("default_downgrade_model_id") or "").strip()
@@ -7591,15 +7674,41 @@ class HierarchicalBudgetCallback(CustomLogger):
             else ""
         ) or (os.getenv("DEFAULT_DOWNGRADE_MODEL_ID") or "").strip()
         if org_default_raw:
+            if org_default_raw.lower() == NO_DOWNGRADE_SENTINEL:
+                return None
             org_candidate = await _resolve_candidate_id(org_default_raw)
             if await _is_usable_target(org_candidate):
-                return org_candidate
+                req_cfg = (
+                    model_cfg
+                    if isinstance(model_cfg, Mapping)
+                    else await self._get_model_config(requested_model)
+                )
+                target_cfg = await self._get_model_config(org_candidate) if org_candidate else None
+                if self._is_cheaper_or_equal_tier_ok(
+                    req_cfg,
+                    target_cfg,
+                    requested_model=requested_model,
+                    target_model=org_candidate,
+                ):
+                    return org_candidate
             return None
 
-        # 4. Fallback static downgrade map
+        # 4. Fallback static downgrade map (with cost-direction safety guard)
         fallback = DEFAULT_DOWNGRADE_MAP.get(requested_model)
         if await _is_usable_target(fallback):
-            return fallback
+            req_cfg = (
+                model_cfg
+                if isinstance(model_cfg, Mapping)
+                else await self._get_model_config(requested_model)
+            )
+            target_cfg = await self._get_model_config(fallback) if fallback else None
+            if self._is_cheaper_or_equal_tier_ok(
+                req_cfg,
+                target_cfg,
+                requested_model=requested_model,
+                target_model=fallback,
+            ):
+                return fallback
         return None
 
     @staticmethod
@@ -7628,19 +7737,42 @@ class HierarchicalBudgetCallback(CustomLogger):
         hierarchy: Dict[str, str],
         effective_allowed: Optional[Set[str]],
         max_cost_usd: Optional[float],
+        ops_cfg: Optional[Mapping[str, Any]] = None,
+        req_wire_protocol: Optional[str] = None,
     ) -> List[str]:
         """Return the models that may answer if `served_model` fails, in order.
 
-        Uses the chain an admin saved on the model, or the fixed config.yaml list when none is
-        saved. Either way it leaves out every model this caller could not ask for directly.
+        Priority chain:
+        1. Explicit per-model `fallback_model_ids` from Redis `agy:model:<id>`
+        2. Global `default_fallback_model_ids` from Redis `agy:ops:settings`
+        3. Legacy `config.yaml` router fallback list
+
+        Always skips `served_model` itself and filters by allowlist, enabled/active/healthy
+        status, pilot team access, wire-protocol compatibility, and per-request max cost.
         """
-        chain: List[Any] = (
-            self._parse_string_list_field(
-                (served_model_cfg or {}).get("fallback_model_ids"), lowercase=False
+        per_model_chain = self._parse_string_list_field(
+            (served_model_cfg or {}).get("fallback_model_ids"), lowercase=False
+        )
+        global_chain: Optional[List[str]] = None
+        if not per_model_chain:
+            effective_ops = (
+                ops_cfg if isinstance(ops_cfg, Mapping) else await self._get_ops_settings()
             )
+            if isinstance(effective_ops, Mapping):
+                global_chain = self._parse_string_list_field(
+                    effective_ops.get("default_fallback_model_ids"), lowercase=False
+                )
+        chain: List[Any] = (
+            per_model_chain
+            or global_chain
             or self._fixed_fallback_models(served_model)
         )
         catalog_loaded = await self._has_redis_model_catalog(served_model_cfg)
+        effective_req_proto = (
+            str(req_wire_protocol or "").strip().lower()
+            or self._infer_request_wire_protocol(data, "", served_model_cfg)
+            or None
+        )
         usable: List[str] = []
         seen = {served_model}
         for name in chain:
@@ -7671,6 +7803,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     continue
                 pilot_teams = self._parse_pilot_team_ids(cfg)
                 if pilot_teams is not None and hierarchy["team_id"] not in pilot_teams:
+                    continue
+                target_proto = str(cfg.get("wire_protocol") or "").strip().lower() or None
+                if not self._is_wire_protocol_compatible(effective_req_proto, target_proto):
                     continue
             if max_cost_usd is not None and (
                 self._estimate_raw_cost_micro_usd(data, model_id, cfg) > max_cost_usd * MICRO_USD
@@ -9453,6 +9588,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 else await self._get_model_config(served_model)
             )
             egress_boundary, wire_protocol = self._extract_model_routing_metadata(served_model_cfg)
+            fallback_req_proto = self._infer_request_wire_protocol(
+                data, call_type, served_model_cfg
+            )
             fallback_models = self._set_request_fallbacks(
                 data,
                 call_type,
@@ -9463,6 +9601,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                     hierarchy=hierarchy,
                     effective_allowed=effective_allowed,
                     max_cost_usd=max_cost_usd_per_request,
+                    ops_cfg=ops_cfg,
+                    req_wire_protocol=fallback_req_proto,
                 ),
             )
 

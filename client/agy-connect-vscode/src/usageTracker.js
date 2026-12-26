@@ -571,14 +571,14 @@ function computeAdaptivePollIntervalMs({
       ? snapshot.localSession
       : null;
 
-  // 1. Utilization pressure across personal & pool scopes
+  // 1. Utilization pressure across personal limits (and active shared pool notices)
   let maxUtilizationPct = 0;
   let tightestRemainingUsd = null;
 
   if (cloud && cloud.limits && typeof cloud.limits === 'object') {
-    for (const key of ['daily', 'monthly', 'teamMonthly', 'buMonthly']) {
+    for (const key of ['daily', 'monthly']) {
       const lim = cloud.limits[key];
-      if (!lim || typeof lim !== 'object' || lim.uncapped) continue;
+      if (!lim || typeof lim !== 'object' || lim.uncapped || lim.redacted) continue;
       const pct = toFiniteNonNegativeNumber(lim.utilizationPct);
       if (pct !== null && pct > maxUtilizationPct) {
         maxUtilizationPct = pct;
@@ -592,6 +592,14 @@ function computeAdaptivePollIntervalMs({
         }
       }
     }
+  }
+  if (
+    cloud &&
+    cloud.sharedPoolNotice &&
+    typeof cloud.sharedPoolNotice === 'object' &&
+    (cloud.sharedPoolNotice.state === 'downgraded' || cloud.sharedPoolNotice.state === 'blocked')
+  ) {
+    intervalMs = Math.min(intervalMs, 30 * 1000);
   }
 
   if (local) {
@@ -712,6 +720,26 @@ function sanitizeCloudUsageResponse(raw) {
         downgradePct: toFiniteNonNegativeNumber(lim.downgradePct) ?? 90,
         hardStopPct: toFiniteNonNegativeNumber(lim.hardStopPct) ?? 100,
         activeTopupUsd: toFiniteNonNegativeNumber(lim.activeTopupUsd) || 0,
+        ...(lim.redacted ? { redacted: true } : {}),
+      };
+    }
+  }
+  if (raw.sharedPoolNotice && typeof raw.sharedPoolNotice === 'object') {
+    const scope = String(raw.sharedPoolNotice.scope || '').trim().toLowerCase();
+    const state = String(raw.sharedPoolNotice.state || '').trim().toLowerCase();
+    if (
+      (scope === 'team' || scope === 'bu' || scope === 'org') &&
+      (state === 'downgraded' || state === 'blocked')
+    ) {
+      out.sharedPoolNotice = {
+        scope,
+        ...(raw.sharedPoolNotice.scopeName
+          ? { scopeName: String(raw.sharedPoolNotice.scopeName).trim().slice(0, 120) }
+          : {}),
+        state,
+        ...(raw.sharedPoolNotice.downgradeModelName
+          ? { downgradeModelName: String(raw.sharedPoolNotice.downgradeModelName).trim().slice(0, 120) }
+          : {}),
       };
     }
   }
@@ -857,8 +885,6 @@ class ThresholdAlertEvaluator {
       const specs = [
         { key: 'monthly', defaultScope: 'user_monthly', defaultLabel: 'Monthly Personal', cycleKey: monthKey, priority: 4 },
         { key: 'daily', defaultScope: 'user_daily', defaultLabel: 'Daily Personal', cycleKey: dayKey, priority: 3 },
-        { key: 'teamMonthly', defaultScope: 'team_monthly', defaultLabel: 'Team Pool', cycleKey: monthKey, priority: 2 },
-        { key: 'buMonthly', defaultScope: 'bu_monthly', defaultLabel: 'BU Pool', cycleKey: monthKey, priority: 1 },
       ];
       for (const spec of specs) {
         const lim = cloudLimits[spec.key];

@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import type { BulkApplyDailyCapMode, BusinessUnitNode } from '@agy/shared';
 import { bulkApplyCap, type BulkApplyCapResponse } from '../../api/client';
+import { SessionContext } from '../../session';
 import { cn } from '../../utils/cn';
 import { formatDisplayCurrency, pluralize } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
@@ -13,6 +14,7 @@ export interface BulkApplyCapDrawerProps {
   open: boolean;
   onClose: () => void;
   onApplied: () => void;
+  isOrgAdmin?: boolean;
   isTeamManager: boolean;
   userTeamId: string | null;
   manageableUnits: readonly BusinessUnitNode[];
@@ -22,10 +24,13 @@ export interface BulkApplyCapDrawerProps {
   selectedUsers?: readonly DirectoryPerson[];
 }
 
+type BulkTargetType = 'org_wide' | 'selected_users' | 'users_in_team' | 'users_in_bu';
+
 export function BulkApplyCapDrawer({
   open,
   onClose,
   onApplied,
+  isOrgAdmin: isOrgAdminProp,
   isTeamManager,
   userTeamId,
   manageableUnits,
@@ -35,15 +40,16 @@ export function BulkApplyCapDrawer({
   selectedUsers = [],
 }: BulkApplyCapDrawerProps) {
   const { pushToast } = useToast();
+  const session = useContext(SessionContext);
+  const isOrgAdmin = isOrgAdminProp ?? session?.role === 'org_admin';
 
-  const [targetType, setTargetType] = useState<
-    'selected_users' | 'users_in_team' | 'users_in_bu'
-  >('users_in_team');
+  const [targetType, setTargetType] = useState<BulkTargetType>('users_in_team');
   const [parentId, setParentId] = useState('');
-  const [monthlyUsd, setMonthlyUsd] = useState('250');
+  const [resetToInherited, setResetToInherited] = useState(false);
+  const [monthlyUsd, setMonthlyUsd] = useState('200');
   const [monthlyUncapped, setMonthlyUncapped] = useState(false);
   const [dailyCapMode, setDailyCapMode] = useState<BulkApplyDailyCapMode>('keep');
-  const [dailyUsd, setDailyUsd] = useState('35');
+  const [dailyUsd, setDailyUsd] = useState('25');
   const [preview, setPreview] = useState<BulkApplyCapResponse | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -53,10 +59,11 @@ export function BulkApplyCapDrawer({
     if (!open) return;
     setError(null);
     setPreview(null);
+    setResetToInherited(false);
     setDailyCapMode('keep');
     setMonthlyUncapped(false);
-    setMonthlyUsd('250');
-    setDailyUsd('35');
+    setMonthlyUsd('200');
+    setDailyUsd('25');
 
     if (selectedUsers.length > 0) {
       setTargetType('selected_users');
@@ -70,6 +77,9 @@ export function BulkApplyCapDrawer({
     } else if (defaultUnitId && manageableUnits.some((u) => u.buId === defaultUnitId)) {
       setTargetType('users_in_bu');
       setParentId(defaultUnitId);
+    } else if (isOrgAdmin) {
+      setTargetType('org_wide');
+      setParentId('');
     } else if (manageableTeams[0]) {
       setTargetType('users_in_team');
       setParentId(manageableTeams[0].teamId);
@@ -80,9 +90,12 @@ export function BulkApplyCapDrawer({
       setTargetType('users_in_team');
       setParentId('');
     }
-  }, [open, selectedUsers.length, isTeamManager, userTeamId, defaultTeamId, defaultUnitId, manageableTeams, manageableUnits]);
+  }, [open, selectedUsers.length, isOrgAdmin, isTeamManager, userTeamId, defaultTeamId, defaultUnitId, manageableTeams, manageableUnits]);
 
   const targetLabel = useMemo(() => {
+    if (targetType === 'org_wide') {
+      return 'all active users across the company';
+    }
     if (targetType === 'selected_users') {
       return pluralize(selectedUsers.length, 'selected person', 'selected people');
     }
@@ -101,9 +114,13 @@ export function BulkApplyCapDrawer({
         setError('Select at least one person from the list.');
         return null;
       }
-    } else if (!parentId) {
+    } else if (targetType !== 'org_wide' && !parentId) {
       setError('Choose a team or business unit first.');
       return null;
+    }
+
+    if (resetToInherited) {
+      return { monthlyNum: 0, dailyNum: undefined };
     }
 
     const monthlyNum = monthlyUncapped ? 0 : Number(monthlyUsd);
@@ -128,6 +145,9 @@ export function BulkApplyCapDrawer({
   }
 
   function buildScopePayload() {
+    if (targetType === 'org_wide') {
+      return { orgWide: true as const };
+    }
     if (targetType === 'selected_users') {
       return { userIds: selectedUsers.map((u) => u.userId) };
     }
@@ -137,20 +157,31 @@ export function BulkApplyCapDrawer({
     return { buId: parentId };
   }
 
+  function buildPayload(validated: { monthlyNum: number; dailyNum: number | null | undefined }, dryRun: boolean) {
+    if (resetToInherited) {
+      return {
+        ...buildScopePayload(),
+        resetToInherited: true,
+        dryRun,
+      };
+    }
+    return {
+      ...buildScopePayload(),
+      monthlyUsdLimit: validated.monthlyNum,
+      monthlyUncapped,
+      dailyCapMode,
+      ...(dailyCapMode === 'set' ? { dailyUsdLimit: validated.dailyNum } : {}),
+      dryRun,
+    };
+  }
+
   async function handlePreviewImpact() {
     const validated = validateInput();
     if (!validated) return;
     setPreviewing(true);
     setError(null);
     try {
-      const res = await bulkApplyCap({
-        ...buildScopePayload(),
-        monthlyUsdLimit: validated.monthlyNum,
-        monthlyUncapped,
-        dailyCapMode,
-        ...(dailyCapMode === 'set' ? { dailyUsdLimit: validated.dailyNum } : {}),
-        dryRun: true,
-      });
+      const res = await bulkApplyCap(buildPayload(validated, true));
       setPreview(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not calculate preview. Try again.');
@@ -171,20 +202,17 @@ export function BulkApplyCapDrawer({
     setSaving(true);
     setError(null);
     try {
-      const res = await bulkApplyCap({
-        ...buildScopePayload(),
-        monthlyUsdLimit: validated.monthlyNum,
-        monthlyUncapped,
-        dailyCapMode,
-        ...(dailyCapMode === 'set' ? { dailyUsdLimit: validated.dailyNum } : {}),
-        dryRun: false,
-      });
+      const res = await bulkApplyCap(buildPayload(validated, false));
       pushToast({
         variant: 'success',
-        title: `Updated caps for ${pluralize(res.updatedCount, 'person', 'people')}`,
-        description: monthlyUncapped
-          ? `Removed individual monthly caps across ${targetLabel}.`
-          : `Set monthly cap to ${formatDisplayCurrency(validated.monthlyNum, { decimals: 0 })} across ${targetLabel}.`,
+        title: resetToInherited
+          ? `Reset ${pluralize(res.updatedCount, 'person', 'people')} to inherited defaults`
+          : `Updated caps for ${pluralize(res.updatedCount, 'person', 'people')}`,
+        description: resetToInherited
+          ? `Synced ${targetLabel} back to their company, unit, or team defaults.`
+          : monthlyUncapped
+            ? `Removed individual monthly caps across ${targetLabel}.`
+            : `Set monthly cap to ${formatDisplayCurrency(validated.monthlyNum, { decimals: 0 })} across ${targetLabel}.`,
       });
       onApplied();
       onClose();
@@ -202,7 +230,7 @@ export function BulkApplyCapDrawer({
       open={open}
       onClose={onClose}
       title="Bulk edit user caps"
-      subtitle="Update monthly and daily caps across multiple users. Preview affected accounts before applying."
+      subtitle="Update or reset monthly and daily caps across multiple users. Preview affected accounts before applying."
       testId="bulk-apply-drawer"
       footer={
         <>
@@ -235,7 +263,9 @@ export function BulkApplyCapDrawer({
               >
                 {saving
                   ? 'Applying…'
-                  : `Apply to ${pluralize(affectedCount, 'person', 'people')}`}
+                  : resetToInherited
+                    ? `Reset ${pluralize(affectedCount, 'person', 'people')}`
+                    : `Apply to ${pluralize(affectedCount, 'person', 'people')}`}
               </button>
             </>
           ) : (
@@ -269,9 +299,10 @@ export function BulkApplyCapDrawer({
           </label>
           <select
             id="bulk-target-type"
+            data-testid="bulk-target-type"
             value={targetType}
             onChange={(e) => {
-              const next = e.target.value as 'selected_users' | 'users_in_team' | 'users_in_bu';
+              const next = e.target.value as BulkTargetType;
               setTargetType(next);
               setPreview(null);
               if (next === 'users_in_team') {
@@ -280,6 +311,8 @@ export function BulkApplyCapDrawer({
                 );
               } else if (next === 'users_in_bu') {
                 setParentId(manageableUnits[0]?.buId ?? '');
+              } else {
+                setParentId('');
               }
             }}
             className="ledger-input"
@@ -289,6 +322,9 @@ export function BulkApplyCapDrawer({
                 Selected users ({selectedUsers.length})
               </option>
             ) : null}
+            {isOrgAdmin ? (
+              <option value="org_wide">All active users across the company</option>
+            ) : null}
             <option value="users_in_team">All active users in a team</option>
             {!isTeamManager ? (
               <option value="users_in_bu">All active users in a business unit</option>
@@ -296,7 +332,14 @@ export function BulkApplyCapDrawer({
           </select>
         </div>
 
-        {targetType === 'selected_users' ? (
+        {targetType === 'org_wide' ? (
+          <p
+            data-testid="bulk-org-wide-note"
+            className="rounded-xl border border-accent-border bg-accent-subtle px-3.5 py-2.5 text-small text-ink"
+          >
+            Applies to every active user across the organization. Preview shows exact impact before changes take effect.
+          </p>
+        ) : targetType === 'selected_users' ? (
           <div
             data-testid="bulk-selected-users-summary"
             className="border-y border-line py-3 text-small"
@@ -357,118 +400,182 @@ export function BulkApplyCapDrawer({
           </div>
         )}
 
-        <div>
-          <div className="mb-1.5 flex items-center justify-between gap-2">
-            <label htmlFor="bulk-monthly" className="text-caption font-medium text-mid">
-              Monthly cap (USD)
-            </label>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
-              <input
-                type="checkbox"
-                checked={monthlyUncapped}
-                onChange={(e) => {
-                  setMonthlyUncapped(e.target.checked);
-                  setPreview(null);
-                }}
-                className="rounded border-line accent-plot"
-              />
-              Uncapped
-            </label>
-          </div>
-          <input
-            id="bulk-monthly"
-            type="number"
-            min="0"
-            step="1"
-            required={!monthlyUncapped}
-            disabled={monthlyUncapped}
-            value={monthlyUncapped ? '' : monthlyUsd}
-            placeholder={monthlyUncapped ? 'Use team and business unit caps only' : '250'}
-            onChange={(e) => {
-              setMonthlyUsd(e.target.value);
-              setPreview(null);
-            }}
-            className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
-          />
-        </div>
-
-        <div className="space-y-2.5 border-t border-line pt-4">
-          <span className="ledger-label">Daily cap</span>
+        <div className="space-y-2 border-t border-line pt-4">
+          <span className="ledger-label">Action</span>
           <div
             role="radiogroup"
-            aria-label="Daily cap action"
-            data-testid="bulk-daily-cap-mode"
-            className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            aria-label="Bulk cap action"
+            data-testid="bulk-action-mode"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-2"
           >
-            {(
-              [
-                {
-                  id: 'keep' as BulkApplyDailyCapMode,
-                  label: 'Keep current',
-                  hint: 'Leave each person’s daily cap as is',
-                },
-                {
-                  id: 'set' as BulkApplyDailyCapMode,
-                  label: 'Set daily cap',
-                  hint: 'Apply one daily limit to everyone',
-                },
-                {
-                  id: 'remove' as BulkApplyDailyCapMode,
-                  label: 'Remove daily cap',
-                  hint: 'Clear individual daily limits',
-                },
-              ] as const
-            ).map((opt) => {
-              const selected = dailyCapMode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  id={`bulk-daily-mode-${opt.id}`}
-                  data-testid={`bulk-daily-mode-${opt.id}`}
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => {
-                    setDailyCapMode(opt.id);
-                    setPreview(null);
-                  }}
-                  className={cn(
-                    'rounded-lg border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                    selected
-                      ? 'border-plot bg-accent-subtle text-ink'
-                      : 'border-line bg-card text-ink hover:bg-surface-hover',
-                  )}
-                >
-                  <p className="text-small font-semibold text-ink">{opt.label}</p>
-                  <p className="mt-0.5 text-caption text-mid">{opt.hint}</p>
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              data-testid="bulk-mode-custom"
+              role="radio"
+              aria-checked={!resetToInherited}
+              onClick={() => {
+                setResetToInherited(false);
+                setPreview(null);
+              }}
+              className={cn(
+                'rounded-lg border px-3 py-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                !resetToInherited
+                  ? 'border-plot bg-accent-subtle text-ink'
+                  : 'border-line bg-card text-ink hover:bg-surface-hover',
+              )}
+            >
+              <p className="text-small font-semibold text-ink">Set custom caps</p>
+              <p className="mt-0.5 text-caption text-mid">
+                Apply explicit monthly and daily caps as individual overrides.
+              </p>
+            </button>
+            <button
+              type="button"
+              data-testid="bulk-mode-reset-inherited"
+              role="radio"
+              aria-checked={resetToInherited}
+              onClick={() => {
+                setResetToInherited(true);
+                setPreview(null);
+              }}
+              className={cn(
+                'rounded-lg border px-3 py-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                resetToInherited
+                  ? 'border-plot bg-accent-subtle text-ink'
+                  : 'border-line bg-card text-ink hover:bg-surface-hover',
+              )}
+            >
+              <p className="text-small font-semibold text-ink">Reset to inherited default</p>
+              <p className="mt-0.5 text-caption text-mid">
+                Follow company, business unit, or team defaults automatically.
+              </p>
+            </button>
           </div>
+        </div>
 
-          {dailyCapMode === 'set' ? (
-            <div className="pt-1">
-              <label htmlFor="bulk-daily" className="ledger-label">
-                Daily cap (USD)
-              </label>
+        {resetToInherited ? (
+          <p
+            data-testid="bulk-reset-inherited-note"
+            className="rounded-xl border border-line bg-paper/70 px-3.5 py-2.5 text-small text-mid"
+          >
+            Each selected user will switch back to <strong className="font-semibold text-ink">Default</strong> inheritance and receive their team, unit, or company daily and monthly allowance automatically.
+          </p>
+        ) : (
+          <>
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label htmlFor="bulk-monthly" className="text-caption font-medium text-mid">
+                  Monthly cap (USD)
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
+                  <input
+                    type="checkbox"
+                    checked={monthlyUncapped}
+                    onChange={(e) => {
+                      setMonthlyUncapped(e.target.checked);
+                      setPreview(null);
+                    }}
+                    className="rounded border-line accent-plot"
+                  />
+                  Uncapped
+                </label>
+              </div>
               <input
-                id="bulk-daily"
-                data-testid="bulk-daily-input"
+                id="bulk-monthly"
                 type="number"
                 min="0"
                 step="1"
-                required
-                placeholder="35"
-                value={dailyUsd}
+                required={!monthlyUncapped}
+                disabled={monthlyUncapped}
+                value={monthlyUncapped ? '' : monthlyUsd}
+                placeholder={monthlyUncapped ? 'Use team and business unit caps only' : '200'}
                 onChange={(e) => {
-                  setDailyUsd(e.target.value);
+                  setMonthlyUsd(e.target.value);
                   setPreview(null);
                 }}
-                className="ledger-input font-mono-tabular"
+                className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
               />
             </div>
-          ) : null}
-        </div>
+
+            <div className="space-y-2.5 border-t border-line pt-4">
+              <span className="ledger-label">Daily cap</span>
+              <div
+                role="radiogroup"
+                aria-label="Daily cap action"
+                data-testid="bulk-daily-cap-mode"
+                className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+              >
+                {(
+                  [
+                    {
+                      id: 'keep' as BulkApplyDailyCapMode,
+                      label: 'Keep current',
+                      hint: 'Leave each person’s daily cap as is',
+                    },
+                    {
+                      id: 'set' as BulkApplyDailyCapMode,
+                      label: 'Set daily cap',
+                      hint: 'Apply one daily limit to everyone',
+                    },
+                    {
+                      id: 'remove' as BulkApplyDailyCapMode,
+                      label: 'Remove daily cap',
+                      hint: 'Clear individual daily limits',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const selected = dailyCapMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      id={`bulk-daily-mode-${opt.id}`}
+                      data-testid={`bulk-daily-mode-${opt.id}`}
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        setDailyCapMode(opt.id);
+                        setPreview(null);
+                      }}
+                      className={cn(
+                        'rounded-lg border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                        selected
+                          ? 'border-plot bg-accent-subtle text-ink'
+                          : 'border-line bg-card text-ink hover:bg-surface-hover',
+                      )}
+                    >
+                      <p className="text-small font-semibold text-ink">{opt.label}</p>
+                      <p className="mt-0.5 text-caption text-mid">{opt.hint}</p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {dailyCapMode === 'set' ? (
+                <div className="pt-1">
+                  <label htmlFor="bulk-daily" className="ledger-label">
+                    Daily cap (USD)
+                  </label>
+                  <input
+                    id="bulk-daily"
+                    data-testid="bulk-daily-input"
+                    type="number"
+                    min="0"
+                    step="1"
+                    required
+                    placeholder="25"
+                    value={dailyUsd}
+                    onChange={(e) => {
+                      setDailyUsd(e.target.value);
+                      setPreview(null);
+                    }}
+                    className="ledger-input font-mono-tabular"
+                  />
+                </div>
+              ) : null}
+            </div>
+          </>
+        )}
 
         {preview ? (
           <div
@@ -485,7 +592,7 @@ export function BulkApplyCapDrawer({
             {(preview.customCapsOverriddenCount ?? 0) > 0 ? (
               <p className="text-small text-status-alert">
                 {pluralize(preview.customCapsOverriddenCount ?? 0, 'person', 'people')} currently
-                have custom caps that will be replaced.
+                have custom caps that will be {resetToInherited ? 'reset to inherited defaults' : 'replaced'}.
               </p>
             ) : null}
 
@@ -506,7 +613,7 @@ export function BulkApplyCapDrawer({
                         : formatDisplayCurrency(su.currentMonthlyUsdLimit, { decimals: 0 })}{' '}
                       →{' '}
                       <strong className="font-semibold text-ink">
-                        {monthlyUncapped
+                        {!resetToInherited && monthlyUncapped
                           ? 'Uncapped'
                           : formatDisplayCurrency(su.nextMonthlyUsdLimit, { decimals: 0 })}
                       </strong>

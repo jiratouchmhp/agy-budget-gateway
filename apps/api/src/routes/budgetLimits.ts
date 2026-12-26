@@ -1,11 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import {
   UpdateBudgetLimitsSchema,
+  UpdateDeveloperAllowanceDefaultsSchema,
   type BudgetLimitCounts,
   type BudgetLimitRule,
   type BudgetLimitsResponse,
   type BudgetPolicy,
   type UpdateBudgetLimitsResponse,
+  type UpdateDeveloperAllowanceDefaultsResponse,
   type User,
 } from '@agy/shared';
 import {
@@ -13,6 +15,10 @@ import {
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
+import {
+  getDeveloperAllowanceDefaultsSummary,
+  syncInheritedMemberAllowances,
+} from '../services/memberAllowanceSync.js';
 import {
   buildMetrics,
   getAuthenticatedUser,
@@ -183,6 +189,121 @@ export function registerBudgetLimitRoutes(app: FastifyInstance, services: AppSer
       });
     }
     const response: UpdateBudgetLimitsResponse = { ...(await describe(null))!, changed };
+    return response;
+  });
+
+  app.get('/api/v1/budgets/developer-defaults', async (_req, reply) => {
+    const summary = await getDeveloperAllowanceDefaultsSummary(services);
+    if (!summary) return reply.code(404).send(NO_ORG);
+    return summary;
+  });
+
+  app.put('/api/v1/budgets/developer-defaults', async (req, reply) => {
+    const input = parseOrReply(UpdateDeveloperAllowanceDefaultsSchema, req.body, reply);
+    if (!input) return;
+
+    const orgs = await services.repo.listOrganizations();
+    const org = orgs[0];
+    if (!org) return reply.code(404).send(NO_ORG);
+
+    const orgPolicy =
+      (await services.repo.getBudgetPolicy('org', org.orgId)) ?? makeFallbackPolicy('org', org.orgId);
+    const nextMonthlyUncapped = Boolean(input.monthlyUncapped);
+    const nextMonthlyUsdLimit = nextMonthlyUncapped ? 0 : input.monthlyUsdLimit;
+    const nextDailyUsdLimit = input.dailyUsdLimit;
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
+
+    if (input.dryRun === true) {
+      const [summary, syncPreview] = await Promise.all([
+        getDeveloperAllowanceDefaultsSummary(services),
+        syncInheritedMemberAllowances(services, {
+          scopeType: 'org',
+          scopeId: org.orgId,
+          dryRun: true,
+          resetCustomOverrides: Boolean(input.resetCustomOverrides),
+          updatedBy: actorEmail,
+          overrideScopeDefaults: {
+            defaultMemberDailyUsdLimit: nextDailyUsdLimit,
+            defaultMemberMonthlyUsdLimit: nextMonthlyUsdLimit,
+            defaultMemberMonthlyUncapped: nextMonthlyUncapped,
+          },
+        }),
+      ]);
+      if (!summary) return reply.code(404).send(NO_ORG);
+      const response: UpdateDeveloperAllowanceDefaultsResponse = {
+        ...summary,
+        dailyUsdLimit: nextDailyUsdLimit,
+        monthlyUsdLimit: nextMonthlyUsdLimit,
+        monthlyUncapped: nextMonthlyUncapped,
+        dryRun: true,
+        affectedCount: syncPreview.affectedCount,
+        preservedCustomCount: syncPreview.preservedCustomCount,
+        preservedLowerOverrideCount: syncPreview.preservedLowerOverrideCount,
+        sampleUsers: syncPreview.sampleUsers,
+      };
+      return response;
+    }
+
+    const beforeOps = await services.repo.getOpsSettings();
+    const before = {
+      dailyUsdLimit: orgPolicy.defaultMemberDailyUsdLimit ?? beforeOps.defaultUserDailyUsdLimit ?? null,
+      monthlyUsdLimit:
+        orgPolicy.defaultMemberMonthlyUsdLimit ?? beforeOps.defaultUserMonthlyUsdLimit ?? 200,
+      monthlyUncapped: Boolean(orgPolicy.defaultMemberMonthlyUncapped),
+    };
+
+    const savedOrgPolicy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
+      monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
+      monthlyUncapped: orgPolicy.monthlyUncapped,
+      dailyUsdLimit: orgPolicy.dailyUsdLimit,
+      defaultMemberDailyUsdLimit: nextDailyUsdLimit,
+      defaultMemberMonthlyUsdLimit: nextMonthlyUsdLimit,
+      defaultMemberMonthlyUncapped: nextMonthlyUncapped,
+      updatedBy: actorEmail,
+    });
+    await services.budgetEngine.syncPolicyToRedis(savedOrgPolicy);
+
+    const updatedOps = await services.repo.upsertOpsSettings({
+      defaultUserDailyUsdLimit: nextDailyUsdLimit,
+      ...(nextMonthlyUncapped ? {} : { defaultUserMonthlyUsdLimit: nextMonthlyUsdLimit }),
+      updatedBy: actorEmail,
+    });
+    await services.budgetEngine.syncOpsSettingsToRedis(updatedOps);
+
+    const syncResult = await syncInheritedMemberAllowances(services, {
+      scopeType: 'org',
+      scopeId: org.orgId,
+      dryRun: false,
+      resetCustomOverrides: Boolean(input.resetCustomOverrides),
+      updatedBy: actorEmail,
+    });
+
+    await recordAdminAudit(services, req, {
+      action: 'budget.developer_defaults_update',
+      targetType: 'org',
+      targetId: org.orgId,
+      summary: `Updated company developer allowance default to ${nextDailyUsdLimit !== null ? `$${nextDailyUsdLimit}/day` : 'no daily cap'} · ${nextMonthlyUncapped ? 'uncapped monthly' : `$${nextMonthlyUsdLimit}/mo`} (updated ${syncResult.affectedCount} developer(s), preserved ${syncResult.preservedCustomCount} custom override(s))`,
+      before,
+      after: {
+        dailyUsdLimit: nextDailyUsdLimit,
+        monthlyUsdLimit: nextMonthlyUsdLimit,
+        monthlyUncapped: nextMonthlyUncapped,
+        resetCustomOverrides: Boolean(input.resetCustomOverrides),
+        affectedCount: syncResult.affectedCount,
+        preservedCustomCount: syncResult.preservedCustomCount,
+        preservedLowerOverrideCount: syncResult.preservedLowerOverrideCount,
+      },
+    });
+
+    const summary = (await getDeveloperAllowanceDefaultsSummary(services))!;
+    const response: UpdateDeveloperAllowanceDefaultsResponse = {
+      ...summary,
+      dryRun: false,
+      affectedCount: syncResult.affectedCount,
+      preservedCustomCount: syncResult.preservedCustomCount,
+      preservedLowerOverrideCount: syncResult.preservedLowerOverrideCount,
+      sampleUsers: syncResult.sampleUsers,
+    };
     return response;
   });
 }

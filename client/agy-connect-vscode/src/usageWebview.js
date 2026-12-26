@@ -221,7 +221,7 @@ function formatPendingExpiry(expiresAtIso, nowMs = Date.now()) {
 }
 
 /**
- * Maps raw scope/label strings to calm, concise human budget titles.
+ * Maps raw personal scope/label strings to crisp, human allowance titles.
  * @param {any} limit
  * @returns {string}
  */
@@ -230,11 +230,118 @@ function formatBudgetTileTitle(limit) {
   const rawLabel = typeof limit.label === 'string' ? limit.label.trim() : '';
   const lowerLabel = rawLabel.toLowerCase();
 
-  if (scope === 'user_daily' || lowerLabel === 'daily personal') return 'Daily';
-  if (scope === 'user_monthly' || lowerLabel === 'monthly personal') return 'Monthly';
-  if (scope === 'team_monthly' || lowerLabel === 'team pool') return 'Team';
-  if (scope === 'bu_monthly' || lowerLabel === 'bu pool') return 'Org unit';
-  return rawLabel || scope || 'Budget';
+  if (scope === 'user_daily' || lowerLabel === 'daily personal' || lowerLabel === 'daily') {
+    return 'Today';
+  }
+  if (scope === 'user_monthly' || lowerLabel === 'monthly personal' || lowerLabel === 'monthly') {
+    return 'This month';
+  }
+  return rawLabel || scope || 'Allowance';
+}
+
+/**
+ * Resolves an active non-dollar shared pool guardrail notice from `cloud.sharedPoolNotice`
+ * (preferred) or falls back to `teamMonthly`/`buMonthly` status when actively constrained.
+ * Returns `null` when shared pools are healthy so developers never see idle org/team pool UI.
+ * Never reads or surfaces any Team/BU dollar amounts or percentages.
+ *
+ * @param {any} cloud
+ * @returns {{ scope: 'team' | 'bu' | 'org', scopeName: string | null, state: 'downgraded' | 'blocked', downgradeModelName: string | null } | null}
+ */
+function resolveSharedPoolNotice(cloud) {
+  if (!cloud || typeof cloud !== 'object') return null;
+
+  const rawNotice =
+    cloud.sharedPoolNotice && typeof cloud.sharedPoolNotice === 'object'
+      ? cloud.sharedPoolNotice
+      : null;
+  if (rawNotice) {
+    const state =
+      typeof rawNotice.state === 'string' ? rawNotice.state.trim().toLowerCase() : '';
+    if (state === 'downgraded' || state === 'blocked') {
+      const rawScope =
+        typeof rawNotice.scope === 'string' ? rawNotice.scope.trim().toLowerCase() : 'team';
+      const scope = rawScope === 'bu' || rawScope === 'org' ? rawScope : 'team';
+      const scopeName =
+        typeof rawNotice.scopeName === 'string' && rawNotice.scopeName.trim()
+          ? rawNotice.scopeName.trim()
+          : null;
+      const downgradeModelName =
+        typeof rawNotice.downgradeModelName === 'string' && rawNotice.downgradeModelName.trim()
+          ? rawNotice.downgradeModelName.trim()
+          : null;
+      return { scope, scopeName, state, downgradeModelName };
+    }
+  }
+
+  // Backward-compatible fallback: check shared pool status ONLY (zero dollar figures)
+  const limits = cloud.limits && typeof cloud.limits === 'object' ? cloud.limits : null;
+  if (!limits) return null;
+  const teamStatus =
+    limits.teamMonthly && typeof limits.teamMonthly.status === 'string'
+      ? limits.teamMonthly.status.trim().toLowerCase()
+      : '';
+  const buStatus =
+    limits.buMonthly && typeof limits.buMonthly.status === 'string'
+      ? limits.buMonthly.status.trim().toLowerCase()
+      : '';
+
+  if (teamStatus === 'blocked') {
+    return { scope: 'team', scopeName: null, state: 'blocked', downgradeModelName: null };
+  }
+  if (buStatus === 'blocked') {
+    return { scope: 'bu', scopeName: null, state: 'blocked', downgradeModelName: null };
+  }
+  if (teamStatus === 'downgraded') {
+    return { scope: 'team', scopeName: null, state: 'downgraded', downgradeModelName: null };
+  }
+  if (buStatus === 'downgraded') {
+    return { scope: 'bu', scopeName: null, state: 'downgraded', downgradeModelName: null };
+  }
+  return null;
+}
+
+/**
+ * Formats a quiet, non-dollar status message for an active shared-pool guardrail.
+ * @param {{ scope: 'team' | 'bu' | 'org', scopeName?: string | null, state: 'downgraded' | 'blocked', downgradeModelName?: string | null } | null} notice
+ * @returns {string}
+ */
+function formatSharedPoolNoticeText(notice) {
+  if (!notice) return '';
+  const scopeLabel =
+    notice.scope === 'bu'
+      ? 'Business unit'
+      : notice.scope === 'org'
+        ? 'Organization'
+        : 'Team';
+  if (notice.state === 'blocked') {
+    return `${scopeLabel} shared budget reached its limit — ask your manager for a top-up.`;
+  }
+  if (notice.downgradeModelName) {
+    return `${scopeLabel} shared budget is in Economy mode — frontier calls route to ${notice.downgradeModelName} until reset.`;
+  }
+  return `${scopeLabel} shared budget is in Economy mode — frontier models are using a lower-cost model.`;
+}
+
+/**
+ * Renders the sleek compact inline status pill when a shared guardrail is actively constraining.
+ * Returns empty string when healthy.
+ * @param {ReturnType<typeof resolveSharedPoolNotice>} notice
+ * @returns {string}
+ */
+function renderSharedPoolNotice(notice) {
+  if (!notice) return '';
+  const copy = formatSharedPoolNoticeText(notice);
+  if (!copy) return '';
+  const isBlocked = notice.state === 'blocked';
+  const toneCls = isBlocked ? 'pool-notice-blocked' : 'pool-notice-downgraded';
+  const dotCls = isBlocked ? 'dot-err' : 'dot-warn';
+  return `
+    <div class="pool-notice ${toneCls}" role="status" data-shared-pool-notice="${escapeHtml(notice.state)}" data-shared-pool-scope="${escapeHtml(notice.scope)}">
+      <span class="dot ${dotCls}" aria-hidden="true"></span>
+      <span class="pool-notice-text">${escapeHtml(copy)}</span>
+    </div>
+  `;
 }
 
 /**
@@ -622,15 +729,34 @@ function renderBudgetGaugeTile(limit, currency, nowMs, addGaugeRingClass, index)
 }
 
 /**
- * Renders the smooth interactive 14-day SVG area + bar spend chart with live hover/focus readout.
+ * Renders the smooth interactive 14-day SVG area + bar spend chart with an optional
+ * dashed daily allowance reference line, threshold-colored bars, and live hover/focus readout.
+ *
+ * @param {Array<any> | null | undefined} dailyBurn14d
+ * @param {{ code?: string, exchangeRateToUsd?: number }} [currency]
+ * @param {number | null} [dailyLimitUsd=null]
+ * @param {number} [downgradePct=90]
  */
-function renderDailyBurnChart(dailyBurn14d, currency) {
+function renderDailyBurnChart(dailyBurn14d, currency, dailyLimitUsd = null, downgradePct = 90) {
+  const capUsd =
+    typeof dailyLimitUsd === 'number' && Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0
+      ? dailyLimitUsd
+      : null;
+  const warnPct =
+    typeof downgradePct === 'number' && Number.isFinite(downgradePct) && downgradePct > 0
+      ? downgradePct
+      : 90;
+  const capCompact = capUsd !== null ? formatMoney(capUsd, currency, { compact: true }) : '';
+
   const days = Array.isArray(dailyBurn14d) ? dailyBurn14d.slice(-14) : [];
   if (days.length === 0) {
     return `
       <div class="burn-strip">
         <div class="burn-head">
-          <span class="sub-label">Daily spend (14d)</span>
+          <div class="burn-head-left">
+            <span class="sub-label">Daily spend (14d)</span>
+            ${capCompact ? `<span class="burn-cap-pill mono">Daily cap ${escapeHtml(capCompact)}</span>` : ''}
+          </div>
         </div>
         <div class="empty-visual">
           ${renderSceneGraphic('empty_chart', { uidPrefix: 'sc-echart' })}
@@ -641,15 +767,22 @@ function renderDailyBurnChart(dailyBurn14d, currency) {
   }
 
   const spends = days.map((d) => Math.max(0, toSafeNumber(d.spendUsd, 0)));
-  const maxSpend = spends.reduce((m, v) => Math.max(m, v), 0);
+  const maxDaySpend = spends.reduce((m, v) => Math.max(m, v), 0);
   const totalSpend = spends.reduce((s, v) => s + v, 0);
   const avgSpend = totalSpend / days.length;
-  const defaultReadout = `Avg ${formatMoney(avgSpend, currency)}/d · Peak ${formatMoney(maxSpend, currency)}`;
+  const defaultReadout = `Avg ${formatMoney(avgSpend, currency)}/d · Peak ${formatMoney(maxDaySpend, currency)}`;
+
+  // Show the dashed daily cap line inside the SVG when day spend is at least ~20% of the cap
+  // (dailyLimitUsd <= maxDaySpend * 5). When spend is tiny relative to the cap, keep bars full
+  // height for legibility and surface a crisp "Daily cap $25" pill in the chart header.
+  const showCapLine = capUsd !== null && maxDaySpend > 0 && capUsd <= maxDaySpend * 5;
+  const showCapHeaderPill = capUsd !== null && !showCapLine;
+  const scaleMax = showCapLine ? Math.max(maxDaySpend, capUsd * 1.08) : maxDaySpend;
 
   const width = 288;
   const height = 78;
   const padX = 6;
-  const padTop = 12;
+  const padTop = showCapLine ? 14 : 12;
   const baseY = 72;
   const plotW = width - padX * 2;
   const plotH = baseY - padTop;
@@ -657,27 +790,37 @@ function renderDailyBurnChart(dailyBurn14d, currency) {
   const barW = Math.max(4, Math.min(13, Math.floor(slotW * 0.48)));
 
   let peakIdx = -1;
-  if (maxSpend > 0) {
+  if (maxDaySpend > 0) {
     for (let i = 0; i < spends.length; i += 1) {
-      if (spends[i] === maxSpend) peakIdx = i;
+      if (spends[i] === maxDaySpend) peakIdx = i;
     }
   }
   const lastIdx = days.length - 1;
 
+  const warnThresholdUsd = capUsd !== null ? capUsd * (warnPct / 100) : null;
+
   const points = days.map((d, idx) => {
     const spend = spends[idx];
     const cx = padX + slotW * (idx + 0.5);
-    const ratio = maxSpend > 0 ? spend / maxSpend : 0;
-    const py = spend > 0 && maxSpend > 0 ? baseY - Math.max(4, ratio * plotH) : baseY - 2;
-    const barH = spend > 0 && maxSpend > 0 ? Math.max(4, Math.round(ratio * (plotH - 4))) : 2;
+    const ratio = scaleMax > 0 ? Math.min(1, spend / scaleMax) : 0;
+    const py = spend > 0 && scaleMax > 0 ? baseY - Math.max(4, ratio * plotH) : baseY - 2;
+    const barH = spend > 0 && scaleMax > 0 ? Math.max(4, Math.round(ratio * (plotH - 4))) : 2;
     const reqRaw = d.requests !== undefined && d.requests !== null ? d.requests : d.requestCount;
     const reqCount = Math.max(0, Math.round(toSafeNumber(reqRaw, 0)));
     const dateLabel = formatShortMonthDay(d.date || '');
-    const readout = `${dateLabel || 'Day'} · ${formatMoney(spend, currency)} · ${formatTokensCompact(d.totalTokens || 0)} tok · ${reqCount} ${reqCount === 1 ? 'call' : 'calls'}`;
+    let readout;
+    if (capUsd !== null) {
+      const capPct = Math.round((spend / capUsd) * 100);
+      readout = `${dateLabel || 'Day'} · ${formatMoney(spend, currency)} / ${capCompact} (${capPct}%)`;
+    } else {
+      readout = `${dateLabel || 'Day'} · ${formatMoney(spend, currency)} · ${formatTokensCompact(d.totalTokens || 0)} tok · ${reqCount} ${reqCount === 1 ? 'call' : 'calls'}`;
+    }
     return { cx, py, barH, spend, idx, readout, dateLabel };
   });
 
-  const avgY = maxSpend > 0 ? baseY - Math.max(2, (avgSpend / maxSpend) * plotH) : baseY - 2;
+  const avgY = scaleMax > 0 ? baseY - Math.max(2, (avgSpend / scaleMax) * plotH) : baseY - 2;
+  const capY = showCapLine && scaleMax > 0 ? baseY - (capUsd / scaleMax) * plotH : null;
+  const capLabelY = capY !== null ? Math.max(9, capY - 3) : null;
 
   // Build smooth horizontal-tangent cubic Bezier curve (strictly bounded, zero overshoot)
   let linePath = '';
@@ -701,12 +844,16 @@ function renderDailyBurnChart(dailyBurn14d, currency) {
     .map((p) => {
       const x = p.cx - barW / 2;
       const y = baseY - p.barH;
-      const barClass =
-        p.spend <= 0
-          ? 'burn-bar burn-bar-zero'
-          : p.idx === peakIdx
-            ? 'burn-bar burn-bar-peak'
-            : 'burn-bar';
+      let barClass = 'burn-bar';
+      if (p.spend <= 0) {
+        barClass = 'burn-bar burn-bar-zero';
+      } else if (capUsd !== null && p.spend >= capUsd) {
+        barClass = 'burn-bar burn-bar-over';
+      } else if (warnThresholdUsd !== null && p.spend >= warnThresholdUsd) {
+        barClass = 'burn-bar burn-bar-warn';
+      } else if (p.idx === peakIdx) {
+        barClass = 'burn-bar burn-bar-peak';
+      }
       return `<rect class="${barClass}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${p.barH}" rx="2" />`;
     })
     .join('');
@@ -733,6 +880,11 @@ function renderDailyBurnChart(dailyBurn14d, currency) {
     })
     .join('');
 
+  const capLineSvg =
+    showCapLine && capY !== null && capLabelY !== null
+      ? `<line class="burn-cap" x1="${padX}" y1="${capY.toFixed(1)}" x2="${width - padX}" y2="${capY.toFixed(1)}" stroke-dasharray="4 3" /><text class="burn-cap-label mono" x="${(width - padX).toFixed(1)}" y="${capLabelY.toFixed(1)}" text-anchor="end">${escapeHtml(capCompact)}/day</text>`
+      : '';
+
   const firstLabel = escapeHtml(points[0].dateLabel);
   const midLabel =
     points.length >= 6 ? escapeHtml(points[Math.floor(points.length / 2)].dateLabel) : '';
@@ -741,7 +893,10 @@ function renderDailyBurnChart(dailyBurn14d, currency) {
   return `
     <div class="burn-strip" data-burn-chart>
       <div class="burn-head">
-        <span class="sub-label">Daily spend (14d)</span>
+        <div class="burn-head-left">
+          <span class="sub-label">Daily spend (14d)</span>
+          ${showCapHeaderPill ? `<span class="burn-cap-pill mono">Daily cap ${escapeHtml(capCompact)}</span>` : ''}
+        </div>
         <span class="burn-readout mono muted" data-burn-readout data-burn-default="${escapeHtml(defaultReadout)}">${escapeHtml(defaultReadout)}</span>
       </div>
       <svg class="burn-svg" viewBox="0 0 ${width} ${height}" width="100%" height="${height}" role="img" aria-label="14-day daily spend chart">
@@ -755,10 +910,11 @@ function renderDailyBurnChart(dailyBurn14d, currency) {
         <line class="burn-grid" x1="${padX}" y1="${(padTop + plotH * 0.5).toFixed(1)}" x2="${width - padX}" y2="${(padTop + plotH * 0.5).toFixed(1)}" />
         <line class="burn-grid" x1="${padX}" y1="${(padTop + plotH * 0.75).toFixed(1)}" x2="${width - padX}" y2="${(padTop + plotH * 0.75).toFixed(1)}" />
         <line class="burn-base" x1="${padX}" y1="${baseY}" x2="${width - padX}" y2="${baseY}" />
-        ${maxSpend > 0 ? `<line class="burn-avg" x1="${padX}" y1="${avgY.toFixed(1)}" x2="${width - padX}" y2="${avgY.toFixed(1)}" stroke-dasharray="3 3" />` : ''}
+        ${maxDaySpend > 0 ? `<line class="burn-avg" x1="${padX}" y1="${avgY.toFixed(1)}" x2="${width - padX}" y2="${avgY.toFixed(1)}" stroke-dasharray="3 3" />` : ''}
         <path class="burn-area" d="${areaPath}" fill="url(#agy-burn-grad)" />
         ${barsSvg}
         <path class="burn-line" d="${linePath}" fill="none" />
+        ${capLineSvg}
         ${markers.join('')}
         ${hitbarsSvg}
       </svg>
@@ -1530,6 +1686,36 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       text-overflow: ellipsis;
     }
 
+    /* Quiet Non-Dollar Shared Guardrail Notice */
+    .pool-notice {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 10.5px;
+      line-height: 1.38;
+      border: 1px solid var(--agy-border);
+      background: var(--agy-surface-2);
+    }
+    .pool-notice .dot {
+      margin-top: 3px;
+    }
+    .pool-notice-downgraded {
+      border-color: rgba(217, 119, 6, 0.34);
+      background: rgba(217, 119, 6, 0.09);
+      color: var(--agy-amber-fg);
+    }
+    .pool-notice-blocked {
+      border-color: rgba(220, 38, 38, 0.36);
+      background: rgba(220, 38, 38, 0.09);
+      color: var(--agy-red-fg);
+    }
+    .pool-notice-text {
+      flex: 1;
+      min-width: 0;
+    }
+
     /* 14d Smooth Area + Bar Chart */
     .burn-strip {
       padding-top: 9px;
@@ -1545,11 +1731,29 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       gap: 6px;
       font-size: 10px;
     }
+    .burn-head-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      flex-shrink: 0;
+    }
     .sub-label {
       font-weight: 600;
       color: var(--agy-fg);
       font-size: 10.5px;
       white-space: nowrap;
+    }
+    .burn-cap-pill {
+      font-size: 9.5px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--agy-border);
+      background: var(--agy-surface-2);
+      color: var(--agy-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .burn-readout {
       text-align: right;
@@ -1566,8 +1770,12 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     .burn-grid { stroke: var(--agy-border); stroke-width: 0.75; opacity: 0.7; }
     .burn-base { stroke: var(--agy-border); stroke-width: 1; }
     .burn-avg { stroke: var(--agy-muted); stroke-width: 1; opacity: 0.5; }
+    .burn-cap { stroke: var(--agy-amber-fg); stroke-width: 1.15; opacity: 0.82; }
+    .burn-cap-label { fill: var(--agy-amber-fg); font-size: 8.5px; font-weight: 600; }
     .burn-bar { fill: var(--agy-accent-2); fill-opacity: 0.24; }
     .burn-bar-peak { fill: var(--agy-accent); fill-opacity: 0.42; }
+    .burn-bar-warn { fill: #f59e0b; fill-opacity: 0.78; }
+    .burn-bar-over { fill: #ef4444; fill-opacity: 0.84; }
     .burn-bar-zero { fill: var(--agy-bar-track); fill-opacity: 0.6; }
     .burn-line { stroke: var(--agy-accent-2); stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
     .agy-animate .burn-line {
@@ -2804,10 +3012,10 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 
     const donutHtml = renderTokenDonutSvg(metrics, addDonutSegmentClass);
 
-    // Budget Limits (2x2 Radial Gauges)
+    // Personal Allowances Only (2-column grid: Today + This month — never Team/BU dollar gauges)
     const limitObjs = [];
     if (cloud && cloud.limits) {
-      for (const k of ['daily', 'monthly', 'teamMonthly', 'buMonthly']) {
+      for (const k of ['daily', 'monthly']) {
         if (cloud.limits[k]) limitObjs.push(cloud.limits[k]);
       }
     } else if (
@@ -2819,7 +3027,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         const dPct = typeof local.lastHeaderDailyPct === 'number' ? local.lastHeaderDailyPct : 0;
         limitObjs.push({
           scope: 'user_daily',
-          label: 'Daily',
+          label: 'Today',
           spendUsd: local.lastHeaderDailySpendUsd,
           limitUsd: dPct > 0 ? (local.lastHeaderDailySpendUsd / dPct) * 100 : null,
           uncapped: !(dPct > 0),
@@ -2840,7 +3048,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         const uncapped = local.lastHeaderLimitUsd === null;
         limitObjs.push({
           scope: 'user_monthly',
-          label: 'Monthly',
+          label: 'This month',
           spendUsd: local.lastHeaderSpendUsd,
           limitUsd: local.lastHeaderLimitUsd,
           uncapped,
@@ -2863,9 +3071,34 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         ? `<div class="budget-grid${limitObjs.length === 1 ? ' single-col' : ''}">${limitObjs
             .map((lim, idx) => renderBudgetGaugeTile(lim, currency, nowMs, addGaugeRingClass, idx))
             .join('')}</div>`
-        : '<div class="empty-hint">Budget caps appear after your first sync.</div>';
+        : '<div class="empty-hint">Personal allowances appear after your first sync.</div>';
 
-    const dailyBurnHtml = renderDailyBurnChart(cloud && cloud.dailyBurn14d, currency);
+    const sharedPoolNotice = resolveSharedPoolNotice(cloud);
+    const sharedPoolNoticeHtml = renderSharedPoolNotice(sharedPoolNotice);
+
+    const dailyLimitObj = cloud && cloud.limits ? cloud.limits.daily : null;
+    const dailyLimitUsd =
+      dailyLimitObj &&
+      !dailyLimitObj.uncapped &&
+      typeof dailyLimitObj.limitUsd === 'number' &&
+      Number.isFinite(dailyLimitObj.limitUsd) &&
+      dailyLimitObj.limitUsd > 0
+        ? dailyLimitObj.limitUsd
+        : null;
+    const dailyDowngradePct =
+      dailyLimitObj &&
+      typeof dailyLimitObj.downgradePct === 'number' &&
+      Number.isFinite(dailyLimitObj.downgradePct) &&
+      dailyLimitObj.downgradePct > 0
+        ? dailyLimitObj.downgradePct
+        : 90;
+
+    const dailyBurnHtml = renderDailyBurnChart(
+      cloud && cloud.dailyBurn14d,
+      currency,
+      dailyLimitUsd,
+      dailyDowngradePct,
+    );
 
     // Merged Recent Calls (up to 12)
     const recentCalls = mergeRecentCalls(snapshot, 12);
@@ -3246,12 +3479,13 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           </div>
         </section>
 
-        <section class="card budget-card anim-rise d-1" aria-label="Budgets and daily spend">
+        <section class="card budget-card anim-rise d-1" aria-label="Personal allowances and daily spend">
           <div class="section-head">
-            <span>Budgets remaining</span>
+            <span>Personal allowances</span>
             <span class="pill mono">${escapeHtml(currency.code || 'USD')}</span>
           </div>
           ${budgetTilesHtml}
+          ${sharedPoolNoticeHtml}
           ${dailyBurnHtml}
         </section>
 
@@ -3566,6 +3800,10 @@ module.exports = {
   formatResetCountdown,
   formatResetShort,
   formatRelativeTime,
+  formatBudgetTileTitle,
+  resolveSharedPoolNotice,
+  formatSharedPoolNoticeText,
+  renderDailyBurnChart,
   buildModelCatalogMap,
   mergeRecentCalls,
   resolveWindowMetrics,

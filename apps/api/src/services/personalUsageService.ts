@@ -5,12 +5,15 @@ import {
   computeActiveTopupUsd,
   computeBudgetStatus,
   computeEffectiveLimitUsd,
+  computeSafeDailyPace,
   computeThroughputRates,
   computeUsageCost,
   computeUtilizationPct,
   getBillingMonthBounds,
   getDefaultModelPricing,
   microUsdToUsd,
+  pickCheapestEconomyModel,
+  resolveEffectiveMemberAllowance,
   resolveModelAlias,
   stripEffortSuffix,
   usageCostUsd,
@@ -24,10 +27,14 @@ import {
   type BrokerUsageLimitScope,
   type BrokerUsageWindowSummary,
   type BudgetPolicy,
+  type BudgetStatus,
   type FinOpsEvent,
   type ModelCatalogEntry,
   type ModelProvider,
+  type OpsSettings,
+  type PersonalAllowanceMeta,
   type PersonalRecentRequestItem,
+  type SharedPoolNotice,
   type ToolCategory,
   type ToolUsageEvent,
   type User,
@@ -718,6 +725,102 @@ function buildMonthlyLimitScope(params: {
   };
 }
 
+export function computeSharedPoolNotice(params: {
+  teamStatus: BudgetStatus;
+  teamName?: string;
+  buStatus: BudgetStatus;
+  buName?: string;
+  orgStatus: BudgetStatus;
+  orgName?: string;
+  defaultDowngradeModelId?: string | null;
+  catalogById?: Map<string, ModelCatalogEntry>;
+  models?: readonly ModelCatalogEntry[];
+}): SharedPoolNotice | null {
+  const scopes: Array<{ scope: 'team' | 'bu' | 'org'; scopeName?: string; status: BudgetStatus }> = [
+    { scope: 'team', scopeName: params.teamName, status: params.teamStatus },
+    { scope: 'bu', scopeName: params.buName, status: params.buStatus },
+    { scope: 'org', scopeName: params.orgName, status: params.orgStatus },
+  ];
+
+  // Blocked takes strict priority over downgraded (most specific scope first: team -> bu -> org)
+  const blocked = scopes.find((s) => s.status === 'blocked');
+  if (blocked) {
+    return {
+      scope: blocked.scope,
+      ...(blocked.scopeName ? { scopeName: blocked.scopeName } : {}),
+      state: 'blocked',
+      downgradeModelName: null,
+    };
+  }
+
+  const downgraded = scopes.find((s) => s.status === 'downgraded');
+  if (downgraded) {
+    let downgradeModelId = params.defaultDowngradeModelId?.trim() || null;
+    if (!downgradeModelId && params.models && params.models.length > 0) {
+      const enabledModels = params.models.filter(
+        (m) => m.enabled && (m.lifecycleStatus ?? 'active') !== 'draft',
+      );
+      downgradeModelId = pickCheapestEconomyModel(enabledModels)?.modelId ?? null;
+    }
+    const downgradeModelName = downgradeModelId
+      ? resolveModelDisplayMeta(downgradeModelId, params.catalogById).displayName || downgradeModelId
+      : null;
+    return {
+      scope: downgraded.scope,
+      ...(downgraded.scopeName ? { scopeName: downgraded.scopeName } : {}),
+      state: 'downgraded',
+      downgradeModelName,
+    };
+  }
+
+  return null;
+}
+
+export function computePersonalAllowanceMeta(params: {
+  userPolicy?: BudgetPolicy | null;
+  teamPolicy?: BudgetPolicy | null;
+  buPolicy?: BudgetPolicy | null;
+  orgPolicy?: BudgetPolicy | null;
+  opsSettings?: OpsSettings | null;
+  scopeNames?: {
+    orgId?: string;
+    orgName?: string;
+    buId?: string;
+    buName?: string;
+    teamId?: string;
+    teamName?: string;
+  };
+  monthlySpendUsd: number;
+  effectiveMonthlyLimitUsd: number;
+  monthlyUncapped: boolean;
+  now: Date;
+  timeZone: string;
+  billingCycleStartDay: number;
+}): PersonalAllowanceMeta {
+  const resolved = resolveEffectiveMemberAllowance({
+    userPolicy: params.userPolicy,
+    teamPolicy: params.teamPolicy,
+    buPolicy: params.buPolicy,
+    orgPolicy: params.orgPolicy,
+    opsSettings: params.opsSettings,
+    scopeNames: params.scopeNames,
+  });
+  const pace = computeSafeDailyPace({
+    monthlySpendUsd: params.monthlySpendUsd,
+    monthlyLimitUsd: params.monthlyUncapped ? null : params.effectiveMonthlyLimitUsd,
+    monthlyUncapped: params.monthlyUncapped,
+    now: params.now,
+    timeZone: params.timeZone,
+    billingCycleStartDay: params.billingCycleStartDay,
+  });
+  return {
+    source: resolved.source,
+    sourceScopeName: resolved.sourceScopeName,
+    safeDailyPaceUsd: pace.safeDailyPaceUsd,
+    daysRemainingInPeriod: pace.daysRemainingInPeriod,
+  };
+}
+
 /**
  * Builds the strict self-only `BrokerPersonalUsageResponse` for an authenticated DPoP device.
  * Strictly O(1) scoped to `user.userId` (zero full-org user scans or cross-user data leakage).
@@ -753,6 +856,7 @@ export async function buildBrokerPersonalUsage(
     userPolicyRaw,
     teamPolicyRaw,
     buPolicyRaw,
+    orgPolicyRaw,
     models,
     activeDevices,
     userBuckets,
@@ -767,6 +871,7 @@ export async function buildBrokerPersonalUsage(
     services.repo.getBudgetPolicy('user', user.userId),
     services.repo.getBudgetPolicy('team', user.teamId),
     services.repo.getBudgetPolicy('bu', user.buId),
+    services.repo.getBudgetPolicy('org', user.orgId),
     services.repo.listModels(),
     services.repo.listActiveDevicesForUser(user.userId),
     useBq
@@ -852,11 +957,13 @@ export async function buildBrokerPersonalUsage(
   const userPolicy = userPolicyRaw ?? makeFallbackPolicy('user', user.userId);
   const teamPolicy = teamPolicyRaw ?? makeFallbackPolicy('team', user.teamId);
   const buPolicy = buPolicyRaw ?? makeFallbackPolicy('bu', user.buId);
+  const orgPolicy = orgPolicyRaw ?? makeFallbackPolicy('org', user.orgId);
 
   const userDailySnap = userScopeSnaps.find((s) => s.scope === 'user_daily');
   const userMonthlySnap = userScopeSnaps.find((s) => s.scope === 'user_monthly');
   const teamMonthlySnap = userScopeSnaps.find((s) => s.scope === 'team_monthly');
   const buMonthlySnap = userScopeSnaps.find((s) => s.scope === 'bu_monthly');
+  const orgMonthlySnap = userScopeSnaps.find((s) => s.scope === 'org_monthly');
 
   const bqUserDailyUsd = microUsdToUsd(bqScopeRollup?.dailyByUser.get(user.userId) ?? 0);
   const bqUserMonthlyUsd = microUsdToUsd(
@@ -867,6 +974,9 @@ export async function buildBrokerPersonalUsage(
   );
   const bqBuMonthlyUsd = microUsdToUsd(
     bqScopeRollup?.monthlyByBu.get(user.buId)?.spendMicroUsd ?? 0,
+  );
+  const bqOrgMonthlyUsd = microUsdToUsd(
+    bqScopeRollup?.monthlyByOrg.get(user.orgId)?.spendMicroUsd ?? 0,
   );
 
   const dailySpendUsd = Math.max(
@@ -881,9 +991,106 @@ export async function buildBrokerPersonalUsage(
   );
   const teamMonthlySpendUsd = Math.max(teamMonthlySnap?.spendAfterUsd ?? 0, bqTeamMonthlyUsd);
   const buMonthlySpendUsd = Math.max(buMonthlySnap?.spendAfterUsd ?? 0, bqBuMonthlyUsd);
+  const orgMonthlySpendUsd = Math.max(orgMonthlySnap?.spendAfterUsd ?? 0, bqOrgMonthlyUsd);
 
   const dailyResetAtIso = getNextDailyResetIsoInTz(now, tz);
   const monthlyResetAtIso = getNextMonthlyResetIsoInTz(now, tz, billingCycleStartDay);
+
+  const dailyScope = buildDailyLimitScope({
+    policy: userPolicy,
+    spendUsd: dailySpendUsd,
+    resetAtIso: dailyResetAtIso,
+    now,
+  });
+  const monthlyScope = buildMonthlyLimitScope({
+    scope: 'user_monthly',
+    label: 'Monthly Personal',
+    policy: userPolicy,
+    spendUsd: monthlySpendUsd,
+    resetAtIso: monthlyResetAtIso,
+    now,
+  });
+  const rawTeamMonthlyScope = buildMonthlyLimitScope({
+    scope: 'team_monthly',
+    label: 'Team Pool',
+    policy: teamPolicy,
+    spendUsd: teamMonthlySpendUsd,
+    resetAtIso: monthlyResetAtIso,
+    now,
+  });
+  const rawBuMonthlyScope = buildMonthlyLimitScope({
+    scope: 'bu_monthly',
+    label: 'BU Pool',
+    policy: buPolicy,
+    spendUsd: buMonthlySpendUsd,
+    resetAtIso: monthlyResetAtIso,
+    now,
+  });
+  const orgLimitUsd = orgPolicy.monthlyUncapped ? 0 : computeEffectiveLimitUsd(orgPolicy, now);
+  const orgUtilizationPct = computeUtilizationPct(
+    orgMonthlySpendUsd,
+    orgLimitUsd,
+    Boolean(orgPolicy.monthlyUncapped),
+  );
+  const orgStatus = computeBudgetStatus(orgUtilizationPct, orgPolicy, null);
+
+  const sharedPoolNotice = computeSharedPoolNotice({
+    teamStatus: rawTeamMonthlyScope.status,
+    teamName: team?.name ?? user.teamId,
+    buStatus: rawBuMonthlyScope.status,
+    buName: bu?.name ?? user.buId,
+    orgStatus,
+    orgName: org?.name ?? user.orgId,
+    defaultDowngradeModelId: opsSettings.defaultDowngradeModelId,
+    catalogById,
+    models,
+  });
+
+  const allowanceMeta = computePersonalAllowanceMeta({
+    userPolicy: userPolicyRaw,
+    teamPolicy: teamPolicyRaw,
+    buPolicy: buPolicyRaw,
+    orgPolicy: orgPolicyRaw,
+    opsSettings,
+    scopeNames: {
+      orgId: user.orgId,
+      orgName: org?.name ?? user.orgId,
+      buId: user.buId,
+      buName: bu?.name ?? user.buId,
+      teamId: user.teamId,
+      teamName: team?.name ?? user.teamId,
+    },
+    monthlySpendUsd,
+    effectiveMonthlyLimitUsd: monthlyScope.limitUsd ?? 0,
+    monthlyUncapped: monthlyScope.uncapped,
+    now,
+    timeZone: tz,
+    billingCycleStartDay,
+  });
+
+  const redactSharedPoolDollars = user.role === 'developer';
+  const teamMonthlyScope: BrokerUsageLimitScope = redactSharedPoolDollars
+    ? {
+        ...rawTeamMonthlyScope,
+        spendUsd: 0,
+        limitUsd: null,
+        utilizationPct: 0,
+        remainingPct: 100,
+        activeTopupUsd: 0,
+        redacted: true,
+      }
+    : rawTeamMonthlyScope;
+  const buMonthlyScope: BrokerUsageLimitScope = redactSharedPoolDollars
+    ? {
+        ...rawBuMonthlyScope,
+        spendUsd: 0,
+        limitUsd: null,
+        utilizationPct: 0,
+        remainingPct: 100,
+        activeTopupUsd: 0,
+        redacted: true,
+      }
+    : rawBuMonthlyScope;
 
   const devices: BrokerUsageDeviceItem[] = activeDevices
     .map((d) => ({
@@ -923,36 +1130,10 @@ export async function buildBrokerPersonalUsage(
       exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
     },
     limits: {
-      daily: buildDailyLimitScope({
-        policy: userPolicy,
-        spendUsd: dailySpendUsd,
-        resetAtIso: dailyResetAtIso,
-        now,
-      }),
-      monthly: buildMonthlyLimitScope({
-        scope: 'user_monthly',
-        label: 'Monthly Personal',
-        policy: userPolicy,
-        spendUsd: monthlySpendUsd,
-        resetAtIso: monthlyResetAtIso,
-        now,
-      }),
-      teamMonthly: buildMonthlyLimitScope({
-        scope: 'team_monthly',
-        label: 'Team Pool',
-        policy: teamPolicy,
-        spendUsd: teamMonthlySpendUsd,
-        resetAtIso: monthlyResetAtIso,
-        now,
-      }),
-      buMonthly: buildMonthlyLimitScope({
-        scope: 'bu_monthly',
-        label: 'BU Pool',
-        policy: buPolicy,
-        spendUsd: buMonthlySpendUsd,
-        resetAtIso: monthlyResetAtIso,
-        now,
-      }),
+      daily: dailyScope,
+      monthly: monthlyScope,
+      teamMonthly: teamMonthlyScope,
+      buMonthly: buMonthlyScope,
     },
     windows: aggregated.windows,
     dailyBurn14d: aggregated.dailyBurn14d,
@@ -960,6 +1141,8 @@ export async function buildBrokerPersonalUsage(
     topTools,
     recentRequests,
     devices,
+    sharedPoolNotice,
+    allowanceMeta,
     links: {
       portalUrl,
       topUpUrl,

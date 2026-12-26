@@ -1,17 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import {
   DEFAULT_DOWNGRADE_MAP,
   isModelConnectionComplete,
   isModelSelectableForRouting,
   isModelVisibleToUser,
   pickCheapestEconomyModel,
+  resolveEffectiveMemberAllowance,
+  type AllowanceSource,
   type BudgetEnforcementMode,
   type BudgetPolicy,
   type BudgetStatus,
+  type EffectiveMemberAllowance,
   type ModelCatalogEntry,
   type ScopeType,
 } from '@agy/shared';
 import { upsertBudgetPolicy } from '../../../api/client';
+import { SessionContext } from '../../../session';
 import { formatDisplayCurrency } from '../../../utils/format';
 import { useToast } from '../../ToastProvider';
 import type { SpendTrend } from '../SpendTrendChart';
@@ -28,6 +32,11 @@ export interface PolicyTarget {
   /** Spend per day this month, when the page has already loaded it. */
   trend?: SpendTrend;
   ancestorAllowedModels?: Array<{ scopeLabel: string; allowedModels: string[] }>;
+  /** Optional pre-resolved parent/inherited allowance baseline (falls back to SessionContext tree). */
+  inheritedAllowance?: EffectiveMemberAllowance;
+  /** Optional parent identifiers used to resolve team/BU inheritance automatically. */
+  buId?: string;
+  teamId?: string;
 }
 
 function fallbackModelDisplayName(modelId: string): string {
@@ -52,9 +61,15 @@ export function usePolicyForm({
   onSaved: () => void;
 }) {
   const { pushToast } = useToast();
+  const session = useContext(SessionContext);
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('0');
   const [monthlyUncapped, setMonthlyUncapped] = useState(false);
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
+  const [allowanceSource, setAllowanceSource] = useState<AllowanceSource>('inherited');
+  const [memberDefaultMode, setMemberDefaultMode] = useState<'inherit' | 'custom'>('inherit');
+  const [memberDailyUsdLimit, setMemberDailyUsdLimit] = useState('');
+  const [memberMonthlyUsdLimit, setMemberMonthlyUsdLimit] = useState('');
+  const [memberMonthlyUncapped, setMemberMonthlyUncapped] = useState(false);
   const [alertPct1, setAlertPct1] = useState('70');
   const [alertPct2, setAlertPct2] = useState('85');
   const [downgradePct, setDowngradePct] = useState('90');
@@ -78,6 +93,63 @@ export function usePolicyForm({
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const inheritedAllowance = useMemo<EffectiveMemberAllowance>(() => {
+    if (target?.inheritedAllowance) return target.inheritedAllowance;
+    const org = session?.tree?.organizations[0] ?? null;
+    if (!target) {
+      return resolveEffectiveMemberAllowance({ orgPolicy: org?.policy });
+    }
+    if (target.scopeType === 'org') {
+      return resolveEffectiveMemberAllowance({
+        orgPolicy: target.policy,
+        scopeNames: { orgName: target.scopeName, orgId: target.scopeId },
+      });
+    }
+    if (target.scopeType === 'bu') {
+      return resolveEffectiveMemberAllowance({
+        orgPolicy: org?.policy,
+        scopeNames: { orgName: org?.name ?? 'Company default', orgId: org?.orgId ?? null },
+      });
+    }
+    if (target.scopeType === 'team') {
+      const parentBu =
+        org?.businessUnits.find(
+          (b) => b.buId === target.buId || b.teams.some((t) => t.teamId === target.scopeId),
+        ) ?? null;
+      return resolveEffectiveMemberAllowance({
+        buPolicy: parentBu?.policy,
+        orgPolicy: org?.policy,
+        scopeNames: {
+          orgName: org?.name ?? 'Company default',
+          orgId: org?.orgId ?? null,
+          buName: parentBu?.name ?? null,
+          buId: parentBu?.buId ?? null,
+        },
+      });
+    }
+    const parentTeam =
+      org?.businessUnits
+        .flatMap((b) => b.teams)
+        .find((t) => t.teamId === target.teamId || t.users.some((u) => u.userId === target.scopeId)) ??
+      null;
+    const parentBu =
+      org?.businessUnits.find((b) => b.buId === (target.buId ?? parentTeam?.buId)) ?? null;
+    return resolveEffectiveMemberAllowance({
+      userPolicy: target.policy,
+      teamPolicy: parentTeam?.policy,
+      buPolicy: parentBu?.policy,
+      orgPolicy: org?.policy,
+      scopeNames: {
+        orgName: org?.name ?? 'Company default',
+        orgId: org?.orgId ?? null,
+        buName: parentBu?.name ?? null,
+        buId: parentBu?.buId ?? null,
+        teamName: parentTeam?.name ?? null,
+        teamId: parentTeam?.teamId ?? null,
+      },
+    });
+  }, [target, session?.tree]);
+
   useEffect(() => {
     if (!target) return;
     setMonthlyUsdLimit(String(target.policy.monthlyUsdLimit));
@@ -89,6 +161,58 @@ export function usePolicyForm({
         ? String(target.policy.dailyUsdLimit)
         : '',
     );
+    setAllowanceSource(target.policy.allowanceSource === 'custom' ? 'custom' : 'inherited');
+
+    const hasCustomMemberDefaults =
+      target.policy.defaultMemberDailyUsdLimit != null ||
+      target.policy.defaultMemberMonthlyUsdLimit != null ||
+      target.policy.defaultMemberMonthlyUncapped === true;
+
+    if (target.scopeType === 'org') {
+      setMemberDefaultMode('custom');
+      setMemberDailyUsdLimit(
+        target.policy.defaultMemberDailyUsdLimit !== null &&
+          target.policy.defaultMemberDailyUsdLimit !== undefined
+          ? String(target.policy.defaultMemberDailyUsdLimit)
+          : inheritedAllowance.inheritedDailyUsdLimit !== null
+            ? String(inheritedAllowance.inheritedDailyUsdLimit)
+            : '',
+      );
+      setMemberMonthlyUncapped(Boolean(target.policy.defaultMemberMonthlyUncapped));
+      setMemberMonthlyUsdLimit(
+        target.policy.defaultMemberMonthlyUsdLimit !== null &&
+          target.policy.defaultMemberMonthlyUsdLimit !== undefined
+          ? String(target.policy.defaultMemberMonthlyUsdLimit)
+          : String(inheritedAllowance.inheritedMonthlyUsdLimit),
+      );
+    } else if (target.scopeType === 'bu' || target.scopeType === 'team') {
+      setMemberDefaultMode(hasCustomMemberDefaults ? 'custom' : 'inherit');
+      setMemberDailyUsdLimit(
+        target.policy.defaultMemberDailyUsdLimit !== null &&
+          target.policy.defaultMemberDailyUsdLimit !== undefined
+          ? String(target.policy.defaultMemberDailyUsdLimit)
+          : inheritedAllowance.inheritedDailyUsdLimit !== null
+            ? String(inheritedAllowance.inheritedDailyUsdLimit)
+            : '',
+      );
+      setMemberMonthlyUncapped(
+        hasCustomMemberDefaults
+          ? Boolean(target.policy.defaultMemberMonthlyUncapped)
+          : inheritedAllowance.inheritedMonthlyUncapped,
+      );
+      setMemberMonthlyUsdLimit(
+        target.policy.defaultMemberMonthlyUsdLimit !== null &&
+          target.policy.defaultMemberMonthlyUsdLimit !== undefined
+          ? String(target.policy.defaultMemberMonthlyUsdLimit)
+          : String(inheritedAllowance.inheritedMonthlyUsdLimit),
+      );
+    } else {
+      setMemberDefaultMode('inherit');
+      setMemberDailyUsdLimit('');
+      setMemberMonthlyUsdLimit('');
+      setMemberMonthlyUncapped(false);
+    }
+
     setAlertPct1(String(target.policy.alertPct1));
     setAlertPct2(String(target.policy.alertPct2));
     setDowngradePct(String(target.policy.downgradePct));
@@ -293,14 +417,103 @@ export function usePolicyForm({
     (maxInputTokensPerRequest.trim() !== '' ? 1 : 0) +
     (maxCostUsdPerRequest.trim() !== '' ? 1 : 0);
 
+  function selectUserAllowanceMode(next: AllowanceSource) {
+    setAllowanceSource(next);
+    if (next === 'inherited') {
+      setMonthlyUncapped(inheritedAllowance.inheritedMonthlyUncapped);
+      setMonthlyUsdLimit(String(inheritedAllowance.inheritedMonthlyUsdLimit));
+      setDailyUsdLimit(
+        inheritedAllowance.inheritedDailyUsdLimit !== null
+          ? String(inheritedAllowance.inheritedDailyUsdLimit)
+          : '',
+      );
+    }
+  }
+
+  function resetUserAllowanceToDefault() {
+    selectUserAllowanceMode('inherited');
+  }
+
+  function selectMemberDefaultMode(next: 'inherit' | 'custom') {
+    setMemberDefaultMode(next);
+    if (next === 'custom' && memberMonthlyUsdLimit.trim() === '' && !memberMonthlyUncapped) {
+      setMemberMonthlyUncapped(inheritedAllowance.inheritedMonthlyUncapped);
+      setMemberMonthlyUsdLimit(String(inheritedAllowance.inheritedMonthlyUsdLimit));
+      if (memberDailyUsdLimit.trim() === '' && inheritedAllowance.inheritedDailyUsdLimit !== null) {
+        setMemberDailyUsdLimit(String(inheritedAllowance.inheritedDailyUsdLimit));
+      }
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!target) return;
     setFormError(null);
 
-    const mLimit = Number(monthlyUsdLimit);
+    const isInheritedUser = target.scopeType === 'user' && allowanceSource === 'inherited';
+    const effectiveMonthlyUncapped = isInheritedUser
+      ? inheritedAllowance.inheritedMonthlyUncapped
+      : monthlyUncapped;
+    const mLimit = isInheritedUser
+      ? inheritedAllowance.inheritedMonthlyUsdLimit
+      : Number(monthlyUsdLimit);
     const dLimit =
-      target.scopeType === 'user' && dailyUsdLimit.trim() !== '' ? Number(dailyUsdLimit) : null;
+      target.scopeType === 'user'
+        ? isInheritedUser
+          ? inheritedAllowance.inheritedDailyUsdLimit
+          : dailyUsdLimit.trim() !== ''
+            ? Number(dailyUsdLimit)
+            : null
+        : null;
+
+    let defaultMemberDailyPayload: number | null | undefined = undefined;
+    let defaultMemberMonthlyPayload: number | null | undefined = undefined;
+    let defaultMemberMonthlyUncappedPayload: boolean | null | undefined = undefined;
+
+    if (target.scopeType === 'org' || target.scopeType === 'bu' || target.scopeType === 'team') {
+      if (target.scopeType !== 'org' && memberDefaultMode === 'inherit') {
+        defaultMemberDailyPayload = null;
+        defaultMemberMonthlyPayload = null;
+        defaultMemberMonthlyUncappedPayload = null;
+      } else {
+        const parsedMemberDaily =
+          memberDailyUsdLimit.trim() === '' ? null : Number(memberDailyUsdLimit);
+        const parsedMemberMonthly = memberMonthlyUncapped
+          ? null
+          : memberMonthlyUsdLimit.trim() === ''
+            ? null
+            : Number(memberMonthlyUsdLimit);
+
+        if (parsedMemberDaily !== null && (!Number.isFinite(parsedMemberDaily) || parsedMemberDaily < 0)) {
+          setFormError('Default developer daily allowance must be $0 or higher.');
+          return;
+        }
+        if (
+          parsedMemberMonthly !== null &&
+          (!Number.isFinite(parsedMemberMonthly) || parsedMemberMonthly < 0)
+        ) {
+          setFormError('Default developer monthly allowance must be $0 or higher.');
+          return;
+        }
+        if (target.scopeType === 'org' && !memberMonthlyUncapped && parsedMemberMonthly === null) {
+          setFormError('Enter a monthly default allowance for developers, or mark it uncapped.');
+          return;
+        }
+        if (
+          target.scopeType !== 'org' &&
+          parsedMemberDaily === null &&
+          parsedMemberMonthly === null &&
+          !memberMonthlyUncapped
+        ) {
+          setFormError('Enter a custom daily or monthly developer allowance, or switch back to Inherit from parent.');
+          return;
+        }
+        defaultMemberDailyPayload = parsedMemberDaily;
+        defaultMemberMonthlyPayload = parsedMemberMonthly;
+        defaultMemberMonthlyUncappedPayload = memberMonthlyUncapped;
+      }
+    }
+
     const a1 = Number(alertPct1);
     const a2 = Number(alertPct2);
     const dg = Number(downgradePct);
@@ -331,7 +544,7 @@ export function usePolicyForm({
     const parsedMaxCostUsd =
       maxCostUsdPerRequest.trim() !== '' ? Number(maxCostUsdPerRequest) : null;
 
-    if (!Number.isFinite(mLimit) || mLimit < 0) {
+    if (!effectiveMonthlyUncapped && (!Number.isFinite(mLimit) || mLimit < 0)) {
       setFormError('Monthly cap must be $0 or higher.');
       return;
     }
@@ -392,8 +605,8 @@ export function usePolicyForm({
     setSaving(true);
     try {
       await upsertBudgetPolicy(target.scopeType, target.scopeId, {
-        monthlyUsdLimit: monthlyUncapped ? 0 : mLimit,
-        monthlyUncapped,
+        monthlyUsdLimit: effectiveMonthlyUncapped ? 0 : mLimit,
+        monthlyUncapped: effectiveMonthlyUncapped,
         dailyUsdLimit: dLimit,
         alertPct1: Math.round(a1),
         alertPct2: Math.round(a2),
@@ -412,12 +625,19 @@ export function usePolicyForm({
         maxInputTokensPerRequest: parsedMaxInputTokens,
         maxCostUsdPerRequest: parsedMaxCostUsd,
         enforcementMode,
+        ...(target.scopeType === 'user'
+          ? { allowanceSource }
+          : {
+              defaultMemberDailyUsdLimit: defaultMemberDailyPayload,
+              defaultMemberMonthlyUsdLimit: defaultMemberMonthlyPayload,
+              defaultMemberMonthlyUncapped: defaultMemberMonthlyUncappedPayload,
+            }),
       });
       pushToast({
         variant: 'success',
         title: `Saved cap for ${target.scopeName}`,
         description: `${
-          monthlyUncapped
+          effectiveMonthlyUncapped
             ? 'Uncapped at this level'
             : mLimit === 0
               ? `Paused at ${formatDisplayCurrency(0, { decimals: 0 })}`
@@ -442,6 +662,18 @@ export function usePolicyForm({
     setMonthlyUncapped,
     dailyUsdLimit,
     setDailyUsdLimit,
+    allowanceSource,
+    selectUserAllowanceMode,
+    resetUserAllowanceToDefault,
+    inheritedAllowance,
+    memberDefaultMode,
+    selectMemberDefaultMode,
+    memberDailyUsdLimit,
+    setMemberDailyUsdLimit,
+    memberMonthlyUsdLimit,
+    setMemberMonthlyUsdLimit,
+    memberMonthlyUncapped,
+    setMemberMonthlyUncapped,
     alertPct1,
     setAlertPct1,
     alertPct2,

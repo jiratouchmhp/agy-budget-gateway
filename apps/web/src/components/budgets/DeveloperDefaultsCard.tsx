@@ -1,0 +1,598 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  MEMBER_ALLOWANCE_PRESETS,
+  type DeveloperAllowanceDefaultsResponse,
+  type DeveloperAllowanceOverrideScope,
+  type MemberAllowancePreset,
+  type UpdateDeveloperAllowanceDefaultsResponse,
+} from '@agy/shared';
+import { ArrowRight, Layers, SlidersHorizontal, Users } from 'lucide-react';
+import {
+  getDeveloperAllowanceDefaults,
+  updateDeveloperAllowanceDefaults,
+} from '../../api/budgetLimits';
+import { Link } from '../../router';
+import { cn } from '../../utils/cn';
+import { pluralize } from '../../utils/format';
+import { useToast } from '../ToastProvider';
+import { Legend, SplitBar, type SplitPart } from '../ui/Bars';
+import { Card } from '../ui/Card';
+import { Chip } from '../ui/Chip';
+import { Dialog } from '../ui/Dialog';
+import { LoadError, Skeleton } from '../ui/Page';
+import { formatCapMoney } from './budgetsUtils';
+
+export interface DeveloperDefaultsCardProps {
+  /** Only organization admins can edit company-wide defaults. */
+  canEdit: boolean;
+  /** Increment to refresh live counts after cap changes elsewhere on the page. */
+  version?: number;
+  /** Optional pre-loaded defaults (useful in tests or SSR previews). */
+  initialData?: DeveloperAllowanceDefaultsResponse | null;
+  /** Called after saving so the page refreshes tree metrics and forecasts. */
+  onUpdated?: () => void;
+  /** Optional handler to open the policy drawer for a BU/Team override pill. */
+  onSelectScopeOverride?: (scope: DeveloperAllowanceOverrideScope) => void;
+}
+
+/** Formats the split bar distribution across company default, unit/team defaults, and custom overrides. */
+export function buildAllowanceCoverageParts(
+  data: DeveloperAllowanceDefaultsResponse,
+): SplitPart[] {
+  return [
+    {
+      id: 'company',
+      label: 'Company default',
+      value: data.inheritingCompanyCount,
+      color: 'var(--viz-1)',
+      display: pluralize(data.inheritingCompanyCount, 'person', 'people'),
+    },
+    {
+      id: 'scope',
+      label: 'Unit / Team defaults',
+      value: data.inheritingScopeOverrideCount,
+      color: 'var(--blue-3)',
+      display: pluralize(data.inheritingScopeOverrideCount, 'person', 'people'),
+    },
+    {
+      id: 'custom',
+      label: 'Custom overrides',
+      value: data.customOverrideCount,
+      color: 'var(--viz-0)',
+      display: pluralize(data.customOverrideCount, 'person', 'people'),
+    },
+  ];
+}
+
+/** Concise label for a BU/Team developer default override pill, e.g. `Platform SRE: $50/d · $400/mo`. */
+export function formatScopeOverrideSummary(scope: DeveloperAllowanceOverrideScope): string {
+  const parts: string[] = [];
+  if (scope.dailyUsdLimit !== null && Number.isFinite(scope.dailyUsdLimit)) {
+    parts.push(`${formatCapMoney(scope.dailyUsdLimit)}/d`);
+  }
+  if (scope.monthlyUncapped) {
+    parts.push('Uncapped');
+  } else if (scope.monthlyUsdLimit !== null && Number.isFinite(scope.monthlyUsdLimit)) {
+    parts.push(`${formatCapMoney(scope.monthlyUsdLimit)}/mo`);
+  }
+  return parts.length > 0 ? `${scope.scopeName}: ${parts.join(' · ')}` : scope.scopeName;
+}
+
+/** Formats the dry-run impact line shown before committing a company default update. */
+export function describeImpactPreview(
+  preview: UpdateDeveloperAllowanceDefaultsResponse,
+  resetCustomOverrides: boolean,
+): string {
+  const updated = `Updates ${pluralize(preview.affectedCount, 'inheriting developer', 'inheriting developers')}`;
+  if (resetCustomOverrides) {
+    const scopeNote =
+      preview.preservedLowerOverrideCount > 0
+        ? ` · ${pluralize(preview.preservedLowerOverrideCount, 'developer', 'developers')} keep unit/team defaults`
+        : '';
+    return `Updates ${pluralize(preview.affectedCount, 'developer', 'developers')} (including custom overrides)${scopeNote}`;
+  }
+  const customNote =
+    preview.preservedCustomCount === 1
+      ? '1 custom override stays unchanged'
+      : `${preview.preservedCustomCount} custom overrides stay unchanged`;
+  const scopeNote =
+    preview.preservedLowerOverrideCount > 0
+      ? ` · ${pluralize(preview.preservedLowerOverrideCount, 'developer', 'developers')} on unit/team defaults`
+      : '';
+  return `${updated} · ${customNote}${scopeNote}`;
+}
+
+/** Company-wide cascading per-developer daily and monthly allowance summary + live rollout editor. */
+export function DeveloperDefaultsCard({
+  canEdit,
+  version = 0,
+  initialData = null,
+  onUpdated,
+  onSelectScopeOverride,
+}: DeveloperDefaultsCardProps) {
+  const { pushToast } = useToast();
+  const [data, setData] = useState<DeveloperAllowanceDefaultsResponse | null>(initialData);
+  const [loading, setLoading] = useState(initialData === null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Dialog editor state
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [dailyInput, setDailyInput] = useState('');
+  const [monthlyInput, setMonthlyInput] = useState('200');
+  const [monthlyUncapped, setMonthlyUncapped] = useState(false);
+  const [resetCustomOverrides, setResetCustomOverrides] = useState(false);
+  const [preview, setPreview] = useState<UpdateDeveloperAllowanceDefaultsResponse | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const previewSeq = useRef(0);
+
+  const loadDefaults = useCallback(
+    async (signal?: AbortSignal) => {
+      setError(null);
+      try {
+        const res = await getDeveloperAllowanceDefaults(signal);
+        if (!signal?.aborted) setData(res);
+      } catch (err) {
+        if (!signal?.aborted) {
+          setError(err instanceof Error ? err.message : 'Could not load developer defaults.');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (initialData !== null && version === 0) return;
+    const controller = new AbortController();
+    void loadDefaults(controller.signal);
+    return () => controller.abort();
+  }, [initialData, version, loadDefaults]);
+
+  const parsedPayload = useMemo(() => {
+    const dailyTrimmed = dailyInput.trim();
+    const dailyNum = dailyTrimmed === '' ? null : Number(dailyTrimmed);
+    if (dailyNum !== null && (!Number.isFinite(dailyNum) || dailyNum < 0)) {
+      return { valid: false as const, message: 'Daily allowance must be $0 or higher, or left blank.' };
+    }
+    const monthlyNum = monthlyUncapped ? 0 : Number(monthlyInput);
+    if (!monthlyUncapped && (monthlyInput.trim() === '' || !Number.isFinite(monthlyNum) || monthlyNum < 0)) {
+      return { valid: false as const, message: 'Monthly allowance must be $0 or higher.' };
+    }
+    return {
+      valid: true as const,
+      payload: {
+        dailyUsdLimit: dailyNum,
+        monthlyUsdLimit: monthlyNum,
+        monthlyUncapped,
+        resetCustomOverrides,
+      },
+    };
+  }, [dailyInput, monthlyInput, monthlyUncapped, resetCustomOverrides]);
+
+  // Debounced live dryRun preview whenever the dialog is open and values are valid.
+  useEffect(() => {
+    if (!dialogOpen) return;
+    if (!parsedPayload.valid) {
+      setPreview(null);
+      setPreviewError(null);
+      return;
+    }
+    const seq = ++previewSeq.current;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    const timer = window.setTimeout(() => {
+      updateDeveloperAllowanceDefaults({ ...parsedPayload.payload, dryRun: true })
+        .then((res) => {
+          if (previewSeq.current === seq) {
+            setPreview(res);
+          }
+        })
+        .catch((err) => {
+          if (previewSeq.current === seq) {
+            setPreview(null);
+            setPreviewError(err instanceof Error ? err.message : 'Could not preview impact.');
+          }
+        })
+        .finally(() => {
+          if (previewSeq.current === seq) {
+            setPreviewLoading(false);
+          }
+        });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [dialogOpen, parsedPayload]);
+
+  function openEditor(preset?: MemberAllowancePreset) {
+    if (!data) return;
+    setSaveError(null);
+    setPreview(null);
+    setPreviewError(null);
+    setResetCustomOverrides(false);
+    if (preset) {
+      setDailyInput(String(preset.dailyUsdLimit));
+      setMonthlyInput(String(preset.monthlyUsdLimit));
+      setMonthlyUncapped(false);
+    } else {
+      setDailyInput(data.dailyUsdLimit === null ? '' : String(data.dailyUsdLimit));
+      setMonthlyInput(String(data.monthlyUsdLimit));
+      setMonthlyUncapped(Boolean(data.monthlyUncapped));
+    }
+    setDialogOpen(true);
+  }
+
+  async function handleCommit() {
+    if (!parsedPayload.valid) {
+      setSaveError(parsedPayload.message);
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const updated = await updateDeveloperAllowanceDefaults({
+        ...parsedPayload.payload,
+        dryRun: false,
+      });
+      setData(updated);
+      setDialogOpen(false);
+      pushToast({
+        variant: 'success',
+        title: 'Company default allowance updated',
+        description: describeImpactPreview(updated, parsedPayload.payload.resetCustomOverrides),
+      });
+      onUpdated?.();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Could not update developer defaults.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const activePresetId = useMemo(() => {
+    if (!data || data.monthlyUncapped || data.dailyUsdLimit === null) return null;
+    return (
+      MEMBER_ALLOWANCE_PRESETS.find(
+        (p) => p.dailyUsdLimit === data.dailyUsdLimit && p.monthlyUsdLimit === data.monthlyUsdLimit,
+      )?.id ?? null
+    );
+  }, [data]);
+
+  const parts = useMemo(() => (data ? buildAllowanceCoverageParts(data) : []), [data]);
+
+  const dailyDisplay =
+    data?.dailyUsdLimit !== null && data?.dailyUsdLimit !== undefined
+      ? `${formatCapMoney(data.dailyUsdLimit)} / day`
+      : 'No daily cap';
+  const monthlyDisplay = data?.monthlyUncapped
+    ? 'Uncapped monthly'
+    : `${formatCapMoney(data?.monthlyUsdLimit ?? 200)} / month`;
+
+  return (
+    <>
+      <Card
+        span={12}
+        wide
+        icon={Users}
+        title="Default developer allowance"
+        finding={
+          data
+            ? `**${data.inheritingCompanyCount} of ${data.totalActiveUsers}** active developers follow the company default automatically.`
+            : undefined
+        }
+        info="Set one standard daily and monthly allowance for developers across the company. Business units and teams can set their own defaults, and rare individual overrides stay intact."
+        testId="developer-defaults-card"
+        action={
+          canEdit && data ? (
+            <button
+              type="button"
+              data-testid="btn-edit-developer-defaults"
+              onClick={() => openEditor()}
+              className="ledger-btn-primary ledger-btn-sm"
+            >
+              <SlidersHorizontal className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Edit default
+            </button>
+          ) : null
+        }
+      >
+        {loading ? (
+          <div className="space-y-3" aria-busy="true">
+            <Skeleton className="h-9 w-72" />
+            <Skeleton className="h-4 w-full" />
+          </div>
+        ) : error && !data ? (
+          <LoadError what="Developer allowance defaults" detail={error} onRetry={() => void loadDefaults()} />
+        ) : data ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <p className="text-caption font-medium text-muted">Company default per developer</p>
+                <p
+                  data-testid="developer-defaults-headline"
+                  className="mt-0.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-1 font-mono-tabular text-title font-semibold tracking-[-0.025em] text-secondary-ink"
+                >
+                  <span>{dailyDisplay}</span>
+                  <span aria-hidden="true" className="text-muted">·</span>
+                  <span>{monthlyDisplay}</span>
+                </p>
+              </div>
+
+              {canEdit ? (
+                <div
+                  role="group"
+                  aria-label="Developer allowance presets"
+                  data-testid="developer-defaults-presets"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {MEMBER_ALLOWANCE_PRESETS.map((preset) => {
+                    const active = activePresetId === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`dev-default-preset-${preset.id}`}
+                        aria-pressed={active}
+                        title={preset.description}
+                        onClick={() => openEditor(preset)}
+                        className={cn(
+                          'inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-small transition-colors',
+                          active
+                            ? 'border-plot bg-accent-subtle font-semibold text-plot'
+                            : 'border-line bg-card text-mid hover:border-line-strong hover:bg-well hover:text-ink',
+                        )}
+                      >
+                        <span>{preset.label}</span>
+                        <span className="font-mono-tabular text-caption opacity-85">
+                          {formatCapMoney(preset.dailyUsdLimit)}/d · {formatCapMoney(preset.monthlyUsdLimit)}/mo
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="space-y-2.5 rounded-xl border border-line bg-paper/70 px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-small font-medium text-ink">
+                  Allowance coverage ({pluralize(data.totalActiveUsers, 'active developer', 'active developers')})
+                </p>
+                <Link
+                  to={{ page: 'people' }}
+                  data-testid="developer-defaults-people-link"
+                  className="inline-flex items-center gap-1 text-small font-medium text-plot underline-offset-2 hover:underline"
+                >
+                  View in People
+                  <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                </Link>
+              </div>
+              <SplitBar
+                height={14}
+                label="Developer allowance inheritance breakdown"
+                parts={parts}
+              />
+              <Legend
+                items={parts.map((p) => ({
+                  id: p.id,
+                  label: p.label,
+                  color: p.color,
+                  display: p.display,
+                }))}
+              />
+            </div>
+
+            {data.scopeOverrides.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-caption font-medium text-muted">
+                  <Layers className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Unit &amp; team defaults:
+                </span>
+                {data.scopeOverrides.map((scope) => {
+                  const summary = formatScopeOverrideSummary(scope);
+                  const hint = `${pluralize(scope.inheritingUserCount, 'inheriting member', 'inheriting members')} of ${scope.activeUserCount} active`;
+                  return onSelectScopeOverride ? (
+                    <button
+                      key={`${scope.scopeType}:${scope.scopeId}`}
+                      type="button"
+                      data-testid="dev-default-scope-override"
+                      title={hint}
+                      onClick={() => onSelectScopeOverride(scope)}
+                      className="inline-flex min-h-7 items-center rounded-full border border-accent-border bg-accent-subtle px-2.5 font-mono-tabular text-caption font-medium text-plot transition-colors hover:border-plot"
+                    >
+                      {summary}
+                    </button>
+                  ) : (
+                    <Chip key={`${scope.scopeType}:${scope.scopeId}`} tone="blue" title={hint}>
+                      <span data-testid="dev-default-scope-override" className="font-mono-tabular">
+                        {summary}
+                      </span>
+                    </Chip>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </Card>
+
+      {dialogOpen ? (
+        <Dialog
+          title="Edit company default allowance"
+          icon={SlidersHorizontal}
+          tone="blue"
+          size="md"
+          busy={saving}
+          testId="developer-defaults-dialog"
+          onClose={() => setDialogOpen(false)}
+          footer={
+            <>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setDialogOpen(false)}
+                className="ledger-btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="btn-save-developer-defaults"
+                disabled={saving || !parsedPayload.valid}
+                aria-busy={saving || undefined}
+                onClick={() => void handleCommit()}
+                className="ledger-btn-primary"
+              >
+                {saving ? 'Updating…' : 'Update default'}
+              </button>
+            </>
+          }
+        >
+          <div className="space-y-4">
+            <p className="text-small text-mid">
+              Applies to every developer who inherits the company default and all future hires.
+            </p>
+
+            {saveError ? (
+              <p
+                role="alert"
+                className="rounded-lg border border-status-blocked-border bg-bad-soft px-3 py-2 text-small text-bad"
+              >
+                {saveError}
+              </p>
+            ) : null}
+
+            <div className="flex flex-wrap gap-1.5">
+              {MEMBER_ALLOWANCE_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => {
+                    setDailyInput(String(preset.dailyUsdLimit));
+                    setMonthlyInput(String(preset.monthlyUsdLimit));
+                    setMonthlyUncapped(false);
+                  }}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-line bg-well px-2.5 text-caption font-medium text-ink transition-colors hover:border-line-strong hover:bg-card"
+                >
+                  {preset.label}
+                  <span className="font-mono-tabular text-muted">
+                    {formatCapMoney(preset.dailyUsdLimit)}/d · {formatCapMoney(preset.monthlyUsdLimit)}/mo
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              <div>
+                <label htmlFor="dev-default-daily-input" className="ledger-label">
+                  Daily allowance (USD)
+                </label>
+                <input
+                  id="dev-default-daily-input"
+                  data-testid="dev-default-daily-input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  placeholder="No daily cap"
+                  value={dailyInput}
+                  onChange={(e) => setDailyInput(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+                <p className="ledger-hint">Leave blank for no daily cap.</p>
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label htmlFor="dev-default-monthly-input" className="text-caption font-medium text-mid">
+                    Monthly allowance (USD)
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
+                    <input
+                      id="dev-default-monthly-uncapped"
+                      data-testid="dev-default-monthly-uncapped"
+                      type="checkbox"
+                      checked={monthlyUncapped}
+                      onChange={(e) => setMonthlyUncapped(e.target.checked)}
+                      className="rounded border-line accent-plot"
+                    />
+                    Uncapped
+                  </label>
+                </div>
+                <input
+                  id="dev-default-monthly-input"
+                  data-testid="dev-default-monthly-input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  disabled={monthlyUncapped}
+                  placeholder={monthlyUncapped ? 'Uncapped' : '200'}
+                  value={monthlyUncapped ? '' : monthlyInput}
+                  onChange={(e) => setMonthlyInput(e.target.value)}
+                  className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
+                />
+              </div>
+            </div>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-line bg-paper/70 px-3 py-2.5 text-small text-ink">
+              <input
+                id="dev-default-reset-custom"
+                data-testid="dev-default-reset-custom"
+                type="checkbox"
+                checked={resetCustomOverrides}
+                onChange={(e) => setResetCustomOverrides(e.target.checked)}
+                className="mt-0.5 size-4 shrink-0 rounded border-line accent-plot"
+              />
+              <span>
+                <span className="block font-medium">Reset custom overrides too</span>
+                <span className="block text-caption text-muted">
+                  Switches developers with custom individual caps back to following this default.
+                </span>
+              </span>
+            </label>
+
+            <div
+              data-testid="dev-default-impact-preview"
+              className="rounded-xl border border-accent-border bg-accent-subtle px-3.5 py-2.5 text-small text-ink"
+            >
+              {!parsedPayload.valid ? (
+                <p className="text-bad">{parsedPayload.message}</p>
+              ) : previewLoading && !preview ? (
+                <p className="text-mid">Calculating rollout impact…</p>
+              ) : previewError ? (
+                <p className="text-warn">{previewError}</p>
+              ) : preview ? (
+                <div className="space-y-2">
+                  <p className="font-medium text-ink">
+                    {describeImpactPreview(preview, resetCustomOverrides)}
+                  </p>
+                  {preview.sampleUsers && preview.sampleUsers.length > 0 ? (
+                    <ul className="space-y-1 border-t border-accent-border/70 pt-2 text-caption text-mid">
+                      {preview.sampleUsers.slice(0, 4).map((su) => (
+                        <li key={su.userId} className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-ink">{su.displayName}</span>
+                          <span className="shrink-0 font-mono-tabular">
+                            {su.currentDailyUsd === null ? 'No daily' : `${formatCapMoney(su.currentDailyUsd)}/d`} →{' '}
+                            <strong className="font-semibold text-ink">
+                              {su.nextDailyUsd === null ? 'No daily' : `${formatCapMoney(su.nextDailyUsd)}/d`}
+                            </strong>
+                            {' · '}
+                            {formatCapMoney(su.currentMonthlyUsd)} →{' '}
+                            <strong className="font-semibold text-ink">
+                              {monthlyUncapped ? 'Uncapped' : formatCapMoney(su.nextMonthlyUsd)}
+                            </strong>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </Dialog>
+      ) : null}
+    </>
+  );
+}

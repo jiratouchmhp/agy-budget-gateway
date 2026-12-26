@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, Sparkles } from 'lucide-react';
 import { ModelCatalog } from '../components/models/ModelCatalog';
 import { ModelGardenBrowser } from '../components/models/ModelGardenBrowser';
+import { ModelRoutingView } from '../components/models/ModelRoutingView';
 import { ModelTest } from '../components/models/ModelTest';
 import { ProviderKeys } from '../components/models/ProviderKeys';
 import { ViewTabs } from '../components/ui/Page';
@@ -99,7 +100,9 @@ export function ModelsPage() {
       />
       {effectiveView === 'catalog' ? <PersonScopeBanner personName={resolvedScopeName} /> : null}
       <ViewTabs page="models" views={views} active={effectiveView} />
-      {effectiveView === 'garden' ? (
+      {effectiveView === 'routing' ? (
+        <ModelRoutingView />
+      ) : effectiveView === 'garden' ? (
         <ModelGardenBrowser />
       ) : effectiveView === 'credentials' ? (
         <ProviderKeys

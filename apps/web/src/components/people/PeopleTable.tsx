@@ -218,7 +218,7 @@ export function PeopleTable({
           <Th align="right" className={WIDE_ONLY} {...sortable('spend_desc', 'desc')}>
             Spend
           </Th>
-          <Th className="w-[14%] min-w-[136px]" {...sortable('utilization_desc', 'desc')}>
+          <Th className="w-[16%] min-w-[168px]" {...sortable('utilization_desc', 'desc')}>
             Personal cap
           </Th>
           <Th className={NOT_PHONE}>Status</Th>
@@ -310,10 +310,31 @@ export function PeopleTable({
               </td>
               <td className={cn('text-right', WIDE_ONLY)}>{spend}</td>
               <td>
-                <p className="mb-1.5 text-caption whitespace-nowrap text-muted">
-                  <span className={NARROW_ONLY}>{spend} · </span>
-                  {uncapped ? 'Uncapped' : `${formatPercentWhole(usedPercent(p))} of ${formatCapMoney(p.effectiveLimitUsd)}`}
-                </p>
+                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-caption whitespace-nowrap text-muted">
+                  <span>
+                    <span className={NARROW_ONLY}>{spend} · </span>
+                    {uncapped ? 'Uncapped' : `${formatPercentWhole(usedPercent(p))} of ${formatCapMoney(p.effectiveLimitUsd)}`}
+                    {p.dailyLimitUsd !== null && p.dailyLimitUsd !== undefined
+                      ? ` · ${formatCapMoney(p.dailyLimitUsd)}/d`
+                      : ''}
+                  </span>
+                  <span
+                    data-testid={`people-allowance-badge-${p.userId}`}
+                    title={
+                      p.policy.allowanceSource === 'custom'
+                        ? 'Custom individual allowance override'
+                        : 'Inherits company, unit, or team default allowance'
+                    }
+                    className={cn(
+                      'inline-flex h-[18px] items-center rounded-full border px-1.5 text-caption font-medium',
+                      p.policy.allowanceSource === 'custom'
+                        ? 'border-status-alert-border bg-warn-soft text-warn'
+                        : 'border-line bg-well text-mid',
+                    )}
+                  >
+                    {p.policy.allowanceSource === 'custom' ? 'Custom' : 'Default'}
+                  </span>
+                </div>
                 <CapMeter
                   usedPct={uncapped ? null : usedPercent(p)}
                   thresholds={{ warn: p.policy.alertPct1, cheaper: p.policy.downgradePct }}

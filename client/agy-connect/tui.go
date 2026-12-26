@@ -436,18 +436,21 @@ func formatPromptString(snap *LocalUsageResponse) string {
 	}
 
 	// Determine effective budget status, spend, cap, pct, and cache hit %.
-	spend, limit, pct, capped, hasSpend, action := resolveHeadlineBudget(snap)
+	spend, limit, pct, maxPct, capped, hasSpend, action, sharedConstrained := resolveHeadlineBudgetDetail(snap)
 	cachePct, hasCache := resolveHeadlineCachePct(snap)
 
 	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "blocked":
-		if capped && pct > 0 {
-			return fmt.Sprintf("AGY %.0f%% BLOCKED", pct)
+		if !sharedConstrained && maxPct > 0 {
+			return fmt.Sprintf("AGY %.0f%% BLOCKED", maxPct)
+		}
+		if sharedConstrained {
+			return "AGY BLOCKED"
 		}
 		return "AGY 100% BLOCKED"
 	case "downgraded":
-		if capped && pct > 0 {
-			return fmt.Sprintf("AGY %.0f%% DOWNGRADED", pct)
+		if !sharedConstrained && maxPct > 0 {
+			return fmt.Sprintf("AGY %.0f%% DOWNGRADED", maxPct)
 		}
 		return "AGY DOWNGRADED"
 	}
@@ -455,11 +458,11 @@ func formatPromptString(snap *LocalUsageResponse) string {
 	if hasSpend {
 		var base string
 		if capped {
-			if pct >= 100 {
-				return fmt.Sprintf("AGY %.0f%% BLOCKED", pct)
+			if maxPct >= 100 {
+				return fmt.Sprintf("AGY %.0f%% BLOCKED", maxPct)
 			}
-			if pct >= 90 {
-				return fmt.Sprintf("AGY %.0f%% DOWNGRADED", pct)
+			if maxPct >= 90 {
+				return fmt.Sprintf("AGY %.0f%% DOWNGRADED", maxPct)
 			}
 			base = fmt.Sprintf("AGY %s/%s %.1f%%", formatCompactUSD(spend), formatCompactCapUSD(limit), pct)
 		} else {
@@ -483,12 +486,20 @@ func formatPromptString(snap *LocalUsageResponse) string {
 }
 
 func resolveHeadlineBudget(snap *LocalUsageResponse) (spend, limit, pct float64, capped, hasSpend bool, action string) {
+	spend, limit, pct, _, capped, hasSpend, action, _ = resolveHeadlineBudgetDetail(snap)
+	return spend, limit, pct, capped, hasSpend, action
+}
+
+func resolveHeadlineBudgetDetail(snap *LocalUsageResponse) (spend, limit, pct, maxPct float64, capped, hasSpend bool, action string, sharedConstrained bool) {
 	if snap == nil {
 		return
 	}
-	action = strings.ToLower(strings.TrimSpace(snap.LocalSession.LastBudgetAction))
+	rawAction := strings.ToLower(strings.TrimSpace(snap.LocalSession.LastBudgetAction))
+	if rawAction == "blocked" || rawAction == "downgraded" {
+		action = rawAction
+	}
 
-	// Check cloud monthly limit first.
+	// Check personal cloud monthly limit first.
 	if snap.Cloud != nil && snap.Cloud.Limits.Monthly != nil {
 		m := snap.Cloud.Limits.Monthly
 		spend = m.SpendUsd
@@ -500,13 +511,14 @@ func resolveHeadlineBudget(snap *LocalUsageResponse) (spend, limit, pct float64,
 			if pct == 0 && lim > 0 && spend > 0 {
 				pct = (spend / lim) * 100
 			}
-		}
-		if action == "" {
-			if strings.EqualFold(m.Status, "blocked") || (capped && m.HardStopPct > 0 && pct >= m.HardStopPct) {
-				action = "blocked"
-			} else if strings.EqualFold(m.Status, "downgraded") || (capped && m.DowngradePct > 0 && pct >= m.DowngradePct) {
-				action = "downgraded"
+			if pct > maxPct {
+				maxPct = pct
 			}
+		}
+		if strings.EqualFold(m.Status, "blocked") || (capped && m.HardStopPct > 0 && pct >= m.HardStopPct) {
+			action = "blocked"
+		} else if action != "blocked" && (strings.EqualFold(m.Status, "downgraded") || (capped && m.DowngradePct > 0 && pct >= m.DowngradePct)) {
+			action = "downgraded"
 		}
 	}
 
@@ -523,31 +535,66 @@ func resolveHeadlineBudget(snap *LocalUsageResponse) (spend, limit, pct float64,
 			} else {
 				pct = (spend / limit) * 100
 			}
+			if pct > maxPct {
+				maxPct = pct
+			}
 		} else if !capped {
 			capped = false
 			if ls.LastHeaderPct != nil {
 				pct = *ls.LastHeaderPct
+				if pct > maxPct {
+					maxPct = pct
+				}
 			}
 		}
 	}
 
-	// Also honor daily cap downgrade/block if daily is stricter.
-	if snap.Cloud != nil && snap.Cloud.Limits.Daily != nil && action == "" {
+	// Check personal daily limit (cloud + fresher live daily header) for maxPct and status.
+	dailyPct := 0.0
+	if snap.Cloud != nil && snap.Cloud.Limits.Daily != nil {
 		d := snap.Cloud.Limits.Daily
-		if strings.EqualFold(d.Status, "blocked") {
-			action = "blocked"
-			if !capped {
-				pct = d.UtilizationPct
+		if lim, ok := d.EffectiveLimit(); ok {
+			dailyPct = d.UtilizationPct
+			if dailyPct == 0 && lim > 0 && d.SpendUsd > 0 {
+				dailyPct = (d.SpendUsd / lim) * 100
 			}
-		} else if strings.EqualFold(d.Status, "downgraded") {
+			if dailyPct > maxPct {
+				maxPct = dailyPct
+			}
+		}
+		if strings.EqualFold(d.Status, "blocked") || (dailyPct > 0 && d.HardStopPct > 0 && dailyPct >= d.HardStopPct) {
+			action = "blocked"
+		} else if action != "blocked" && (strings.EqualFold(d.Status, "downgraded") || (dailyPct > 0 && d.DowngradePct > 0 && dailyPct >= d.DowngradePct)) {
 			action = "downgraded"
-			if !capped {
-				pct = d.UtilizationPct
+		}
+	}
+	if ls.LastHeaderDailyPct != nil && *ls.LastHeaderDailyPct > dailyPct {
+		dailyPct = *ls.LastHeaderDailyPct
+		if dailyPct > maxPct {
+			maxPct = dailyPct
+		}
+		if dailyPct >= 100 {
+			action = "blocked"
+		} else if action != "blocked" && dailyPct >= 90 {
+			action = "downgraded"
+		}
+	}
+
+	// Also surface DOWNGRADED / BLOCKED badge when a shared pool guardrail is actively constraining
+	// without exposing any shared-pool dollar totals or percentages.
+	if snap.Cloud != nil {
+		if notice := resolveSharedPoolNotice(snap.Cloud); notice != nil {
+			if notice.State == "blocked" && action != "blocked" {
+				action = "blocked"
+				sharedConstrained = true
+			} else if notice.State == "downgraded" && action == "" {
+				action = "downgraded"
+				sharedConstrained = true
 			}
 		}
 	}
 
-	return spend, limit, pct, capped, hasSpend, action
+	return spend, limit, pct, maxPct, capped, hasSpend, action, sharedConstrained
 }
 
 func resolveHeadlineCachePct(snap *LocalUsageResponse) (float64, bool) {
@@ -631,8 +678,6 @@ func resolveMergedLimits(snap *LocalUsageResponse) []BrokerUsageLimitScope {
 		for _, ptr := range []*BrokerUsageLimitScope{
 			snap.Cloud.Limits.Daily,
 			snap.Cloud.Limits.Monthly,
-			snap.Cloud.Limits.TeamMonthly,
-			snap.Cloud.Limits.BUMonthly,
 		} {
 			if ptr == nil {
 				continue
@@ -1415,9 +1460,13 @@ func renderLimitsBox(snap *LocalUsageResponse, width int, now time.Time, p ansiP
 		innerW = 24
 	}
 	scopes := resolveMergedLimits(snap)
+	var notice *BrokerSharedPoolNotice
+	if snap != nil {
+		notice = resolveSharedPoolNotice(snap.Cloud)
+	}
 	var lines []string
 
-	if len(scopes) == 0 {
+	if len(scopes) == 0 && notice == nil {
 		lines = append(lines, p.wrap(p.muted(), "No budget limits loaded yet"))
 		lines = append(lines, "")
 		lines = append(lines, "")
@@ -1451,6 +1500,17 @@ func renderLimitsBox(snap *LocalUsageResponse, width int, now time.Time, p ansiP
 				right := p.wrap(p.bright(), formatCompactUSD(sc.SpendUsd)) + " " + p.wrap(p.muted(), "uncapped")
 				lines = append(lines, joinLeftRight(left, right, innerW))
 			}
+		}
+		if notice != nil {
+			noticeColor := p.amber()
+			if notice.State == "blocked" {
+				noticeColor = p.red()
+			}
+			noticeLine := formatSharedPoolNoticeLine(notice)
+			lines = append(lines, p.wrap(noticeColor, truncateVisible(noticeLine, innerW)))
+		}
+		for len(lines) < 3 {
+			lines = append(lines, "")
 		}
 	}
 	return renderBox("Budget Limits", "% Left · Reset", lines, width, p)
@@ -1591,9 +1651,13 @@ func renderOnceReport(snap *LocalUsageResponse, state tuiRenderState) string {
 	}
 	b.WriteString("\n")
 
-	// Budget Limits
+	// Budget Limits (Personal allowances only + quiet non-dollar shared guardrail notice if active)
 	scopes := resolveMergedLimits(snap)
-	if len(scopes) > 0 {
+	var sharedNotice *BrokerSharedPoolNotice
+	if snap != nil {
+		sharedNotice = resolveSharedPoolNotice(snap.Cloud)
+	}
+	if len(scopes) > 0 || sharedNotice != nil {
 		b.WriteString("\n" + p.wrap(p.bold(), "Budget Limits") + "\n")
 		for _, sc := range scopes {
 			label := sc.Label
@@ -1624,6 +1688,13 @@ func renderOnceReport(snap *LocalUsageResponse, state tuiRenderState) string {
 					formatCompactUSD(sc.SpendUsd),
 				)
 			}
+		}
+		if sharedNotice != nil {
+			nc := p.amber()
+			if sharedNotice.State == "blocked" {
+				nc = p.red()
+			}
+			b.WriteString("  " + p.wrap(nc, formatSharedPoolNoticeLine(sharedNotice)) + "\n")
 		}
 	}
 

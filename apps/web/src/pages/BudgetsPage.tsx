@@ -9,6 +9,7 @@ import { BudgetRunwayCard } from '../components/budgets/BudgetRunwayCard';
 import { BudgetTable } from '../components/budgets/BudgetTable';
 import { buildAncestorAllowedModels, formatCapMoney } from '../components/budgets/budgetsUtils';
 import { BulkApplyCapDrawer } from '../components/budgets/BulkApplyCapDrawer';
+import { DeveloperDefaultsCard } from '../components/budgets/DeveloperDefaultsCard';
 import { RebalanceBudgetDialog } from '../components/budgets/RebalanceBudgetDialog';
 import { useBudgetMenus } from '../components/budgets/useBudgetMenus';
 import { parseBudgetStatusFilter, useBudgetRows, useBudgetUnits, type BudgetStatusFilter } from '../components/budgets/useBudgetTree';
@@ -124,6 +125,7 @@ export function BudgetsPage() {
       monthlySpendUsd: node.monthlySpendUsd,
       activeTopupUsd: node.activeTopupUsd,
       parentLimitUsd,
+      buId: unitId,
       ancestorAllowedModels: buildAncestorAllowedModels(org, units, teams, scopeType, unitId),
       trend: forecasts && forecast ? { days: forecasts.days, values: forecast.values, projectedEndUsd: forecast.projectedEndUsd } : undefined,
     });
@@ -251,6 +253,8 @@ export function BudgetsPage() {
             monthlySpendUsd: person.monthlySpendUsd,
             activeTopupUsd: person.activeTopupUsd,
             parentLimitUsd: parentTeam?.policy.monthlyUncapped ? null : (parentTeam?.effectiveLimitUsd ?? null),
+            buId: person.buId,
+            teamId: person.teamId,
             ancestorAllowedModels: buildAncestorAllowedModels(org, units, teams, 'user', person.buId, person.teamId),
           });
         };
@@ -366,6 +370,26 @@ export function BudgetsPage() {
           )}
 
           <Grid>
+            <DeveloperDefaultsCard
+              canEdit={isOrgAdmin}
+              version={version}
+              onUpdated={afterChange}
+              onSelectScopeOverride={(scope) => {
+                if (scope.scopeType === 'bu' && canManageOrgAndBus) {
+                  const bu = units.find((u) => u.buId === scope.scopeId);
+                  if (bu) editCap('bu', bu.buId, bu, orgCap);
+                  return;
+                }
+                if (scope.scopeType === 'team') {
+                  const bu = units.find((u) => u.teams.some((t) => t.teamId === scope.scopeId));
+                  const tm = bu?.teams.find((t) => t.teamId === scope.scopeId);
+                  if (bu && tm && canManageTeamInBu(tm.buId)) {
+                    editCap('team', tm.teamId, tm, bu.policy.monthlyUncapped ? null : bu.effectiveLimitUsd, bu.buId);
+                  }
+                }
+              }}
+            />
+
             <BudgetMapCard root={root} onMove={canMove ? () => setMoveOpen(true) : undefined} />
 
             {runwayRootScope ? (
@@ -511,6 +535,7 @@ export function BudgetsPage() {
         open={bulkOpen}
         onClose={() => setBulkOpen(false)}
         onApplied={afterChange}
+        isOrgAdmin={isOrgAdmin}
         isTeamManager={isTeamManager}
         userTeamId={teamId}
         manageableUnits={manageableUnits}

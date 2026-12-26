@@ -70,6 +70,7 @@ export const PAGES: Record<PageId, PageSpec> = {
     label: 'Models',
     views: [
       { id: 'catalog', label: 'Catalog' },
+      { id: 'routing', label: 'Routing & fallbacks' },
       { id: 'garden', label: 'Model Garden MaaS' },
       { id: 'credentials', label: 'Provider keys' },
       { id: 'test', label: 'Model test' },

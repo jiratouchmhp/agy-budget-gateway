@@ -6,7 +6,7 @@ import { EnrollCard } from '../components/me/EnrollCard';
 import { makeMyFormat } from '../components/me/format';
 import { MyEfficiencyCard } from '../components/me/MyEfficiencyCard';
 import { MyGauges } from '../components/me/MyGauges';
-import { readMyLimits } from '../components/me/myLimits';
+import { readMyLimits, readSharedPoolNotice, resolvePersonalAllowanceMeta } from '../components/me/myLimits';
 import { MyOutlook } from '../components/me/MyOutlook';
 import { MyRunningTotalCard } from '../components/me/MyRunningTotalCard';
 import { MyDaysCard, MyModelsCard, MyTokensCard } from '../components/me/MySpendCards';
@@ -168,7 +168,9 @@ export function DeveloperPortalPage() {
   function renderPage(me: NonNullable<typeof data.portalMe>) {
     const { user, coaching } = me;
     const limits = readMyLimits(me);
+    const sharedPoolNotice = readSharedPoolNotice(me);
     const reset = formatNextMonthlyResetDate(timeZone, locale, capabilities.billingCycleStartDay);
+    const allowanceMeta = resolvePersonalAllowanceMeta(me, timeZone, capabilities.billingCycleStartDay);
     const devices = me.enrolledDevices ?? [];
     const activeDevices = devices.filter((d) => d.status === 'active').length;
     const canConnect = me.zeroExposureBrokerEnabled ?? capabilities.zeroExposureBrokerEnabled ?? true;
@@ -200,9 +202,17 @@ export function DeveloperPortalPage() {
             </Link>
           </div>
         ) : null}
-        <MyOutlook {...shared} me={me} limits={limits} reset={reset} />
-        <MyGauges {...shared} limits={limits} />
+        <MyOutlook {...shared} me={me} limits={limits} sharedPoolNotice={sharedPoolNotice} reset={reset} />
+        <MyGauges {...shared} limits={limits} allowanceMeta={allowanceMeta} reset={reset} />
         <Grid>
+          <MyDaysCard
+            {...shared}
+            days={coaching?.dailyBurn14d ?? []}
+            dailyLimitUsd={user.dailyLimitUsd ?? null}
+            todaySpendUsd={user.dailySpendUsd}
+            downgradePct={user.policy?.downgradePct ?? 90}
+            safeDailyPaceUsd={allowanceMeta.safeDailyPaceUsd}
+          />
           <MyRunningTotalCard
             {...shared}
             runningTotal={me.runningTotal}
@@ -210,8 +220,8 @@ export function DeveloperPortalPage() {
             periodLabel={period.label}
             policy={user.policy}
           />
-          <MyDaysCard {...shared} days={coaching?.dailyBurn14d ?? []} />
           <MyModelsCard {...shared} models={coaching?.topModels ?? []} allowed={me.effectiveAllowedModels ?? []} />
+          <MyTokensCard {...shared} usage={usage} error={data.usageError} onRetry={data.retryUsage} coaching={coaching} policy={user.policy} />
           <MyEfficiencyCard
             {...shared}
             cacheHitSeries={me.cacheHitSeries}
@@ -221,10 +231,9 @@ export function DeveloperPortalPage() {
             byWorkflow={me.byWorkflow}
             isCurrentPeriod={period.isCurrentMonth || period.portalRange === '7d' || period.portalRange === '14d' || period.portalRange === '30d'}
           />
-          <MyTokensCard {...shared} usage={usage} error={data.usageError} onRetry={data.retryUsage} coaching={coaching} policy={user.policy} />
           <MyTipsCard {...shared} coaching={coaching} />
-          <RecentRequestsCard {...shared} requests={requests} names={modelNames(me)} role={role} />
           <BudgetRequestsCard {...shared} requests={me.recentTopups ?? []} />
+          <RecentRequestsCard {...shared} requests={requests} names={modelNames(me)} role={role} />
         </Grid>
       </div>
     );
@@ -303,9 +312,9 @@ function Loading() {
   return (
     <div className="space-y-[18px]" aria-busy="true">
       <Skeleton className="h-[78px] w-full max-w-xl" />
-      <div className="grid grid-cols-2 gap-3.5 sm:gap-[18px] xl:grid-cols-4">
-        {[0, 1, 2, 3].map((i) => (
-          <Skeleton key={i} className="h-[215px] rounded-2xl" />
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 sm:gap-[18px]">
+        {[0, 1].map((i) => (
+          <Skeleton key={i} className="h-[224px] rounded-2xl" />
         ))}
       </div>
       <Skeleton className="h-[330px] w-full rounded-2xl" />

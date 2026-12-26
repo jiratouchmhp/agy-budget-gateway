@@ -45,6 +45,7 @@ import {
   normalizeTimeZone,
   type BudgetEngine,
 } from '../services/budgetEngine.js';
+import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
 import type { IdpAdapter } from '../services/idpAdapter.js';
 import type { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
 import type { FetchImpl, LiteLlmClient } from '../services/litellmClient.js';
@@ -400,17 +401,7 @@ export async function tryAutoProvisionIapUser(
       lastSeenAt: nowIso,
     });
 
-    const opsSettings = await services.repo.getOpsSettings();
-    const policy = await services.repo.upsertBudgetPolicy('user', created.userId, {
-      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
-      dailyUsdLimit:
-        opsSettings.defaultUserDailyUsdLimit !== undefined
-          ? opsSettings.defaultUserDailyUsdLimit
-          : 25,
-      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: 'iap-platform-managed-jit',
-    });
-    await services.budgetEngine.syncPolicyToRedis(policy);
+    await applyInheritedAllowanceForUser(services, created, 'iap-platform-managed-jit');
     await services.budgetEngine.syncUserIdentityToRedis(created);
     return created;
   }
@@ -490,17 +481,11 @@ export async function tryAutoProvisionIapUser(
     lastSeenAt: nowIso,
   });
 
-  const opsSettings = await services.repo.getOpsSettings();
-  const policy = await services.repo.upsertBudgetPolicy('user', created.userId, {
-    monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
-    dailyUsdLimit:
-      opsSettings.defaultUserDailyUsdLimit !== undefined
-        ? opsSettings.defaultUserDailyUsdLimit
-        : 25,
-    downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-    updatedBy: `iap-group-jit:${matched.idpGroupId}`,
-  });
-  await services.budgetEngine.syncPolicyToRedis(policy);
+  await applyInheritedAllowanceForUser(
+    services,
+    created,
+    `iap-group-jit:${matched.idpGroupId}`,
+  );
   await services.budgetEngine.syncUserIdentityToRedis(created);
   return created;
 }

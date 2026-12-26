@@ -1,12 +1,37 @@
-import { ArrowDown, ArrowRight, ArrowUp, Route, X } from 'lucide-react';
-import { Fragment } from 'react';
+import { Fragment, type ReactNode } from 'react';
+import { ArrowDown, ArrowRight, ArrowUp, Route, RotateCcw, X } from 'lucide-react';
 import { isModelSelectableForRouting, type ModelCatalogEntry } from '@agy/shared';
+import { Link, useRouter, type RouterValue } from '../../../router';
+import { routeHref } from '../../../routes';
 import { formatTierLabel } from '../../../utils/format';
 import { VendorMark } from '../../ui/Face';
+import { linkClass } from '../../ui/Page';
 import { DrawerSection } from './DrawerSection';
 
 const iconButton =
   'grid size-10 place-items-center rounded-lg border border-line text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-35 sm:size-7';
+
+function SafeRoutingLink({ children }: { children: ReactNode }) {
+  let router: RouterValue | null = null;
+  try {
+    router = useRouter();
+  } catch {
+    router = null;
+  }
+  const to = { page: 'models' as const, view: 'routing' as const };
+  if (router) {
+    return (
+      <Link to={to} data-testid="fallback-editor-routing-link" className={linkClass}>
+        {children}
+      </Link>
+    );
+  }
+  return (
+    <a href={routeHref(to)} data-testid="fallback-editor-routing-link" className={linkClass}>
+      {children}
+    </a>
+  );
+}
 
 /** Which models take over after an error, in order. */
 export function FallbackEditor({
@@ -14,11 +39,13 @@ export function FallbackEditor({
   models,
   value,
   onChange,
+  globalFallbackNames,
 }: {
   model: ModelCatalogEntry;
   models: readonly ModelCatalogEntry[];
   value: readonly string[];
   onChange: (ids: string[]) => void;
+  globalFallbackNames?: readonly string[];
 }) {
   const byId = new Map(models.map((m) => [m.modelId, m]));
   const nameOf = (id: string) => byId.get(id)?.displayName ?? id;
@@ -36,15 +63,26 @@ export function FallbackEditor({
     >
       {value.length > 0 ? (
         <>
-          <p className="mb-2.5 flex flex-wrap items-center gap-1.5 text-caption text-mid">
-            <span className="font-medium text-ink">{model.displayName}</span>
-            {value.map((id) => (
-              <Fragment key={id}>
-                <ArrowRight className="size-3 shrink-0 text-muted" aria-hidden="true" />
-                <span className="font-medium text-plot">{nameOf(id)}</span>
-              </Fragment>
-            ))}
-          </p>
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <p className="flex flex-wrap items-center gap-1.5 text-caption text-mid">
+              <span className="font-medium text-ink">{model.displayName}</span>
+              {value.map((id) => (
+                <Fragment key={id}>
+                  <ArrowRight className="size-3 shrink-0 text-muted" aria-hidden="true" />
+                  <span className="font-medium text-plot">{nameOf(id)}</span>
+                </Fragment>
+              ))}
+            </p>
+            <button
+              type="button"
+              data-testid="fallback-editor-reset-global"
+              onClick={() => onChange([])}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-caption font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+            >
+              <RotateCcw className="size-3" aria-hidden="true" />
+              Use global chain
+            </button>
+          </div>
           <ol className="mb-2.5 divide-y divide-line rounded-xl border border-line bg-card">
             {value.map((id, i) => (
               <li key={id} data-testid={`fallback-model-item-${id}`} className="flex items-center gap-2 px-3 py-2 text-small">
@@ -75,7 +113,31 @@ export function FallbackEditor({
             ))}
           </ol>
         </>
-      ) : null}
+      ) : (
+        <div
+          data-testid="fallback-editor-global-hint"
+          className="mb-2.5 rounded-xl border border-line bg-paper px-3 py-2.5 text-small"
+        >
+          <p className="font-medium text-ink">Using global error failover chain</p>
+          {globalFallbackNames && globalFallbackNames.length > 0 ? (
+            <p className="mt-1 flex flex-wrap items-center gap-1.5 text-caption text-mid">
+              {globalFallbackNames.map((name, idx) => (
+                <Fragment key={`${name}-${idx}`}>
+                  {idx > 0 ? <ArrowRight className="size-3 shrink-0 text-muted" aria-hidden="true" /> : null}
+                  <span className="font-medium text-plot">{name}</span>
+                </Fragment>
+              ))}
+            </p>
+          ) : (
+            <p className="mt-0.5 text-caption text-muted">
+              Add a backup below to customize this model, or set an org-wide chain.
+            </p>
+          )}
+          <p className="mt-1.5 text-caption">
+            <SafeRoutingLink>Manage routing &amp; fallbacks →</SafeRoutingLink>
+          </p>
+        </div>
+      )}
       {value.length < 16 ? (
         <select
           id="model-add-fallback-select"
@@ -87,7 +149,9 @@ export function FallbackEditor({
           }}
           className="ledger-input"
         >
-          <option value="">{value.length === 0 ? 'Select a failover model…' : 'Add another failover model…'}</option>
+          <option value="">
+            {value.length === 0 ? 'Add custom backup for this model…' : 'Add another backup model…'}
+          </option>
           {models
             .filter((m) => m.modelId !== model.modelId && !value.includes(m.modelId) && isModelSelectableForRouting(m))
             .map((m) => (

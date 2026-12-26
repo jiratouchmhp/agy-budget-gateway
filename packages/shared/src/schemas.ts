@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import { ADMIN_CHANGE_KINDS } from './adminChanges.js';
+import { NO_DOWNGRADE_SENTINEL } from './memberAllowance.js';
 import { EFFORT_LEVELS, normalizeEffortLevels } from './modelEffort.js';
 import { DEFAULT_BUDGET_THRESHOLDS } from './pricing.js';
 
@@ -120,6 +121,10 @@ export const UserStatusSourceSchema = z.enum(['idp', 'admin']);
 export const DisplayCurrencySchema = z.enum(['USD', 'THB', 'SGD', 'IDR', 'JPY', 'AUD']);
 
 export const BulkApplyDailyCapModeSchema = z.enum(['keep', 'set', 'remove']);
+
+export const AllowanceSourceSchema = z.enum(['inherited', 'custom']);
+
+export const EffectiveAllowanceSourceSchema = z.enum(['org', 'bu', 'team', 'custom']);
 
 export const ScopeTypeSchema = z.enum(['org', 'bu', 'team', 'user']);
 
@@ -463,6 +468,20 @@ const OptionalNullableBigQueryTableSchema = z
   .transform((val) => (val === '' ? null : val));
 
 const CanonicalModelIdSchema = SlugIdSchema.transform((val) => val.toLowerCase());
+
+export const DowngradeTargetModelIdSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z.literal(NO_DOWNGRADE_SENTINEL),
+    CanonicalModelIdSchema,
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const FallbackModelIdsSchema = z
+  .array(CanonicalModelIdSchema)
+  .max(16)
+  .transform((arr) => Array.from(new Set(arr)));
 
 /** Safe ASCII HTTP header name regex (RFC 7230 subset without whitespace/special punctuation). */
 export const SAFE_HTTP_HEADER_NAME_REGEX = /^[A-Za-z0-9-]+$/;
@@ -1700,6 +1719,10 @@ export const BudgetPolicySchema = z.object({
   maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
   maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
   enforcementMode: BudgetEnforcementModeSchema.optional(),
+  defaultMemberDailyUsdLimit: z.number().min(0).max(500_000).nullable().optional(),
+  defaultMemberMonthlyUsdLimit: z.number().min(0).max(10_000_000).nullable().optional(),
+  defaultMemberMonthlyUncapped: z.boolean().nullable().optional(),
+  allowanceSource: AllowanceSourceSchema.optional(),
   updatedBy: z.string().nullable(),
   updatedAt: z.string(),
 });
@@ -1729,6 +1752,10 @@ export const UpsertBudgetPolicyInputSchema = z
     maxInputTokensPerRequest: z.number().int().min(0).max(10_000_000).nullable().optional(),
     maxCostUsdPerRequest: z.number().min(0).max(100_000).nullable().optional(),
     enforcementMode: BudgetEnforcementModeSchema.optional(),
+    defaultMemberDailyUsdLimit: z.number().min(0).max(500_000).nullable().optional(),
+    defaultMemberMonthlyUsdLimit: z.number().min(0).max(10_000_000).nullable().optional(),
+    defaultMemberMonthlyUncapped: z.boolean().nullable().optional(),
+    allowanceSource: AllowanceSourceSchema.optional(),
     updatedBy: z.string().trim().max(120).optional(),
   })
   .refine((val) => val.alertPct1 <= val.alertPct2, {
@@ -1744,29 +1771,120 @@ export const UpsertBudgetPolicyInputSchema = z
     path: ['hardStopPct'],
   });
 
+export const UpsertBudgetPolicySchema = UpsertBudgetPolicyInputSchema;
 export const UpdateBudgetPolicySchema = UpsertBudgetPolicyInputSchema;
 export const UpdateBudgetPolicyInputSchema = UpsertBudgetPolicyInputSchema;
 
 export const BulkApplyBudgetInputSchema = z
   .object({
+    orgWide: z.boolean().optional(),
     teamId: z.string().trim().min(1).max(128).optional(),
     buId: z.string().trim().min(1).max(128).optional(),
     userIds: z.array(z.string().trim().min(1).max(128)).max(5000).optional(),
-    monthlyUsdLimit: z.number().min(0).max(10_000_000),
+    monthlyUsdLimit: z.number().min(0).max(10_000_000).optional(),
     monthlyUncapped: z.boolean().optional(),
     dailyUsdLimit: z.number().min(0).max(500_000).nullable().optional(),
     dailyCapMode: BulkApplyDailyCapModeSchema.optional(),
+    resetToInherited: z.boolean().optional(),
     dryRun: z.boolean().optional(),
     alertPct1: z.number().int().min(1).max(100).optional(),
     alertPct2: z.number().int().min(1).max(100).optional(),
     downgradePct: z.number().int().min(1).max(100).optional(),
     hardStopPct: z.number().int().min(1).max(100).optional(),
   })
-  .refine((val) => Boolean(val.teamId || val.buId || (val.userIds && val.userIds.length > 0)), {
-    message: 'Specify teamId, buId, or userIds for bulk cap application',
-  });
+  .refine(
+    (val) =>
+      Boolean(
+        val.orgWide === true ||
+          val.teamId ||
+          val.buId ||
+          (val.userIds && val.userIds.length > 0),
+      ),
+    {
+      message: 'Specify orgWide, teamId, buId, or userIds for bulk cap application',
+    },
+  )
+  .refine(
+    (val) =>
+      val.resetToInherited === true ||
+      val.monthlyUncapped === true ||
+      val.monthlyUsdLimit !== undefined,
+    {
+      message: 'monthlyUsdLimit is required unless resetToInherited or monthlyUncapped is true',
+      path: ['monthlyUsdLimit'],
+    },
+  );
 
 export const BulkApplyCapInputSchema = BulkApplyBudgetInputSchema;
+
+export const DeveloperAllowanceOverrideScopeSchema = z.object({
+  scopeType: z.enum(['bu', 'team']),
+  scopeId: z.string().min(1),
+  scopeName: z.string().min(1),
+  parentName: z.string().optional(),
+  dailyUsdLimit: z.number().min(0).max(500_000).nullable(),
+  monthlyUsdLimit: z.number().min(0).max(10_000_000).nullable(),
+  monthlyUncapped: z.boolean(),
+  activeUserCount: z.number().int().min(0),
+  inheritingUserCount: z.number().int().min(0),
+});
+
+export const DeveloperAllowanceDefaultsResponseSchema = z.object({
+  orgId: z.string().min(1),
+  orgName: z.string().min(1),
+  dailyUsdLimit: z.number().min(0).max(500_000).nullable(),
+  monthlyUsdLimit: z.number().min(0).max(10_000_000),
+  monthlyUncapped: z.boolean(),
+  totalActiveUsers: z.number().int().min(0),
+  inheritingCompanyCount: z.number().int().min(0),
+  inheritingScopeOverrideCount: z.number().int().min(0),
+  customOverrideCount: z.number().int().min(0),
+  scopeOverrides: z.array(DeveloperAllowanceOverrideScopeSchema),
+});
+
+export const UpdateDeveloperAllowanceDefaultsSchema = z.object({
+  dailyUsdLimit: z.number().min(0).max(500_000).nullable(),
+  monthlyUsdLimit: z.number().min(0).max(10_000_000),
+  monthlyUncapped: z.boolean().optional(),
+  dryRun: z.boolean().optional(),
+  resetCustomOverrides: z.boolean().optional(),
+});
+
+export const UpdateDeveloperAllowanceDefaultsInputSchema = UpdateDeveloperAllowanceDefaultsSchema;
+
+export const DeveloperAllowanceSampleUserSchema = z.object({
+  userId: z.string().min(1),
+  displayName: z.string(),
+  email: z.string(),
+  teamName: z.string(),
+  currentDailyUsd: z.number().min(0).nullable(),
+  currentMonthlyUsd: z.number().min(0),
+  nextDailyUsd: z.number().min(0).nullable(),
+  nextMonthlyUsd: z.number().min(0),
+});
+
+export const UpdateDeveloperAllowanceDefaultsResponseSchema =
+  DeveloperAllowanceDefaultsResponseSchema.extend({
+    dryRun: z.boolean(),
+    affectedCount: z.number().int().min(0),
+    preservedCustomCount: z.number().int().min(0),
+    preservedLowerOverrideCount: z.number().int().min(0),
+    sampleUsers: z.array(DeveloperAllowanceSampleUserSchema).optional(),
+  });
+
+export const SharedPoolNoticeSchema = z.object({
+  scope: z.enum(['team', 'bu', 'org']),
+  scopeName: z.string().optional(),
+  state: z.enum(['downgraded', 'blocked']),
+  downgradeModelName: z.string().nullable().optional(),
+});
+
+export const PersonalAllowanceMetaSchema = z.object({
+  source: EffectiveAllowanceSourceSchema,
+  sourceScopeName: z.string().min(1),
+  safeDailyPaceUsd: z.number().min(0).nullable(),
+  daysRemainingInPeriod: z.number().int().min(1),
+});
 
 export const UsageTimeRangeSchema = z.enum([
   '1d',
@@ -2080,6 +2198,61 @@ export const UpdateModelCatalogInputSchema = z.object({
 
 export const CreateModelInputSchema = CreateModelCatalogInputSchema;
 export const UpdateModelInputSchema = UpdateModelCatalogInputSchema;
+
+export const ModelRoutingRuleOverrideSchema = z
+  .object({
+    modelId: CanonicalModelIdSchema,
+    downgradeTargetModelId: DowngradeTargetModelIdSchema.optional(),
+    fallbackModelIds: FallbackModelIdsSchema.optional(),
+  })
+  .refine(
+    (val) =>
+      !val.downgradeTargetModelId ||
+      val.downgradeTargetModelId === NO_DOWNGRADE_SENTINEL ||
+      val.downgradeTargetModelId !== val.modelId,
+    {
+      message: 'A model cannot downgrade to itself',
+      path: ['downgradeTargetModelId'],
+    },
+  );
+
+export const ModelRoutingRuleItemSchema = z.object({
+  modelId: z.string().min(1),
+  downgradeTargetModelId: z.string().trim().min(1).nullable(),
+  fallbackModelIds: z.array(z.string()).max(16),
+  displayName: z.string().optional(),
+  provider: ModelProviderSchema.optional(),
+  tier: ModelTierSchema.optional(),
+  enabled: z.boolean().optional(),
+  inputUsdPer1m: z.number().min(0).optional(),
+  outputUsdPer1m: z.number().min(0).optional(),
+  effectiveDowngradeModelId: z.string().nullable().optional(),
+  effectiveDowngradeSource: z.enum(['global', 'custom', 'never', 'economy_floor']).optional(),
+  effectiveFallbackModelIds: z.array(z.string()).max(16).optional(),
+  downgradeSavingsPct: z.number().nullable().optional(),
+});
+
+export const ModelRoutingRulesResponseSchema = z.object({
+  autoDowngradeEnabled: z.boolean(),
+  defaultDowngradeModelId: z.string().nullable(),
+  defaultFallbackModelIds: z.array(z.string()).max(16),
+  downgradeThresholdPct: z.number().int().min(1).max(100),
+  items: z.array(ModelRoutingRuleItemSchema),
+  updatedAt: z.string().optional(),
+});
+
+export const UpdateModelRoutingRulesSchema = z.object({
+  autoDowngradeEnabled: z.boolean().optional(),
+  defaultDowngradeModelId: z
+    .union([z.literal(''), z.null(), CanonicalModelIdSchema])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  defaultFallbackModelIds: FallbackModelIdsSchema.optional(),
+  downgradeThresholdPct: z.number().int().min(1).max(100).optional(),
+  overrides: z.array(ModelRoutingRuleOverrideSchema).max(200).optional(),
+});
+
+export const UpdateModelRoutingRulesInputSchema = UpdateModelRoutingRulesSchema;
 
 export const ProviderCredentialSchema = z.object({
   credentialId: z.string().min(1),
@@ -2467,7 +2640,7 @@ export const QuickActivateModelGardenInputSchema = z
     tier: ModelTierSchema.optional(),
     lifecycleStatus: z.enum(['active', 'pilot']).optional(),
     pilotTeamIds: PilotTeamIdsSchema.optional(),
-    downgradeTargetModelId: OptionalNullableModelIdRefSchema.optional(),
+    downgradeTargetModelId: DowngradeTargetModelIdSchema.optional(),
   })
   .superRefine((val, ctx) => {
     if (val.lifecycleStatus === 'pilot' && val.pilotTeamIds && val.pilotTeamIds.length === 0) {
@@ -2534,6 +2707,7 @@ export const OpsSettingsSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
   defaultDowngradeModelId: z.string().nullable().optional().default(null),
+  defaultFallbackModelIds: z.array(z.string()).max(16).optional().default([]),
   allowPhase1StaticKeys: z.boolean().default(true),
   allowManagedVaultApiKeys: z.boolean().optional().default(true),
   allowPrivateVpcEndpoints: z.boolean().optional().default(false),
@@ -2592,6 +2766,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
     .union([z.literal(''), z.null(), CanonicalModelIdSchema])
     .transform((val) => (val === '' ? null : val))
     .optional(),
+  defaultFallbackModelIds: FallbackModelIdsSchema.optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
   allowManagedVaultApiKeys: z.boolean().optional(),
   allowPrivateVpcEndpoints: z.boolean().optional(),

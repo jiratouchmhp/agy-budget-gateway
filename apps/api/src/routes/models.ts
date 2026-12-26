@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   CreateModelCatalogInputSchema,
   CreateProviderCredentialInputSchema,
+  DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_OPS_SETTINGS,
   DirectPaygoMdmQuerySchema,
   EnableModelGardenModelInputSchema,
@@ -10,6 +11,7 @@ import {
   ModelGardenModelStatusQuerySchema,
   ModelLiveTestInputSchema,
   MtlsMdmQuerySchema,
+  NO_DOWNGRADE_SENTINEL,
   PromoteModelLifecycleInputSchema,
   QuickActivateModelGardenInputSchema,
   RevokePhase1KeysInputSchema,
@@ -18,6 +20,7 @@ import {
   TestTelemetrySourceInputSchema,
   TestWebhookInputSchema,
   UpdateModelCatalogInputSchema,
+  UpdateModelRoutingRulesSchema,
   UpdateOpsSettingsInputSchema,
   UpdateProviderCredentialInputSchema,
   computeCostBreakdown,
@@ -45,6 +48,8 @@ import {
   type ModelLifecycleStatus,
   type ModelLiveTestResponse,
   type ModelRouteSyncStatus,
+  type ModelRoutingRuleItem,
+  type ModelRoutingRulesResponse,
   type OpsCapabilities,
   type OpsHealthSummaryResponse,
   type OpsSettings,
@@ -991,6 +996,141 @@ async function scanExpiringProviderCredentials(services: AppServices): Promise<{
   };
 }
 
+function isRoutableCatalogModel(m: ModelCatalogEntry): boolean {
+  return m.enabled && (m.lifecycleStatus ?? 'active') !== 'draft';
+}
+
+function isStrictlyCheaperModel(
+  target: Pick<ModelCatalogEntry, 'inputUsdPer1m' | 'outputUsdPer1m'>,
+  source: Pick<ModelCatalogEntry, 'inputUsdPer1m' | 'outputUsdPer1m'>,
+): boolean {
+  return (
+    target.outputUsdPer1m < source.outputUsdPer1m ||
+    (target.outputUsdPer1m === source.outputUsdPer1m && target.inputUsdPer1m < source.inputUsdPer1m)
+  );
+}
+
+function computeDowngradeSavingsPct(
+  source: Pick<ModelCatalogEntry, 'inputUsdPer1m' | 'outputUsdPer1m'>,
+  target: Pick<ModelCatalogEntry, 'inputUsdPer1m' | 'outputUsdPer1m'>,
+): number | null {
+  const denom = source.outputUsdPer1m > 0 ? source.outputUsdPer1m : source.inputUsdPer1m;
+  if (denom <= 0) return null;
+  const numer = source.outputUsdPer1m > 0 ? target.outputUsdPer1m : target.inputUsdPer1m;
+  const pct = ((denom - numer) / denom) * 100;
+  if (!Number.isFinite(pct) || pct <= 0) return null;
+  return Number(Math.min(100, Math.max(0, pct)).toFixed(1));
+}
+
+async function buildModelRoutingRulesResponse(
+  services: AppServices,
+): Promise<ModelRoutingRulesResponse> {
+  const [opsSettings, allModels, orgs] = await Promise.all([
+    services.repo.getOpsSettings(),
+    services.repo.listModels(),
+    services.repo.listOrganizations(),
+  ]);
+  const orgPolicy = orgs[0] ? await services.repo.getBudgetPolicy('org', orgs[0].orgId) : null;
+  const downgradeThresholdPct =
+    orgPolicy?.downgradePct ?? DEFAULT_BUDGET_THRESHOLDS.downgradePct;
+
+  const activeModels = allModels.filter(isRoutableCatalogModel);
+  const routableById = new Map<string, ModelCatalogEntry>();
+  for (const m of activeModels) {
+    routableById.set(m.modelId, m);
+    routableById.set(resolveModelAlias(m.modelId), m);
+  }
+
+  const defaultDowngradeModelId = opsSettings.defaultDowngradeModelId ?? null;
+  const defaultFallbackModelIds = (opsSettings.defaultFallbackModelIds ?? []).filter((id) =>
+    routableById.has(id) || routableById.has(resolveModelAlias(id)),
+  );
+
+  const items: ModelRoutingRuleItem[] = activeModels.map((m) => {
+    const rawTarget = m.downgradeTargetModelId?.trim() || null;
+    const explicitFallbacks = Array.isArray(m.fallbackModelIds)
+      ? m.fallbackModelIds.filter((id) => id !== m.modelId)
+      : [];
+
+    let effectiveDowngradeModelId: string | null = null;
+    let effectiveDowngradeSource: ModelRoutingRuleItem['effectiveDowngradeSource'] = 'global';
+
+    if (rawTarget === NO_DOWNGRADE_SENTINEL) {
+      effectiveDowngradeModelId = null;
+      effectiveDowngradeSource = 'never';
+    } else if (rawTarget) {
+      const targetEntry =
+        routableById.get(rawTarget) ?? routableById.get(resolveModelAlias(rawTarget)) ?? null;
+      if (!targetEntry || targetEntry.modelId === m.modelId) {
+        effectiveDowngradeModelId = null;
+        effectiveDowngradeSource = 'custom';
+      } else if (!isStrictlyCheaperModel(targetEntry, m)) {
+        effectiveDowngradeModelId = null;
+        effectiveDowngradeSource = 'economy_floor';
+      } else {
+        effectiveDowngradeModelId = targetEntry.modelId;
+        effectiveDowngradeSource = 'custom';
+      }
+    } else if (!opsSettings.autoDowngradeEnabled) {
+      effectiveDowngradeModelId = null;
+      effectiveDowngradeSource = 'global';
+    } else {
+      const globalTarget = defaultDowngradeModelId
+        ? (routableById.get(defaultDowngradeModelId) ??
+          routableById.get(resolveModelAlias(defaultDowngradeModelId)) ??
+          null)
+        : pickCheapestEconomyModel(activeModels, m);
+      if (
+        !globalTarget ||
+        globalTarget.modelId === m.modelId ||
+        !isStrictlyCheaperModel(globalTarget, m)
+      ) {
+        effectiveDowngradeModelId = null;
+        effectiveDowngradeSource = 'economy_floor';
+      } else {
+        effectiveDowngradeModelId = globalTarget.modelId;
+        effectiveDowngradeSource = 'global';
+      }
+    }
+
+    const effectiveTargetEntry = effectiveDowngradeModelId
+      ? (routableById.get(effectiveDowngradeModelId) ?? null)
+      : null;
+    const downgradeSavingsPct =
+      effectiveTargetEntry ? computeDowngradeSavingsPct(m, effectiveTargetEntry) : null;
+
+    const effectiveFallbackModelIds =
+      explicitFallbacks.length > 0
+        ? explicitFallbacks
+        : defaultFallbackModelIds.filter((id) => id !== m.modelId);
+
+    return {
+      modelId: m.modelId,
+      downgradeTargetModelId: rawTarget,
+      fallbackModelIds: explicitFallbacks,
+      displayName: m.displayName,
+      provider: m.provider,
+      tier: m.tier,
+      enabled: m.enabled,
+      inputUsdPer1m: m.inputUsdPer1m,
+      outputUsdPer1m: m.outputUsdPer1m,
+      effectiveDowngradeModelId,
+      effectiveDowngradeSource,
+      effectiveFallbackModelIds,
+      downgradeSavingsPct,
+    };
+  });
+
+  return {
+    autoDowngradeEnabled: opsSettings.autoDowngradeEnabled,
+    defaultDowngradeModelId,
+    defaultFallbackModelIds,
+    downgradeThresholdPct,
+    items,
+    updatedAt: opsSettings.updatedAt,
+  };
+}
+
 export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppServices): void {
   // -------------------------------------------------------------------------
   // Model Garden Catalog, Onboarding Pre-Flight Gate & Pricing CRUD
@@ -1044,6 +1184,227 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         ? enrichedModels
         : enrichedModels.map((m) => stripInternalRoutingFieldsForNonAdmin(m)),
     };
+  });
+
+  app.get('/api/v1/models/routing-rules', async () => {
+    return buildModelRoutingRulesResponse(services);
+  });
+
+  app.put('/api/v1/models/routing-rules', async (req, reply) => {
+    const input = parseOrReply(UpdateModelRoutingRulesSchema, req.body, reply);
+    if (!input) return;
+
+    const [allModels, beforeOps, orgs] = await Promise.all([
+      services.repo.listModels(),
+      services.repo.getOpsSettings(),
+      services.repo.listOrganizations(),
+    ]);
+    const modelById = new Map<string, ModelCatalogEntry>();
+    for (const m of allModels) {
+      modelById.set(m.modelId, m);
+      modelById.set(resolveModelAlias(m.modelId), m);
+    }
+
+    const lookupModel = (id: string): ModelCatalogEntry | null =>
+      modelById.get(id) ?? modelById.get(resolveModelAlias(id)) ?? null;
+
+    let resolvedDefaultDowngradeId: string | null | undefined = input.defaultDowngradeModelId;
+    if (input.defaultDowngradeModelId !== undefined && input.defaultDowngradeModelId !== null) {
+      const target = lookupModel(input.defaultDowngradeModelId);
+      if (!target || !isRoutableCatalogModel(target)) {
+        return reply.code(400).send({
+          error: `Default downgrade target '${input.defaultDowngradeModelId}' does not exist or is not an enabled active model.`,
+          code: 'INVALID_ROUTING_TARGET',
+        });
+      }
+      resolvedDefaultDowngradeId = target.modelId;
+    }
+
+    let resolvedDefaultFallbacks: string[] | undefined = input.defaultFallbackModelIds;
+    if (input.defaultFallbackModelIds !== undefined) {
+      const normalized: string[] = [];
+      for (const rawId of input.defaultFallbackModelIds) {
+        const target = lookupModel(rawId);
+        if (!target || !isRoutableCatalogModel(target)) {
+          return reply.code(400).send({
+            error: `Default failover target '${rawId}' does not exist or is not an enabled active model.`,
+            code: 'INVALID_ROUTING_TARGET',
+          });
+        }
+        if (!normalized.includes(target.modelId)) {
+          normalized.push(target.modelId);
+        }
+      }
+      resolvedDefaultFallbacks = normalized;
+    }
+
+    const validatedOverrides: Array<{
+      model: ModelCatalogEntry;
+      downgradeTargetModelId?: string | null;
+      fallbackModelIds?: string[];
+    }> = [];
+
+    if (input.overrides !== undefined) {
+      for (const ov of input.overrides) {
+        const model = lookupModel(ov.modelId);
+        if (!model) {
+          return reply.code(404).send({
+            error: `Model '${ov.modelId}' not found`,
+            code: 'MODEL_NOT_FOUND',
+          });
+        }
+        let nextDowngradeTarget: string | null | undefined = ov.downgradeTargetModelId;
+        if (
+          ov.downgradeTargetModelId !== undefined &&
+          ov.downgradeTargetModelId !== null &&
+          ov.downgradeTargetModelId !== NO_DOWNGRADE_SENTINEL
+        ) {
+          const target = lookupModel(ov.downgradeTargetModelId);
+          if (!target || !isRoutableCatalogModel(target)) {
+            return reply.code(400).send({
+              error: `Downgrade target '${ov.downgradeTargetModelId}' for '${model.modelId}' does not exist or is not an enabled active model.`,
+              code: 'INVALID_ROUTING_TARGET',
+            });
+          }
+          if (target.modelId === model.modelId) {
+            return reply.code(400).send({
+              error: `Model '${model.modelId}' cannot downgrade to itself.`,
+              code: 'INVALID_ROUTING_TARGET',
+            });
+          }
+          nextDowngradeTarget = target.modelId;
+        }
+
+        let nextFallbacks: string[] | undefined = ov.fallbackModelIds;
+        if (ov.fallbackModelIds !== undefined) {
+          const normalized: string[] = [];
+          for (const rawId of ov.fallbackModelIds) {
+            const target = lookupModel(rawId);
+            if (!target || !isRoutableCatalogModel(target)) {
+              return reply.code(400).send({
+                error: `Failover target '${rawId}' for '${model.modelId}' does not exist or is not an enabled active model.`,
+                code: 'INVALID_ROUTING_TARGET',
+              });
+            }
+            if (target.modelId !== model.modelId && !normalized.includes(target.modelId)) {
+              normalized.push(target.modelId);
+            }
+          }
+          nextFallbacks = normalized;
+        }
+
+        validatedOverrides.push({
+          model,
+          ...(nextDowngradeTarget !== undefined
+            ? { downgradeTargetModelId: nextDowngradeTarget }
+            : {}),
+          ...(nextFallbacks !== undefined ? { fallbackModelIds: nextFallbacks } : {}),
+        });
+      }
+    }
+
+    const org = orgs[0] ?? null;
+    const orgPolicy = org ? await services.repo.getBudgetPolicy('org', org.orgId) : null;
+    if (
+      input.downgradeThresholdPct !== undefined &&
+      orgPolicy &&
+      input.downgradeThresholdPct > orgPolicy.hardStopPct
+    ) {
+      return reply.code(400).send({
+        error: `downgradeThresholdPct (${input.downgradeThresholdPct}) cannot exceed hardStopPct (${orgPolicy.hardStopPct}).`,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
+    const { updatedOps, updatedOrgPolicy, updatedModels } = await services.repo.withTransaction(
+      async () => {
+        const shouldUpdateOps =
+          input.autoDowngradeEnabled !== undefined ||
+          resolvedDefaultDowngradeId !== undefined ||
+          resolvedDefaultFallbacks !== undefined;
+        const nextOps = shouldUpdateOps
+          ? await services.repo.upsertOpsSettings({
+              ...(input.autoDowngradeEnabled !== undefined
+                ? { autoDowngradeEnabled: input.autoDowngradeEnabled }
+                : {}),
+              ...(resolvedDefaultDowngradeId !== undefined
+                ? { defaultDowngradeModelId: resolvedDefaultDowngradeId }
+                : {}),
+              ...(resolvedDefaultFallbacks !== undefined
+                ? { defaultFallbackModelIds: resolvedDefaultFallbacks }
+                : {}),
+              updatedBy: actorEmail,
+            })
+          : beforeOps;
+
+        let nextOrgPolicy = null;
+        if (input.downgradeThresholdPct !== undefined && orgPolicy) {
+          const nextDowngrade = input.downgradeThresholdPct;
+          const nextAlert2 = Math.min(orgPolicy.alertPct2, nextDowngrade);
+          const nextAlert1 = Math.min(orgPolicy.alertPct1, nextAlert2);
+          nextOrgPolicy = await services.repo.upsertBudgetPolicy('org', orgPolicy.scopeId, {
+            monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
+            monthlyUncapped: orgPolicy.monthlyUncapped,
+            alertPct1: nextAlert1,
+            alertPct2: nextAlert2,
+            downgradePct: nextDowngrade,
+            hardStopPct: orgPolicy.hardStopPct,
+            updatedBy: actorEmail,
+          });
+        }
+
+        const savedModels: ModelCatalogEntry[] = [];
+        for (const ov of validatedOverrides) {
+          if (ov.downgradeTargetModelId === undefined && ov.fallbackModelIds === undefined) {
+            continue;
+          }
+          const saved = await services.repo.updateModel(ov.model.modelId, {
+            ...(ov.downgradeTargetModelId !== undefined
+              ? { downgradeTargetModelId: ov.downgradeTargetModelId }
+              : {}),
+            ...(ov.fallbackModelIds !== undefined
+              ? { fallbackModelIds: ov.fallbackModelIds }
+              : {}),
+          });
+          if (saved) savedModels.push(saved);
+        }
+
+        return {
+          updatedOps: nextOps,
+          updatedOrgPolicy: nextOrgPolicy,
+          updatedModels: savedModels,
+        };
+      },
+    );
+
+    await services.budgetEngine.syncOpsSettingsToRedis(updatedOps);
+    if (updatedOrgPolicy) {
+      await services.budgetEngine.syncPolicyToRedis(updatedOrgPolicy);
+    }
+    await Promise.all(
+      updatedModels.map((m) => services.budgetEngine.syncModelToRedis(m)),
+    );
+
+    await recordAdminAudit(services, req, {
+      action: 'model.routing_rules_update',
+      targetType: 'ops_settings',
+      targetId: 'routing_rules',
+      summary: `Updated model routing rules (autoDowngrade=${updatedOps.autoDowngradeEnabled}, defaultDowngrade=${updatedOps.defaultDowngradeModelId ?? 'auto'}, globalFallbacks=${(updatedOps.defaultFallbackModelIds ?? []).length}, modelOverrides=${updatedModels.length})`,
+      before: {
+        autoDowngradeEnabled: beforeOps.autoDowngradeEnabled,
+        defaultDowngradeModelId: beforeOps.defaultDowngradeModelId ?? null,
+        defaultFallbackModelIds: beforeOps.defaultFallbackModelIds ?? [],
+      },
+      after: {
+        autoDowngradeEnabled: updatedOps.autoDowngradeEnabled,
+        defaultDowngradeModelId: updatedOps.defaultDowngradeModelId ?? null,
+        defaultFallbackModelIds: updatedOps.defaultFallbackModelIds ?? [],
+        overrideModelIds: updatedModels.map((m) => m.modelId),
+      },
+    });
+
+    return buildModelRoutingRulesResponse(services);
   });
 
   app.get('/api/v1/models/onboarding-readiness', async () => {
@@ -5127,6 +5488,37 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       updatedBy: actorEmail,
     });
     await services.budgetEngine.syncOpsSettingsToRedis(updated);
+
+    // Keep the organization's default member allowance aligned when Settings -> General edits defaults
+    if (
+      updatePayload.defaultUserMonthlyUsdLimit !== undefined ||
+      updatePayload.defaultUserDailyUsdLimit !== undefined
+    ) {
+      const orgs = await services.repo.listOrganizations();
+      const org = orgs[0];
+      if (org) {
+        const orgPol = await services.repo.getBudgetPolicy('org', org.orgId);
+        if (orgPol) {
+          const syncedOrgPol = await services.repo.upsertBudgetPolicy('org', org.orgId, {
+            monthlyUsdLimit: orgPol.monthlyUsdLimit,
+            monthlyUncapped: orgPol.monthlyUncapped,
+            dailyUsdLimit: orgPol.dailyUsdLimit,
+            ...(updatePayload.defaultUserDailyUsdLimit !== undefined
+              ? { defaultMemberDailyUsdLimit: updated.defaultUserDailyUsdLimit ?? null }
+              : {}),
+            ...(updatePayload.defaultUserMonthlyUsdLimit !== undefined
+              ? {
+                  defaultMemberMonthlyUsdLimit: updated.defaultUserMonthlyUsdLimit ?? 200,
+                  defaultMemberMonthlyUncapped: false,
+                }
+              : {}),
+            updatedBy: actorEmail,
+          });
+          await services.budgetEngine.syncPolicyToRedis(syncedOrgPol);
+        }
+      }
+    }
+
     await recordAdminAudit(services, req, {
       action: 'ops.settings_update',
       targetType: 'ops_settings',
@@ -5140,6 +5532,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         allowPrivateVpcEndpoints: before.allowPrivateVpcEndpoints ?? false,
         allowedPrivateEndpointHosts: before.allowedPrivateEndpointHosts ?? [],
         autoDowngradeEnabled: before.autoDowngradeEnabled,
+        defaultDowngradeModelId: before.defaultDowngradeModelId ?? null,
+        defaultFallbackModelIds: before.defaultFallbackModelIds ?? [],
         failClosedOnRedisError: before.failClosedOnRedisError,
         defaultResetTimezone: before.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: before.defaultUserMonthlyUsdLimit,
@@ -5179,6 +5573,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         allowPrivateVpcEndpoints: updated.allowPrivateVpcEndpoints ?? false,
         allowedPrivateEndpointHosts: updated.allowedPrivateEndpointHosts ?? [],
         autoDowngradeEnabled: updated.autoDowngradeEnabled,
+        defaultDowngradeModelId: updated.defaultDowngradeModelId ?? null,
+        defaultFallbackModelIds: updated.defaultFallbackModelIds ?? [],
         failClosedOnRedisError: updated.failClosedOnRedisError,
         defaultResetTimezone: updated.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: updated.defaultUserMonthlyUsdLimit,

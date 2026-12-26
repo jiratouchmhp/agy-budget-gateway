@@ -666,7 +666,7 @@ func TestPromptOnceAndDashboardRendering(t *testing.T) {
 		t.Fatalf("expected empty prompt for nil snap, got %q", got)
 	}
 
-	// 2. --once static report
+	// 2. --once static report (personal allowances ONLY; zero Team/BU pool dollar figures)
 	onceOut := renderOnceReport(snap, tuiRenderState{
 		Width:   88,
 		Period:  periodToday,
@@ -679,14 +679,17 @@ func TestPromptOnceAndDashboardRendering(t *testing.T) {
 		"47.4% hit",
 		"Daily Personal",
 		"Monthly Personal",
-		"Team Pool",
-		"BU Pool",
 		"Gemini 4 Hydrogen",
 		"Recent Requests",
 		"https://portal.example.com",
 	} {
 		if !strings.Contains(onceOut, want) {
 			t.Errorf("--once report missing %q:\n%s", want, onceOut)
+		}
+	}
+	for _, forbidden := range []string{"Team Pool", "BU Pool", "$380", "$1K", "$4120", "$5K", "shared budget"} {
+		if strings.Contains(onceOut, forbidden) {
+			t.Errorf("--once report must not contain %q when healthy:\n%s", forbidden, onceOut)
 		}
 	}
 
@@ -712,12 +715,134 @@ func TestPromptOnceAndDashboardRendering(t *testing.T) {
 				t.Errorf("TUI frame (%dx%d period=%s) missing %q", st.Width, st.Height, st.Period, want)
 			}
 		}
+		// Verify no Team/BU pool dollar rows appear in TUI frame when healthy.
+		for _, forbidden := range []string{"BU Pool", "Team Pool", "$380", "$4120", "$5K"} {
+			if strings.Contains(plain, forbidden) {
+				t.Errorf("TUI frame (%dx%d) must not disclose %q:\n%s", st.Width, st.Height, forbidden, plain)
+			}
+		}
 		// Verify no box border overflows the requested width.
 		for lineNo, line := range strings.Split(strings.TrimRight(frame, "\n"), "\n") {
 			if vw := visibleWidth(line); vw > st.Width {
 				t.Errorf("TUI frame (%dx%d) line %d overflowed width: visible=%d > %d\nline=%q", st.Width, st.Height, lineNo, vw, st.Width, line)
 			}
 		}
+	}
+
+	// 4. SharedPoolNotice rendering (non-dollar), redacted Team/BU JSON parsing, and --prompt maxPct/shared badge.
+	rawRedactedJSON := `{
+		"user":{"userId":"u1","email":"dev@acme.example","displayName":"Dev","teamName":"Core","buName":"Eng","orgName":"Acme","role":"developer"},
+		"currency":{"code":"USD","exchangeRateToUsd":1},
+		"limits":{
+			"daily":{"scope":"user_daily","label":"Daily Personal","spendUsd":14.2,"limitUsd":25,"uncapped":false,"utilizationPct":56.8,"remainingPct":43.2,"status":"healthy","resetAtIso":"2026-12-19T00:00:00Z","downgradePct":90,"hardStopPct":100},
+			"monthly":{"scope":"user_monthly","label":"Monthly Personal","spendUsd":42.0,"limitUsd":200,"uncapped":false,"utilizationPct":21.0,"remainingPct":79.0,"status":"healthy","resetAtIso":"2027-01-01T00:00:00Z","downgradePct":90,"hardStopPct":100}
+		},
+		"sharedPoolNotice":{"scope":"team","scopeName":"Core","state":"downgraded","downgradeModelName":"Gemini 4 Hydrogen"},
+		"windows":{"today":{"totalTokens":50000,"spendUsd":14.2,"requestCount":8},"month":{"totalTokens":200000,"spendUsd":42.0,"requestCount":40},"rolling14d":{"totalTokens":180000,"spendUsd":38.0,"requestCount":34}},
+		"syncedAt":"2026-12-18T05:00:00Z"
+	}`
+	var parsedRedacted BrokerPersonalUsageResponse
+	if err := json.Unmarshal([]byte(rawRedactedJSON), &parsedRedacted); err != nil {
+		t.Fatalf("unmarshal redacted BrokerPersonalUsageResponse failed: %v", err)
+	}
+	if parsedRedacted.SharedPoolNotice == nil || parsedRedacted.SharedPoolNotice.State != "downgraded" ||
+		parsedRedacted.SharedPoolNotice.DowngradeModelName != "Gemini 4 Hydrogen" {
+		t.Fatalf("unexpected SharedPoolNotice: %+v", parsedRedacted.SharedPoolNotice)
+	}
+	if parsedRedacted.Limits.TeamMonthly != nil || parsedRedacted.Limits.BUMonthly != nil {
+		t.Fatalf("expected omitted TeamMonthly/BUMonthly to parse cleanly as nil")
+	}
+
+	sharedDowngradeSnap := &LocalUsageResponse{
+		OK:           true,
+		Source:       "cloud+local",
+		Cloud:        &parsedRedacted,
+		LocalSession: LocalSessionUsage{LastBudgetAction: "allowed"},
+	}
+	if got := formatPromptString(sharedDowngradeSnap); got != "AGY DOWNGRADED" {
+		t.Fatalf("expected AGY DOWNGRADED for active sharedPoolNotice, got %q", got)
+	}
+	sharedOnce := renderOnceReport(sharedDowngradeSnap, tuiRenderState{
+		Width:   88,
+		Period:  periodToday,
+		NoColor: true,
+		Now:     fixedNow,
+	})
+	if !strings.Contains(sharedOnce, "Note: Team shared budget is in Economy mode — frontier calls route to Gemini 4 Hydrogen until reset.") {
+		t.Errorf("--once missing shared pool downgrade notice:\n%s", sharedOnce)
+	}
+	if strings.Contains(sharedOnce, "Team Pool") || strings.Contains(sharedOnce, "BU Pool") {
+		t.Errorf("--once must not render Team Pool or BU Pool:\n%s", sharedOnce)
+	}
+	sharedTui := renderDashboardFrame(sharedDowngradeSnap, tuiRenderState{
+		Width:   100,
+		Height:  30,
+		Period:  periodToday,
+		NoColor: true,
+		Now:     fixedNow,
+	})
+	if !strings.Contains(sharedTui, "Note: Team shared budget") {
+		t.Errorf("TUI frame missing shared pool notice:\n%s", sharedTui)
+	}
+	for lineNo, line := range strings.Split(strings.TrimRight(sharedTui, "\n"), "\n") {
+		if vw := visibleWidth(line); vw > 100 {
+			t.Errorf("sharedNotice TUI line %d overflowed width 100: visible=%d line=%q", lineNo, vw, line)
+		}
+	}
+
+	// Blocked sharedPoolNotice fallback via TeamMonthly.Status="blocked" (without leaking dollar figures)
+	blockedPoolCloud := *sample
+	blockedPoolCloud.Limits.TeamMonthly = &BrokerUsageLimitScope{
+		Scope:          "team_monthly",
+		Label:          "Team Pool",
+		SpendUsd:       1000,
+		LimitUsd:       floatPtr(1000),
+		UtilizationPct: 100,
+		Status:         "blocked",
+	}
+	blockedPoolSnap := &LocalUsageResponse{
+		OK:           true,
+		Source:       "cloud+local",
+		Cloud:        &blockedPoolCloud,
+		LocalSession: LocalSessionUsage{LastBudgetAction: "allowed"},
+	}
+	if got := formatPromptString(blockedPoolSnap); got != "AGY BLOCKED" {
+		t.Fatalf("expected AGY BLOCKED for blocked team pool fallback, got %q", got)
+	}
+	blockedOnce := renderOnceReport(blockedPoolSnap, tuiRenderState{
+		Width:   88,
+		Period:  periodToday,
+		NoColor: true,
+		Now:     fixedNow,
+	})
+	if !strings.Contains(blockedOnce, "Note: Team shared budget reached its limit — ask your manager for a top-up.") {
+		t.Errorf("--once missing blocked shared pool notice:\n%s", blockedOnce)
+	}
+	if strings.Contains(blockedOnce, "$1000") || strings.Contains(blockedOnce, "$1K") {
+		t.Errorf("--once leaked blocked team pool dollar amount:\n%s", blockedOnce)
+	}
+
+	// Personal daily limit maxPct triggers DOWNGRADED in --prompt even when monthly is low.
+	dailyHighCloud := *sample
+	dailyHighCloud.Limits.Daily = &BrokerUsageLimitScope{
+		Scope:          "user_daily",
+		Label:          "Daily Personal",
+		SpendUsd:       23.5,
+		LimitUsd:       floatPtr(25),
+		UtilizationPct: 94.0,
+		RemainingPct:   6.0,
+		Status:         "downgraded",
+		DowngradePct:   90,
+		HardStopPct:    100,
+	}
+	dailyHighSnap := &LocalUsageResponse{
+		OK:           true,
+		Source:       "cloud+local",
+		Cloud:        &dailyHighCloud,
+		LocalSession: LocalSessionUsage{LastBudgetAction: "allowed"},
+	}
+	if got := formatPromptString(dailyHighSnap); got != "AGY 94% DOWNGRADED" {
+		t.Fatalf("expected AGY 94%% DOWNGRADED for personal daily limit, got %q", got)
 	}
 
 	// Local-only mode renders cleanly without panicking.

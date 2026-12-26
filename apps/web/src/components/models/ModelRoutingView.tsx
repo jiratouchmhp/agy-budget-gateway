@@ -1,0 +1,1309 @@
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  NO_DOWNGRADE_SENTINEL,
+  isModelSelectableForRouting,
+  type ModelCatalogEntry,
+  type ModelProvider,
+  type ModelRoutingRulesResponse,
+  type ModelTier,
+  type ModelWireProtocol,
+  type UpdateModelRoutingRulesInput,
+} from '@agy/shared';
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowRightLeft,
+  ArrowUp,
+  Check,
+  Layers,
+  RotateCcw,
+  Route,
+  SlidersHorizontal,
+  Sparkles,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { getModels } from '../../api/client';
+import { getModelRoutingRules, updateModelRoutingRules } from '../../api/modelRouting';
+import { Link } from '../../router';
+import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
+import { formatProviderLabel, formatTierLabel, pluralize } from '../../utils/format';
+import { ModelVendorIcon } from '../icons/BrandIcons';
+import { ReadOnlyNotice, ToggleSwitch, useUnsavedChangesGuard } from '../settings/SettingsShared';
+import { useToast } from '../ToastProvider';
+import { Card, Grid } from '../ui/Card';
+import { Chip } from '../ui/Chip';
+import { EmptyArt } from '../ui/EmptyArt';
+import { VendorMark } from '../ui/Face';
+import { LoadError, Skeleton } from '../ui/Page';
+import { Table, Th } from '../ui/Table';
+import { shortRate, wireProtocolOf } from './catalog/modelText';
+
+export interface RoutingModelInfo {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  enabled: boolean;
+  selectable: boolean;
+  wireProtocol: ModelWireProtocol;
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+}
+
+export interface ModelOverrideDraft {
+  /** `null` = follow global default, `'__none__'` = never downgrade, or explicit model ID. */
+  downgradeTargetModelId: string | null;
+  /** Empty = follow global error failover chain; non-empty = per-model ordered failover chain. */
+  fallbackModelIds: string[];
+}
+
+export interface RoutingDraft {
+  autoDowngradeEnabled: boolean;
+  defaultDowngradeModelId: string | null;
+  defaultFallbackModelIds: string[];
+  overrides: Record<string, ModelOverrideDraft>;
+}
+
+export interface EffectiveDowngradeResolution {
+  targetId: string | null;
+  source: 'off' | 'never' | 'custom' | 'global' | 'economy_floor' | 'protocol_mismatch';
+  savingsPct: number | null;
+}
+
+export interface EffectiveFailoverResolution {
+  chain: string[];
+  isCustom: boolean;
+}
+
+const TIER_RANK_CHEAPEST: Record<ModelTier, number> = {
+  flash_lite: 0,
+  flash: 1,
+  pro: 2,
+  frontier: 3,
+};
+
+const TIER_RANK_RECOMMENDED_FAILOVER: Record<ModelTier, number> = {
+  pro: 0,
+  flash: 1,
+  flash_lite: 2,
+  frontier: 3,
+};
+
+const iconBtn =
+  'grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-card text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-35 sm:size-7';
+
+function inferWireProtocol(provider: ModelProvider): ModelWireProtocol {
+  if (provider === 'google') return 'genai';
+  return provider === 'anthropic' ? 'anthropic' : 'openai';
+}
+
+/**
+ * Matches gateway `_is_wire_protocol_compatible`:
+ * - Native Google (`genai`) requires a `genai` target
+ * - Native Anthropic (`anthropic`) requires an `anthropic` target
+ * - OpenAI-compatible (`openai`) translates across providers via LiteLLM
+ */
+export function isWireProtocolCompatible(
+  sourceProto: ModelWireProtocol | null | undefined,
+  targetProto: ModelWireProtocol | null | undefined,
+): boolean {
+  if (!sourceProto || !targetProto || sourceProto === targetProto) return true;
+  if (sourceProto === 'openai') return true;
+  if (sourceProto === 'genai') return targetProto === 'genai';
+  if (sourceProto === 'anthropic') return targetProto === 'anthropic';
+  return sourceProto === targetProto;
+}
+
+export function normalizeRoutingModels(
+  rules: ModelRoutingRulesResponse,
+  catalogModels: readonly ModelCatalogEntry[] = [],
+): RoutingModelInfo[] {
+  const catalogById = new Map(catalogModels.map((m) => [m.modelId, m]));
+  const seen = new Set<string>();
+  const out: RoutingModelInfo[] = [];
+
+  for (const item of rules.items) {
+    seen.add(item.modelId);
+    const cat = catalogById.get(item.modelId);
+    const provider: ModelProvider = cat?.provider ?? item.provider ?? 'google';
+    const tier: ModelTier = cat?.tier ?? item.tier ?? 'pro';
+    const enabled = cat ? cat.enabled : item.enabled !== false;
+    const selectable = cat ? isModelSelectableForRouting(cat) : enabled;
+    out.push({
+      modelId: item.modelId,
+      displayName: cat?.displayName ?? item.displayName ?? item.modelId,
+      provider,
+      tier,
+      enabled,
+      selectable,
+      wireProtocol: cat ? wireProtocolOf(cat) : inferWireProtocol(provider),
+      inputUsdPer1m: cat?.inputUsdPer1m ?? item.inputUsdPer1m ?? 0,
+      outputUsdPer1m: cat?.outputUsdPer1m ?? item.outputUsdPer1m ?? 0,
+    });
+  }
+
+  for (const cat of catalogModels) {
+    if (seen.has(cat.modelId) || !isModelSelectableForRouting(cat)) continue;
+    out.push({
+      modelId: cat.modelId,
+      displayName: cat.displayName,
+      provider: cat.provider,
+      tier: cat.tier,
+      enabled: cat.enabled,
+      selectable: true,
+      wireProtocol: wireProtocolOf(cat),
+      inputUsdPer1m: cat.inputUsdPer1m,
+      outputUsdPer1m: cat.outputUsdPer1m,
+    });
+  }
+
+  return out.sort(
+    (a, b) =>
+      TIER_RANK_CHEAPEST[b.tier] - TIER_RANK_CHEAPEST[a.tier] ||
+      b.outputUsdPer1m - a.outputUsdPer1m ||
+      a.displayName.localeCompare(b.displayName),
+  );
+}
+
+export function createRoutingDraft(
+  rules: ModelRoutingRulesResponse,
+  models?: readonly RoutingModelInfo[],
+): RoutingDraft {
+  const overrides: Record<string, ModelOverrideDraft> = {};
+  for (const item of rules.items) {
+    overrides[item.modelId] = {
+      downgradeTargetModelId: item.downgradeTargetModelId ?? null,
+      fallbackModelIds: (item.fallbackModelIds ?? []).filter((id) => id !== item.modelId),
+    };
+  }
+  if (models) {
+    for (const m of models) {
+      if (!overrides[m.modelId]) {
+        overrides[m.modelId] = { downgradeTargetModelId: null, fallbackModelIds: [] };
+      }
+    }
+  }
+  return {
+    autoDowngradeEnabled: rules.autoDowngradeEnabled,
+    defaultDowngradeModelId: rules.defaultDowngradeModelId ?? null,
+    defaultFallbackModelIds: [...(rules.defaultFallbackModelIds ?? [])],
+    overrides,
+  };
+}
+
+/** Picks the lowest-cost active Flash or Flash-Lite model (falling back to cheapest active model). */
+export function pickCheapestFlashModelId(models: readonly RoutingModelInfo[]): string | null {
+  const eligible = models.filter((m) => m.selectable);
+  if (eligible.length === 0) return null;
+  const compare = (a: RoutingModelInfo, b: RoutingModelInfo) =>
+    a.outputUsdPer1m - b.outputUsdPer1m ||
+    a.inputUsdPer1m - b.inputUsdPer1m ||
+    TIER_RANK_CHEAPEST[a.tier] - TIER_RANK_CHEAPEST[b.tier] ||
+    a.modelId.localeCompare(b.modelId);
+  const flashModels = eligible.filter((m) => m.tier === 'flash_lite' || m.tier === 'flash');
+  const pool = flashModels.length > 0 ? flashModels : eligible;
+  return [...pool].sort(compare)[0]?.modelId ?? null;
+}
+
+/** Populates up to 3 active routable models ordered balanced (Pro) -> economy (Flash -> Flash-Lite). */
+export function buildRecommendedFailoverChain(models: readonly RoutingModelInfo[]): string[] {
+  const eligible = models.filter((m) => m.selectable);
+  if (eligible.length === 0) return [];
+
+  const sorted = [...eligible].sort(
+    (a, b) =>
+      TIER_RANK_RECOMMENDED_FAILOVER[a.tier] - TIER_RANK_RECOMMENDED_FAILOVER[b.tier] ||
+      a.outputUsdPer1m - b.outputUsdPer1m ||
+      a.inputUsdPer1m - b.inputUsdPer1m ||
+      a.modelId.localeCompare(b.modelId),
+  );
+
+  // Prefer one representative per tier first (Pro -> Flash -> Flash-Lite) for clean tier stepping.
+  const picked: string[] = [];
+  for (const tier of ['pro', 'flash', 'flash_lite'] as const) {
+    const match = sorted.find((m) => m.tier === tier && !picked.includes(m.modelId));
+    if (match) {
+      picked.push(match.modelId);
+    }
+    if (picked.length >= 3) return picked;
+  }
+
+  // Fill remaining slots up to 3 in balanced -> economy order.
+  for (const m of sorted) {
+    if (picked.length >= 3) break;
+    if (!picked.includes(m.modelId)) {
+      picked.push(m.modelId);
+    }
+  }
+  return picked;
+}
+
+/**
+ * Returns positive % savings when `target` is strictly cheaper than `source`
+ * (mirroring the gateway's cost-direction safety guard). Returns `null` when
+ * `target` is equal or more expensive.
+ */
+export function computeCostSavingsPct(
+  source: Pick<RoutingModelInfo, 'inputUsdPer1m' | 'outputUsdPer1m'>,
+  target: Pick<RoutingModelInfo, 'inputUsdPer1m' | 'outputUsdPer1m'>,
+): number | null {
+  if (target.outputUsdPer1m > source.outputUsdPer1m) return null;
+  if (target.outputUsdPer1m === source.outputUsdPer1m) {
+    if (target.inputUsdPer1m >= source.inputUsdPer1m) return null;
+    if (source.inputUsdPer1m <= 0) return null;
+    return Math.max(
+      1,
+      Math.min(99, Math.round(((source.inputUsdPer1m - target.inputUsdPer1m) / source.inputUsdPer1m) * 100)),
+    );
+  }
+  if (source.outputUsdPer1m <= 0) return null;
+  return Math.max(
+    1,
+    Math.min(99, Math.round(((source.outputUsdPer1m - target.outputUsdPer1m) / source.outputUsdPer1m) * 100)),
+  );
+}
+
+export function compatibleTargetModels(
+  source: RoutingModelInfo,
+  allModels: readonly RoutingModelInfo[],
+): RoutingModelInfo[] {
+  return allModels.filter(
+    (m) =>
+      m.selectable &&
+      m.modelId !== source.modelId &&
+      isWireProtocolCompatible(source.wireProtocol, m.wireProtocol),
+  );
+}
+
+export function resolveEffectiveDowngradeForRow(
+  model: RoutingModelInfo,
+  draft: RoutingDraft,
+  modelById: ReadonlyMap<string, RoutingModelInfo>,
+): EffectiveDowngradeResolution {
+  if (!draft.autoDowngradeEnabled) {
+    return { targetId: null, source: 'off', savingsPct: null };
+  }
+  const override = draft.overrides[model.modelId]?.downgradeTargetModelId ?? null;
+  if (override === NO_DOWNGRADE_SENTINEL) {
+    return { targetId: null, source: 'never', savingsPct: null };
+  }
+  const candidateId = override ?? draft.defaultDowngradeModelId;
+  if (!candidateId || candidateId === model.modelId) {
+    return { targetId: null, source: 'economy_floor', savingsPct: null };
+  }
+  const target = modelById.get(candidateId);
+  if (!target) {
+    return { targetId: candidateId, source: override ? 'custom' : 'global', savingsPct: null };
+  }
+  const savingsPct = computeCostSavingsPct(model, target);
+  if (savingsPct === null) {
+    return { targetId: null, source: 'economy_floor', savingsPct: null };
+  }
+  if (!isWireProtocolCompatible(model.wireProtocol, target.wireProtocol)) {
+    return { targetId: null, source: 'protocol_mismatch', savingsPct: null };
+  }
+  return { targetId: candidateId, source: override ? 'custom' : 'global', savingsPct };
+}
+
+export function resolveEffectiveFailoverForRow(
+  model: RoutingModelInfo,
+  draft: RoutingDraft,
+): EffectiveFailoverResolution {
+  const custom = (draft.overrides[model.modelId]?.fallbackModelIds ?? []).filter(
+    (id) => id !== model.modelId,
+  );
+  if (custom.length > 0) {
+    return { chain: custom, isCustom: true };
+  }
+  return {
+    chain: draft.defaultFallbackModelIds.filter((id) => id !== model.modelId),
+    isCustom: false,
+  };
+}
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+export function countPendingRoutingChanges(saved: RoutingDraft, draft: RoutingDraft): number {
+  let count = 0;
+  if (draft.autoDowngradeEnabled !== saved.autoDowngradeEnabled) count += 1;
+  if ((draft.defaultDowngradeModelId ?? null) !== (saved.defaultDowngradeModelId ?? null)) count += 1;
+  if (!sameList(draft.defaultFallbackModelIds, saved.defaultFallbackModelIds)) count += 1;
+
+  const ids = new Set([...Object.keys(saved.overrides), ...Object.keys(draft.overrides)]);
+  for (const id of ids) {
+    const prev = saved.overrides[id] ?? { downgradeTargetModelId: null, fallbackModelIds: [] };
+    const next = draft.overrides[id] ?? { downgradeTargetModelId: null, fallbackModelIds: [] };
+    if (
+      (prev.downgradeTargetModelId ?? null) !== (next.downgradeTargetModelId ?? null) ||
+      !sameList(prev.fallbackModelIds, next.fallbackModelIds)
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function buildRoutingUpdatePayload(
+  saved: RoutingDraft,
+  draft: RoutingDraft,
+): UpdateModelRoutingRulesInput {
+  const overrides: NonNullable<UpdateModelRoutingRulesInput['overrides']> = [];
+  const ids = new Set([...Object.keys(saved.overrides), ...Object.keys(draft.overrides)]);
+  for (const modelId of ids) {
+    const prev = saved.overrides[modelId] ?? { downgradeTargetModelId: null, fallbackModelIds: [] };
+    const next = draft.overrides[modelId] ?? { downgradeTargetModelId: null, fallbackModelIds: [] };
+    const dgChanged = (prev.downgradeTargetModelId ?? null) !== (next.downgradeTargetModelId ?? null);
+    const fbChanged = !sameList(prev.fallbackModelIds, next.fallbackModelIds);
+    if (dgChanged || fbChanged) {
+      overrides.push({
+        modelId,
+        downgradeTargetModelId: next.downgradeTargetModelId ?? null,
+        fallbackModelIds: [...next.fallbackModelIds],
+      });
+    }
+  }
+  return {
+    autoDowngradeEnabled: draft.autoDowngradeEnabled,
+    defaultDowngradeModelId: draft.defaultDowngradeModelId ?? null,
+    defaultFallbackModelIds: [...draft.defaultFallbackModelIds],
+    ...(overrides.length > 0 ? { overrides } : {}),
+  };
+}
+
+function modelPriceSummary(m: Pick<RoutingModelInfo, 'inputUsdPer1m' | 'outputUsdPer1m'>): string {
+  return `${shortRate(m.inputUsdPer1m)} / ${shortRate(m.outputUsdPer1m)}`;
+}
+
+export interface ModelRoutingViewProps {
+  /** Optional preloaded routing rules (useful for SSR and unit testing). */
+  initialRules?: ModelRoutingRulesResponse | null;
+  /** Optional preloaded catalog models (useful for SSR and unit testing). */
+  initialModels?: readonly ModelCatalogEntry[];
+  /** Optional pre-populated draft state (useful for SSR testing of dirty state). */
+  initialDraft?: RoutingDraft | null;
+  /** Optional expanded failover editor row ID for initial state inspection. */
+  initialEditingFailoverId?: string | null;
+}
+
+/** Unified global budget auto-downgrade, global error failover chain, and per-model routing overrides. */
+export function ModelRoutingView({
+  initialRules = null,
+  initialModels,
+  initialDraft = null,
+  initialEditingFailoverId = null,
+}: ModelRoutingViewProps) {
+  const { can, capabilities, role } = useSession();
+  const { pushToast } = useToast();
+  const canEdit = can.canManageModelsAndVault || (!role && capabilities.authMode === 'dev_open');
+
+  const [rules, setRules] = useState<ModelRoutingRulesResponse | null>(initialRules);
+  const [catalogModels, setCatalogModels] = useState<readonly ModelCatalogEntry[]>(initialModels ?? []);
+  const [loading, setLoading] = useState<boolean>(initialRules === null);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [editingFailoverId, setEditingFailoverId] = useState<string | null>(initialEditingFailoverId);
+
+  const initialNormalizedModels = useMemo(
+    () => (initialRules ? normalizeRoutingModels(initialRules, initialModels ?? []) : []),
+    [initialRules, initialModels],
+  );
+  const [savedDraft, setSavedDraft] = useState<RoutingDraft>(() =>
+    initialRules
+      ? createRoutingDraft(initialRules, initialNormalizedModels)
+      : {
+          autoDowngradeEnabled: true,
+          defaultDowngradeModelId: null,
+          defaultFallbackModelIds: [],
+          overrides: {},
+        },
+  );
+  const [draft, setDraft] = useState<RoutingDraft>(() => initialDraft ?? savedDraft);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [rulesRes, modelsRes] = await Promise.all([
+        getModelRoutingRules(),
+        getModels().catch(() => [] as ModelCatalogEntry[]),
+      ]);
+      const normalized = normalizeRoutingModels(rulesRes, modelsRes);
+      const nextDraft = createRoutingDraft(rulesRes, normalized);
+      setRules(rulesRes);
+      setCatalogModels(modelsRes);
+      setSavedDraft(nextDraft);
+      setDraft(nextDraft);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initialRules !== null) return;
+    void load();
+  }, [initialRules, load]);
+
+  const models = useMemo(
+    () => (rules ? normalizeRoutingModels(rules, catalogModels) : []),
+    [rules, catalogModels],
+  );
+  const routableModels = useMemo(() => models.filter((m) => m.selectable), [models]);
+  const modelById = useMemo(() => new Map(models.map((m) => [m.modelId, m])), [models]);
+
+  const pendingChangesCount = useMemo(
+    () => countPendingRoutingChanges(savedDraft, draft),
+    [savedDraft, draft],
+  );
+  const dirty = pendingChangesCount > 0;
+  useUnsavedChangesGuard(canEdit && dirty);
+
+  const thresholdPct = rules?.downgradeThresholdPct ?? 90;
+  const selectedGlobalDowngrade = draft.defaultDowngradeModelId
+    ? (modelById.get(draft.defaultDowngradeModelId) ?? null)
+    : null;
+  const globalDowngradeLabel = selectedGlobalDowngrade
+    ? selectedGlobalDowngrade.displayName
+    : draft.defaultDowngradeModelId ?? 'Cheapest economy';
+
+  const customOverrideCount = useMemo(
+    () =>
+      routableModels.filter((m) => {
+        const ov = draft.overrides[m.modelId];
+        return Boolean(ov?.downgradeTargetModelId || (ov?.fallbackModelIds.length ?? 0) > 0);
+      }).length,
+    [routableModels, draft.overrides],
+  );
+
+  const updateOverride = useCallback(
+    (modelId: string, patch: Partial<ModelOverrideDraft>) => {
+      setDraft((prev) => {
+        const current = prev.overrides[modelId] ?? { downgradeTargetModelId: null, fallbackModelIds: [] };
+        return {
+          ...prev,
+          overrides: {
+            ...prev.overrides,
+            [modelId]: { ...current, ...patch },
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const moveGlobalFallback = (from: number, to: number) => {
+    setDraft((prev) => {
+      const next = [...prev.defaultFallbackModelIds];
+      [next[from], next[to]] = [next[to], next[from]];
+      return { ...prev, defaultFallbackModelIds: next };
+    });
+  };
+
+  const handleAutoPickFlash = () => {
+    const cheapestId = pickCheapestFlashModelId(routableModels);
+    if (!cheapestId) return;
+    setDraft((prev) => ({
+      ...prev,
+      autoDowngradeEnabled: true,
+      defaultDowngradeModelId: cheapestId,
+    }));
+  };
+
+  const handleAutoFillFailover = () => {
+    const recommended = buildRecommendedFailoverChain(routableModels);
+    if (recommended.length === 0) return;
+    setDraft((prev) => ({
+      ...prev,
+      defaultFallbackModelIds: recommended,
+    }));
+  };
+
+  const handleDiscard = () => {
+    setDraft(savedDraft);
+    setEditingFailoverId(null);
+  };
+
+  const handleSave = async () => {
+    if (!canEdit || !dirty) return;
+    setSaving(true);
+    try {
+      const payload = buildRoutingUpdatePayload(savedDraft, draft);
+      const updated = await updateModelRoutingRules(payload);
+      const normalized = normalizeRoutingModels(updated, catalogModels);
+      const nextSaved = createRoutingDraft(updated, normalized);
+      setRules(updated);
+      setSavedDraft(nextSaved);
+      setDraft(nextSaved);
+      setEditingFailoverId(null);
+      pushToast({
+        variant: 'success',
+        title: 'Routing rules saved',
+        description: 'Global downgrade and failover changes take effect within 15 seconds.',
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not save routing rules',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading && !rules) {
+    return (
+      <div className="space-y-[18px]" data-testid="model-routing-loading">
+        <Grid>
+          <Skeleton className="h-[268px] rounded-2xl [--span:6]" />
+          <Skeleton className="h-[268px] rounded-2xl [--span:6]" />
+        </Grid>
+        <Skeleton className="h-[380px] rounded-2xl" />
+      </div>
+    );
+  }
+
+  if (error && !rules) {
+    return <LoadError what="Routing & fallbacks" detail={error} onRetry={() => void load()} />;
+  }
+
+  const availableGlobalFailoverChoices = routableModels.filter(
+    (m) => !draft.defaultFallbackModelIds.includes(m.modelId),
+  );
+
+  return (
+    <div className="space-y-[18px] pb-6" data-testid="model-routing-view">
+      {!canEdit ? (
+        <ReadOnlyNotice message="Read-only view. Organization admins can change routing and failover rules." />
+      ) : null}
+
+      <Grid>
+        {/* Card 1 — Budget auto-downgrade */}
+        <Card
+          span={6}
+          wide
+          icon={ArrowRightLeft}
+          tone="blue"
+          title="Budget auto-downgrade"
+          testId="routing-downgrade-card"
+          action={
+            <div className="flex items-center gap-2">
+              <Link
+                to={{ page: 'guardrails' }}
+                data-testid="routing-threshold-link"
+                className="inline-flex h-[24px] items-center rounded-full bg-accent-subtle px-2.5 text-caption font-semibold text-plot transition-colors hover:bg-blue-1"
+              >
+                At {thresholdPct}% cap
+              </Link>
+              {canEdit ? (
+                <div className="flex items-center gap-1.5">
+                  <ToggleSwitch
+                    id="routing-auto-downgrade-toggle"
+                    testId="routing-auto-downgrade-toggle"
+                    label="Enable budget auto-downgrade"
+                    checked={draft.autoDowngradeEnabled}
+                    onChange={(autoDowngradeEnabled) =>
+                      setDraft((prev) => ({ ...prev, autoDowngradeEnabled }))
+                    }
+                  />
+                  <span className="text-caption font-medium text-mid">
+                    {draft.autoDowngradeEnabled ? 'On' : 'Off'}
+                  </span>
+                </div>
+              ) : (
+                <Chip tone={draft.autoDowngradeEnabled ? 'good' : 'plain'}>
+                  {draft.autoDowngradeEnabled ? 'On' : 'Off'}
+                </Chip>
+              )}
+            </div>
+          }
+        >
+          <div className="space-y-4">
+            {/* Visual 3-step pill flow */}
+            <div
+              data-testid="routing-downgrade-flow"
+              className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-paper px-3.5 py-3"
+            >
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-card px-2.5 py-1 text-small font-medium text-ink">
+                Frontier / Pro model
+              </span>
+              <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+              <span
+                className={cn(
+                  'inline-flex items-center rounded-full px-2.5 py-1 font-mono-tabular text-caption font-semibold',
+                  draft.autoDowngradeEnabled
+                    ? 'bg-warn-soft text-warn'
+                    : 'bg-well text-muted',
+                )}
+              >
+                {thresholdPct}% cap
+              </span>
+              <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+              {draft.autoDowngradeEnabled ? (
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-subtle px-2.5 py-1 text-small font-semibold text-plot">
+                  {selectedGlobalDowngrade ? (
+                    <ModelVendorIcon
+                      provider={selectedGlobalDowngrade.provider}
+                      modelId={selectedGlobalDowngrade.modelId}
+                      size={14}
+                    />
+                  ) : null}
+                  <span>{globalDowngradeLabel}</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center rounded-lg border border-line bg-well px-2.5 py-1 text-small font-medium text-muted">
+                  Stays on requested model
+                </span>
+              )}
+            </div>
+
+            {/* Global target selector + 1-click Auto-pick */}
+            <div className="space-y-2">
+              <label htmlFor="routing-global-downgrade-select" className="ledger-label">
+                Global economy target
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  id="routing-global-downgrade-select"
+                  data-testid="routing-global-downgrade-select"
+                  disabled={!canEdit || !draft.autoDowngradeEnabled}
+                  value={draft.defaultDowngradeModelId ?? ''}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      defaultDowngradeModelId: e.target.value || null,
+                    }))
+                  }
+                  className="ledger-input min-w-[200px] flex-1"
+                >
+                  <option value="">Cheapest economy model (auto)</option>
+                  {draft.defaultDowngradeModelId &&
+                  !routableModels.some((m) => m.modelId === draft.defaultDowngradeModelId) ? (
+                    <option value={draft.defaultDowngradeModelId}>
+                      {modelById.get(draft.defaultDowngradeModelId)?.displayName ??
+                        draft.defaultDowngradeModelId}
+                    </option>
+                  ) : null}
+                  {routableModels.map((m) => (
+                    <option key={m.modelId} value={m.modelId}>
+                      {m.displayName} · {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
+                    </option>
+                  ))}
+                </select>
+                {canEdit ? (
+                  <button
+                    type="button"
+                    data-testid="btn-auto-pick-flash"
+                    disabled={routableModels.length === 0}
+                    onClick={handleAutoPickFlash}
+                    className="ledger-btn-secondary shrink-0"
+                  >
+                    <Sparkles className="size-3.5 text-plot" aria-hidden="true" />
+                    Auto-pick cheapest Flash
+                  </button>
+                ) : null}
+              </div>
+              <p className="text-caption text-muted">
+                Applies to every active model unless customized below. Economy models stay as-is.
+              </p>
+            </div>
+          </div>
+        </Card>
+
+        {/* Card 2 — Error failover chain */}
+        <Card
+          span={6}
+          wide
+          icon={Route}
+          tone="blue"
+          title="Error failover chain"
+          testId="routing-failover-card"
+          action={
+            canEdit ? (
+              <button
+                type="button"
+                data-testid="btn-auto-fill-failover"
+                disabled={routableModels.length === 0}
+                onClick={handleAutoFillFailover}
+                className="ledger-btn-secondary ledger-btn-sm"
+              >
+                <Wand2 className="size-3.5 text-plot" aria-hidden="true" />
+                Auto-fill recommended
+              </button>
+            ) : null
+          }
+        >
+          <div className="flex flex-1 flex-col justify-between gap-3.5">
+            {/* Visual pill flow preview */}
+            <div
+              data-testid="routing-failover-flow"
+              className="flex flex-wrap items-center gap-1.5 rounded-xl border border-line bg-paper px-3.5 py-2.5"
+            >
+              <span className="inline-flex items-center rounded-full bg-bad-soft px-2.5 py-0.5 text-caption font-semibold text-bad">
+                Model error / 429
+              </span>
+              {draft.defaultFallbackModelIds.length > 0 ? (
+                draft.defaultFallbackModelIds.map((id, index) => {
+                  const item = modelById.get(id);
+                  return (
+                    <Fragment key={id}>
+                      <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-card px-2 py-0.5 text-small font-medium text-ink">
+                        <span className="font-mono-tabular text-caption text-muted">{index + 1}.</span>
+                        <ModelVendorIcon
+                          provider={item?.provider ?? 'custom_openai'}
+                          modelId={id}
+                          size={13}
+                        />
+                        <span>{item?.displayName ?? id}</span>
+                      </span>
+                    </Fragment>
+                  );
+                })
+              ) : (
+                <>
+                  <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+                  <span className="text-small text-muted">No global backup models set</span>
+                </>
+              )}
+            </div>
+
+            {/* Ordered list of global backup models */}
+            {draft.defaultFallbackModelIds.length > 0 ? (
+              <ol
+                data-testid="routing-global-failover-list"
+                className="divide-y divide-line rounded-xl border border-line bg-card"
+              >
+                {draft.defaultFallbackModelIds.map((id, i) => {
+                  const m = modelById.get(id);
+                  const label = m?.displayName ?? id;
+                  return (
+                    <li
+                      key={id}
+                      data-testid={`global-failover-item-${id}`}
+                      className="flex items-center gap-2.5 px-3 py-2 text-small"
+                    >
+                      <span className="w-4 font-mono-tabular text-caption font-semibold text-muted">
+                        {i + 1}
+                      </span>
+                      <VendorMark provider={m?.provider ?? 'custom_openai'} size={24} />
+                      <span className="min-w-0 flex-1 truncate font-medium text-ink">{label}</span>
+                      {m ? (
+                        <span className="hidden font-mono-tabular text-caption text-muted sm:inline">
+                          {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
+                        </span>
+                      ) : null}
+                      {canEdit ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            aria-label={`Move ${label} up`}
+                            disabled={i === 0}
+                            onClick={() => moveGlobalFallback(i, i - 1)}
+                            className={iconBtn}
+                          >
+                            <ArrowUp className="size-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Move ${label} down`}
+                            disabled={i === draft.defaultFallbackModelIds.length - 1}
+                            onClick={() => moveGlobalFallback(i, i + 1)}
+                            className={iconBtn}
+                          >
+                            <ArrowDown className="size-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${label}`}
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                defaultFallbackModelIds: prev.defaultFallbackModelIds.filter(
+                                  (x) => x !== id,
+                                ),
+                              }))
+                            }
+                            className={`${iconBtn} hover:border-status-blocked-border hover:bg-bad-soft hover:text-bad`}
+                          >
+                            <X className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ol>
+            ) : null}
+
+            {/* Add backup model dropdown + hint */}
+            <div className="space-y-1.5">
+              {canEdit && draft.defaultFallbackModelIds.length < 16 ? (
+                <select
+                  id="routing-add-global-fallback"
+                  data-testid="routing-add-global-fallback"
+                  aria-label="Add backup model"
+                  value=""
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    if (nextId && !draft.defaultFallbackModelIds.includes(nextId)) {
+                      setDraft((prev) => ({
+                        ...prev,
+                        defaultFallbackModelIds: [...prev.defaultFallbackModelIds, nextId],
+                      }));
+                    }
+                  }}
+                  className="ledger-input"
+                >
+                  <option value="">+ Add backup model…</option>
+                  {availableGlobalFailoverChoices.map((m) => (
+                    <option key={m.modelId} value={m.modelId}>
+                      {m.displayName} · {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <p className="text-caption text-muted">
+                Tried automatically in order when any model hits a rate limit or upstream error.
+              </p>
+            </div>
+          </div>
+        </Card>
+      </Grid>
+
+      {/* Bottom Full-Width Card — Active models routing overview */}
+      <Card
+        span={12}
+        flush
+        icon={Layers}
+        tone="blue"
+        title="Active models routing overview"
+        testId="routing-models-matrix-card"
+        action={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Chip tone="plain">{pluralize(routableModels.length, 'active model')}</Chip>
+            {customOverrideCount > 0 ? (
+              <Chip tone="blue">{pluralize(customOverrideCount, 'custom rule')}</Chip>
+            ) : (
+              <Chip tone="good">All following global</Chip>
+            )}
+          </div>
+        }
+      >
+        {routableModels.length === 0 ? (
+          <EmptyArt
+            size="sm"
+            scene="list"
+            title="No active models to route"
+            detail="Enable at least one verified model in the Catalog to configure routing and failover rules."
+          />
+        ) : (
+          <Table
+            bare
+            label="Active models routing overview"
+            minWidth={780}
+            testId="routing-models-table"
+          >
+            <thead>
+              <tr>
+                <Th>Model</Th>
+                <Th>Budget downgrade (at {thresholdPct}%)</Th>
+                <Th>Error failover (429 / 5xx)</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {routableModels.map((m) => {
+                const ov = draft.overrides[m.modelId] ?? {
+                  downgradeTargetModelId: null,
+                  fallbackModelIds: [],
+                };
+                const effectiveDg = resolveEffectiveDowngradeForRow(m, draft, modelById);
+                const effectiveFb = resolveEffectiveFailoverForRow(m, draft);
+                const compatible = compatibleTargetModels(m, routableModels);
+                const currentCustomDg =
+                  ov.downgradeTargetModelId && ov.downgradeTargetModelId !== NO_DOWNGRADE_SENTINEL
+                    ? ov.downgradeTargetModelId
+                    : null;
+                const missingCustomDg =
+                  currentCustomDg && !compatible.some((c) => c.modelId === currentCustomDg)
+                    ? currentCustomDg
+                    : null;
+                const isEditingFailover = editingFailoverId === m.modelId;
+                const availableRowBackups = compatible.filter(
+                  (c) => !ov.fallbackModelIds.includes(c.modelId),
+                );
+
+                const moveRowFallback = (from: number, to: number) => {
+                  const next = [...ov.fallbackModelIds];
+                  [next[from], next[to]] = [next[to], next[from]];
+                  updateOverride(m.modelId, { fallbackModelIds: next });
+                };
+
+                return (
+                  <Fragment key={m.modelId}>
+                    <tr data-testid={`routing-row-${m.modelId}`}>
+                      {/* Column 1: Model */}
+                      <td className="align-top">
+                        <div className="flex items-center gap-2.5">
+                          <VendorMark provider={m.provider} size={30} />
+                          <div className="min-w-0">
+                            <p className="text-body font-semibold whitespace-nowrap text-ink">
+                              {m.displayName}
+                            </p>
+                            <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-caption text-muted">
+                              <span>{formatProviderLabel(m.provider)}</span>
+                              <span>·</span>
+                              <span>{formatTierLabel(m.tier)}</span>
+                              <span>·</span>
+                              <span className="font-mono-tabular">
+                                {shortRate(m.outputUsdPer1m)}/1M out
+                              </span>
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+
+                      {/* Column 2: Budget downgrade */}
+                      <td className="align-top">
+                        <div className="space-y-1.5">
+                          {canEdit ? (
+                            <select
+                              aria-label={`Budget downgrade for ${m.displayName}`}
+                              data-testid={`row-downgrade-select-${m.modelId}`}
+                              value={ov.downgradeTargetModelId ?? ''}
+                              onChange={(e) =>
+                                updateOverride(m.modelId, {
+                                  downgradeTargetModelId: e.target.value || null,
+                                })
+                              }
+                              className="ledger-input w-full min-w-[260px] max-w-[330px]"
+                            >
+                              <option value="">
+                                Global default ({globalDowngradeLabel})
+                              </option>
+                              <option value={NO_DOWNGRADE_SENTINEL}>Never downgrade</option>
+                              {missingCustomDg ? (
+                                <option value={missingCustomDg}>
+                                  {modelById.get(missingCustomDg)?.displayName ?? missingCustomDg}
+                                </option>
+                              ) : null}
+                              {compatible.map((candidate) => {
+                                const pct = computeCostSavingsPct(m, candidate);
+                                return (
+                                  <option key={candidate.modelId} value={candidate.modelId}>
+                                    {candidate.displayName}
+                                    {pct !== null ? ` · Saves ${pct}%` : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          ) : (
+                            <p className="text-small font-medium text-ink">
+                              {ov.downgradeTargetModelId === NO_DOWNGRADE_SENTINEL
+                                ? 'Never downgrade'
+                                : ov.downgradeTargetModelId
+                                  ? (modelById.get(ov.downgradeTargetModelId)?.displayName ??
+                                    ov.downgradeTargetModelId)
+                                  : `Global (${globalDowngradeLabel})`}
+                            </p>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {effectiveDg.savingsPct !== null && effectiveDg.targetId ? (
+                              <span data-testid={`row-savings-chip-${m.modelId}`}>
+                                <Chip tone="good">Saves {effectiveDg.savingsPct}%</Chip>
+                              </span>
+                            ) : null}
+                            {effectiveDg.source === 'custom' && effectiveDg.targetId ? (
+                              <Chip tone="blue">Custom</Chip>
+                            ) : effectiveDg.source === 'global' && effectiveDg.targetId ? (
+                              <Chip tone="plain">
+                                → {modelById.get(effectiveDg.targetId)?.displayName ?? effectiveDg.targetId}
+                              </Chip>
+                            ) : effectiveDg.source === 'never' ? (
+                              <span className="text-caption text-muted">Always stays on model</span>
+                            ) : effectiveDg.source === 'off' ? (
+                              <span className="text-caption text-muted">Auto-downgrade is off</span>
+                            ) : effectiveDg.source === 'protocol_mismatch' ? (
+                              <span className="text-caption text-warn">
+                                Incompatible format — choose a matching target
+                              </span>
+                            ) : m.tier === 'flash' || m.tier === 'flash_lite' ? (
+                              <span className="text-caption text-muted">
+                                Economy model — stays as-is
+                              </span>
+                            ) : (
+                              <span className="text-caption text-muted">
+                                Already lower cost — stays as-is
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+
+                      {/* Column 3: Error failover (429 / 5xx) */}
+                      <td className="align-top">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span data-testid={`row-failover-source-${m.modelId}`}>
+                              <Chip tone={effectiveFb.isCustom ? 'blue' : 'plain'}>
+                                {effectiveFb.isCustom ? 'Custom' : 'Global'}
+                              </Chip>
+                            </span>
+                            {effectiveFb.chain.length > 0 ? (
+                              effectiveFb.chain.map((targetId, idx) => {
+                                const target = modelById.get(targetId);
+                                return (
+                                  <Fragment key={targetId}>
+                                    {idx > 0 ? (
+                                      <ArrowRight
+                                        className="size-3 shrink-0 text-muted"
+                                        aria-hidden="true"
+                                      />
+                                    ) : null}
+                                    <span className="inline-flex items-center gap-1 rounded-md border border-line bg-paper px-2 py-0.5 text-caption font-medium text-ink">
+                                      <ModelVendorIcon
+                                        provider={target?.provider ?? 'custom_openai'}
+                                        modelId={targetId}
+                                        size={12}
+                                      />
+                                      <span>{target?.displayName ?? targetId}</span>
+                                    </span>
+                                  </Fragment>
+                                );
+                              })
+                            ) : (
+                              <span className="text-caption text-muted">No backups</span>
+                            )}
+                          </div>
+
+                          {canEdit ? (
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {effectiveFb.isCustom ? (
+                                <button
+                                  type="button"
+                                  data-testid={`btn-reset-failover-${m.modelId}`}
+                                  onClick={() => {
+                                    updateOverride(m.modelId, { fallbackModelIds: [] });
+                                    if (isEditingFailover) setEditingFailoverId(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                >
+                                  <RotateCcw className="size-3" aria-hidden="true" />
+                                  Reset to global
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                data-testid={`btn-customize-failover-${m.modelId}`}
+                                aria-expanded={isEditingFailover}
+                                onClick={() =>
+                                  setEditingFailoverId(isEditingFailover ? null : m.modelId)
+                                }
+                                className={cn(
+                                  'ledger-btn-secondary ledger-btn-sm',
+                                  isEditingFailover && 'border-plot text-plot',
+                                )}
+                              >
+                                <SlidersHorizontal className="size-3" aria-hidden="true" />
+                                {isEditingFailover ? 'Done' : 'Customize'}
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+
+                    {/* Compact inline failover chain editor row */}
+                    {canEdit && isEditingFailover ? (
+                      <tr
+                        data-testid={`row-failover-editor-${m.modelId}`}
+                        className="bg-paper/80 hover:bg-paper/80"
+                      >
+                        <td colSpan={3} className="px-4 py-3">
+                          <div className="anim-fade space-y-2.5 rounded-xl border border-accent-border bg-card p-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-small font-semibold text-ink">
+                                Custom error failover chain for {m.displayName}
+                              </p>
+                              <div className="flex items-center gap-2">
+                                {ov.fallbackModelIds.length === 0 &&
+                                draft.defaultFallbackModelIds.some((id) => id !== m.modelId) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateOverride(m.modelId, {
+                                        fallbackModelIds: draft.defaultFallbackModelIds.filter(
+                                          (id) =>
+                                            id !== m.modelId &&
+                                            compatible.some((c) => c.modelId === id),
+                                        ),
+                                      })
+                                    }
+                                    className="ledger-btn-secondary ledger-btn-sm"
+                                  >
+                                    Copy global chain
+                                  </button>
+                                ) : null}
+                                {ov.fallbackModelIds.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateOverride(m.modelId, { fallbackModelIds: [] })
+                                    }
+                                    className="ledger-btn-secondary ledger-btn-sm"
+                                  >
+                                    <RotateCcw className="size-3" aria-hidden="true" />
+                                    Reset to global
+                                  </button>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            {ov.fallbackModelIds.length > 0 ? (
+                              <ol className="divide-y divide-line rounded-xl border border-line bg-paper">
+                                {ov.fallbackModelIds.map((targetId, idx) => {
+                                  const target = modelById.get(targetId);
+                                  const label = target?.displayName ?? targetId;
+                                  return (
+                                    <li
+                                      key={targetId}
+                                      className="flex items-center gap-2 px-3 py-1.5 text-small"
+                                    >
+                                      <span className="w-4 font-mono-tabular text-caption text-muted">
+                                        {idx + 1}
+                                      </span>
+                                      <VendorMark
+                                        provider={target?.provider ?? 'custom_openai'}
+                                        size={22}
+                                      />
+                                      <span className="min-w-0 flex-1 truncate font-medium text-ink">
+                                        {label}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        aria-label={`Move ${label} up`}
+                                        disabled={idx === 0}
+                                        onClick={() => moveRowFallback(idx, idx - 1)}
+                                        className={iconBtn}
+                                      >
+                                        <ArrowUp className="size-3.5" aria-hidden="true" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        aria-label={`Move ${label} down`}
+                                        disabled={idx === ov.fallbackModelIds.length - 1}
+                                        onClick={() => moveRowFallback(idx, idx + 1)}
+                                        className={iconBtn}
+                                      >
+                                        <ArrowDown className="size-3.5" aria-hidden="true" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove ${label}`}
+                                        onClick={() =>
+                                          updateOverride(m.modelId, {
+                                            fallbackModelIds: ov.fallbackModelIds.filter(
+                                              (x) => x !== targetId,
+                                            ),
+                                          })
+                                        }
+                                        className={`${iconBtn} hover:border-status-blocked-border hover:bg-bad-soft hover:text-bad`}
+                                      >
+                                        <X className="size-3.5" aria-hidden="true" />
+                                      </button>
+                                    </li>
+                                  );
+                                })}
+                              </ol>
+                            ) : (
+                              <p className="text-caption text-muted">
+                                Currently inheriting the global chain. Add a backup model below to
+                                override for {m.displayName}.
+                              </p>
+                            )}
+
+                            {ov.fallbackModelIds.length < 16 ? (
+                              <select
+                                aria-label={`Add backup model for ${m.displayName}`}
+                                data-testid={`row-add-failover-select-${m.modelId}`}
+                                value=""
+                                onChange={(e) => {
+                                  const nextId = e.target.value;
+                                  if (nextId && !ov.fallbackModelIds.includes(nextId)) {
+                                    updateOverride(m.modelId, {
+                                      fallbackModelIds: [...ov.fallbackModelIds, nextId],
+                                    });
+                                  }
+                                }}
+                                className="ledger-input max-w-md"
+                              >
+                                <option value="">+ Add backup model…</option>
+                                {availableRowBackups.map((candidate) => (
+                                  <option key={candidate.modelId} value={candidate.modelId}>
+                                    {candidate.displayName} · {formatTierLabel(candidate.tier)} ·{' '}
+                                    {modelPriceSummary(candidate)}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : null}
+                          </div>
+                        </td>
+                      </tr>
+                    ) : null}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </Table>
+        )}
+      </Card>
+
+      {/* Single Sticky Save Bar */}
+      {canEdit && dirty ? (
+        <div
+          data-testid="routing-sticky-save-bar"
+          role="region"
+          aria-label="Unsaved routing changes"
+          className="anim-rise sticky bottom-4 z-20 flex flex-wrap items-center gap-3 rounded-2xl border border-accent-border bg-card/95 px-4 py-3 shadow-[var(--elevation-floating)] backdrop-blur-sm"
+        >
+          <span className="preline-badge-count">{pendingChangesCount}</span>
+          <span className="mr-auto text-body font-medium text-ink">
+            {pluralize(pendingChangesCount, 'pending change')} to routing rules
+          </span>
+          <button
+            type="button"
+            data-testid="btn-discard-routing"
+            disabled={saving}
+            onClick={handleDiscard}
+            className="ledger-btn-secondary"
+          >
+            Discard
+          </button>
+          <button
+            type="button"
+            data-testid="btn-save-routing"
+            disabled={saving}
+            aria-busy={saving}
+            onClick={() => void handleSave()}
+            className="ledger-btn-primary"
+          >
+            {saving ? (
+              'Saving…'
+            ) : (
+              <>
+                <Check className="size-3.5" aria-hidden="true" />
+                Save routing rules
+              </>
+            )}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}

@@ -18,8 +18,10 @@ import {
   UpdateUserInputSchema,
   UpsertBudgetPolicyInputSchema,
   UsersQuerySchema,
+  resolveEffectiveMemberAllowance,
   resolveModelAlias,
   resolvePersonBudgetStatus,
+  type AllowanceSource,
   type BudgetPolicy,
   type BudgetStatus,
   type BulkApplyBudgetResponse,
@@ -51,6 +53,12 @@ import {
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
+import {
+  allowanceValuesMatch,
+  applyInheritedAllowanceForUser,
+  resolveInheritedAllowanceForScope,
+  syncInheritedMemberAllowances,
+} from '../services/memberAllowanceSync.js';
 import { hashPassword } from '../services/sessionAuth.js';
 import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
@@ -1383,15 +1391,40 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
               idpProvider: resolvedIdpProvider,
               idpSubject: `${resolvedIdpProvider}:${act.email}`,
             });
+            const inherited = await resolveInheritedAllowanceForScope(services.repo, {
+              orgId: createdUser.orgId,
+              buId: createdUser.buId,
+              teamId: createdUser.teamId,
+            });
+            const hasExplicitCap =
+              act.monthlyUsdLimit !== undefined || act.dailyUsdLimit !== undefined;
+            const monthlyUsdLimit =
+              act.monthlyUsdLimit !== undefined
+                ? act.monthlyUsdLimit
+                : inherited.monthlyUncapped
+                  ? 0
+                  : inherited.monthlyUsdLimit;
+            const monthlyUncapped =
+              act.monthlyUsdLimit === undefined ? inherited.monthlyUncapped : false;
+            const dailyUsdLimit =
+              act.dailyUsdLimit !== undefined ? act.dailyUsdLimit : inherited.dailyUsdLimit;
+            const allowanceSource: AllowanceSource =
+              hasExplicitCap &&
+              !allowanceValuesMatch(
+                { monthlyUsdLimit, monthlyUncapped, dailyUsdLimit },
+                {
+                  monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+                  monthlyUncapped: inherited.monthlyUncapped,
+                  dailyUsdLimit: inherited.dailyUsdLimit,
+                },
+              )
+                ? 'custom'
+                : 'inherited';
             const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
-              monthlyUsdLimit:
-                act.monthlyUsdLimit ?? opsSettings.defaultUserMonthlyUsdLimit ?? 100,
-              dailyUsdLimit:
-                act.dailyUsdLimit !== undefined
-                  ? act.dailyUsdLimit
-                  : opsSettings.defaultUserDailyUsdLimit !== undefined
-                    ? opsSettings.defaultUserDailyUsdLimit
-                    : 25,
+              monthlyUsdLimit,
+              monthlyUncapped,
+              dailyUsdLimit,
+              allowanceSource,
               downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
               updatedBy: actorEmail,
             });
@@ -1414,22 +1447,58 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
             const existingPol = existingPoliciesByUserId.get(updatedUser.userId);
             let effectivePol = existingPol ?? makeFallbackPolicy('user', updatedUser.userId);
+            const inherited = await resolveInheritedAllowanceForScope(services.repo, {
+              orgId: updatedUser.orgId,
+              buId: updatedUser.buId,
+              teamId: updatedUser.teamId,
+            });
             if (act.monthlyUsdLimit !== undefined || act.dailyUsdLimit !== undefined) {
+              const nextMonthly =
+                act.monthlyUsdLimit ??
+                existingPol?.monthlyUsdLimit ??
+                (inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit);
+              const nextUncapped =
+                act.monthlyUsdLimit !== undefined
+                  ? false
+                  : Boolean(existingPol?.monthlyUncapped);
+              const nextDaily =
+                act.dailyUsdLimit !== undefined
+                  ? act.dailyUsdLimit
+                  : (existingPol?.dailyUsdLimit ?? inherited.dailyUsdLimit);
+              const nextSource: AllowanceSource = allowanceValuesMatch(
+                { monthlyUsdLimit: nextMonthly, monthlyUncapped: nextUncapped, dailyUsdLimit: nextDaily },
+                {
+                  monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+                  monthlyUncapped: inherited.monthlyUncapped,
+                  dailyUsdLimit: inherited.dailyUsdLimit,
+                },
+              )
+                ? 'inherited'
+                : 'custom';
               effectivePol = await services.repo.upsertBudgetPolicy('user', updatedUser.userId, {
-                monthlyUsdLimit:
-                  act.monthlyUsdLimit ??
-                  existingPol?.monthlyUsdLimit ??
-                  opsSettings.defaultUserMonthlyUsdLimit ??
-                  100,
-                dailyUsdLimit:
-                  act.dailyUsdLimit !== undefined
-                    ? act.dailyUsdLimit
-                    : (existingPol?.dailyUsdLimit ?? opsSettings.defaultUserDailyUsdLimit ?? 25),
+                monthlyUsdLimit: nextMonthly,
+                monthlyUncapped: nextUncapped,
+                dailyUsdLimit: nextDaily,
+                allowanceSource: nextSource,
                 downgradeMap: existingPol?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
                 tpmLimit: existingPol?.tpmLimit ?? null,
                 rpmLimit: existingPol?.rpmLimit ?? null,
                 maxParallelRequests: existingPol?.maxParallelRequests ?? null,
                 allowedModelIds: existingPol?.allowedModelIds ?? null,
+                updatedBy: actorEmail,
+              });
+              policiesToSync.push(effectivePol);
+            } else if (
+              act.team !== undefined &&
+              existingPol?.allowanceSource !== 'custom' &&
+              updatedUser.status === 'active'
+            ) {
+              effectivePol = await services.repo.upsertBudgetPolicy('user', updatedUser.userId, {
+                monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+                monthlyUncapped: inherited.monthlyUncapped,
+                dailyUsdLimit: inherited.dailyUsdLimit,
+                allowanceSource: 'inherited',
+                downgradeMap: existingPol?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
                 updatedBy: actorEmail,
               });
               policiesToSync.push(effectivePol);
@@ -1730,12 +1799,16 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     if (deleteResult.affectedUserIds.length > 0) {
+      const actorEmail = resolveActorEmail(req, 'ops-admin');
       const affectedUsers = await services.repo.listUsersByIdsOrEmails({
         userIds: deleteResult.affectedUserIds,
       });
-      await runInBatches(affectedUsers, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
-        services.budgetEngine.syncUserIdentityToRedis(u),
-      );
+      await runInBatches(affectedUsers, BULK_CONCURRENCY_BATCH_SIZE, async (u) => {
+        await services.budgetEngine.syncUserIdentityToRedis(u);
+        if (u.status === 'active') {
+          await applyInheritedAllowanceForUser(services, u, actorEmail);
+        }
+      });
     }
     await services.budgetEngine.deletePolicyFromRedis('bu', bu.buId);
 
@@ -2023,12 +2096,16 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       if (deleteResult.affectedUserIds.length > 0) {
+        const actorEmail = resolveActorEmail(req, 'ops-admin');
         const affectedUsers = await services.repo.listUsersByIdsOrEmails({
           userIds: deleteResult.affectedUserIds,
         });
-        await runInBatches(affectedUsers, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
-          services.budgetEngine.syncUserIdentityToRedis(u),
-        );
+        await runInBatches(affectedUsers, BULK_CONCURRENCY_BATCH_SIZE, async (u) => {
+          await services.budgetEngine.syncUserIdentityToRedis(u);
+          if (u.status === 'active') {
+            await applyInheritedAllowanceForUser(services, u, actorEmail);
+          }
+        });
       }
       await services.budgetEngine.deletePolicyFromRedis('team', team.teamId);
 
@@ -2162,19 +2239,45 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       };
     }
 
-    const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
-      monthlyUsdLimit:
-        input.monthlyUsdLimit ?? opsSettings.defaultUserMonthlyUsdLimit ?? 500,
-      dailyUsdLimit:
-        input.dailyUsdLimit !== undefined
-          ? input.dailyUsdLimit
-          : opsSettings.defaultUserDailyUsdLimit !== undefined
-            ? opsSettings.defaultUserDailyUsdLimit
-            : 75,
-      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: actorEmail,
-    });
-    await services.budgetEngine.syncPolicyToRedis(policy);
+    let policy: BudgetPolicy;
+    if (input.monthlyUsdLimit === undefined && input.dailyUsdLimit === undefined) {
+      policy = await applyInheritedAllowanceForUser(services, user, actorEmail);
+    } else {
+      const inherited = await resolveInheritedAllowanceForScope(services.repo, {
+        orgId: user.orgId,
+        buId: user.buId,
+        teamId: user.teamId,
+      });
+      const monthlyUsdLimit =
+        input.monthlyUsdLimit !== undefined
+          ? input.monthlyUsdLimit
+          : inherited.monthlyUncapped
+            ? 0
+            : inherited.monthlyUsdLimit;
+      const monthlyUncapped =
+        input.monthlyUsdLimit === undefined ? inherited.monthlyUncapped : false;
+      const dailyUsdLimit =
+        input.dailyUsdLimit !== undefined ? input.dailyUsdLimit : inherited.dailyUsdLimit;
+      const allowanceSource: AllowanceSource = allowanceValuesMatch(
+        { monthlyUsdLimit, monthlyUncapped, dailyUsdLimit },
+        {
+          monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+          monthlyUncapped: inherited.monthlyUncapped,
+          dailyUsdLimit: inherited.dailyUsdLimit,
+        },
+      )
+        ? 'inherited'
+        : 'custom';
+      policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
+        monthlyUsdLimit,
+        monthlyUncapped,
+        dailyUsdLimit,
+        allowanceSource,
+        downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+        updatedBy: actorEmail,
+      });
+      await services.budgetEngine.syncPolicyToRedis(policy);
+    }
     await services.budgetEngine.syncUserIdentityToRedis(user);
     await recordAdminAudit(services, req, {
       action: 'user.create',
@@ -2435,11 +2538,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       await services.budgetEngine.restoreUserInRedis(updated.userId);
     }
 
-    // Propagate updated team_id onto existing LiteLLM virtual keys when reassigning an active user
+    // Re-inherit allowance for non-custom users & propagate updated team_id onto LiteLLM keys
     if (updated.teamId !== existing.teamId && updated.status === 'active') {
-      const userPolicy =
-        (await services.repo.getBudgetPolicy('user', updated.userId)) ??
-        makeFallbackPolicy('user', updated.userId);
+      const userPolicy = await applyInheritedAllowanceForUser(
+        services,
+        updated,
+        resolveActorEmail(req, 'ops-admin'),
+      );
       await syncUserKeyLimitsToLiteLlm(services, updated.userId, userPolicy);
     }
 
@@ -2780,9 +2885,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
 
       if (targetTeam && updated.teamId !== user.teamId && updated.status === 'active') {
-        const userPolicy =
-          (await services.repo.getBudgetPolicy('user', updated.userId)) ??
-          makeFallbackPolicy('user', updated.userId);
+        const userPolicy = await applyInheritedAllowanceForUser(
+          services,
+          updated,
+          resolveActorEmail(req, 'ops-admin'),
+        );
         await syncUserKeyLimitsToLiteLlm(services, updated.userId, userPolicy);
       }
 
@@ -2848,13 +2955,18 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     return reply.code(200).send(response);
   });
 
-  // Bulk apply user monthly/daily budget caps to a team, BU, or explicit user list (3-state dailyCapMode + dryRun)
+  // Bulk apply user monthly/daily budget caps to an org, BU, team, or explicit user list (supports resetToInherited + dryRun)
   const handleBulkApplyBudget = async (req: FastifyRequest, reply: FastifyReply) => {
     const input = parseOrReply(BulkApplyBudgetInputSchema, req.body, reply);
     if (!input) return;
 
+    const resetToInherited = Boolean(input.resetToInherited);
     const dailyCapMode = input.dailyCapMode ?? 'keep';
-    if (dailyCapMode === 'set' && (input.dailyUsdLimit === undefined || input.dailyUsdLimit === null)) {
+    if (
+      !resetToInherited &&
+      dailyCapMode === 'set' &&
+      (input.dailyUsdLimit === undefined || input.dailyUsdLimit === null)
+    ) {
       return reply.code(400).send({
         error: 'dailyUsdLimit is required when dailyCapMode is "set"',
         code: 'VALIDATION_ERROR',
@@ -2862,6 +2974,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     const authUser = getAuthenticatedUser(req);
+    if (input.orgWide === true && authUser && authUser.role !== 'org_admin') {
+      return reply.code(403).send({
+        error: 'Only organization administrators can apply org-wide bulk budget changes',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
     let targetUsers = await services.repo.listUsers({ status: 'active' });
 
     if (authUser?.role === 'team_manager') {
@@ -2920,18 +3039,45 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return existingDaily ?? null;
     };
 
-    const nextMonthlyLimit = input.monthlyUncapped ? 0 : input.monthlyUsdLimit;
-    const nextMonthlyUncapped = Boolean(input.monthlyUncapped);
+    const manualNextMonthlyUncapped = Boolean(input.monthlyUncapped);
+    const manualNextMonthlyLimit = manualNextMonthlyUncapped ? 0 : (input.monthlyUsdLimit ?? 0);
+
+    const [opsSettings, allPolicies] = await Promise.all([
+      services.repo.getOpsSettings(),
+      resetToInherited
+        ? services.repo.listBudgetPolicies()
+        : services.repo.listBudgetPoliciesByScopeIds(
+            'user',
+            targetUsers.map((u) => u.userId),
+          ),
+    ]);
+    const policyByKey = new Map(allPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
+
+    const resolveTargetForUser = (u: User, existing: BudgetPolicy | null) => {
+      if (resetToInherited) {
+        const resolved = resolveEffectiveMemberAllowance({
+          userPolicy: null,
+          teamPolicy: policyByKey.get(`team:${u.teamId}`) ?? null,
+          buPolicy: policyByKey.get(`bu:${u.buId}`) ?? null,
+          orgPolicy: policyByKey.get(`org:${u.orgId}`) ?? null,
+          opsSettings,
+        });
+        return {
+          nextMonthlyLimit: resolved.monthlyUncapped ? 0 : resolved.monthlyUsdLimit,
+          nextMonthlyUncapped: resolved.monthlyUncapped,
+          nextDaily: resolved.dailyUsdLimit,
+          nextAllowanceSource: 'inherited' as AllowanceSource,
+        };
+      }
+      return {
+        nextMonthlyLimit: manualNextMonthlyLimit,
+        nextMonthlyUncapped: manualNextMonthlyUncapped,
+        nextDaily: resolveNextDaily(existing?.dailyUsdLimit),
+        nextAllowanceSource: 'custom' as AllowanceSource,
+      };
+    };
 
     if (input.dryRun === true) {
-      const [opsSettings, existingPolicyList] = await Promise.all([
-        services.repo.getOpsSettings(),
-        services.repo.listBudgetPoliciesByScopeIds(
-          'user',
-          targetUsers.map((u) => u.userId),
-        ),
-      ]);
-      const existingPolicyByUserId = new Map(existingPolicyList.map((p) => [p.scopeId, p]));
       const defaultMonthly = opsSettings.defaultUserMonthlyUsdLimit ?? 100;
       const defaultDaily = opsSettings.defaultUserDailyUsdLimit ?? null;
       let customCapsOverriddenCount = 0;
@@ -2948,19 +3094,21 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
       for (let i = 0; i < targetUsers.length; i += 1) {
         const u = targetUsers[i];
-        const existing = existingPolicyByUserId.get(u.userId) ?? null;
+        const existing = policyByKey.get(`user:${u.userId}`) ?? null;
         const curMonthly = existing?.monthlyUsdLimit ?? defaultMonthly;
         const curUncapped = Boolean(existing?.monthlyUncapped);
         const curDaily = existing?.dailyUsdLimit ?? null;
-        const nextDaily = resolveNextDaily(curDaily);
+        const target = resolveTargetForUser(u, existing);
 
         const isCustom =
-          existing !== null &&
-          (curMonthly !== defaultMonthly || curUncapped || curDaily !== defaultDaily);
+          existing?.allowanceSource === 'custom' ||
+          (existing !== null &&
+            (curMonthly !== defaultMonthly || curUncapped || curDaily !== defaultDaily));
         const wouldChange =
-          curUncapped !== nextMonthlyUncapped ||
-          (!nextMonthlyUncapped && curMonthly !== nextMonthlyLimit) ||
-          curDaily !== nextDaily;
+          curUncapped !== target.nextMonthlyUncapped ||
+          (!target.nextMonthlyUncapped && curMonthly !== target.nextMonthlyLimit) ||
+          curDaily !== target.nextDaily ||
+          (resetToInherited && existing?.allowanceSource === 'custom');
         if (isCustom && wouldChange) {
           customCapsOverriddenCount += 1;
         }
@@ -2972,8 +3120,8 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             currentMonthlyUsdLimit: curMonthly,
             currentMonthlyUncapped: curUncapped,
             currentDailyUsdLimit: curDaily,
-            nextMonthlyUsdLimit: nextMonthlyLimit,
-            nextDailyUsdLimit: nextDaily,
+            nextMonthlyUsdLimit: target.nextMonthlyLimit,
+            nextDailyUsdLimit: target.nextDaily,
           });
         }
       }
@@ -2996,20 +3144,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     const actorEmail = resolveActorEmail(req, 'ops-admin');
-    const existingPolicyList = await services.repo.listBudgetPoliciesByScopeIds(
-      'user',
-      targetUsers.map((u) => u.userId),
-    );
-    const existingPolicyByUserId = new Map(existingPolicyList.map((p) => [p.scopeId, p]));
-
     const savedTargets: Array<{ userId: string; policy: BudgetPolicy }> = [];
     for (const u of targetUsers) {
-      const existing = existingPolicyByUserId.get(u.userId);
-      const nextDaily = resolveNextDaily(existing?.dailyUsdLimit);
+      const existing = policyByKey.get(`user:${u.userId}`) ?? null;
+      const target = resolveTargetForUser(u, existing);
       const saved = await services.repo.upsertBudgetPolicy('user', u.userId, {
-        monthlyUsdLimit: nextMonthlyLimit,
-        monthlyUncapped: nextMonthlyUncapped,
-        dailyUsdLimit: nextDaily,
+        monthlyUsdLimit: target.nextMonthlyLimit,
+        monthlyUncapped: target.nextMonthlyUncapped,
+        dailyUsdLimit: target.nextDaily,
+        allowanceSource: target.nextAllowanceSource,
         alertPct1: input.alertPct1 ?? existing?.alertPct1,
         alertPct2: input.alertPct2 ?? existing?.alertPct2,
         downgradePct: input.downgradePct ?? existing?.downgradePct,
@@ -3033,15 +3176,19 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
     await recordAdminAudit(services, req, {
       action: 'budget.bulk_apply',
-      targetType: input.teamId ? 'team' : input.buId ? 'bu' : 'user_batch',
-      targetId: input.teamId ?? input.buId ?? `batch:${updatedCount}`,
-      summary: `Bulk-applied ${nextMonthlyUncapped ? 'uncapped' : `$${input.monthlyUsdLimit}/mo`} cap (dailyCapMode=${dailyCapMode}) to ${updatedCount} user(s)`,
+      targetType: input.orgWide ? 'org' : input.teamId ? 'team' : input.buId ? 'bu' : 'user_batch',
+      targetId: input.orgWide ? 'org-wide' : (input.teamId ?? input.buId ?? `batch:${updatedCount}`),
+      summary: resetToInherited
+        ? `Reset ${updatedCount} user(s) to inherited Team/BU/Company allowance defaults`
+        : `Bulk-applied ${manualNextMonthlyUncapped ? 'uncapped' : `$${manualNextMonthlyLimit}/mo`} cap (dailyCapMode=${dailyCapMode}) to ${updatedCount} user(s)`,
       after: {
         updatedCount,
-        monthlyUsdLimit: input.monthlyUsdLimit,
-        monthlyUncapped: nextMonthlyUncapped,
-        dailyCapMode,
-        dailyUsdLimit: dailyCapMode === 'set' ? (input.dailyUsdLimit ?? null) : null,
+        orgWide: Boolean(input.orgWide),
+        resetToInherited,
+        monthlyUsdLimit: resetToInherited ? null : manualNextMonthlyLimit,
+        monthlyUncapped: resetToInherited ? null : manualNextMonthlyUncapped,
+        dailyCapMode: resetToInherited ? 'inherited' : dailyCapMode,
+        dailyUsdLimit: !resetToInherited && dailyCapMode === 'set' ? (input.dailyUsdLimit ?? null) : null,
       },
     });
 
@@ -3201,11 +3348,88 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
       const beforePolicy = await services.repo.getBudgetPolicy(scopeParsed, scopeId);
       const actorEmail = resolveActorEmail(req, 'ops-admin', sanitizedPolicyInput.updatedBy);
+
+      const finalPolicyInput = { ...sanitizedPolicyInput };
+      if (scopeParsed === 'user' && targetUserObj) {
+        const inherited = await resolveInheritedAllowanceForScope(services.repo, {
+          orgId: targetUserObj.orgId,
+          buId: targetUserObj.buId,
+          teamId: targetUserObj.teamId,
+        });
+        if (finalPolicyInput.allowanceSource === 'inherited') {
+          finalPolicyInput.monthlyUsdLimit = inherited.monthlyUncapped
+            ? 0
+            : inherited.monthlyUsdLimit;
+          finalPolicyInput.monthlyUncapped = inherited.monthlyUncapped;
+          finalPolicyInput.dailyUsdLimit = inherited.dailyUsdLimit;
+        } else if (finalPolicyInput.allowanceSource !== 'custom') {
+          const effUncapped =
+            finalPolicyInput.monthlyUncapped !== undefined
+              ? Boolean(finalPolicyInput.monthlyUncapped)
+              : Boolean(beforePolicy?.monthlyUncapped);
+          const effMonthly = effUncapped ? 0 : finalPolicyInput.monthlyUsdLimit;
+          const effDaily =
+            finalPolicyInput.dailyUsdLimit !== undefined
+              ? finalPolicyInput.dailyUsdLimit
+              : (beforePolicy?.dailyUsdLimit ?? null);
+          const matchesInherited = allowanceValuesMatch(
+            { monthlyUsdLimit: effMonthly, monthlyUncapped: effUncapped, dailyUsdLimit: effDaily },
+            {
+              monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+              monthlyUncapped: inherited.monthlyUncapped,
+              dailyUsdLimit: inherited.dailyUsdLimit,
+            },
+          );
+          if (!matchesInherited) {
+            finalPolicyInput.allowanceSource = 'custom';
+          }
+        }
+      }
+
       const policy = await services.repo.upsertBudgetPolicy(scopeParsed, scopeId, {
-        ...sanitizedPolicyInput,
+        ...finalPolicyInput,
         updatedBy: actorEmail,
       });
       await services.budgetEngine.syncPolicyToRedis(policy);
+
+      const memberDefaultsProvided =
+        scopeParsed !== 'user' &&
+        (finalPolicyInput.defaultMemberDailyUsdLimit !== undefined ||
+          finalPolicyInput.defaultMemberMonthlyUsdLimit !== undefined ||
+          finalPolicyInput.defaultMemberMonthlyUncapped !== undefined);
+      if (memberDefaultsProvided) {
+        if (scopeParsed === 'org') {
+          const opsPatch: {
+            defaultUserDailyUsdLimit?: number | null;
+            defaultUserMonthlyUsdLimit?: number;
+            updatedBy: string;
+          } = { updatedBy: actorEmail };
+          if (finalPolicyInput.defaultMemberDailyUsdLimit !== undefined) {
+            opsPatch.defaultUserDailyUsdLimit = finalPolicyInput.defaultMemberDailyUsdLimit;
+          }
+          if (
+            finalPolicyInput.defaultMemberMonthlyUsdLimit !== undefined &&
+            finalPolicyInput.defaultMemberMonthlyUsdLimit !== null &&
+            !policy.defaultMemberMonthlyUncapped
+          ) {
+            opsPatch.defaultUserMonthlyUsdLimit = finalPolicyInput.defaultMemberMonthlyUsdLimit;
+          }
+          if (
+            opsPatch.defaultUserDailyUsdLimit !== undefined ||
+            opsPatch.defaultUserMonthlyUsdLimit !== undefined
+          ) {
+            const updatedOps = await services.repo.upsertOpsSettings(opsPatch);
+            await services.budgetEngine.syncOpsSettingsToRedis(updatedOps);
+          }
+        }
+        await syncInheritedMemberAllowances(services, {
+          scopeType: scopeParsed,
+          scopeId,
+          dryRun: false,
+          updatedBy: actorEmail,
+        });
+      }
+
       if (scopeParsed === 'team') {
         await syncTeamToLiteLlm(services, scopeId, policy);
       } else if (scopeParsed === 'user') {

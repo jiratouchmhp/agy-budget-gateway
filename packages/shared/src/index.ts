@@ -8,6 +8,7 @@ import type {
 } from './types.js';
 
 export * from './types.js';
+export * from './memberAllowance.js';
 export * from './rbac.js';
 export * from './currency.js';
 export * from './home.js';
@@ -60,6 +61,7 @@ export * from './toolAnalyticsEngine.js';
 
 export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   defaultDowngradeModelId: string | null;
+  defaultFallbackModelIds: string[];
   allowManagedVaultApiKeys: boolean;
   allowPrivateVpcEndpoints: boolean;
   allowedPrivateEndpointHosts: string[];
@@ -85,6 +87,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   defaultDowngradeModelId: null,
+  defaultFallbackModelIds: [],
   allowManagedVaultApiKeys: true,
   allowPrivateVpcEndpoints: false,
   allowedPrivateEndpointHosts: [],

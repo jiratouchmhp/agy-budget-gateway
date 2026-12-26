@@ -56,6 +56,7 @@ type BrokerUsageLimitScope struct {
 	SpendUsd       float64  `json:"spendUsd"`
 	LimitUsd       *float64 `json:"limitUsd"`
 	Uncapped       bool     `json:"uncapped"`
+	Redacted       bool     `json:"redacted,omitempty"`
 	UtilizationPct float64  `json:"utilizationPct"`
 	RemainingPct   float64  `json:"remainingPct"`
 	Status         string   `json:"status"`
@@ -65,12 +66,21 @@ type BrokerUsageLimitScope struct {
 	ActiveTopupUsd float64  `json:"activeTopupUsd"`
 }
 
-// EffectiveLimit returns the finite USD limit and true when capped, or (0, false) when uncapped.
+// EffectiveLimit returns the finite USD limit and true when capped, or (0, false) when uncapped or redacted.
 func (s *BrokerUsageLimitScope) EffectiveLimit() (float64, bool) {
-	if s == nil || s.Uncapped || s.LimitUsd == nil || *s.LimitUsd <= 0 {
+	if s == nil || s.Uncapped || s.Redacted || s.LimitUsd == nil || *s.LimitUsd <= 0 {
 		return 0, false
 	}
 	return *s.LimitUsd, true
+}
+
+// BrokerSharedPoolNotice communicates an active non-dollar shared guardrail state
+// (Team, Business Unit, or Organization) without disclosing confidential pool dollar figures.
+type BrokerSharedPoolNotice struct {
+	Scope              string `json:"scope"`
+	ScopeName          string `json:"scopeName,omitempty"`
+	State              string `json:"state"`
+	DowngradeModelName string `json:"downgradeModelName,omitempty"`
 }
 
 type BrokerUsageLimits struct {
@@ -155,17 +165,85 @@ type BrokerUsageLinks struct {
 }
 
 type BrokerPersonalUsageResponse struct {
-	User           BrokerUsageUser        `json:"user"`
-	Currency       BrokerUsageCurrency    `json:"currency"`
-	Limits         BrokerUsageLimits      `json:"limits"`
-	Windows        BrokerUsageWindows     `json:"windows"`
-	DailyBurn14d   []BrokerDailyBurnPoint `json:"dailyBurn14d"`
-	TopModels      []BrokerTopModel       `json:"topModels"`
-	TopTools       []BrokerTopTool        `json:"topTools"`
-	RecentRequests []BrokerRecentRequest  `json:"recentRequests"`
-	Devices        []BrokerEnrolledDevice `json:"devices"`
-	Links          BrokerUsageLinks       `json:"links"`
-	SyncedAt       string                 `json:"syncedAt"`
+	User             BrokerUsageUser         `json:"user"`
+	Currency         BrokerUsageCurrency     `json:"currency"`
+	Limits           BrokerUsageLimits       `json:"limits"`
+	SharedPoolNotice *BrokerSharedPoolNotice `json:"sharedPoolNotice,omitempty"`
+	Windows          BrokerUsageWindows      `json:"windows"`
+	DailyBurn14d     []BrokerDailyBurnPoint  `json:"dailyBurn14d"`
+	TopModels        []BrokerTopModel        `json:"topModels"`
+	TopTools         []BrokerTopTool         `json:"topTools"`
+	RecentRequests   []BrokerRecentRequest   `json:"recentRequests"`
+	Devices          []BrokerEnrolledDevice  `json:"devices"`
+	Links            BrokerUsageLinks        `json:"links"`
+	SyncedAt         string                  `json:"syncedAt"`
+}
+
+// resolveSharedPoolNotice extracts an active non-dollar shared guardrail notice from
+// cloud.SharedPoolNotice (preferred) or falls back to TeamMonthly/BUMonthly status when
+// actively downgraded/blocked. Returns nil when shared pools are healthy.
+func resolveSharedPoolNotice(cloud *BrokerPersonalUsageResponse) *BrokerSharedPoolNotice {
+	if cloud == nil {
+		return nil
+	}
+	if n := cloud.SharedPoolNotice; n != nil {
+		state := strings.ToLower(strings.TrimSpace(n.State))
+		if state == "downgraded" || state == "blocked" {
+			scope := strings.ToLower(strings.TrimSpace(n.Scope))
+			if scope != "team" && scope != "bu" && scope != "org" {
+				scope = "team"
+			}
+			return &BrokerSharedPoolNotice{
+				Scope:              scope,
+				ScopeName:          strings.TrimSpace(n.ScopeName),
+				State:              state,
+				DowngradeModelName: strings.TrimSpace(n.DowngradeModelName),
+			}
+		}
+	}
+
+	teamStatus := ""
+	if cloud.Limits.TeamMonthly != nil {
+		teamStatus = strings.ToLower(strings.TrimSpace(cloud.Limits.TeamMonthly.Status))
+	}
+	buStatus := ""
+	if cloud.Limits.BUMonthly != nil {
+		buStatus = strings.ToLower(strings.TrimSpace(cloud.Limits.BUMonthly.Status))
+	}
+	switch {
+	case teamStatus == "blocked":
+		return &BrokerSharedPoolNotice{Scope: "team", State: "blocked"}
+	case buStatus == "blocked":
+		return &BrokerSharedPoolNotice{Scope: "bu", State: "blocked"}
+	case teamStatus == "downgraded":
+		return &BrokerSharedPoolNotice{Scope: "team", State: "downgraded"}
+	case buStatus == "downgraded":
+		return &BrokerSharedPoolNotice{Scope: "bu", State: "downgraded"}
+	default:
+		return nil
+	}
+}
+
+// formatSharedPoolNoticeLine returns a concise non-dollar terminal notice for an active
+// shared pool guardrail, or "" when nil.
+func formatSharedPoolNoticeLine(notice *BrokerSharedPoolNotice) string {
+	if notice == nil {
+		return ""
+	}
+	scopeLabel := "Team"
+	switch notice.Scope {
+	case "bu":
+		scopeLabel = "Business unit"
+	case "org":
+		scopeLabel = "Organization"
+	}
+	if notice.State == "blocked" {
+		return fmt.Sprintf("Note: %s shared budget reached its limit — ask your manager for a top-up.", scopeLabel)
+	}
+	if notice.DowngradeModelName != "" {
+		return fmt.Sprintf("Note: %s shared budget is in Economy mode — frontier calls route to %s until reset.", scopeLabel, notice.DowngradeModelName)
+	}
+	return fmt.Sprintf("Note: %s shared budget is in Economy mode — frontier models are using a lower-cost model.", scopeLabel)
 }
 
 // LocalCallRecord holds metadata-only telemetry for a proxied LLM request.
@@ -456,10 +534,8 @@ func (u *UsageTracker) ComputeAdaptivePollInterval() time.Duration {
 		for _, scope := range []*BrokerUsageLimitScope{
 			u.cloud.Limits.Daily,
 			u.cloud.Limits.Monthly,
-			u.cloud.Limits.TeamMonthly,
-			u.cloud.Limits.BUMonthly,
 		} {
-			if scope == nil || scope.Uncapped {
+			if scope == nil || scope.Uncapped || scope.Redacted {
 				continue
 			}
 			if scope.UtilizationPct > maxPct {
@@ -482,6 +558,9 @@ func (u *UsageTracker) ComputeAdaptivePollInterval() time.Duration {
 					}
 				}
 			}
+		}
+		if resolveSharedPoolNotice(u.cloud) != nil {
+			interval = minDuration(interval, 30*time.Second)
 		}
 	}
 
@@ -657,6 +736,10 @@ func (u *UsageTracker) Snapshot() LocalUsageResponse {
 	var cloudCopy *BrokerPersonalUsageResponse
 	if u.cloud != nil {
 		cp := *u.cloud
+		if u.cloud.SharedPoolNotice != nil {
+			np := *u.cloud.SharedPoolNotice
+			cp.SharedPoolNotice = &np
+		}
 		cloudCopy = &cp
 	}
 

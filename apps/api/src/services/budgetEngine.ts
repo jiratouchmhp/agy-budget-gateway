@@ -5,6 +5,7 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   DEPRECATED_LEGACY_MODEL_IDS,
+  NO_DOWNGRADE_SENTINEL,
   computeActiveTopupUsd,
   computeBudgetStatus,
   computeEffectiveLimitUsd,
@@ -1458,6 +1459,7 @@ export class BudgetEngine {
       default_reset_timezone: normalizeTimeZone(settings.defaultResetTimezone),
       auto_downgrade_enabled: settings.autoDowngradeEnabled ? 'true' : 'false',
       default_downgrade_model_id: settings.defaultDowngradeModelId ?? '',
+      default_fallback_model_ids: JSON.stringify(settings.defaultFallbackModelIds ?? []),
       allow_phase1_static_keys: settings.allowPhase1StaticKeys ? 'true' : 'false',
       fail_closed_on_redis_error: settings.failClosedOnRedisError ? 'true' : 'false',
       slack_webhook_url: settings.slackWebhookUrl ?? '',
@@ -2275,16 +2277,34 @@ export class BudgetEngine {
     const resolved = resolveModelAlias(requestedModel);
     const policyMap = triggeredPolicy?.downgradeMap;
     const defaultTarget = DEFAULT_DOWNGRADE_MAP[resolved];
+    const sourceEntry = catalog.find(
+      (m) => m.modelId === resolved || resolveModelAlias(m.modelId) === resolved,
+    );
 
-    const isSelectableTarget = (candidate: string | null | undefined): candidate is string => {
-      if (!candidate || candidate === resolved) return false;
+    const isSelectableTarget = (
+      candidate: string | null | undefined,
+      enforceCostGuard = false,
+    ): candidate is string => {
+      if (!candidate || candidate === NO_DOWNGRADE_SENTINEL || candidate === resolved) {
+        return false;
+      }
       const targetEntry = catalog.find(
         (m) => m.modelId === candidate || resolveModelAlias(m.modelId) === candidate,
       );
       if (!targetEntry) {
         return catalog.length === 0;
       }
-      return isModelSelectableForRouting(targetEntry);
+      if (!isModelSelectableForRouting(targetEntry)) {
+        return false;
+      }
+      if (enforceCostGuard && sourceEntry) {
+        const strictlyCheaper =
+          targetEntry.outputUsdPer1m < sourceEntry.outputUsdPer1m ||
+          (targetEntry.outputUsdPer1m === sourceEntry.outputUsdPer1m &&
+            targetEntry.inputUsdPer1m < sourceEntry.inputUsdPer1m);
+        if (!strictlyCheaper) return false;
+      }
+      return true;
     };
 
     // 1. Honor explicit custom policy override if different from default AND target is selectable
@@ -2292,23 +2312,29 @@ export class BudgetEngine {
       return isSelectableTarget(policyMap[resolved]) ? policyMap[resolved] : null;
     }
 
-    // 2. Honor live Model Catalog downgrade target (Ops Model Garden CRUD) if selectable
-    const entry = catalog.find((m) => m.modelId === resolved);
-    if (entry) {
-      return isSelectableTarget(entry.downgradeTargetModelId)
-        ? entry.downgradeTargetModelId
-        : null;
+    // 2. Honor explicit per-model catalog downgrade target:
+    //    - '__none__' explicitly disables downgrade for this model.
+    //    - Non-empty ID uses that target if selectable.
+    //    - null/"" falls through to org defaultDowngradeModelId (never silently bypassing global default!).
+    if (sourceEntry) {
+      const explicitTarget = sourceEntry.downgradeTargetModelId?.trim() || null;
+      if (explicitTarget === NO_DOWNGRADE_SENTINEL) {
+        return null;
+      }
+      if (explicitTarget) {
+        return isSelectableTarget(explicitTarget) ? explicitTarget : null;
+      }
     }
 
-    // 3. Honor org-configured defaultDowngradeModelId before policy map / static default map
+    // 3. Honor org-configured defaultDowngradeModelId with cost-direction guard
     const orgDefault = defaultDowngradeModelId?.trim() || null;
     if (orgDefault) {
-      return isSelectableTarget(orgDefault) ? orgDefault : null;
+      return isSelectableTarget(orgDefault, true) ? orgDefault : null;
     }
 
-    // 4. Fallback to policy map or static default map (only if selectable)
+    // 4. Fallback to policy map or static default map (only if selectable and not upgrading cost)
     const fallback = policyMap?.[resolved] ?? defaultTarget ?? null;
-    return isSelectableTarget(fallback) ? fallback : null;
+    return isSelectableTarget(fallback, true) ? fallback : null;
   }
 
   private async loadScopeDescriptors(

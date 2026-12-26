@@ -10,6 +10,7 @@ import {
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_OPS_SETTINGS,
   computeActiveTopupUsd,
+  resolveEffectiveMemberAllowance,
   type AccessReviewCampaign,
   type AccessReviewCampaignStatus,
   type AccessReviewItem,
@@ -20,6 +21,7 @@ import {
   type AdminApiToken,
   type AdminApiTokenStatus,
   type AdminAuditEvent,
+  type AllowanceSource,
   type AuthPhase,
   type BillingPeriodClosure,
   type BillingPeriodClosureStatus,
@@ -1742,6 +1744,7 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
   return {
     ...DEFAULT_OPS_SETTINGS,
     defaultDowngradeModelId: DEFAULT_OPS_SETTINGS.defaultDowngradeModelId ?? null,
+    defaultFallbackModelIds: [...(DEFAULT_OPS_SETTINGS.defaultFallbackModelIds ?? [])],
     allowManagedVaultApiKeys: DEFAULT_OPS_SETTINGS.allowManagedVaultApiKeys ?? true,
     allowPrivateVpcEndpoints: DEFAULT_OPS_SETTINGS.allowPrivateVpcEndpoints ?? false,
     allowedPrivateEndpointHosts: [...(DEFAULT_OPS_SETTINGS.allowedPrivateEndpointHosts ?? [])],
@@ -1925,6 +1928,21 @@ function mapPolicyRow(r: SqlRow): BudgetPolicy {
     enforcementMode: (toStr(r.enforcement_mode) === 'shadow'
       ? 'shadow'
       : 'enforce') as BudgetEnforcementMode,
+    defaultMemberDailyUsdLimit:
+      r.default_member_daily_usd_limit === null || r.default_member_daily_usd_limit === undefined
+        ? null
+        : toNum(r.default_member_daily_usd_limit),
+    defaultMemberMonthlyUsdLimit:
+      r.default_member_monthly_usd_limit === null || r.default_member_monthly_usd_limit === undefined
+        ? null
+        : toNum(r.default_member_monthly_usd_limit),
+    defaultMemberMonthlyUncapped:
+      r.default_member_monthly_uncapped === null || r.default_member_monthly_uncapped === undefined
+        ? null
+        : toBool(r.default_member_monthly_uncapped),
+    allowanceSource: (toStr(r.allowance_source) === 'custom'
+      ? 'custom'
+      : 'inherited') as AllowanceSource,
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -2243,6 +2261,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
     defaultDowngradeModelId: toNullStr(r.default_downgrade_model_id),
+    defaultFallbackModelIds: parseJson<string[]>(r.default_fallback_model_ids_json, []),
     allowPhase1StaticKeys:
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
@@ -3354,6 +3373,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         max_input_tokens_per_request  INTEGER,
         max_cost_usd_per_request      REAL,
         enforcement_mode              TEXT NOT NULL DEFAULT 'enforce',
+        default_member_daily_usd_limit    REAL,
+        default_member_monthly_usd_limit  REAL,
+        default_member_monthly_uncapped   INTEGER,
+        allowance_source                  TEXT NOT NULL DEFAULT 'inherited',
         updated_by                    TEXT,
         updated_at             TEXT NOT NULL,
         UNIQUE (scope_type, scope_id)
@@ -3442,6 +3465,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         prompt_audit_retention_days         INTEGER NOT NULL DEFAULT 90,
         auto_downgrade_enabled              INTEGER NOT NULL DEFAULT 1,
         default_downgrade_model_id          TEXT,
+        default_fallback_model_ids_json     TEXT NOT NULL DEFAULT '[]',
         allow_phase1_static_keys            INTEGER NOT NULL DEFAULT 1,
         allow_managed_vault_api_keys        INTEGER NOT NULL DEFAULT 1,
         allow_private_vpc_endpoints         INTEGER NOT NULL DEFAULT 0,
@@ -4167,6 +4191,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'default_downgrade_model_id')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN default_downgrade_model_id TEXT;');
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'default_fallback_model_ids_json')) {
+      this.db.exec(
+        "ALTER TABLE ops_settings ADD COLUMN default_fallback_model_ids_json TEXT NOT NULL DEFAULT '[]';",
+      );
+    }
     const saCols = this.db.prepare('PRAGMA table_info(service_accounts)').all() as SqlRow[];
     if (!saCols.some((c) => toStr(c.name) === 'wif_audience')) {
       this.db.exec('ALTER TABLE service_accounts ADD COLUMN wif_audience TEXT;');
@@ -4299,6 +4328,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     );
     const policyCols = this.db.prepare('PRAGMA table_info(budget_policies)').all() as SqlRow[];
     const policyColNames = new Set(policyCols.map((c) => toStr(c.name)));
+    const addedAllowanceSourceCol = !policyColNames.has('allowance_source');
     const policyMigrations: Array<[string, string]> = [
       ['tpm_limit', 'ALTER TABLE budget_policies ADD COLUMN tpm_limit INTEGER;'],
       ['rpm_limit', 'ALTER TABLE budget_policies ADD COLUMN rpm_limit INTEGER;'],
@@ -4313,6 +4343,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['max_input_tokens_per_request', 'ALTER TABLE budget_policies ADD COLUMN max_input_tokens_per_request INTEGER;'],
       ['max_cost_usd_per_request', 'ALTER TABLE budget_policies ADD COLUMN max_cost_usd_per_request REAL;'],
       ['enforcement_mode', "ALTER TABLE budget_policies ADD COLUMN enforcement_mode TEXT NOT NULL DEFAULT 'enforce';"],
+      ['default_member_daily_usd_limit', 'ALTER TABLE budget_policies ADD COLUMN default_member_daily_usd_limit REAL;'],
+      ['default_member_monthly_usd_limit', 'ALTER TABLE budget_policies ADD COLUMN default_member_monthly_usd_limit REAL;'],
+      ['default_member_monthly_uncapped', 'ALTER TABLE budget_policies ADD COLUMN default_member_monthly_uncapped INTEGER;'],
+      ['allowance_source', "ALTER TABLE budget_policies ADD COLUMN allowance_source TEXT NOT NULL DEFAULT 'inherited';"],
     ];
     for (const [colName, alterSql] of policyMigrations) {
       if (!policyColNames.has(colName)) {
@@ -4540,6 +4574,70 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           createdAt,
           updatedAt,
         );
+      }
+    }
+
+    // Safe idempotent startup backfill for cascading developer allowances:
+    // 1. Seed org policy default member allowances from ops_settings when all three columns are NULL.
+    const opsRowForBackfill = this.db
+      .prepare("SELECT * FROM ops_settings WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    const opsForBackfill = opsRowForBackfill ? mapOpsRow(opsRowForBackfill) : null;
+    const seedDaily = opsForBackfill?.defaultUserDailyUsdLimit ?? 25;
+    const seedMonthly = opsForBackfill?.defaultUserMonthlyUsdLimit ?? 200;
+    const orgSeedResult = this.db
+      .prepare(
+        `UPDATE budget_policies
+         SET default_member_daily_usd_limit = ?,
+             default_member_monthly_usd_limit = ?,
+             default_member_monthly_uncapped = 0
+         WHERE scope_type = 'org'
+           AND default_member_daily_usd_limit IS NULL
+           AND default_member_monthly_usd_limit IS NULL
+           AND default_member_monthly_uncapped IS NULL`,
+      )
+      .run(seedDaily, seedMonthly);
+    const orgPoliciesSeeded = Number(orgSeedResult.changes ?? 0);
+
+    // 2. Preserve any existing user's customized cap as `allowance_source = 'custom'`
+    //    when migrating or backfilling, so no customized user cap is ever overwritten silently.
+    if (addedAllowanceSourceCol || orgPoliciesSeeded > 0) {
+      const allPolicyRows = this.db
+        .prepare('SELECT * FROM budget_policies')
+        .all() as SqlRow[];
+      const mappedPolicies = allPolicyRows.map(mapPolicyRow);
+      const policyByKey = new Map(
+        mappedPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]),
+      );
+      const userRows = this.db
+        .prepare('SELECT user_id, org_id, bu_id, team_id FROM users')
+        .all() as SqlRow[];
+      const markCustomStmt = this.db.prepare(
+        "UPDATE budget_policies SET allowance_source = 'custom' WHERE policy_id = ?",
+      );
+      for (const u of userRows) {
+        const userId = toStr(u.user_id);
+        const userPol = policyByKey.get(`user:${userId}`);
+        if (!userPol || userPol.allowanceSource === 'custom') continue;
+        const resolved = resolveEffectiveMemberAllowance({
+          teamPolicy: policyByKey.get(`team:${toStr(u.team_id)}`) ?? null,
+          buPolicy: policyByKey.get(`bu:${toStr(u.bu_id)}`) ?? null,
+          orgPolicy: policyByKey.get(`org:${toStr(u.org_id)}`) ?? null,
+          opsSettings: opsForBackfill,
+        });
+        const sameMonthly = resolved.inheritedMonthlyUncapped
+          ? Boolean(userPol.monthlyUncapped)
+          : !Boolean(userPol.monthlyUncapped) &&
+            Math.abs(userPol.monthlyUsdLimit - resolved.inheritedMonthlyUsdLimit) < 1e-6;
+        const sameDaily =
+          resolved.inheritedDailyUsdLimit === null
+            ? userPol.dailyUsdLimit === null || userPol.dailyUsdLimit === undefined
+            : userPol.dailyUsdLimit !== null &&
+              userPol.dailyUsdLimit !== undefined &&
+              Math.abs(userPol.dailyUsdLimit - resolved.inheritedDailyUsdLimit) < 1e-6;
+        if (!sameMonthly || !sameDaily) {
+          markCustomStmt.run(userPol.policyId);
+        }
       }
     }
   }
@@ -5805,6 +5903,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         : (existing?.maxCostUsdPerRequest ?? null);
     const enforcementMode: BudgetEnforcementMode =
       input.enforcementMode ?? existing?.enforcementMode ?? 'enforce';
+    const defaultMemberDailyUsdLimit =
+      input.defaultMemberDailyUsdLimit !== undefined
+        ? input.defaultMemberDailyUsdLimit
+        : (existing?.defaultMemberDailyUsdLimit ?? null);
+    const defaultMemberMonthlyUsdLimit =
+      input.defaultMemberMonthlyUsdLimit !== undefined
+        ? input.defaultMemberMonthlyUsdLimit
+        : (existing?.defaultMemberMonthlyUsdLimit ?? null);
+    const defaultMemberMonthlyUncapped =
+      input.defaultMemberMonthlyUncapped !== undefined
+        ? input.defaultMemberMonthlyUncapped
+        : (existing?.defaultMemberMonthlyUncapped ?? null);
+    const allowanceSource: AllowanceSource =
+      input.allowanceSource ?? existing?.allowanceSource ?? 'inherited';
     const updatedBy = input.updatedBy ?? existing?.updatedBy ?? 'ops-admin';
 
     this.conn()
@@ -5816,8 +5928,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json,
            allowed_mcp_servers_json, blocked_mcp_servers_json, blocked_tools_json,
            max_tool_schema_est_tokens, max_input_tokens_per_request, max_cost_usd_per_request,
-           enforcement_mode, updated_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           enforcement_mode, default_member_daily_usd_limit, default_member_monthly_usd_limit,
+           default_member_monthly_uncapped, allowance_source, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_type, scope_id) DO UPDATE SET
            monthly_usd_limit = excluded.monthly_usd_limit,
            monthly_uncapped = excluded.monthly_uncapped,
@@ -5842,6 +5955,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            max_input_tokens_per_request = excluded.max_input_tokens_per_request,
            max_cost_usd_per_request = excluded.max_cost_usd_per_request,
            enforcement_mode = excluded.enforcement_mode,
+           default_member_daily_usd_limit = excluded.default_member_daily_usd_limit,
+           default_member_monthly_usd_limit = excluded.default_member_monthly_usd_limit,
+           default_member_monthly_uncapped = excluded.default_member_monthly_uncapped,
+           allowance_source = excluded.allowance_source,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -5872,6 +5989,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         maxInputTokensPerRequest,
         maxCostUsdPerRequest,
         enforcementMode,
+        defaultMemberDailyUsdLimit,
+        defaultMemberMonthlyUsdLimit,
+        defaultMemberMonthlyUncapped === null ? null : defaultMemberMonthlyUncapped ? 1 : 0,
+        allowanceSource,
         updatedBy,
         now,
       );
@@ -6415,6 +6536,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.defaultDowngradeModelId !== undefined
           ? toTrimmedNull(input.defaultDowngradeModelId)
           : (current.defaultDowngradeModelId ?? null),
+      defaultFallbackModelIds:
+        input.defaultFallbackModelIds !== undefined
+          ? Array.from(
+              new Set(
+                input.defaultFallbackModelIds
+                  .map((id) => id.trim().toLowerCase())
+                  .filter(Boolean),
+              ),
+            )
+          : (current.defaultFallbackModelIds ?? []),
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       allowManagedVaultApiKeys:
         input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
@@ -6539,7 +6670,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            id, model_armor_mode, model_armor_template_id, fail_closed_on_redis_error,
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
-           prompt_audit_retention_days, auto_downgrade_enabled, default_downgrade_model_id, allow_phase1_static_keys,
+           prompt_audit_retention_days, auto_downgrade_enabled, default_downgrade_model_id,
+           default_fallback_model_ids_json, allow_phase1_static_keys,
            allow_managed_vault_api_keys,
            allow_private_vpc_endpoints, allowed_private_endpoint_hosts_json,
            default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
@@ -6553,7 +6685,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
            min_client_version, billing_cycle_start_day, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -6567,6 +6699,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            prompt_audit_retention_days = excluded.prompt_audit_retention_days,
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
            default_downgrade_model_id = excluded.default_downgrade_model_id,
+           default_fallback_model_ids_json = excluded.default_fallback_model_ids_json,
            allow_phase1_static_keys = excluded.allow_phase1_static_keys,
            allow_managed_vault_api_keys = excluded.allow_managed_vault_api_keys,
            allow_private_vpc_endpoints = excluded.allow_private_vpc_endpoints,
@@ -6621,6 +6754,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled ? 1 : 0,
         next.defaultDowngradeModelId ?? null,
+        JSON.stringify(next.defaultFallbackModelIds ?? []),
         next.allowPhase1StaticKeys ? 1 : 0,
         (next.allowManagedVaultApiKeys ?? true) ? 1 : 0,
         (next.allowPrivateVpcEndpoints ?? false) ? 1 : 0,

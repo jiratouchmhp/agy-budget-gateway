@@ -7,6 +7,7 @@
  * integer micro-USD charges ($1.00 = 1,000,000 micro-USD).
  */
 
+import { NO_DOWNGRADE_SENTINEL } from './memberAllowance.js';
 import type {
   ActivityEngagementSummary,
   ActivityHeatmapDay,
@@ -543,11 +544,13 @@ export function resolveDowngradeModel(
   const resolved = resolveModelAlias(modelId);
   if (customDowngradeMap && customDowngradeMap[resolved]) {
     const target = customDowngradeMap[resolved];
+    if (target === NO_DOWNGRADE_SENTINEL) return null;
     return target !== resolved ? target : null;
   }
   if (catalog) {
     const found = catalog.find((m) => m.modelId === resolved);
     if (found) {
+      if (found.downgradeTargetModelId === NO_DOWNGRADE_SENTINEL) return null;
       return found.downgradeTargetModelId && found.downgradeTargetModelId !== resolved
         ? found.downgradeTargetModelId
         : null;

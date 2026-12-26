@@ -17,7 +17,7 @@ import { Card } from '../ui/Card';
 import { colorFor } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
-import { ColumnChart } from '../viz';
+import { ColumnChart, type ColumnChartDrawOptions } from '../viz/ColumnChart';
 import type { MyFormat } from './format';
 
 interface Words {
@@ -25,14 +25,130 @@ interface Words {
   format: MyFormat;
 }
 
-/** What each of the last 14 days cost. Today is paler because it is not over. */
-export function MyDaysCard({ days, copy, format }: Words & { days: DeveloperCoachingSummary['dailyBurn14d'] }) {
+/** Builds the ColumnChart configuration for `MyDaysCard` (shared with chart geometry tests). */
+export function buildMyDaysChartOptions({
+  days,
+  dailyLimitUsd = null,
+  downgradePct = 90,
+  copy,
+  format,
+}: Words & {
+  days: DeveloperCoachingSummary['dailyBurn14d'];
+  dailyLimitUsd?: number | null;
+  downgradePct?: number;
+}): ColumnChartDrawOptions {
   const tp = copy.portal;
-  const labels = days.map((d) => format.day(d.date));
+  const dailyCap =
+    typeof dailyLimitUsd === 'number' && Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0
+      ? dailyLimitUsd
+      : null;
+  const downgradeThreshold =
+    dailyCap !== null ? (dailyCap * Math.min(100, Math.max(1, downgradePct))) / 100 : null;
+
+  return {
+    track: true,
+    x: days.map((d) => format.day(d.date)),
+    series: [{ id: 'spend', label: tp.colCost, color: 'var(--viz-1)', values: days.map((d) => d.spendUsd) }],
+    mutedIndexes: days.length > 0 ? [days.length - 1] : [],
+    referenceLine:
+      dailyCap !== null
+        ? {
+            value: dailyCap,
+            label: fill(tp.dailyCapLineLabel, { cap: format.money(dailyCap) }),
+            color: 'var(--hot-fill)',
+          }
+        : undefined,
+    barColor:
+      dailyCap !== null
+        ? (_idx, value) => {
+            if (value >= dailyCap) return 'var(--bad-fill)';
+            if (downgradeThreshold !== null && value >= downgradeThreshold) return 'var(--warn-fill)';
+            return 'var(--viz-1)';
+          }
+        : undefined,
+    format: format.money,
+  };
+}
+
+/** What each of the last 14 days cost, plotted against your daily allowance. Today is paler because it is not over. */
+export function MyDaysCard({
+  days,
+  dailyLimitUsd = null,
+  todaySpendUsd,
+  downgradePct = 90,
+  safeDailyPaceUsd = null,
+  copy,
+  format,
+}: Words & {
+  days: DeveloperCoachingSummary['dailyBurn14d'];
+  dailyLimitUsd?: number | null;
+  todaySpendUsd?: number;
+  downgradePct?: number;
+  safeDailyPaceUsd?: number | null;
+}) {
+  const tp = copy.portal;
   const used = days.some((d) => d.requests > 0 || d.spendUsd > 0);
+  const dailyCap =
+    typeof dailyLimitUsd === 'number' && Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0
+      ? dailyLimitUsd
+      : null;
+  const downgradeThreshold =
+    dailyCap !== null ? (dailyCap * Math.min(100, Math.max(1, downgradePct))) / 100 : null;
+  const chartOpts = buildMyDaysChartOptions({ days, dailyLimitUsd, downgradePct, copy, format });
+
+  const todaySpent = todaySpendUsd ?? days[days.length - 1]?.spendUsd ?? 0;
+  const priorActive = days.slice(0, -1).filter((d) => d.spendUsd > 0);
+  const activeDays = days.filter((d) => d.spendUsd > 0 || d.requests > 0);
+  const avgBasis = priorActive.length > 0 ? priorActive : activeDays;
+  const dailyAvgUsd =
+    avgBasis.length > 0 ? avgBasis.reduce((sum, d) => sum + d.spendUsd, 0) / avgBasis.length : 0;
+  const withinLimitCount =
+    dailyCap !== null ? days.filter((d) => d.spendUsd <= dailyCap).length : activeDays.length;
+
+  const stats = [
+    {
+      id: 'today',
+      label: tp.daysStatToday,
+      value:
+        dailyCap !== null
+          ? `${format.money(todaySpent)} / ${format.money(dailyCap)}`
+          : format.money(todaySpent),
+      tone:
+        dailyCap !== null && todaySpent >= dailyCap
+          ? 'text-bad'
+          : downgradeThreshold !== null && todaySpent >= downgradeThreshold
+            ? 'text-warn'
+            : 'text-ink',
+    },
+    {
+      id: 'avg',
+      label: tp.daysStatDailyAvg,
+      value: format.money(dailyAvgUsd),
+      tone: 'text-ink',
+    },
+    {
+      id: 'within',
+      label: dailyCap !== null ? tp.daysStatWithinLimit : tp.daysStatActiveDays,
+      value:
+        dailyCap !== null
+          ? fill(tp.daysWithinLimitValue, { within: withinLimitCount, total: days.length })
+          : fill(tp.daysActiveValue, { active: activeDays.length, total: days.length }),
+      tone: dailyCap !== null && withinLimitCount < days.length ? 'text-warn' : 'text-ink',
+    },
+    {
+      id: 'pace',
+      label: tp.daysStatSafePace,
+      value:
+        safeDailyPaceUsd !== null && Number.isFinite(safeDailyPaceUsd)
+          ? fill(tp.daysSafePaceValue, { pace: format.money(safeDailyPaceUsd) })
+          : copy.common.uncapped,
+      tone: 'text-ink',
+    },
+  ];
+
   return (
     <Card
-      span={7}
+      span={12}
       wide
       icon={ChartColumn}
       title={tp.daysTitle}
@@ -41,18 +157,35 @@ export function MyDaysCard({ days, copy, format }: Words & { days: DeveloperCoac
       testId="portal-spend-by-day"
     >
       {used ? (
-        <ColumnChart
-          height={196}
-          track
-          label={tp.daysTitle}
-          x={labels}
-          series={[{ id: 'spend', label: tp.colCost, color: 'var(--viz-1)', values: days.map((d) => d.spendUsd) }]}
-          mutedIndexes={[days.length - 1]}
-          table={{
-            columns: [tp.colTime, tp.colCost, tp.requestsShort],
-            rows: [...days].reverse().map((d) => [format.day(d.date), format.money(d.spendUsd), d.requests]),
-          }}
-        />
+        <div className="space-y-3.5">
+          <dl
+            data-testid="portal-days-stats"
+            className="grid grid-cols-2 gap-3 rounded-xl border border-line bg-paper/70 px-3.5 py-2.5 sm:grid-cols-4"
+          >
+            {stats.map((stat) => (
+              <div key={stat.id} className="min-w-0">
+                <dt className="truncate text-caption text-muted">{stat.label}</dt>
+                <dd className={cn('mt-0.5 truncate font-mono-tabular text-body font-semibold', stat.tone)}>
+                  {stat.value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <ColumnChart
+            height={216}
+            track={chartOpts.track}
+            label={tp.daysTitle}
+            x={chartOpts.x}
+            series={chartOpts.series}
+            mutedIndexes={chartOpts.mutedIndexes}
+            referenceLine={chartOpts.referenceLine}
+            barColor={chartOpts.barColor}
+            table={{
+              columns: [tp.colTime, tp.colCost, tp.requestsShort],
+              rows: [...days].reverse().map((d) => [format.day(d.date), format.money(d.spendUsd), d.requests]),
+            }}
+          />
+        </div>
       ) : (
         <EmptyArt title={tp.noDailySpendYet} detail={tp.daysEmptyDetail} />
       )}
@@ -71,7 +204,7 @@ export function MyModelsCard({
   const [open, setOpen] = useState(false);
   return (
     <Card
-      span={5}
+      span={6}
       wide
       icon={Cpu}
       title={tp.modelsTitle}

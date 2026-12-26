@@ -1,9 +1,16 @@
-import { useMemo } from 'react';
-import { isModelSelectableForRouting, type BudgetEnforcementMode, type ModelCatalogEntry, type OrgNode } from '@agy/shared';
-import { ArrowRightLeft, Lock, OctagonX, Wallet } from 'lucide-react';
+import { Fragment, useMemo } from 'react';
+import {
+  isModelSelectableForRouting,
+  type BudgetEnforcementMode,
+  type ModelCatalogEntry,
+  type OpsSettings,
+  type OrgNode,
+} from '@agy/shared';
+import { ArrowRight, ArrowRightLeft, Lock, OctagonX, Route, Wallet } from 'lucide-react';
 import { upsertBudgetPolicy } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
+import { formatTierLabel } from '../../utils/format';
 import { ToggleSwitch } from '../settings/SettingsShared';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
@@ -18,10 +25,81 @@ const MODES = [
   { id: 'shadow', label: 'Monitor only', testId: 'guardrail-mode-shadow' },
 ] as const;
 
-/** One cheaper model for everything, when the organization's budget names exactly one. */
-export function commonCheaperModel(org: OrgNode | null): string {
-  const targets = new Set(Object.values(org?.policy.downgradeMap ?? {}).filter(Boolean));
-  return targets.size === 1 ? [...targets][0] : '';
+export interface BudgetSafetyDraft {
+  mode: BudgetEnforcementMode;
+  cheaper: boolean;
+  target: string;
+  failClosed: boolean;
+}
+
+/**
+ * Executes the live save sequence for `BudgetSafetyCard`:
+ * - Saves `autoDowngradeEnabled`, `defaultDowngradeModelId`, and `failClosedOnRedisError`
+ *   to org ops settings (never mutating `org.policy.downgradeMap`).
+ * - Updates `org` policy ONLY when `enforcementMode` changed.
+ */
+export async function commitBudgetSafetySave(params: {
+  settings: OpsSettings;
+  org: OrgNode | null;
+  draft: BudgetSafetyDraft;
+  savedMode: BudgetEnforcementMode;
+  savedTarget: string;
+  onSaved: (next: OpsSettings) => void;
+  reloadTree: () => Promise<void>;
+  refresh: () => Promise<void>;
+}): Promise<{ settingsUpdated: boolean; orgPolicyUpdated: boolean }> {
+  const { settings, org, draft, savedMode, savedTarget, onSaved, reloadTree, refresh } = params;
+  let settingsUpdated = false;
+  let orgPolicyUpdated = false;
+
+  if (
+    draft.cheaper !== settings.autoDowngradeEnabled ||
+    draft.target !== savedTarget ||
+    draft.failClosed !== settings.failClosedOnRedisError
+  ) {
+    onSaved(
+      await saveSettings(settings, {
+        autoDowngradeEnabled: draft.cheaper,
+        defaultDowngradeModelId: draft.target || null,
+        failClosedOnRedisError: draft.failClosed,
+      }),
+    );
+    settingsUpdated = true;
+  }
+
+  if (org && draft.mode !== savedMode) {
+    const p = org.policy;
+    await upsertBudgetPolicy('org', org.orgId, {
+      monthlyUsdLimit: p.monthlyUsdLimit,
+      monthlyUncapped: p.monthlyUncapped,
+      dailyUsdLimit: p.dailyUsdLimit,
+      alertPct1: p.alertPct1,
+      alertPct2: p.alertPct2,
+      downgradePct: p.downgradePct,
+      hardStopPct: p.hardStopPct,
+      downgradeMap: p.downgradeMap,
+      resetTimezone: p.resetTimezone,
+      tpmLimit: p.tpmLimit,
+      rpmLimit: p.rpmLimit,
+      maxParallelRequests: p.maxParallelRequests,
+      allowedModelIds: p.allowedModelIds,
+      allowedMcpServers: p.allowedMcpServers,
+      blockedMcpServers: p.blockedMcpServers,
+      blockedTools: p.blockedTools,
+      maxToolSchemaEstTokens: p.maxToolSchemaEstTokens,
+      maxInputTokensPerRequest: p.maxInputTokensPerRequest,
+      maxCostUsdPerRequest: p.maxCostUsdPerRequest,
+      defaultMemberDailyUsdLimit: p.defaultMemberDailyUsdLimit,
+      defaultMemberMonthlyUsdLimit: p.defaultMemberMonthlyUsdLimit,
+      defaultMemberMonthlyUncapped: p.defaultMemberMonthlyUncapped,
+      enforcementMode: draft.mode,
+    });
+    await reloadTree();
+    orgPolicyUpdated = true;
+  }
+
+  await refresh();
+  return { settingsUpdated, orgPolicyUpdated };
 }
 
 /** What a budget does when it fills up, and when it cannot be checked. */
@@ -37,8 +115,8 @@ export function BudgetSafetyCard({
   const { ask, dialog } = useConfirm();
   const { saving, run } = useSave(onStale);
   const savedMode: BudgetEnforcementMode = org?.policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce';
-  const savedTarget = useMemo(() => commonCheaperModel(org), [org]);
-  const { draft, dirty, set, discard } = useDraft(
+  const savedTarget = settings.defaultDowngradeModelId ?? '';
+  const { draft, dirty, set, discard } = useDraft<BudgetSafetyDraft>(
     {
       mode: savedMode,
       cheaper: settings.autoDowngradeEnabled,
@@ -47,7 +125,12 @@ export function BudgetSafetyCard({
     },
     canEdit,
   );
-  const enabled = models.filter((m) => isModelSelectableForRouting(m));
+  const enabled = useMemo(() => models.filter((m) => isModelSelectableForRouting(m)), [models]);
+  const modelNameById = useMemo(() => new Map(models.map((m) => [m.modelId, m.displayName])), [models]);
+  const globalFailoverChain = useMemo(
+    () => (settings.defaultFallbackModelIds ?? []).filter(Boolean),
+    [settings.defaultFallbackModelIds],
+  );
   const from = org?.policy.downgradePct ?? 90;
   const stopAt = org?.policy.hardStopPct ?? 100;
 
@@ -83,46 +166,20 @@ export function BudgetSafetyCard({
 
   const save = () =>
     void run(async () => {
-      if (draft.cheaper !== settings.autoDowngradeEnabled || draft.failClosed !== settings.failClosedOnRedisError) {
-        onSaved(await saveSettings(settings, { autoDowngradeEnabled: draft.cheaper, failClosedOnRedisError: draft.failClosed }));
-      }
-      if (org && (draft.mode !== savedMode || draft.target !== savedTarget)) {
-        const p = org.policy;
-        const downgradeMap: Record<string, string> =
-          draft.target === savedTarget
-            ? { ...p.downgradeMap }
-            : draft.target
-              ? Object.fromEntries(enabled.filter((m) => m.modelId !== draft.target).map((m) => [m.modelId, draft.target]))
-              : {};
-        await upsertBudgetPolicy('org', org.orgId, {
-          monthlyUsdLimit: p.monthlyUsdLimit,
-          monthlyUncapped: p.monthlyUncapped,
-          dailyUsdLimit: p.dailyUsdLimit,
-          alertPct1: p.alertPct1,
-          alertPct2: p.alertPct2,
-          downgradePct: p.downgradePct,
-          hardStopPct: p.hardStopPct,
-          downgradeMap,
-          resetTimezone: p.resetTimezone,
-          tpmLimit: p.tpmLimit,
-          rpmLimit: p.rpmLimit,
-          maxParallelRequests: p.maxParallelRequests,
-          allowedModelIds: p.allowedModelIds,
-          allowedMcpServers: p.allowedMcpServers,
-          blockedMcpServers: p.blockedMcpServers,
-          blockedTools: p.blockedTools,
-          maxToolSchemaEstTokens: p.maxToolSchemaEstTokens,
-          maxInputTokensPerRequest: p.maxInputTokensPerRequest,
-          maxCostUsdPerRequest: p.maxCostUsdPerRequest,
-          enforcementMode: draft.mode,
-        });
-        await reloadTree();
-      }
-      await refresh();
+      await commitBudgetSafetySave({
+        settings,
+        org,
+        draft,
+        savedMode,
+        savedTarget,
+        onSaved,
+        reloadTree,
+        refresh,
+      });
       return { title: 'Budget safety saved', description: 'Changes take effect within 15 seconds.' };
     }, 'Could not save budget safety');
 
-  const targetName = models.find((m) => m.modelId === savedTarget)?.displayName ?? savedTarget;
+  const targetName = savedTarget ? (modelNameById.get(savedTarget) ?? savedTarget) : '';
 
   return (
     <Card
@@ -143,7 +200,9 @@ export function BudgetSafetyCard({
           canEdit ? (
             <Segmented options={MODES} value={draft.mode} onChange={chooseMode} label="Enforcement mode" />
           ) : (
-            <Chip tone={savedMode === 'shadow' ? 'warn' : 'good'}>{savedMode === 'shadow' ? 'Monitor only' : 'Enforce caps'}</Chip>
+            <Chip tone={savedMode === 'shadow' ? 'warn' : 'good'}>
+              {savedMode === 'shadow' ? 'Monitor only' : 'Enforce caps'}
+            </Chip>
           )
         }
       />
@@ -151,10 +210,16 @@ export function BudgetSafetyCard({
         icon={ArrowRightLeft}
         title="Auto-downgrade"
         detail={`At ${from}%`}
-        info="Routes users to a lower-cost fallback model once they reach the downgrade threshold. Select a global fallback here, or configure per-model fallbacks on the Models page."
+        info="Routes users to a lower-cost economy model once any daily or monthly cap reaches the downgrade threshold. Customize per-model overrides and error failover under Models."
         control={
           canEdit ? (
-            <ToggleSwitch id="toggle-auto-downgrade" testId="toggle-auto-downgrade" label="Enable automatic model downgrade" checked={draft.cheaper} onChange={chooseCheaper} />
+            <ToggleSwitch
+              id="toggle-auto-downgrade"
+              testId="toggle-auto-downgrade"
+              label="Enable automatic model downgrade"
+              checked={draft.cheaper}
+              onChange={chooseCheaper}
+            />
           ) : settings.autoDowngradeEnabled ? (
             'On'
           ) : (
@@ -162,31 +227,70 @@ export function BudgetSafetyCard({
           )
         }
       >
-        {canEdit && draft.cheaper ? (
-          <div className="anim-fade">
-            <label htmlFor="guardrails-downgrade-target" className="ledger-label">
-              Fallback model
-            </label>
-            <select id="guardrails-downgrade-target" value={draft.target} onChange={(e) => set({ target: e.target.value })} className="ledger-input max-w-md">
-              <option value="">Use per-model fallback</option>
-              {draft.target && !enabled.some((m) => m.modelId === draft.target) ? (
-                <option value={draft.target}>{models.find((m) => m.modelId === draft.target)?.displayName ?? draft.target}</option>
-              ) : null}
-              {enabled.map((m) => (
-                <option key={m.modelId} value={m.modelId}>
-                  Always use {m.displayName}
-                </option>
-              ))}
-            </select>
-            <p className="mt-1.5 text-small">
-              <Link to={{ page: 'models' }} className={linkClass}>
-                Per-model settings
-              </Link>
+        <div className="space-y-2.5">
+          {canEdit && draft.cheaper ? (
+            <div className="anim-fade">
+              <label htmlFor="guardrails-downgrade-target" className="ledger-label">
+                Global economy target
+              </label>
+              <select
+                id="guardrails-downgrade-target"
+                data-testid="guardrails-downgrade-target"
+                value={draft.target}
+                onChange={(e) => set({ target: e.target.value })}
+                className="ledger-input max-w-md"
+              >
+                <option value="">Cheapest economy model (auto)</option>
+                {draft.target && !enabled.some((m) => m.modelId === draft.target) ? (
+                  <option value={draft.target}>{modelNameById.get(draft.target) ?? draft.target}</option>
+                ) : null}
+                {enabled.map((m) => (
+                  <option key={m.modelId} value={m.modelId}>
+                    {m.displayName} ({formatTierLabel(m.tier)})
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : !canEdit ? (
+            <p className="text-small text-mid">
+              {targetName ? `Global target: ${targetName}` : 'Cheapest economy model (auto)'}
             </p>
+          ) : null}
+
+          <div
+            data-testid="budget-safety-failover-summary"
+            className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-xl border border-line bg-paper px-3 py-2 text-caption"
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium text-mid">
+              <Route className="size-3.5 text-muted" aria-hidden="true" />
+              Global error failover:
+            </span>
+            {globalFailoverChain.length > 0 ? (
+              <span className="inline-flex flex-wrap items-center gap-1">
+                {globalFailoverChain.map((id, idx) => (
+                  <Fragment key={id}>
+                    {idx > 0 ? <ArrowRight className="size-3 text-muted" aria-hidden="true" /> : null}
+                    <span className="rounded-md border border-line bg-card px-1.5 py-0.5 font-medium text-ink">
+                      {modelNameById.get(id) ?? id}
+                    </span>
+                  </Fragment>
+                ))}
+              </span>
+            ) : (
+              <span className="text-muted">Not configured</span>
+            )}
           </div>
-        ) : !canEdit ? (
-          <p className="text-small text-mid">{targetName ? `Always use ${targetName}` : 'Use per-model fallback'}</p>
-        ) : null}
+
+          <p className="text-small">
+            <Link
+              to={{ page: 'models', view: 'routing' }}
+              data-testid="budget-safety-manage-routing-link"
+              className={linkClass}
+            >
+              Manage routing &amp; fallbacks →
+            </Link>
+          </p>
+        </div>
       </SettingRow>
       <SettingRow
         icon={Lock}
@@ -195,7 +299,13 @@ export function BudgetSafetyCard({
         info="When the live budget service cannot be reached, new requests are blocked so spend does not go uncounted."
         control={
           canEdit ? (
-            <ToggleSwitch id="toggle-fail-closed" testId="toggle-fail-closed" label="Fail-closed during budget service outages" checked={draft.failClosed} onChange={chooseFailClosed} />
+            <ToggleSwitch
+              id="toggle-fail-closed"
+              testId="toggle-fail-closed"
+              label="Fail-closed during budget service outages"
+              checked={draft.failClosed}
+              onChange={chooseFailClosed}
+            />
           ) : settings.failClosedOnRedisError ? (
             'On'
           ) : (

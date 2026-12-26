@@ -57,8 +57,10 @@ const {
 } = require('./usageTracker');
 const {
   createUsageViewProvider,
+  formatSharedPoolNoticeText,
   formatTokensCompact,
   openUsagePanel,
+  resolveSharedPoolNotice,
 } = require('./usageWebview');
 
 let PACKAGE_VERSION = '1.1.0';
@@ -2123,7 +2125,7 @@ function formatStatusBarPresentation({
     const local = snapshot && snapshot.localSession ? snapshot.localSession : null;
     const cloudMonthly = cloud && cloud.limits ? cloud.limits.monthly : null;
     const cloudDaily = cloud && cloud.limits ? cloud.limits.daily : null;
-    const cloudTeam = cloud && cloud.limits ? cloud.limits.teamMonthly : null;
+    const sharedPoolNotice = resolveSharedPoolNotice(cloud);
 
     const hasHeaderSpend = Boolean(
       local &&
@@ -2209,23 +2211,22 @@ function formatStatusBarPresentation({
         : 0,
       hdrDailyPct || 0,
     );
-    const teamPct =
-      cloudTeam && !cloudTeam.uncapped && typeof cloudTeam.utilizationPct === 'number'
-        ? cloudTeam.utilizationPct
-        : 0;
-    const maxPct = Math.max(pct || 0, dailyPct, teamPct);
+    const maxPct = Math.max(pct || 0, dailyPct);
 
     const isBlocked = Boolean(
       (local && local.lastBudgetAction === 'blocked') ||
         maxPct >= 100 ||
         (cloudMonthly && cloudMonthly.status === 'blocked') ||
-        (cloudDaily && cloudDaily.status === 'blocked'),
+        (cloudDaily && cloudDaily.status === 'blocked') ||
+        (sharedPoolNotice && sharedPoolNotice.state === 'blocked'),
     );
     const isDowngraded = Boolean(
       !isBlocked &&
         ((local && local.lastBudgetAction === 'downgraded') ||
           maxPct >= 90 ||
-          (cloudMonthly && cloudMonthly.status === 'downgraded')),
+          (cloudMonthly && cloudMonthly.status === 'downgraded') ||
+          (cloudDaily && cloudDaily.status === 'downgraded') ||
+          (sharedPoolNotice && sharedPoolNotice.state === 'downgraded')),
     );
     const isWarning = !isBlocked && (isDowngraded || maxPct >= 85);
 
@@ -2293,11 +2294,11 @@ function formatStatusBarPresentation({
           : `$${spendUsd.toFixed(2)}`;
       mdLines.push(`- **Monthly:** ${mStr}`);
     }
-    if (cloudTeam) {
-      const tStr = cloudTeam.uncapped
-        ? `$${Number(cloudTeam.spendUsd || 0).toFixed(2)} (uncapped)`
-        : `$${Number(cloudTeam.spendUsd || 0).toFixed(2)} / ${formatCapShort(cloudTeam.limitUsd)} \`${renderAsciiBar(cloudTeam.utilizationPct)}\` ${formatPctShort(cloudTeam.utilizationPct)}`;
-      mdLines.push(`- **Team Pool:** ${tStr}`);
+    if (sharedPoolNotice) {
+      const noticeText = formatSharedPoolNoticeText(sharedPoolNotice);
+      if (noticeText) {
+        mdLines.push(`- **Shared budget:** ${noticeText}`);
+      }
     }
 
     const todayWin = cloud && cloud.windows ? cloud.windows.today : null;

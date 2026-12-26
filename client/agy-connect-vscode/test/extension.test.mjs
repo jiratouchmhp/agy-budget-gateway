@@ -2834,14 +2834,18 @@ describe('usageWebview (strict CSP, XSS escaping & WebviewViewProvider)', () => 
     assert.equal(html.includes('" onload="'), false, 'Untrusted attribute breakout must be escaped');
     assert.ok(html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'));
 
-    // Key UI elements present (redesigned human copy, donut, 2x2 gauges, 3-tab shell)
+    // Key UI elements present (personal allowances only, donut, 2-col gauges, 3-tab shell)
     assert.ok(html.includes('120,000 tokens'));
     assert.ok(html.includes('Saved $0.12 · 47% cached'));
     assert.ok(html.includes('74 tok/s'));
-    assert.ok(html.includes('Daily'));
-    assert.ok(html.includes('Monthly'));
-    assert.ok(html.includes('Team'));
-    assert.ok(html.includes('Org unit'));
+    assert.ok(html.includes('Today'));
+    assert.ok(html.includes('This month'));
+    assert.equal(html.includes('Org unit'), false, 'Webview must never render Org unit dollar gauge');
+    assert.equal(html.includes('$420.50'), false, 'Webview must never leak Team Pool spend');
+    assert.equal(html.includes('$1,200'), false, 'Webview must never leak BU Pool spend');
+    assert.equal(html.includes('$10K'), false, 'Webview must never leak BU Pool dollar cap');
+    assert.equal(html.includes('$2K'), false, 'Webview must never leak Team Pool dollar cap');
+    assert.equal(html.includes('data-shared-pool-notice'), false, 'Healthy shared pools must render no notice');
     assert.ok(html.includes('This device'));
     assert.ok(html.includes('Downgraded'));
     assert.equal(html.includes('>ALLOW<'), false, 'Normal allowed calls should use subtle dot instead of ALLOW pill');
@@ -2956,8 +2960,32 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
       assert.equal(detailed.command, 'agyConnect.openUsageMonitor');
       assert.ok(detailed.tooltipMarkdown.includes('**Daily:**'));
       assert.ok(detailed.tooltipMarkdown.includes('**Monthly:**'));
-      assert.ok(detailed.tooltipMarkdown.includes('**Team Pool:**'));
+      assert.equal(
+        detailed.tooltipMarkdown.includes('**Team Pool:**'),
+        false,
+        'Status bar tooltip must not disclose Team Pool dollar amounts',
+      );
+      assert.equal(detailed.tooltipMarkdown.includes('$420.50'), false);
       assert.ok(detailed.tooltipMarkdown.includes('47.4%'));
+
+      // Active sharedPoolNotice surfaces non-dollar status in status bar & tooltip
+      const sharedWarnCloud = makeSampleCloudUsage();
+      sharedWarnCloud.sharedPoolNotice = {
+        scope: 'team',
+        state: 'downgraded',
+        downgradeModelName: 'Gemini 4 Hydrogen',
+      };
+      const sharedWarnPres = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: { ok: true, source: 'cloud+local', cloud: sharedWarnCloud, localSession: {} },
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(sharedWarnPres.backgroundColorId, 'statusBarItem.warningBackground');
+      assert.ok(sharedWarnPres.tooltipMarkdown.includes('Team shared budget is in Economy mode'));
+      assert.equal(sharedWarnPres.tooltipMarkdown.includes('$420.50'), false);
 
       // Stale call (> 30s ago) omits tok/s
       const staleTokSnap = {
@@ -8431,6 +8459,8 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
     cloud.limits.daily.utilizationPct = 94;
     cloud.limits.daily.remainingPct = 6;
     cloud.limits.daily.status = 'downgraded';
+    cloud.limits.monthly.uncapped = true;
+    cloud.limits.monthly.limitUsd = null;
 
     // 5 calls so Overview renders Latest 4 + "See all 5 calls" jump button
     cloud.recentRequests = [
@@ -8573,24 +8603,31 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
     assert.ok(html.includes('dn-thinking'));
     assert.ok(html.includes('@keyframes agy-dn-kf-0'));
 
-    // 2x2 Budget radial gauges (danger, ok, warn, uncapped infinity)
+    // 2-column Personal Allowance radial gauges ONLY (Today + This month; zero Team/BU dollar caps)
     assert.ok(html.includes('budget-grid'));
+    const gaugeTileMatches = html.match(/class="gauge-tile /g) || [];
+    assert.equal(gaugeTileMatches.length, 2, 'Must render only Today and This month personal gauges');
+    assert.ok(html.includes('<span class="gauge-title">Today</span>'));
+    assert.ok(html.includes('<span class="gauge-title">This month</span>'));
+    assert.equal(html.includes('<span class="gauge-title">Team</span>'), false);
+    assert.equal(html.includes('<span class="gauge-title">Org unit</span>'), false);
+    assert.equal(html.includes('$420.50'), false);
+    assert.equal(html.includes('$2K'), false);
     assert.ok(html.includes('gauge-arc-danger'));
-    assert.ok(html.includes('gauge-arc-ok'));
-    assert.ok(html.includes('gauge-arc-warn'));
     assert.ok(html.includes('gauge-arc-uncapped'));
     assert.ok(html.includes('>∞<'));
     assert.ok(html.includes('Resets in 19h 0m'));
     assert.ok(html.includes('19h left'));
 
-    // 14-day smooth SVG area + bar chart with live hover metadata
+    // 14-day smooth SVG area + bar chart with low-spend Daily cap pill and cap-aware readout
     assert.ok(html.includes('Daily spend (14d)'));
+    assert.ok(html.includes('Daily cap $25'));
     assert.ok(html.includes('data-burn-readout'));
     assert.ok(html.includes('class="burn-area"'));
     assert.ok(html.includes('class="burn-line"'));
     assert.ok(html.includes('class="burn-avg"'));
     assert.ok(html.includes('data-burn-day="3"'));
-    assert.ok(html.includes('data-burn-text="Dec 18 · $0.42 · 120K tok · 12 calls"'));
+    assert.ok(html.includes('data-burn-text="Dec 18 · $0.42 / $25 (2%)"'));
 
     // 3-tab shell & all 3 panels rendered (overview active, activity & connection hidden)
     assert.ok(html.includes('data-tab="overview"'));
@@ -8741,6 +8778,133 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
     assert.ok(currentHtml.includes('Last 14 days'));
 
     provider.dispose();
+  });
+
+  it('renders dashed daily allowance reference line, threshold bar colors, cap-aware readout, and quiet non-dollar sharedPoolNotice with strict CSP', () => {
+    const cloud = makeSampleCloudUsage();
+    cloud.limits.daily.limitUsd = 25;
+    cloud.limits.daily.downgradePct = 90;
+    cloud.limits.daily.spendUsd = 14.2;
+    cloud.limits.daily.utilizationPct = 56.8;
+    cloud.limits.daily.remainingPct = 43.2;
+    cloud.limits.daily.status = 'healthy';
+    cloud.dailyBurn14d = [
+      { date: '2026-12-23', spendUsd: 8.5, totalTokens: 120000, requests: 10 },
+      { date: '2026-12-24', spendUsd: 23.0, totalTokens: 320000, requests: 25 }, // >= 90% -> amber
+      { date: '2026-12-25', spendUsd: 26.5, totalTokens: 410000, requests: 34 }, // >= 100% -> coral-red
+      { date: '2026-12-26', spendUsd: 14.2, totalTokens: 210000, requests: 18 }, // 57% of $25
+    ];
+    cloud.sharedPoolNotice = {
+      scope: 'team',
+      scopeName: 'Platform Core',
+      state: 'downgraded',
+      downgradeModelName: 'Gemini 4 Hydrogen',
+    };
+
+    const html = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud, localSession: {} },
+      {
+        nonce: 'DailyCapNonce1234',
+        state: { connected: true, period: 'today', nowMs: Date.parse('2026-12-26T16:45:00.000Z') },
+      },
+    );
+
+    // Strict CSP: ZERO inline style= or on*=
+    assert.equal(/\sstyle\s*=/i.test(html), false);
+    assert.equal(/\son[a-z]+\s*=/i.test(html), false);
+
+    // Only 2 personal allowance tiles (Today + This month) — zero Team/BU dollar amounts
+    const tileCount = (html.match(/class="gauge-tile /g) || []).length;
+    assert.equal(tileCount, 2);
+    assert.ok(html.includes('<span class="gauge-title">Today</span>'));
+    assert.ok(html.includes('<span class="gauge-title">This month</span>'));
+    assert.equal(html.includes('$420.50'), false);
+    assert.equal(html.includes('$2K'), false);
+    assert.equal(html.includes('$10K'), false);
+
+    // Dashed daily cap reference line + label + threshold bar colors + hover readout
+    assert.ok(html.includes('class="burn-cap"'));
+    assert.ok(html.includes('stroke-dasharray="4 3"'));
+    assert.ok(html.includes('class="burn-cap-label mono"'));
+    assert.ok(html.includes('$25/day</text>'));
+    assert.ok(html.includes('class="burn-bar burn-bar-warn"'));
+    assert.ok(html.includes('class="burn-bar burn-bar-over"'));
+    assert.ok(html.includes('data-burn-text="Dec 26 · $14.20 / $25 (57%)"'));
+
+    // Quiet non-dollar shared pool notice (downgraded with model)
+    assert.ok(html.includes('pool-notice-downgraded'));
+    assert.ok(
+      html.includes(
+        'Team shared budget is in Economy mode — frontier calls route to Gemini 4 Hydrogen until reset.',
+      ),
+    );
+
+    // Blocked shared pool notice + XSS escaping of downgradeModelName
+    const blockedCloud = makeSampleCloudUsage();
+    blockedCloud.sharedPoolNotice = {
+      scope: 'team',
+      state: 'blocked',
+    };
+    const blockedHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: blockedCloud, localSession: {} },
+      { nonce: 'BlockedNonce1234', state: { connected: true } },
+    );
+    assert.equal(/\sstyle\s*=/i.test(blockedHtml), false);
+    assert.equal(/\son[a-z]+\s*=/i.test(blockedHtml), false);
+    assert.ok(blockedHtml.includes('pool-notice-blocked'));
+    assert.ok(
+      blockedHtml.includes('Team shared budget reached its limit — ask your manager for a top-up.'),
+    );
+
+    // Fallback: when sharedPoolNotice is omitted but teamMonthly.status === 'downgraded'
+    const fallbackCloud = makeSampleCloudUsage();
+    fallbackCloud.limits.teamMonthly.status = 'downgraded';
+    const fallbackHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: fallbackCloud, localSession: {} },
+      { nonce: 'FallbackNonce123', state: { connected: true } },
+    );
+    assert.ok(
+      fallbackHtml.includes(
+        'Team shared budget is in Economy mode — frontier models are using a lower-cost model.',
+      ),
+    );
+    assert.equal(fallbackHtml.includes('$420.50'), false);
+    assert.equal(fallbackHtml.includes('$2K'), false);
+
+    // XSS escaping on downgradeModelName
+    const xssCloud = makeSampleCloudUsage();
+    xssCloud.sharedPoolNotice = {
+      scope: 'bu',
+      state: 'downgraded',
+      downgradeModelName: '<img src=x onerror="evil()">',
+    };
+    const xssHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: xssCloud, localSession: {} },
+      { nonce: 'XssNoticeNonce12', state: { connected: true } },
+    );
+    assert.equal(xssHtml.includes('<img '), false);
+    assert.ok(xssHtml.includes('&lt;img src=x onerror=&quot;evil()&quot;&gt;'));
+
+    // Uncapped daily limit keeps token/call readout and omits daily cap line/pill
+    const uncappedCloud = makeSampleCloudUsage();
+    uncappedCloud.limits.daily.uncapped = true;
+    uncappedCloud.limits.daily.limitUsd = null;
+    const uncappedHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: uncappedCloud, localSession: {} },
+      { nonce: 'UncappedNonce123', state: { connected: true } },
+    );
+    assert.equal(uncappedHtml.includes('class="burn-cap"'), false);
+    assert.equal(uncappedHtml.includes('Daily cap'), false);
+    assert.ok(uncappedHtml.includes('data-burn-text="Dec 18 · $0.42 · 120K tok · 12 calls"'));
+
+    // usageTracker.sanitizeCloudUsageResponse preserves sharedPoolNotice
+    const sanitized = usageTracker.sanitizeCloudUsageResponse(cloud);
+    assert.deepEqual(sanitized.sharedPoolNotice, {
+      scope: 'team',
+      scopeName: 'Platform Core',
+      state: 'downgraded',
+      downgradeModelName: 'Gemini 4 Hydrogen',
+    });
   });
 });
 

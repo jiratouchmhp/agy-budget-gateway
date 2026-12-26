@@ -386,26 +386,45 @@ describe('role access rules, views, and start pages', () => {
   it('filters page views accurately by role and model-testing availability', () => {
     expect(allowedViews('models', ctx('org_admin', true)).map((v) => v.id)).toEqual([
       'catalog',
+      'routing',
       'garden',
       'credentials',
       'test',
     ]);
     expect(
       allowedViews('models', { role: 'org_admin', canTestModels: true, modelGardenMaasOnly: true }).map((v) => v.id),
-    ).toEqual(['catalog', 'garden', 'test']);
+    ).toEqual(['catalog', 'routing', 'garden', 'test']);
     expect(allowedViews('models', ctx('org_admin', false)).map((v) => v.id)).toEqual([
       'catalog',
+      'routing',
       'garden',
       'credentials',
     ]);
     expect(allowedViews('models', ctx('bu_admin', true)).map((v) => v.id)).toEqual([
       'catalog',
+      'routing',
       'garden',
       'test',
     ]);
+    expect(allowedViews('models', ctx('team_manager', true)).map((v) => v.id)).toEqual([
+      'catalog',
+      'routing',
+      'test',
+    ]);
+    expect(allowedViews('models', ctx('team_manager', false)).map((v) => v.id)).toEqual([
+      'catalog',
+      'routing',
+    ]);
     expect(allowedViews('models', ctx('finops_viewer', true)).map((v) => v.id)).toEqual([
       'catalog',
+      'routing',
     ]);
+    expect(routeHref({ page: 'models', view: 'routing' })).toBe('/models/routing');
+    expect(parseRoute('/models/routing', '')).toEqual({
+      page: 'models',
+      view: 'routing',
+      params: {},
+    });
 
     expect(allowedViews('access', ctx('security_auditor')).map((v) => v.id)).toEqual([
       'roles',

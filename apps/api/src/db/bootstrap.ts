@@ -434,6 +434,9 @@ export async function bootstrapProductionData(
         await repo.upsertBudgetPolicy('org', starter.organization.orgId, {
           monthlyUsdLimit: starter.organization.monthlyUsdLimit,
           dailyUsdLimit: null,
+          defaultMemberDailyUsdLimit: starter.defaultUserPolicy.dailyUsdLimit ?? 25,
+          defaultMemberMonthlyUsdLimit: starter.defaultUserPolicy.monthlyUsdLimit ?? 100,
+          defaultMemberMonthlyUncapped: false,
           ...thresholds,
           downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
           updatedBy: 'system-bootstrap',
@@ -576,6 +579,11 @@ export async function bootstrapProductionData(
             config.bootstrapForcePasswordChange === true &&
             Boolean(config.bootstrapAdminPassword.trim());
 
+          const adminMatchesStarterDefault =
+            admin.monthlyUsdLimit === (starter.defaultUserPolicy.monthlyUsdLimit ?? 100) &&
+            (admin.dailyUsdLimit ?? null) === (starter.defaultUserPolicy.dailyUsdLimit ?? 25);
+          const adminAllowanceSource = adminMatchesStarterDefault ? 'inherited' : 'custom';
+
           if (!user) {
             user = await repo.createUser({
               email: admin.email,
@@ -592,6 +600,7 @@ export async function bootstrapProductionData(
             await repo.upsertBudgetPolicy('user', user.userId, {
               monthlyUsdLimit: admin.monthlyUsdLimit,
               dailyUsdLimit: admin.dailyUsdLimit,
+              allowanceSource: adminAllowanceSource,
               ...thresholds,
               downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
               updatedBy: 'system-bootstrap',
@@ -600,6 +609,7 @@ export async function bootstrapProductionData(
             await repo.upsertBudgetPolicy('user', user.userId, {
               monthlyUsdLimit: admin.monthlyUsdLimit,
               dailyUsdLimit: admin.dailyUsdLimit,
+              allowanceSource: adminAllowanceSource,
               ...thresholds,
               downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
               updatedBy: 'system-bootstrap',

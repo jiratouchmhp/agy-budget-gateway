@@ -41,7 +41,7 @@ Once enrolled, the extension polls `GET <brokerUrl>/me/usage` using your existin
 
 - Shows current spend, monthly cap percentage, and recent throughput (for example, `AGY $2.27/$200 (1.1%) · 72 tok/s`).
 - Switches to warning styling at 85%+ and error styling at 100%.
-- Hovering displays Daily, Monthly, and Team ASCII quota bars plus prompt cache hit rate; clicking opens the Usage Monitor.
+- Hovering displays Daily and Monthly personal allowance bars plus prompt cache hit rate (and a quiet non-dollar notice only if a shared guardrail is actively throttling); clicking opens the Usage Monitor.
 - Configure density with `agyConnect.statusBarFormat` (`detailed`, `compact`, or `minimal`).
 
 ### Activity Bar sidebar (`Antigravity Usage`)
@@ -50,7 +50,7 @@ Open from the Activity Bar or as a pop-out tab via **Antigravity Connect: Open U
 
 - `Today`, `Month`, and `14d` window switcher with total tokens, spend, cache hit rate, and live `tok/s`.
 - 4-segment token breakdown (**Uncached Input**, **Cached Input**, **Thinking**, **Output**) with cache dollar savings.
-- Daily Personal, Monthly Personal, Team Pool, and BU Pool bars with 70/85/90/100% markers, reset countdown, and a 14-day daily burn chart.
+- Personal allowances only (**Today** and **This month**) with reset countdown, a quiet non-dollar notice when a shared pool guardrail is active, and a 14-day daily burn chart with a dashed daily allowance reference line.
 - Top models, top tools, recent metadata-only calls (model, budget action, cache %, `tok/s`, tokens, cost), and enrolled devices (`THIS DEVICE`).
 - Quick actions for **Request Top-Up**, **Copy CLI Command** (`agy-connect usage`), and **Connection Status**.
 

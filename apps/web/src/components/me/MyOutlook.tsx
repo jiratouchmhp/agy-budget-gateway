@@ -1,14 +1,15 @@
 import { CalendarClock, CircleSlash, Clock3, Gauge, Hourglass, Plus, TriangleAlert, UserX, type LucideIcon } from 'lucide-react';
-import { describeMyLimits, type MyLimitId } from '@agy/shared';
+import { describeMyLimits, type MyLimitId, type SharedPoolNotice } from '@agy/shared';
 import type { PortalMeResponse } from '../../api/client';
 import { fill, type PortalCopy } from '../../i18n/portalCopy';
+import { cn } from '../../utils/cn';
 import { formatRoleLabel, formatUsdSubtitle } from '../../utils/format';
 import { Marked, Outlook } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { Face } from '../ui/Face';
 import type { Tone } from '../ui/tones';
 import type { MyFormat } from './format';
-import type { MyGauge } from './myLimits';
+import { readSharedPoolNotice, type MyGauge } from './myLimits';
 
 /** Below this a month-end forecast says nothing. */
 const FORECAST_FROM_USD = 1;
@@ -17,22 +18,41 @@ export function limitName(id: MyLimitId, tp: PortalCopy['portal']): string {
   return { day: tp.scopeNameUserDaily, month: tp.scopeNameUserMonthly, team: tp.scopeNameTeamMonthly, unit: tp.scopeNameBuMonthly }[id];
 }
 
-/** How much is left, or what is in the way, in one line. Below it: when things reset and what ends soon. */
+function sharedPoolBannerText(notice: SharedPoolNotice, tp: PortalCopy['portal']): string {
+  const scopeLabel =
+    notice.scope === 'team'
+      ? tp.sharedPoolTeamName
+      : notice.scope === 'bu'
+        ? tp.sharedPoolBuName
+        : tp.sharedPoolOrgName;
+  if (notice.state === 'blocked') {
+    return fill(tp.sharedPoolBlocked, { scope: scopeLabel });
+  }
+  if (notice.downgradeModelName) {
+    return fill(tp.sharedPoolDowngradedWithModel, { scope: scopeLabel, model: notice.downgradeModelName });
+  }
+  return fill(tp.sharedPoolDowngradedGeneric, { scope: scopeLabel });
+}
+
+/** Personal allowance headline, reset chips, and optional non-dollar shared-pool notice when constrained. */
 export function MyOutlook({
   me,
   limits,
+  sharedPoolNotice,
   reset,
   copy,
   format,
 }: {
   me: PortalMeResponse;
   limits: readonly MyGauge[];
+  sharedPoolNotice?: SharedPoolNotice | null;
   reset: { dateLabel: string; timeZone: string };
   copy: PortalCopy;
   format: MyFormat;
 }) {
   const tp = copy.portal;
   const { user, team, bu, coaching } = me;
+  const notice = sharedPoolNotice !== undefined ? sharedPoolNotice : readSharedPoolNotice(me);
   const found = describeMyLimits(limits);
   const fullest = found?.fullest;
   const month = limits.find((l) => l.id === 'month');
@@ -98,6 +118,28 @@ export function MyOutlook({
           </div>
         </div>
       </div>
+
+      {notice ? (
+        <div
+          role="status"
+          data-testid="portal-shared-pool-notice"
+          data-state={notice.state}
+          className={cn(
+            'anim-fade flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-small font-medium',
+            notice.state === 'blocked'
+              ? 'border-status-blocked-border bg-bad-soft text-bad'
+              : 'border-status-alert-border bg-warn-soft text-warn',
+          )}
+        >
+          {notice.state === 'blocked' ? (
+            <CircleSlash className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          ) : (
+            <TriangleAlert className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          )}
+          <span className="min-w-0">{sharedPoolBannerText(notice, tp)}</span>
+        </div>
+      ) : null}
+
       <div className="flex flex-wrap gap-2">
         {fullest && fullest.state !== 'ok' ? (
           <Chip icon={Hourglass}>

@@ -4,9 +4,26 @@
  * Enterprise Admin Console / Developer Portal (`@agy/web`).
  */
 
+import type {
+  AllowanceSource,
+  EffectiveAllowanceSource,
+} from './memberAllowance.js';
 import type { EffortLevel } from './modelEffort.js';
 import type { RolePermissionMatrixEntry } from './rbac.js';
 
+export type {
+  AllowanceSource,
+  ComputeSafeDailyPaceParams,
+  EffectiveAllowanceSource,
+  EffectiveMemberAllowance,
+  MemberAllowancePolicyLike,
+  MemberAllowancePreset,
+  MemberAllowanceScopeNames,
+  OpsAllowanceDefaultsLike,
+  ResolveEffectiveMemberAllowanceParams,
+  SafeDailyPaceResult,
+  UserAllowancePolicyLike,
+} from './memberAllowance.js';
 export type { EffortLevel } from './modelEffort.js';
 
 // ---------------------------------------------------------------------------
@@ -479,6 +496,14 @@ export interface BudgetPolicy {
   maxCostUsdPerRequest?: number | null;
   /** Enforcement mode: `'enforce'` blocks/downgrades live; `'shadow'` observes and logs without blocking. */
   enforcementMode?: BudgetEnforcementMode;
+  /** Optional per-developer daily allowance default set on `org`, `bu`, or `team` scopes. */
+  defaultMemberDailyUsdLimit?: number | null;
+  /** Optional per-developer monthly allowance default set on `org`, `bu`, or `team` scopes. */
+  defaultMemberMonthlyUsdLimit?: number | null;
+  /** When true on `org`, `bu`, or `team`, inheriting developers have no monthly dollar cap. */
+  defaultMemberMonthlyUncapped?: boolean | null;
+  /** For `user` policies: `'inherited'` tracks Company -> BU -> Team defaults; `'custom'` keeps explicit caps. */
+  allowanceSource?: AllowanceSource;
   updatedBy: string | null;
   updatedAt: string;
 }
@@ -507,19 +532,25 @@ export interface UpsertBudgetPolicyInput {
   maxInputTokensPerRequest?: number | null;
   maxCostUsdPerRequest?: number | null;
   enforcementMode?: BudgetEnforcementMode;
+  defaultMemberDailyUsdLimit?: number | null;
+  defaultMemberMonthlyUsdLimit?: number | null;
+  defaultMemberMonthlyUncapped?: boolean | null;
+  allowanceSource?: AllowanceSource;
   updatedBy?: string;
 }
 
 export type UpdateBudgetPolicyInput = UpsertBudgetPolicyInput;
 
 export interface BulkApplyBudgetInput {
+  orgWide?: boolean;
   teamId?: string;
   buId?: string;
   userIds?: string[];
-  monthlyUsdLimit: number;
+  monthlyUsdLimit?: number;
   monthlyUncapped?: boolean;
   dailyUsdLimit?: number | null;
   dailyCapMode?: BulkApplyDailyCapMode;
+  resetToInherited?: boolean;
   dryRun?: boolean;
   alertPct1?: number;
   alertPct2?: number;
@@ -535,6 +566,59 @@ export interface BulkApplyBudgetResponse {
   dryRun?: boolean;
   affectedUserCount?: number;
   sampleUserEmails?: string[];
+}
+
+export interface DeveloperAllowanceOverrideScope {
+  scopeType: 'bu' | 'team';
+  scopeId: string;
+  scopeName: string;
+  parentName?: string;
+  dailyUsdLimit: number | null;
+  monthlyUsdLimit: number | null;
+  monthlyUncapped: boolean;
+  activeUserCount: number;
+  inheritingUserCount: number;
+}
+
+export interface DeveloperAllowanceDefaultsResponse {
+  orgId: string;
+  orgName: string;
+  dailyUsdLimit: number | null;
+  monthlyUsdLimit: number;
+  monthlyUncapped: boolean;
+  totalActiveUsers: number;
+  inheritingCompanyCount: number;
+  inheritingScopeOverrideCount: number;
+  customOverrideCount: number;
+  scopeOverrides: DeveloperAllowanceOverrideScope[];
+}
+
+export interface UpdateDeveloperAllowanceDefaultsInput {
+  dailyUsdLimit: number | null;
+  monthlyUsdLimit: number;
+  monthlyUncapped?: boolean;
+  dryRun?: boolean;
+  resetCustomOverrides?: boolean;
+}
+
+export interface DeveloperAllowanceSampleUser {
+  userId: string;
+  displayName: string;
+  email: string;
+  teamName: string;
+  currentDailyUsd: number | null;
+  currentMonthlyUsd: number;
+  nextDailyUsd: number | null;
+  nextMonthlyUsd: number;
+}
+
+export interface UpdateDeveloperAllowanceDefaultsResponse
+  extends DeveloperAllowanceDefaultsResponse {
+  dryRun: boolean;
+  affectedCount: number;
+  preservedCustomCount: number;
+  preservedLowerOverrideCount: number;
+  sampleUsers?: DeveloperAllowanceSampleUser[];
 }
 
 /** Live spend and enforcement state attached to every Org/BU/Team/User tree node. */
@@ -796,6 +880,45 @@ export interface UpdateModelCatalogInput {
 
 export type CreateModelInput = CreateModelCatalogInput;
 export type UpdateModelInput = UpdateModelCatalogInput;
+
+export interface ModelRoutingRuleItem {
+  modelId: string;
+  /** `null` = follow global default, `'__none__'` = never downgrade, or explicit target model ID. */
+  downgradeTargetModelId: string | null;
+  /** Empty array = follow global `defaultFallbackModelIds`; non-empty = per-model error failover chain. */
+  fallbackModelIds: string[];
+  displayName?: string;
+  provider?: ModelProvider;
+  tier?: ModelTier;
+  enabled?: boolean;
+  inputUsdPer1m?: number;
+  outputUsdPer1m?: number;
+  effectiveDowngradeModelId?: string | null;
+  effectiveDowngradeSource?: 'global' | 'custom' | 'never' | 'economy_floor';
+  effectiveFallbackModelIds?: string[];
+  downgradeSavingsPct?: number | null;
+}
+
+export interface ModelRoutingRulesResponse {
+  autoDowngradeEnabled: boolean;
+  defaultDowngradeModelId: string | null;
+  defaultFallbackModelIds: string[];
+  downgradeThresholdPct: number;
+  items: ModelRoutingRuleItem[];
+  updatedAt?: string;
+}
+
+export interface UpdateModelRoutingRulesInput {
+  autoDowngradeEnabled?: boolean;
+  defaultDowngradeModelId?: string | null;
+  defaultFallbackModelIds?: string[];
+  downgradeThresholdPct?: number;
+  overrides?: Array<{
+    modelId: string;
+    downgradeTargetModelId?: string | null;
+    fallbackModelIds?: string[];
+  }>;
+}
 
 /** Provider credential vault metadata (NEVER includes raw secret material). */
 export interface ProviderCredential {
@@ -1199,6 +1322,8 @@ export interface OpsSettings {
   autoDowngradeEnabled: boolean;
   /** Optional org-wide default downgrade model ID when a scope does not specify a custom downgradeMap (null = dynamically pick cheapest enabled economy model). */
   defaultDowngradeModelId?: string | null;
+  /** Optional org-wide default ordered failover chain tried on upstream 429/5xx/timeouts when a model has no per-model fallback list. */
+  defaultFallbackModelIds?: string[];
   /** Enables Phase 1 static virtual keys (Testing / POC Only). Set false for hardened mTLS production. */
   allowPhase1StaticKeys: boolean;
   /** Enables LiteLLM encrypted vault storage for external provider API keys (default true; set false to require GCP ADC or Secret Manager). */
@@ -1291,6 +1416,7 @@ export interface UpdateOpsSettingsInput {
   promptAuditRetentionDays?: number;
   autoDowngradeEnabled?: boolean;
   defaultDowngradeModelId?: string | null;
+  defaultFallbackModelIds?: string[];
   allowPhase1StaticKeys?: boolean;
   allowManagedVaultApiKeys?: boolean;
   allowPrivateVpcEndpoints?: boolean;
@@ -4386,11 +4512,25 @@ export interface BrokerAllowedModelEntry {
 
 export type BrokerBudgetAction = 'allowed' | 'downgraded' | 'blocked';
 
+export interface SharedPoolNotice {
+  scope: 'team' | 'bu' | 'org';
+  scopeName?: string;
+  state: 'downgraded' | 'blocked';
+  downgradeModelName?: string | null;
+}
+
+export interface PersonalAllowanceMeta {
+  source: EffectiveAllowanceSource;
+  sourceScopeName: string;
+  safeDailyPaceUsd: number | null;
+  daysRemainingInPeriod: number;
+}
+
 export interface BrokerUsageLimitScope {
   scope: 'user_daily' | 'user_monthly' | 'team_monthly' | 'bu_monthly';
   label: string;
   spendUsd: number;
-  limitUsd: number;
+  limitUsd: number | null;
   uncapped: boolean;
   utilizationPct: number;
   remainingPct: number;
@@ -4399,6 +4539,8 @@ export interface BrokerUsageLimitScope {
   downgradePct: number;
   hardStopPct: number;
   activeTopupUsd: number;
+  /** True when team/BU dollar totals have been redacted for a non-admin caller. */
+  redacted?: boolean;
 }
 
 export interface BrokerUsageWindowSummary {
@@ -4509,12 +4651,16 @@ export interface BrokerPersonalUsageResponse {
   recentRequests: BrokerRecentRequestItem[];
   devices: BrokerUsageDeviceItem[];
   telemetryHealth?: PortalTelemetryHealth;
+  sharedPoolNotice?: SharedPoolNotice | null;
+  allowanceMeta?: PersonalAllowanceMeta;
   links: {
     portalUrl: string;
     topUpUrl: string;
   };
   syncedAt: string;
 }
+
+export type BrokerUsageResponse = BrokerPersonalUsageResponse;
 
 export type SetupManifestArtifactKind = 'vsix' | 'installer' | 'binary';
 export type SetupManifestArtifactOs = 'all' | 'macos' | 'windows' | 'linux';
@@ -4563,6 +4709,8 @@ export interface PortalScopeSummary {
   /** Share of the cap from which cheaper models answer. */
   downgradePct?: number;
   status: UserNode['status'];
+  /** True when team/BU/org dollar totals have been redacted for a non-admin developer caller. */
+  redacted?: boolean;
 }
 
 export interface PortalRunningTotalSeries {
@@ -4615,6 +4763,8 @@ export interface PortalMeResponse {
   byRepo?: PortalRepoSpendRow[];
   byWorkflow?: PortalWorkflowSpendRow[];
   telemetryHealth?: PortalTelemetryHealth;
+  sharedPoolNotice?: SharedPoolNotice | null;
+  allowanceMeta?: PersonalAllowanceMeta;
   gatewayPublicHost?: string;
   controlPlaneHost?: string;
   brokerPublicUrl?: string;

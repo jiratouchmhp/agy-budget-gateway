@@ -1,10 +1,15 @@
-import { useMemo } from 'react';
-import type { DisplayCurrency } from '@agy/shared';
+import { useEffect, useMemo, useState } from 'react';
+import type { DeveloperAllowanceDefaultsResponse, DisplayCurrency } from '@agy/shared';
 import { nextMonthlyReset } from '@agy/shared';
 import { Bell, Clock, DollarSign, Globe, ShieldCheck, Target, Wallet } from 'lucide-react';
+import {
+  getDeveloperAllowanceDefaults,
+  updateDeveloperAllowanceDefaults,
+} from '../../api/budgetLimits';
 import { Link } from '../../router';
 import { useSession } from '../../session';
-import { formatDisplayCurrency } from '../../utils/format';
+import { formatDisplayCurrency, pluralize } from '../../utils/format';
+import { useToast } from '../ToastProvider';
 import { formatHumanDate, getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Card, Grid } from '../ui/Card';
 import { FactList } from '../ui/Page';
@@ -196,57 +201,154 @@ function CurrencyCard() {
 }
 
 function NewPeopleCard() {
-  const { settings } = useSettings();
-  const month = settings.defaultUserMonthlyUsdLimit ?? 200;
-  const day = settings.defaultUserDailyUsdLimit ?? null;
-  const card = useSettingsCard('new-people', { month: String(month), day: day === null ? '' : String(day) });
+  const { settings, reload } = useSettings();
+  const { pushToast } = useToast();
+  const [liveDefaults, setLiveDefaults] = useState<DeveloperAllowanceDefaultsResponse | null>(null);
+  const [savingDefaults, setSavingDefaults] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getDeveloperAllowanceDefaults(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setLiveDefaults(res);
+      })
+      .catch(() => {
+        // Fall back quietly to settings values when endpoint is unavailable.
+      });
+    return () => controller.abort();
+  }, [settings.updatedAt]);
+
+  const monthlyUncappedSaved = liveDefaults?.monthlyUncapped ?? false;
+  const month = liveDefaults?.monthlyUsdLimit ?? settings.defaultUserMonthlyUsdLimit ?? 200;
+  const day = liveDefaults !== null ? liveDefaults.dailyUsdLimit : (settings.defaultUserDailyUsdLimit ?? null);
+
+  const card = useSettingsCard('new-people', {
+    month: String(month),
+    day: day === null ? '' : String(day),
+    uncapped: monthlyUncappedSaved,
+  });
+
+  async function saveDefaults() {
+    if (!card.canEdit || savingDefaults) return;
+    setSaveError(null);
+    const uncapped = Boolean(card.value.uncapped);
+    const monthly = uncapped ? 0 : Number(card.value.month);
+    const daily = card.value.day.trim() === '' ? null : Number(card.value.day);
+    if ((!uncapped && (card.value.month.trim() === '' || !(monthly >= 0))) || (daily !== null && !(daily >= 0))) {
+      setSaveError('Enter non-negative amounts.');
+      return;
+    }
+    setSavingDefaults(true);
+    try {
+      const updated = await updateDeveloperAllowanceDefaults({
+        dailyUsdLimit: daily,
+        monthlyUsdLimit: monthly,
+        monthlyUncapped: uncapped,
+        dryRun: false,
+      });
+      setLiveDefaults(updated);
+      await reload();
+      card.cancel();
+      pushToast({
+        variant: 'success',
+        title: 'Company default allowance saved',
+        description: `Updated ${pluralize(updated.affectedCount, 'inheriting developer', 'inheriting developers')}; custom overrides stayed unchanged.`,
+      });
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Could not save default budget.');
+    } finally {
+      setSavingDefaults(false);
+    }
+  }
+
   return (
     <SettingsCard
-      state={card}
+      state={{ ...card, saving: savingDefaults || card.saving, error: saveError ?? card.error }}
       icon={Wallet}
+      testId="settings-default-budget-card"
       title="Default budget"
-      info="Applied to users added via directory sync or first sign-in. Existing user budgets are not modified."
+      info="Company-wide default for inheriting developers and new hires. Saving here updates all inheriting developers while leaving custom overrides unchanged."
       facts={[
-        { label: 'Monthly', value: wholeMoney(month) },
-        { label: 'Daily', value: day === null ? 'Uncapped' : wholeMoney(day) },
+        { label: 'Daily', value: day === null ? 'No daily cap' : wholeMoney(day) },
+        { label: 'Monthly', value: monthlyUncappedSaved ? 'Uncapped' : wholeMoney(month) },
+        ...(liveDefaults
+          ? [
+              {
+                label: 'Following default',
+                value: `${liveDefaults.inheritingCompanyCount} of ${liveDefaults.totalActiveUsers} active`,
+              },
+            ]
+          : []),
       ]}
-      onSave={() =>
-        void card.submit(() => {
-          const monthly = Number(card.value.month);
-          const daily = card.value.day.trim() === '' ? null : Number(card.value.day);
-          if (card.value.month.trim() === '' || !(monthly >= 0) || (daily !== null && !(daily >= 0)))
-            throw new Invalid('Enter non-negative amounts.');
-          return { defaultUserMonthlyUsdLimit: monthly, defaultUserDailyUsdLimit: daily };
-        }, 'Default user budget saved')
-      }
+      onSave={() => void saveDefaults()}
       form={
         <>
-          <Field label="Monthly limit (USD)" htmlFor="ops-default-user-monthly">
-            <input
-              id="ops-default-user-monthly"
-              type="number"
-              min="0"
-              step="1"
-              value={card.value.month}
-              onChange={(e) => card.set({ month: e.target.value })}
-              className="ledger-input font-mono-tabular"
-            />
-          </Field>
           <Field label="Daily limit (USD)" htmlFor="ops-default-user-daily" hint="Leave blank for no daily limit.">
             <input
               id="ops-default-user-daily"
               type="number"
               min="0"
               step="1"
-              placeholder="Uncapped"
+              placeholder="No daily cap"
               value={card.value.day}
-              onChange={(e) => card.set({ day: e.target.value })}
+              onChange={(e) => {
+                setSaveError(null);
+                card.set({ day: e.target.value });
+              }}
               className="ledger-input font-mono-tabular"
             />
           </Field>
+          <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label htmlFor="ops-default-user-monthly" className="text-caption font-medium text-mid">
+                Monthly limit (USD)
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
+                <input
+                  id="ops-default-user-monthly-uncapped"
+                  type="checkbox"
+                  checked={Boolean(card.value.uncapped)}
+                  onChange={(e) => {
+                    setSaveError(null);
+                    card.set({ uncapped: e.target.checked });
+                  }}
+                  className="rounded border-line accent-plot"
+                />
+                Uncapped
+              </label>
+            </div>
+            <input
+              id="ops-default-user-monthly"
+              type="number"
+              min="0"
+              step="1"
+              disabled={Boolean(card.value.uncapped)}
+              placeholder={card.value.uncapped ? 'Uncapped' : '200'}
+              value={card.value.uncapped ? '' : card.value.month}
+              onChange={(e) => {
+                setSaveError(null);
+                card.set({ month: e.target.value });
+              }}
+              className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
+            />
+            <p className="ledger-hint">
+              Updates inheriting developers across the company immediately.
+            </p>
+          </div>
         </>
       }
-    />
+    >
+      <div className="order-1 pt-1">
+        <Link
+          to={{ page: 'budgets' }}
+          data-testid="settings-manage-defaults-link"
+          className="inline-flex items-center gap-1 text-small font-medium text-plot underline-offset-2 hover:underline"
+        >
+          Manage on Budgets →
+        </Link>
+      </div>
+    </SettingsCard>
   );
 }
 

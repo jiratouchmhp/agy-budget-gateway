@@ -9,6 +9,7 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   computeActiveTopupUsd,
+  resolveEffectiveMemberAllowance,
   type AccessReviewCampaign,
   type AccessReviewCampaignStatus,
   type AccessReviewItem,
@@ -19,6 +20,7 @@ import {
   type AdminApiToken,
   type AdminApiTokenStatus,
   type AdminAuditEvent,
+  type AllowanceSource,
   type AuthPhase,
   type BillingPeriodClosure,
   type BillingPeriodClosureStatus,
@@ -447,6 +449,21 @@ function mapPolicyRow(r: PgRow): BudgetPolicy {
     enforcementMode: (String(r.enforcement_mode ?? 'enforce') === 'shadow'
       ? 'shadow'
       : 'enforce') as BudgetEnforcementMode,
+    defaultMemberDailyUsdLimit:
+      r.default_member_daily_usd_limit === null || r.default_member_daily_usd_limit === undefined
+        ? null
+        : toNum(r.default_member_daily_usd_limit),
+    defaultMemberMonthlyUsdLimit:
+      r.default_member_monthly_usd_limit === null || r.default_member_monthly_usd_limit === undefined
+        ? null
+        : toNum(r.default_member_monthly_usd_limit),
+    defaultMemberMonthlyUncapped:
+      r.default_member_monthly_uncapped === null || r.default_member_monthly_uncapped === undefined
+        ? null
+        : toBool(r.default_member_monthly_uncapped),
+    allowanceSource: (String(r.allowance_source ?? 'inherited') === 'custom'
+      ? 'custom'
+      : 'inherited') as AllowanceSource,
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -765,6 +782,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
     defaultDowngradeModelId: toNullStr(r.default_downgrade_model_id),
+    defaultFallbackModelIds: parseJson<string[]>(r.default_fallback_model_ids_json, []),
     allowPhase1StaticKeys:
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
@@ -1855,6 +1873,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async init(): Promise<void> {
     await this.withBootstrapLock(async () => {
+      const preMigrationAllowanceColRes = await this.query(
+        `SELECT 1 AS ok
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name = 'budget_policies'
+           AND column_name = 'allowance_source'`,
+      );
+      const addedAllowanceSourceCol = preMigrationAllowanceColRes.rows.length === 0;
       const ddl = `
       CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
@@ -2242,6 +2268,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_input_tokens_per_request INT;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_cost_usd_per_request NUMERIC(12, 4);
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS enforcement_mode TEXT NOT NULL DEFAULT 'enforce';
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS default_member_daily_usd_limit NUMERIC(12, 4);
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS default_member_monthly_usd_limit NUMERIC(12, 4);
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS default_member_monthly_uncapped BOOLEAN;
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS allowance_source TEXT NOT NULL DEFAULT 'inherited';
 
       CREATE TABLE IF NOT EXISTS provider_credentials (
         credential_id           TEXT PRIMARY KEY,
@@ -2407,6 +2437,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS min_client_version TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS billing_cycle_start_day INT NOT NULL DEFAULT 1;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_downgrade_model_id TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_fallback_model_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -3009,6 +3040,65 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               updatedAt,
             ],
           );
+        }
+      }
+
+      // Safe idempotent startup backfill for cascading developer allowances:
+      // 1. Seed org policy default member allowances from ops_settings when all three columns are NULL.
+      const opsBackfillRes = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
+      const opsForBackfill = opsBackfillRes.rows[0] ? mapOpsRow(opsBackfillRes.rows[0]) : null;
+      const seedDaily = opsForBackfill?.defaultUserDailyUsdLimit ?? 25;
+      const seedMonthly = opsForBackfill?.defaultUserMonthlyUsdLimit ?? 200;
+      const orgSeedRes = await this.query(
+        `UPDATE budget_policies
+         SET default_member_daily_usd_limit = $1,
+             default_member_monthly_usd_limit = $2,
+             default_member_monthly_uncapped = FALSE
+         WHERE scope_type = 'org'
+           AND default_member_daily_usd_limit IS NULL
+           AND default_member_monthly_usd_limit IS NULL
+           AND default_member_monthly_uncapped IS NULL`,
+        [seedDaily, seedMonthly],
+      );
+      const orgPoliciesSeeded = orgSeedRes.rowCount ?? 0;
+
+      // 2. Preserve any existing user's customized cap as `allowance_source = 'custom'`
+      //    when migrating or backfilling, so no customized user cap is ever overwritten silently.
+      if (addedAllowanceSourceCol || orgPoliciesSeeded > 0) {
+        const [allPolicyRes, allUsersRes] = await Promise.all([
+          this.query('SELECT * FROM budget_policies'),
+          this.query('SELECT user_id, org_id, bu_id, team_id FROM users'),
+        ]);
+        const mappedPolicies = allPolicyRes.rows.map(mapPolicyRow);
+        const policyByKey = new Map(
+          mappedPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]),
+        );
+        for (const u of allUsersRes.rows) {
+          const userId = String(u.user_id);
+          const userPol = policyByKey.get(`user:${userId}`);
+          if (!userPol || userPol.allowanceSource === 'custom') continue;
+          const resolved = resolveEffectiveMemberAllowance({
+            teamPolicy: policyByKey.get(`team:${String(u.team_id)}`) ?? null,
+            buPolicy: policyByKey.get(`bu:${String(u.bu_id)}`) ?? null,
+            orgPolicy: policyByKey.get(`org:${String(u.org_id)}`) ?? null,
+            opsSettings: opsForBackfill,
+          });
+          const sameMonthly = resolved.inheritedMonthlyUncapped
+            ? Boolean(userPol.monthlyUncapped)
+            : !Boolean(userPol.monthlyUncapped) &&
+              Math.abs(userPol.monthlyUsdLimit - resolved.inheritedMonthlyUsdLimit) < 1e-6;
+          const sameDaily =
+            resolved.inheritedDailyUsdLimit === null
+              ? userPol.dailyUsdLimit === null || userPol.dailyUsdLimit === undefined
+              : userPol.dailyUsdLimit !== null &&
+                userPol.dailyUsdLimit !== undefined &&
+                Math.abs(userPol.dailyUsdLimit - resolved.inheritedDailyUsdLimit) < 1e-6;
+          if (!sameMonthly || !sameDaily) {
+            await this.query(
+              "UPDATE budget_policies SET allowance_source = 'custom' WHERE policy_id = $1::uuid",
+              [userPol.policyId],
+            );
+          }
         }
       }
     });
@@ -4102,6 +4192,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         : (existing?.maxCostUsdPerRequest ?? null);
     const enforcementMode: BudgetEnforcementMode =
       input.enforcementMode ?? existing?.enforcementMode ?? 'enforce';
+    const defaultMemberDailyUsdLimit =
+      input.defaultMemberDailyUsdLimit !== undefined
+        ? input.defaultMemberDailyUsdLimit
+        : (existing?.defaultMemberDailyUsdLimit ?? null);
+    const defaultMemberMonthlyUsdLimit =
+      input.defaultMemberMonthlyUsdLimit !== undefined
+        ? input.defaultMemberMonthlyUsdLimit
+        : (existing?.defaultMemberMonthlyUsdLimit ?? null);
+    const defaultMemberMonthlyUncapped =
+      input.defaultMemberMonthlyUncapped !== undefined
+        ? input.defaultMemberMonthlyUncapped
+        : (existing?.defaultMemberMonthlyUncapped ?? null);
+    const allowanceSource: AllowanceSource =
+      input.allowanceSource ?? existing?.allowanceSource ?? 'inherited';
     const res = await this.query(
       `INSERT INTO budget_policies (
          policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
@@ -4110,10 +4214,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json,
          allowed_mcp_servers_json, blocked_mcp_servers_json, blocked_tools_json,
          max_tool_schema_est_tokens, max_input_tokens_per_request, max_cost_usd_per_request,
-         enforcement_mode, updated_by, updated_at
+         enforcement_mode, default_member_daily_usd_limit, default_member_monthly_usd_limit,
+         default_member_monthly_uncapped, allowance_source, updated_by, updated_at
        ) VALUES (
          $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::timestamptz, $14::jsonb, $15,
-         $16, $17, $18, $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23, $24, $25, $26, $27, NOW()
+         $16, $17, $18, $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23, $24, $25, $26, $27, $28, $29, $30, $31, NOW()
        )
        ON CONFLICT (scope_type, scope_id) DO UPDATE SET
          monthly_usd_limit = EXCLUDED.monthly_usd_limit,
@@ -4139,6 +4244,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          max_input_tokens_per_request = EXCLUDED.max_input_tokens_per_request,
          max_cost_usd_per_request = EXCLUDED.max_cost_usd_per_request,
          enforcement_mode = EXCLUDED.enforcement_mode,
+         default_member_daily_usd_limit = EXCLUDED.default_member_daily_usd_limit,
+         default_member_monthly_usd_limit = EXCLUDED.default_member_monthly_usd_limit,
+         default_member_monthly_uncapped = EXCLUDED.default_member_monthly_uncapped,
+         allowance_source = EXCLUDED.allowance_source,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -4177,6 +4286,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         maxInputTokensPerRequest,
         maxCostUsdPerRequest,
         enforcementMode,
+        defaultMemberDailyUsdLimit,
+        defaultMemberMonthlyUsdLimit,
+        defaultMemberMonthlyUncapped,
+        allowanceSource,
         input.updatedBy ?? existing?.updatedBy ?? 'ops-admin',
       ],
     );
@@ -4690,6 +4803,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.defaultDowngradeModelId !== undefined
           ? toTrimmedNull(input.defaultDowngradeModelId)
           : (current.defaultDowngradeModelId ?? null),
+      defaultFallbackModelIds:
+        input.defaultFallbackModelIds !== undefined
+          ? Array.from(
+              new Set(
+                input.defaultFallbackModelIds
+                  .map((id) => id.trim().toLowerCase())
+                  .filter(Boolean),
+              ),
+            )
+          : (current.defaultFallbackModelIds ?? []),
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       allowManagedVaultApiKeys:
         input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
@@ -4826,8 +4949,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -4879,6 +5002,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          min_client_version = EXCLUDED.min_client_version,
          billing_cycle_start_day = EXCLUDED.billing_cycle_start_day,
          default_downgrade_model_id = EXCLUDED.default_downgrade_model_id,
+         default_fallback_model_ids_json = EXCLUDED.default_fallback_model_ids_json,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -4933,6 +5057,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.minClientVersion ?? null,
         next.billingCycleStartDay ?? 1,
         next.defaultDowngradeModelId ?? null,
+        JSON.stringify(next.defaultFallbackModelIds ?? []),
         next.updatedBy ?? null,
       ],
     );

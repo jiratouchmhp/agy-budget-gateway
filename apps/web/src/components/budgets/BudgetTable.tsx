@@ -132,18 +132,53 @@ export function sortBudgetUnitRows(
     }));
 }
 
-/** Compact inline pills displayed when a daily cap or uncapped monitor-only mode is active on a scope. */
-function PolicyPills({ node }: { node: BudgetNode }) {
+/** Compact inline pills displayed when a daily cap, custom member default, or uncapped monitor-only mode is active on a scope. */
+function PolicyPills({ kind, node }: { kind: BudgetKind; node: BudgetNode }) {
   const dailyCap =
     typeof node.policy.dailyUsdLimit === 'number' && Number.isFinite(node.policy.dailyUsdLimit) && node.policy.dailyUsdLimit > 0
       ? node.policy.dailyUsdLimit
       : null;
+
+  const memberDaily =
+    typeof node.policy.defaultMemberDailyUsdLimit === 'number' &&
+    Number.isFinite(node.policy.defaultMemberDailyUsdLimit)
+      ? node.policy.defaultMemberDailyUsdLimit
+      : null;
+  const memberMonthly =
+    typeof node.policy.defaultMemberMonthlyUsdLimit === 'number' &&
+    Number.isFinite(node.policy.defaultMemberMonthlyUsdLimit)
+      ? node.policy.defaultMemberMonthlyUsdLimit
+      : null;
+  const memberUncapped = node.policy.defaultMemberMonthlyUncapped === true;
+  const hasMemberDefault =
+    (kind === 'unit' || kind === 'team') &&
+    (memberDaily !== null || memberMonthly !== null || memberUncapped);
+
+  const memberDefaultText = hasMemberDefault
+    ? (() => {
+        const parts: string[] = [];
+        if (memberDaily !== null) parts.push(`${formatCapMoney(memberDaily)}/d`);
+        if (memberUncapped) parts.push('Uncapped');
+        else if (memberMonthly !== null) parts.push(`${formatCapMoney(memberMonthly)}/mo`);
+        return `Dev: ${parts.join(' · ')}`;
+      })()
+    : null;
+
   // Capped monitor-only rows already display "Monitor only" / "Over (monitor only)" in the status column.
   const showMonitorPill = node.policy.enforcementMode === 'shadow' && Boolean(node.policy.monthlyUncapped);
-  if (dailyCap === null && !showMonitorPill) return null;
+  if (dailyCap === null && !memberDefaultText && !showMonitorPill) return null;
 
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
+      {memberDefaultText ? (
+        <span
+          data-testid="budget-pill-member-default"
+          title="Custom default allowance for developers in this scope"
+          className="inline-flex h-[18px] items-center rounded-full border border-accent-border bg-accent-subtle px-1.5 font-mono-tabular text-caption font-medium text-plot"
+        >
+          {memberDefaultText}
+        </span>
+      ) : null}
       {dailyCap !== null ? (
         <span
           data-testid="budget-pill-daily-cap"
@@ -363,10 +398,10 @@ export function BudgetTable({
     <>
       <Table
         label="Budgets of business units and teams"
-        minWidth={860}
+        minWidth={820}
         bare
         className={cn(
-          'max-[1399px]:[&_td]:px-2! max-[1399px]:[&_th]:px-2! max-[1399px]:[&_tr>:first-child]:pl-3.5!',
+          '[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!',
           Boolean(empty) && 'rounded-b-none',
         )}
       >
@@ -379,7 +414,7 @@ export function BudgetTable({
             <Th align="right" sorted={sortedDir('spent')} onSort={() => toggleSort('spent')}>
               Spent
             </Th>
-            <Th className="w-[16%] min-w-[120px]" sorted={sortedDir('utilization')} onSort={() => toggleSort('utilization')}>
+            <Th className="w-[12%] min-w-[92px]" sorted={sortedDir('utilization')} onSort={() => toggleSort('utilization')}>
               Utilization
             </Th>
             <Th align="right" sorted={sortedDir('cap')} onSort={() => toggleSort('cap')}>
@@ -402,7 +437,7 @@ export function BudgetTable({
               <td>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <p className="font-semibold text-ink">{org.name}</p>
-                  <PolicyPills node={org} />
+                  <PolicyPills kind="org" node={org} />
                 </div>
                 <p className={CAPTION}>
                   {org.costCenter ? `${org.costCenter} · ` : ''}
@@ -442,7 +477,7 @@ export function BudgetTable({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <p className="font-semibold whitespace-nowrap text-ink">{bu.name}</p>
-                            <PolicyPills node={bu} />
+                            <PolicyPills kind="unit" node={bu} />
                           </div>
                           <p className={CAPTION}>
                             {bu.costCenter ? `${bu.costCenter} · ` : ''}
@@ -467,7 +502,7 @@ export function BudgetTable({
                             <div className={hideUnitRows ? undefined : 'pl-[38px]'}>
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <p className={cn('whitespace-nowrap text-ink', hideUnitRows && 'font-semibold')}>{tm.name}</p>
-                                <PolicyPills node={tm} />
+                                <PolicyPills kind="team" node={tm} />
                               </div>
                               <p className="text-caption text-muted">
                                 {hideUnitRows ? `${bu.name} · ` : null}

@@ -729,6 +729,18 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (pathname === '/api/v1/budgets/limits') {
     return m === 'GET' || m === 'HEAD' ? ['org_admin', 'bu_admin'] : ['org_admin'];
   }
+  // Cascading company-wide per-developer allowance defaults
+  if (pathname === '/api/v1/budgets/developer-defaults') {
+    return m === 'GET' || m === 'HEAD'
+      ? ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer']
+      : ['org_admin'];
+  }
+  // Unified Model Routing & Failover Rules
+  if (pathname === '/api/v1/models/routing-rules') {
+    return m === 'GET' || m === 'HEAD'
+      ? ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor']
+      : ['org_admin'];
+  }
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }

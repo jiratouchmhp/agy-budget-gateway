@@ -23,6 +23,7 @@ import type { ControlPlaneRepository } from '../db/repository.js';
 import type { BudgetEngine } from './budgetEngine.js';
 import { IdpDirectorySyncService } from './idpDirectorySync.js';
 import type { LiteLlmClient } from './litellmClient.js';
+import { resolveInheritedAllowanceForScope } from './memberAllowanceSync.js';
 import {
   evaluateCrossSourceOffboarding,
   idpSourceToConfig,
@@ -1260,9 +1261,16 @@ export class IdpAdapter {
                 lastSeenAt: syncedAt,
               });
               upsertIdentityInCache(identitiesByUserId, savedIdentity);
+              const inherited = await resolveInheritedAllowanceForScope(repo, {
+                orgId: created.orgId,
+                buId: created.buId,
+                teamId: created.teamId,
+              });
               const policy = await repo.upsertBudgetPolicy('user', created.userId, {
-                monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
-                dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+                monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+                monthlyUncapped: inherited.monthlyUncapped,
+                dailyUsdLimit: inherited.dailyUsdLimit,
+                allowanceSource: 'inherited',
                 alertPct1: defaultPolicy.alertPct1,
                 alertPct2: defaultPolicy.alertPct2,
                 downgradePct: defaultPolicy.downgradePct,
@@ -1427,9 +1435,16 @@ export class IdpAdapter {
               activeOrgAdminIds.add(existing.userId);
             }
             if (!(await repo.getBudgetPolicy('user', existing.userId))) {
+              const inherited = await resolveInheritedAllowanceForScope(repo, {
+                orgId: updated.orgId,
+                buId: updated.buId,
+                teamId: updated.teamId,
+              });
               const policy = await repo.upsertBudgetPolicy('user', existing.userId, {
-                monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
-                dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+                monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+                monthlyUncapped: inherited.monthlyUncapped,
+                dailyUsdLimit: inherited.dailyUsdLimit,
+                allowanceSource: 'inherited',
                 alertPct1: defaultPolicy.alertPct1,
                 alertPct2: defaultPolicy.alertPct2,
                 downgradePct: defaultPolicy.downgradePct,
@@ -1555,9 +1570,16 @@ export class IdpAdapter {
             if (created.role === 'org_admin') {
               activeOrgAdminIds.add(created.userId);
             }
+            const inherited = await resolveInheritedAllowanceForScope(repo, {
+              orgId: created.orgId,
+              buId: created.buId,
+              teamId: created.teamId,
+            });
             const policy = await repo.upsertBudgetPolicy('user', created.userId, {
-              monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
-              dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+              monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+              monthlyUncapped: inherited.monthlyUncapped,
+              dailyUsdLimit: inherited.dailyUsdLimit,
+              allowanceSource: 'inherited',
               alertPct1: defaultPolicy.alertPct1,
               alertPct2: defaultPolicy.alertPct2,
               downgradePct: defaultPolicy.downgradePct,
@@ -1767,15 +1789,31 @@ export class IdpAdapter {
           } else if (existing.role === 'org_admin' && nextRole !== 'org_admin') {
             activeOrgAdminIds.delete(existing.userId);
           }
-          if (!(await repo.getBudgetPolicy('user', existing.userId))) {
+          const existingUserPolicy = await repo.getBudgetPolicy('user', existing.userId);
+          const teamChanged = nextTeamId !== existing.teamId || nextBuId !== existing.buId;
+          if (
+            !existingUserPolicy ||
+            (teamChanged && existingUserPolicy.allowanceSource !== 'custom')
+          ) {
+            const inherited = await resolveInheritedAllowanceForScope(repo, {
+              orgId: updatedUser.orgId,
+              buId: updatedUser.buId,
+              teamId: updatedUser.teamId,
+            });
             const policy = await repo.upsertBudgetPolicy('user', existing.userId, {
-              monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
-              dailyUsdLimit: defaultPolicy.dailyUsdLimit,
-              alertPct1: defaultPolicy.alertPct1,
-              alertPct2: defaultPolicy.alertPct2,
-              downgradePct: defaultPolicy.downgradePct,
-              hardStopPct: defaultPolicy.hardStopPct,
-              downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+              monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+              monthlyUncapped: inherited.monthlyUncapped,
+              dailyUsdLimit: inherited.dailyUsdLimit,
+              allowanceSource: 'inherited',
+              ...(!existingUserPolicy
+                ? {
+                    alertPct1: defaultPolicy.alertPct1,
+                    alertPct2: defaultPolicy.alertPct2,
+                    downgradePct: defaultPolicy.downgradePct,
+                    hardStopPct: defaultPolicy.hardStopPct,
+                    downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+                  }
+                : {}),
               updatedBy: 'idp-directory-sync',
             });
             if (budgetEngine) {
