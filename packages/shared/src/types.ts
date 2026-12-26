@@ -4437,6 +4437,9 @@ export interface BrokerRecentRequestItem {
   timestamp: string;
   requestedModel: string;
   servedModel: string;
+  servedDisplayName?: string;
+  requestedDisplayName?: string;
+  provider?: ModelProvider;
   budgetAction: BrokerBudgetAction;
   inputTokens: number;
   cachedInputTokens: number;

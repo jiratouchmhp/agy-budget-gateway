@@ -4,7 +4,7 @@
   "version": "1.1.0",
   "displayName": "Antigravity Connect",
   "icon": "assets/icon.png",
-  "description": "Connect Antigravity IDE, VS Code, and agy CLI to your organization's AI gateway with short-lived device credentials, live usage monitoring, and 1-click config backup/revert.",
+  "description": "Connect Antigravity IDE, VS Code, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
@@ -35,7 +35,7 @@
       "activitybar": [
         {
           "id": "agyConnect",
-          "title": "Antigravity Usage",
+          "title": "Antigravity",
           "icon": "assets/antigravity-activitybar.svg"
         }
       ]
@@ -45,7 +45,7 @@
         {
           "type": "webview",
           "id": "agyConnect.usageView",
-          "name": "Usage Monitor"
+          "name": "Usage"
         }
       ]
     },

@@ -20,6 +20,7 @@ const dpopCrypto = require('../src/dpopCrypto.js');
 const uriValidator = require('../src/uriValidator.js');
 const configBackup = require('../src/configBackup.js');
 const loopbackProxy = require('../src/loopbackProxy.js');
+const modelVisuals = require('../src/modelVisuals.js');
 const sessionLease = require('../src/sessionLease.js');
 const uninstallHook = require('../src/uninstallHook.js');
 const usageTracker = require('../src/usageTracker.js');
@@ -886,6 +887,7 @@ describe('build_vsix.mjs', () => {
         'extension/src/dpopCrypto.js',
         'extension/src/extension.js',
         'extension/src/loopbackProxy.js',
+        'extension/src/modelVisuals.js',
         'extension/src/netTransport.js',
         'extension/src/sessionLease.js',
         'extension/src/uninstallHook.js',
@@ -2832,18 +2834,18 @@ describe('usageWebview (strict CSP, XSS escaping & WebviewViewProvider)', () => 
     assert.equal(html.includes('" onload="'), false, 'Untrusted attribute breakout must be escaped');
     assert.ok(html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'));
 
-    // Key UI elements present
-    assert.ok(html.includes('120,000'));
-    assert.ok(html.includes('47.4% cache'));
-    assert.ok(html.includes('74.2 tok/s'));
-    assert.ok(html.includes('Daily Personal'));
-    assert.ok(html.includes('Monthly Personal'));
-    assert.ok(html.includes('Team Pool'));
-    assert.ok(html.includes('BU Pool'));
-    assert.ok(html.includes('THIS DEVICE'));
-    assert.ok(html.includes('DOWNGRADE'));
-    assert.ok(html.includes('ALLOW'));
-    assert.ok(html.includes('Request Top-Up'));
+    // Key UI elements present (redesigned human copy, donut, 2x2 gauges, 3-tab shell)
+    assert.ok(html.includes('120,000 tokens'));
+    assert.ok(html.includes('Saved $0.12 · 47% cached'));
+    assert.ok(html.includes('74 tok/s'));
+    assert.ok(html.includes('Daily'));
+    assert.ok(html.includes('Monthly'));
+    assert.ok(html.includes('Team'));
+    assert.ok(html.includes('Org unit'));
+    assert.ok(html.includes('This device'));
+    assert.ok(html.includes('Downgraded'));
+    assert.equal(html.includes('>ALLOW<'), false, 'Normal allowed calls should use subtle dot instead of ALLOW pill');
+    assert.ok(html.includes('Request budget'));
 
     // Merged calls deduplicated by requestId
     const merged = usageWebview.mergeRecentCalls(snap, 10);
@@ -2856,8 +2858,8 @@ describe('usageWebview (strict CSP, XSS escaping & WebviewViewProvider)', () => 
       nonce: 'EmptyNonce123456',
       state: { connected: false },
     });
-    assert.ok(emptyHtml.includes('Not Connected'));
-    assert.ok(emptyHtml.includes('Sign In &amp; Connect'));
+    assert.ok(emptyHtml.includes('Connect to your team gateway'));
+    assert.ok(emptyHtml.includes('Sign in with browser'));
   });
 
   it('implements WebviewViewProvider with period switching and action forwarding', () => {
@@ -5077,7 +5079,8 @@ describe('PR40 Track 1: loopbackProxy OTLP rewrite/DPoP/UA, attribution headers,
       },
     });
     assert.ok(activeHtml.includes('telemetry-row'));
-    assert.ok(activeHtml.includes('OTLP active · 4 sent'));
+    assert.ok(activeHtml.includes('Telemetry active'));
+    assert.ok(activeHtml.includes('4 sent'));
     assert.ok(activeHtml.includes('acme/checkout-service'));
     assert.equal(/\sstyle\s*=/i.test(activeHtml), false);
     assert.equal(/\son[a-z]+\s*=/i.test(activeHtml), false);
@@ -5091,7 +5094,7 @@ describe('PR40 Track 1: loopbackProxy OTLP rewrite/DPoP/UA, attribution headers,
         repoSlug: 'acme/<img src=x onerror=alert(1)>',
       },
     });
-    assert.ok(xssHtml.includes('OTLP off'));
+    assert.ok(xssHtml.includes('Telemetry off'));
     assert.equal(xssHtml.includes('<img src=x'), false);
     assert.ok(xssHtml.includes('&lt;img src=x'));
   });
@@ -5485,7 +5488,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
         'Prompted portal URL must be remembered in globalState',
       );
       // Pending HTML rendered the monospace user code and action buttons
-      assert.ok(pendingSnapshotHtml.includes('Confirm sign-in in your browser'));
+      assert.ok(pendingSnapshotHtml.includes('Approve this device'));
       assert.ok(pendingSnapshotHtml.includes('K7M2-P9Q4'));
       assert.ok(pendingSnapshotHtml.includes('data-action="copyDeviceCode"'));
       assert.ok(pendingSnapshotHtml.includes('data-action="cancelSignIn"'));
@@ -5500,7 +5503,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       assert.ok(envCollectionMap.has('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'));
       assert.equal(fs.existsSync(configBackup.getBackupPaths(homeDir).configPath), true);
       assert.equal(fs.existsSync(configBackup.getBackupPaths(homeDir).gatewayEnvPath), true);
-      assert.ok(fakeWebviewView.webview.html.includes('Connected &mdash; Ready to code'));
+      assert.ok(fakeWebviewView.webview.html.includes("You're connected"));
       assert.ok(fakeWebviewView.webview.html.includes(`127.0.0.1:${freePort}`));
       assert.ok(fakeWebviewView.webview.html.includes('data-action="openTestTerminal"'));
       assert.ok(fakeWebviewView.webview.html.includes('data-action="copyTestCommand"'));
@@ -5558,9 +5561,11 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
     });
     assert.ok(disconnHtml.includes('Pre-configured for evil.com&quot;&gt;&lt;script&gt;'));
     assert.equal(disconnHtml.includes('<script>alert(1)'), false);
-    assert.ok(disconnHtml.includes('Sign in via your browser'));
-    assert.ok(disconnHtml.includes('Approve this device'));
-    assert.ok(disconnHtml.includes('Start coding in Antigravity IDE, VS Code, or agy CLI'));
+    assert.ok(disconnHtml.includes('Connect to your team gateway'));
+    assert.ok(disconnHtml.includes('mv-scene-disconnected'));
+    assert.ok(disconnHtml.includes('Sign in</span>'));
+    assert.ok(disconnHtml.includes('Approve</span>'));
+    assert.ok(disconnHtml.includes('Code</span>'));
     assert.ok(disconnHtml.includes('data-action="signIn"'));
     assert.ok(disconnHtml.includes('data-action="connectWithCode"'));
     assert.ok(disconnHtml.includes('data-action="openPortal"'));
@@ -5581,7 +5586,8 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
         nowMs: Date.parse('2026-12-26T06:00:00.000Z'),
       },
     });
-    assert.ok(pendingHtml.includes('Confirm sign-in in your browser'));
+    assert.ok(pendingHtml.includes('Approve this device'));
+    assert.ok(pendingHtml.includes('mv-scene-pending'));
     assert.ok(pendingHtml.includes('ABCD-1234'));
     assert.ok(pendingHtml.includes('Expires in 3m 0s'));
     assert.ok(pendingHtml.includes('data-action="copyDeviceCode"'));
@@ -5602,7 +5608,8 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
         state: { connected: true, port: 8787 },
       },
     );
-    assert.ok(readyHtml.includes('Connected &mdash; Ready to code'));
+    assert.ok(readyHtml.includes("You're connected"));
+    assert.ok(readyHtml.includes('mv-scene-ready'));
     assert.ok(readyHtml.includes('127.0.0.1:8787'));
     assert.ok(readyHtml.includes('Config backed up'));
     assert.ok(readyHtml.includes('data-action="openTestTerminal"'));
@@ -5622,7 +5629,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
         state: { connected: true, port: 8787 },
       },
     );
-    assert.equal(activeHtml.includes('Connected &mdash; Ready to code'), false);
+    assert.equal(activeHtml.includes("You're connected"), false);
   });
 });
 
@@ -7083,7 +7090,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       );
     };
 
-    // 1. active state
+    // 1. active state (quiet header live pill, full routing controls in Connection tab, NO top alert banner)
     const activeNonce = 'RoutingActiveNonce1';
     const activeHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
       nonce: activeNonce,
@@ -7098,19 +7105,28 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       },
     });
     assertStrictNonceCsp(activeHtml, activeNonce);
-    assert.ok(activeHtml.includes('Gateway Routing'));
+    assert.ok(activeHtml.includes('Live · 4 models'));
+    assert.equal(
+      activeHtml.includes('aria-label="Gateway routing action required"'),
+      false,
+      'Healthy routing must stay collapsed in the header live pill with no top action banner',
+    );
+    assert.ok(activeHtml.includes('Gateway routing'));
+    assert.ok(activeHtml.includes('mv-scene-topology'));
     assert.ok(activeHtml.includes('Google Antigravity (VS Code)'));
-    assert.ok(activeHtml.includes('dot-ok'));
-    assert.ok(activeHtml.includes('Gateway routing active · 4 models · 142ms'));
+    assert.ok(activeHtml.includes('dot-live'));
+    assert.ok(activeHtml.includes('Gateway routing active'));
+    assert.ok(activeHtml.includes('4 models'));
+    assert.ok(activeHtml.includes('142ms'));
     assert.ok(activeHtml.includes('data-action="verifyRoute"'));
     assert.ok(activeHtml.includes('data-action="restartAntigravity"'));
     assert.ok(
       activeHtml.includes(
-        'Native default models restore automatically if you disconnect, disable, or uninstall.',
+        'Disconnecting or uninstalling restores your default models automatically.',
       ),
     );
 
-    // 2. restarting state
+    // 2. restarting state (auto-expands top attention banner with spinner)
     const restartingNonce = 'RoutingRestartNonce2';
     const restartingHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
       nonce: restartingNonce,
@@ -7123,10 +7139,11 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       },
     });
     assertStrictNonceCsp(restartingHtml, restartingNonce);
-    assert.ok(restartingHtml.includes('dot-warn'));
-    assert.ok(restartingHtml.includes('Restarting Antigravity Agent Server\u2026'));
+    assert.ok(restartingHtml.includes('spinner-dot'));
+    assert.ok(restartingHtml.includes('Restarting Antigravity…'));
+    assert.ok(restartingHtml.includes('aria-label="Gateway routing status"'));
 
-    // 3. reload_needed state (standalone Antigravity IDE)
+    // 3. reload_needed state (standalone Antigravity IDE — auto-expands top action banner)
     const reloadNonce = 'RoutingReloadNonce3';
     const reloadHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
       nonce: reloadNonce,
@@ -7142,14 +7159,15 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       },
     });
     assertStrictNonceCsp(reloadHtml, reloadNonce);
+    assert.ok(reloadHtml.includes('aria-label="Gateway routing action required"'));
     assert.ok(reloadHtml.includes('Antigravity IDE'));
     assert.ok(reloadHtml.includes('Reload window to activate Gateway routing'));
     assert.ok(reloadHtml.includes('data-action="reloadWindow"'));
-    assert.ok(reloadHtml.includes('Reload Window'));
+    assert.ok(reloadHtml.includes('Reload window'));
     assert.ok(reloadHtml.includes('3 models verified'));
     assert.ok(reloadHtml.includes('95ms'));
 
-    // 4. extension_missing state (plain VS Code)
+    // 4. extension_missing state (plain VS Code — auto-expands top action banner)
     const missingNonce = 'RoutingMissingNonce4';
     const missingHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
       nonce: missingNonce,
@@ -7163,8 +7181,9 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       },
     });
     assertStrictNonceCsp(missingHtml, missingNonce);
+    assert.ok(missingHtml.includes('aria-label="Gateway routing action required"'));
     assert.ok(missingHtml.includes('VS Code (agy CLI)'));
-    assert.ok(missingHtml.includes('Install Google Antigravity extension to chat in VS Code'));
+    assert.ok(missingHtml.includes('Install Google Antigravity to chat in VS Code'));
     assert.ok(missingHtml.includes('data-action="installAntigravity"'));
     assert.ok(missingHtml.includes('Install Antigravity'));
 
@@ -7182,6 +7201,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       },
     });
     assertStrictNonceCsp(xssHtml, xssNonce);
+    assert.ok(xssHtml.includes('aria-label="Gateway routing error"'));
     assert.equal(xssHtml.includes('<img src=x'), false);
     assert.equal(xssHtml.includes('<script>alert(2)'), false);
     assert.ok(xssHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
@@ -8062,3 +8082,463 @@ describe('PR48: neutral enterprise publisher, application-scoped security harden
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 15. modelVisuals & Redesigned Usage Monitor UX (Icons, Donut, Gauges, 14d Chart, 3-Tab Shell)
+// ---------------------------------------------------------------------------
+describe('modelVisuals (20 official providers, adaptive display names, tool/OS icons & scenes)', () => {
+  it('renders all 20 official provider SVG marks and badges with zero inline style= or on*= attributes', () => {
+    assert.equal(modelVisuals.MODEL_PROVIDERS.length, 20);
+    for (const provider of modelVisuals.MODEL_PROVIDERS) {
+      assert.equal(modelVisuals.inferProviderFromModel('custom-model', provider), provider);
+      const svg = modelVisuals.renderModelIconSvg('custom-model', provider, 16);
+      assert.ok(svg.includes('<svg'), `Missing <svg> for ${provider}`);
+      assert.ok(svg.includes(`mv-p-${provider}`), `Missing provider class for ${provider}`);
+      assert.equal(/\sstyle\s*=/i.test(svg), false, `Provider ${provider} SVG must have zero style=`);
+      assert.equal(/\son[a-z]+\s*=/i.test(svg), false, `Provider ${provider} SVG must have zero on*=`);
+
+      const badge = modelVisuals.renderModelIconBadge('custom-model', provider, 14);
+      assert.ok(badge.includes(`mv-badge mv-p-${provider}`));
+      assert.equal(/\sstyle\s*=/i.test(badge), false);
+    }
+
+    // Publisher aliases & model-ID inference parity
+    assert.equal(modelVisuals.inferProviderFromModel('gemini-4-neon-high'), 'google');
+    assert.equal(modelVisuals.inferProviderFromModel('claude-sonnet-5-5-max'), 'anthropic');
+    assert.equal(modelVisuals.inferProviderFromModel('gpt-6-2-sol'), 'openai');
+    assert.equal(modelVisuals.inferProviderFromModel('o3-mini'), 'openai');
+    assert.equal(modelVisuals.inferProviderFromModel('grok-4'), 'xai');
+    assert.equal(modelVisuals.inferProviderFromModel('meta/llama-4-70b'), 'meta');
+    assert.equal(modelVisuals.inferProviderFromModel('mistralai/codestral-2501'), 'mistral');
+    assert.equal(modelVisuals.inferProviderFromModel('deepseek-ai/deepseek-r1'), 'deepseek');
+    assert.equal(modelVisuals.inferProviderFromModel('qwen3-coder'), 'qwen');
+    assert.equal(modelVisuals.inferProviderFromModel('zai-org/glm-5'), 'zai');
+    assert.equal(modelVisuals.inferProviderFromModel('moonshotai/kimi-k2'), 'moonshot');
+    assert.equal(modelVisuals.inferProviderFromModel('minimaxai/minimax-m2'), 'minimax');
+  });
+
+  it('adaptively formats model slugs, strips routing prefixes & parentheticals, extracts effort chips, and prefers catalog names', () => {
+    const helium = modelVisuals.formatModelDisplay('gemini-helium');
+    assert.equal(helium.baseName, 'Gemini Helium');
+    assert.equal(helium.effortLabel, null);
+    assert.equal(helium.provider, 'google');
+
+    const neonHigh = modelVisuals.formatModelDisplay('vertex_ai/gemini-4-neon-high');
+    assert.equal(neonHigh.baseName, 'Gemini 4 Neon');
+    assert.equal(neonHigh.effortKey, 'high');
+    assert.equal(neonHigh.effortLabel, 'High');
+    assert.equal(neonHigh.provider, 'google');
+
+    const claudeMax = modelVisuals.formatModelDisplay('anthropic/claude-sonnet-5-5-max');
+    assert.equal(claudeMax.baseName, 'Claude Sonnet 5.5');
+    assert.equal(claudeMax.effortLabel, 'Max');
+    assert.equal(claudeMax.provider, 'anthropic');
+
+    const gptSol = modelVisuals.formatModelDisplay('gpt-6-2-sol-xhigh');
+    assert.equal(gptSol.baseName, 'GPT-6.2 Sol');
+    assert.equal(gptSol.effortLabel, 'XHigh');
+    assert.equal(gptSol.provider, 'openai');
+
+    const deepseek = modelVisuals.formatModelDisplay('deepseek-ai/deepseek-r1');
+    assert.equal(deepseek.baseName, 'DeepSeek R1');
+    assert.equal(deepseek.provider, 'deepseek');
+
+    const withCatalog = modelVisuals.formatModelDisplay('gemini-4-hydrogen-medium', {
+      catalogNameMap: new Map([
+        ['gemini-4-hydrogen', { displayName: 'Gemini 4 Hydrogen (Workhorse)', provider: 'google' }],
+      ]),
+    });
+    assert.equal(withCatalog.baseName, 'Gemini 4 Hydrogen');
+    assert.equal(withCatalog.effortLabel, 'Medium');
+    assert.equal(withCatalog.provider, 'google');
+  });
+
+  it('renders tool category icons, OS icons, and all 6 theme-adaptive scene illustrations with strict CSP safety', () => {
+    for (const [cat, expectedLabel] of [
+      ['filesystem', 'Files'],
+      ['terminal', 'Terminal'],
+      ['search', 'Search'],
+      ['planning', 'Plan'],
+      ['mcp', 'MCP'],
+      ['web', 'Web'],
+      ['git', 'Git'],
+      ['other', 'Tool'],
+    ]) {
+      assert.equal(modelVisuals.formatToolCategoryLabel(cat), expectedLabel);
+      const svg = modelVisuals.renderToolIconSvg(cat, '', 13);
+      assert.ok(svg.includes(`mv-tool-${cat}`));
+      assert.equal(/\sstyle\s*=/i.test(svg), false);
+    }
+
+    // Tool name fallback inference
+    assert.ok(modelVisuals.renderToolIconSvg('', 'read_file', 13).includes('mv-tool-filesystem'));
+    assert.ok(modelVisuals.renderToolIconSvg('', 'run_command', 13).includes('mv-tool-terminal'));
+    assert.ok(modelVisuals.renderToolIconSvg('', 'git_diff', 13).includes('mv-tool-git'));
+
+    // Device OS icons
+    assert.ok(modelVisuals.renderDeviceOsIconSvg('darwin', 14).includes('mv-os-macos'));
+    assert.ok(modelVisuals.renderDeviceOsIconSvg('windows', 14).includes('mv-os-windows'));
+    assert.ok(modelVisuals.renderDeviceOsIconSvg('linux', 14).includes('mv-os-linux'));
+    assert.ok(modelVisuals.renderDeviceOsIconSvg('freebsd', 14).includes('mv-os-generic'));
+
+    // All 6 scene illustrations
+    for (const scene of ['disconnected', 'pending', 'ready', 'topology', 'empty_chart', 'empty_list']) {
+      const svg = modelVisuals.renderSceneGraphic(scene, {
+        uidPrefix: `test-${scene}`,
+        status: 'active',
+        port: 9090,
+      });
+      assert.ok(svg.includes('<svg'), `Missing <svg> for scene ${scene}`);
+      assert.equal(/\sstyle\s*=/i.test(svg), false, `Scene ${scene} must have zero style=`);
+      assert.equal(/\son[a-z]+\s*=/i.test(svg), false, `Scene ${scene} must have zero on*=`);
+    }
+    const topoErr = modelVisuals.renderSceneGraphic('topology', { status: 'error', port: 9123 });
+    assert.ok(topoErr.includes('mv-status-err'));
+    assert.ok(topoErr.includes(':9123'));
+  });
+});
+
+describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persistence & animate)', () => {
+  it('renders official provider icons, token-mix SVG donut, 2x2 budget radial gauges, 14-day interactive chart, and 3-tab shell with zero CSP violations', () => {
+    const cloud = makeSampleCloudUsage();
+    cloud.topModels = [
+      {
+        modelId: 'gemini-4-neon-high',
+        displayName: 'Gemini 4 Neon',
+        provider: 'google',
+        spendUsd: 0.21,
+        totalTokens: 397000,
+        requests: 6,
+        spendSharePct: 72,
+      },
+      {
+        modelId: 'claude-sonnet-5-5-max',
+        displayName: 'Claude Sonnet 5.5',
+        provider: 'anthropic',
+        spendUsd: 0.08,
+        totalTokens: 90000,
+        requests: 2,
+        spendSharePct: 28,
+      },
+    ];
+    cloud.limits.teamMonthly.utilizationPct = 78;
+    cloud.limits.teamMonthly.remainingPct = 22;
+    cloud.limits.teamMonthly.status = 'warning';
+    cloud.limits.buMonthly.uncapped = true;
+    cloud.limits.buMonthly.limitUsd = null;
+    cloud.limits.daily.utilizationPct = 94;
+    cloud.limits.daily.remainingPct = 6;
+    cloud.limits.daily.status = 'downgraded';
+
+    // 5 calls so Overview renders Latest 4 + "See all 5 calls" jump button
+    cloud.recentRequests = [
+      {
+        requestId: 'r-1',
+        timestamp: '2026-12-18T04:59:00.000Z',
+        requestedModel: 'gemini-4-neon-high',
+        servedModel: 'gemini-4-neon-high',
+        servedDisplayName: 'Gemini 4 Neon',
+        provider: 'google',
+        budgetAction: 'allowed',
+        inputTokens: 10000,
+        cachedInputTokens: 50000,
+        outputTokens: 6000,
+        thinkingTokens: 1100,
+        costUsd: 0.02,
+        latencyMs: 920,
+        tokensPerSec: 180,
+      },
+      {
+        requestId: 'r-2',
+        timestamp: '2026-12-18T04:55:00.000Z',
+        requestedModel: 'claude-sonnet-5-5-max',
+        servedModel: 'gemini-4-hydrogen',
+        requestedDisplayName: 'Claude Sonnet 5.5',
+        servedDisplayName: 'Gemini 4 Hydrogen',
+        provider: 'google',
+        budgetAction: 'downgraded',
+        inputTokens: 8000,
+        cachedInputTokens: 4000,
+        outputTokens: 1500,
+        thinkingTokens: 300,
+        costUsd: 0.01,
+        latencyMs: 1150,
+        tokensPerSec: 95,
+      },
+      {
+        requestId: 'r-3',
+        timestamp: '2026-12-18T04:50:00.000Z',
+        requestedModel: 'gpt-6-2-sol',
+        servedModel: 'gpt-6-2-sol',
+        provider: 'openai',
+        budgetAction: 'blocked',
+        inputTokens: 2000,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        costUsd: 0,
+        latencyMs: 42,
+        tokensPerSec: 0,
+      },
+      {
+        requestId: 'r-4',
+        timestamp: '2026-12-18T04:40:00.000Z',
+        requestedModel: 'gemini-helium',
+        servedModel: 'gemini-helium',
+        budgetAction: 'allowed',
+        inputTokens: 4000,
+        cachedInputTokens: 12000,
+        outputTokens: 800,
+        thinkingTokens: 200,
+        costUsd: 0.005,
+        latencyMs: 650,
+        tokensPerSec: 120,
+      },
+      {
+        requestId: 'r-5',
+        timestamp: '2026-12-18T04:30:00.000Z',
+        requestedModel: 'claude-sonnet-5-5',
+        servedModel: 'claude-sonnet-5-5',
+        provider: 'anthropic',
+        budgetAction: 'allowed',
+        inputTokens: 3000,
+        cachedInputTokens: 6000,
+        outputTokens: 1200,
+        thinkingTokens: 0,
+        costUsd: 0.015,
+        latencyMs: 810,
+        tokensPerSec: 88,
+      },
+    ];
+
+    const snap = {
+      ok: true,
+      source: 'cloud+local',
+      cloud,
+      localSession: {
+        requestCount: 5,
+        totalTokens: 120000,
+        liveTokensPerSec: 180,
+        otlpEventsSent: 12,
+        recentCalls: [],
+      },
+      lastCloudSyncAt: '2026-12-18T05:00:00.000Z',
+      lastCloudError: null,
+      stale: false,
+    };
+
+    const nonce = 'V2UxFullNonce123';
+    const html = usageWebview.renderUsageWebviewHtml(snap, {
+      nonce,
+      state: {
+        connected: true,
+        period: 'today',
+        tab: 'overview',
+        animate: true,
+        port: 8787,
+        routing: {
+          status: 'active',
+          targetLabel: 'Google Antigravity (VS Code)',
+          modelCount: 5,
+          latencyMs: 128,
+        },
+        nowMs: Date.parse('2026-12-18T05:00:00.000Z'),
+      },
+    });
+
+    // Strict CSP & reduced motion
+    assert.ok(
+      html.includes(
+        `content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"`,
+      ),
+    );
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'Zero inline style= attributes allowed');
+    assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'Zero inline on*= attributes allowed');
+    assert.ok(html.includes('@media (prefers-reduced-motion: reduce)'));
+    assert.ok(html.includes('wrap agy-animate'));
+
+    // Compact header with live health pill & icon-only refresh
+    assert.ok(html.includes('data-tab-jump="connection"'));
+    assert.ok(html.includes('Live · 5 models'));
+    assert.ok(html.includes('aria-label="Refresh usage"'));
+
+    // Hero Spend + Animated SVG Token Donut
+    assert.ok(html.includes('Today&#39;s usage'));
+    assert.ok(html.includes('donut-svg'));
+    assert.ok(html.includes('dn-cached'));
+    assert.ok(html.includes('dn-input'));
+    assert.ok(html.includes('dn-output'));
+    assert.ok(html.includes('dn-thinking'));
+    assert.ok(html.includes('@keyframes agy-dn-kf-0'));
+
+    // 2x2 Budget radial gauges (danger, ok, warn, uncapped infinity)
+    assert.ok(html.includes('budget-grid'));
+    assert.ok(html.includes('gauge-arc-danger'));
+    assert.ok(html.includes('gauge-arc-ok'));
+    assert.ok(html.includes('gauge-arc-warn'));
+    assert.ok(html.includes('gauge-arc-uncapped'));
+    assert.ok(html.includes('>∞<'));
+    assert.ok(html.includes('Resets in 19h 0m'));
+    assert.ok(html.includes('19h left'));
+
+    // 14-day smooth SVG area + bar chart with live hover metadata
+    assert.ok(html.includes('Daily spend (14d)'));
+    assert.ok(html.includes('data-burn-readout'));
+    assert.ok(html.includes('class="burn-area"'));
+    assert.ok(html.includes('class="burn-line"'));
+    assert.ok(html.includes('class="burn-avg"'));
+    assert.ok(html.includes('data-burn-day="3"'));
+    assert.ok(html.includes('data-burn-text="Dec 18 · $0.42 · 120K tok · 12 calls"'));
+
+    // 3-tab shell & all 3 panels rendered (overview active, activity & connection hidden)
+    assert.ok(html.includes('data-tab="overview"'));
+    assert.ok(html.includes('data-tab="activity"'));
+    assert.ok(html.includes('data-tab="connection"'));
+    assert.ok(html.includes('class="tab-panel" data-tab-panel="overview"'));
+    assert.ok(html.includes('class="tab-panel is-hidden" data-tab-panel="activity"'));
+    assert.ok(html.includes('class="tab-panel is-hidden" data-tab-panel="connection"'));
+
+    // Official provider icon badges, human model names & effort chips
+    assert.ok(html.includes('mv-badge mv-p-google'));
+    assert.ok(html.includes('mv-badge mv-p-anthropic'));
+    assert.ok(html.includes('mv-badge mv-p-openai'));
+    assert.ok(html.includes('Gemini 4 Neon'));
+    assert.ok(html.includes('Claude Sonnet 5.5'));
+    assert.ok(html.includes('GPT-6.2 Sol'));
+    assert.ok(html.includes('Gemini Helium'));
+    assert.ok(html.includes('<span class="pill-effort">High</span>'));
+    assert.ok(html.includes('<span class="pill-effort">Max</span>'));
+
+    // Tool category icons & human labels
+    assert.ok(html.includes('mv-tool-filesystem'));
+    assert.ok(html.includes('mv-tool-terminal'));
+    assert.ok(html.includes('Files'));
+    assert.ok(html.includes('1 err'));
+
+    // Overview "See all 5 calls" jump button + Activity filter chips & expandable drawers
+    assert.ok(html.includes('See all 5 calls'));
+    assert.ok(html.includes('data-call-filter="all"'));
+    assert.ok(html.includes('Downgraded (1)'));
+    assert.ok(html.includes('Blocked (1)'));
+    assert.ok(html.includes('data-call-toggle'));
+    assert.ok(html.includes('mini-anatomy-bar'));
+
+    // Connection tab OS icon + topology + diagnostics
+    assert.ok(html.includes('mv-os-linux'));
+    assert.ok(html.includes('mv-scene-topology'));
+    assert.ok(html.includes('Copy CLI command'));
+    assert.ok(html.includes('Connection details'));
+
+    // Empty 14d chart renders empty_chart scene graphic
+    const emptyChartCloud = makeSampleCloudUsage({ dailyBurn14d: [] });
+    const emptyChartHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: emptyChartCloud, localSession: {} },
+      { nonce: 'EmptyChartNonce1', state: { connected: true } },
+    );
+    assert.ok(emptyChartHtml.includes('mv-scene-empty-chart'));
+  });
+
+  it('persists selectedTab silently without HTML flicker, suppresses agy-animate on quiet refresh(), and resolves state.allowedModels in local_only mode', () => {
+    let messageListener = null;
+    let htmlAssignments = 0;
+    let currentHtml = '';
+    const fakeWebviewView = {
+      webview: {
+        options: null,
+        get html() {
+          return currentHtml;
+        },
+        set html(v) {
+          htmlAssignments += 1;
+          currentHtml = v;
+        },
+        onDidReceiveMessage: (cb) => {
+          messageListener = cb;
+        },
+      },
+      onDidDispose: () => {},
+    };
+
+    const provider = usageWebview.createUsageViewProvider({
+      getUsageSnapshot: () => ({
+        ok: true,
+        source: 'local_only',
+        cloud: null,
+        localSession: {
+          requestCount: 1,
+          totalTokens: 9000,
+          inputTokens: 4000,
+          cachedInputTokens: 3000,
+          outputTokens: 2000,
+          thinkingTokens: 0,
+          estimatedSpendUsd: 0.03,
+          recentCalls: [
+            {
+              requestId: 'local-1',
+              timestamp: '2026-12-18T04:58:00.000Z',
+              requestedModel: 'custom-corp-claude-high',
+              servedModel: 'custom-corp-claude-high',
+              budgetAction: 'allowed',
+              inputTokens: 4000,
+              cachedInputTokens: 3000,
+              outputTokens: 2000,
+              costUsd: 0.03,
+            },
+          ],
+        },
+      }),
+      getUiState: () => ({
+        connected: true,
+        allowedModels: [
+          {
+            modelId: 'custom-corp-claude',
+            displayName: 'Enterprise Claude Pro',
+            provider: 'anthropic',
+          },
+        ],
+      }),
+    });
+
+    // Initial open renders with animate: true and resolves catalog name/icon from state.allowedModels
+    provider.resolveWebviewView(fakeWebviewView);
+    assert.equal(htmlAssignments, 1);
+    assert.equal(provider.getSelectedTab(), 'overview');
+    assert.ok(currentHtml.includes('wrap agy-animate'));
+    assert.ok(currentHtml.includes('Enterprise Claude Pro'));
+    assert.ok(currentHtml.includes('mv-badge mv-p-anthropic'));
+    assert.ok(currentHtml.includes('<span class="pill-effort">High</span>'));
+
+    // setTab updates provider state WITHOUT re-assigning webview.html (zero flicker!)
+    messageListener({ type: 'setTab', tab: 'activity' });
+    assert.equal(provider.getSelectedTab(), 'activity');
+    assert.equal(htmlAssignments, 1, 'setTab must not trigger a full HTML re-render');
+
+    // Quiet background poll refresh() preserves selectedTab='activity' AND suppresses agy-animate!
+    provider.refresh();
+    assert.equal(htmlAssignments, 2);
+    assert.equal(
+      currentHtml.includes('class="wrap agy-animate"'),
+      false,
+      'Background refresh() must suppress entrance animations',
+    );
+    assert.ok(currentHtml.includes('<div class="wrap">'));
+    assert.equal(currentHtml.includes('@keyframes agy-dn-kf-'), false);
+    assert.ok(currentHtml.includes('class="tab-panel" data-tab-panel="activity"'));
+    assert.ok(currentHtml.includes('class="tab-panel is-hidden" data-tab-panel="overview"'));
+
+    // Explicit refresh({ animate: true }) and setPeriod re-enable entrance animations while keeping selectedTab
+    provider.refresh({ animate: true });
+    assert.equal(htmlAssignments, 3);
+    assert.ok(currentHtml.includes('wrap agy-animate'));
+    assert.ok(currentHtml.includes('class="tab-panel" data-tab-panel="activity"'));
+
+    messageListener({ type: 'setPeriod', period: 'rolling14d' });
+    assert.equal(provider.getSelectedPeriod(), 'rolling14d');
+    assert.equal(provider.getSelectedTab(), 'activity');
+    assert.ok(currentHtml.includes('wrap agy-animate'));
+    assert.ok(currentHtml.includes('Last 14 days'));
+
+    provider.dispose();
+  });
+});
+

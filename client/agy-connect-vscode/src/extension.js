@@ -1107,7 +1107,7 @@ async function switchProfile(context, profileName, options = {}) {
   const cfg = getExtensionConfig();
   updateStatusBar('disconnected', null, cfg.localPort);
   if (usageViewProvider) {
-    usageViewProvider.refresh();
+    usageViewProvider.refresh({ animate: true });
   }
   return { activeProfile: target, creds: null, started: null };
 }
@@ -2381,9 +2381,10 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = n
   statusBarItem.show();
 }
 
-function refreshUsageUi() {
+function refreshUsageUi(options = {}) {
+  const animate = Boolean(options && options.animate);
   if (usageViewProvider) {
-    usageViewProvider.refresh();
+    usageViewProvider.refresh({ animate });
   }
   if (lastAuthError) {
     updateStatusBar(
@@ -2564,7 +2565,13 @@ function startExternalUsagePoller(context, creds, port, homeDir, initialDelayMs 
   scheduleNext(initialDelayMs);
 }
 
-async function pollExternalDaemonOnce(context, creds, port, homeDir, { refresh = false } = {}) {
+async function pollExternalDaemonOnce(
+  context,
+  creds,
+  port,
+  homeDir,
+  { refresh = false, animate = false } = {},
+) {
   // Prefer ~/.gemini/config/config.json first so CLI/MDM-enrolled daemons work even if
   // SecretStorage holds a stale secret from an older in-process VSIX session.
   let localSecret = readConfiguredLocalSecret({ homeDir });
@@ -2577,7 +2584,7 @@ async function pollExternalDaemonOnce(context, creds, port, homeDir, { refresh =
   const snap = await fetchExternalDaemonUsage(port, localSecret, { refresh });
   if (snap) {
     latestUsageSnapshot = snap;
-    refreshUsageUi();
+    refreshUsageUi({ animate });
     maybeNotifyThresholdAlert(context, snap, externalAlertEvaluator);
   }
   return snap;
@@ -3437,7 +3444,7 @@ async function finalizeEnrolledCredentials(
     waitTimer = null;
   }
 
-  refreshUsageUi();
+  refreshUsageUi({ animate: true });
   await handleOpenUsageMonitor(context, { refresh: false });
 
   const teamSuffix = creds.teamName ? ` (${creds.teamName})` : '';
@@ -4177,30 +4184,30 @@ async function handleConnectMenu(context) {
   const cfg = getExtensionConfig({ context });
   const items = [
     {
-      label: '$(sign-in) Sign In & Connect',
+      label: '$(sign-in) Sign in with browser',
       description: cfg.preconfiguredHost
         ? `Sign in via browser (${cfg.preconfiguredHost})`
-        : 'Sign in via browser to connect this editor automatically',
+        : 'Sign in once in your browser to connect automatically',
       action: 'signIn',
     },
     {
-      label: '$(key) Connect with Link or Code',
-      description: 'Paste a full antigravity:// or vscode:// link or 5-minute code from your portal',
+      label: '$(key) Enter code or link',
+      description: 'Paste an antigravity:// or vscode:// link or enrollment code',
       action: 'code',
     },
     {
-      label: `$(layers) Switch Gateway Profile (active: ${activeProfileName})`,
-      description: 'Store or switch between named Antigravity gateway profiles',
+      label: `$(layers) Switch gateway profile (active: ${activeProfileName})`,
+      description: 'Switch between saved Antigravity gateway profiles',
       action: 'profile',
     },
     {
-      label: '$(globe) Open Antigravity Portal',
-      description: cfg.defaultPortalUrl || cfg.defaultBrokerUrl || 'Open your Antigravity Portal in browser',
+      label: '$(globe) Open web portal',
+      description: cfg.defaultPortalUrl || cfg.defaultBrokerUrl || 'Open your Antigravity portal in browser',
       action: 'portal',
     },
     {
-      label: '$(shield) Connection & Usage Status',
-      description: 'Inspect account, team, access expiry, and local proxy health',
+      label: '$(shield) Connection details',
+      description: 'Inspect account, team, expiry, and local proxy status',
       action: 'status',
     },
   ];
@@ -4244,22 +4251,25 @@ async function handleOpenUsageMonitor(context, options = {}) {
   }
 }
 
-async function handleRefreshUsage(context, { force = true } = {}) {
+async function handleRefreshUsage(context, { force = true, animate = false } = {}) {
   const creds = activeCreds || (await loadStoredCredentials(context));
   if (!creds) {
     latestUsageSnapshot = null;
-    refreshUsageUi();
+    refreshUsageUi({ animate });
     return null;
   }
 
   if (externalDaemonHealthy) {
-    return pollExternalDaemonOnce(context, creds, activePort, activeHomeDir, { refresh: force });
+    return pollExternalDaemonOnce(context, creds, activePort, activeHomeDir, {
+      refresh: force,
+      animate,
+    });
   }
 
   if (activeProxy && activeProxy.usageTracker) {
     const snap = await activeProxy.usageTracker.refreshCloud({ force });
     latestUsageSnapshot = snap;
-    refreshUsageUi();
+    refreshUsageUi({ animate });
     return snap;
   }
 
@@ -5316,6 +5326,7 @@ async function activate(context, options = {}) {
         repoSlug,
         projectTag: attr && attr.enabled ? attr.projectTag : null,
         preconfiguredHost: cfgNow.preconfiguredHost || '',
+        allowedModels: getCachedAllowedModels(context, activeProfileName) || [],
         routing: {
           ...routingState,
           modelIds: [...routingState.modelIds],
@@ -5333,7 +5344,7 @@ async function activate(context, options = {}) {
     onAction: async (msg) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'refresh') {
-        await handleRefreshUsage(context, { force: true });
+        await handleRefreshUsage(context, { force: true, animate: true });
       } else if (msg.type === 'viewOpened') {
         await handleRefreshUsage(context, { force: false });
       } else if (msg.type === 'requestTopUp') {
@@ -5503,7 +5514,7 @@ async function activate(context, options = {}) {
       handleOpenUsageMonitor(context, opts),
     ),
     vscode.commands.registerCommand('agyConnect.refreshUsage', () =>
-      handleRefreshUsage(context, { force: true }),
+      handleRefreshUsage(context, { force: true, animate: true }),
     ),
     vscode.commands.registerCommand('agyConnect.requestTopUp', (opts) =>
       handleRequestTopUp(context, opts),

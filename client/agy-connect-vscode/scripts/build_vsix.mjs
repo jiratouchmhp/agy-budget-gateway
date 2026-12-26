@@ -15,6 +15,7 @@ export const REQUIRED_SRC_FILES = [
   'dpopCrypto.js',
   'extension.js',
   'loopbackProxy.js',
+  'modelVisuals.js',
   'netTransport.js',
   'sessionLease.js',
   'uninstallHook.js',

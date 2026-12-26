@@ -14,9 +14,11 @@ import {
   PartnerFederationConfigSchema,
   SelfBootstrapResponseSchema,
   SetupManifestResponseSchema,
+  type BrokerPersonalUsageResponse,
   type EcP256PublicJwk,
   type MdmBundleResponse,
   type PartnerHandoffResponse,
+  type PortalMeResponse,
   type UserRole,
 } from '@agy/shared';
 import {
@@ -26,7 +28,8 @@ import {
   resolveEffectiveExtensionPublisherId,
 } from '../config.js';
 import { SqliteControlPlaneRepository } from '../db/repository.js';
-import { computeJwkThumbprint } from '../services/brokerCrypto.js';
+import { computeAccessTokenHash, computeJwkThumbprint } from '../services/brokerCrypto.js';
+import { mapPersonalRecentRequests } from '../services/personalUsageService.js';
 import type { FetchImpl } from '../services/litellmClient.js';
 import { SESSION_COOKIE_NAME, createSessionToken } from '../services/sessionAuth.js';
 import { buildApp, type BuiltApp } from '../server.js';
@@ -51,11 +54,18 @@ function createMockRedis() {
       return 'OK';
     },
     get: async (key: string) => kv.get(key) ?? null,
+    mget: async (...keys: string[]) => keys.map((k) => kv.get(k) ?? null),
     del: async (key: string) => {
       kv.delete(key);
       hashes.delete(key);
       return 1;
     },
+    incr: async (key: string) => {
+      const next = (Number.parseInt(kv.get(key) ?? '0', 10) || 0) + 1;
+      kv.set(key, String(next));
+      return next;
+    },
+    expire: async () => 1,
     ping: async () => 'PONG',
     quit: async () => 'OK',
     disconnect: () => {},
@@ -2230,5 +2240,227 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(Number(pollBlocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
     expect(pollBlocked.headers['x-ratelimit-limit']).toBe('60');
     expect(pollBlocked.headers['x-ratelimit-remaining']).toBe('0');
+  });
+
+  it('enriches recentRequests on GET /api/v1/broker/me/usage and GET /api/v1/portal/me with servedDisplayName, requestedDisplayName, and provider', async () => {
+    const { mockRedis } = createMockRedis();
+    built = await buildApp(
+      {
+        sqlitePath: ':memory:',
+        authMode: 'self_serve',
+        seedMode: 'demo',
+        sessionSecret: 'test-session-secret-recent-req-meta-1234',
+        gatewayPublicHost: 'https://gw.meta.example',
+        controlPlaneHost: 'https://portal.meta.example',
+      },
+      { redisClient: mockRedis },
+    );
+
+    const users = await built.services.repo.listUsers({ status: 'active' });
+    const devUser = users.find((u) => u.role === 'developer') ?? users[0];
+    const devCookie = await buildSessionCookie(built, devUser);
+
+    // Add a custom catalog model with a descriptive parenthetical to verify catalog lookup + effort stripping
+    await built.services.repo.createModel({
+      modelId: 'custom-reasoning-v2',
+      displayName: 'Custom Reasoning V2 (Balanced Pro)',
+      provider: 'custom_openai',
+      tier: 'pro',
+      enabled: true,
+      lifecycleStatus: 'active',
+      inputUsdPer1m: 1.5,
+      outputUsdPer1m: 6.0,
+    });
+
+    // Enroll a DPoP device via self-bootstrap
+    const sbRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/self-bootstrap',
+      headers: { cookie: devCookie },
+    });
+    expect(sbRes.statusCode).toBe(200);
+
+    const devKey = generateDeviceKeyPair();
+    const bootRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/complete-bootstrap',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: devKey,
+          method: 'POST',
+          url: 'https://portal.meta.example/api/v1/broker/device/complete-bootstrap',
+        }),
+      },
+      payload: {
+        bootstrapCode: sbRes.json().bootstrapCode,
+        deviceName: 'Metadata Test Laptop',
+        os: 'darwin',
+        arch: 'arm64',
+        clientVersion: '1.2.0',
+        publicJwk: devKey.publicJwk,
+      },
+    });
+    expect(bootRes.statusCode).toBe(200);
+    const { accessToken } = bootRes.json() as { accessToken: string };
+
+    const nowMs = Date.now();
+    // 1. Effort-suffixed Gemini request downgraded to Gemini 4 Hydrogen
+    await built.services.repo.insertFinOpsEvent({
+      eventId: 'evt-meta-downgrade-1',
+      requestId: 'req-meta-downgrade-1',
+      traceId: 'tr-meta-downgrade-1',
+      eventTs: new Date(nowMs - 30_000).toISOString(),
+      orgId: devUser.orgId,
+      buId: devUser.buId,
+      teamId: devUser.teamId,
+      userId: devUser.userId,
+      userEmail: devUser.email,
+      clientSurface: 'antigravity-ide',
+      requestedModel: 'gemini-4-neon-high',
+      servedModel: 'gemini-4-hydrogen',
+      provider: 'google',
+      budgetAction: 'DOWNGRADE',
+      triggeredScope: 'user_daily',
+      wasDowngraded: true,
+      inputTokens: 10_000,
+      cachedInputTokens: 4_000,
+      outputTokens: 1_000,
+      thinkingTokens: 200,
+      costMicroUsd: 20_000,
+      estimatedUsd: 0.02,
+      cacheSavingsUsd: 0.005,
+      latencyMs: 1_200,
+      httpStatus: 200,
+    });
+
+    // 2. Effort-suffixed 3P Anthropic model (not in MODEL_ALIAS_MAP)
+    await built.services.repo.insertFinOpsEvent({
+      eventId: 'evt-meta-claude-2',
+      requestId: 'req-meta-claude-2',
+      traceId: 'tr-meta-claude-2',
+      eventTs: new Date(nowMs - 20_000).toISOString(),
+      orgId: devUser.orgId,
+      buId: devUser.buId,
+      teamId: devUser.teamId,
+      userId: devUser.userId,
+      userEmail: devUser.email,
+      clientSurface: 'antigravity-ide',
+      requestedModel: 'claude-sonnet-5-5-max',
+      servedModel: 'claude-sonnet-5-5-max',
+      provider: 'anthropic',
+      budgetAction: 'ALLOW',
+      triggeredScope: null,
+      wasDowngraded: false,
+      inputTokens: 8_000,
+      cachedInputTokens: 2_000,
+      outputTokens: 1_200,
+      thinkingTokens: 300,
+      costMicroUsd: 25_000,
+      estimatedUsd: 0.025,
+      cacheSavingsUsd: 0.003,
+      latencyMs: 1_500,
+      httpStatus: 200,
+    });
+
+    // 3. Effort-suffixed custom catalog model (cleaned base displayName + catalog provider)
+    await built.services.repo.insertFinOpsEvent({
+      eventId: 'evt-meta-custom-3',
+      requestId: 'req-meta-custom-3',
+      traceId: 'tr-meta-custom-3',
+      eventTs: new Date(nowMs - 10_000).toISOString(),
+      orgId: devUser.orgId,
+      buId: devUser.buId,
+      teamId: devUser.teamId,
+      userId: devUser.userId,
+      userEmail: devUser.email,
+      clientSurface: 'antigravity-ide',
+      requestedModel: 'custom-reasoning-v2-xhigh',
+      servedModel: 'custom-reasoning-v2-xhigh',
+      provider: 'custom_openai',
+      budgetAction: 'ALLOW',
+      triggeredScope: null,
+      wasDowngraded: false,
+      inputTokens: 6_000,
+      cachedInputTokens: 0,
+      outputTokens: 800,
+      thinkingTokens: 0,
+      costMicroUsd: 13_800,
+      estimatedUsd: 0.0138,
+      cacheSavingsUsd: 0,
+      latencyMs: 900,
+      httpStatus: 200,
+    });
+
+    // Verify GET /api/v1/broker/me/usage
+    const usageRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/broker/me/usage',
+      headers: {
+        authorization: `DPoP ${accessToken}`,
+        dpop: await createDpopProof({
+          keyPair: devKey,
+          method: 'GET',
+          url: 'https://portal.meta.example/api/v1/broker/me/usage',
+          ath: computeAccessTokenHash(accessToken),
+        }),
+      },
+    });
+    expect(usageRes.statusCode).toBe(200);
+    const usage = usageRes.json() as BrokerPersonalUsageResponse;
+
+    const reqDowngrade = usage.recentRequests.find((r) => r.requestId === 'req-meta-downgrade-1');
+    expect(reqDowngrade).toMatchObject({
+      requestedModel: 'gemini-4-neon-high',
+      servedModel: 'gemini-4-hydrogen',
+      requestedDisplayName: 'Gemini 4 Neon',
+      servedDisplayName: 'Gemini 4 Hydrogen',
+      provider: 'google',
+      budgetAction: 'downgraded',
+    });
+
+    const reqClaude = usage.recentRequests.find((r) => r.requestId === 'req-meta-claude-2');
+    expect(reqClaude).toMatchObject({
+      requestedModel: 'claude-sonnet-5-5-max',
+      servedModel: 'claude-sonnet-5-5-max',
+      requestedDisplayName: 'Claude Sonnet 5.5',
+      servedDisplayName: 'Claude Sonnet 5.5',
+      provider: 'anthropic',
+      budgetAction: 'allowed',
+    });
+
+    const reqCustom = usage.recentRequests.find((r) => r.requestId === 'req-meta-custom-3');
+    expect(reqCustom).toMatchObject({
+      requestedModel: 'custom-reasoning-v2-xhigh',
+      servedModel: 'custom-reasoning-v2-xhigh',
+      requestedDisplayName: 'Custom Reasoning V2',
+      servedDisplayName: 'Custom Reasoning V2',
+      provider: 'custom_openai',
+      budgetAction: 'allowed',
+    });
+
+    // Verify GET /api/v1/portal/me (via fetchPersonalRecentRequests) also includes display metadata
+    const portalRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/portal/me',
+      headers: { cookie: devCookie },
+    });
+    expect(portalRes.statusCode).toBe(200);
+    const portalMe = portalRes.json() as PortalMeResponse;
+    const portalCustom = portalMe.recentRequests?.find((r) => r.requestId === 'req-meta-custom-3');
+    expect(portalCustom).toMatchObject({
+      requestedDisplayName: 'Custom Reasoning V2',
+      servedDisplayName: 'Custom Reasoning V2',
+      provider: 'custom_openai',
+    });
+
+    // Verify mapPersonalRecentRequests remains 100% backward compatible when catalogById is omitted
+    const rawEvents = (await built.services.repo.listFinOpsEvents({ userId: devUser.userId, limit: 10 })).events;
+    const mappedNoCatalog = mapPersonalRecentRequests(rawEvents, 10);
+    const claudeNoCatalog = mappedNoCatalog.find((r) => r.requestId === 'req-meta-claude-2');
+    expect(claudeNoCatalog).toMatchObject({
+      requestedDisplayName: 'Claude Sonnet 5.5',
+      servedDisplayName: 'Claude Sonnet 5.5',
+      provider: 'anthropic',
+    });
   });
 });

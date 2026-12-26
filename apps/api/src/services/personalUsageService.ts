@@ -1,5 +1,6 @@
 import {
   addDaysToDateKey,
+  cleanBaseModelDisplayName,
   coalesceToolUsageEvents,
   computeActiveTopupUsd,
   computeBudgetStatus,
@@ -11,6 +12,7 @@ import {
   getDefaultModelPricing,
   microUsdToUsd,
   resolveModelAlias,
+  stripEffortSuffix,
   usageCostUsd,
   type BrokerBudgetAction,
   type BrokerDailyBurnPoint,
@@ -148,12 +150,19 @@ export function getBurnDayKeys(todayKey: string): string[] {
 
 function inferModelProvider(
   modelId: string,
-  catalogById: Map<string, ModelCatalogEntry>,
+  catalogById?: Map<string, ModelCatalogEntry>,
+  fallbackProvider?: ModelProvider,
 ): ModelProvider {
   const resolved = resolveModelAlias(modelId);
-  const entry = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+  const { baseModelId } = stripEffortSuffix(resolved);
+  const resolvedBase = resolveModelAlias(baseModelId);
+  const entry =
+    catalogById?.get(resolvedBase) ??
+    catalogById?.get(resolved) ??
+    getDefaultModelPricing(resolvedBase) ??
+    getDefaultModelPricing(resolved);
   if (entry) return entry.provider;
-  const lower = resolved.toLowerCase();
+  const lower = resolvedBase.toLowerCase();
   if (lower.includes('claude')) return 'anthropic';
   if (lower.includes('azure')) return 'azure_openai';
   if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
@@ -163,7 +172,49 @@ function inferModelProvider(
     return 'mistral';
   }
   if (lower.includes('deepseek')) return 'deepseek';
-  return 'google';
+  if (lower.includes('qwen') || lower.includes('qwq')) return 'qwen';
+  if (lower.includes('glm') || lower.includes('zai')) return 'zai';
+  if (lower.includes('kimi') || lower.includes('moonshot')) return 'moonshot';
+  if (lower.includes('minimax')) return 'minimax';
+  if (lower.includes('jamba') || lower.includes('ai21')) return 'ai21';
+  if (lower.includes('palmyra') || lower.includes('writer')) return 'writer';
+  if (lower.includes('gemini')) return 'google';
+  return fallbackProvider ?? 'google';
+}
+
+export function resolveModelDisplayMeta(
+  modelId: string,
+  catalogById?: Map<string, ModelCatalogEntry>,
+  fallbackProvider?: ModelProvider,
+): { displayName: string; provider: ModelProvider } {
+  const raw = (modelId ?? '').trim();
+  if (!raw) {
+    return { displayName: '', provider: fallbackProvider ?? 'google' };
+  }
+
+  const { baseModelId: rawBase, effort: rawEffort } = stripEffortSuffix(raw);
+  const resolved = resolveModelAlias(raw);
+  const { baseModelId: resolvedStrippedBase, effort: resolvedEffort } = stripEffortSuffix(resolved);
+  const hasEffort = resolvedEffort !== null || rawEffort !== null;
+  const baseModelId = hasEffort ? resolveModelAlias(resolvedStrippedBase) : resolved;
+
+  const entry = hasEffort
+    ? (catalogById?.get(baseModelId) ??
+        catalogById?.get(resolvedStrippedBase) ??
+        getDefaultModelPricing(baseModelId) ??
+        catalogById?.get(resolved) ??
+        getDefaultModelPricing(resolved))
+    : (catalogById?.get(resolved) ??
+        catalogById?.get(raw) ??
+        getDefaultModelPricing(resolved));
+
+  const lookupBaseId = baseModelId || resolved || rawBase || raw;
+  const displayName = entry
+    ? cleanBaseModelDisplayName(entry.displayName, lookupBaseId)
+    : cleanBaseModelDisplayName(undefined, lookupBaseId);
+  const provider = entry?.provider ?? inferModelProvider(lookupBaseId, catalogById, fallbackProvider);
+
+  return { displayName, provider };
 }
 
 export interface PersonalToolStat {
@@ -485,7 +536,10 @@ export function aggregatePersonalUsageBuckets(
   };
 }
 
-function mapRecentRequest(ev: FinOpsEvent): BrokerRecentRequestItem {
+function mapRecentRequest(
+  ev: FinOpsEvent,
+  catalogById?: Map<string, ModelCatalogEntry>,
+): BrokerRecentRequestItem {
   const rawInput = Math.max(0, Math.round(ev.inputTokens || 0));
   const cachedInputTokens = Math.min(rawInput, Math.max(0, Math.round(ev.cachedInputTokens || 0)));
   const inputTokens = Math.max(0, rawInput - cachedInputTokens);
@@ -501,12 +555,25 @@ function mapRecentRequest(ev: FinOpsEvent): BrokerRecentRequestItem {
         }).outputTokPerSec
       : 0;
   const costUsd = Number(usageCostUsd({ ...ev, hasSettledCost: true }).toFixed(6));
+  const servedMeta = resolveModelDisplayMeta(
+    ev.servedModel || ev.requestedModel,
+    catalogById,
+    ev.provider,
+  );
+  const requestedMeta = resolveModelDisplayMeta(
+    ev.requestedModel || ev.servedModel,
+    catalogById,
+    ev.provider,
+  );
 
   return {
     requestId: ev.requestId,
     timestamp: ev.eventTs,
     requestedModel: ev.requestedModel,
     servedModel: ev.servedModel,
+    servedDisplayName: servedMeta.displayName,
+    requestedDisplayName: requestedMeta.displayName,
+    provider: servedMeta.provider,
     budgetAction: normalizeBrokerBudgetAction(ev.budgetAction),
     inputTokens,
     cachedInputTokens,
@@ -523,12 +590,13 @@ function mapRecentRequest(ev: FinOpsEvent): BrokerRecentRequestItem {
 export function mapPersonalRecentRequests(
   events: readonly FinOpsEvent[],
   limit = RECENT_REQUESTS_LIMIT,
+  catalogById?: Map<string, ModelCatalogEntry>,
 ): PersonalRecentRequestItem[] {
   return events
     .filter((ev) => !isSyntheticProbeRecord(ev))
     .sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs))
     .slice(0, limit)
-    .map(mapRecentRequest);
+    .map((ev) => mapRecentRequest(ev, catalogById));
 }
 
 /**
@@ -539,22 +607,31 @@ export async function fetchPersonalRecentRequests(
   services: AppServices,
   userId: string,
   limit = RECENT_REQUESTS_LIMIT,
+  catalogById?: Map<string, ModelCatalogEntry>,
 ): Promise<PersonalRecentRequestItem[]> {
   const fetchLimit = Math.max(RECENT_REQUESTS_FETCH_LIMIT, limit * 2);
-  const recentEventsRes = services.bqTelemetry.isFinOpsEnabled
-    ? await services.bqTelemetry
-        .listFinOpsEvents({ userId, limit: fetchLimit })
-        .catch(() =>
-          services.repo.listFinOpsEvents({
-            userId,
-            limit: fetchLimit,
-          }),
-        )
-    : await services.repo.listFinOpsEvents({
-        userId,
-        limit: fetchLimit,
-      });
-  return mapPersonalRecentRequests(recentEventsRes.events, limit);
+  const [recentEventsRes, resolvedCatalogById] = await Promise.all([
+    services.bqTelemetry.isFinOpsEnabled
+      ? services.bqTelemetry
+          .listFinOpsEvents({ userId, limit: fetchLimit })
+          .catch(() =>
+            services.repo.listFinOpsEvents({
+              userId,
+              limit: fetchLimit,
+            }),
+          )
+      : services.repo.listFinOpsEvents({
+          userId,
+          limit: fetchLimit,
+        }),
+    catalogById
+      ? Promise.resolve(catalogById)
+      : services.repo
+          .listModels()
+          .then((models) => new Map(models.map((m) => [resolveModelAlias(m.modelId), m])))
+          .catch(() => new Map<string, ModelCatalogEntry>()),
+  ]);
+  return mapPersonalRecentRequests(recentEventsRes.events, limit, resolvedCatalogById);
 }
 
 function buildDailyLimitScope(params: {
@@ -769,6 +846,7 @@ export async function buildBrokerPersonalUsage(
   const recentRequests: BrokerRecentRequestItem[] = mapPersonalRecentRequests(
     recentEventsRes.events,
     RECENT_REQUESTS_LIMIT,
+    catalogById,
   );
 
   const userPolicy = userPolicyRaw ?? makeFallbackPolicy('user', user.userId);
